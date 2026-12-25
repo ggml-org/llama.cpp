@@ -100,22 +100,25 @@ layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
 layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define VK_ARCH_AMD_RDNA4 5u
+#define VK_ARCH_INTEL_XE1 6u
 #define VK_ARCH_INTEL_XE2 7u
 
+const bool XE1 = DEVICE_ARCH == VK_ARCH_INTEL_XE1;
 const bool XE2 = DEVICE_ARCH == VK_ARCH_INTEL_XE2;
+const bool INTEL_XE = XE1 || XE2;
 
 #define BK 32
 #ifdef MUL_MAT_ID
 const uint BK_STEP = 2;
 #else
-const uint BK_STEP = XE2 ? 2 : 4;
+const uint BK_STEP = INTEL_XE ? 2 : 4;
 #endif
 
-// Xe2 keeps each k block contiguous to avoid shared memory bank conflicts
-const uint QPITCH = XE2 ? BK / 4 : BK_STEP * (BK / 4) + 4;
-const uint QSIZE = XE2 ? BK_STEP * (BK / 4) : QPITCH;
-const uint KS_STRIDE_A = XE2 ? BM * (BK / 4) : BK / 4;
-const uint KS_STRIDE_B = XE2 ? BN * (BK / 4) : BK / 4;
+// Intel Xe keeps each k block contiguous to avoid shared memory bank conflicts
+const uint QPITCH = INTEL_XE ? BK / 4 : BK_STEP * (BK / 4) + 4;
+const uint QSIZE = INTEL_XE ? BK_STEP * (BK / 4) : QPITCH;
+const uint KS_STRIDE_A = INTEL_XE ? BM * (BK / 4) : BK / 4;
+const uint KS_STRIDE_B = INTEL_XE ? BN * (BK / 4) : BK / 4;
 
 #include "mul_weight_scale.glsl"
 
@@ -127,10 +130,10 @@ shared uint32_t buf_a_qs[BM * QSIZE];
 #ifdef HAS_MIN
 #if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 #define A_HEADER
-// Xe2 decodes the scales of all blocks of a superblock at once
+// Intel Xe decodes the scales of all blocks of a superblock at once
 const uint SUPERBLOCK_STEP = 8;
-shared float buf_a_ds[XE2 ? BM * SUPERBLOCK_STEP : 1];
-shared vec2 buf_a_dm[XE2 ? 1 : BM * BK_STEP];   // .x = d, .y = m
+shared float buf_a_ds[INTEL_XE ? BM * SUPERBLOCK_STEP : 1];
+shared vec2 buf_a_dm[INTEL_XE ? 1 : BM * BK_STEP];   // .x = d, .y = m
 #else
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
 #endif
@@ -140,17 +143,17 @@ shared float buf_a_d[BM * BK_STEP * KSCALES];
 
 // uvec4 so that the B stores and fragment loads move 16 bytes per access
 shared uvec4 buf_b_qs[BN * QSIZE / 4];
-// Xe2 loads the scales of 4 blocks at once
-const uint B_SCALE_STEP = XE2 ? 4 : BK_STEP;
+// Intel Xe loads the scales of 4 blocks at once
+const uint B_SCALE_STEP = INTEL_XE ? 4 : BK_STEP;
 shared float buf_b_d[BN * B_SCALE_STEP];
 
 #ifdef HAS_MIN
-shared float buf_b_s[XE2 ? 1 : BN * BK_STEP];
+shared float buf_b_s[INTEL_XE ? 1 : BN * BK_STEP];
 
-// Xe2 collects the min * b_sum terms of MIN_K blocks and adds them with one float coopmat multiply
+// Intel Xe collects the min * b_sum terms of MIN_K blocks and adds them with one float coopmat multiply
 #define MIN_K 16
-shared float16_t buf_a_min[XE2 ? BM * MIN_K : 1];
-shared float16_t buf_b_min[XE2 ? BN * MIN_K : 1];
+shared float16_t buf_a_min[INTEL_XE ? BM * MIN_K : 1];
+shared float16_t buf_b_min[INTEL_XE ? BN * MIN_K : 1];
 uint min_slot;
 bool min_clear;
 #endif
@@ -211,18 +214,18 @@ void main() {
     const uint ic = 0;
 #endif
 #if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS)
-    if (gl_LocalInvocationIndex < 16u) {
-        cm1_kvalues[gl_LocalInvocationIndex] = kvalues_iq4nl_const[gl_LocalInvocationIndex];
+    for (uint i = gl_LocalInvocationIndex; i < 16u; i += BLOCK_SIZE) {
+        cm1_kvalues[i] = kvalues_iq4nl_const[i];
     }
     barrier();
 #elif defined(DATA_A_MXFP4)
-    if (gl_LocalInvocationIndex < 16u) {
-        cm1_kvalues[gl_LocalInvocationIndex] = kvalues_mxfp4_const[gl_LocalInvocationIndex];
+    for (uint i = gl_LocalInvocationIndex; i < 16u; i += BLOCK_SIZE) {
+        cm1_kvalues[i] = kvalues_mxfp4_const[i];
     }
     barrier();
 #elif defined(DATA_A_NVFP4)
-    if (gl_LocalInvocationIndex < 16u) {
-        cm1_kvalues[gl_LocalInvocationIndex] = kvalues_mxfp4_const[gl_LocalInvocationIndex];
+    for (uint i = gl_LocalInvocationIndex; i < 16u; i += BLOCK_SIZE) {
+        cm1_kvalues[i] = kvalues_mxfp4_const[i];
     }
 #if !defined(USE_OCP_FP4)
     for (uint i = gl_LocalInvocationIndex; i < 256u; i += BLOCK_SIZE) {
@@ -321,7 +324,7 @@ void main() {
     uvec4 pre_a_header[A_LOADS];
 #endif
 
-    if (start_k < end_k) {
+    if (!XE1 && start_k < end_k) {
         PREFETCH_BLOCK(start_k)
     }
 
@@ -335,7 +338,7 @@ void main() {
 
 #ifdef HAS_MIN
     // k slots past the end are multiplied by zero, they must not hold NaN or Inf
-    for (uint i = gl_LocalInvocationIndex; XE2 && i < BM * MIN_K; i += BLOCK_SIZE) {
+    for (uint i = gl_LocalInvocationIndex; INTEL_XE && i < BM * MIN_K; i += BLOCK_SIZE) {
         buf_a_min[i] = float16_t(0.0);
     }
 #endif
@@ -347,7 +350,11 @@ void main() {
         min_slot = ((block - start_k) / BK) % MIN_K;
         min_clear = min_slot == 0 && block + MIN_K * BK > end_k;
 #endif
-        STORE_BLOCK_TO_LDS(block)
+        if (XE1) {
+            LOAD_AND_STORE_BLOCK(block)
+        } else {
+            STORE_BLOCK_TO_LDS(block)
+        }
 
         barrier();
 
@@ -355,11 +362,56 @@ void main() {
         pos_b_ib += BK_STEP;
 
         const uint next_block = block + BK * BK_STEP;
-        if (next_block < end_k) {
+        if (!XE1 && next_block < end_k) {
             PREFETCH_BLOCK(next_block)
         }
 
         if (active_col_tile) {
+        if (XE1) {
+#if KSCALES != 2
+            [[dont_unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
+                const uint K_SUB = BK / TK;
+                const uint b_scale_base = ((block / BK) % B_SCALE_STEP + ks) * BN + b_col0;
+
+                // Load A per row and B per col with direct scale reads to avoid register spills
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a_r[K_SUB];
+                    [[unroll]] for (uint h = 0; h < K_SUB; h++) {
+                        coopMatLoad(cache_a_r[h], buf_a_qs, a_shmem_idx(a_row0 + r * TM, ks, h * (TK / 4)), QPITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+
+                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+                        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
+                            coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
+                                USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
+
+                        [[unroll]] for (uint h = 0; h < K_SUB; h++) {
+                            coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cb;
+                            coopMatLoad(cb, buf_b_qs, b_shmem_idx(b_col0 + c * TN, ks, h * (TK / 16)), QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                            acc = coopMatMulAdd(cache_a_r[h], cb, acc);
+                        }
+
+                        const float sb = buf_b_d[b_scale_base + c * TN + elem_col0];
+                        const uint tile_idx = r * cms_per_col + c;
+                        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                            const uint row = a_row0 + r * TM + cm_elem_row(e);
+#if defined(A_HEADER)
+                            const float sa = buf_a_ds[((block / BK) % SUPERBLOCK_STEP + ks) * BM + row];
+#elif defined(HAS_MIN)
+                            const float sa = buf_a_dm[ks * BM + row].x;
+#else
+                            const float sa = buf_a_d[ks * BM + row];
+#endif
+                            const float nb = USE_MAGIC_BIAS ? -ACC_BIAS_F * sa : 0.0;
+                            sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
+                                sums[tile_idx * CM_ELEMS + e], int(acc[e]),
+                                sa, nb, sb, -0.0);
+                        }
+                    }
+                }
+            }
+#endif
+        } else {
         [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
             const uint K_SUB = BK / TK;
             const uint b_scale_base = (XE2 ? (block / BK) % B_SCALE_STEP + ks : ks) * BN + b_col0;
@@ -478,9 +530,10 @@ void main() {
             }
 #endif // KSCALES
         }
+        }
 
 #ifdef HAS_MIN
-        if (XE2 && (min_slot + BK_STEP == MIN_K || next_block >= end_k)) {
+        if (INTEL_XE && (min_slot + BK_STEP == MIN_K || next_block >= end_k)) {
             [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
                 coopmat<float16_t, gl_ScopeSubgroup, MIN_K, TN, gl_MatrixUseB> min_b;
                 coopMatLoad(min_b, buf_b_min, (b_col0 + c * TN) * MIN_K, MIN_K, gl_CooperativeMatrixLayoutColumnMajor);
@@ -507,6 +560,7 @@ void main() {
 
 #undef PREFETCH_BLOCK
 #undef STORE_BLOCK_TO_LDS
+#undef LOAD_AND_STORE_BLOCK
 #undef B_IB_CALC
 
     const uint dr = ir * BM + a_row0;

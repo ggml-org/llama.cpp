@@ -55,7 +55,7 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
     if (loadr == 0) {
         buf_a_dm[ks * BM + buf_ib] = in_bounds ? vec2(float(blk.dm.x), float(blk.dm.y)) : vec2(0.0f);
-        if (XE2) {
+        if (INTEL_XE) {
             buf_a_min[buf_ib * MIN_K + min_slot + ks] = in_bounds ? float16_t(float(blk.dm.y)) : float16_t(0.0);
         }
     }
@@ -120,7 +120,7 @@ void block_a_to_shmem(block_a_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 
     if (loadr == 0) {
         buf_a_dm[ks * BM + buf_ib] = in_bounds ? vec2(float(blk.dm.x), float(blk.dm.y)) : vec2(0.0f);
-        if (XE2) {
+        if (INTEL_XE) {
             buf_a_min[buf_ib * MIN_K + min_slot + ks] = in_bounds ? float16_t(float(blk.dm.y)) : float16_t(0.0);
         }
     }
@@ -575,7 +575,7 @@ struct block_b_prefetch {
 block_b_prefetch block_b_load(uint ib_outer, uint ib_inner, uint loadr) {
     block_b_prefetch blk;
     blk.qs = data_b[ib_outer].qs[ib_inner * 2 + loadr];
-    if (!XE2) {
+    if (!INTEL_XE) {
         blk.d = data_b[ib_outer].ds[ib_inner].x;
 #ifdef HAS_MIN
         blk.s = data_b[ib_outer].ds[ib_inner].y;
@@ -587,7 +587,7 @@ block_b_prefetch block_b_load(uint ib_outer, uint ib_inner, uint loadr) {
 void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bool in_bounds) {
     const ivec4 v = in_bounds ? blk.qs : ivec4(0);
     buf_b_qs[b_shmem_idx(buf_ib, ks, loadr)] = uvec4(v);
-    if (!XE2 && loadr == 0) {
+    if (!INTEL_XE && loadr == 0) {
         buf_b_d[ks * BN + buf_ib] = in_bounds ? float(blk.d) : 0.0f;
 #ifdef HAS_MIN
         buf_b_s[ks * BN + buf_ib] = in_bounds ? float(blk.s) : 0.0f;
@@ -626,13 +626,13 @@ void clear_b_min(uint buf_ib, uint loadr) {
 #endif
 
 #ifdef MUL_MAT_ID
-#define B_COL_USED(col) (!XE2 || (col) < _ne1)
+#define B_COL_USED(col) (!INTEL_XE || (col) < _ne1)
 #else
 #define B_COL_USED(col) true
 #endif
 
 #ifdef A_HEADER
-const bool A_PAIR = XE2;
+const bool A_PAIR = INTEL_XE;
 #define PREFETCH_A_PAIR(blk)                                                                    \
             if (A_PAIR) {                                                                       \
                 pre_a_pair[li] = block_a_load_pair(ib, loadr_a);                                \
@@ -676,7 +676,7 @@ const bool A_PAIR = false;
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN && B_COL_USED(buf_ib)) {                                                \
             B_IB_CALC                                                                           \
-            [[unroll]] for (uint i = 0; i < 2 && XE2; i++) {                                    \
+            [[unroll]] for (uint i = 0; i < 2 && INTEL_XE; i++) {                               \
                 const uint k = loadr_b * 2 + i;                                                 \
                 const uint ib_k = ((blk) + k * BK < end_k) ? (ib + k) : ib;                     \
                 if (((blk) / BK) % B_SCALE_STEP == 0) {                                         \
@@ -686,6 +686,53 @@ const bool A_PAIR = false;
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
                 pre_b[li * BK_STEP + ks] = block_b_load(ib_k / 4, ib_k % 4, loadr_b);          \
+            }                                                                                   \
+        }                                                                                       \
+    }
+
+#ifdef A_HEADER
+#define LOAD_AND_STORE_A_PAIR(blk)                                                              \
+                block_a_pair_to_shmem(block_a_load_pair(ib, loadr_a), ((blk) / BK) % SUPERBLOCK_STEP, buf_ib, loadr_a); \
+                if (((blk) / BK) % SUPERBLOCK_STEP == 0) {                                      \
+                    block_a_header_to_shmem(block_a_load_header(ib), buf_ib, loadr_a);          \
+                }
+#else
+#define LOAD_AND_STORE_A_PAIR(blk)
+#endif
+
+#define LOAD_AND_STORE_BLOCK(blk)                                                               \
+    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_a + li * loadstride_a;                                        \
+        if (buf_ib < BM) {                                                                      \
+            const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
+            if (A_PAIR) {                                                                       \
+                LOAD_AND_STORE_A_PAIR(blk)                                                      \
+            } else {                                                                            \
+                [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                              \
+                    const bool in_bounds = (blk) + ks * BK < end_k;                             \
+                    const uint ib_k = in_bounds ? (ib + ks) : ib;                               \
+                    block_a_to_shmem(block_a_load(ib_k, loadr_a), buf_ib, ks, loadr_a, in_bounds); \
+                }                                                                               \
+            }                                                                                   \
+        }                                                                                       \
+    }                                                                                           \
+    [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
+        const uint buf_ib = loadc_b + li * loadstride_b;                                        \
+        if (buf_ib < BN && B_COL_USED(buf_ib)) {                                                \
+            B_IB_CALC                                                                           \
+            if (((blk) / BK) % B_SCALE_STEP == 0) {                                             \
+                CLEAR_B_MIN                                                                     \
+                [[unroll]] for (uint i = 0; i < 2; i++) {                                       \
+                    const uint k = loadr_b * 2 + i;                                             \
+                    const bool in_bounds = (blk) + k * BK < end_k;                              \
+                    const uint ib_k = in_bounds ? (ib + k) : ib;                                \
+                    block_b_scale_to_shmem(data_b[ib_k / 4].ds[ib_k % 4], buf_ib, k, in_bounds); \
+                }                                                                               \
+            }                                                                                   \
+            [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
+                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const uint ib_k = in_bounds ? (ib + ks) : ib;                                   \
+                block_b_to_shmem(block_b_load(ib_k / 4, ib_k % 4, loadr_b), buf_ib, ks, loadr_b, in_bounds); \
             }                                                                                   \
         }                                                                                       \
     }
@@ -704,7 +751,7 @@ const bool A_PAIR = false;
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN && B_COL_USED(buf_ib)) {                                                \
-            if (XE2 && ((blk) / BK) % B_SCALE_STEP == 0) {                                      \
+            if (INTEL_XE && ((blk) / BK) % B_SCALE_STEP == 0) {                                 \
                 CLEAR_B_MIN                                                                     \
                 [[unroll]] for (uint i = 0; i < 2; i++) {                                       \
                     const uint k = loadr_b * 2 + i;                                             \
