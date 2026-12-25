@@ -246,6 +246,7 @@ struct test_model {
     bool     text_mrope = false; // the text model uses M-RoPE
     bool     test_decode = false;
     bool     test_batch = false;
+    bool     test_batch_shapes = false;
 
     // optional overrides of the inputs, see make_inputs()
     std::vector<std::pair<int, int>> image_sizes;
@@ -4959,6 +4960,66 @@ static void run_encode(run_ctx & rc, const test_model & tm) {
     }
 }
 
+// images with the same number of tokens but a different shape: batching must not change the outputs
+static void run_batch_shapes(run_ctx & rc, const test_model & tm) {
+    const std::string name = "batch shapes";
+    test_model tm_shapes;
+    tm_shapes.vision      = true;
+    tm_shapes.image_sizes = {{960, 480}, {960, 480}, {480, 960}};
+    auto inputs = make_inputs(tm_shapes);
+
+    std::string text;
+    std::vector<const mtmd_bitmap *> bmps;
+    for (auto & inp : inputs) {
+        text += mtmd_default_marker();
+        bmps.push_back(inp.bmp.ptr.get());
+    }
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+    if (mtmd_tokenize(rc.ctx, chunks.ptr.get(), &txt, bmps.data(), bmps.size()) != 0) {
+        rc.fail(name, "failed to tokenize");
+        return;
+    }
+    std::vector<const mtmd_input_chunk *> imgs;
+    for (size_t i = 0; i < chunks.size(); i++) {
+        if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            imgs.push_back(chunks[i]);
+        }
+    }
+
+    // batch as many of the next chunks as possible, like the server does
+    size_t n_batch_max = 0;
+    for (size_t i = 0; i < imgs.size();) {
+        mtmd::batch_ptr batch(mtmd_batch_init(rc.ctx));
+        size_t n_batch = 0;
+        while (i + n_batch < imgs.size() && mtmd_batch_add_chunk(batch.get(), imgs[i + n_batch]) == 0) {
+            n_batch++;
+        }
+        if (n_batch == 0 || mtmd_batch_encode(batch.get()) != 0) {
+            rc.fail(name, "failed to encode batch");
+            return;
+        }
+        for (size_t k = 0; k < n_batch; k++) {
+            const mtmd_input_chunk * chunk = imgs[i + k];
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk) * (size_t) tm.n_embd_out;
+            const float * embd = mtmd_batch_get_output_embd(batch.get(), chunk);
+            if (!embd || mtmd_encode_chunk(rc.ctx, chunk) != 0) {
+                rc.fail(name, "failed to encode");
+                return;
+            }
+            const float * ref = mtmd_get_output_embd(rc.ctx);
+            if (!(nmse(std::vector<float>(ref, ref + n), std::vector<float>(embd, embd + n)) < 1e-5)) {
+                rc.fail(name, "batched output does not match single output");
+            }
+        }
+        n_batch_max = std::max(n_batch_max, n_batch);
+        i += n_batch;
+    }
+    if (n_batch_max < 2) {
+        rc.fail(name, "images of the same shape are not batched");
+    }
+}
+
 // push a few seconds of audio in pieces, then read every row
 static void run_stream(run_ctx & rc, const test_model & tm) {
     const std::string name = "stream";
@@ -5039,6 +5100,9 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
             rc.check("gen", std::move(out), n);
         }
     }
+    if (tm.test_batch_shapes) {
+        run_batch_shapes(rc, tm);
+    }
     return rc.ok;
 }
 
@@ -5112,6 +5176,7 @@ int main(int argc, char ** argv) {
             continue;
         }
         tm.test_batch = proj == PROJECTOR_TYPE_INTERNVL;
+        tm.test_batch_shapes = proj == PROJECTOR_TYPE_GEMMA4V || proj == PROJECTOR_TYPE_INTERNVL || proj == PROJECTOR_TYPE_DEEPSEEKOCR || proj == PROJECTOR_TYPE_DEEPSEEKOCR2;
         tm.test_decode = tm.test_batch || proj == PROJECTOR_TYPE_MLP || proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_QWEN2A;
         printf("%s\n", name.c_str());
         if (!tm.todo.empty() && !run_todo) {

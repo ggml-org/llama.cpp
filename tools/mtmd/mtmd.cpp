@@ -333,7 +333,13 @@ struct mtmd_image_tokens {
 
     bool can_batch_with(const mtmd_image_tokens & other) {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+        if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
+            return false;
+        }
+        // without M-RoPE, nx is only the number of tokens: images of different shapes can have the same nx/ny
+        const auto & imgs       = batch_f32.entries;
+        const auto & imgs_other = other.batch_f32.entries;
+        return !imgs.empty() && !imgs_other.empty() && imgs[0].get_size() == imgs_other[0].get_size();
     }
 
     mtmd_image_tokens clone() {
