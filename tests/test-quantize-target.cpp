@@ -7,6 +7,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -147,6 +148,7 @@ static std::vector<llama_model_imatrix_data> imatrix_list(const imatrix_data & i
 struct quant_run {
     uint32_t rc = 1; // 0 when quantization succeeds and output is processed
     std::string log;
+    int64_t file_type = -1;
     std::map<std::string, ggml_type> types;
     size_t n_bytes = 0; // tensor data
     size_t n_elements = 0;
