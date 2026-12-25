@@ -135,6 +135,9 @@ struct task_params {
     json to_json(bool only_metrics = false) const;
 };
 
+constexpr int32_t ANTHROPIC_BLOCK_THINKING = -2;
+constexpr int32_t ANTHROPIC_BLOCK_TEXT     = -1;
+
 // struct for tracking the state of a task (e.g., for streaming)
 struct task_result_state {
     // tracking diffs for partial tool calls
@@ -144,10 +147,13 @@ struct task_result_state {
     std::vector<std::string> generated_tool_call_ids;
     std::unordered_set<size_t> sent_tool_call_names;
 
-    // for OpenAI Responses and Anthropic streaming API:
-    // track output item / content block state across chunks
+    // for OpenAI Responses API: track output item state across chunks
     bool thinking_block_started = false;
     bool text_block_started = false;
+
+    // for Anthropic streaming API: started content blocks, the position in the list is the block index
+    // a value is ANTHROPIC_BLOCK_THINKING, ANTHROPIC_BLOCK_TEXT or the index of a tool call
+    std::vector<int32_t> anthropic_blocks;
 
     // transcriptions API: true if a non-space char was sent
     bool asr_text_started = false;
@@ -167,6 +173,9 @@ struct task_result_state {
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls = false);
+
+    // give each new content block the next free index
+    void update_anthropic_blocks(const std::vector<common_chat_msg_diff> & diffs);
 };
 
 struct server_task {
@@ -461,6 +470,10 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
 
+    // for Anthropic streaming API: all content blocks, and how many of them previous chunks started
+    std::vector<int32_t> anthropic_blocks;
+    size_t anthropic_n_started = 0;
+
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop
     }
@@ -474,6 +487,10 @@ struct server_task_result_cmpl_final : server_task_result {
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
+
+        anthropic_n_started = state.anthropic_blocks.size();
+        state.update_anthropic_blocks(oaicompat_msg_diffs);
+        anthropic_blocks = state.anthropic_blocks;
     }
 
     json to_json_non_oaicompat();
@@ -534,8 +551,12 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
 
-    // for Anthropic API: track if any reasoning content has been generated
+    // for OpenAI Responses API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
+
+    // for Anthropic streaming API: content blocks up to this chunk, and how many of them previous chunks started
+    std::vector<int32_t> anthropic_blocks;
+    size_t anthropic_n_started = 0;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop

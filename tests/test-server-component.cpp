@@ -1879,6 +1879,76 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+//
+// server_task_result: content blocks of the Anthropic streaming API
+//
+
+static std::string anthropic_stream_blocks(const std::string & output) {
+    // the gpt-oss format allows text before thinking
+    const std::string tmpl =
+        "{% for message in messages %}<|start|>{{ message.role }}<|channel|>final<|message|>{{ message.content }}<|end|>{% endfor %}"
+        "{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+
+    common_chat_msg msg;
+    msg.role    = "user";
+    msg.content = "Hi";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { msg };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.tools            = {{ "get_time", "Get the time", R"({"type":"object","properties":{}})" }};
+
+    const auto tmpls = common_chat_templates_init(nullptr, tmpl);
+    task_result_state state(common_chat_session(tmpls.get(), nullptr, inputs));
+
+    std::string res;
+    const auto add_events = [&](const json & events) {
+        for (const auto & event : events) {
+            const json & data = event.at("data");
+            const std::string type = data.at("type").get<std::string>();
+            if (type == "content_block_start") {
+                res += "start " + data.at("index").dump() + " " + data.at("content_block").at("type").get<std::string>() + "\n";
+            } else if (type == "content_block_stop") {
+                res += "stop " + data.at("index").dump() + "\n";
+            }
+        }
+    };
+
+    for (size_t i = 0; i < output.size(); i += 4) {
+        server_task_result_cmpl_partial partial;
+        partial.res_type  = TASK_RESPONSE_TYPE_ANTHROPIC;
+        partial.n_decoded = i + 1;
+        partial.content   = common_chat_input(output.substr(i, 4));
+        partial.update(state);
+        add_events(partial.to_json());
+    }
+
+    // in stream mode, the final result has no content
+    server_task_result_cmpl_final final;
+    final.res_type = TASK_RESPONSE_TYPE_ANTHROPIC;
+    final.stream   = true;
+    final.stop     = STOP_TYPE_LIMIT_TOKEN;
+    final.update(state);
+    add_events(final.to_json());
+
+    return res;
+}
+
+static void test_anthropic_stream_blocks(testing & t) {
+    const std::string text     = "<|channel|>commentary<|message|>Let me check.<|end|>";
+    const std::string thinking = "<|channel|>analysis<|message|>I need the time.<|end|>";
+    const std::string tool     = "<|channel|>commentary to=functions.get_time <|constrain|>json<|message|>{}";
+
+    t.test("text before thinking", [&](testing & t) {
+        const std::string expected = "start 0 text\nstart 1 thinking\nstart 2 tool_use\nstop 0\nstop 1\nstop 2\n";
+        t.assert_equal(expected, anthropic_stream_blocks(text + "<|start|>assistant" + thinking + "<|start|>assistant" + tool));
+    });
+    t.test("last chunk continues a block", [&](testing & t) {
+        // "<" can be the start of <|end|>, so the parser holds it back until the final result
+        t.assert_equal(std::string("start 0 text\nstop 0\n"), anthropic_stream_blocks("<|channel|>final<|message|>1 <"));
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1917,6 +1987,7 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("anthropic_stream_blocks",         test_anthropic_stream_blocks);
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
