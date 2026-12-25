@@ -519,6 +519,19 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
 }
 
+static constexpr int ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(const int dkq) {
+    switch (dkq) {
+        case  40: return  1;
+        case  72: return  1;
+        case  96: return  2;
+        case 112: return  1;
+        case 192: return 16;
+        case 320: return 32;
+        case 576: return 16;
+        default:  return  8;
+    }
+}
+
 static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * KQV     = dst;
     const ggml_tensor * Q       = dst->src[0];
@@ -535,9 +548,9 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    // a mask with a head dimension is not shared by the Q heads of a K/V head, neither is an indexed bias
+    // a mask with a head dimension is not shared by the Q heads of a K/V head, an indexed bias is read per Q head (grouping it is slower on RDNA3)
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
-        !ggml_flash_attn_ext_bias_is_indexed(dst);
+        !(ggml_flash_attn_ext_bias_is_indexed(dst) && GGML_CUDA_CC_IS_RDNA3(cc));
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -549,6 +562,10 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
             }
         }
     }
+    // on Ampere and newer the bias bins of grouped Q heads are staged in shared memory with 16 byte copies
+    if (ggml_flash_attn_ext_bias_is_indexed(dst) && cp_async_available(cc) && ((uintptr_t) dst->src[7]->data) % 16 != 0) {
+        use_gqa_opt = false;
+    }
 
     if (!use_gqa_opt) {
         return 1;
@@ -557,20 +574,21 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
-    const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
+    const int ncols2_max = ggml_cuda_flash_attn_ext_mma_f16_ncols2_max(int(Q->ne[0]));
 
     // On Volta and RDNA it is preferable to minimize wasted compute vs. duplicate I/O for the mask:
+    int ncols2 = 1;
     if (cc == GGML_CUDA_CC_VOLTA || (amd_wmma_available(cc) && gqa_ratio % 2 == 0)) {
-        int ncols2 = 1;
         while (gqa_ratio % (2*ncols2) == 0 && ncols2 < ncols2_max) {
             ncols2 *= 2;
         }
-        return ncols2;
+    } else {
+        while (gqa_ratio > ncols2 && ncols2 < ncols2_max) {
+            ncols2 *= 2;
+        }
     }
-
-    int ncols2 = 1;
-    while (gqa_ratio > ncols2 && ncols2 < ncols2_max) {
-        ncols2 *= 2;
+    if (Q->ne[0] == 80 && ncols2 == 2) { // Gap in the compiled ncols2 values.
+        return 1;
     }
     return ncols2;
 }
@@ -583,14 +601,26 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     switch (ncols2) {
         case 8:
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
-            break;
+            if constexpr (DKQ == 64 || DKQ == 80 || DKQ == 128 || DKQ == 256 || DKQ == 512) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
+                break;
+            } else {
+                GGML_ABORT("fatal error");
+            }
         case 4:
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 4, type_K, type_V>(ctx, dst);
-            break;
+            if constexpr (DKQ == 64 || DKQ == 80 || DKQ == 128 || DKQ == 256 || DKQ == 512) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 4, type_K, type_V>(ctx, dst);
+                break;
+            } else {
+                GGML_ABORT("fatal error");
+            }
         case 2:
-            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2, type_K, type_V>(ctx, dst);
-            break;
+            if constexpr (DKQ == 64 || DKQ == 96 || DKQ == 128 || DKQ == 256 || DKQ == 512) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 2, type_K, type_V>(ctx, dst);
+                break;
+            } else {
+                GGML_ABORT("fatal error");
+            }
         case 1:
             if constexpr (DKQ <= 256) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1, type_K, type_V>(ctx, dst);
@@ -1012,9 +1042,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (kv_rows && !turing_mma_available(cc)) {
             return BEST_FATTN_KERNEL_TILE;
         }
-        // without Q head grouping tensor cores are only faster for sufficiently large matrices
+        // tensor cores are only faster for sufficiently large matrices, from 64 columns, grouped Q heads count as columns
         if (volta_mma_available(cc) || turing_mma_available(cc)) {
-            return Q->ne[1] >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
+            return Q->ne[1]*ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) >= 64 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_TILE;
         }
     }
 

@@ -195,7 +195,8 @@ llama_memory_i * llama_model_deepseek32::create_memory(const llama_memory_params
             hparams.swa_type,
             filter_mla,
             filter_lid,
-            nullptr);
+            nullptr,
+            cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
 std::unique_ptr<llm_graph_context> llama_model_deepseek32::build_arch_graph(const llm_graph_params & params) const {

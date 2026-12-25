@@ -1223,7 +1223,8 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
     if (it != cache.end()) {
         return it->second;
     }
-    auto result = ggml_vk_compile_variant(anchor->shader_size, anchor->shader_data);
+    const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt);
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         cache[std::string()] = nullptr;
@@ -1289,7 +1290,8 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    auto result = ggml_vk_compile_variant(anchor->shader_size, anchor->shader_data, epilogue, ep.tensors.size());
+    const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {
@@ -1374,7 +1376,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
@@ -1383,6 +1385,8 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
             return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
+        case GGML_OP_OUT_PROD:
+            return { sizeof(vk_op_binary_push_constants), 3 };
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1725,14 +1729,16 @@ int vk_epilogue_planner::first_hazard(int anchor, const placement & p, const std
     return -1;
 }
 
-// graph_compute only finds a node as the reader of a view if the view comes first, so the views are placed too.
+// The views that the fused nodes read are placed with them, so that each view comes before the node that reads it.
+// graph_compute and the meta backend rely on this order. This includes views that come before the anchor in the
+// graph, since they may not have been placed yet.
 std::vector<int> vk_epilogue_planner::nodes_to_place(int anchor, const placement & p, const std::vector<int> & fused) const {
     std::vector<int> pulled = fused;
     for (int k : fused) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             for (const ggml_tensor * v = graph->nodes[k]->src[s]; v && ggml_op_is_empty(v->op); v = v->src[0]) {
                 auto it = node_index.find(v);
-                if (it == node_index.end() || it->second <= anchor || p.used[it->second] || in_current_set(p, it->second)) {
+                if (it == node_index.end() || p.used[it->second] || in_current_set(p, it->second)) {
                     break;
                 }
                 pulled.push_back(it->second);

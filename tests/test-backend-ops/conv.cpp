@@ -1,6 +1,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <limits>
 
 
 // GGML_OP_POOL2D
@@ -39,6 +40,43 @@ struct test_pool2d : public test_case {
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+struct test_pool2d_masked_view : public test_case {
+    std::string vars() override {
+        return "pool_type=max,type_input=f32,ne_input=[8,2,2,2],masked_view=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 8, 2, 2, 3);
+        ggml_tensor * input = ggml_view_4d(ctx, storage, 8, 2, 2, 2,
+                storage->nb[1], storage->nb[2], storage->nb[3], storage->nb[3]);
+        ggml_set_name(input, "input");
+        return ggml_pool_2d(ctx, input, GGML_OP_POOL_MAX, 4, 1, 4, 1, 0, 0);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const float masked = -std::numeric_limits<float>::max();
+        for (size_t i = 0; i < n; ++i) {
+            // Keep -FLT_MAX and -infinity equivalent, but compare finite maxima exactly.
+            if (a[i] != b[i] && !(a[i] <= masked && b[i] <= masked)) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * input = ggml_get_tensor(ctx, "input");
+        const std::vector<float> prefix(input->view_offs / sizeof(float), 42.0f);
+        ggml_backend_tensor_set(input->view_src, prefix.data(), 0, prefix.size()*sizeof(float));
+        std::vector<float> scores(ggml_nelements(input), -std::numeric_limits<float>::infinity());
+        for (size_t row = 0; row < scores.size() / 8; ++row) {
+            scores[8*row + 4] = -3.0f - row;
+            scores[8*row + 6] = -2.0f - row;
+        }
+        ggml_backend_tensor_set(input, scores.data(), 0, scores.size()*sizeof(float));
     }
 };
 
@@ -518,6 +556,12 @@ struct test_conv_3d : public test_case {
 
 void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32, {36, 36, 64, 2}, 3, 3, 3, 3, 0, 0));
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32, {48, 48, 768, 1}, 3, 3, 3, 3, 0, 0));
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {21, 15, 2, 1}, 3, 3, 3, 3, 0, 0));
+    test_cases.emplace_back(new test_pool2d_masked_view());
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 10, 3, 1}));
+
     for (ggml_type type_input : {GGML_TYPE_F32}) {
         for (ggml_op_pool pool_type : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
             for (int k0 : {1, 3}) {
@@ -966,6 +1010,7 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
 
     test_cases.emplace_back(new test_col2im_1d(GGML_TYPE_F32, 5, 3, 17, 2, 1, true));
+    test_cases.emplace_back(new test_col2im_1d(GGML_TYPE_F16, 5, 3, 17, 2, 1, true));
     for (int64_t n : {255, 256, 257, 16777217}) {
         test_cases.emplace_back(new test_col2im_1d(GGML_TYPE_F32, 1, 1, n, 1, 0));
     }
@@ -982,6 +1027,10 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 #endif
 
 void add_perf_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // Gemma 4 E2B vision pooler: 16x16 patches from a 768x768 image, 768 channels.
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32,
+            {48, 48, 768, 1}, 3, 3, 3, 3, 0, 0));
 
     // POOL_2D max over MiniMax-M3 indexer block scores:
     // sc is [n_ps, n_head=4, n_tokens] and gets ggml_pool_2d(.., MAX, blk=128, 1, blk=128, 1, 0, 0).
