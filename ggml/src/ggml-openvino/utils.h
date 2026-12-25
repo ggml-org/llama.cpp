@@ -49,6 +49,8 @@ struct graph_key {
     int64_t split_tokens = 0;
     // A graph with one token and split inputs, see ov_runtime_context::use_prompt_key_locked(). Not part of the comparison.
     bool one_split_token = false;
+    // The graph reads the result of another graph through a view without an op (whisper.cpp). Derived from the graph, not compared.
+    bool reads_other_graph = false;
 
     graph_key(const ggml_cgraph * cgraph, bool is_static, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
@@ -105,9 +107,12 @@ struct graph_key {
                         weight_buffer_ids.push_back(id);
                     }
                 }
-                if ((src->op != GGML_OP_NONE || strchr(src->name, '#') != nullptr) &&
+                // whisper.cpp passes the result of one graph to the next one this way (ggml_view_tensor).
+                const bool is_leaf_view = src->op == GGML_OP_NONE && src->view_src != nullptr;
+                if ((src->op != GGML_OP_NONE || is_leaf_view || strchr(src->name, '#') != nullptr) &&
                     !std::binary_search(graph_nodes.begin(), graph_nodes.end(), src) &&
                     !(buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+                    reads_other_graph = reads_other_graph || is_leaf_view;
                     external_inputs.emplace_back(input_srcs.size(), src);
                     input_srcs.emplace_back();
                     if (!is_static && GgmlOvDecoder::is_dynamic_embedding_input(src, node)) {
@@ -338,6 +343,8 @@ struct ov_runtime_context {
     static constexpr size_t max_static_graphs = 8;
     // On the dynamic path, -sm tensor needs 2 * n_layer + 1 fragments per device.
     static constexpr size_t max_dynamic_graphs = 256;
+    // whisper.cpp's encoder and cross-attention graphs are compiled for one audio context length, each with its own copy of the weights. Keep the models of four lengths.
+    static constexpr size_t max_graphs_reading_other = 8;
     size_t stateful_kv_size;
     // cache hits since the last compile, see GGML_OPENVINO_RELEASE_WEIGHTS in ov_graph_compute_dynamic()
     size_t hits_since_compile = 0;
@@ -381,6 +388,21 @@ struct ov_runtime_context {
         while (!lru_keys.empty() && decoder_cache.size() >= limit) {
             decoder_cache.erase(lru_keys.front());
             lru_keys.pop_front();
+        }
+        const auto reads_other = [](const graph_key & k) {
+            return k.reads_other_graph;
+        };
+        while (key.reads_other_graph &&
+               std::count_if(lru_keys.begin(), lru_keys.end(), reads_other) >= (ptrdiff_t) max_graphs_reading_other) {
+            const auto oldest = std::find_if(lru_keys.begin(), lru_keys.end(), reads_other);
+            const auto slot = decoder_cache.find(*oldest);
+            {
+                // the shared cache would keep the compiled model alive
+                std::lock_guard<std::mutex> lock(compiled_cache->mutex);
+                compiled_cache->graphs.erase(slot->second.ctx->shared_key);
+            }
+            decoder_cache.erase(slot);
+            lru_keys.erase(oldest);
         }
         auto ctx = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
         lru_keys.push_back(key);

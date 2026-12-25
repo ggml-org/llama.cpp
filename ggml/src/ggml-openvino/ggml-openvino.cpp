@@ -371,6 +371,7 @@ struct ggml_backend_openvino_buffer_context {
     struct kv_heads_copy {
         ov::Tensor tensor;
         void * data = nullptr;
+        size_t n_rows = 0;
         uint64_t n_writes = 0;
     };
 
@@ -2099,7 +2100,12 @@ ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * view, const ov::ele
     const size_t n_head = view->ne[2];
     const ov::Shape shape{1, n_head, rows, head_size};
 
+    // Another audio context length moves the rows of every layer, so the copies of the old layout are not read again.
+    if (!ctx->kv_heads.empty() && ctx->kv_heads.begin()->second.n_rows != rows) {
+        ctx->kv_heads.clear();
+    }
     auto & copy = ctx->kv_heads[(const char *) view->data - (const char *) ctx->data];
+    copy.n_rows = rows;
     const bool is_new = !copy.tensor || copy.tensor.get_element_type() != type || copy.tensor.get_shape() != shape;
     if (is_new) {
         if (ggml_openvino_is_gpu()) {
