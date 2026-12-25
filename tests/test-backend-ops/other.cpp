@@ -4107,6 +4107,14 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, n, 5, 4, 1, 1, false, false));
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, n, 5, 4, 2, 1, true, true, 3));
     }
+    // IQ4_NL rows of whole 32-value blocks that are not whole 256-value super-blocks, as Qwen4-Exp's 128-wide n-gram table
+    for (int n : {32, 128, 160}) {
+        for (bool v : {false, true}) {
+            for (bool vs0 : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ4_NL, n, 5, 4, 7, 1, v, vs0));
+            }
+        }
+    }
     // quantized rows shorter than one workgroup
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q8_0, 96, 70, 50, 1, 1, true));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_K, 512, 70, 50, 2, 1, false));
@@ -5052,6 +5060,7 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // embedding lookups: one token (decode) and one batch of 2048 tokens (prefill)
     for (int r : {16, 32768}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, 160, 2000000, r, 1, 1, false)); // Qwen4-Exp n-gram table, 16 rows per token
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ4_NL, 128, 2000000, r, 1, 1, false)); // the same lookup in a 128-wide IQ4_NL table
     }
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
