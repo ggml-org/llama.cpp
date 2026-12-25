@@ -2500,13 +2500,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
                                 device->subgroup_size_control &&
                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
-    // The int8 shader depends on the Mesa coopmat element order
-    const bool cm1_int_xe2 = device->architecture == INTEL_XE2 && device->driver_id == vk::DriverId::eIntelOpenSourceMESA &&
-                             device->coopmat_int_support && device->coopmat_int_n == 16 && device->coopmat_int_k == 32 &&
-                             device->coopmat_acc_f32_support && device->coopmat_m == device->coopmat_int_m && device->coopmat_n == 16 && device->coopmat_k == 16 &&
-                             device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16 &&
-                             device->properties.limits.maxComputeWorkGroupInvocations >= 1024 && device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
-                             device->max_workgroup_subgroups >= 64;
+    // Computed once in ggml_vk_get_device()
+    const bool cm1_int_xe2 = device->cm1_int_xe2;
     const uint32_t cm1_sg = cm1_use_wave32 ? 32 : cm1_int_xe2 ? 16 : device->subgroup_size;
     // wave32 magic bias: faster on RDNA3 with the AMD proprietary driver, slower with RADV and on RDNA4
     const uint32_t cm1_magic_bias = (cm1_sg != 32 && !cm1_int_xe2) ||
@@ -3550,7 +3545,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {l_warptile_mmq_cm1_int_k, l_mmq_cm1_wg_denoms_k, l_align},
         };
         if (cm1_int_xe2) {
-            // A 32 wide K cannot apply the two scales per block of these types
+            // A 32 wide K cannot apply the two scales per block of these types.
+            // Keep ggml_vk_cm1_int_xe2_type() in sync if this list changes.
             tc_mmq_cm1_int_k.clear();
         }
 
@@ -6518,6 +6514,14 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
         device->coopmat2_fp8_support = device->coopmat2_fp8_support && device->coopmat_support;
 #endif
+        // The int8 shader depends on the Mesa coopmat element order.
+        // Computed here so every consumer sees the same value.
+        device->cm1_int_xe2 = device->architecture == INTEL_XE2 && device->driver_id == vk::DriverId::eIntelOpenSourceMESA &&
+                              device->coopmat_int_support && device->coopmat_int_n == 16 && device->coopmat_int_k == 32 &&
+                              device->coopmat_acc_f32_support && device->coopmat_m == device->coopmat_int_m && device->coopmat_n == 16 && device->coopmat_k == 16 &&
+                              device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16 &&
+                              device->properties.limits.maxComputeWorkGroupInvocations >= 1024 && device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 &&
+                              device->max_workgroup_subgroups >= 64;
         device->name = GGML_VK_NAME + std::to_string(idx);
 
         device_create_info
@@ -11067,6 +11071,26 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 }
 
+// Types that get a mul_mmq_cm1 pipeline on Xe2 when the K scales can be applied in one pass.
+// Q3_K/Q6_K/NVFP4 are excluded: their tile set is cleared in ggml_vk_load_shaders().
+static bool ggml_vk_cm1_int_xe2_type(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids  = dst->src[2];
@@ -11077,9 +11101,14 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
         const int64_t n_tokens  = ids->ne[1];
         const int64_t n_per_tok = ids->ne[0];
         const int64_t n_experts = src0->ne[2];
-        // With coopmat2 off, NVIDIA crosses to the tiled path earlier than AMD/Intel does.
-        const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_NVIDIA ? 32 : 64;
-        use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= 2 * n_experts);
+        if (device->cm1_int_xe2 && ggml_vk_cm1_int_xe2_type(src0->type)) {
+            // The Xe2 int8 coopmat path beats the vector path above one row per expert.
+            use_vec_id |= (n_tokens <= 32) && (n_tokens * n_per_tok <= n_experts);
+        } else {
+            // With coopmat2 off, NVIDIA crosses to the tiled path earlier than AMD/Intel does.
+            const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_NVIDIA ? 32 : 64;
+            use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= 2 * n_experts);
+        }
     }
 
     return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));

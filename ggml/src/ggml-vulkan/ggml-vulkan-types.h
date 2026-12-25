@@ -919,6 +919,8 @@ struct vk_device_struct {
     uint32_t coopmat_int_m;
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
+    // Xe2 int8 coopmat (mul_mmq_cm1.comp) is usable with this driver
+    bool cm1_int_xe2 {};
     bool coopmat_fp8_support {};
     uint32_t coopmat_fp8_m {};
     uint32_t coopmat_fp8_n {};
