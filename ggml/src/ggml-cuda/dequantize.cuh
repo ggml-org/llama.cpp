@@ -127,6 +127,40 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.y *= d;
 }
 
+static __device__ __forceinline__ void dequantize_tq1_g(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_tq1_g * x = (const block_tq1_g *) vx + ib;
+
+    constexpr uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    constexpr float tq1_g_gain[4] = {0.62f, 0.86f, 1.12f, 1.48f};
+
+    // trit at chunk c, position k
+    auto chunk_t = [&](int c, int k) -> int {
+        uint8_t q;
+        if (c < 10) {
+            q = x->qs[16*(c & 1) + k] * pow3[c >> 1];
+        } else if (c < 15) {
+            q = x->qs[32 + k] * pow3[c - 10];
+        } else {
+            q = x->qh[k & 3] * pow3[k >> 2];
+        }
+        return (int) ((((uint16_t) q) * 3) >> 8) - 1;
+    };
+
+    // first half: chunk c0 = iqs/16, scale s[0]; second half: chunk c0+8, scale s[1]
+    const int c0 = iqs >> 4;
+    const int k  = iqs & 15;
+    const int c1 = c0 + 8;
+
+    const float sc0 = exp2f(((float) x->s[0] - 128.0f) / 24.0f);
+    const float sc1 = exp2f(((float) x->s[1] - 128.0f) / 24.0f);
+
+    const float a0 = tq1_g_gain[(x->g[c0 >> 2] >> (2*(c0 & 3))) & 3] * sc0;
+    const float a1 = tq1_g_gain[(x->g[c1 >> 2] >> (2*(c1 & 3))) & 3] * sc1;
+
+    v.x = (float) chunk_t(c0, k) * a0;
+    v.y = (float) chunk_t(c1, k) * a1;
+}
+
 //================================== k-quants
 
 // Each call dequantizes one super-block of QK_K values into y using the

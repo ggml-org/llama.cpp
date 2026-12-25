@@ -237,3 +237,11 @@ struct block_fp4_mmq {
 static_assert(sizeof(block_q8_1_mmq) == QK8_1_MMQ + 4*sizeof(half2), "Unexpected block_q8_1_mmq size");
 static_assert(sizeof(block_q8_1_mmq) == 4*sizeof(block_q8_1),      "Unexpected block_q8_1_mmq size");
 static_assert(sizeof(block_fp4_mmq)  == sizeof(block_q8_1_mmq),    "Unexpected block_fp4_mmq size");
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_G> {
+    static constexpr int qk = QK_TQ1_G;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_TQ1_G / QK8_1; // 8 q8_1 sub-blocks per weight block
+    static constexpr int bs = sizeof(block_tq1_g);
+};
