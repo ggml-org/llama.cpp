@@ -9922,6 +9922,55 @@ static void test_tool_choice_prompt_hints() {
     assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
 }
 
+static void test_tool_choice_allowed_grammar() {
+    LOG_DBG("%s\n", __func__);
+
+    common_chat_msg message;
+    message.role    = "user";
+    message.content = "Look it up.";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message };
+    inputs.tools    = {
+        { "allowed_tool",  "An allowed tool", R"({"type":"object","properties":{}})" },
+        { "excluded_tool", "Another tool",    R"({"type":"object","properties":{}})" },
+    };
+    const json named_tool = {{"type", "function"}, {"function", {{"name", "allowed_tool"}}}};
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(named_tool, inputs.tools);
+
+    for (const char * path : {
+            "models/templates/Cohere2MoE.jinja",
+            "models/templates/GigaChat3-10B-A1.8B.jinja",
+            "models/templates/IFM-K2-Horizon.jinja",
+            "models/templates/Kimi-K2-Instruct.jinja",
+            "models/templates/Kimi-K3.jinja",
+            "models/templates/LFM2.5-Instruct.jinja",
+            "models/templates/MiniMax-M3.jinja",
+            "models/templates/OVHaiLLM-Olala-v1.0-mini.jinja",
+            "models/templates/Qwen3-Coder.jinja",
+            "models/templates/Qwen3.5-4B.jinja",
+            "models/templates/deepseek-ai-DeepSeek-V3.2.jinja",
+            "models/templates/google-gemma-4-31B-it.jinja",
+            "models/templates/inclusionai-ling-3.0-flash.jinja",
+            "models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja",
+            "models/templates/meetkai-functionary-medium-v3.2.jinja",
+            "models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja",
+            "models/templates/muse-glimmer.jinja",
+            "models/templates/openai-gpt-oss-120b.jinja",
+            "models/templates/openbmb-MiniCPM5-1B.jinja",
+            "models/templates/swiss-ai-Apertus-v1.5.jinja",
+            "models/templates/thinkingmachines-Inkling.jinja",
+        }) {
+        LOG_DBG("%s\n", path);
+        auto tmpls  = read_templates(path);
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(true,  params.grammar.find("allowed_tool")  != std::string::npos);
+        assert_equals(false, params.grammar.find("excluded_tool") != std::string::npos);
+        // LFM2 also accepts calls to undeclared names, unless the choice is restricted
+        assert_equals(false, params.grammar.find("tool-undeclared") != std::string::npos);
+    }
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -10404,6 +10453,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_prompt_parts();
         test_tool_choice_prompt_hints();
+        test_tool_choice_allowed_grammar();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();

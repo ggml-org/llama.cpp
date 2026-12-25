@@ -167,6 +167,7 @@ class common_chat_peg_builder : public common_peg_parser_builder {
     // Used by LFM2 and similar templates
     // allow_undeclared: also accept calls to names not in tools (any identifier, any arguments)
     common_peg_parser python_style_tool_calls(const common_json & tools,
+                                              const common_chat_tool_choice & tool_choice,
                                               bool                           parallel_tool_calls,
                                               bool                           allow_json_literals,
                                               bool                           allow_undeclared = false);

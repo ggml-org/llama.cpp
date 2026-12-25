@@ -112,7 +112,7 @@ common_chat_params muse_dialect::init(
             auto string_value = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
 
             auto tool_choice = p.choice();
-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+            foreach_function(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
                 const auto &      function = tool.at("function");
                 const std::string name     = function.at("name");
 

@@ -139,7 +139,7 @@ common_chat_params apertus_1_5_dialect::init(
         }
 
         auto tool_choice = p.choice();
-        foreach_function(inputs.tools, [&](size_t, const json & tool) {
+        foreach_function(inputs.tools, inputs.tool_choice, [&](size_t, const json & tool) {
             const auto & function = tool.at("function");
             const auto name = function.at("name").get<std::string>();
             // Do not emit a prefix name before the complete JSON key arrives.

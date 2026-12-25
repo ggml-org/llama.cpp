@@ -561,6 +561,7 @@ common_peg_parser common_chat_peg_builder::python_or_json_value() {
 // Used only by LFM2 for now, so we don't merge it into autoparser
 common_peg_parser common_chat_peg_builder::python_style_tool_calls(
     const ordered_json & tools,
+    const common_chat_tool_choice & tool_choice,
     bool                 parallel_tool_calls,
     bool                 allow_json_literals,
     bool                 allow_undeclared) {
@@ -573,6 +574,9 @@ common_peg_parser common_chat_peg_builder::python_style_tool_calls(
     for (size_t i = 0; i < tools.size(); i++) {
         const auto & tool_def = tools[i];
         if (!tool_def.contains("function")) {
+            continue;
+        }
+        if (!tool_choice.allows(tool_def.at("function").at("name").get<std::string>())) {
             continue;
         }
         const auto &   function = tool_def.at("function");
