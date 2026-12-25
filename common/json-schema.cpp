@@ -237,9 +237,14 @@ class common_chat_schema_builder {
     }
 
     int depth_ = 0;
+    int node_count_ = 0;
 
     common_chat_schema_ptr build_node(const common_json & schema, const std::string & path) {
         depth_guard guard(depth_);
+        // a "type" array copies the whole schema per entry, so nesting can grow as 2^depth; cap the total
+        if (++node_count_ > COMMON_SCHEMA_MAX_NODES) {
+            throw std::invalid_argument("JSON schema expands to more than " + std::to_string(COMMON_SCHEMA_MAX_NODES) + " nodes");
+        }
         return build_node_impl(schema, path);
     }
 
