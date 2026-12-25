@@ -4976,10 +4976,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // not with llvmpipe: it reads through an address that all the invocations share also where none of them is active,
     // as in the pass after the last one of a loop, and the address is then not a valid one
     if (device->shader_int64 && device->buffer_device_address && device->driver_id != vk::DriverId::eMesaLlvmpipe) {
-        ggml_vk_create_pipeline(device, device->pipeline_cache_assign,   "cache_assign",   cache_assign_len,   cache_assign_data,   "main", 1, sizeof(vk_op_cache_assign_push_constants), {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_cache_book,     "cache_book",     cache_book_len,     cache_book_data,     "main", 1, sizeof(vk_op_cache_book_push_constants),   {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_v4,  "cache_fill_v4",  cache_fill_v4_len,  cache_fill_v4_data,  "main", 1, sizeof(vk_op_cache_fill_push_constants),   {1, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_u32, "cache_fill_u32", cache_fill_u32_len, cache_fill_u32_data, "main", 1, sizeof(vk_op_cache_fill_push_constants),   {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_assign,   "cache_assign",   cache_assign_len,   cache_assign_data,   "main", 1, sizeof(vk_op_cache_lru_push_constants),  {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_book,     "cache_book",     cache_book_len,     cache_book_data,     "main", 1, sizeof(vk_op_cache_lru_push_constants),  {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_v4,  "cache_fill_v4",  cache_fill_v4_len,  cache_fill_v4_data,  "main", 1, sizeof(vk_op_cache_fill_push_constants), {1, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cache_fill_u32, "cache_fill_u32", cache_fill_u32_len, cache_fill_u32_data, "main", 1, sizeof(vk_op_cache_fill_push_constants), {1, 1, 1}, {}, 1);
     }
 
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
@@ -16550,9 +16550,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         const bool is_cache_fill = ggml_vk_internal_op_is_cache_fill(node);
 
         // The other internal ops of the cache update tensors of its state that are sources, in place.
-        const std::vector<const ggml_tensor *> internal_writes = ggml_vk_internal_op_writes(node);
-        for (const ggml_tensor * t : internal_writes) {
-            need_sync = need_sync || ggml_vk_overlaps_unsynced(t, ctx->unsynced_nodes_read) || ggml_vk_overlaps_unsynced(t, ctx->unsynced_nodes_written);
+        const uint32_t src_write_mask = ggml_vk_internal_op_src_write_mask(node);
+        for (uint32_t j = 0; j < GGML_MAX_SRC && !need_sync; ++j) {
+            need_sync = (src_write_mask & (1u << j)) &&
+                (ggml_vk_overlaps_unsynced(node->src[j], ctx->unsynced_nodes_read) || ggml_vk_overlaps_unsynced(node->src[j], ctx->unsynced_nodes_written));
         }
 
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
@@ -16575,14 +16576,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     need_sync = true;
                     break;
                 }
-                if (!is_cache_fill && !ctx->unsynced_cache_fills.empty()) {
-                    for (const ggml_tensor * src = cur_node->src[j]; src != nullptr && !need_sync;
-                            src = (src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE || src->op == GGML_OP_PERMUTE || src->op == GGML_OP_TRANSPOSE) ? src->src[0] : nullptr) {
-                        need_sync = std::find(ctx->unsynced_cache_fills.begin(), ctx->unsynced_cache_fills.end(), src) != ctx->unsynced_cache_fills.end();
-                    }
-                    if (need_sync) {
-                        break;
-                    }
+                const auto & fills = ctx->unsynced_cache_fills;
+                if (!is_cache_fill && std::find(fills.begin(), fills.end(), ggml_vk_data_source(cur_node->src[j])) != fills.end()) {
+                    need_sync = true;
+                    break;
                 }
             }
         }
@@ -16603,8 +16600,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 ggml_vk_sync_buffers(ctx, compute_ctx);
             }
         }
-        for (const ggml_tensor * t : internal_writes) {
-            ctx->unsynced_nodes_written.push_back(t);
+        for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
+            if (src_write_mask & (1u << j)) {
+                ctx->unsynced_nodes_written.push_back(node->src[j]);
+            }
         }
         // Add all fused nodes to the unsynchronized lists.
         const bool expensive = ggml_vk_get_node_flops(node) > 0;
@@ -17051,8 +17050,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_CUSTOM:
         if (ggml_vk_is_top_k_rows(node)) {
             ggml_vk_top_k_rows(ctx, compute_ctx, node);
-        } else if (!ggml_vk_op_internal(ctx, compute_ctx, node)) {
-            return false;
+        } else {
+            ggml_vk_op_internal(ctx, compute_ctx, node);
         }
 
         break;
@@ -20257,19 +20256,15 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     const vk_device& device = ggml_vk_get_device(ctx->device);
 
-    // the internal ops read their tensors through buffer device addresses, the limits of a binding do not apply
-    if (op->op == GGML_OP_CUSTOM && !ggml_vk_is_top_k_rows(op)) {
-        return ggml_vk_internal_op_supported(device, op);
-    }
-
-    const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&
+    const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D ||
+                           (op->op == GGML_OP_CUSTOM && !ggml_vk_is_top_k_rows(op))) &&
                           device->shader_int64 && device->buffer_device_address;
 
     auto const & tensor_size_supported = [&](size_t tensor_size) {
         if (tensor_size > device->max_buffer_size) {
             return false;
         }
-        // For im2col shaders using BDA, maxStorageBufferRange limit doesn't apply.
+        // For im2col and internal op shaders using BDA, maxStorageBufferRange limit doesn't apply.
         // If shader64BitIndexing is enabled, maxStorageBufferRange limit doesn't apply.
         if (!uses_bda && !device->shader_64b_indexing) {
             if (tensor_size > device->properties.limits.maxStorageBufferRange) {
@@ -20887,9 +20882,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
-                // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
-                // list size.
-                if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
+                if (!ggml_vk_is_top_k_rows(op)) {
+                    return ggml_vk_internal_op_supported(device, op);
+                }
+                // The builder of ggml_internal_top_k_rows checks the types, n_group and the grouped list size.
+                if (device->pipeline_top_k_rows[0] == nullptr) {
                     return false;
                 }
                 const ggml_tensor * top_k = op->src[0];
@@ -21618,7 +21615,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
             " (" << node->src[0]->ne[0] << "," << node->src[0]->ne[1] << "," << node->src[0]->ne[2] << "," << node->src[0]->ne[3] << ")";
         return name.str();
     }
-    return fusion_str + ggml_op_name(node->op);
+    return fusion_str + (node->op == GGML_OP_CUSTOM ? ggml_op_desc(node) : ggml_op_name(node->op));
 }
 
 ggml_backend_vk_buffer_context::~ggml_backend_vk_buffer_context() {

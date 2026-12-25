@@ -164,7 +164,7 @@ struct moe_cache_lru {
     }
 
     // an unused key gets 1 because crf[key] is 0 prior to first use
-    // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
+    // a separate multiply and add may or may not be contracted, some devices still round fma twice
     void use(int32_t il, int32_t key) {
         crf[key]      = std::fma(crf[key], decay(clock[il] - last_use[key]), 1.0f);
         last_use[key] = clock[il];

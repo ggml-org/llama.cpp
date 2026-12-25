@@ -1405,8 +1405,8 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
     };
 }
 
-// see cache_assign.comp, cache_fill.comp and cache_book.comp, the addresses are buffer device addresses
-struct vk_op_cache_assign_push_constants {
+// see cache_lru.glsl and cache_fill.comp, the addresses are buffer device addresses
+struct vk_op_cache_lru_push_constants {
     uint64_t ids;
     uint64_t dst;
     uint64_t map;
@@ -1418,24 +1418,11 @@ struct vk_op_cache_assign_push_constants {
     int32_t  layer;
     int32_t  n_slots;
     int32_t  n_expert;
+    int32_t  n_layer;
     int32_t  n_class;
     int32_t  n_decay;
     int32_t  n_ids;
     int32_t  n_tokens;
-};
-
-struct vk_op_cache_book_push_constants {
-    uint64_t lru;
-    uint64_t crf;
-    uint64_t last_use;
-    uint64_t clock;
-    uint64_t decay;
-    int32_t  layer;
-    int32_t  n_slots;
-    int32_t  n_expert;
-    int32_t  n_layer;
-    int32_t  n_class;
-    int32_t  n_decay;
 };
 
 struct vk_op_cache_fill_push_constants {

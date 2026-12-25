@@ -1400,8 +1400,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
     }
 }
 
-// The node that computes a tensor's data: the tensor itself, or for a view, the node it views.
-static const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t) {
+const ggml_tensor * ggml_vk_data_source(const ggml_tensor * t) {
     while (ggml_op_is_empty(t->op) && t->src[0]) {
         t = t->src[0];
     }

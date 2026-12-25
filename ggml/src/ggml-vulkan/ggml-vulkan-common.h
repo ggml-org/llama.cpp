@@ -250,10 +250,9 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
 
 // internal ops, see ggml_internal_op_id
 bool ggml_vk_internal_op_supported(const vk_device & device, const ggml_tensor * op);
-// false if the op is not one of the backend
-bool ggml_vk_op_internal(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst);
-// the sources that the op updates in place
-std::vector<const ggml_tensor *> ggml_vk_internal_op_writes(const ggml_tensor * node);
+void ggml_vk_op_internal(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst);
+// bit i is set if the op updates source i in place, not for the rows of ggml_internal_cache_fill
+uint32_t ggml_vk_internal_op_src_write_mask(const ggml_tensor * node);
 bool ggml_vk_internal_op_is_cache_fill(const ggml_tensor * node);
 
 // graph
