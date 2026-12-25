@@ -22,15 +22,8 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #error unimplemented
 #endif
 
-// Hoisting pays off when the per-block unpack is expensive (K-quants and
-// i-quants). For the legacy 4/8-bit types and Q2_K the unpack is already cheap
-// and the indexed a_tile array can spill or schedule worse on some drivers, so
-// keep those on the base per-column path.
-#if defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_Q2_K)
-#define MMVQ_USE_HOIST 0
-#else
-#define MMVQ_USE_HOIST 1
-#endif
+// 128-bit view of B, so threads that read 16 or 32 values of a q8_1 block use vector loads.
+layout (binding = 1) readonly buffer BP128 {block_q8_1_x4_packed128 data_b_p128[];};
 
 uint a_offset, b_offset, d_offset;
 
@@ -39,13 +32,7 @@ vec2 cache_b_ds;
 
 #include "mul_mat_vecq_funcs.glsl"
 
-#if defined(DATA_A_NVFP4)
-// The integer path unpacks NVFP4 to int8 with bit operations, so skip filling the float lookup tables.
-#undef NEEDS_INIT_IQ_SHMEM
-#endif
-
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
-#if MMVQ_USE_HOIST
     // Load and unpack the weight block once per row, then reuse it for all columns.
     a_tile a_tiles[NUM_ROWS];
     uint ibi = first_row*p.ncols;
@@ -54,8 +41,10 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         ibi += p.ncols;
         a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
     }
-#endif
 
+    // Load B for all columns before using any of it, so the column loads are in flight together.
+    int32_t b_qs[NUM_COLS][K_PER_ITER / 4];
+    vec2 b_ds[NUM_COLS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         // Preload data_b block
         const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
@@ -71,37 +60,25 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if K_PER_ITER == 8
         cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 2];
         cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 2 + 1];
-#elif K_PER_ITER == 16
-        cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4    ];
-        cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 1];
-        cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 2];
-        cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx * 4 + 3];
-#elif K_PER_ITER == 32
-        cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8    ];
-        cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 1];
-        cache_b_qs[2] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 2];
-        cache_b_qs[3] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 3];
-        cache_b_qs[4] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 4];
-        cache_b_qs[5] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 5];
-        cache_b_qs[6] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 6];
-        cache_b_qs[7] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 7];
 #else
-#error unimplemented
+        [[unroll]] for (uint v = 0; v < K_PER_ITER / 16; ++v) {
+            const ivec4 words = data_b_p128[b_block_idx_outer].qs[b_block_idx_inner * 2 + b_qs_idx + v];
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                cache_b_qs[v * 4 + i] = words[i];
+            }
+        }
 #endif
 #endif
+        b_qs[j] = cache_b_qs;
+        b_ds[j] = cache_b_ds;
+    }
 
-#if MMVQ_USE_HOIST
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        cache_b_qs = b_qs[j];
+        cache_b_ds = b_ds[j];
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             temp[j][n] += dot_a_tile(a_tiles[n]);
         }
-#else
-        uint ibi = first_row*p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
-            ibi += p.ncols;
-            temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
-        }
-#endif
     }
 }
 
@@ -122,9 +99,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint col_stride = K_PER_ITER * BLOCK_SIZE;
     uint num_iters = p.ncols / col_stride;
-    if (num_iters * col_stride + K_PER_ITER * tid < p.ncols) {
-        num_iters++;
-    }
+    // Threads can have one more iteration when p.ncols is not a multiple of col_stride. It comes after the loop, so that all threads
+    // run the loop equally often. Otherwise the NVIDIA compiler computes the addresses of the loads less efficiently.
+    const bool partial_iter = num_iters * col_stride + K_PER_ITER * tid < p.ncols;
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
@@ -149,6 +126,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     if (num_iters > 0) {
         iter(temp, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+    }
+
+    if (partial_iter) {
+        iter(temp, first_row, num_rows, col, b_qs_idx);
     }
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
@@ -168,13 +150,11 @@ void main() {
         if (first_row >= p.stride_d) {
             return;
         }
-#if MMVQ_USE_HOIST
         // Pass the known tail size to allow unrolling.
         if (NUM_ROWS == 2u) {
             compute_outputs(first_row, 1u);
             return;
         }
-#endif
         compute_outputs(first_row, p.stride_d - first_row);
     }
 }
