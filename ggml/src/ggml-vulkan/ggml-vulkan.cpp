@@ -11113,10 +11113,15 @@ static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tens
         const int64_t n_experts = src0->ne[2];
         // With coopmat2 off, NVIDIA crosses to the tiled path earlier than AMD/Intel does.
         const int64_t max_tokens = device->vendor_id == VK_VENDOR_ID_NVIDIA ? 32 : 64;
-        use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= 2 * n_experts);
+        // Coopmat matmul wins at a lower density for F16 on Xe2 and RDNA4, and for BF16 on Xe2.
+        const bool low_density = device->coopmat_support &&
+            ((device->architecture == vk_device_architecture::INTEL_XE2 && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)) ||
+             (device->architecture == vk_device_architecture::AMD_RDNA4 && src0->type == GGML_TYPE_F16));
+        const int64_t max_density = low_density ? 1 : 2;
+        use_vec_id |= (n_tokens <= max_tokens) && (n_tokens * n_per_tok <= max_density * n_experts);
     }
 
-    return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    return use_vec_id && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
 bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
