@@ -48,6 +48,114 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
         (const float *) x->data, (const float *) y->data, (float *) dst->data, a, n);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// One warp per set. Each lane holds a tag and a physical slot, most recent first.
+// Move each selection to the front. The first 'used' slots must survive until the gather.
+static __global__ void kv_cache_plan(const int * rows, const int64_t * epoch, int4 * tags, int * plan, int n, int n_kv) {
+    const int lane = threadIdx.x;
+    const int base = blockIdx.x*warpSize;
+    const int4 old = tags[base + lane];
+    const int lo = int(*epoch);
+    const int hi = int(*epoch >> 32);
+    const bool valid = old.z == lo && old.w == hi;
+    int cell = valid ? old.x : -1;
+    int slot = valid ? (old.y & (warpSize - 1)) : lane;
+    int used = 0;
+
+    for (int i = 0; i < n; i += warpSize) {
+        const int row = i + lane < n ? rows[i + lane] : -1;
+        unsigned pending = __ballot_sync(0xffffffff, row >= 0 && row < n_kv && (row & (gridDim.x - 1)) == blockIdx.x);
+        while (pending) {
+            const int j = __ffs(pending) - 1;
+            pending &= pending - 1;
+            const int id = __shfl_sync(0xffffffff, row, j);
+            const unsigned hits = __ballot_sync(0xffffffff, cell == id);
+            const int way = hits ? __ffs(hits) - 1 : warpSize - 1;
+            if (way < used) {
+                // Duplicate or a full set. Read from the source without replacing a live slot.
+                if (lane == 0) {
+                    plan[i + j] = 0;
+                }
+                continue;
+            }
+
+            const int target = __shfl_sync(0xffffffff, slot, way);
+            if (lane == 0) {
+                // Positive for a hit, negative for a fill.
+                plan[i + j] = (hits ? 1 : -1)*(base + target + 1);
+            }
+            const int prev_cell = __shfl_up_sync(0xffffffff, cell, 1);
+            const int prev_slot = __shfl_up_sync(0xffffffff, slot, 1);
+            if (lane <= way) {
+                cell = lane == 0 ? id     : prev_cell;
+                slot = lane == 0 ? target : prev_slot;
+            }
+            ++used;
+        }
+    }
+    tags[base + lane] = make_int4(cell, slot, lo, hi);
+}
+
+// Copy both K and V in selection order. Only misses read mapped host memory.
+static __global__ void kv_cache_gather(const int4 * k, const int4 * v, const int * rows, const int * plan,
+                                      int4 * cache, int4 * dst, int width, int n_kv) {
+    const int i = blockIdx.x;
+    const int row = rows[i];
+    const bool valid = row >= 0 && row < n_kv;
+    const int entry = valid ? plan[i] : 0;
+    const int64_t slot = abs(entry) - 1;
+    for (int j = threadIdx.x; j < 2*width; j += blockDim.x) {
+        const int col = j % width;
+        int4 val = make_int4(0, 0, 0, 0);
+        if (entry > 0) {
+            val = cache[slot*2*width + j];
+        } else if (valid) {
+            val = (j < width ? k : v)[int64_t(row)*width + col];
+            if (entry < 0) {
+                cache[slot*2*width + j] = val;
+            }
+        }
+        dst[(int64_t(i) + (j < width ? 0 : gridDim.x))*width + col] = val;
+    }
+}
+
+static bool ggml_cuda_kv_cache_gather_supported(const ggml_tensor * op) {
+    const ggml_tensor * k     = op->src[0];
+    const ggml_tensor * v     = op->src[1];
+    const ggml_tensor * rows  = op->src[2];
+    const ggml_tensor * cache = op->src[3];
+    const ggml_tensor * tags  = op->src[4];
+    const ggml_tensor * epoch = op->src[5];
+    return k && v && rows && cache && tags && epoch &&
+        k->type == v->type && k->type == op->type && k->type == cache->type &&
+        ggml_are_same_shape(k, v) && k->ne[3] == 1 && k->ne[2] <= INT_MAX &&
+        k->ne[0] == op->ne[0] && k->ne[1] == op->ne[1] && op->ne[3] == 2 &&
+        k->nb[2] % sizeof(int4) == 0 && k->nb[2] <= INT_MAX &&
+        ggml_is_contiguous(k) && ggml_is_contiguous(v) && ggml_is_contiguous(op) &&
+        rows->type == GGML_TYPE_I32 && ggml_is_vector(rows) && ggml_is_contiguous(rows) &&
+        rows->ne[0] == op->ne[2] && rows->ne[0] <= 8192 &&
+        epoch->type == GGML_TYPE_I64 && ggml_is_scalar(epoch) &&
+        tags->type == GGML_TYPE_I32 && ggml_is_matrix(tags) && ggml_is_contiguous(tags) &&
+        tags->ne[0] == 4 && (tags->ne[1] == 4096 || tags->ne[1] == 8192) &&
+        ggml_is_contiguous(cache) && cache->ne[0] == k->ne[0] && cache->ne[1] == k->ne[1] &&
+        cache->ne[2] == 2 && cache->ne[3] == tags->ne[1];
+}
+
+static void ggml_cuda_kv_cache_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_kv_cache_gather_supported(dst));
+    const int n = dst->ne[2];
+    const int n_kv = dst->src[0]->ne[2];
+    const int warp = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int * rows = (const int *) dst->src[2]->data;
+    ggml_cuda_pool_alloc<int> plan(ctx.pool(), n);
+    kv_cache_plan<<<dst->src[4]->ne[1]/warp, warp, 0, ctx.stream()>>>(
+        rows, (const int64_t *) dst->src[5]->data, (int4 *) dst->src[4]->data, plan.get(), n, n_kv);
+    kv_cache_gather<<<n, 128, 0, ctx.stream()>>>(
+        (const int4 *) dst->src[0]->data, (const int4 *) dst->src[1]->data, rows, plan.get(),
+        (int4 *) dst->src[3]->data, (int4 *) dst->data, dst->nb[2]/sizeof(int4), n_kv);
+}
+#endif
+
 // the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
 // its state is in tensors that the ops update in place:
 //   map      I32 [n_expert, n_layer]: slot of each expert, -1 if not cached
@@ -1098,6 +1206,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    { "ggml_internal_kv_gather",    ggml_cuda_kv_cache_gather_supported,      ggml_cuda_kv_cache_gather       },
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },

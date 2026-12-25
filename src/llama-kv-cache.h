@@ -21,6 +21,11 @@ struct llama_context;
 
 class llama_kv_cache : public llama_memory_i {
 public:
+    struct row_cache {
+        ggml_tensor * data;
+        ggml_tensor * tags;
+    };
+
     struct stream_copy_info {
         bool empty() const {
             assert(ssrc.size() == sdst.size());
@@ -293,6 +298,12 @@ private:
     const llama_model & model;
     const llama_hparams & hparams;
 
+    friend class llama_kv_cache_context;
+
+    std::unordered_map<int32_t, row_cache> row_caches;
+    uint64_t row_epoch = 1;
+    uint32_t row_end   = 0;
+
     struct kv_layer {
         // layer index in the model
         // note: can be different from the layer index in the KV cache
@@ -458,6 +469,9 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    const llama_kv_cache::row_cache * get_row_cache(int32_t il) const;
+    uint64_t get_row_epoch() const { return kv->row_epoch; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;

@@ -1145,6 +1145,63 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+struct test_kv_gather : public test_case {
+    const ggml_type type;
+    const int slots;
+
+    test_kv_gather(ggml_type type, int slots) : type(type), slots(slots) {}
+
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+    std::string op_desc(ggml_tensor *) override { return "KV_GATHER"; }
+    std::string vars() override { return VARS_TO_STR2(type, slots); }
+    double max_nmse_err() override { return 0; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * k     = ggml_new_tensor_3d(ctx, type, 256, 2, 9216);
+        auto * v     = ggml_new_tensor_3d(ctx, type, 256, 2, 9216);
+        auto * rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2304);
+        auto * cache = ggml_new_tensor_4d(ctx, type, 256, 2, 2, slots);
+        auto * tags  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, slots);
+        auto * epoch = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        ggml_set_name(rows, "rows");
+        ggml_set_name(tags, "tags");
+        ggml_set_name(epoch, "epoch");
+        auto * reset = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        ggml_set_name(reset, "reset");
+
+        auto gather = [&](ggml_tensor * keys, ggml_tensor * values, ggml_tensor * gen) {
+            ggml_tensor * args[] = { keys, values, rows, cache, tags, gen };
+            return ggml_custom_4d(ctx, type, 256, 2, 2304, 2, args, 6, nullptr, GGML_N_TASKS_MAX,
+                    const_cast<char *>("ggml_internal_kv_gather"));
+        };
+        // Repeat with a warm cache, then change the source and invalidate all slots.
+        auto * cold = gather(k, v, epoch);
+        auto * warm = gather(k, v, epoch);
+        return ggml_concat(ctx, ggml_concat(ctx, cold, warm, 3), gather(v, k, reset), 3);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "rows") == 0) {
+                std::vector<int32_t> rows(2304, -1);
+                // Overflow one set, then exercise duplicates and padding.
+                for (int i = 0; i < 2048; ++i) {
+                    rows[i] = i < 36 ? i*256 : i;
+                }
+                rows[2048] = 9216;
+                ggml_backend_tensor_set(t, rows.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "tags") == 0) {
+                ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_I64) {
+                const int64_t epoch = strcmp(t->name, "reset") == 0 ? 2 : 1;
+                ggml_backend_tensor_set(t, &epoch, 0, sizeof(epoch));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -1278,6 +1335,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
+
+    test_cases.emplace_back(new test_kv_gather(GGML_TYPE_F16, 4096));
+    test_cases.emplace_back(new test_kv_gather(GGML_TYPE_Q8_0, 8192));
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_top_k_rows(type));

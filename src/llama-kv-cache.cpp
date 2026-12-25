@@ -474,6 +474,25 @@ llama_kv_cache::llama_kv_cache(
 #endif
     }
 
+    // Optional device copies of selected QSA rows. Use the same allocation path for --fit.
+    const char * env_rows = getenv("LLAMA_KV_OFFLOAD_ROWS");
+    if (file_dev && model.arch == LLM_ARCH_QWEN4EXP && n_stream == 1 && !v_trans && type_k == type_v && env_rows) {
+        const int slots = strcmp(env_rows, "8192") == 0 ? 8192 : strcmp(env_rows, "4096") == 0 ? 4096 : 0;
+        for (const auto & layer : layers) {
+            if (!slots || !layer_in_file(layer.il) || !tensor_in_pinned_file(layer.k) || model.dev_layer(layer.il) != file_dev ||
+                    !layer.v || layer.k->ne[0] != layer.v->ne[0] || layer.k->nb[1] % 16 != 0) {
+                continue;
+            }
+            auto * ctx = ctx_for_buft(ggml_backend_dev_buffer_type(file_dev));
+            auto * data = ggml_new_tensor_4d(ctx, type_k, hparams.n_embd_head_k(layer.il), hparams.n_head_kv(layer.il), 2, slots);
+            auto * tags = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, slots);
+            row_caches.emplace(layer.il, row_cache{data, tags});
+        }
+        if (!row_caches.empty()) {
+            LLAMA_LOG_INFO("%s: caching %d pinned K/V rows per layer on %s (%zu layers)\n", __func__, slots, ggml_backend_dev_name(file_dev), row_caches.size());
+        }
+    }
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
@@ -625,6 +644,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    ++row_epoch;
+    row_end = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -1125,6 +1146,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (do_shift) {
+        ++row_epoch;
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
         }
@@ -2762,6 +2784,9 @@ const slot_info_vec_t *   sinfos_in) {
         throw std::runtime_error("n_stream mismatch");
     }
 
+    ++row_epoch;
+    row_end = get_size();
+
     // a whole-context restore replaces every stream, so the cache is emptied once here
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
@@ -3446,6 +3471,11 @@ bool llama_kv_cache_context::next() {
     return true;
 }
 
+const llama_kv_cache::row_cache * llama_kv_cache_context::get_row_cache(int32_t il) const {
+    const auto it = kv->row_caches.find(il);
+    return it != kv->row_caches.end() ? &it->second : nullptr;
+}
+
 bool llama_kv_cache_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 
@@ -3457,6 +3487,18 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+
+    // On cell reuse, invalidate the tags in graph order after any queued gathers.
+    if (!kv->row_caches.empty()) {
+        for (uint32_t cell : sinfos[i_cur].idxs[0]) {
+            if (cell < kv->row_end) {
+                ++kv->row_epoch;
+                break;
+            }
+        }
+        kv->row_end = kv->v_cells[0].used_max_p1();
+    }
+
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 

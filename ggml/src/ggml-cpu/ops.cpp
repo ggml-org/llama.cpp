@@ -12458,6 +12458,26 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// Reference for the cached CUDA gather. The cache only affects where the bytes come from.
+static void ggml_compute_forward_kv_gather(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[2];
+    GGML_ASSERT(rows->type == GGML_TYPE_I32 && ggml_is_vector(rows) && ggml_is_contiguous(rows));
+    GGML_ASSERT(dst->ne[3] == 2 && dst->ne[2] == rows->ne[0] && ggml_is_contiguous(dst));
+    for (int j = 0; j < 2; ++j) {
+        const ggml_tensor * src = dst->src[j];
+        GGML_ASSERT(src->type == dst->type && src->nb[2] == dst->nb[2] && ggml_is_contiguous(src));
+        for (int64_t i = params->ith; i < dst->ne[2]; i += params->nth) {
+            const int32_t row = ((const int32_t *) rows->data)[i];
+            char * out = (char *) dst->data + j*dst->nb[3] + i*dst->nb[2];
+            if (row >= 0 && row < src->ne[2]) {
+                memcpy(out, (const char *) src->data + row*src->nb[2], dst->nb[2]);
+            } else {
+                memset(out, 0, dst->nb[2]);
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12466,6 +12486,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_kv_gather",  ggml_compute_forward_kv_gather      },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
