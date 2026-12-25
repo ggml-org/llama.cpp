@@ -1598,6 +1598,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+    // the FFN writes the type of the streams: F32 once get_rows has cropped the BF16 residual
+    qwen4exp_compute_type ct(ctx0, cur->type);
+
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL,
