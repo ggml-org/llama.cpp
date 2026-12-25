@@ -1099,27 +1099,24 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
-            const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+            const bool quantized   = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+            const bool vec_inplace = quantized || ((K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr);
 
             // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4, a quantized K/V needs a row converter
             const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
-                (!quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
+                (!vec_inplace || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
-            if (!quantized) {
+            if (!vec_inplace) {
                 if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
                         !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else if (!sparse_decode) {
-                if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
-                    if (Q->ne[1] <= 2) {
-                        return BEST_FATTN_KERNEL_VEC;
-                    }
-                } else {
-                    if (Q->ne[1] == 1) {
-                        return BEST_FATTN_KERNEL_VEC;
-                    }
+                // bf16/f8_e4m3 use vec only for n_q == 1; quantized K/V uses vec up to n_q == 2 on Ada+
+                if (Q->ne[1] <= (cc >= GGML_CUDA_CC_ADA_LOVELACE && quantized ? 2 : 1)) {
+                    return BEST_FATTN_KERNEL_VEC;
                 }
             }
             if (!gqa_opt_applies && Q->ne[1] == 1) {
