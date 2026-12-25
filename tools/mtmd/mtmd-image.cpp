@@ -1,4 +1,5 @@
 #include "mtmd-image.h"
+#include "mtmd-hw-apple.h"
 
 #include <algorithm>
 #include <cmath>
@@ -285,6 +286,18 @@ private:
             int target_width,
             int target_height,
             resize_algo algo) {
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (target_width != img.get_size().width || target_height != img.get_size().height) {
+            std::vector<uint8_t> hw_out((size_t) target_width * (size_t) target_height * 3);
+            if (mtmd_apple_hw_resize_rgb(img.get_ro_buf().data(), img.get_size().width, img.get_size().height,
+                                         hw_out.data(), target_width, target_height)) {
+                dst.set_size({target_width, target_height}, false);
+                dst.cpy_buf(hw_out);
+                return true;
+            }
+        }
+#endif
+
         // Fixed-point precision: 22 bits = 32 (int32_t) - 8 (uint8_t pixels) - 2 (headroom for accumulation)
         // This allows encoding fractional weights as integers: weight * 2^22
         const int PRECISION_BITS = 32 - 8 - 2;
