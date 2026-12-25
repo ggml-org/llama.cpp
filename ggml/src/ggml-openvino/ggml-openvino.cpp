@@ -1396,9 +1396,10 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
         }
     }
 
-    // whisper.cpp keeps the K and the V of all layers in two unnamed 1-D tensors that share one buffer (whisper_kv_cache_init), and its graphs read and write their rows on every call (see GgmlOvDecoder::find_flat_kv_rows). Put such a buffer in GPU host memory, so that the plugin binds the rows without a copy. The host still reads it as plain memory, so a buffer that only looks like one loses nothing.
-    if (!ctx->is_remote && !ctx->usm_host && ggml_openvino_is_gpu() && !is_stateful_enabled() &&
-        tensor->data == ctx->data && ctx->tensor_extras.empty() && tensor->name[0] == '\0' &&
+    // whisper.cpp keeps the K and the V of all layers in two unnamed 1-D tensors that share one buffer (whisper_kv_cache_init). In GPU host memory, the plugin binds their rows without a copy (see GgmlOvDecoder::find_flat_kv_rows).
+    // The host still reads it as plain memory, so a buffer that only looks like one loses nothing.
+    if (!ctx->is_remote && !ctx->usm_host && ggml_openvino_is_gpu() && !ggml_openvino_is_static() &&
+        !is_stateful_enabled() && tensor->data == ctx->data && ctx->tensor_extras.empty() && tensor->name[0] == '\0' &&
         tensor->view_src == nullptr && ggml_n_dims(tensor) == 1 &&
         (tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_F32) &&
         ctx->size == 2 * GGML_PAD(ggml_backend_buft_get_alloc_size(buffer->buft, tensor),
@@ -1644,11 +1645,13 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
             }
             return;
         }
-    } else if (is_full_tensor_set && buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+    } else if (buffer->usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                ggml_openvino_getenv_str("GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR")) {
-        // The buffer can be marked as weights after the upload, and only the upload knows the file that the data comes from.
+        // The buffer can be marked as weights after the upload (whisper.cpp), and only the upload knows where the data comes from.
         ctx->weight_fingerprints.erase(tensor->data);
-        if (ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) != nullptr) {
+        // Cache-only mode stops at a large weight outside a file mapping, and this can be other data.
+        if (is_full_tensor_set && (!ggml_openvino_model_cache_only() ||
+                                   ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) != nullptr)) {
             ctx->weight_fingerprints[tensor->data] = ggml_openvino_source_fingerprint(data, size, ctx->source_mappings);
         }
     }
@@ -2168,7 +2171,7 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
         if (!ctx->is_remote) {
             // GGML_OPENVINO_SELF_CONTAINED_MMAP wraps the GGUF mmap, so the weights are never uploaded
             // through set_tensor. Identify them from the same mapping set_tensor saw on the cold run.
-            // whisper.cpp marks the buffer as weights only after the upload, and does not map the file, so set_tensor did not identify them either. The data is as uploaded until the first conversion, which can repack it in place, so keep the value of the first call.
+            // set_tensor does not identify a weight that is uploaded in parts before the buffer is marked as weights either. The data is as uploaded until the first conversion, which can repack it in place, so keep the value of the first call.
             const uint64_t fp = ggml_openvino_source_fingerprint(tensor->data, ggml_nbytes(tensor), ctx->source_mappings);
             ctx->weight_fingerprints[tensor->data] = fp;
             return fp;

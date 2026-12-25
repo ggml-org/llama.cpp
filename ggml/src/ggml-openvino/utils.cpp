@@ -2764,7 +2764,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 }
                 output_tensor = scratch;
             } else if (ggml_openvino_buffer_is_usm_host(ggml_tensor) && !ggml_decoder->is_flat_kv_write(ggml_tensor)) {
-                // A tensor in GPU host memory that the graph does not write by rows (see GgmlOvDecoder::find_flat_kv_rows). The plugin fails when such an output is bound over memory that an input of the same call also uses, so the output goes to a tensor of its own and is copied back.
+                // A tensor in GPU host memory that the graph does not write by rows (see GgmlOvDecoder::find_flat_kv_rows). The plugin fails when such an output shares memory with an input of the same call, so it gets a tensor of its own and is copied back.
                 auto & scratch = ggml_decoder->runtime_output_scratch[ov_output_names[i]];
                 const auto type = GgmlOvDecoder::get_ov_type(ggml_tensor);
                 const auto shape = GgmlOvDecoder::get_shape(ggml_tensor);

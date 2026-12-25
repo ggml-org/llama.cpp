@@ -559,7 +559,7 @@ void GgmlOvDecoder::set_input_output() {
     find_flat_kv_rows();
 }
 
-// Finds the flat KV buffers of whisper.cpp that this graph can read and write by rows, instead of passing the whole buffer into and out of the model on each call (see "Whisper KV cache" in dev_doc/README.md). A buffer that the graph touches in any other way keeps the whole-buffer translation.
+// Finds the flat KV buffers of whisper.cpp that this graph can read and write by rows (see "Whisper KV cache" in dev_doc/README.md). A buffer that the graph touches in any other way keeps the whole-buffer translation.
 // The rows are named by node index, because the tensor names of the first graph after the buffer is allocated differ from the later ones.
 void GgmlOvDecoder::find_flat_kv_rows() {
     m_flat_kv_bufs.clear();
@@ -616,7 +616,8 @@ void GgmlOvDecoder::find_flat_kv_rows() {
         return;
     }
 
-    // The read views that get the rows of a write: those it lands in before their attention, unless a later write before that attention covers the same rows (whisper's encoder keeps one layer of rows, which every layer writes again and then reads). Not ok if a view would still stand for rows that an output of the model changes: the write lands in it only partly, or after its attention with no earlier write over the same rows.
+    // The read views that get the rows of a write: the write comes before their attention, and no later write before that attention covers the same rows (every layer of whisper's encoder writes the same rows).
+    // Not ok if the write covers only a part of a view, or comes after its attention with no earlier write over the same rows.
     auto read_views_of = [&](const ggml_tensor * cpy, bool & ok) {
         std::vector<const ggml_tensor *> views;
         const ggml_tensor * dst = cpy->src[1];
@@ -2367,7 +2368,7 @@ void GgmlOvDecoder::add_extra_inputs() {
                             /*force_parameter=*/true);
         }
     }
-    // The same position for a write by rows (see find_flat_kv_rows): the indices of its rows, counted inside the rows that an attention reads. Named <write>@<rows>. The host fills them in from the first index, so that the model computes no index on the device.
+    // The same position for a write by rows (see find_flat_kv_rows): the indices of its rows inside the rows that an attention reads, filled in by the host. Named <write>@<rows>.
     for (size_t i = 0; i < m_node_info_list.size(); i++) {
         const auto write = m_flat_kv_writes.find(m_node_info_list[i].node);
         if (write == m_flat_kv_writes.end()) {

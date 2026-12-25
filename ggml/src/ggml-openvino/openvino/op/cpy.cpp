@@ -75,7 +75,7 @@ OutputVector translate_cpy(const NodeContext & context) {
         OutputVector outputs{rows};
         const auto & names = context.get_output_names();
         for (size_t i = 1; i + 1 < names.size(); i += 2) {
-            // An attention of this graph reads these rows among its own, [1, n_kv, n_head, head_size]: put the new rows in, at the row whisper picked (kv_head). It is a runtime input: with beam search it is often a free run inside the cache instead of its end.
+            // An attention of this graph reads these rows among its own, [1, n_kv, n_head, head_size]: put the new rows in, at the row whisper picked (kv_head), which with beam search is often inside the cache instead of at its end.
             auto cache = context.get_input(names[i]);
             const auto cache_shape = cache.get_partial_shape();
             auto new_rows = std::make_shared<ov::op::v1::Reshape>(
