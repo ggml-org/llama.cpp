@@ -18,6 +18,7 @@ Contents:
   - [MXFP4 expert weights](#mxfp4-expert-weights)
 - [Compiled model cache](#compiled-model-cache)
 - [KV cache binding](#kv-cache-binding)
+- [Split graphs (CPU layers)](#split-graphs-cpu-layers)
 - [Static (NPU) path](#static-npu-path)
   - [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu)
   - [KV-only prefill](#kv-only-prefill)
@@ -55,7 +56,7 @@ ov::InferRequest <----------------------------------------------------------+
 infer() -> recurrent cache rows on the host (CPU) -> ggml tensors
 ```
 
-- `ggml_backend_openvino_device_supports_op()` decides which ops the scheduler gives to the backend. See [Where to change what](#where-to-change-what).
+- `ggml_backend_openvino_device_supports_op()` decides which ops the scheduler gives to the backend. See [Where to change what](#where-to-change-what). On the CPU and the GPU, it rejects the ops of weights that llama.cpp keeps on the CPU: [Split graphs](#split-graphs-cpu-layers).
 - `get_compute_graph()` drops the nodes without the COMPUTE flag. On the dynamic stateless path, it keeps the pure top-k sampling branches. See [Stable multi-slot draft sampling](QWEN-MTP.md#stable-multi-slot-draft-sampling).
 - `ggml_openvino_is_static()` selects the static path: the NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`.
 - `is_naive()` is true for graphs without weights, for example `test-backend-ops` graphs and the `-sm tensor` reductions, and for graphs with fewer than 20 ops. On the dynamic path, a small graph with a weight matmul (a `-sm tensor` part of a layer) uses the model path. `naive_compute()` translates them op by op and compiles them on every call.
@@ -215,7 +216,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
 - `graph_key` holds the node and leaf counts, the names of the first and last nodes, a hash of all node and leaf names, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, the shapes of inputs that another graph of a split model computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
-- On the dynamic path, the key omits the token dimension of external embedding inputs that the decoder marks dynamic.
+- On the dynamic path, the key omits the token dimension of external embedding inputs and of the inputs that come from another part of a split model. A one-token graph of a split model takes the key of the prompt graph. See [Split graphs](#split-graphs-cpu-layers).
 - `graph_key` does not hold the other external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
 - On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
@@ -319,6 +320,19 @@ Five variables control how the backend binds the attention KV cache. Their value
 - `1`: power-of-two windows when the graph input has more than 16 tokens, and coarser aligned steps for smaller batches. The step starts at 256 rows and doubles whenever the width reaches eight times the current step.
 - Example: at 33,024 GGML rows, the added rounding can expand attention to 40,960 rows for decode or 65,536 for a larger prefill input, subject to the context cap.
 - Added mask columns contain negative infinity.
+
+## Split graphs (CPU layers)
+
+`-ngl`, `--n-cpu-moe`, `--cpu-moe`, `-ot` and `--fit` can leave weights in a CPU buffer. The scheduler then cuts the model graph into parts for OpenVINO and for the CPU backend. Commands: [Part of a model on the CPU](COOKBOOK.md#part-of-a-model-on-the-cpu).
+
+- `uses_host_persistent_data()` (`ggml-openvino.cpp`): on the dynamic path, `supports_op` rejects an op that reads a weight outside an OpenVINO buffer. The CPU backend runs this op. Exceptions: the lookup of an embedding table (`GET_ROWS`), `rope_freqs` and `token_types.weight`.
+- An op that reads a KV cache in host memory stays on OpenVINO when its layer has a weight in an OpenVINO buffer. So the attention still runs on the device with `-nkvo`.
+- The static path (NPU) does not use this check. It needs the whole graph, so it also runs the ops that read weights in host memory.
+- Each OpenVINO part has its own compiled model. `graph_key` leaves the token count out of the input shapes (`split_input_<name>`), so prompts of different lengths share a model. The token count comes from the ROPE positions. A part without a ROPE op (only recurrent layers, or a model without ROPE such as Nemotron 3) keeps it in the shapes, so each token count has its own compiled model.
+- One-token graphs: the dims of size 1 do not show which one is the token dim. `use_prompt_key_locked()` (`utils.h`) gives such a graph the key of the prompt graph. Prompt and decode then share one compiled model, and the device holds the weights once.
+- `GgmlOvDecoder::has_fixed_split_input()`: an input whose token dim is not known keeps a fixed shape. The model then runs only one token count (`decoder_runtime_ctx::fixed_tokens`), and another count compiles it again.
+- Weight release: the backend keeps the host weights until all parts are compiled (`ggml_openvino_evict_defer_scope`, `hits_since_compile`).
+- `GGML_OPENVINO_LOG_UNSUPPORTED_OPS=1` logs the rejected ops with the reason `host weights or KV cache`.
 
 ## Static (NPU) path
 

@@ -23,6 +23,7 @@
   - [CPU and GPU](#cpu-and-gpu)
   - [NPU: gemma-4 E2B example](#npu-gemma-4-e2b-example)
 - [Lower memory use](#lower-memory-use)
+- [Part of a model on the CPU](#part-of-a-model-on-the-cpu)
 - [Accuracy and quantization tuning](#accuracy-and-quantization-tuning)
   - [NPU weight precision](#npu-weight-precision)
 - [NPU tuning](#npu-tuning)
@@ -93,6 +94,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | `Llama-3.2-1B-Instruct-Q8_0.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | [NPU weight precision](#npu-weight-precision) |
 | `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision), [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
 | `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
+| `gpt-oss-20b-Q4_K_M.gguf` | [unsloth/gpt-oss-20b-GGUF][hf-gptoss] | [part of a model on the CPU](#part-of-a-model-on-the-cpu) |
 | `Muse-Glimmer-30B-Q4_K_M.gguf`, `<dflash-draft>.gguf` | not given | [DFlash](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu) |
 
 [hf-llama32]: https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF
@@ -103,6 +105,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 [hf-qwen36]: https://huggingface.co/bartowski/Qwen_Qwen3.6-35B-A3B-GGUF
 [hf-qwen3emb]: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF
 [hf-bgererank]: https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF
+[hf-gptoss]: https://huggingface.co/unsloth/gpt-oss-20b-GGUF
 [hf-qwen3rerank]: https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF
 
 ## Build from source
@@ -808,7 +811,7 @@ Cache-only mode requirements:
 - `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` is set.
 - Linux or Windows.
 - mmap loading: `--load-mode mmap`, or the default (`auto`) when all selected devices support mmap. Cache-only mode stops with an error with `-lm none`.
-- A model that runs fully on OpenVINO, with dynamic CPU or GPU graphs. CPU fallback is not supported. Static graphs (the NPU, or `GGML_OPENVINO_FORCE_STATIC=1`), `GGML_OPENVINO_DISABLE_CACHE=1` and `GGML_OPENVINO_ENABLE_FALLBACK=1` stop the backend with an error.
+- A model that runs fully on OpenVINO, with dynamic CPU or GPU graphs. CPU fallback is not supported. Layers or experts that you keep on the CPU are allowed: [Part of a model on the CPU](#part-of-a-model-on-the-cpu). Static graphs (the NPU, or `GGML_OPENVINO_FORCE_STATIC=1`), `GGML_OPENVINO_DISABLE_CACHE=1` and `GGML_OPENVINO_ENABLE_FALLBACK=1` stop the backend with an error.
 - Do not use tensor validation or mlock when you want to avoid weight reads.
 
 Settings between the first run and cache-only runs:
@@ -886,6 +889,7 @@ Pick the setting for your case:
 | GPU | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
 | NPU, without the compiled model cache | `GGML_OPENVINO_RELEASE_WEIGHTS=1` |
 | CPU, MoE model | `GGML_OPENVINO_REDUCE_COMPILE_MEM=1` |
+| GPU, a model that does not fit in the free GPU memory | keep some weights on the CPU: [Part of a model on the CPU](#part-of-a-model-on-the-cpu) |
 | All of the above at once | `GGML_OPENVINO_MEMORY_OPTIMIZE=1` |
 | CPU or GPU, the same model started again and again | cache-only mode: [CPU and GPU](#cpu-and-gpu) |
 | NPU, later runs from the compiled model cache | `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`: [NPU: gemma-4 E2B example](#npu-gemma-4-e2b-example) |
@@ -930,6 +934,56 @@ Notes:
 
 - `-lm none` (no mmap) does not lower the RAM in use.
 - The variables, and the disk space, load time and tmpfs details of the spill: [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization).
+
+## Part of a model on the CPU
+
+Use when: a model does not fit in the free GPU memory, or you want to keep GPU memory free. The ggml CPU backend runs the part on the CPU. OpenVINO runs the rest on the GPU.
+
+| Case | Option |
+|---|---|
+| Automatic split | nothing: `--fit` is on by default. `--fit-target <MiB>` sets how much GPU memory stays free. |
+| MoE model, a little too large | `--n-cpu-moe <N>`: the experts of the first N layers on the CPU |
+| MoE model, the lowest GPU memory with the attention on the GPU | `--cpu-moe`: all experts on the CPU |
+| Dense model | `-ngl <N>`: only N layers on the GPU |
+
+```bash
+export GGML_OPENVINO_DEVICE=GPU
+# Automatic split: keep 4096 MiB of the GPU memory free (default 1024)
+./build/ReleaseOV/bin/llama-cli -m ~/models/<large-model>.gguf -c 4096 --fit-target 4096
+```
+
+```bash
+export GGML_OPENVINO_DEVICE=GPU
+# MoE model: the experts of the first 12 layers on the CPU. Raise N until the model fits.
+./build/ReleaseOV/bin/llama-server -m ~/models/gpt-oss-20b-Q4_K_M.gguf -c 4096 --n-cpu-moe 12
+```
+
+```bash
+export GGML_OPENVINO_DEVICE=GPU
+# MoE model: all experts on the CPU
+./build/ReleaseOV/bin/llama-server -m ~/models/gpt-oss-20b-Q4_K_M.gguf -c 4096 --cpu-moe
+```
+
+```bash
+export GGML_OPENVINO_DEVICE=GPU
+# Dense model: 8 layers on the GPU, the others on the CPU
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024 -ngl 8
+```
+
+Verify, with `-lv 4`:
+
+- The `load_tensors` lines show a `CPU_Mapped` and an `OPENVINO1` model buffer. The `OPENVINO1` buffer gets smaller when more of the model is on the CPU.
+- The `sched_reserve: graph:` line shows `splits = <N>` with N greater than 1. With the whole model on the GPU, it is 1.
+
+Notes:
+
+- The split costs speed, most of all in prompt processing. Keep as much of the model on the GPU as fits.
+- Each part of the graph compiles on its own during the first prompt. Later prompts reuse the compiled parts, also when their length differs. Exceptions: Gemma 3 and Gemma 4 with `-ngl`, and models with recurrent layers (Qwen3.5, Qwen3.6, Nemotron 3). See the limits below.
+- `-nkvo` keeps the KV cache in RAM. The attention still runs on the GPU.
+- The [compiled model cache](#cpu-and-gpu) works here too, with one entry for each compiled part. Keep the same split in later runs.
+- The text can differ a little from a run with the whole model on the GPU, because the CPU backend computes a part of it.
+- Limits: [Known Limitations, GPU](../../../../docs/backend/OPENVINO.md#gpu). How it works: [Split graphs](README.md#split-graphs-cpu-layers).
+- NPU: these options do not move work to the CPU. See [Known Limitations, NPU](../../../../docs/backend/OPENVINO.md#npu).
 
 ## Accuracy and quantization tuning
 
@@ -1114,6 +1168,8 @@ export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
 ```
 
 Verify: the answer is text, not one token repeated.
+
+A MoE model that does not fit in the free GPU memory: [Part of a model on the CPU](#part-of-a-model-on-the-cpu).
 
 Other MoE limitations on the GPU: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 

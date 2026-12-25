@@ -152,6 +152,7 @@ GGML_OPENVINO_DEVICE=NPU ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1
 ```
 
 - The first run of a model compiles it for the device, so the start takes longer. On the NPU, this can take minutes for large models. Set `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` to keep the compiled model for later starts: [compiled model cache](#compiled-model-cache).
+- GPU: when the model does not fit in the free GPU memory, `--fit` keeps a part of it on the CPU. Manual control: [Part of a model on the CPU](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#part-of-a-model-on-the-cpu).
 - Windows, llama-server, llama-bench and NPU tuning: [Run on each device](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#run-on-each-device).
 
 ### Other ways to get the backend
@@ -456,6 +457,14 @@ Debug output, switches that turn a default optimization off, experimental option
   - `Q5_0` and `Q3_K` experts do not use the fused MoE op, so prompt processing is much slower.
     - **Workaround:** `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`, but not for granitemoe models. It converts the experts to 4 bits, which can lower the accuracy.
   - `GGML_OPENVINO_GPU_CONFIG="INFERENCE_PRECISION_HINT=f32"` fails to compile.
+- A part of the model on the CPU (`--fit`, `--n-cpu-moe`, `--cpu-moe`, `-ngl`, `-ot`; see [Part of a model on the CPU](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#part-of-a-model-on-the-cpu)):
+  - It is slower than the whole model on the GPU, most of all in prompt processing.
+  - Gemma 3 and Gemma 4 with `-ngl N` are very slow, and gemma-3-4b can give an empty answer.
+    - **Workaround:** keep all layers on the GPU, or use `GGML_OPENVINO_DEVICE=CPU`.
+  - Models with recurrent layers (Qwen3.5, Qwen3.6, Nemotron 3) compile some parts again for each new prompt length. Each compile keeps one more copy of the weights of these parts on the GPU, so the GPU memory grows and can run out.
+    - **Workaround:** for a MoE model, use `--cpu-moe`. The parts on the GPU are then small.
+  - `-ot` rules that put the `ffn_up_exps` weights of a layer on the CPU and keep its `ffn_down_exps` weights on the GPU fail to compile. `--fit`, `--n-cpu-moe` and `--cpu-moe` do not make this split.
+    - **Workaround:** put all experts of the layer on the CPU.
 - With OpenVINO 2026.5, `GGML_OPENVINO_ENABLE_KV_4D=0` can stop a process that runs two models on the GPU at the same time (`CL_OUT_OF_RESOURCES`).
   - **Workaround:** keep the default (`1`). See [KV cache binding](../../ggml/src/ggml-openvino/dev_doc/README.md#kv-cache-binding).
 - The GPU plugin computes some convolutions wrongly. On the GPU, the backend gives these ops to another backend: `CONV_TRANSPOSE_1D` and `CONV_TRANSPOSE_2D` with stride 1, and `CONV_2D` with a 1x1 f16 kernel and padding. A model with such an op does not run fully on OpenVINO, so cache-only mode does not work for it.
@@ -475,6 +484,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - MoE models such as Qwen3.6-35B-A3B: use a `-c` of at most twice `GGML_OPENVINO_PREFILL_CHUNK_SIZE` (for example `-c 256` with a chunk size of 128). The output rows of the last layer must not exceed the chunk size.
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - `-fa off` fails on the NPU. Keep the default (`-fa auto`).
+- The NPU runs the whole model. `-ngl N` with fewer layers than the model has fails. `--n-cpu-moe`, `--cpu-moe` and `--fit` can leave expert weights in the memory-mapped model file, but the NPU still runs these experts.
 - Qwen3.5 and Qwen3.6 speculative decoding with MTP (`--spec-type draft-mtp`) fails on the NPU with `Compute error`.
   - **Workaround:** use the CPU or the GPU, or run without `--spec-type`. See [Speculative decoding](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#speculative-decoding).
 - `Q4_K_M` embedding models lose accuracy on the NPU, where their weights become `Q4_0_128`: bge-m3 and nomic-embed-text `Q4_K_M` reach a cosine similarity of 0.93 and 0.84 with the ggml CPU backend (CPU and GPU: 0.96 and 0.98). The `Q8_0` files reach 0.997 or more.
