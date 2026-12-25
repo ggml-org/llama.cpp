@@ -164,7 +164,7 @@ float parse_rational(const char * s) {
 static const char * const ffmpeg_buf_input_args[] = {
     "-read_ahead_limit",   "-1",
     "-protocol_whitelist", "cache,pipe",
-    "-format_whitelist",   "mov,matroska,webm,avi,flv,mpegts,mpeg,ogg,asf,webp_pipe,gif",
+    "-format_whitelist",   "mov,matroska,webm,avi,flv,mpegts,mpeg,ogg,asf,webp_pipe,webp_anim,gif",
 };
 
 struct ffmpeg_video {
