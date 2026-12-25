@@ -147,6 +147,48 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
         assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
 
 
+# two requests arrive together: the first takes the slot of a long prompt, the second continues that prompt in another slot
+# the restore must work although the first slot did not start yet
+@pytest.mark.parametrize("selected_by", ["LCP similarity", "LRU"])
+def test_restore_while_slot_is_taken_over(selected_by: str, monkeypatch):
+    global server
+    monkeypatch.setenv("LLAMA_KV_ROWS_DISABLE", "1")  # no prompt sharing between slots, as with a sliding window
+    server.start()
+    log = LogReader(server.log_path)
+
+    res = server.make_request("POST", "/tokenize", data={"content": "Hello world"})
+    assert res.status_code == 200
+    tokens = res.body["tokens"]
+    prompt_long = [tokens[0]] * 350
+
+    def complete(prompts, n_predict):
+        # the tasks are queued at once, so all slots are assigned before one of them is processed
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompts,
+            "n_predict": n_predict,
+            "ignore_eos": True,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    if selected_by == "LRU":
+        # the slot of prompt_long is released first, so it is the least recently used one
+        complete([prompt_long, [tokens[-1]] * 60], 1)
+        prompt_short = [tokens[-1]] + [tokens[0]] * 40
+    else:
+        complete(prompt_long, 1)
+        prompt_short = [tokens[0]] * 10 + [tokens[-1]] * 40
+    log.drain()
+
+    res = complete([prompt_short, prompt_long + [tokens[0]] * 10], 1)
+    content = log.drain()
+    assert f"selected slot by {selected_by}" in content
+    assert "retrying prompt restore" in content
+    assert res[1]["timings"]["cache_n"] >= len(prompt_long)
+    assert res[1]["timings"]["prompt_n"] <= 10
+
+
 def test_disabled_with_flag():
     global server
     server.no_cache_idle_slots = True
