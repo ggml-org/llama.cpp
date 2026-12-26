@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -49,11 +50,13 @@
 #include <openvino/op/subtract.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/util/op_types.hpp>
 #include <openvino/pass/constant_folding.hpp>
 #include <openvino/pass/make_stateful.hpp>
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ov {
@@ -512,6 +515,127 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
                     cnst->get_byte_size(), weight_key != weight_keys.end() ? weight_key->second : offset++,
                     cnst->get_element_type());
             }
+        }
+    }
+
+    // NPUW folding (NPUW_FOLD=YES) assumes each weight Constant has a single repeated-block consumer (partitioning.cpp).
+    // Unshare multi-consumer weight subgraphs with zero-copy Constant aliases and preserve WeightlessCacheAttribute for compiled_model.cpp.
+    if (ggml_openvino_is_npu()) {
+        std::unordered_map<const ov::Node *, bool> is_const_only;
+        std::unordered_map<const ov::Node *, bool> has_large_const;
+        for (const auto & node : resulting_model->get_ordered_ops()) {
+            if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+                is_const_only[node.get()] = true;
+                has_large_const[node.get()] = ov::shape_size(cnst->get_shape()) >= 16;
+            } else if (ov::op::util::is_parameter(node) || ov::op::util::is_output(node) ||
+                       ov::op::util::is_sink(node) || node->get_input_size() == 0) {
+                is_const_only[node.get()] = false;
+                has_large_const[node.get()] = false;
+            } else {
+                bool all_const = true;
+                bool any_large = false;
+                for (size_t i = 0; i < node->get_input_size(); ++i) {
+                    const ov::Node * src = node->get_input_node_ptr(i);
+                    auto it_c = is_const_only.find(src);
+                    if (it_c == is_const_only.end() || !it_c->second) {
+                        all_const = false;
+                        break;
+                    }
+                    auto it_l = has_large_const.find(src);
+                    if (it_l != has_large_const.end() && it_l->second) {
+                        any_large = true;
+                    }
+                }
+                is_const_only[node.get()] = all_const;
+                has_large_const[node.get()] = all_const && any_large;
+            }
+        }
+
+        auto subgraph_has_multi_consumer = [&](const std::shared_ptr<ov::Node> & root) -> bool {
+            std::unordered_set<const ov::Node *> visited;
+            std::vector<const ov::Node *> stack{root.get()};
+            while (!stack.empty()) {
+                const ov::Node * cur = stack.back();
+                stack.pop_back();
+                if (!visited.insert(cur).second) {
+                    continue;
+                }
+                for (size_t o = 0; o < cur->get_output_size(); ++o) {
+                    if (cur->get_output_target_inputs(o).size() > 1) {
+                        return true;
+                    }
+                }
+                for (size_t i = 0; i < cur->get_input_size(); ++i) {
+                    stack.push_back(cur->get_input_node_ptr(i));
+                }
+            }
+            return false;
+        };
+
+        std::unordered_set<const ov::Node *> claimed_roots;
+        size_t clone_counter = 0;
+        size_t unshared_edges = 0;
+
+        auto clone_weight_subgraph = [&](const std::shared_ptr<ov::Node> & root, size_t cid) {
+            std::unordered_map<const ov::Node *, std::shared_ptr<ov::Node>> memo;
+            const std::string suffix = "__ovloop" + std::to_string(cid);
+            std::function<std::shared_ptr<ov::Node>(const std::shared_ptr<ov::Node> &)> clone_rec =
+                [&](const std::shared_ptr<ov::Node> & n) -> std::shared_ptr<ov::Node> {
+                auto it = memo.find(n.get());
+                if (it != memo.end()) {
+                    return it->second;
+                }
+                std::shared_ptr<ov::Node> cloned;
+                if (auto cnst = ov::as_type_ptr<ov::op::v0::Constant>(n)) {
+                    std::shared_ptr<ov::op::v0::Constant> cloned_c;
+                    if (ov::shape_size(cnst->get_shape()) >= 16) {
+                        cloned_c = std::make_shared<ov::op::v0::Constant>(
+                            cnst->get_element_type(), cnst->get_shape(), cnst->get_data_ptr(),
+                            std::static_pointer_cast<void>(cnst));
+                    } else {
+                        cloned_c = std::make_shared<ov::op::v0::Constant>(*cnst);
+                    }
+                    cloned = cloned_c;
+                } else {
+                    ov::OutputVector new_inputs;
+                    new_inputs.reserve(n->get_input_size());
+                    for (size_t i = 0; i < n->get_input_size(); ++i) {
+                        auto src_out = n->input(i).get_source_output();
+                        auto cloned_src = clone_rec(src_out.get_node_shared_ptr());
+                        new_inputs.push_back(cloned_src->output(src_out.get_index()));
+                    }
+                    cloned = n->clone_with_new_inputs(new_inputs);
+                }
+                cloned->set_friendly_name(n->get_friendly_name() + suffix);
+                cloned->get_rt_info() = n->get_rt_info();
+                memo[n.get()] = cloned;
+                return cloned;
+            };
+            return clone_rec(root);
+        };
+
+        for (const auto & consumer : resulting_model->get_ordered_ops()) {
+            if (is_const_only[consumer.get()]) {
+                continue;
+            }
+            for (size_t i = 0; i < consumer->get_input_size(); ++i) {
+                auto input_desc = consumer->input(i);
+                auto src_out = input_desc.get_source_output();
+                auto src_node = src_out.get_node_shared_ptr();
+                if (!is_const_only[src_node.get()] || !has_large_const[src_node.get()]) {
+                    continue;
+                }
+                if (!subgraph_has_multi_consumer(src_node) && claimed_roots.insert(src_node.get()).second) {
+                    continue;
+                }
+                auto cloned_root = clone_weight_subgraph(src_node, ++clone_counter);
+                input_desc.replace_source_output(cloned_root->output(src_out.get_index()));
+                unshared_edges++;
+            }
+        }
+        if (unshared_edges > 0) {
+            GGML_LOG_INFO("ggml-openvino: unshared %zu looped/shared weight edges for NPUW folding\n", unshared_edges);
+            resulting_model->validate_nodes_and_infer_types();
         }
     }
     return resulting_model;
