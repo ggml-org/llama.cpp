@@ -1714,6 +1714,182 @@ static void test_anthropic_text_content(testing & t) {
     });
 }
 
+static common_chat_session make_anthropic_test_session(bool with_tools, bool enable_thinking, bool ling3) {
+    static const common_chat_templates_ptr qwen_tmpls = common_chat_templates_init(nullptr, "{%- if tools %}Tools: {{ tools | tojson }}\n{%- endif %}{%- for message in messages %}{%- if message.role == 'user' %}<|im_start|>user\n{{ message.content }}<|im_end|>\n{%- elif message.role == 'assistant' %}<|im_start|>assistant\n{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{%- endif %}{{ message.content }}{%- if message.tool_calls %}{%- for tc in message.tool_calls %}<tool_call>{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments }}}</tool_call>{%- endfor %}{%- endif %}<|im_end|>\n{%- endif %}{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant\n{%- endif %}");
+    static const common_chat_templates_ptr ling3_tmpls = common_chat_templates_init(nullptr, "{%- if tools %}{{ tools | tojson }}{%- endif %}{%- for m in messages %}{{ m.content }}{%- if m.tool_calls %}<arg_key>{%- endif %}{%- endfor %}{%- if add_generation_prompt %}<role>ASSISTANT</role>\n<think>\n</think>\n{%- endif %}");
+    common_chat_templates_inputs in;
+    in.messages.push_back({"user", "hi", {}, {}, "", "", "", ""});
+    in.add_generation_prompt = in.use_jinja = in.parallel_tool_calls = true;
+    in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    in.enable_thinking = enable_thinking;
+    if (with_tools) {
+        in.tools = {
+            {"weather", "Get weather", "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\"}},\"required\":[\"city\"]}"},
+            {"clock",   "Get time",    "{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\"}},\"required\":[\"tz\"]}"},
+            {"ping",    "Ping",        "{\"type\":\"object\",\"properties\":{}}"},
+        };
+    }
+    return common_chat_session(ling3 ? ling3_tmpls.get() : qwen_tmpls.get(), nullptr, in, {});
+}
+
+struct anthropic_stream_parsed {
+    json                     content = json::array();
+    std::string              stop_reason;
+    std::vector<std::string> block_types, texts;
+    std::vector<size_t>      tool_delta_counts;
+};
+static anthropic_stream_parsed validate_anthropic_stream(testing & t, const json & events) {
+    anthropic_stream_parsed out;
+    t.assert_true("events non-empty array", events.is_array() && events.size() >= 3);
+    struct { bool open = false, signed_blk = false, prev_was_sig = false; size_t idx = 0, deltas = 0; std::string type, accum, sig, id, name; } blk;
+    size_t starts = 0, deltas = 0, stops = 0;
+    std::vector<std::string> seen_ids;
+    for (size_t i = 0; events.is_array() && i < events.size(); ++i) {
+        const json & ev = events.at(i);
+        t.assert_true("event has event/data", ev.contains("event") && ev.contains("data"));
+        const json & data = ev.at("data");
+        const std::string d_type = data.at("type").get<std::string>();
+        t.assert_equal("event matches data.type", ev.at("event").get<std::string>(), d_type);
+        bool cur_is_sig = false;
+        if (d_type == "message_start" || d_type == "message_delta" || d_type == "message_stop") {
+            t.assert_true("framing event order", !blk.open && (d_type == "message_start" ? (i == 0) : (d_type == "message_delta" ? (i + 2 == events.size()) : (i + 1 == events.size()))));
+            ++(d_type == "message_start" ? starts : (d_type == "message_delta" ? deltas : stops));
+            out.stop_reason = d_type == "message_delta" ? data.at("delta").at("stop_reason").get<std::string>() : out.stop_reason;
+        } else if (d_type == "content_block_start") {
+            t.assert_true("block start order/index", starts == 1 && deltas == 0 && !blk.open && data.at("index").get<size_t>() == out.block_types.size());
+            const json & cb = data.at("content_block");
+            blk = {true, false, false, out.block_types.size(), 0, cb.at("type").get<std::string>(), {}, {}, cb.value("id", std::string()), cb.value("name", std::string())};
+            out.block_types.push_back(blk.type);
+            t.assert_true("valid block", blk.type == "thinking" || blk.type == "text" || (blk.type == "tool_use" && !blk.id.empty() && !blk.name.empty() && std::find(seen_ids.begin(), seen_ids.end(), blk.id) == seen_ids.end()));
+            if (blk.type == "tool_use") {
+                seen_ids.push_back(blk.id);
+            }
+        } else if (d_type == "content_block_delta") {
+            t.assert_true("delta active block", blk.open && data.at("index").get<size_t>() == blk.idx);
+            const json & d = data.at("delta");
+            const std::string dt = d.at("type").get<std::string>();
+            if (blk.type == "thinking" && dt == "signature_delta") {
+                t.assert_true("single signature_delta", !blk.signed_blk);
+                blk.signed_blk = cur_is_sig = true;
+                blk.sig += d.at("signature").get<std::string>();
+            } else if (t.assert_true("valid delta type", ((blk.type == "thinking" && dt == "thinking_delta") || (blk.type == "text" && dt == "text_delta") || (blk.type == "tool_use" && dt == "input_json_delta")) && !blk.signed_blk)) {
+                blk.accum += d.at(dt == "input_json_delta" ? "partial_json" : blk.type).get<std::string>();
+                blk.deltas += (dt == "input_json_delta");
+            }
+        } else if (d_type == "content_block_stop") {
+            t.assert_true("stop active block", blk.open && data.at("index").get<size_t>() == blk.idx && (blk.type != "thinking" || (blk.signed_blk && blk.prev_was_sig)));
+            out.content.push_back(blk.type == "thinking" ? json{{"type", "thinking"}, {"thinking", blk.accum}, {"signature", blk.sig}}
+                : blk.type == "text" ? json{{"type", "text"}, {"text", blk.accum}}
+                : json{{"type", "tool_use"}, {"id", blk.id}, {"name", blk.name}, {"input", blk.accum.empty() ? json::object() : json::parse(blk.accum)}});
+            if (blk.type == "text") {
+                out.texts.push_back(blk.accum);
+            } else if (blk.type == "tool_use") {
+                out.tool_delta_counts.push_back(blk.deltas);
+            }
+            blk.open = false;
+        } else {
+            t.assert_true("unexpected event type", false);
+        }
+        blk.prev_was_sig = cur_is_sig;
+    }
+    t.assert_true("single framing and no open block", starts == 1 && deltas == 1 && stops == 1 && !blk.open);
+    return out;
+}
+
+static json canonicalize_anthropic_content(testing & t, const json & content, bool aggregate, bool norm_ids) {
+    json out = json::array(), tools = json::array();
+    std::string thinking, text;
+    std::vector<std::string> seen_ids;
+    for (json b : content) {
+        const std::string type = b.at("type").get<std::string>();
+        if (type == "tool_use") {
+            const std::string id = b.at("id").get<std::string>();
+            t.assert_true("tool_use id valid", !id.empty() && std::find(seen_ids.begin(), seen_ids.end(), id) == seen_ids.end());
+            seen_ids.push_back(id);
+            b["id"] = norm_ids ? ("tool_" + std::to_string(seen_ids.size() - 1)) : id;
+            tools.push_back({{"id", b.at("id")}, {"name", b.at("name")}, {"input", b.at("input")}});
+        } else if (type == "thinking" || type == "text") {
+            (type == "thinking" ? thinking : text) += b.at(type).get<std::string>();
+        }
+        out.push_back(std::move(b));
+    }
+    return aggregate ? json{{"thinking", thinking}, {"text", text}, {"tools", tools}} : out;
+}
+
+static void test_anthropic_stream_lifecycle(testing & t) {
+    struct anthropic_stream_case {
+        const char * name, * expected_stop;
+        bool with_tools, enable_thinking;
+        std::vector<std::string> chunks, expected_blocks;
+        std::string final_chunk = "";
+        bool ling3 = false, agg_parity = false, prepend_progress = false;
+        std::vector<std::string> expected_texts = {};
+        size_t min_tool0_deltas = 0;
+        int32_t first_n_decoded = 1;
+    };
+    const std::string tc_w = "<tool_call>{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>",
+                      tc_c = "<tool_call>{\"name\": \"clock\", \"arguments\": {\"tz\": \"UTC\"}}</tool_call>",
+                      tc_l = "<tool_call>weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
+    const anthropic_stream_case cases[] = {
+        {"reasoning_and_text",                      "end_turn", false, true,  {"<thi", "nk>plan ", "step 1.", " step 2.</th", "ink>Final ", "answer."}, {"thinking", "text"}},
+        {"reasoning_and_tool_use",                  "tool_use", true,  true,  {"<think>need ", "weather</think>", "<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"city\": \"Paris\"}}</tool_call>"}, {"thinking", "tool_use"}},
+        {"multiple_tools_with_reasoning",           "tool_use", true,  true,  {"<think>check both</think>", tc_w, tc_c}, {"thinking", "tool_use", "tool_use"}},
+        {"multiple_tools_with_text",                "tool_use", true,  false, {"Checking both.", tc_w, tc_c}, {"text", "tool_use", "tool_use"}},
+        {"multiple_tools_only",                     "tool_use", true,  false, {tc_w, tc_c}, {"tool_use", "tool_use"}},
+        {"text_after_tool",                         "tool_use", true,  false, {tc_l, "Done."}, {"tool_use", "text"}, "", true, true, false, {"Done."}},
+        {"text_tool_text",                          "tool_use", true,  false, {"Checking now.", tc_l, "Done."}, {"text", "tool_use", "text"}, "", true, true, false, {"Checking now.", "Done."}},
+        {"same_chunk_tool_close_and_text_open",     "tool_use", true,  false, {"<tool_call>weather<arg_key>city</arg_key><arg_value>Par", "is</arg_value><arg_key>unit</arg_key><arg_value>C</arg_value></tool_call>After tool."}, {"tool_use", "text"}, "", true, true, false, {"After tool."}},
+        {"single_chunk_tool_and_text",              "tool_use", true,  false, {tc_l + "Done."}, {"text", "tool_use"}, "", true, false, false, {"Done."}},
+        {"fragmented_tool_arguments",               "tool_use", true,  false, {"<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"ci", "", "ty\": \"San ", "Francisco\", \"un", "", "it\": \"cel"}, {"tool_use"}, "sius\"}}</tool_call>", false, false, false, {}, 3},
+        {"empty_tool_arguments",                    "tool_use", true,  false, {"<tool_call>{\"name\": \"ping\", ", "\"arguments\": {}}</tool_call>"}, {"tool_use"}},
+        {"zero_partial_chunks_empty",               "end_turn", false, false, {}, {}},
+        {"zero_partial_chunks_with_content",        "end_turn", false, true,  {}, {"thinking", "text"}, "<think>fast</think>ok"},
+        {"first_chunk_n_decoded_gt_1_and_progress", "end_turn", false, true,  {"<think>multi", "byte</think>", "hello"}, {"thinking", "text"}, "", false, false, true, {}, 0, 3},
+    };
+    for (const auto & tc : cases) {
+        t.test(tc.name, [&](testing & t) {
+            task_result_state st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.ling3));
+            json events = json::array();
+            int32_t n_dec = tc.first_n_decoded;
+            auto emit = [&](auto & r, int32_t dec, const std::string & s, task_result_state & state, bool collect) {
+                r.res_type = TASK_RESPONSE_TYPE_ANTHROPIC;
+                r.oaicompat_cmpl_id = "msg_test"; r.oaicompat_model = "test-model";
+                r.n_prompt_tokens = 12; r.n_prompt_tokens_cache = 2;
+                r.n_decoded = dec; r.content = common_chat_input(s);
+                r.update(state);
+                const json evs = r.to_json();
+                if (collect && t.assert_true("stream array/idempotent", evs.is_array() && evs.dump() == r.to_json().dump())) {
+                    for (const auto & e : evs) { events.push_back(e); }
+                }
+                return evs;
+            };
+            if (tc.prepend_progress) {
+                server_task_result_cmpl_partial prog{};
+                prog.is_progress = true;
+                t.assert_equal("progress emits no events", (size_t) 0, emit(prog, 0, "", st, true).size());
+            }
+            std::string full_text;
+            for (const auto & c : tc.chunks) {
+                server_task_result_cmpl_partial p{};
+                emit(p, n_dec++, c, st, true);
+                full_text += c;
+            }
+            const int32_t final_dec = tc.chunks.empty() ? (tc.final_chunk.empty() ? 0 : tc.first_n_decoded) : n_dec;
+            server_task_result_cmpl_final fs{}, fn{};
+            fs.stream = true; fs.stop = fn.stop = STOP_TYPE_EOS;
+            emit(fs, final_dec, tc.final_chunk, st, true);
+            task_result_state fresh_st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.ling3));
+            const json fresh_msg = emit(fn, final_dec, full_text + tc.final_chunk, fresh_st, false);
+            const auto streamed = validate_anthropic_stream(t, events);
+            const json same_msg = fs.to_json_anthropic();
+            t.assert_true("block types and stop_reason", streamed.block_types == tc.expected_blocks && streamed.stop_reason == tc.expected_stop && same_msg.at("stop_reason") == tc.expected_stop && fresh_msg.at("stop_reason") == tc.expected_stop);
+            t.assert_equal("same-msg parity", canonicalize_anthropic_content(t, same_msg.at("content"), tc.agg_parity, false).dump(), canonicalize_anthropic_content(t, streamed.content, tc.agg_parity, false).dump());
+            t.assert_equal("fresh parity", canonicalize_anthropic_content(t, fresh_msg.at("content"), tc.agg_parity, true).dump(), canonicalize_anthropic_content(t, streamed.content, tc.agg_parity, true).dump());
+            t.assert_true("text blocks and tool deltas", (tc.expected_texts.empty() || streamed.texts == tc.expected_texts) && (tc.min_tool0_deltas == 0 || (!streamed.tool_delta_counts.empty() && streamed.tool_delta_counts[0] >= tc.min_tool0_deltas)));
+        });
+    }
+}
+
 static void test_pcm_f32_to_s16(testing & t) {
     auto sample = [](const std::string & bytes, size_t i) {
         int16_t v;
@@ -1917,6 +2093,7 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("anthropic_stream_lifecycle",      test_anthropic_stream_lifecycle);
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
