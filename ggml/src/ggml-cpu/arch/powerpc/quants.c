@@ -2015,7 +2015,6 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
 #if defined(__POWER9_VECTOR__)
     const vector unsigned char v0 = vec_splats((unsigned char)0x0);
-    const vector unsigned short vsign = vec_splats((unsigned short)0x8000);
 
     vector float vsumf0 = vec_splats(0.0f);
     vector float vsumf1 = vec_splats(0.0f);
@@ -2085,7 +2084,7 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             qh += 2;
             vector __bool short vsel = vec_cmpge(qxh, (vector signed short)v0);
 
-            vector signed short q8ysum = vec_sel((vector signed short)vec_xor((vector unsigned short)q8ysums, vsign), q8ysums, vsel);
+            vector signed short q8ysum = vec_sel(vec_sub((vector signed short)v0, q8ysums), q8ysums, vsel);
 
             vsumi8 = vec_add(vec_mule(q8ysum, vscales), vsumi8);
         }
