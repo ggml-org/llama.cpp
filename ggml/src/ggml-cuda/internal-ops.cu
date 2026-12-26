@@ -1035,9 +1035,11 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
 
             // the functions are called before the nodes after this one: such a node may wait for the stream (e.g. a MUL_MAT_ID that reads
             // its ids on the host), and the function of a call that the stream waits for would not be called then
+            // the gate thread inherits the priority and the CPU mask of this thread, with --prio it is a fifo thread that cannot run while this one spins
             for (const auto & w : as.waits) {
                 while (w.first->n_served.load() < w.second) {
                     host_call_serve(as);
+                    std::this_thread::yield();
                 }
             }
             as.calls.clear();
@@ -1065,8 +1067,10 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
     if (as.requests.empty()) {
         return;
     }
+    // yield between the tries: the gate thread has the priority of this thread and may wait for it to give up the CPU
     while (cudaStreamQuery(ctx.stream()) == cudaErrorNotReady) {
         host_call_serve(as);
+        std::this_thread::yield();
     }
     (void) cudaGetLastError(); // not ready is no error
 #else
