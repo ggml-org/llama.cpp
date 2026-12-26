@@ -379,6 +379,14 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    if (params.use_replayssm && cparams.n_rs_seq > 0 && hparams.ssm_n_group > 0 && llm_arch_uses_mamba2(model.arch)) {
+        // split_equal must keep the verification block and its anchor in a single ubatch.
+        if ((uint64_t) cparams.n_rs_seq + 1 >= cparams.n_ubatch) {
+            throw std::runtime_error("Mamba-2 replay requires n_ubatch > n_rs_seq + 1");
+        }
+        cparams.rs_replay = true;
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -3337,6 +3345,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    // Three pending tensors per Mamba-2 layer, each with clear, gather and store views.
+    if (cparams.rs_replay && llm_arch_uses_mamba2(model.arch)) {
+        res += 48u*model.hparams.n_layer_all;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
@@ -4954,6 +4967,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.use_replayssm               =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

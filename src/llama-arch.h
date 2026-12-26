@@ -1072,6 +1072,11 @@ llm_arch llm_arch_from_string(const std::string & name);
 
 const llm_tensor_info & llm_tensor_info_for(llm_tensor tensor);
 
+constexpr bool llm_arch_uses_mamba2(llm_arch arch) {
+    return arch == LLM_ARCH_MAMBA2 || arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_GRANITE_HYBRID ||
+           arch == LLM_ARCH_METIS16 || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE;
+}
+
 bool llm_arch_is_recurrent      (const llm_arch & arch);
 bool llm_arch_is_hybrid         (const llm_arch & arch);
 bool llm_arch_is_diffusion      (const llm_arch & arch);
