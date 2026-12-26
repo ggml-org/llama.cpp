@@ -41,7 +41,7 @@ In addition to the KL divergence the following statistics are calculated with `-
 | GPU      | 1x NVIDIA RTX 4090 |
 
 Results were generated using the CUDA backend and are sorted by Kullback-Leibler divergence relative to FP16.
-The "WT" importance matrices were created using varying numbers of Wikitext tokens and can be found [here](https://huggingface.co/JohannesGaessler/llama.cpp_importance_matrices/blob/main/imatrix-llama_3-8b-f16-2.7m_tokens.dat).
+The "WT" importance matrices were created using varying numbers of Wikitext tokens and can be found [here](https://huggingface.co/JohannesGaessler/llama.cpp_importance_matrices).
 Note: the FP16 logits used for the calculation of all metrics other than perplexity are stored in a binary file between runs.
 In order to save space this file does **not** contain the exact same FP32 logits but instead casts them to 16 bit unsigned integers (with some scaling).
 So the "f16" results are to be understood as the difference resulting only from this downcast.

@@ -109,7 +109,7 @@ docker run --gpus all -v /path/to/models:/models local/llama.cpp:server-cuda -m 
 
 ## Docker With MUSA
 
-Assuming one has the [mt-container-toolkit](https://developer.mthreads.com/musa/native) properly installed on Linux, `muBLAS` should be accessible inside the container.
+Assuming one has the [KUAE Cloud Native Toolkits](https://developer.mthreads.com/resources/cloud-native) properly installed on Linux, `muBLAS` should be accessible inside the container.
 
 ## Building Docker locally
 
