@@ -4448,12 +4448,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_copy, "fa_kv_rows_copy", fa_kv_rows_copy_len, fa_kv_rows_copy_data, "main", 3, 5 * sizeof(uint32_t), {256 * 8, 1, 1}, {}, 1);
 
-    if (device->subgroup_clustered && device->subgroup_require_full_support) {
+    // quantize_q8_1 works on clusters of 8 invocations
+    if (device->subgroup_clustered && device->subgroup_require_full_support && device->subgroup_size >= 8) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_len : quantize_q8_1_bf16_x4_subgroup_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_data : quantize_q8_1_bf16_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
     } else {
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_len : quantize_q8_1_bf16_x4_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_data : quantize_q8_1_bf16_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * subgroup_size_8 / 8, 1, 1}, { subgroup_size_8 }, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_len : quantize_q8_1_bf16_x4_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_data : quantize_q8_1_bf16_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * subgroup_size_8 / 8, 1, 1}, { subgroup_size_8 }, 1);
     }
 
     if (device->coopmat_fp8_support && !device->coopmat2_fp8_support) {
