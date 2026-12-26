@@ -3,6 +3,7 @@
 #include "../src/llama-mmap.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -17,6 +18,13 @@
 
 #if defined(_WIN32)
 #include <malloc.h>
+#elif defined(__has_include)
+#if __has_include(<unistd.h>)
+#include <unistd.h>
+#if defined(_POSIX_MAPPED_FILES)
+#include <sys/mman.h>
+#endif
+#endif
 #endif
 
 static constexpr size_t test_file_size = LLAMA_DIRECT_IO_BUFFER_SIZE + 3*1024*1024 + 1;
@@ -218,6 +226,184 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+#if defined(_POSIX_MAPPED_FILES)
+static bool is_page_mapped(const uint8_t * base, size_t page_offset, size_t page_size) {
+    errno = 0;
+    const int ret = msync(const_cast<uint8_t *>(base + page_offset), page_size, MS_ASYNC);
+    return !(ret == -1 && errno == ENOMEM);
+}
+#endif
+
+static size_t test_page_size() {
+#if defined(_POSIX_MAPPED_FILES)
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? static_cast<size_t>(page) : 4096;
+#else
+    return 4096;
+#endif
+}
+
+static void check_mmap_unmap_interior(testing & t, const std::filesystem::path & path) {
+    if (!llama_mmap::SUPPORTED) {
+        return;
+    }
+
+    const size_t page = test_page_size();
+    const size_t last_page = (test_file_size - 1) & ~(page - 1);
+
+    llama_file file(path.string().c_str(), "rb");
+    llama_mmap mapping(&file, 0, false);
+    const auto * data = static_cast<const uint8_t *>(mapping.addr());
+    if (!t.assert_true("mapping has an address", data != nullptr)) {
+        return;
+    }
+
+    // intentionally unsorted ranges with prefix, interior gap, and suffix
+    const llama_mmap::ranges used = {
+        { 20 * page + 77, 22 * page + 99  },
+        {  3 * page + 123, 5 * page + 456 },
+    };
+    mapping.unmap_unused(used);
+
+#if defined(_POSIX_MAPPED_FILES)
+    // probe mapping state before assertion bookkeeping can allocate into unmapped holes
+    const bool prefix_unmapped   = !is_page_mapped(data, 0, page) && !is_page_mapped(data, 2 * page, page);
+    const bool first_kept_mapped = is_page_mapped(data, 3 * page, page) && is_page_mapped(data, 5 * page, page);
+    const bool gap_unmapped      = !is_page_mapped(data, 6 * page, page) && !is_page_mapped(data, 12 * page, page) && !is_page_mapped(data, 19 * page, page);
+    const bool second_kept_mapped = is_page_mapped(data, 20 * page, page) && is_page_mapped(data, 22 * page, page);
+    const bool suffix_unmapped   = !is_page_mapped(data, 23 * page, page) && !is_page_mapped(data, last_page, page);
+
+    t.assert_true("prefix pages unmapped", prefix_unmapped);
+    t.assert_true("first kept range mapped", first_kept_mapped);
+    t.assert_true("interior gap pages unmapped", gap_unmapped);
+    t.assert_true("second kept range mapped", second_kept_mapped);
+    t.assert_true("suffix and EOF pages unmapped", suffix_unmapped);
+#else
+    (void) last_page;
+#endif
+
+    for (const auto & r : used) {
+        t.assert_true("kept range bytes intact", matches(data + r.first, r.first, r.second - r.first));
+    }
+}
+
+static void check_mmap_unmap_shared_pages(testing & t, const std::filesystem::path & path) {
+    if (!llama_mmap::SUPPORTED) {
+        return;
+    }
+
+    const size_t page = test_page_size();
+    const size_t last_page = (test_file_size - 1) & ~(page - 1);
+
+    llama_file file(path.string().c_str(), "rb");
+    llama_mmap mapping(&file, 0, false);
+    const auto * data = static_cast<const uint8_t *>(mapping.addr());
+    if (!t.assert_true("mapping has an address", data != nullptr)) {
+        return;
+    }
+
+    // ranges sharing page 2, spanning page 2-3 with no full gap page, separated from page 5 by page 4, plus the partial EOF page
+    const llama_mmap::ranges used = {
+        { 2 * page + 100, 2 * page + 300 },
+        { 2 * page + 500, 2 * page + 700 },
+        { 3 * page + 200, 3 * page + 400 },
+        { 5 * page + 10,  5 * page + 40  },
+        { 5 * page + 25,  5 * page + 60  },
+        { 10 * page,      10 * page      }, // empty range must not pin page 10
+        { test_file_size - 1, test_file_size },
+    };
+    mapping.unmap_unused(used);
+
+#if defined(_POSIX_MAPPED_FILES)
+    const bool page1_unmapped  = !is_page_mapped(data, 1 * page, page);
+    const bool page2_mapped    = is_page_mapped(data, 2 * page, page);
+    const bool page3_mapped    = is_page_mapped(data, 3 * page, page);
+    const bool page4_unmapped  = !is_page_mapped(data, 4 * page, page);
+    const bool page5_mapped    = is_page_mapped(data, 5 * page, page);
+    const bool page10_unmapped = !is_page_mapped(data, 10 * page, page);
+    const bool eof_page_mapped = is_page_mapped(data, last_page, page);
+
+    t.assert_true("page before kept range unmapped", page1_unmapped);
+    t.assert_true("shared page stays mapped", page2_mapped);
+    t.assert_true("adjacent page without full gap stays mapped", page3_mapped);
+    t.assert_true("single full interior gap page unmapped", page4_unmapped);
+    t.assert_true("overlapping range page stays mapped", page5_mapped);
+    t.assert_true("empty range does not pin page", page10_unmapped);
+    t.assert_true("partial EOF page stays mapped", eof_page_mapped);
+#else
+    (void) last_page;
+#endif
+
+    for (const auto & r : used) {
+        if (r.first < r.second) {
+            t.assert_true("shared-page kept bytes intact", matches(data + r.first, r.first, r.second - r.first));
+        }
+    }
+}
+
+static void check_mmap_unmap_edge_cases(testing & t, const std::filesystem::path & path) {
+    if (!llama_mmap::SUPPORTED) {
+        return;
+    }
+
+    const size_t page = test_page_size();
+    const size_t last_page = (test_file_size - 1) & ~(page - 1);
+
+    // full unmap via empty used list + repeated/out-of-bounds calls
+    {
+        llama_file file(path.string().c_str(), "rb");
+        llama_mmap mapping(&file, 0, false);
+        const auto * data = static_cast<const uint8_t *>(mapping.addr());
+        if (!t.assert_true("mapping has an address", data != nullptr)) {
+            return;
+        }
+
+        mapping.unmap_unused({});
+
+#if defined(_POSIX_MAPPED_FILES)
+        const bool all_unmapped =
+            !is_page_mapped(data, 0, page) &&
+            !is_page_mapped(data, 10 * page, page) &&
+            !is_page_mapped(data, last_page, page);
+        t.assert_true("empty used list unmaps entire file", all_unmapped);
+#else
+        (void) last_page;
+#endif
+
+        // repeated and invalid ranges must be harmless no-ops
+        mapping.unmap_fragment(0, test_file_size);
+        mapping.unmap_fragment(10 * page, 5 * page);
+        mapping.unmap_fragment(test_file_size + page, test_file_size + 2 * page);
+    }
+
+    // repeated overlapping interior unmap_fragment calls
+    {
+        llama_file file(path.string().c_str(), "rb");
+        llama_mmap mapping(&file, 0, false);
+        const auto * data = static_cast<const uint8_t *>(mapping.addr());
+        if (!t.assert_true("mapping has an address", data != nullptr)) {
+            return;
+        }
+
+        mapping.unmap_fragment(4 * page, 8 * page);
+        mapping.unmap_fragment(4 * page, 8 * page);
+        mapping.unmap_fragment(2 * page, 10 * page);
+
+#if defined(_POSIX_MAPPED_FILES)
+        const bool kept_and_unmapped =
+            is_page_mapped(data, 1 * page, page) &&
+            !is_page_mapped(data, 2 * page, page) &&
+            !is_page_mapped(data, 6 * page, page) &&
+            !is_page_mapped(data, 9 * page, page) &&
+            is_page_mapped(data, 10 * page, page);
+        t.assert_true("overlapping interior unmaps leave expected fragments", kept_and_unmapped);
+#endif
+
+        t.assert_true("bytes before unmapped hole intact", matches(data + page, page, page));
+        t.assert_true("bytes after unmapped hole intact", matches(data + 10 * page, 10 * page, page));
+    }
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +414,8 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_mmap.unmap_interior", [&] (testing & t) { check_mmap_unmap_interior(t, test_file.path); });
+    t.test("llama_mmap.unmap_shared_pages", [&] (testing & t) { check_mmap_unmap_shared_pages(t, test_file.path); });
+    t.test("llama_mmap.unmap_edge_cases", [&] (testing & t) { check_mmap_unmap_edge_cases(t, test_file.path); });
     return t.summary();
 }
