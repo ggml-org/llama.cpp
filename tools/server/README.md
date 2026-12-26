@@ -238,7 +238,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--media-allow-private-urls` | allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: disabled, only public addresses)<br/>(env: LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS) |
 | `--models-dir PATH` | directory containing models for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_DIR) |
-| `--models-preset PATH` | path to INI file containing model presets for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_PRESET) |
+| `--models-preset PATH` | path to INI file or directory of *.ini files containing model presets for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_PRESET) |
 | `--models-max N` | for router server, maximum number of models to load simultaneously (default: 4, 0 = unlimited)<br/>(env: LLAMA_ARG_MODELS_MAX) |
 | `--models-memory-margin N` | for router server, MiB of device memory to keep free per device, unload LRU models until a new one fits (default: 0, 0 = disabled)<br/>(env: LLAMA_ARG_MODELS_MEMORY_MARGIN) |
 | `--service-sock PATH` | for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)<br/>(env: LLAMA_ARG_SERVICE_SOCK) |
@@ -2251,11 +2251,14 @@ Alternatively, you can also add GGUF based preset (see next section)
 
 ### Model presets
 
-Model presets allow advanced users to define custom configurations using an `.ini` file:
+Model presets allow advanced users to define custom configurations using an `.ini` file, or a directory of `*.ini` files loaded in filename order:
 
 ```sh
 llama-server --models-preset ./my-models.ini
+llama-server --models-preset ./presets.d
 ```
+
+When given a directory, all `*.ini` files in it are loaded in lexicographical filename order: `[*]` global sections are merged across files (later keys override earlier ones), and a repeated named section is replaced by the later file.
 
 Each section in the file defines a new preset. Keys within a section correspond to command-line arguments (without leading dashes). For example, the argument `--n-gpu-layers 123` is written as `n-gpu-layers = 123`.
 

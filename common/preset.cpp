@@ -4,6 +4,7 @@
 #include "log.h"
 #include "download.h"
 
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -342,6 +343,56 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
         } else {
             out[preset.name] = preset;
         }
+    }
+
+    return out;
+}
+
+common_presets common_preset_context::load_from_ini_dir(const std::filesystem::path & dir, common_preset & global) const {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) {
+        throw std::runtime_error("preset directory does not exist or is not a directory: " + dir.string());
+    }
+
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec) {
+        throw std::runtime_error("failed to read preset directory: " + dir.string() + ": " + ec.message());
+    }
+
+    std::vector<std::filesystem::path> files;
+    for (const auto & entry : it) {
+        const auto & path = entry.path();
+        const std::string fname = path.filename().string();
+        if (fname.empty() || fname[0] == '.' || path.extension() != ".ini") {
+            continue;
+        }
+        // follow symlinks so mounted config dirs (e.g. Kubernetes ConfigMaps) work
+        std::error_code file_ec;
+        if (!std::filesystem::is_regular_file(path, file_ec)) {
+            continue;
+        }
+        files.push_back(path);
+    }
+
+    std::sort(files.begin(), files.end(), [](const std::filesystem::path & a, const std::filesystem::path & b) {
+        return a.filename().string() < b.filename().string();
+    });
+
+    common_presets out;
+    common_preset merged_global;
+    for (const auto & file : files) {
+        common_preset file_global;
+        common_presets file_presets = load_from_ini(file, file_global);
+        if (file_global.name == "*") {
+            merged_global.name = "*";
+            merged_global.merge(file_global);
+        }
+        for (auto & [name, preset] : file_presets) {
+            out[name] = std::move(preset);
+        }
+    }
+    if (merged_global.name == "*") {
+        global = std::move(merged_global);
     }
 
     return out;

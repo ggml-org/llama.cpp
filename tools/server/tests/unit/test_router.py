@@ -681,6 +681,82 @@ def test_router_reload_models():
         os.remove(preset_path)
 
 
+def test_router_models_preset_dir():
+    """--models-preset accepts a directory of *.ini files merged in filename order and re-read on reload."""
+    global server
+    server.n_ctx = None
+    server.n_batch = None
+
+    preset_dir = os.path.join(TMP_DIR, "test_preset_dir")
+    shutil.rmtree(preset_dir, ignore_errors=True)
+    os.makedirs(preset_dir)
+
+    try:
+        with open(os.path.join(preset_dir, "00-global.ini"), "w") as f:
+            f.write(
+                "[*]\n"
+                "ctx-size = 512\n"
+                "batch-size = 256\n"
+            )
+        with open(os.path.join(preset_dir, "10-models.ini"), "w") as f:
+            f.write(
+                "[model-dir-a]\n"
+                "hf-repo = ggml-org-dev/test-model-stories260K\n"
+                "\n"
+                "[model-dir-b]\n"
+                "hf-repo = ggml-org-dev/test-model-stories260K-infill\n"
+            )
+        with open(os.path.join(preset_dir, "20-override.ini"), "w") as f:
+            f.write(
+                "[*]\n"
+                "ctx-size = 1024\n"
+                "\n"
+                "[model-dir-a]\n"
+                "hf-repo = ggml-org-dev/test-model-stories260K-infill\n"
+                "alias = dir-override\n"
+            )
+        with open(os.path.join(preset_dir, "ignored.txt"), "w") as f:
+            f.write("not valid ini [[[")
+
+        server.models_preset = preset_dir
+        server.start()
+
+        ids = _get_model_ids(is_reload=False)
+        assert "model-dir-a" in ids
+        assert "model-dir-b" in ids
+
+        entry_a = _get_model_entry("model-dir-a")
+        assert "dir-override" in entry_a.get("aliases", [])
+        assert "ctx-size = 1024" in entry_a["status"]["preset"]
+        assert "batch-size = 256" in entry_a["status"]["preset"]
+
+        entry_b = _get_model_entry("model-dir-b")
+        assert "ctx-size = 1024" in entry_b["status"]["preset"]
+        assert "batch-size = 256" in entry_b["status"]["preset"]
+
+        # Remove 10-models.ini and 20-override.ini, add 15-b.ini and 30-c.ini, then reload
+        os.remove(os.path.join(preset_dir, "10-models.ini"))
+        os.remove(os.path.join(preset_dir, "20-override.ini"))
+        with open(os.path.join(preset_dir, "15-b.ini"), "w") as f:
+            f.write(
+                "[model-dir-b]\n"
+                "hf-repo = ggml-org-dev/test-model-stories260K-infill\n"
+            )
+        with open(os.path.join(preset_dir, "30-c.ini"), "w") as f:
+            f.write(
+                "[model-dir-c]\n"
+                "hf-repo = ggml-org-dev/test-model-stories260K\n"
+            )
+
+        ids = _get_model_ids(is_reload=True)
+        assert "model-dir-a" not in ids
+        assert "model-dir-b" in ids
+        assert "model-dir-c" in ids
+        assert "ctx-size = 512" in _get_model_entry("model-dir-b")["status"]["preset"]
+    finally:
+        shutil.rmtree(preset_dir, ignore_errors=True)
+
+
 def test_router_dedup_cache_models():
     """dedup-cache-models hides the cache entry backing a preset from GET /models"""
     global server
