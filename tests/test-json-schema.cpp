@@ -94,6 +94,23 @@ static void test_integer(testing & t) {
         t.assert_equal("minimum", 2, i.minimum);
         t.assert_equal("maximum", 9, i.maximum);
     });
+
+    t.test("exclusive bounds next to int64 limits", [](testing & t) {
+        auto doc_min = parse(R"({"type": "integer", "exclusiveMinimum": 9223372036854775806})");
+        const auto & i_min = root<common_chat_schema_integer>(t, doc_min);
+        t.assert_equal("minimum", INT64_MAX, i_min.minimum);
+        t.assert_equal("maximum", INT64_MAX, i_min.maximum);
+
+        auto doc_max = parse(R"({"type": "integer", "exclusiveMaximum": -9223372036854775807})");
+        const auto & i_max = root<common_chat_schema_integer>(t, doc_max);
+        t.assert_equal("minimum", INT64_MIN, i_max.minimum);
+        t.assert_equal("maximum", INT64_MIN, i_max.maximum);
+    });
+
+    t.test("exclusive bounds that admit no int64 are rejected", [](testing & t) {
+        assert_error(t, R"({"type": "integer", "exclusiveMinimum": 9223372036854775807})", "exclusiveMinimum is too large");
+        assert_error(t, R"({"type": "integer", "exclusiveMaximum": -9223372036854775808})", "exclusiveMaximum is too small");
+    });
 }
 
 static void test_string(testing & t) {

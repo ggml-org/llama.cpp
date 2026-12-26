@@ -226,12 +226,20 @@ class common_chat_schema_builder {
         if (schema.contains("minimum")) {
             node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
         } else if (schema.contains("exclusiveMinimum")) {
-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
+            const int64_t bound = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false);
+            if (bound == INT64_MAX) {
+                fail(path, "exclusiveMinimum is too large");
+            }
+            node->minimum = bound + 1;
         }
         if (schema.contains("maximum")) {
             node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
         } else if (schema.contains("exclusiveMaximum")) {
-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
+            const int64_t bound = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true);
+            if (bound == INT64_MIN) {
+                fail(path, "exclusiveMaximum is too small");
+            }
+            node->maximum = bound - 1;
         }
         return node;
     }
