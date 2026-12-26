@@ -1150,6 +1150,41 @@ static void test_decision_escape(testing & t) {
     });
 }
 
+static void test_mtmd_per_request_media_marker(testing & t) {
+    const std::string global_marker = get_media_marker();
+    const std::string req_marker_1  = get_media_marker(false);
+    const std::string req_marker_2  = get_media_marker(false);
+    t.assert_true("per-request marker differs from global", req_marker_1 != global_marker);
+    t.assert_true("per-request markers are distinct",       req_marker_1 != req_marker_2);
+
+    const mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+    const std::vector<raw_buffer> one_file = { raw_buffer{1, 2, 3} };
+
+    auto expect_mismatch = [&](const char * name, const std::string & prompt, const std::vector<raw_buffer> & files, const std::string & expected) {
+        std::string error;
+        try {
+            process_mtmd_prompt(nullptr, prompt, files, init_opt, /* is_placeholder */ false, req_marker_1);
+        } catch (const std::invalid_argument & e) {
+            error = e.what();
+        }
+        t.assert_true(std::string(name) + ": " + error, error.find(expected) != std::string::npos);
+    };
+
+    // global marker in prompt text must not be counted as a media slot when a per-request marker is supplied
+    expect_mismatch("global marker ignored",
+        "text " + global_marker + " " + global_marker,
+        one_file,
+        "number of media markers in the prompt (0) does not match number of media files (1)");
+    expect_mismatch("only per-request marker counted (1 vs 0)",
+        "text " + global_marker + " " + req_marker_1 + " " + global_marker,
+        {},
+        "number of media markers in the prompt (1) does not match number of media files (0)");
+    expect_mismatch("only per-request markers counted (2 vs 1)",
+        req_marker_1 + global_marker + req_marker_1,
+        one_file,
+        "number of media markers in the prompt (2) does not match number of media files (1)");
+}
+
 static void test_rerank_template(testing & t) {
     struct test_case {
         const char * name;
@@ -1904,6 +1939,7 @@ int main(int argc, char ** argv) {
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
     t.test("decision_escape",                 test_decision_escape);
+    t.test("mtmd_per_request_media_marker",   test_mtmd_per_request_media_marker);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
     t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
