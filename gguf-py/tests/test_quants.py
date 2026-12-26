@@ -73,6 +73,7 @@ class GGMLQuants:
             "f8_e4m3",
             "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
             "iq4_nl", "iq4_xs",
+            "q3_8", "q3_16", "q2_8", "q2_16",
         ):
             dequant_func: ctypes._NamedFuncPointer = getattr(self.libggml, "dequantize_row_" + t)
             dequant_func.restype = None
