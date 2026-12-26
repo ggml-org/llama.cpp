@@ -46,6 +46,16 @@ struct common_speculative_output_limits {
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft);
 
+struct common_speculative_draft_geometry {
+    int32_t n_block_tokens;  // tokens in one draft forward decode block
+    int32_t n_verify_tokens; // max returned draft prefix to verify
+    bool    fits;            // false when the full block does not fit in n_ctx at pos0
+};
+
+// DFlash2 draft block geometry at pos0; full_block keeps the trained block and truncates the returned prefix
+common_speculative_draft_geometry common_speculative_draft_dflash2_geometry(
+        bool full_block, int32_t n_max, int32_t block_size, int64_t pos0, int64_t n_ctx);
+
 // return true if the target and draft models have compatible vocabs
 bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
 

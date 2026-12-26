@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    bool full_block = false; // DFlash2: keep the trained full draft block geometry and truncate only the returned prefix (default: off)
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
