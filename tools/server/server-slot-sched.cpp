@@ -29,7 +29,8 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a state whose SWA cache still holds position 0 holds the whole prefix
+    if (pos_min < pos_min_thold || (n_swa > 0 && pos_min == 0)) {
         return res;
     }
 
