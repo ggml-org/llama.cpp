@@ -1263,6 +1263,114 @@ static bool llama_grammar_detect_left_recursion(
     return false;
 }
 
+// left recursion with elements after the reference grows the stack forever in llama_grammar_advance_stack
+// a reference in tail position is fine: the stack does not grow and repeated stacks are skipped
+static bool llama_grammar_detect_growing_left_recursion(const llama_grammar_rules & rules) {
+    const size_t n_rules = rules.size();
+
+    // find the rules that may be empty, also through other rules
+    std::vector<bool> may_be_empty(n_rules);
+    std::vector<std::pair<size_t, size_t>> todo; // (rule, position) in an alternate that may be empty
+    std::vector<std::vector<std::pair<size_t, size_t>>> waiting(n_rules); // positions blocked on a rule
+    for (size_t i = 0; i < n_rules; i++) {
+        for (size_t j = 0; j < rules[i].size(); j++) {
+            if (j == 0 || rules[i][j - 1].type == LLAMA_GRETYPE_ALT) {
+                todo.emplace_back(i, j);
+            }
+        }
+    }
+    while (!todo.empty()) {
+        const auto [i, j] = todo.back();
+        todo.pop_back();
+        const llama_grammar_element & elem = rules[i][j];
+        if (llama_grammar_is_end_of_sequence(&elem)) {
+            if (!may_be_empty[i]) {
+                may_be_empty[i] = true;
+                todo.insert(todo.end(), waiting[i].begin(), waiting[i].end());
+            }
+        } else if (elem.type == LLAMA_GRETYPE_RULE_REF) {
+            if (may_be_empty[elem.value]) {
+                todo.emplace_back(i, j + 1);
+            } else {
+                waiting[elem.value].emplace_back(i, j);
+            }
+        }
+    }
+
+    // graph of the leftmost references
+    std::vector<std::vector<size_t>> refs(n_rules);
+    std::vector<std::vector<size_t>> refs_reverse(n_rules);
+    std::vector<std::pair<size_t, size_t>> refs_growing;
+    for (size_t i = 0; i < n_rules; i++) {
+        bool leftmost = true;
+        for (size_t j = 0; j < rules[i].size(); j++) {
+            const llama_grammar_element & elem = rules[i][j];
+            if (llama_grammar_is_end_of_sequence(&elem)) {
+                leftmost = true;
+            } else if (leftmost && elem.type == LLAMA_GRETYPE_RULE_REF) {
+                refs[i].push_back(elem.value);
+                refs_reverse[elem.value].push_back(i);
+                if (!llama_grammar_is_end_of_sequence(&rules[i][j + 1])) {
+                    refs_growing.emplace_back(i, elem.value);
+                }
+                leftmost = may_be_empty[elem.value];
+            } else {
+                leftmost = false;
+            }
+        }
+    }
+
+    // strongly connected components (Kosaraju), without recursion
+    std::vector<size_t> order;
+    std::vector<bool> visited(n_rules);
+    std::vector<std::pair<size_t, size_t>> path; // (rule, next reference)
+    for (size_t i = 0; i < n_rules; i++) {
+        if (visited[i]) {
+            continue;
+        }
+        visited[i] = true;
+        path.emplace_back(i, 0);
+        while (!path.empty()) {
+            const size_t rule = path.back().first;
+            const size_t k    = path.back().second++;
+            if (k == refs[rule].size()) {
+                order.push_back(rule);
+                path.pop_back();
+            } else if (!visited[refs[rule][k]]) {
+                visited[refs[rule][k]] = true;
+                path.emplace_back(refs[rule][k], 0);
+            }
+        }
+    }
+
+    std::vector<size_t> component(n_rules, n_rules);
+    std::vector<size_t> stack;
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        if (component[*it] != n_rules) {
+            continue;
+        }
+        component[*it] = *it;
+        stack.push_back(*it);
+        while (!stack.empty()) {
+            const size_t rule = stack.back();
+            stack.pop_back();
+            for (const size_t prev : refs_reverse[rule]) {
+                if (component[prev] == n_rules) {
+                    component[prev] = *it;
+                    stack.push_back(prev);
+                }
+            }
+        }
+    }
+
+    for (const auto & [from, to] : refs_growing) {
+        if (component[from] == component[to]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const llama_grammar_rules & llama_grammar_get_rules(const struct llama_grammar * grammar) {
     return *grammar->rules;
 }
@@ -1509,6 +1617,11 @@ struct llama_grammar * llama_grammar_init_impl(
         return nullptr;
     }
 
+    if (llama_grammar_detect_growing_left_recursion(vec_rules)) {
+        LLAMA_LOG_ERROR("unsupported grammar, left recursion detected\n");
+        return nullptr;
+    }
+
     // loop over alternates of start rule to build initial stacks
     llama_grammar_stacks stacks;
     pos = vec_rules[start_rule_index].data();
@@ -1611,6 +1724,11 @@ struct llama_grammar * llama_grammar_init_impl(
         }
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("unsupported grammar: %s\n", err.what());
+        return nullptr;
+    }
+
+    if (llama_grammar_detect_growing_left_recursion(vec_rules)) {
+        LLAMA_LOG_ERROR("unsupported grammar, left recursion detected\n");
         return nullptr;
     }
 

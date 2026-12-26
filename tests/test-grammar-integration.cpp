@@ -1067,6 +1067,29 @@ static void test_failure_left_recursion() {
         empty ::= "blah" | )""";
     assert(test_build_grammar_fails(hardest_str));
 
+    // left recursion behind a rule that is empty only through another rule
+    const std::string transitive_str = R"""(
+        root ::= a root "x" | "y"
+        a ::= b
+        b ::= "")""";
+    assert(test_build_grammar_fails(transitive_str));
+
+    // same, with the recursion and the elements after it in different rules
+    const std::string indirect_str = R"""(
+        root ::= a foo | "y"
+        foo ::= root | a root "x"
+        a ::= b b
+        b ::= "z" | )""";
+    assert(test_build_grammar_fails(indirect_str));
+
+    // the reference is in tail position, the stack does not grow
+    llama_grammar * tail = build_grammar(R"""(
+        root ::= a root | "y"
+        a ::= b
+        b ::= "x" | )""");
+    assert(tail != nullptr);
+    llama_grammar_free_impl(tail);
+
     const auto chain = [](int n) {
         std::string s = "root ::= r0\n";
         for (int i = 0; i < n; i++) {
