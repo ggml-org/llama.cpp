@@ -40,6 +40,9 @@ bool mtmd_apple_hw_resize_rgb(
 // (out_hist384 != nullptr; roi_x/y/w/h are in first-pass output coordinates, or 0 for full frame)
 // and optional YCbCr-only NV12 hardware enhancement + denoise (enhance_nv12 == true, ignored on BGRA).
 // src_iosurface is an IOSurfaceRef passed as void* to keep C++ headers Objective-C-free.
+// Planar (NV12) sources must be created with explicit kIOSurfacePlaneInfo for both
+// planes (chroma plane: element width/height 2, bytes per element 2); without it the
+// scaler reads the chroma plane at the wrong offset and returns green pixels.
 bool mtmd_apple_hw_resize_iosurface_to_rgb(
     void * src_iosurface,
     int dst_w,

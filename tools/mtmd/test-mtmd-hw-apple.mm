@@ -15,6 +15,9 @@
 
 #include "mtmd-hw-apple.h"
 
+#include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -22,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <tuple>
 #include <vector>
 
 static int failures = 0;
@@ -189,6 +193,81 @@ int main(int argc, char ** argv) {
         double cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         std::printf("  timing: hw median %.3f ms  cpu reference %.3f ms  (gpu resize path: none in mtmd)\n",
                     median(hw_ms), cpu_ms);
+    }
+
+    // ---- NV12 IOSurface resize: left half red, right half blue ----
+    // Regression: a gray NV12 test passed at the centre but gave (0,135,0)
+    // at pixel (0,0). Check both edge and interior pixels, not only the centre.
+    {
+        const int sw = 256, sh = 128, dw = 128, dh = 64;
+        const int bpr = sw; // 256 bytes, 128-byte aligned
+        const int alloc_size = bpr * (sh + sh / 2);
+        const int fmt = (int) kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        // Planar formats need explicit plane info, or the chroma plane defaults to the wrong layout.
+        const int uv_off = sh * bpr;
+        auto plane_dict = [&](int w, int h, int b, int off, int ew, int eh, int bpe) {
+            return CFDictionaryCreate(kCFAllocatorDefault,
+                (const void *[]) { kIOSurfacePlaneWidth, kIOSurfacePlaneHeight, kIOSurfacePlaneBytesPerRow, kIOSurfacePlaneOffset, kIOSurfacePlaneElementWidth, kIOSurfacePlaneElementHeight, kIOSurfacePlaneBytesPerElement },
+                (const void *[]) { CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &w), CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &h),
+                                   CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &b), CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &off),
+                                   CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &ew), CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &eh),
+                                   CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bpe) },
+                7, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        };
+        CFDictionaryRef plane0 = plane_dict(sw, sh, bpr, 0, 1, 1, 1);
+        CFDictionaryRef plane1 = plane_dict(sw, sh, bpr, uv_off, 2, 2, 2);
+        CFArrayRef planes = CFArrayCreate(kCFAllocatorDefault, (const void *[]) { plane0, plane1 }, 2, &kCFTypeArrayCallBacks);
+        if (plane0) CFRelease(plane0);
+        if (plane1) CFRelease(plane1);
+        CFDictionaryRef props = CFDictionaryCreate(kCFAllocatorDefault,
+            (const void *[]) { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerRow, kIOSurfaceAllocSize, kIOSurfacePixelFormat, kIOSurfacePlaneInfo },
+            (const void *[]) { CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &sw), CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &sh),
+                               CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bpr), CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &alloc_size),
+                               CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fmt), planes },
+            6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (planes) CFRelease(planes);
+        IOSurfaceRef surf = props ? IOSurfaceCreate(props) : nullptr;
+        if (props) CFRelease(props);
+        CHECK(surf != nullptr, "NV12 IOSurfaceCreate failed");
+        if (surf) {
+            CHECK(IOSurfaceGetPixelFormat(surf) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, "NV12 pixel format mismatch");
+            CHECK(IOSurfaceGetBytesPerRow(surf) == (CFIndex) bpr, "NV12 bpr %ld != %d", (long) IOSurfaceGetBytesPerRow(surf), bpr);
+            bool locked = IOSurfaceLock(surf, 0, nullptr) == kIOReturnSuccess;
+            CHECK(locked, "NV12 IOSurfaceLock failed");
+            if (locked) {
+                uint8_t * base = (uint8_t *) IOSurfaceGetBaseAddress(surf);
+                uint8_t * yplane = base;
+                uint8_t * uvplane = base + (CFIndex) sh * bpr;
+                for (int y = 0; y < sh; ++y)
+                    for (int x = 0; x < sw; ++x)
+                        yplane[(size_t) y * bpr + x] = (x < sw / 2) ? 76 : 29;
+                for (int cy = 0; cy < sh / 2; ++cy)
+                    for (int cx = 0; cx < sw / 2; ++cx) {
+                        if (cx * 2 < sw / 2) { uvplane[(size_t) cy * bpr + cx * 2] = 85;  uvplane[(size_t) cy * bpr + cx * 2 + 1] = 255; }
+                        else                  { uvplane[(size_t) cy * bpr + cx * 2] = 255; uvplane[(size_t) cy * bpr + cx * 2 + 1] = 107; }
+                    }
+                IOSurfaceUnlock(surf, 0, nullptr);
+            }
+            std::vector<uint8_t> hw((size_t) dw * (size_t) dh * 3);
+            bool ok = mtmd_apple_hw_resize_iosurface_to_rgb(surf, dw, dh, hw.data());
+            CHECK(ok, "NV12 hardware resize returned false");
+            if (ok) {
+                auto px = [&](int x, int y, const char * name) {
+                    size_t i = ((size_t) y * dw + x) * 3;
+                    std::printf("NV12 %s (%d,%d) = %d,%d,%d\n", name, x, y, hw[i], hw[i+1], hw[i+2]);
+                    return std::tuple<int,int,int>(hw[i], hw[i+1], hw[i+2]);
+                };
+                auto p00 = px(0, 0, "first");
+                auto p_in = px(8, 8, "left interior");
+                auto p_rb = px(dw - 1, dh - 1, "last");
+                auto p_ri = px(dw - 9, dh - 9, "right interior");
+                CHECK(std::get<0>(p00) > 180 && std::get<1>(p00) < 90 && std::get<2>(p00) < 90, "NV12 first pixel not red");
+                CHECK(std::get<0>(p_in) > 180 && std::get<1>(p_in) < 90, "NV12 left interior not red");
+                CHECK(std::get<2>(p_rb) > 180 && std::get<0>(p_rb) < 90 && std::get<1>(p_rb) < 90, "NV12 last pixel not blue");
+                CHECK(std::get<2>(p_ri) > 180 && std::get<0>(p_ri) < 90, "NV12 right interior not blue");
+            }
+            CFRelease(surf);
+        }
     }
 
     // ---- hardware decode: real JPEG from the tree ----
