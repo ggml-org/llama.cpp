@@ -2274,6 +2274,90 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// T5 v1.0 scales its logits by 1/sqrt(n_embd), v1.1 (gated FFN) does not. Old GGUFs have no logit scale, so it is detected from the tensors
+static int test_t5_logit_scale(const size_t seed, const float stdev) {
+    struct {
+        ggml_log_callback callback;
+        void * user_data;
+    } log_old;
+    llama_log_get(&log_old.callback, &log_old.user_data);
+    llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            LOG_ERR("%s", text);
+        }
+    }, nullptr);
+
+    struct source {
+        tensor_data_params params;
+        std::vector<ggml_tensor *> tensors;
+    } src = { { seed, stdev, false }, {} };
+
+    gguf_context_ptr meta = get_gguf_ctx(LLM_ARCH_T5, false);
+    llama_model_params model_params = llama_model_default_params();
+    ggml_backend_dev_t no_devs[] = { nullptr };
+    model_params.devices = no_devs;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), [](ggml_tensor * tensor, void * userdata) {
+        source & src = *(source *) userdata;
+        set_tensor_data(tensor, &src.params);
+        src.tensors.push_back(tensor);
+    }, &src, model_params));
+    if (!model) {
+        throw std::runtime_error("failed to create llama model");
+    }
+
+    const std::vector<llama_token> tokens = get_tokens(16, 128, seed);
+    const std::string key = llama_arch_kv_name(LLM_ARCH_T5, LLM_KV_LOGIT_SCALE);
+
+    // write a GGUF with tied output and load it from disk, the detection needs a real tensor list. scale 0 = no key
+    auto run = [&](const bool gated, const float scale) {
+        gguf_context_ptr gguf_ctx(gguf_init_empty());
+        gguf_set_kv(gguf_ctx.get(), meta.get());
+        gguf_remove_key(gguf_ctx.get(), key.c_str());
+        if (scale != 0.0f) {
+            gguf_set_val_f32(gguf_ctx.get(), key.c_str(), scale);
+        }
+        for (const ggml_tensor * tensor : src.tensors) {
+            const std::string name = tensor->name;
+            if (name != "output.weight" && (gated || name.find("ffn_gate") == std::string::npos)) {
+                gguf_add_tensor(gguf_ctx.get(), tensor);
+            }
+        }
+        const std::string path = get_tmp_gguf_path();
+        GGML_ASSERT(gguf_write_to_file(gguf_ctx.get(), path.c_str(), false));
+        FILE * file = fopen(path.c_str(), "rb");
+        GGML_ASSERT(file);
+        auto mc = get_model_and_ctx(nullptr, file, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, true);
+        std::vector<float> logits = get_logits(mc.first.get(), mc.second.get(), tokens, true);
+        mc.second.reset();
+        mc.first.reset();
+        fclose(file);
+        std::filesystem::remove(path);
+        return logits;
+    };
+
+    size_t n_failed = 0;
+    auto check = [&](const char * name, const std::vector<float> & logits, std::vector<float> expected, const float scale) {
+        for (float & v : expected) {
+            v *= scale;
+        }
+        const double err = nmse(expected, logits);
+        const bool ok = err < 1e-10;
+        LOG("t5 logit_scale: %s: nmse = %.2e %s\n", name, err, ok ? "OK" : "FAIL");
+        n_failed += !ok;
+    };
+
+    const float scale_v10 = 1.0f/sqrtf(256.0f); // n_embd = 256
+    const std::vector<float> l_v10 = run(false, 1.0f);
+    const std::vector<float> l_v11 = run(true,  1.0f);
+    check("key",          run(false, 0.5f), l_v10, 0.5f);
+    check("no key, v1.0", run(false, 0.0f), l_v10, scale_v10);
+    check("no key, v1.1", run(true,  0.0f), l_v11, 1.0f);
+    LOG(n_failed == 0 ? "Summary: t5 logit_scale test passed\n" : "Summary: t5 logit_scale test failed\n");
+
+    llama_log_set(log_old.callback, log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2413,9 +2497,12 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
-            return test_llama4_rope_pattern(seed, stdev, verbosity);
+            ret = test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_T5) && target_backend == nullptr) {
+            ret = test_t5_logit_scale(seed, stdev);
         }
         return ret;
     } catch (const std::exception & err) {
