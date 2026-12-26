@@ -409,6 +409,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t moe_cache_host_size; // host RAM tier in bytes between the device cache and the model files, 0 = disabled [EXPERIMENTAL]
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]

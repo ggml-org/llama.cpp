@@ -888,6 +888,18 @@ static void set_borrow_tensor(ggml_tensor * t, void *) {
     set_tensor(t, data);
 }
 
+// each token selects other experts: no bias of the router, and embeddings that are large against the output of the layers
+static void set_unbiased_tensor(ggml_tensor * t, void *) {
+    std::mt19937 gen(std::hash<std::string>{}(t->name));
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    std::vector<float> data(ggml_nelements(t));
+    const float scale = strstr(t->name, "exp_probs_b") != nullptr ? 0.0f : strstr(t->name, "token_embd") != nullptr ? 10.0f : 1.0f;
+    for (float & v : data) {
+        v = scale*dist(gen);
+    }
+    set_tensor(t, data);
+}
+
 static gguf_context_ptr borrow_model_meta() {
     // four main MoE layers and one MTP layer
     gguf_context_ptr meta(gguf_init_empty());
@@ -917,7 +929,8 @@ static gguf_context_ptr borrow_model_meta() {
     return meta;
 }
 
-static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
+// host_size > 0: a host tier smaller than the experts, which the borrowed layers share with the layers that they come from
+static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, size_t host_size = 0) {
     gguf_context_ptr meta = borrow_model_meta();
     ggml_backend_dev_t cpu[] = { nullptr };
     llama_model_params mp = llama_model_default_params();
@@ -929,6 +942,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
     mp.devices               = devs;
     mp.tensor_buft_overrides = overrides;
+    mp.no_host               = host_size > 0; // pinned host experts have no host tier
     llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
     if (!model_cpu || !model) {
         err = "failed to create model";
@@ -944,6 +958,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
 
     // the layer that stays in the regular cache has 20 slots, enough for ubatches of 9 tokens
     cp.moe_cache_size = 6144*1024;
+    cp.moe_cache_host_size = host_size;
     llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
     if (!ctx_cpu || !ctx) {
         err = "failed to create context";
@@ -973,6 +988,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
 
     llama_context_params cp_draft = cp;
     cp_draft.moe_cache_size = 0;
+    cp_draft.moe_cache_host_size = 0;
     cp_draft.ctx_other      = ctx.get();
     llama_context_ptr draft(llama_init_from_model(model.get(), cp_draft));
     if (!draft) {
@@ -1045,7 +1061,126 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
         }
         pos += n;
     }
+
+    // every expert that the lookups on the host upload went through the host tier, also those of the borrowed layers
+    if (host_size > 0) {
+        const auto info = llama_test_get_moe_cache_host_info(ctx.get());
+        if (info.n_slots == 0 || info.hits + info.misses == 0 || info.hits + info.misses + info.fallback != info.device_misses) {
+            err = "host tier: " + std::to_string(info.n_slots) + " slots, " + std::to_string(info.device_misses) + " device misses, " +
+                std::to_string(info.hits) + " hits, " + std::to_string(info.misses) + " misses, " + std::to_string(info.fallback) + " fallback";
+            return TEST_FAIL;
+        }
+    }
     return TEST_OK;
+}
+
+// large batches read and fill a host tier that is smaller than the experts of one layer
+// the reference has no MoE cache and runs on the same device, so that both select the same experts
+static test_result test_host_large(ggml_backend_dev_t dev, std::string & err) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    mp.no_host               = true; // pinned host experts have no host tier
+    mp.load_mtp              = true;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_unbiased_tensor, nullptr, mp));
+    if (!model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 256;
+    cp.n_ubatch        = 128;
+    llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cp));
+    cp.moe_cache_size      = 6*1024*1024;
+    cp.moe_cache_host_size = 8*1024*1024;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx_ref || !ctx) {
+        err = "failed to create context";
+        return TEST_FAIL;
+    }
+    // every ubatch copies the host experts (GGML_OP_OFFLOAD_MIN_BATCH=1), so none looks up the cache
+    if (llama_test_get_moe_cache_borrow_info(ctx.get(), dev).n_tokens == 0) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    size_t n_hit  = 0;
+    size_t n_miss = 0;
+    // decode n tokens from first on in an empty context, n_hit and n_miss are the expert tensors that large batches used
+    auto decode = [&](int first, int n) {
+        const std::string at = "tokens " + std::to_string(first) + " to " + std::to_string(first + n - 1) + ": ";
+        const auto before = llama_test_get_moe_cache_host_info(ctx.get());
+        for (llama_context * cur : { ctx_ref.get(), ctx.get() }) {
+            llama_memory_clear(llama_get_memory(cur), true);
+            common_batch batch(cur);
+            for (int i = 0; i < n; ++i) {
+                batch.add((first + i) % n_vocab, i, 0, true);
+            }
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = at + "failed to decode";
+                return false;
+            }
+        }
+        double error = 0.0;
+        double norm  = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const float * out = llama_get_logits_ith(ctx.get(), i);
+            const float * ref = llama_get_logits_ith(ctx_ref.get(), i);
+            if (!out || !ref) {
+                err = at + "missing logits";
+                return false;
+            }
+            for (int j = 0; j < n_vocab; ++j) {
+                error += (out[j] - ref[j])*(out[j] - ref[j]);
+                norm  += ref[j]*ref[j];
+            }
+        }
+        if (!(error/norm <= 1e-6)) {
+            err = at + "NMSE is too high";
+            return false;
+        }
+        const auto after = llama_test_get_moe_cache_host_info(ctx.get());
+        n_hit  = after.large_hits   - before.large_hits;
+        n_miss = after.large_misses - before.large_misses;
+        return true;
+    };
+
+    // the first batch fills the tier, the second one reads it
+    // they use nearly all the experts, so the expert in the last slot of the tier is followed by one that is not in the tier
+    if (!decode(0, 128) || !decode(0, 128)) {
+        return TEST_FAIL;
+    }
+    if (n_hit == 0 || n_miss == 0) {
+        err = "large batch after the fill: " + std::to_string(n_hit) + " hits, " + std::to_string(n_miss) + " misses";
+        return TEST_FAIL;
+    }
+
+    // the small batches put experts in both caches, the large batch gives their slots in the tier to its misses, so the same batch misses less
+    for (int first = 0; first < 32; first += 4) {
+        if (!decode(first, 4)) {
+            return TEST_FAIL;
+        }
+    }
+    if (!decode(0, 128)) {
+        return TEST_FAIL;
+    }
+    const size_t n_miss_before = n_miss;
+    if (!decode(0, 128)) {
+        return TEST_FAIL;
+    }
+    if (n_miss >= n_miss_before) {
+        err = "large batch after small batches: " + std::to_string(n_miss_before) + " misses, then " + std::to_string(n_miss);
+        return TEST_FAIL;
+    }
+
+    // the small batches read the slots that the large batches filled
+    return decode(32, 4) && decode(64, 4) ? TEST_OK : TEST_FAIL;
 }
 
 struct test_case {
@@ -1092,9 +1227,9 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
     return ggml_backend_dev_offload_op(dev, &probe);
 }
 
-static test_case borrow_case() {
-    return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
-        return test_borrow(dev, err);
+static test_case borrow_case(size_t host_size = 0) {
+    return { host_size > 0 ? "borrow, host tier" : "borrow", [=](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_borrow(dev, err, host_size);
     } };
 }
 
@@ -1155,6 +1290,10 @@ int main(void) {
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
             tests.push_back(borrow_case());
+            tests.push_back(borrow_case(8*1024*1024));
+            tests.push_back({ "large batches, host tier", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+                return test_host_large(dev, err);
+            } });
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));

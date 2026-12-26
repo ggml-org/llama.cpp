@@ -9,6 +9,7 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+struct llama_test_moe_cache_host_info;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -54,8 +55,9 @@ class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // host_size is a host RAM tier between the cache and the model files, its misses are read into it (with direct I/O when it is on)
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t host_size);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -93,9 +95,9 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
-    // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
-    // returns false if direct I/O is not used for w
-    bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+    // for large batches: upload size bytes at offset of the host experts w to the copy dst of w, from the host tier, which this also fills, or queued with direct I/O
+    // returns false if neither is used for w
+    bool upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
@@ -115,6 +117,9 @@ public:
     // the same for one device of a model, before a cache exists: 0 also if the device cannot lend its compute buffer (see borrow_backends)
     static uint32_t borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev);
 
+    // the host experts that a cache of the model would cache, before a cache exists (see llama_model_moe_cache_host_experts_size)
+    static size_t host_experts_size(const llama_model & model);
+
     // the devices that can lend their compute buffer
     std::vector<ggml_backend_t> borrow_backends() const;
 
@@ -133,6 +138,7 @@ public:
     void build_borrow(const llm_graph_context & g, bool decoder) const;
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
+    llama_test_moe_cache_host_info host_info() const;
 
 private:
     struct impl;
