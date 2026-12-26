@@ -1333,6 +1333,48 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// the h_nextn rows in the device buffer must match the rows extracted to host memory
+static bool check_nextn_dev_rows(llama_model * model, const std::vector<llama_token> & tokens) {
+    const int64_t n_tokens = 8;
+    const int64_t n_embd   = llama_model_n_embd_nextn(model);
+
+    std::vector<float> rows[2];
+    for (const bool dev : {false, true}) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 64;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        llama_set_embeddings_nextn(lctx.get(), true, false);
+        if (dev && !llama_set_embeddings_nextn_dev(lctx.get(), true)) {
+            return true; // no device buffer, e.g. on the CPU
+        }
+
+        common_batch batch(lctx.get());
+        for (int64_t i = 0; i < n_tokens; i++) {
+            batch.add(tokens[i], i, 0, i == n_tokens - 1);
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        rows[dev].resize(n_tokens*n_embd);
+        if (dev) {
+            if (!llama_get_embeddings_nextn_rows(lctx.get(), 0, n_tokens, rows[dev].data())) {
+                return false;
+            }
+        } else {
+            const float * h = llama_get_embeddings_nextn(lctx.get());
+            std::copy(h, h + n_tokens*n_embd, rows[dev].begin());
+        }
+    }
+    return nmse(rows[0], rows[1]) <= 1e-6;
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1808,6 +1850,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (!encode && !check_causal_attn_toggle(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens)) {
                             if (test_ok) {
                                 status_nmse = "\033[1;31mFAIL\033[0m (toggle)";
+                            }
+                            test_ok = false;
+                        }
+
+                        if (arch == LLM_ARCH_DEEPSEEK4 && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR && !check_nextn_dev_rows(model_and_ctx_dev.first.get(), tokens)) {
+                            if (test_ok) {
+                                status_nmse = "\033[1;31mFAIL\033[0m (nextn)";
                             }
                             test_ok = false;
                         }
