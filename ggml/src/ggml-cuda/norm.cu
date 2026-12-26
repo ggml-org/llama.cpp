@@ -68,15 +68,23 @@ static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x
 }
 
 template <int block_size>
-static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
-    // blockIdx.x: num_groups idx
+static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const float * x, float * dst, const int group_size, const int ne_sample, const int num_groups, const float eps) {
+    // blockIdx.x: sample * num_groups + group idx
     // threadIdx.x: block_size idx
-    const int start =     blockIdx.x*group_size + threadIdx.x;
-    const int end   = min(blockIdx.x*group_size + group_size,  ne_elements);
+    const int group  = blockIdx.x % num_groups;
+    const int sample = blockIdx.x / num_groups;
+    // the last group of a sample can be smaller than group_size
+    const int actual_group_size = min(group_size, ne_sample - group*group_size);
+    const int group_start       = sample*ne_sample + group*group_size;
+    const int start             = group_start + threadIdx.x;
+    const int end               = group_start + actual_group_size;
 
     float tmp = 0.0f; // partial sum for thread in warp
 
     ggml_cuda_pdl_sync();
+    if (actual_group_size <= 0) {
+        return;
+    }
     for (int j = start; j < end; j += block_size) {
         tmp += x[j];
     }
@@ -84,7 +92,7 @@ static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const flo
     extern __shared__ float s_sum[];
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
 
-    const float mean = tmp / group_size;
+    const float mean = tmp / actual_group_size;
     tmp = 0.0f;
 
     for (int j = start; j < end; j += block_size) {
@@ -95,7 +103,7 @@ static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const flo
 
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum + 32);
 
-    const float variance = tmp / group_size;
+    const float variance = tmp / actual_group_size;
     const float scale = rsqrtf(variance + eps);
     for (int j = start; j < end; j += block_size) {
         dst[j] *= scale;
@@ -535,13 +543,13 @@ static void norm_f32_cuda(const float * x,
 }
 
 static void group_norm_f32_cuda(
-        const float * x, float * dst, const int num_groups, const float eps, const int group_size, const int ne_elements, cudaStream_t stream) {
+        const float * x, float * dst, const int num_groups, const float eps, const int group_size, const int ne_sample, const int nsamples, cudaStream_t stream) {
     if (group_size < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
-        group_norm_f32<WARP_SIZE><<<num_groups, block_dims, 0, stream>>>(x, dst, group_size, ne_elements, eps);
+        group_norm_f32<WARP_SIZE><<<num_groups*nsamples, block_dims, 0, stream>>>(x, dst, group_size, ne_sample, num_groups, eps);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        group_norm_f32<1024><<<num_groups, block_dims, block_dims.x > WARP_SIZE ? 2 * 32 * sizeof(float): 0, stream>>>(x, dst, group_size, ne_elements, eps);
+        group_norm_f32<1024><<<num_groups*nsamples, block_dims, block_dims.x > WARP_SIZE ? 2 * 32 * sizeof(float): 0, stream>>>(x, dst, group_size, ne_sample, num_groups, eps);
     }
 }
 
@@ -883,7 +891,8 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     GGML_ASSERT(eps >= 0.0f);
 
     int group_size = src0->ne[0] * src0->ne[1] * ((src0->ne[2] + num_groups - 1) / num_groups);
-    group_norm_f32_cuda(src0_d, dst_d, num_groups * src0->ne[3], eps, group_size, ggml_nelements(src0), stream);
+    int ne_sample  = src0->ne[0] * src0->ne[1] * src0->ne[2];
+    group_norm_f32_cuda(src0_d, dst_d, num_groups, eps, group_size, ne_sample, src0->ne[3], stream);
 }
 
 void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
