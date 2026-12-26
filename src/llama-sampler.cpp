@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-grammar.h"
+#include "llama-ext.h"
 
 #include "ggml-cpp.h"
 
@@ -2822,6 +2823,15 @@ struct llama_sampler * llama_sampler_init_grammar_lazy_patterns(
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens) {
     return llama_sampler_init_grammar_impl(vocab, grammar_str, grammar_root, /* lazy= */ true, trigger_tokens, num_trigger_tokens, trigger_patterns, num_trigger_patterns);
+}
+
+bool llama_sampler_grammar_is_active(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
+        return false;
+    }
+
+    const auto * ctx = static_cast<const llama_sampler_grammar *>(smpl->ctx);
+    return ctx->grammar && !ctx->grammar->awaiting_trigger;
 }
 
 // penalties

@@ -580,6 +580,13 @@ struct server_slot {
         rt.reset();
     }
 
+    server_slot_stats_snapshot get_stats_snapshot() const {
+        server_slot_stats_snapshot result;
+        result.stats = stats;
+        result.has_sampler_metrics = common_sampler_get_metrics(smpl.get(), result.sampler_metrics);
+        return result;
+    }
+
     void init_sampler() const {
         common_sampler_reset(smpl.get());
 
@@ -2654,7 +2661,7 @@ private:
 
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
-            res->stats = slot.stats;
+            res->stats = slot.get_stats_snapshot();
         }
 
         queue_results.send(std::move(res));
@@ -2693,7 +2700,7 @@ private:
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
         }
-        res->stats           = slot.stats;
+        res->stats           = slot.get_stats_snapshot();
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
