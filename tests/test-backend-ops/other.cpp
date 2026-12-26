@@ -602,9 +602,16 @@ struct test_set_rows : public test_case {
     const std::array<int, 2> nr23; // broadcast only dims 2 and 3
     const int r; // rows to set
     const bool v; // view (non-contiguous src1)
+    const bool padded;
+    const bool stream_offset;
+    ggml_tensor * dst_backing = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR7(type_src, type_dst, type_idx, ne, nr23, r, v);
+        std::string s = VARS_TO_STR7(type_src, type_dst, type_idx, ne, nr23, r, v);
+        if (padded) {
+            s += "," + VARS_TO_STR2(padded, stream_offset);
+        }
+        return s;
     }
 
     test_set_rows(ggml_type type_src,
@@ -612,11 +619,25 @@ struct test_set_rows : public test_case {
             ggml_type type_idx,
             std::array<int64_t, 4> ne,
             std::array<int, 2> nr23,
-            int r, bool v = false)
-        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v) {}
+            int r, bool v = false, bool padded = false, bool stream_offset = false)
+        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), nr23(nr23), r(r), v(v),
+          padded(padded), stream_offset(stream_offset) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * dst = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], ne[2]*nr23[0], ne[3]*nr23[1]);
+        ggml_tensor * dst;
+        if (padded) {
+            GGML_ASSERT(type_dst == GGML_TYPE_F16 && type_idx == GGML_TYPE_I64);
+            GGML_ASSERT(ne[2] == 1 && ne[3] == 1 && nr23[0] == 1 && nr23[1] == 1 && !v);
+            const int64_t n_pad = 128 / sizeof(ggml_fp16_t);
+            dst_backing = ggml_new_tensor_3d(ctx, type_dst, ne[0] + n_pad, ne[1], 3);
+            ggml_set_name(dst_backing, "dst_backing");
+            dst = ggml_view_4d(ctx, dst_backing, ne[0], ne[1], 1, 1,
+                               dst_backing->nb[1], dst_backing->nb[2], dst_backing->nb[3],
+                               stream_offset ? dst_backing->nb[2] : 0);
+            GGML_ASSERT(dst->nb[1] == ggml_row_size(type_dst, ne[0]) + 128);
+        } else {
+            dst = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], ne[2]*nr23[0], ne[3]*nr23[1]);
+        }
         ggml_set_name(dst, "dst");
 
         ggml_tensor * src = ggml_new_tensor_4d(ctx, type_src, ne[0], r,     ne[2]*nr23[0], ne[3]*nr23[1]);
@@ -639,15 +660,45 @@ struct test_set_rows : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (ggml_is_view_op(t->op)) {
+            if (ggml_is_view_op(t->op) || (padded && t->view_src != nullptr)) {
                 continue;
             }
-            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+            if (padded && t == dst_backing) {
+                init_tensor_uniform(t, stream_offset ? -0.25f : 0.25f, stream_offset ? -0.25f : 0.25f);
+            } else if (padded && t->type == GGML_TYPE_I64) {
+                GGML_ASSERT(r == 1 || r == 5);
+                std::vector<int64_t> ids = r == 1 ? std::vector<int64_t>{stream_offset ? ne[1] - 1 : 0} :
+                                                   std::vector<int64_t>{0, ne[1] - 1, 3, 12, 7};
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int64_t));
+            } else if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
                 init_set_rows_row_ids(t, ne[1]);
             } else {
                 init_tensor_uniform(t);
             }
         }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (padded) {
+            std::vector<ggml_fp16_t> data(ggml_nelements(dst_backing));
+            ggml_backend_tensor_get(dst_backing, data.data(), 0, ggml_nbytes(dst_backing));
+            const ggml_fp16_t canary = ggml_fp32_to_fp16(stream_offset ? -0.25f : 0.25f);
+            for (int64_t stream = 0; stream < 3; ++stream) {
+                for (int64_t row = 0; row < ne[1]; ++row) {
+                    const bool written = r == 1 ? row == (stream_offset ? ne[1] - 1 : 0) :
+                                                 row == 0 || row == ne[1] - 1 || row == 3 || row == 12 || row == 7;
+                    for (int64_t col = 0; col < dst_backing->ne[0]; ++col) {
+                        if (stream == (stream_offset ? 1 : 0) && written && col < ne[0]) {
+                            continue;
+                        }
+                        if (data[(stream * ne[1] + row) * dst_backing->ne[0] + col] != canary) {
+                            return 1.0;
+                        }
+                    }
+                }
+            }
+        }
+        return test_case::err(a, b, n);
     }
 
     double max_nmse_err() override {
@@ -4129,6 +4180,14 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_I32, 256, 5, 4, 1, v));
     }
 
+    for (int64_t n_cols : {1024, 2048}) {
+        for (int n_rows : {1, 5}) {
+            for (bool stream_offset : {false, true}) {
+                test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I64,
+                                                          {n_cols, 17, 1, 1}, {1, 1}, n_rows, false, true, stream_offset));
+            }
+        }
+    }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_I64, { 512, 256, 1, 1 }, { 1, 1 }, 128, false));

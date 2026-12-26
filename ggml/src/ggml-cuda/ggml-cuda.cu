@@ -4324,7 +4324,22 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static bool ggml_backend_cuda_device_supports_kv_padding(ggml_backend_dev_t dev) {
+#ifdef GGML_USE_HIP
+    const auto * ctx = (ggml_backend_cuda_device_context *) dev->context;
+    const auto & info = ggml_cuda_info();
+    const int cc = info.devices[ctx->device].cc;
+    return GGML_CUDA_CC_IS_RDNA3_5(cc) && info.device_count == info.physical_device_count;
+#else
+    GGML_UNUSED(dev);
+    return false;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_dev_supports_kv_padding") == 0) {
+        return (void *) ggml_backend_cuda_device_supports_kv_padding;
+    }
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

@@ -1,8 +1,14 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
+#include "llama-io.h"
+#include "gguf.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -17,7 +23,360 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.layers.resize(n_layer);
 }
 
-int main() {
+struct padding_env {
+    bool present;
+    std::string previous;
+
+    padding_env() {
+        const char * value = std::getenv("LLAMA_KV_PADDING");
+        present = value != nullptr;
+        previous = value ? value : "";
+    }
+
+    static void set(const char * value) {
+#ifdef _WIN32
+        GGML_ASSERT(_putenv_s("LLAMA_KV_PADDING", value ? value : "") == 0);
+#else
+        GGML_ASSERT(value ? setenv("LLAMA_KV_PADDING", value, 1) == 0 : unsetenv("LLAMA_KV_PADDING") == 0);
+#endif
+    }
+
+    ~padding_env() {
+        set(present ? previous.c_str() : nullptr);
+    }
+};
+
+static std::unique_ptr<llama_model> padding_model(ggml_backend_dev_t dev) {
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_val_str(meta.get(), "general.architecture", "llama");
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+    gguf_set_val_u32(meta.get(), "llama.vocab_size", 32);
+    gguf_set_val_u32(meta.get(), "llama.context_length", 64);
+    gguf_set_val_u32(meta.get(), "llama.embedding_length", 64);
+    gguf_set_val_u32(meta.get(), "llama.feed_forward_length", 64);
+    gguf_set_val_u32(meta.get(), "llama.block_count", 3);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count", 1);
+    gguf_set_val_f32(meta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    ggml_backend_dev_t devices[] = { dev, nullptr };
+    auto params = llama_model_default_params();
+    params.devices = devices;
+    params.n_gpu_layers = dev ? 99 : 0;
+    params.no_alloc = true;
+    std::unique_ptr<llama_model> model(llama_model_init_from_user(meta.get(), [](ggml_tensor *, void *) {}, nullptr, params));
+    GGML_ASSERT(model);
+    return model;
+}
+
+static void test_padding_layout(ggml_backend_dev_t dev) {
+    padding_env env;
+    auto model = padding_model(dev);
+    const auto original = model->hparams;
+    auto & hp = model->hparams;
+    auto geometry = [&](uint32_t d, uint32_t hq, uint32_t hkv) {
+        hp = original;
+        hp.n_embd_head_k_full = hp.n_embd_head_v_full = d;
+        hp.n_embd_head_k_swa = hp.n_embd_head_v_swa = d;
+        hp.n_head_arr.fill(hq);
+        hp.n_head_kv_arr.fill(hkv);
+    };
+    auto check = [&](bool no_alloc, bool offload, bool transposed, ggml_type tk, ggml_type tv, bool selected,
+                     const llama_memory_i::layer_reuse_cb & reuse = nullptr,
+                     const llama_memory_i::layer_filter_cb & filter = nullptr,
+                     bool indexer = false, const char * directory = nullptr) {
+        llama_kv_cache kv(*model, no_alloc, hp, tk, tv, transposed, offload, false, 32, 3, 0,
+                LLAMA_SWA_TYPE_NONE, nullptr, filter, reuse, nullptr, "", indexer, directory);
+        ggml_context_ptr ctx(ggml_init({64 * ggml_tensor_overhead(), nullptr, true}));
+        for (uint32_t il : kv.get_layer_ids()) {
+            auto * k = kv.get_k_storage(il);
+            const bool padded = dev && selected && il < hp.n_layer() && !hp.is_swa(il) && !hp.is_recr(il);
+            const size_t row = ggml_row_size(tk, hp.n_embd_k_gqa(il));
+            GGML_ASSERT(k->ne[0] == hp.n_embd_k_gqa(il) && k->ne[1] == 32 && k->ne[2] == 3);
+            GGML_ASSERT(k->nb[1] == row + (padded ? 128 : 0));
+            GGML_ASSERT(k->nb[2] == 32 * k->nb[1]);
+            GGML_ASSERT(bool(k->view_src) == padded);
+            if (!transposed) {
+                llama_kv_cache::slot_info slot;
+                slot.s0 = slot.s1 = 1;
+                auto * v = kv.get_v(ctx.get(), il, 32, slot);
+                const size_t vrow = ggml_row_size(tv, hp.n_embd_v_gqa(il));
+                GGML_ASSERT(v->nb[2] == vrow + (padded ? 128 : 0));
+                GGML_ASSERT(v->nb[3] == 32 * v->nb[2]);
+                GGML_ASSERT(v->view_offs == v->nb[3]);
+                auto * key = kv.get_k(ctx.get(), il, 32, slot);
+                GGML_ASSERT(key->nb[2] == k->nb[1] && key->view_offs == k->nb[2]);
+                auto * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, hp.n_embd_head_k(il), hp.n_head_kv(il), 1);
+                auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+                auto * copy = kv.cpy_k(ctx.get(), input, ids, il, slot);
+                GGML_ASSERT(copy->src[2]->ne[1] == 96 && copy->src[2]->nb[1] == k->nb[1]);
+                auto * value_input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, hp.n_embd_head_v(il), hp.n_head_kv(il), 1);
+                auto * value_copy = kv.cpy_v(ctx.get(), value_input, ids, il, slot);
+                GGML_ASSERT(value_copy->src[2]->ne[1] == 96 && value_copy->src[2]->nb[1] == v->nb[2]);
+            }
+        }
+    };
+    struct shape { uint32_t d, hq, hkv; bool selected; };
+    const shape shapes[] = {
+        {64, 32, 32, true}, {128, 16, 8, true}, {128, 24, 8, true}, {128, 32, 8, true},
+        {128, 16, 16, true}, {128, 32, 16, true}, {128, 48, 16, true}, {128, 64, 16, true},
+        {256, 8, 4, true}, {256, 16, 4, true}, {256, 16, 8, true}, {256, 32, 8, true},
+        {64, 16, 16, false}, {64, 64, 32, false}, {128, 8, 8, false}, {128, 40, 8, false},
+        {128, 15, 8, false}, {128, 80, 16, false}, {128, 8, 4, false}, {256, 4, 4, false},
+        {256, 8, 8, false}, {256, 12, 4, false}, {256, 24, 8, false}, {80, 32, 16, false},
+    };
+    for (const char * value : {static_cast<const char *>(nullptr), "1"}) {
+        padding_env::set(value);
+        for (const auto & shape : shapes) {
+            geometry(shape.d, shape.hq, shape.hkv);
+            check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, shape.selected);
+            check(false, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, shape.selected);
+        }
+    }
+    geometry(128, 32, 8);
+    const char * disabled_values[] = {
+#ifndef _WIN32
+        "", // _putenv_s removes the variable for an empty value.
+#endif
+        "0", "v1", "true", "01", "1 ", "2", "-1"
+    };
+    for (const char * value : disabled_values) {
+        padding_env::set(value);
+        uint32_t reuse_calls = 0;
+        check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, false,
+                [&](uint32_t) { ++reuse_calls; return -1; });
+        GGML_ASSERT(reuse_calls == hp.n_layer_all);
+    }
+    padding_env::set("1");
+    check(true, false, false, GGML_TYPE_F16, GGML_TYPE_F16, false);
+    check(true, dev != nullptr, true, GGML_TYPE_F16, GGML_TYPE_F16, false);
+    check(true, dev != nullptr, false, GGML_TYPE_F32, GGML_TYPE_F16, false);
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F32, false);
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, false, nullptr, nullptr, true);
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, false, nullptr, nullptr, false, "unused-no-alloc");
+    hp.n_embd_head_v_full = 64;
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, false);
+    geometry(128, 32, 8);
+    hp.is_swa_impl[1] = true;
+    hp.is_recr_impl[2] = true;
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, true);
+    geometry(128, 32, 8);
+    hp.n_layer_nextn = 1;
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, true);
+    geometry(128, 32, 8);
+    hp.kv_source_impl[1] = 0;
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, false, nullptr,
+            [](uint32_t il) { return il == 0; });
+    geometry(128, 32, 8);
+    check(true, dev != nullptr, false, GGML_TYPE_F16, GGML_TYPE_F16, false,
+            [](uint32_t il) { return il == 1 ? 0 : -1; }, [](uint32_t il) { return il < 2; });
+    for (uint32_t hkv : {8u, 16u}) {
+        geometry(128, 32, hkv);
+        const size_t logical = 2 * 128 * hkv;
+        const size_t pitch = logical + 128;
+        for (uint32_t streams : {1u, 3u}) {
+            const uint32_t last_safe = (INT32_MAX / (pitch / sizeof(ggml_fp16_t)) / streams / 256) * 256;
+            for (uint32_t cells : {last_safe, last_safe + 256}) {
+                llama_kv_cache kv(*model, true, hp, GGML_TYPE_F16, GGML_TYPE_F16, false, dev != nullptr,
+                        streams == 1, cells, streams, 0, LLAMA_SWA_TYPE_NONE, nullptr,
+                        [](uint32_t il) { return il == 0; }, nullptr, nullptr);
+                const bool padded = dev && cells == last_safe;
+                GGML_ASSERT(kv.get_k_storage(0)->nb[1] == (padded ? pitch : logical));
+            }
+        }
+    }
+    std::printf("KV padding constructor/layout tests passed (%s)\n", dev ? ggml_backend_dev_name(dev) : "CPU compact fallback");
+}
+
+struct cache_state_writer : llama_io_write_i {
+    std::vector<uint8_t> data;
+    bool count_only = false;
+    size_t bytes = 0;
+
+    void write(const void * src, size_t size) override {
+        if (!count_only) {
+            const auto * ptr = static_cast<const uint8_t *>(src);
+            data.insert(data.end(), ptr, ptr + size);
+        }
+        bytes += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (!count_only) {
+            const size_t begin = data.size();
+            data.resize(begin + size);
+            ggml_backend_tensor_get(tensor, data.data() + begin, offset, size);
+        }
+        bytes += size;
+    }
+
+    size_t n_bytes() override { return bytes; }
+};
+
+struct cache_state_reader : llama_io_read_i {
+    struct pending_write { ggml_tensor * tensor; size_t offset, begin, size; };
+    const std::vector<uint8_t> & data;
+    size_t pos = 0;
+    std::vector<pending_write> pending;
+
+    explicit cache_state_reader(const std::vector<uint8_t> & data) : data(data) {}
+
+    void read(void * dst, size_t size) override {
+        if (size > data.size() - pos) {
+            throw std::runtime_error("truncated test cache state");
+        }
+        if (dst) {
+            std::memcpy(dst, data.data() + pos, size);
+        }
+        pos += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        const size_t begin = pos;
+        read(nullptr, size);
+        pending.push_back({tensor, offset, begin, size});
+    }
+
+    void discard() override { pending.clear(); }
+    size_t n_bytes() override { return pos; }
+
+    void commit() {
+        for (const auto & item : pending) {
+            ggml_backend_tensor_set(item.tensor, data.data() + item.begin, item.offset, item.size);
+        }
+        pending.clear();
+    }
+};
+
+static void test_padding_state(ggml_backend_dev_t dev) {
+    padding_env env;
+    auto model = padding_model(dev);
+    auto & hp = model->hparams;
+    hp.n_embd_head_k_full = hp.n_embd_head_v_full = 128;
+    hp.n_head_arr.fill(32);
+    hp.n_head_kv_arr.fill(8);
+    auto make_cache = [&](bool padded) {
+        padding_env::set(padded ? nullptr : "0");
+        return std::make_unique<llama_kv_cache>(*model, false, hp, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, dev != nullptr, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr,
+                [](uint32_t il) { return il == 0; }, nullptr, nullptr);
+    };
+    auto tensors = [&](llama_kv_cache & kv, ggml_context * ctx) {
+        llama_kv_cache::slot_info slot;
+        slot.s0 = slot.s1 = 0;
+        auto * view = kv.get_v(ctx, 0, 32, slot);
+        auto * value = ggml_view_2d(ctx, view, 1024, 32, view->nb[2], 0);
+        return std::vector<ggml_tensor *>{kv.get_k_storage(0), value};
+    };
+    auto fill = [](const std::vector<ggml_tensor *> & tensors, float value) {
+        for (auto * tensor : tensors) {
+            auto * owner = tensor->view_src ? tensor->view_src : tensor;
+            std::vector<ggml_fp16_t> data(ggml_nelements(owner), ggml_fp32_to_fp16(value));
+            ggml_backend_tensor_set(owner, data.data(), 0, ggml_nbytes(owner));
+        }
+    };
+    auto check_slack = [](const std::vector<ggml_tensor *> & tensors, float value) {
+        for (auto * tensor : tensors) {
+            if (tensor->nb[1] == 2048) {
+                continue;
+            }
+            auto * owner = tensor->view_src;
+            GGML_ASSERT(owner && tensor->nb[1] == 2176);
+            std::vector<ggml_fp16_t> data(ggml_nelements(owner));
+            ggml_backend_tensor_get(owner, data.data(), 0, ggml_nbytes(owner));
+            for (size_t row = 0; row < 32; ++row) {
+                for (size_t col = 1024; col < 1088; ++col) {
+                    GGML_ASSERT(data[row * 1088 + col] == ggml_fp32_to_fp16(value));
+                }
+            }
+        }
+    };
+    auto save = [](llama_kv_cache & kv, llama_seq_id seq) {
+        cache_state_writer out;
+        kv.state_write(out, seq);
+        cache_state_writer count;
+        count.count_only = true;
+        kv.state_write(count, seq);
+        GGML_ASSERT(count.n_bytes() == out.data.size());
+        return out.data;
+    };
+    for (bool fragmented : {false, true}) {
+        for (bool source_padded : {false, true}) {
+            auto source = make_cache(source_padded);
+            llama_seq_id seq = 0;
+            llama_seq_id * seq_ptr = &seq;
+            llama_pos pos[] = {0, 1, 2, 3, 4, 5, 6, 7};
+            int32_t n_seq_id[] = {1, 1, 1, 1, 1, 1, 1, 1};
+            llama_seq_id * seq_ids[] = {seq_ptr, seq_ptr, seq_ptr, seq_ptr, seq_ptr, seq_ptr, seq_ptr, seq_ptr};
+            llama_ubatch batch = {};
+            batch.n_tokens = batch.n_seq_tokens = 8;
+            batch.n_seqs = batch.n_seqs_unq = batch.n_pos = 1;
+            batch.pos = pos;
+            batch.n_seq_id = n_seq_id;
+            batch.seq_id = seq_ids;
+            batch.seq_id_unq = &seq;
+            const auto slot = source->find_slot(batch, false);
+            GGML_ASSERT(!slot.empty());
+            source->apply_ubatch(slot, batch);
+            if (fragmented) {
+                GGML_ASSERT(source->seq_rm(0, 2, 5));
+            }
+            ggml_context_ptr ctx(ggml_init({32 * ggml_tensor_overhead(), nullptr, true}));
+            auto source_tensors = tensors(*source, ctx.get());
+            fill(source_tensors, 0.25f);
+            for (size_t i = 0; i < source_tensors.size(); ++i) {
+                auto * tensor = source_tensors[i];
+                for (size_t row = 0; row < 8; ++row) {
+                    std::vector<ggml_fp16_t> data(1024, ggml_fp32_to_fp16(float(1 + i * 8 + row) / 32));
+                    ggml_backend_tensor_set(tensor, data.data(), row * tensor->nb[1], 2048);
+                }
+            }
+            for (llama_seq_id saved_seq : {-1, 0}) {
+                const auto blob = save(*source, saved_seq);
+                for (bool target_padded : {false, true}) {
+                    auto target = make_cache(target_padded);
+                    ggml_context_ptr target_ctx(ggml_init({32 * ggml_tensor_overhead(), nullptr, true}));
+                    auto target_tensors = tensors(*target, target_ctx.get());
+                    fill(target_tensors, -0.25f);
+                    cache_state_reader reader(blob);
+                    target->state_read(reader, saved_seq);
+                    GGML_ASSERT(reader.n_bytes() == blob.size() && !reader.pending.empty());
+                    std::vector<ggml_fp16_t> before(1024);
+                    ggml_backend_tensor_get(target_tensors[0], before.data(), 0, 2048);
+                    const auto initial = ggml_fp32_to_fp16(saved_seq == -1 ? 0.0f : -0.25f);
+                    GGML_ASSERT(std::all_of(before.begin(), before.end(), [&](ggml_fp16_t value) { return value == initial; }));
+                    reader.commit();
+                    check_slack(target_tensors, saved_seq == -1 ? 0.0f : -0.25f);
+                    check_slack(source_tensors, 0.25f);
+                    GGML_ASSERT(save(*target, saved_seq) == blob);
+                    GGML_ASSERT(target->seq_pos_max(0) == 7);
+
+                    auto truncated = blob;
+                    truncated.pop_back();
+                    cache_state_reader bad(truncated);
+                    bool failed = false;
+                    try {
+                        target->state_read(bad, saved_seq);
+                    } catch (const std::exception &) {
+                        failed = true;
+                        bad.discard();
+                    }
+                    GGML_ASSERT(failed && bad.pending.empty() && target->seq_pos_max(0) == -1);
+                    cache_state_reader again(blob);
+                    target->state_read(again, saved_seq);
+                    again.commit();
+                    GGML_ASSERT(save(*target, saved_seq) == blob);
+                    target->state_clear(saved_seq);
+                    GGML_ASSERT(target->seq_pos_max(0) == -1);
+                    check_slack(target_tensors, saved_seq == -1 ? 0.0f : -0.25f);
+                    ggml_backend_tensor_get(target_tensors[0], before.data(), 0, 2048);
+                    GGML_ASSERT(std::all_of(before.begin(), before.end(), [](ggml_fp16_t value) { return value == 0; }));
+                }
+            }
+        }
+    }
+    std::printf("KV padding state tests passed (%s)\n", dev ? ggml_backend_dev_name(dev) : "CPU compact fallback");
+}
+
+int main(int argc, char ** argv) {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
@@ -51,6 +410,22 @@ int main() {
     }
 
     llama_backend_init();
+
+    test_padding_layout(nullptr);
+    test_padding_state(nullptr);
+    if (argc == 3 && std::strcmp(argv[1], "--padding-device") == 0) {
+        ggml_backend_load_all();
+        auto * dev = ggml_backend_dev_by_name(argv[2]);
+        GGML_ASSERT(dev);
+        auto reg = ggml_backend_dev_backend_reg(dev);
+        using supports_fn = bool (*)(ggml_backend_dev_t);
+        auto supports = (supports_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_supports_kv_padding");
+        GGML_ASSERT(supports && supports(dev));
+        test_padding_layout(dev);
+        test_padding_state(dev);
+    } else {
+        GGML_ASSERT(argc == 1);
+    }
 
     {
         std::string errors;
