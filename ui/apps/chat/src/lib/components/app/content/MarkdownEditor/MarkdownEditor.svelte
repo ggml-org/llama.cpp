@@ -12,7 +12,6 @@
 
 <script lang="ts">
 	import '#lib/styles/katex-custom.scss';
-	import MarkdownSurface from '../MarkdownContent/MarkdownSurface.svelte';
 	import { autoCloseCodeFence } from './markdown-code-fence';
 	import {
 		markdownLivePreview,
@@ -39,6 +38,7 @@
 		Transaction
 	} from '@codemirror/state';
 	import { keymap, placeholder as placeholderExt } from '@codemirror/view';
+	import { MarkdownSurface } from '@ggml-org/llama-ui/app/markdown';
 	import { tags } from '@lezer/highlight';
 	import { DialogCodePreview, DialogMermaidPreview } from '#lib/components/app/index.ts';
 	import { onDestroy, onMount, untrack } from 'svelte';
