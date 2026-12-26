@@ -1,0 +1,43 @@
+server {
+    listen 80;
+    server_name _;
+
+    location ~ ^/(v1|models|props|slots|tools|health|completion|tokenize|detokenize|apply-template|embedding|reranking|infill|metrics)(/.*)?$ {
+        rewrite ^/(.*)$ ${SERVER_PATH}/$1 break;
+        proxy_pass ${SERVER_URL};
+
+        proxy_set_header Origin http://$proxy_host;
+
+        # Required for HTTPS remote backends
+        proxy_ssl_server_name on;
+
+        # Required for real-time token streaming (SSE)
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+    }
+
+    location = /index.html {
+        add_header Cross-Origin-Embedder-Policy credentialless;
+        add_header Cross-Origin-Opener-Policy same-origin;
+        root /usr/share/nginx/html;
+    }
+
+    location ~ ^/(sw\.js|registerSW\.js|manifest\.webmanifest)$ {
+        add_header Cache-Control no-cache;
+        root /usr/share/nginx/html;
+    }
+
+    location /_app/immutable/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        root /usr/share/nginx/html;
+    }
+
+    location / {
+        root /usr/share/nginx/html;
+        index index.html;
+        try_files $uri $uri/ /index.html;
+    }
+}
