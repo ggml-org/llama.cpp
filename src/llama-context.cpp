@@ -4563,6 +4563,10 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    // Finish queued copies before restored tensors can become their destinations.
+    memory_update(false);
+    synchronize();
+
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4597,6 +4601,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // Finish queued copies before restored tensors can become their destinations.
+    memory_update(false);
+    synchronize();
+
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
