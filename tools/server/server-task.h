@@ -81,6 +81,7 @@ struct task_params {
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
+    int32_t prefix_checkpoint = 0; // optional reusable prefix length in tokens
     bool return_tokens   = false;
     bool return_progress = false;
 

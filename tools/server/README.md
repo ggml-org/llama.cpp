@@ -650,6 +650,8 @@ These words will not be included in the completion, so make sure to add them to 
 
 `cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: `true`
 
+`prefix_checkpoint`: For cached text completions on models that use context checkpoints, request a checkpoint after this many prompt tokens (including special tokens). Use a positive token count smaller than the prompt length. For example, if several questions follow the same 512 tokens, set this to `512`. This is a placement hint, not a cache key. The server still checks the shared tokens on reuse. Automatic checkpoints share the server's checkpoint limit with the requested checkpoint. If the limit is one, the requested checkpoint takes priority. This option does not enable checkpoints when disabled on the server. Use `0` for automatic placement or `-1` to skip creating new checkpoints for this request. Default: `0`.
+
 `return_tokens`: Return the raw generated token ids in the `tokens` field. Otherwise `tokens` remains empty. Default: `false`
 
 `samplers`: The order the samplers should be applied in. An array of strings representing sampler type names. If a sampler is not set, it will not be used. If a sampler is specified more than once, it will be applied multiple times. Default: `["dry", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]` - these are all the available values.
