@@ -2439,6 +2439,7 @@ static ggml_webgpu_flash_attn_op ggml_webgpu_flash_attn_prepare(webgpu_context &
         op.has_sinks ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, sinks) / ggml_type_size(sinks->type)) : 0,
         (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst) / ggml_type_size(dst->type)),
         (uint32_t) Q->ne[2],                              // number of heads
+        (uint32_t) Q->ne[3],                              // number of batches
         (uint32_t) Q->ne[1],                              // sequence length (Q)
         (uint32_t) K->ne[1],                              // sequence length (K/V)
         (uint32_t) (Q->nb[1] / ggml_type_size(Q->type)),  // stride (elements/blocks) of Q in dimension 1
@@ -2494,11 +2495,17 @@ static uint32_t ggml_webgpu_flash_attn_vec_nwg(uint32_t vec_nwg_cap, uint32_t kv
 }
 
 static webgpu_encoded_op ggml_webgpu_flash_attn_direct(webgpu_context & ctx, const ggml_webgpu_flash_attn_op & op) {
-    webgpu_pipeline pipeline    = ctx->shader_lib->get_flash_attn_pipeline(op.shader_lib_ctx, op.kv_overlap);
-    auto *          decisions   = static_cast<ggml_webgpu_flash_attn_decisions *>(pipeline.context.get());
-    uint32_t        wg_per_head = CEIL_DIV(op.shader_lib_ctx.src0->ne[1], decisions->q_tile);
-    uint32_t        wg_x        = wg_per_head * op.shader_lib_ctx.src0->ne[2] * op.shader_lib_ctx.src0->ne[3];
-    return ggml_backend_webgpu_build(ctx, pipeline, op.params, op.entries, wg_x);
+    webgpu_pipeline     pipeline    = ctx->shader_lib->get_flash_attn_pipeline(op.shader_lib_ctx, op.kv_overlap);
+    auto *              decisions   = static_cast<ggml_webgpu_flash_attn_decisions *>(pipeline.context.get());
+    const ggml_tensor * Q           = op.shader_lib_ctx.src0;
+    const uint64_t      wg_per_head = CEIL_DIV(Q->ne[1], decisions->q_tile);
+    const uint64_t      total_wg    = wg_per_head * Q->ne[2] * Q->ne[3];
+    GGML_ASSERT(total_wg <= UINT32_MAX);
+    uint32_t wg_x;
+    uint32_t wg_y;
+    compute_2d_workgroups((uint32_t) total_wg, ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension,
+                          wg_x, wg_y);
+    return ggml_backend_webgpu_build(ctx, pipeline, op.params, op.entries, wg_x, wg_y);
 }
 
 static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ctx,
@@ -2509,8 +2516,11 @@ static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ct
                                                     ggml_tensor *             sinks,
                                                     ggml_tensor *             dst,
                                                     ggml_webgpu_flash_attn_op op) {
-    webgpu_pipeline pipeline  = ctx->shader_lib->get_flash_attn_vec_pipeline(op.shader_lib_ctx, op.kv_overlap);
-    auto *          decisions = static_cast<ggml_webgpu_flash_attn_vec_decisions *>(pipeline.context.get());
+    webgpu_pipeline pipeline = ctx->shader_lib->get_flash_attn_vec_pipeline(op.shader_lib_ctx, op.kv_overlap);
+    if (!pipeline.context) {
+        return ggml_webgpu_flash_attn_direct(ctx, op);
+    }
+    auto * decisions = static_cast<ggml_webgpu_flash_attn_vec_decisions *>(pipeline.context.get());
 
     wgpu::Buffer blk_buf         = {};
     uint64_t     blk_size_bytes  = 0;
@@ -2664,10 +2674,6 @@ static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ct
         };
     }
 
-    uint32_t       wg_x           = Q->ne[1] * Q->ne[2] * Q->ne[3];
-    const uint64_t split_wg_total = (uint64_t) wg_x * nwg;
-    GGML_ASSERT(split_wg_total <= UINT32_MAX);
-
     std::vector<webgpu_dispatch_desc> dispatches;
 
     if (op.has_mask) {
@@ -2675,12 +2681,18 @@ static webgpu_encoded_op ggml_webgpu_flash_attn_vec(webgpu_context &          ct
             blk_pipeline, std::move(blk_params), std::move(blk_entries), { blk_nblk0, blk_nblk1 * blk_batch_count }
         });
     }
+    const uint32_t max_wg_per_dim = ctx->global_ctx->capabilities.limits.maxComputeWorkgroupsPerDimension;
+    const uint64_t split_wg_total = nrows * nwg;
+    GGML_ASSERT(split_wg_total <= UINT32_MAX);
+    uint32_t wg_x, wg_y;
+    compute_2d_workgroups((uint32_t) split_wg_total, max_wg_per_dim, wg_x, wg_y);
     dispatches.push_back({
-        pipeline, std::move(split_params), std::move(split_entries), { (uint32_t) split_wg_total, 1u }
+        pipeline, std::move(split_params), std::move(split_entries), { wg_x, wg_y }
     });
     if (use_vec_reduce) {
+        compute_2d_workgroups((uint32_t) nrows, max_wg_per_dim, wg_x, wg_y);
         dispatches.push_back({
-            reduce_pipeline, std::move(reduce_params), std::move(reduce_entries), { (uint32_t) nrows, 1u }
+            reduce_pipeline, std::move(reduce_params), std::move(reduce_entries), { wg_x, wg_y }
         });
     }
 
@@ -4875,11 +4887,13 @@ static size_t ggml_backend_webgpu_buffer_type_get_alloc_size(ggml_backend_buffer
                 // longest vec batch and the size stays monotonic in the batch length
                 const int64_t       n_q = std::min<int64_t>(Q->ne[1], GGML_WEBGPU_FLASH_ATTN_VEC_MAX_SEQ_LEN - 1);
                 if (ggml_webgpu_flash_attn_use_vec_path(ctx->webgpu_global_ctx, Q, K, V, n_q)) {
-                    const uint32_t kv_tile = ggml_webgpu_flash_attn_get_vec_kv_tile(
-                        capabilities.limits.maxComputeWorkgroupStorageSize, (uint32_t) Q->ne[0], (uint32_t) V->ne[0],
-                        mask != nullptr,
-                        ggml_webgpu_flash_attn_k_direct(Q, K, GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH),
-                        ggml_webgpu_flash_attn_v_direct(Q, V, GGML_WEBGPU_FLASH_ATTN_TILE_KV_VEC_WIDTH));
+                    const auto key =
+                        ggml_webgpu_flash_attn_make_common_pipeline_key(tensor, ggml_webgpu_flash_attn_path::VEC);
+                    const uint32_t kv_tile = ggml_webgpu_flash_attn_max_kv_tile(
+                        capabilities.limits.maxComputeWorkgroupStorageSize, ggml_webgpu_flash_attn_path::VEC, key, 1u);
+                    if (kv_tile == 0) {
+                        break;
+                    }
 
                     const uint32_t vec_nwg_cap = capabilities.min_subgroup_size;
                     uint32_t       nwg = ggml_webgpu_flash_attn_vec_nwg(vec_nwg_cap, kv_tile, (uint32_t) K->ne[1]);
@@ -5530,25 +5544,20 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                     supports_op = false;
                     break;
                 }
-                const uint32_t q_tile =
-                    use_subgroup_matrix ? capabilities.sg_mat_m : GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE;
-                const uint32_t kv_granularity = use_subgroup_matrix ? capabilities.sg_mat_n : 1u;
-                // same direct read rule as get_flash_attn_pipeline: F16 only, on the subgroup matrix path
-                const bool     kv_direct      = use_subgroup_matrix && src1->type == GGML_TYPE_F16 &&
-                                                src2->type == GGML_TYPE_F16 &&
-                                                ggml_webgpu_flash_attn_k_direct(src0, src1, capabilities.sg_mat_k) &&
-                                                ggml_webgpu_flash_attn_v_direct(src0, src2, capabilities.sg_mat_k);
-                const uint32_t max_kv_tile    = ggml_webgpu_flash_attn_max_kv_tile(
-                    capabilities.limits.maxComputeWorkgroupStorageSize, q_tile, kv_granularity, (uint32_t) src0->ne[0],
-                    (uint32_t) src2->ne[0], op->src[3] != nullptr, kv_direct);
-                // get_flash_attn_pipeline falls back to the register tile path when the subgroup matrix tile does not fit
-                const uint32_t fallback_kv_tile =
-                    use_subgroup_matrix ?
-                        ggml_webgpu_flash_attn_max_kv_tile(
-                            capabilities.limits.maxComputeWorkgroupStorageSize, GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE, 1u,
-                            (uint32_t) src0->ne[0], (uint32_t) src2->ne[0], op->src[3] != nullptr, false) :
-                        0u;
-                supports_op = max_kv_tile > 0 || fallback_kv_tile > 0;
+
+                using fa_path      = ggml_webgpu_flash_attn_path;
+                const size_t limit = capabilities.limits.maxComputeWorkgroupStorageSize;
+                if (use_subgroup_matrix) {
+                    const auto key = ggml_webgpu_flash_attn_make_common_pipeline_key(op, fa_path::SG_MATRIX);
+                    if (ggml_webgpu_flash_attn_max_kv_tile(limit, fa_path::SG_MATRIX, key, capabilities.sg_mat_m,
+                                                           capabilities.sg_mat_n) > 0) {
+                        break;
+                    }
+                }
+
+                const auto key = ggml_webgpu_flash_attn_make_common_pipeline_key(op, fa_path::REG_TILE);
+                supports_op    = ggml_webgpu_flash_attn_max_kv_tile(limit, fa_path::REG_TILE, key,
+                                                                    GGML_WEBGPU_FLASH_ATTN_TILE_Q_TILE) > 0;
                 break;
             }
         case GGML_OP_GROUP_NORM:
