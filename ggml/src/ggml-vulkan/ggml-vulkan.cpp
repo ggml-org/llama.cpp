@@ -21299,6 +21299,11 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
     return vk11_features.storageBuffer16BitAccess;
 }
 
+// Mesa ANV <= 25.3 exposes coopmat on Tiger Lake even though it has no XMX hardware, and the emulated path is much slower.
+static bool ggml_vk_intel_tigerlake_igpu(uint32_t device_id) {
+    return device_id >= 0x9A40 && device_id <= 0x9A7F;
+}
+
 bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
     switch (props.vendorID) {
     case VK_VENDOR_ID_AMD:
@@ -21309,9 +21314,15 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
         return true;
     case VK_VENDOR_ID_INTEL:
         // The Windows driver fails test-backend-ops with coopmat on Xe1 dGPUs (Alchemist), so keep it disabled there.
-        return !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows &&
-                 arch == vk_device_architecture::INTEL_XE1 &&
-                 props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu);
+        if (driver_props.driverID == vk::DriverId::eIntelProprietaryWindows &&
+            arch == vk_device_architecture::INTEL_XE1 &&
+            props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+            return false;
+        }
+        if (ggml_vk_intel_tigerlake_igpu(props.deviceID)) {
+            return false;
+        }
+        return true;
     case VK_VENDOR_ID_QUALCOMM:
         // Only allow Adreno GPUs with hardware matrix cores (Gen 6+).
         return arch == vk_device_architecture::QUALCOMM_ADRENO;
