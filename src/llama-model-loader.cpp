@@ -13,6 +13,7 @@
 #include <cstring>
 #include <future>
 #include <regex>
+#include <type_traits>
 #include <unordered_set>
 
 static const size_t kiB = 1024;
@@ -399,6 +400,18 @@ namespace GGUFMeta {
                     return static_cast<T>(x != 0);
                 });
             } else {
+                // Check for negative values before copying into unsigned destinations
+                if constexpr (std::is_unsigned_v<T>) {
+                    if (arr_info.gt == GGUF_TYPE_INT32) {
+                        const int32_t * values = (const int32_t *) arr_info.data;
+                        for (size_t i = 0; i < arr_info.length; ++i) {
+                            if (values[i] < 0) {
+                                throw std::runtime_error("negative value in unsigned array for key: " + key);
+                            }
+                        }
+                    }
+                }
+                
                 std::copy((const T*)arr_info.data, (const T *)arr_info.data + arr_info.length, result.begin());
             }
         }
