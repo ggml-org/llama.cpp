@@ -1910,7 +1910,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     const int grid_window = attn_window_size / patch_size / merge_ratio;
                     int dst = 0;
                     // [num_vision_tokens, num_vision_tokens] attention mask tensor
-                    std::vector<float> mask(pow(ipw * iph, 2), std::numeric_limits<float>::lowest());
+                    const bool has_mask = ggml_graph_get_tensor(gf, get_attn_mask_name(0).c_str()) != nullptr;
+                    std::vector<float> mask(has_mask ? size_t(ipw * iph) * (ipw * iph) : 0, std::numeric_limits<float>::lowest());
                     int mask_row = 0;
 
                     for (int y = 0; y < ph; y += grid_window) {
@@ -1930,7 +1931,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                                 }
                             }
 
-                            for (int r=0; r < win_h * win_w * merge_ratio * merge_ratio; r++) {
+                            for (int r=0; has_mask && r < win_h * win_w * merge_ratio * merge_ratio; r++) {
                                 int row_offset = mask_row * (ipw * iph);
                                 std::fill(
                                     mask.begin() + row_offset + (dst_0 * merge_ratio * merge_ratio),
@@ -1943,7 +1944,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
                     set_input_i32("window_idx",     idx);
                     set_input_i32("inv_window_idx", inv_idx);
-                    set_input_attn_mask(mask);
+                    if (has_mask) {
+                        set_input_attn_mask(mask);
+                    }
                 } else {
                     for (int i = 0; i < ph * pw; i++) {
                         idx[i] = i;
