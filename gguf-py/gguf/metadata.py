@@ -588,6 +588,9 @@ class Metadata:
         ############################################
         if model_path is not None:
             model_id = model_path.name
+            # Hugging Face cache snapshot dir: models--<org>--<name>/snapshots/<commit>
+            if model_path.parent.name == "snapshots" and model_path.parent.parent.name.startswith("models--"):
+                model_id = model_path.parent.parent.name[len("models--"):].replace("--", "/", 1)
             model_full_name_component, org_component, basename, finetune, version, size_label = Metadata.get_model_id_components(model_id, total_params)
             if metadata.name is None and model_full_name_component is not None:
                 metadata.name = Metadata.id_to_title(model_full_name_component)

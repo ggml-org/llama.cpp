@@ -249,6 +249,12 @@ class TestMetadataMethod(unittest.TestCase):
         expect = gguf.Metadata(name='Hermes 2 Pro Llama 3 8b DPO', finetune='DPO', basename='hermes-2-pro-llama-3', size_label='8B')
         self.assertEqual(got, expect)
 
+    def test_apply_metadata_heuristic_from_hf_cache_snapshot(self):
+        model_dir_path = Path("hub/models--NousResearch--hermes-2-pro-llama-3-8b-DPO/snapshots/12fd25f77366fa6b3b4b768ec3050bf629380bac")
+        got = gguf.Metadata.apply_metadata_heuristic(gguf.Metadata(), model_card=None, hf_params=None, model_path=model_dir_path)
+        expect = gguf.Metadata(name='Hermes 2 Pro Llama 3 8b DPO', organization='NousResearch', finetune='DPO', basename='hermes-2-pro-llama-3', size_label='8B')
+        self.assertEqual(got, expect)
+
 
 if __name__ == "__main__":
     unittest.main()
