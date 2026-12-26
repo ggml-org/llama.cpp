@@ -881,13 +881,35 @@ struct test_lightning_indexer : public test_case {
 
     const ggml_type type_K;
     const int pad;
+    const bool causal;
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (pad ? ",pad=" + std::to_string(pad) : "");
+        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K)
+            + (pad ? ",pad=" + std::to_string(pad) : "")
+            + (causal ? ",causal=1" : "");
     }
 
     double max_nmse_err() override {
         return 1e-6;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (!causal) {
+            return test_case::err(a, b, n);
+        }
+        // eval checks infinities before NMSE.
+        double mse_a_b = 0.0;
+        double mse_a_0 = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                continue;
+            }
+            const double a_i = a[i];
+            const double b_i = b[i];
+            mse_a_b += (a_i - b_i) * (a_i - b_i);
+            mse_a_0 += a_i * a_i;
+        }
+        return mse_a_0 == 0.0 ? mse_a_b : mse_a_b / mse_a_0;
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
@@ -913,8 +935,8 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0, bool causal = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad), causal(causal) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk + pad, nh, nb, ns);
@@ -929,7 +951,7 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(k);
         if (pad) {
             ggml_set_name(k, "k_base");
-            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], pad * ggml_type_size(type_K));
+            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], ggml_row_size(type_K, pad));
         }
         ggml_set_name(k, "k");
 
@@ -950,7 +972,22 @@ struct test_lightning_indexer : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
-                init_tensor_kq_mask(t);
+                if (causal) {
+                    std::vector<float> data_f32(ggml_nelements(t));
+                    std::vector<ggml_fp16_t> data_f16(ggml_nelements(t));
+                    for (int64_t s = 0; s < nm; ++s) {
+                        for (int64_t tok = 0; tok < nb; ++tok) {
+                            for (int64_t ik = 0; ik < kv; ++ik) {
+                                // Mask the first token and complete KV tiles.
+                                data_f32[(s * nb + tok) * kv + ik] = (ik < tok) ? 0.0f : -INFINITY;
+                            }
+                        }
+                    }
+                    ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), ggml_nelements(t));
+                    ggml_backend_tensor_set(t, data_f16.data(), 0, data_f16.size() * sizeof(ggml_fp16_t));
+                } else {
+                    init_tensor_kq_mask(t);
+                }
             } else {
                 init_tensor_uniform(t);
             }
@@ -2168,6 +2205,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    // Edge cases: causal masking, modulo mask broadcast, quantized padded view, and row-kernel fallback.
+    test_cases.emplace_back(new test_lightning_indexer(128,  4, 129, 33, 1, 1, GGML_TYPE_F32, 0, true));
+    test_cases.emplace_back(new test_lightning_indexer(128,  4, 129, 33, 4, 2, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128,  4,  65, 17, 2, 1, GGML_TYPE_Q8_0, 64));
+    test_cases.emplace_back(new test_lightning_indexer(127, 65,  65, 17, 1, 1, GGML_TYPE_F32));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
