@@ -353,6 +353,54 @@ static void test_greedy(const test_params & params) {
 }
 
 
+static void test_prompt_replay(const test_params & params) {
+    common_params_sampling sp;
+    sp.n_prev         = 8;
+    sp.penalty_last_n = 80;
+    sp.penalty_freq   = 1.0f;
+    sp.temp           = 0.0f;
+
+    common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(common_sampler_prompt_start(smpl.get(),  79) == 0);
+    GGML_ASSERT(common_sampler_prompt_start(smpl.get(),  80) == 0);
+    GGML_ASSERT(common_sampler_prompt_start(smpl.get(), 200) == 120);
+
+    // The first token in the penalty window changes the greedy choice.
+    auto sample = [&](size_t start) {
+        common_sampler_reset(smpl.get());
+        for (size_t i = start; i < 200; ++i) {
+            common_sampler_accept(smpl.get(), i <= 120 ? 0 : 1, false);
+        }
+        GGML_ASSERT(common_sampler_last(smpl.get()) == 1);
+
+        llama_token_data data[] = {{0, 0.5f, 0.0f}, {1, 0.0f, 0.0f}, {2, 0.0f, 0.0f}};
+        llama_token_data_array candidates = {data, 3, -1, false};
+        llama_sampler_apply(common_sampler_get(smpl.get()), &candidates);
+        GGML_ASSERT(candidates.selected >= 0);
+        return candidates.data[candidates.selected].id;
+    };
+    GGML_ASSERT(sample(0) == 2);
+    GGML_ASSERT(sample(common_sampler_prompt_start(smpl.get(), 200)) == 2);
+    GGML_ASSERT(sample(121) == 0);
+
+    auto start = [&](common_params_sampling p) {
+        common_sampler_ptr sampler(common_sampler_init(params.model.get(), p));
+        return common_sampler_prompt_start(sampler.get(), 200);
+    };
+    sp.penalty_last_n = 0;
+    GGML_ASSERT(start(sp) == 168); // minimum history is 32
+    sp.n_prev = 100;
+    GGML_ASSERT(start(sp) == 100);
+    sp.backend_sampling = true;
+    GGML_ASSERT(start(sp) == 0);
+    sp.backend_sampling = false;
+    sp.dry_multiplier = 0.5f;
+    GGML_ASSERT(start(sp) == 0);
+    sp.dry_multiplier = 0.0f;
+    sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    GGML_ASSERT(start(sp) == 0);
+}
+
 static void test_greedy_filtered_common(const test_params & params) {
     auto check = [&](common_params_sampling sp, bool greedy) {
         common_sampler_ptr sampler(common_sampler_init(params.model.get(), sp));
@@ -2072,6 +2120,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_greedy",                 test_greedy,                 true },
     { "test_greedy_filtered",        test_greedy_filtered,        true },
     { "test_greedy_filtered_common", test_greedy_filtered_common, true },
+    { "test_prompt_replay",          test_prompt_replay,          true },
     { "test_temp",                   test_temp,                   true },
     { "test_temp_ext",               test_temp_ext,               true },
     { "test_top_k",                  test_top_k,                  true },
