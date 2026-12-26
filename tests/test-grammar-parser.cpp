@@ -165,6 +165,23 @@ int main()
         root ::= "a"{5000,6000}
     )""");
 
+    // Stacked '+' repetition bypass of MAX_REPETITION_THRESHOLD
+    verify_failure(R"""(
+        root ::= "a"++++++++++++++++++++
+    )""");
+
+    // Literal + {2000} + stacked '+' memory amplification bypass
+    {
+        std::string huge_grammar = "root ::= \"" + std::string(500, 'a') + "\"{2000}" + std::string(250, '+');
+        verify_failure(huge_grammar.c_str());
+    }
+
+    // Large literal repeated within MAX_REPETITION_THRESHOLD exceeding element budget
+    {
+        std::string huge_literal = "root ::= \"" + std::string(1000, 'a') + "\"{2000}";
+        verify_failure(huge_literal.c_str());
+    }
+
     // Recursion depth limit exceeded (Issue #29495)
     {
         std::string deep_grammar = "root ::= ";
