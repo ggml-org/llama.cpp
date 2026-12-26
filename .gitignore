@@ -154,3 +154,4 @@ AGENTS.local.md
 /.agents/
 /.dsh/
 .pi/SYSTEM.md
+CMakeUserPresets.json
