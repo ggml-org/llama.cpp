@@ -8,7 +8,12 @@ import ChatFormVoiceTestWrapper from './components/ChatFormVoiceTestWrapper.svel
 import { EditorView } from '@codemirror/view';
 import { VoiceTranscriptStatus } from '@ggml-org/llama-ui/voice';
 import { VoiceRecorderStatus } from '@ggml-org/llama-voice';
-import { SETTINGS_KEYS, VOICE_MODE_MESSAGE, VOICE_WARMUP_REST_MS } from '#lib/constants/index.ts';
+import {
+	SETTINGS_KEYS,
+	VOICE_MENU_TEXT,
+	VOICE_MODE_MESSAGE,
+	VOICE_WARMUP_REST_MS
+} from '#lib/constants/index.ts';
 import { ServerRole, VoiceInputMode } from '#lib/enums/index.ts';
 import { voiceTranscriptsStore } from '#lib/stores/index.ts';
 import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
@@ -70,6 +75,18 @@ describe('the microphone', () => {
 		await expect
 			.element(screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last())
 			.toBeEnabled();
+	});
+
+	it('opens voice options from the microphone context menu', async () => {
+		seed(true);
+
+		const { screen } = await renderForm();
+		const mic = screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last();
+
+		mic.element().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+
+		await expect.element(screen.getByRole('menu')).toBeVisible();
+		await expect.element(screen.getByText(VOICE_MENU_TEXT.ALWAYS_DICTATE)).toBeVisible();
 	});
 
 	it('stands before the send button on an empty message, a quieter button than it', async () => {

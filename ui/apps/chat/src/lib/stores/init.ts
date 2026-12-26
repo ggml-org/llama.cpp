@@ -34,6 +34,8 @@ export function initStores(): Promise<void> {
 		void requestPersistentStorage();
 
 		settingsStore.initialize();
+		// where llama-server keeps the settings in ui.json, they come from there
+		void settingsStore.syncWithFile();
 		permissionsStore.initialize();
 		toolsStore.initialize();
 

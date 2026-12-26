@@ -8,7 +8,6 @@
 		McpServerCardHeader
 	} from '#lib/extensions/mcp/components/index.ts';
 	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
-	import McpServerCardHuggingFace from '#lib/extensions/mcp/components/McpServerCard/McpServerCardHuggingFace.svelte';
 	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
 	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
 	import McpServerTransportBadge from '#lib/extensions/mcp/components/McpServerTransportBadge.svelte';
@@ -93,8 +92,6 @@
 		{onEdit}
 		{server}
 	/>
-
-	<McpServerCardHuggingFace {server} />
 </Card.Root>
 
 <McpServerCardDeleteDialog

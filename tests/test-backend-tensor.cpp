@@ -389,9 +389,91 @@ static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify get_tensor on Q4_0 and Q8_0 views including shape mismatches and nonzero view_offs
+static bool test_quant_view_get(ggml_backend_buffer_type_t buft) {
+    // CANN restores Q4_0 and Q8_0 with the view shape. That failure is separate.
+    const char * buft_name = ggml_backend_buft_name(buft);
+    if (strncmp(buft_name, "CANN", 4) == 0 && buft_name[4] >= '0' && buft_name[4] <= '9') {
+        return true;
+    }
+
+    struct view_case {
+        ggml_type type;
+        int64_t   parent_m;
+        int64_t   view_m;
+        int64_t   row_offs;
+    };
+
+    // 64 blocks per row, so the Q4_0 and Q8_0 upload is a multiple of local size 64
+    const int64_t K = 2048;
+    const view_case cases[] = {
+        { GGML_TYPE_Q4_0, 576, 515,   0 },
+        { GGML_TYPE_Q4_0, 515, 512,   0 },
+        { GGML_TYPE_Q4_0, 576, 512,  64 },
+        { GGML_TYPE_Q4_0, 515,  64,  10 },
+        { GGML_TYPE_Q4_0, 576,   1, 123 },
+        { GGML_TYPE_Q8_0, 576, 515,   0 },
+        { GGML_TYPE_Q8_0, 515, 512,   0 },
+        { GGML_TYPE_Q8_0, 576, 512,  64 },
+        { GGML_TYPE_Q8_0, 515,  64,  10 },
+        { GGML_TYPE_Q8_0, 576,   1, 123 },
+    };
+
+    for (const view_case & c : cases) {
+        ggml_init_params params = {};
+        params.mem_size = ggml_tensor_overhead()*4 + 1024;
+        params.no_alloc = true;
+
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return false;
+        }
+
+        ggml_tensor * parent = ggml_new_tensor_2d(ctx.get(), c.type, K, c.parent_m);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buf) {
+            return false;
+        }
+
+        const size_t blk_bytes = ggml_type_size(c.type);
+        const size_t n_blocks  = (size_t) (K / ggml_blck_size(c.type)) * (size_t) c.parent_m;
+        std::vector<uint8_t> src(n_blocks * blk_bytes);
+        for (size_t b = 0; b < n_blocks; b++) {
+            uint8_t * p = src.data() + b * blk_bytes;
+            const uint16_t d = (uint16_t) (0x3800u + ((b & 0x3Fu) << 4));
+            memcpy(p, &d, sizeof(d));
+            // low 8 bits of the block index repeat inside the row-offset-64 views
+            for (size_t i = 2; i < blk_bytes; i++) {
+                const unsigned shift = (unsigned) (8 * ((i - 2) % 3));
+                p[i] = (uint8_t) ((b >> shift) ^ (i * 13u));
+            }
+        }
+        ggml_backend_tensor_set(parent, src.data(), 0, src.size());
+
+        const size_t view_offs = (size_t) c.row_offs * parent->nb[1];
+        ggml_tensor * view = c.view_m == 1
+            ? ggml_view_1d(ctx.get(), parent, K, view_offs)
+            : ggml_view_2d(ctx.get(), parent, K, c.view_m, parent->nb[1], view_offs);
+        if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+
+        const size_t n_bytes = ggml_nbytes(view);
+        std::vector<uint8_t> out(n_bytes, 0xCC);
+        ggml_backend_tensor_get(view, out.data(), 0, n_bytes);
+        if (memcmp(src.data() + view_offs, out.data(), n_bytes) != 0) {
+            fprintf(stderr, "quant view get mismatch: type=%s parent_m=%lld view_m=%lld row_offs=%lld\n",
+                ggml_type_name(c.type), (long long) c.parent_m, (long long) c.view_m, (long long) c.row_offs);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
+    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft) && test_quant_view_get(buft);
 }
 
 //

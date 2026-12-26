@@ -17,6 +17,7 @@
   - [llama-server](#llama-server)
   - [NPU context and prefill chunk](#npu-context-and-prefill-chunk)
   - [NPU plugin properties](#npu-plugin-properties)
+  - [NPU decode hint](#npu-decode-hint)
   - [Multiple GPUs](#multiple-gpus)
 - [Compiled model cache](#compiled-model-cache)
   - [CPU and GPU](#cpu-and-gpu)
@@ -24,11 +25,12 @@
 - [Lower memory use](#lower-memory-use)
 - [Accuracy and quantization tuning](#accuracy-and-quantization-tuning)
   - [NPU weight precision](#npu-weight-precision)
+- [NPU tuning](#npu-tuning)
 - [Large MoE models](#large-moe-models)
   - [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu)
   - [MoE models on the GPU](#moe-models-on-the-gpu)
 - [Speculative decoding](#speculative-decoding)
-  - [Qwen MTP on the GPU](#qwen-mtp-on-the-gpu)
+  - [Qwen MTP on the CPU and the GPU](#qwen-mtp-on-the-cpu-and-the-gpu)
   - [Muse-Glimmer-30B with a DFlash draft on the GPU](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu)
 - [Image input](#image-input)
 - [Embeddings and perplexity](#embeddings-and-perplexity)
@@ -36,6 +38,7 @@
   - [Reranking](#reranking)
   - [Perplexity](#perplexity)
 - [Profiling and debug dumps](#profiling-and-debug-dumps)
+- [Op tests and CI](#op-tests-and-ci)
 
 ## Conventions
 
@@ -76,7 +79,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | File | Hugging Face repository | Recipes |
 |---|---|---|
 | `Llama-3.2-1B-Instruct-Q4_K_M.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | most recipes |
-| `google_gemma-4-E2B-it-Q4_K_M.gguf` | [bartowski/google_gemma-4-E2B-it-GGUF][hf-gemma4] | [NPU cache](#npu-gemma-4-e2b-example), [image input](#image-input) |
+| `google_gemma-4-E2B-it-Q4_K_M.gguf` | [bartowski/google_gemma-4-E2B-it-GGUF][hf-gemma4] | [NPU cache](#npu-gemma-4-e2b-example), [image input](#image-input), [NPU decode hint](#npu-decode-hint) |
 | `mmproj-google_gemma-4-E2B-it-f16.gguf` | [bartowski/google_gemma-4-E2B-it-GGUF][hf-gemma4] | [image input](#image-input) |
 | `Qwen3-VL-4B-Instruct-Q4_K_M.gguf`, `mmproj-F16.gguf` | [unsloth/Qwen3-VL-4B-Instruct-GGUF][hf-qwen3vl] | [image input](#image-input) |
 | `Qwen_Qwen3.5-2B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-2B-GGUF][hf-qwen35] | [accuracy tuning](#accuracy-and-quantization-tuning) |
@@ -85,8 +88,8 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | `bge-reranker-v2-m3-Q8_0.gguf` | [gpustack/bge-reranker-v2-m3-GGUF][hf-bgererank] | [reranking](#reranking) |
 | `qwen3-reranker-0.6b-q8_0.gguf` | [ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF][hf-qwen3rerank] | [reranking](#reranking) |
 | `Llama-3.2-1B-Instruct-Q8_0.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | [NPU weight precision](#npu-weight-precision) |
-| `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision) |
-| `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-gpu) |
+| `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision), [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
+| `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
 | `Muse-Glimmer-30B-Q4_K_M.gguf`, `<dflash-draft>.gguf` | not given | [DFlash](#muse-glimmer-30b-with-a-dflash-draft-on-the-gpu) |
 
 [hf-llama32]: https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF
@@ -239,7 +242,6 @@ Verify: the script prints `Build completed successfully!`. Then list the devices
 ```bash
 cd llama.cpp
 source /opt/intel/openvino/setupvars.sh
-# Each OpenVINO device shows its GGML_OPENVINO_DEVICE value
 ./build/ReleaseOV/bin/llama-cli --list-devices
 ```
 
@@ -258,7 +260,7 @@ build-llamacpp-ov.bat
 ```
 
 <details>
-<summary>Full build script for Windows (<code>build-llamacpp-ov.bat</code>, 184 lines)</summary>
+<summary>Full build script for Windows (<code>build-llamacpp-ov.bat</code>, 199 lines)</summary>
 
 ```bat
 @echo off
@@ -283,6 +285,7 @@ echo ============================================
 echo Installing prerequisites...
 echo ============================================
 winget install --id Git.Git -e --accept-source-agreements --accept-package-agreements 2>nul
+REM winget refuses Ninja in an elevated window. Visual Studio Build Tools include Ninja, so the build still works.
 winget install --id Ninja-build.Ninja -e --accept-source-agreements --accept-package-agreements 2>nul
 winget install --id Kitware.CMake -e --accept-source-agreements --accept-package-agreements 2>nul
 
@@ -304,6 +307,20 @@ if defined VS_INSTALLED (
         echo Install manually from https://aka.ms/vs/17/release/vs_BuildTools.exe ^(select the "Desktop development with C++" workload^)
         echo and re-run this script from a "Developer Command Prompt for VS 2022".
     )
+)
+
+REM winget changes PATH for new windows only. If a tool is missing in this window, add the saved PATH.
+set "TOOL_MISSING="
+for %%t in (git ninja cmake) do (
+    where %%t >nul 2>nul || set "TOOL_MISSING=1"
+)
+if defined TOOL_MISSING (
+    for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')"`) do set "PATH=!PATH!;%%i"
+)
+where git >nul 2>nul
+if errorlevel 1 (
+    echo ERROR: Git was not found. Install it from https://git-scm.com, then run this script again in a new window.
+    exit /b 1
 )
 
 echo ============================================
@@ -434,7 +451,7 @@ cmake --build build\ReleaseOV --config Release
 if errorlevel 1 exit /b 1
 
 echo ============================================
-echo Build completed successfully!
+echo Build completed successfully^^!
 echo ============================================
 echo Binaries: %CD%\build\ReleaseOV\bin
 echo.
@@ -564,7 +581,7 @@ GPU (CPU is the default when `GGML_OPENVINO_DEVICE` is unset):
 
 ```bash
 export GGML_OPENVINO_DEVICE=GPU
-# Check the device: (selected) marks the device in use
+# Check the device
 ./build/ReleaseOV/bin/llama-cli --list-devices
 # llama-simple: generate 50 tokens, then exit
 ./build/ReleaseOV/bin/llama-simple -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -n 50 "The story of AI is "
@@ -590,38 +607,30 @@ mkdir C:\models
 curl.exe -L https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf -o C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf
 ```
 
-GPU, in Command Prompt:
+Select the device. In Command Prompt:
 
 ```bat
+REM GPU, or NPU
 set GGML_OPENVINO_DEVICE=GPU
-REM llama-simple: generate 50 tokens, then exit
-build\ReleaseOV\bin\llama-simple.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf" -n 50 "The story of AI is "
-REM llama-bench
-build\ReleaseOV\bin\llama-bench.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf"
-REM Chat mode (type /exit to quit)
-build\ReleaseOV\bin\llama-cli.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf" -c 1024
 ```
 
-NPU, in Command Prompt:
+In PowerShell:
+
+```powershell
+# GPU, or NPU
+$env:GGML_OPENVINO_DEVICE = "GPU"
+```
+
+Run the model. The commands run in Command Prompt and in PowerShell. On the NPU, use `-c 512` with `llama-cli`.
 
 ```bat
-set GGML_OPENVINO_DEVICE=NPU
-build\ReleaseOV\bin\llama-cli.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf" -c 512
-```
-
-GPU, in PowerShell:
-
-```powershell
-$env:GGML_OPENVINO_DEVICE = "GPU"
+build\ReleaseOV\bin\llama-simple.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf" -n 50 "The story of AI is "
+build\ReleaseOV\bin\llama-bench.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf"
 build\ReleaseOV\bin\llama-cli.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf" -c 1024
 ```
 
-NPU, in PowerShell:
-
-```powershell
-$env:GGML_OPENVINO_DEVICE = "NPU"
-build\ReleaseOV\bin\llama-cli.exe -m "C:\models\Llama-3.2-1B-Instruct-Q4_K_M.gguf" -c 512
-```
+- `llama-simple` generates 50 tokens, then exits.
+- `llama-cli` starts chat mode. Type `/exit` to quit.
 
 ### llama-server
 
@@ -660,14 +669,11 @@ export GGML_OPENVINO_DEVICE=NPU
 
 Use when: a model on the NPU runs out of memory, fails or runs slowly, or long prompts are slow.
 
-Set the context size:
+Set the context size. Why: the context limitation in [NPU](../../../../docs/backend/OPENVINO.md#npu).
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
-# Set -c. Without -c, llama.cpp starts from the training context of the model
-# (for example 131072 for Llama 3.2 1B). --fit (on by default) can lower it to fit the memory.
-# Keep it small on the NPU: -c 512, or -c 256 for larger models.
-# Decode can slow down as the context grows.
+# The smallest context that fits the use: -c 512, or -c 256 for larger models
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 512
 ```
 
@@ -682,7 +688,7 @@ Set the prefill chunk size:
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
-# Tokens in one NPU prefill step (default 256).
+# Tokens in one NPU prefill step (default 256, or 512 for a model with GATED_DELTA_NET such as Qwen3.5).
 # A larger value can make long prompts faster. It also makes the first load longer.
 export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
@@ -690,12 +696,12 @@ export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512
 
 ### NPU plugin properties
 
-Use when: you select the NPU compiler, lower the memory peak of the NPU compilation, or want more NPU plugin logs.
+Use when: you select the NPU compiler, set the number of compiler threads, or want more NPU plugin logs.
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
 # NPU_COMPILER_TYPE=PLUGIN: the compiler in OpenVINO instead of the one in the NPU driver
-# COMPILATION_NUM_THREADS=1: one compiler thread, for a lower memory peak
+# COMPILATION_NUM_THREADS=1: one compiler thread. On the tested dense models, the RAM peak stays the same.
 # LOG_LEVEL=LOG_INFO: more NPU plugin logs
 export GGML_OPENVINO_NPU_CONFIG="NPU_COMPILER_TYPE=PLUGIN,COMPILATION_NUM_THREADS=1,LOG_LEVEL=LOG_INFO"
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 512 -lv 4
@@ -710,13 +716,40 @@ Verify:
 Notes:
 
 - The format and the property values: [Plugin properties](../../../../docs/backend/OPENVINO.md#plugin-properties). The properties that the backend sets: [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
-- `GGML_OPENVINO_NPU_CONFIG` is part of the key of the NPU compiled model cache. With the cache, a changed value selects another cache entry, and the model compiles again.
+
+### NPU decode hint
+
+Use when: decode on the NPU is too slow, and a longer first load is acceptable.
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+# BEST_PERF: compile the decode graph as one NPUW subgraph (NPUW_ONLINE_PIPELINE=NONE)
+# The prefill graph does not change.
+export GGML_OPENVINO_NPU_CONFIG="NPUW_LLM_GENERATE_HINT=BEST_PERF"
+./build/ReleaseOV/bin/llama-cli -m ~/models/google_gemma-4-E2B-it-Q4_K_M.gguf -c 512 -lv 4
+```
+
+Verify: with `-lv 4`, the log shows `GGML OpenVINO: NPU config override NPUW_LLM_GENERATE_HINT=BEST_PERF`.
+
+Compare the decode speed without and with the hint. The `eval time` line gives the decode speed in tokens per second.
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+M=~/models/google_gemma-4-E2B-it-Q4_K_M.gguf
+env -u GGML_OPENVINO_NPU_CONFIG ./build/ReleaseOV/bin/llama-completion -m $M -c 512 -n 64 --ignore-eos -no-cnv -p "Hello" -lv 4 2>&1 | grep -E "print: +eval time"
+GGML_OPENVINO_NPU_CONFIG="NPUW_LLM_GENERATE_HINT=BEST_PERF" ./build/ReleaseOV/bin/llama-completion -m $M -c 512 -n 64 --ignore-eos -no-cnv -p "Hello" -lv 4 2>&1 | grep -E "print: +eval time"
+```
+
+Notes:
+
+- How the backend handles the hint, and which properties win: [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
+- The first compilation takes longer with the hint. The difference grows with `-c`, because the backend compiles one decode graph for each KV window. To compile only once, use the [compiled model cache](#compiled-model-cache).
+- The hint can raise the RAM peak a little. On the tested models, the accuracy against the ggml CPU reference does not get worse. The decode speed gain depends on the model and on `-c`.
 
 ### Multiple GPUs
 
 ```bash
-# List the devices. Each OpenVINO device shows its GGML_OPENVINO_DEVICE value.
-# (selected) marks the active device.
+# List the devices
 ./build/ReleaseOV/bin/llama-cli --list-devices
 ```
 
@@ -732,14 +765,14 @@ export GGML_OPENVINO_DEVICE=GPU.0,GPU.1
 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024 -sm layer
 ```
 
-Multi-GPU limitations (no `-sm tensor`, copies through RAM, GPUs only): [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- What `--list-devices` shows: [Supported Devices](../../../../docs/backend/OPENVINO.md#supported-devices). Multi-GPU limitations: [GPU](../../../../docs/backend/OPENVINO.md#gpu).
 
 ## Compiled model cache
 
 The cache keeps compiled models on disk, so later starts of the same model load faster.
 
 - One directory can hold the cached models of different models and settings.
-- Use the same model and the same settings in every run. A changed setting selects another cache entry. The settings for CPU and GPU: [CPU and GPU](#cpu-and-gpu). How the backend builds the key: [Cache key](README.md#cache-key).
+- Use the same model and the same settings in every run: see [Compiled model cache](../../../../docs/backend/OPENVINO.md#compiled-model-cache). Cache-only mode: [CPU and GPU](#cpu-and-gpu). How the backend builds the key: [Cache key](README.md#cache-key).
 
 ### CPU and GPU
 
@@ -772,26 +805,16 @@ Cache-only mode requirements:
 - `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` is set.
 - Linux or Windows.
 - mmap loading: `--load-mode mmap`, or the default (`auto`) when all selected devices support mmap. Cache-only mode stops with an error with `-lm none`.
-- A model that runs fully on OpenVINO, with dynamic CPU or GPU graphs. Static graphs (the NPU, or `GGML_OPENVINO_FORCE_STATIC=1`), CPU fallback, `GGML_OPENVINO_DISABLE_CACHE=1` and `GGML_OPENVINO_ENABLE_FALLBACK=1` are not supported.
+- A model that runs fully on OpenVINO, with dynamic CPU or GPU graphs. CPU fallback is not supported. Static graphs (the NPU, or `GGML_OPENVINO_FORCE_STATIC=1`), `GGML_OPENVINO_DISABLE_CACHE=1` and `GGML_OPENVINO_ENABLE_FALLBACK=1` stop the backend with an error.
 - Do not use tensor validation or mlock when you want to avoid weight reads.
 
-Settings that must stay the same between the first run and cache-only runs, including set versus unset. A different value selects another cache entry, and cache-only mode then fails:
+Settings between the first run and cache-only runs:
 
-- `GGML_OPENVINO_GPU_CONFIG`, `GGML_OPENVINO_CPU_CONFIG`, `GGML_OPENVINO_REQUANT_KQUANT`, `GGML_OPENVINO_EXACT_ZERO_POINT`, `GGML_OPENVINO_ZP_CORRECTION`, `GGML_OPENVINO_NATIVE_SOFTPLUS`, `GGML_OPENVINO_MANUAL_GQA_ATTN`
-- `GGML_OPENVINO_STATEFUL_EXECUTION`, `GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT`, `GGML_OPENVINO_KV_SCATTER_ELEMENTS`
-- `GGML_OPENVINO_GDN_NATIVE_STATE`, `GGML_OPENVINO_GDN_DECOMPOSE`, `GGML_OPENVINO_GDN_DECOMPOSE_CHUNK`, `GGML_OPENVINO_DISABLE_PAGED_GDN`
-- `GGML_OPENVINO_REDUCE_COMPILE_MEM`, `GGML_OPENVINO_MEMORY_OPTIMIZE`, `GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK`, `GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN`, `GGML_OPENVINO_DEBUG_NODE`
-- `GGML_OPENVINO_ENABLE_KV_4D` and `GGML_OPENVINO_ROPE_SINCOS` (their effective values)
-- `GGML_OPENVINO_PROFILING` (only whether it is `2` or more)
-- On the GPU, `GGML_OPENVINO_MOE_OP=0`
-- `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL` (its effective value)
-- `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE` (Qwen MTP models): not part of the key, but `1` makes the backend reject the replay cache stores. The graph is then split, and cache-only mode does not support split graphs.
-
-Settings that can differ between the first run and cache-only runs:
-
-- `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR`: optional in the first run, ignored in cache-only mode.
-- `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: it changes only the output bindings.
-- `GGML_OPENVINO_KV_SLICE`: a runtime binding option. The same dynamic compiled graph accepts both KV tensor sizes. See [KV cache binding](README.md#kv-cache-binding).
+- Keep every `GGML_OPENVINO_*` variable as in the first run, set or unset, except the four below. Many variables are part of the cache key: a different value selects another cache entry, and cache-only mode then fails. Which variables are in the key: [Cache key](README.md#cache-key).
+- These four can differ:
+  - `GGML_OPENVINO_COMPILE_MEM_SPILL` and `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR`: optional in the first run, ignored in cache-only mode.
+  - `GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS`: changes output bindings and selects host staging for compact recurrent rows.
+  - `GGML_OPENVINO_KV_SLICE`: a runtime binding option. The same dynamic compiled graph accepts both KV tensor sizes. See [KV cache binding](README.md#kv-cache-binding).
 
 Notes:
 
@@ -849,7 +872,7 @@ On the NPU, the cache holds the compiled models without weights, plus one shared
 
 Use when: the RAM peak is too high while a model loads and compiles.
 
-While a model compiles, the GPU and CPU plugins keep their own copy of the weights. The backend keeps its copy too. On integrated GPUs, both copies are in RAM. The settings below lower that peak. They do not change the output.
+While a model compiles, the GPU and CPU plugins keep their own copy of the weights. The backend keeps its copy too. On integrated GPUs, both copies are in RAM. The NPU plugin also keeps its own copy, and on the NPU both copies stay in RAM while the model runs. The settings below lower the RAM in use. They do not change the output, except `GGML_OPENVINO_GPU_HOST_GET_ROWS`, which `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets on the GPU.
 
 Pick the setting for your case:
 
@@ -858,6 +881,7 @@ Pick the setting for your case:
 | GPU or CPU, large model, Linux: the lowest peak, also when RAM is free | `GGML_OPENVINO_COMPILE_MEM_SPILL=0.1` |
 | GPU or CPU: spill only when RAM runs out | `GGML_OPENVINO_COMPILE_MEM_SPILL=1` |
 | GPU | nothing: `GGML_OPENVINO_RELEASE_WEIGHTS=1` is the default |
+| NPU, without the compiled model cache | `GGML_OPENVINO_RELEASE_WEIGHTS=1` |
 | CPU, MoE model | `GGML_OPENVINO_REDUCE_COMPILE_MEM=1` |
 | All of the above at once | `GGML_OPENVINO_MEMORY_OPTIMIZE=1` |
 | CPU or GPU, the same model started again and again | cache-only mode: [CPU and GPU](#cpu-and-gpu) |
@@ -876,14 +900,19 @@ mkdir -p $GGML_OPENVINO_COMPILE_MEM_SPILL_DIR
 ./build/ReleaseOV/bin/llama-cli -m ~/models/<large-model>.gguf -c 1024 -lv 4
 ```
 
-All at once:
+Release the NPU weights:
 
 ```bash
-# GGML_OPENVINO_MEMORY_OPTIMIZE=1 sets GGML_OPENVINO_REDUCE_COMPILE_MEM=1,
-# GGML_OPENVINO_COMPILE_MEM_SPILL=0.1 and, on GPU,
-# GGML_OPENVINO_RELEASE_WEIGHTS=1 (already the default).
-# Each one set on its own wins.
-export GGML_OPENVINO_DEVICE=GPU   # or CPU
+export GGML_OPENVINO_DEVICE=NPU
+# Release the host copy of the weights after each NPU compile
+export GGML_OPENVINO_RELEASE_WEIGHTS=1
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024 -lv 4
+```
+
+All at once. What `GGML_OPENVINO_MEMORY_OPTIMIZE=1` sets on each device: [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization).
+
+```bash
+export GGML_OPENVINO_DEVICE=GPU   # or CPU, NPU
 export GGML_OPENVINO_MEMORY_OPTIMIZE=1
 ./build/ReleaseOV/bin/llama-cli -m ~/models/<large-model>.gguf -c 1024
 ```
@@ -892,7 +921,7 @@ Verify, with `-lv 4`:
 
 - Spill: the log shows `buffer spilled to <directory> (<N> MB, file-backed)`. With a fraction, it also shows `at most <N> of <M> MB of the spilled weights stay in RAM`.
 - Too little disk space or a tmpfs directory gives a warning, and the backend uses RAM.
-- GPU: the log shows `released <N> MB of host weight buffers` (`GGML_OPENVINO_RELEASE_WEIGHTS=1`, the default).
+- Release (GPU by default, NPU with `GGML_OPENVINO_RELEASE_WEIGHTS=1`): the log shows `released <N> MB of host weight buffers`. A later write from the model file shows `wrote <N> MB of host weights again from the model file in <T> s`.
 
 Notes:
 
@@ -907,7 +936,7 @@ The defaults fit most models. Pick the setting for your case. The values and the
 
 | Case | Setting |
 |---|---|
-| GPU, `Q4_K_M` file: `Q6_K`, `Q5_K`, `Q4_K` and dense `Q8_0`, `Q5_1`, `Q5_0` weights in 4 bits (group size 64) | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` (`q4_asym64` does not compile on the GPU) |
+| GPU, `Q4_K_M` file: `Q6_K`, `Q5_K`, `Q4_K`, `Q5_1` and `Q5_0` weights in 4 bits (group size 64), dense `Q8_0` weights in 8 bits | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` |
 | CPU or GPU: higher accuracy, at a lower speed | `GGML_OPENVINO_EXACT_ZERO_POINT=1` |
 | GPU: higher accuracy, at a smaller speed cost | `GGML_OPENVINO_ZP_CORRECTION=1` |
 | GPU, long prompts | `GGML_OPENVINO_ROPE_SINCOS=device_f32` |
@@ -929,14 +958,14 @@ GGML_OPENVINO_DEVICE=GPU GGML_OPENVINO_EXACT_ZERO_POINT=1 ./build/ReleaseOV/bin/
 
 Notes:
 
-- Each of these variables is part of the compiled model cache key. With the cache, a changed value selects another cache entry, and the model compiles again.
 - To run the CPU in FP16, as the GPU and the NPU compute, see [Profiling and debug dumps](#profiling-and-debug-dumps).
 
 ### NPU weight precision
 
 Use when: you run a `Q8_0` file, a `Q4_K_M` file with `Q8_0` tensors (for example Qwen3.5), a `Q4_K_M` embedding model, or a small `Q4_K_M` model on the NPU.
 
-On the NPU, `Q2_0` weights stay 2-bit, `Q8_0` weights stay 8-bit (`Q8_0_C`), and the other quantized weights become 4-bit (`Q4_0_128`, or `Q4_0_C` when the row width is not a multiple of 128). `GGML_OPENVINO_NPU_REQUANT_POLICY` changes this. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+- The default NPU weight layouts: [Supported Model Precisions](../../../../docs/backend/OPENVINO.md#supported-model-precisions). Exceptions (token embedding, output weight, weights with fewer than 16 rows): [Weight layouts](README.md#weight-layouts).
+- `GGML_OPENVINO_NPU_REQUANT_POLICY` changes the layouts. Values: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
 ```bash
 export GGML_OPENVINO_DEVICE=NPU
@@ -947,7 +976,7 @@ GGML_OPENVINO_NPU_REQUANT_POLICY=group-128 ./build/ReleaseOV/bin/llama-bench -m 
 # Every quantized weight in 8 bits, for example a Q4_K_M embedding model
 GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-embedding -m ~/models/<embedding-model>-Q4_K_M.gguf -p "Hello world"
 # Every quantized weight in 8 bits, for a small Q4_K_M model: perplexity close to the ggml CPU backend, slower decode
-GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 -b 512 -ub 256 --chunks 4
+GGML_OPENVINO_NPU_REQUANT_POLICY=int8 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -f wikitext-2-raw/wiki.test.raw -c 512 -b 512 -ub 512 --chunks 4
 ```
 
 Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), OpenVINO 2026.5.0, with `llama-perplexity -f wikitext-2-raw/wiki.test.raw -c 256 -b 256 --chunks 16`. The reference is the ggml CPU backend (`-dev none`):
@@ -963,10 +992,52 @@ Measured on the NPU of an Intel(R) Core(TM) Ultra 7 356H (Panther Lake, 16 GB), 
 
 Notes:
 
-- The setting is part of the compiled model cache key. With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, the first run after a change compiles each NPU model again.
 - To find the `Q8_0` tensors of a file, list its tensor types, for example with `gguf-py`: `python3 gguf-py/gguf/scripts/gguf_dump.py <model>.gguf | grep Q8_0`.
 - Small `Q4_K_M` models lose the most accuracy with the default 4-bit weights, for example Qwen3-0.6B, Qwen3.5-0.8B, Llama-3.2-1B and gemma-4-E2B. With `int8`, the perplexity of Qwen3.5-0.8B, Qwen3.5-2B and gemma-4-E2B is close to the ggml CPU backend.
 - `int8` on a `Q4_K_M` model: prompt processing is usually faster, and decode is slower. The decode cost depends on the model and on the NPU: Lunar Lake and Panther Lake differ.
+
+## NPU tuning
+
+Use when: you trade the first load time, the RAM, the speed and the accuracy on the NPU.
+
+The defaults give correct output and fit most models. Each row changes one default. You can use settings from different rows together.
+
+| Setting | First load | RAM | Prompt speed | Decode speed | Accuracy |
+|---|---|---|---|---|---|
+| `GGML_OPENVINO_NPU_CONFIG=NPUW_LLM_GENERATE_HINT=BEST_PERF` | longer | same or a little higher | same | faster | same, better decode on Gemma 4 E2B |
+| `GGML_OPENVINO_PREFILL_CHUNK_SIZE=512` (the default with `GATED_DELTA_NET`) | same or longer | same | faster | same | same |
+| `GGML_OPENVINO_PREFILL_CHUNK_SIZE=128` | shorter | same | slower | same | same |
+| `GGML_OPENVINO_NPU_KV_ON_DEMAND=1` | same or longer | same or a little lower | same, a little faster at a long context | same at a short context, faster at a long one | same |
+| `GGML_OPENVINO_NPU_REQUANT_POLICY=channel-wise` | shorter | a little lower | faster | faster | lower |
+| `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128` | same or longer | a little lower | same | same or faster | lower on some models |
+| `GGML_OPENVINO_RELEASE_WEIGHTS=1` or `GGML_OPENVINO_MEMORY_OPTIMIZE=1` | same | peak a little lower, much lower after the load | same or a little slower | same or a little slower | same |
+| `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, first run | same | higher | same | same | same |
+| `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, later runs | much shorter | lower | same | same | same |
+| `GGML_OPENVINO_SELF_CONTAINED_MMAP=1` with the cache, later runs | much shorter | much lower | same | same | same |
+
+Fastest prompt and decode, compiled once:
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU
+export GGML_OPENVINO_NPU_CONFIG="NPUW_LLM_GENERATE_HINT=BEST_PERF"
+export GGML_OPENVINO_PREFILL_CHUNK_SIZE=512
+export GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=$HOME/ov_cache
+# First run: compiles and writes the cache. The cache takes disk space.
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
+# Later runs: same settings, a short load and a lower RAM peak
+export GGML_OPENVINO_SELF_CONTAINED_MMAP=1
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
+```
+
+Verify: with `-lv 4`, the `ggml-openvino: settings from the environment:` line lists the variables in effect, and the log shows `GGML OpenVINO: NPU config override NPUW_LLM_GENERATE_HINT=BEST_PERF`.
+
+Notes:
+
+- What each variable does: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning), [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization), [NPU decode hint](#npu-decode-hint), [Lower memory use](#lower-memory-use).
+- The first run that writes the cache needs more RAM than a run without the cache.
+- `NPUW_FUNCALL_ASYNC=NO,COMPILATION_NUM_THREADS=1` in `GGML_OPENVINO_NPU_CONFIG`: on the tested dense models, the RAM peak stays the same and decode is slower. These properties are for large MoE models: [Qwen3.6-35B-A3B on the NPU](#qwen36-35b-a3b-on-the-npu).
+- `GGML_OPENVINO_NPU_KV_ON_DEMAND=1`: the gain grows with the context, because the KV cache is no longer copied as a whole window on every token. It helped the Qwen3.5 models from 0.8B to 9B and Qwen3.6-35B-A3B at a context of 8192 tokens, and not at 1024. `llama-perplexity` fails with it. See [KV windows on the NPU](README.md#kv-windows-on-the-npu).
+- Check the accuracy of a setting with the [perplexity](#perplexity) against the ggml CPU backend.
 
 ## Large MoE models
 
@@ -976,10 +1047,9 @@ Use when: you run Qwen3.6-35B-A3B, or another MoE model with a softmax router an
 
 Requirements:
 
-- OpenVINO 2026.5 or later.
 - A 32 GB system, and a small context. The model needs nearly all of the RAM. The backend and NPUW each hold a copy of the weights (about 18 GB each). The NPU can address 18 GB of the shared memory.
 - Tested with `Qwen_Qwen3.6-35B-A3B-Q4_0.gguf` on Panther Lake (Windows) and Lunar Lake (Windows, Ubuntu) systems with 32 GB.
-- NPUW runs only the routed experts for each token, with the router on the host. See [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- The MoE support of NPUW runs only the routed experts for each token, with the router on the host.
 - Experimental: `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED=1` selects the experts on the device in the decode graph. See its note in [Experimental options](OpenVINO-ENV-VARS.md#experimental-options).
 
 Linux:
@@ -1011,13 +1081,14 @@ build\ReleaseOV\bin\llama-cli.exe -m C:\models\Qwen_Qwen3.6-35B-A3B-Q4_0.gguf -c
 
 Notes:
 
-- The backend sets `NPUW_MOE_POOL_SIZE=0` and `NPUW_MOE_TOKEN_CHUNK_SIZE=16` for MoE models. Keep these values: without them, the load can hang on a 32 GB system. See [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
-- `NPU_COMPILER_TYPE` can stay unset. Models with `GATED_DELTA_NET` layers, such as Qwen3.6, then compile with the compiler in OpenVINO (`PLUGIN`). `NPU_COMPILER_TYPE=PREFER_PLUGIN` gives the same result.
+- The backend sets `NPUW_MOE_POOL_SIZE=0` and `NPUW_MOE_TOKEN_CHUNK_SIZE=64` for MoE models. Keep `NPUW_MOE_POOL_SIZE=0`: without it, the load can hang on a 32 GB system. `GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK` sets the chunk size. See [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties).
+- `NPU_COMPILER_TYPE` can stay unset: the backend then selects the compiler for Qwen3.6, see [NPU plugin properties](OpenVINO-ENV-VARS.md#npu-plugin-properties). `NPU_COMPILER_TYPE=PREFER_PLUGIN` gives the same result.
 - `llama-perplexity` with this model: see [Perplexity](#perplexity).
+- A longer context can fail at inference with `ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY` on Windows. Also set `GGML_OPENVINO_COMPILE_MEM_SPILL=1` and `GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB=256`: the compute buffer then leaves Level Zero host memory. See the notes in [Memory optimization](OpenVINO-ENV-VARS.md#memory-optimization).
 
 ### MoE models on the GPU
 
-Use when: a MoE model on the GPU gives wrong output.
+Use when: a MoE model on the GPU gives wrong output or processes prompts slowly.
 
 granitemoe models (for example `granite-3.1-1b-a400m`) can give wrong output (one repeated token) after a short prompt. Turn the fused MoE op off:
 
@@ -1025,28 +1096,38 @@ granitemoe models (for example `granite-3.1-1b-a400m`) can give wrong output (on
 # The output is correct, but prompt processing is much slower.
 export GGML_OPENVINO_DEVICE=GPU
 export GGML_OPENVINO_MOE_OP=0
+# Only for a file with Q5_1 experts
+# export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
 ./build/ReleaseOV/bin/llama-cli -m ~/models/<granitemoe-model>.gguf -c 1024
+```
+
+`Q5_0` and `Q3_K` experts do not use the fused MoE op. Convert them to 4 bits for faster prompt processing. A `Q4_K_M` file can also have `Q5_0` experts, when the row width is not a multiple of 256.
+
+```bash
+# Not for granitemoe models: the fused MoE op gives wrong output there.
+export GGML_OPENVINO_DEVICE=GPU
+export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
+./build/ReleaseOV/bin/llama-cli -m ~/models/<moe-model>.gguf -c 1024
 ```
 
 Verify: the answer is text, not one token repeated.
 
-Notes:
-
-- `llama-perplexity` with MoE models on the GPU: set `-b` to the `-c` value. See [Perplexity](#perplexity).
-- Other MoE limitations on the GPU: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+Other MoE limitations on the GPU: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 
 ## Speculative decoding
 
-### Qwen MTP on the GPU
+### Qwen MTP on the CPU and the GPU
 
-- MTP needs the GPU: OpenVINO replay requires dynamic stateless execution.
-- Internals: [Qwen MTP and recurrent replay](QWEN-MTP.md). Limitations: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- Use a GGUF file that contains the MTP weights. MTP does not run on the NPU.
+- With a small model on the GPU, MTP can be slower than normal decoding. Compare the speed with a run without `--spec-type`.
+- Why the Qwen3.6-35B-A3B commands set `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+- Internals: [Qwen MTP and recurrent replay](QWEN-MTP.md).
 
 One slot:
 
 ```bash
 export GGML_OPENVINO_DEVICE=GPU
-export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all   # recommended for Qwen3.6-35B-A3B Q4_K_M
+export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
 # Keep GGML_OPENVINO_KV_SLICE at its default (1)
 ./build/ReleaseOV/bin/llama-server -m ~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 2 -np 1
 ```
@@ -1055,10 +1136,17 @@ Several slots:
 
 ```bash
 export GGML_OPENVINO_DEVICE=GPU
-export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all   # recommended for Qwen3.6-35B-A3B Q4_K_M
+export GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all
 # Several slots: the unified KV cache is the recommended layout on the GPU
 ./build/ReleaseOV/bin/llama-server -m ~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf --spec-type draft-mtp --spec-draft-n-max 2 \
     -np 4 --kv-unified
+```
+
+A small model on the CPU:
+
+```bash
+export GGML_OPENVINO_DEVICE=CPU
+./build/ReleaseOV/bin/llama-server -m ~/models/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf -c 8192 --spec-type draft-mtp --spec-draft-n-max 2 -np 1
 ```
 
 Verify:
@@ -1076,7 +1164,7 @@ wait
 
 ### Muse-Glimmer-30B with a DFlash draft on the GPU
 
-This needs a 64 GB system. See [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+This needs a 64 GB system (peak about 45 GB of RAM).
 
 ```bash
 export GGML_OPENVINO_DEVICE=GPU
@@ -1092,6 +1180,7 @@ Use when: you send an image with the prompt to a vision model. Image input is ex
 
 - Internals: [Multimodal](README.md#multimodal). Limitations: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - The projector (mmproj) file is in the same Hugging Face repository as the model. See [Models used](#models-used).
+- llama-server with four slots was validated with the unified and the split KV cache.
 
 Gemma 4 E2B image input on the GPU (or the CPU):
 
@@ -1183,19 +1272,10 @@ export GGML_OPENVINO_DEVICE=GPU   # or CPU
     -f wikitext-2-raw/wiki.test.raw -c 512
 ```
 
-MoE models on the GPU:
+NPU. The rules for `-b`, `-ub` and `-c` are in the `llama-perplexity` limitation of [NPU](../../../../docs/backend/OPENVINO.md#npu).
 
 ```bash
-# Set -b to the -c value, so that each batch holds one sequence
-export GGML_OPENVINO_DEVICE=GPU
-./build/ReleaseOV/bin/llama-perplexity -m ~/models/<moe-model>.gguf \
-    -f wikitext-2-raw/wiki.test.raw -c 512 -b 512
-```
-
-NPU:
-
-```bash
-# -b at most -c (one sequence per batch), -ub equal to the prefill chunk size (default 256)
+# -b 1024: equal to -c. -ub 256: the default prefill chunk size.
 export GGML_OPENVINO_DEVICE=NPU
 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf \
     -f wikitext-2-raw/wiki.test.raw -c 1024 -b 1024 -ub 256
@@ -1204,8 +1284,7 @@ export GGML_OPENVINO_DEVICE=NPU
 NPU, MoE models such as Qwen3.6-35B-A3B:
 
 ```bash
-# -c at most twice GGML_OPENVINO_PREFILL_CHUNK_SIZE, and -b equal to -c (one sequence per batch).
-# The output rows of the last layer must not exceed the chunk size.
+# -c 256: twice the chunk size of 128. -b 256: equal to -c.
 export GGML_OPENVINO_DEVICE=NPU
 export GGML_OPENVINO_PREFILL_CHUNK_SIZE=128
 ./build/ReleaseOV/bin/llama-perplexity -m ~/models/Qwen_Qwen3.6-35B-A3B-Q4_0.gguf \
@@ -1306,3 +1385,31 @@ source /opt/intel/openvino/setupvars.sh
 # Print every property of every available device
 ~/openvino_cpp_samples_build/intel64/Release/hello_query_device
 ```
+
+## Op tests and CI
+
+Use when: you change a translator or an op check, or you reproduce a CI failure on Linux.
+
+`test-backend-ops` compares each op on the OpenVINO device with the ggml CPU backend:
+
+```bash
+# All test cases of one op on the GPU
+GGML_OPENVINO_DEVICE=GPU ./build/ReleaseOV/bin/test-backend-ops -o MUL_MAT
+# -b selects one device by its ggml name: OPENVINO0, OPENVINO1, ... (one for each device in GGML_OPENVINO_DEVICE)
+GGML_OPENVINO_DEVICE=GPU ./build/ReleaseOV/bin/test-backend-ops -b OPENVINO0 -o MUL_MAT
+```
+
+- A test case that the backend rejects prints `not supported`. `GGML_OPENVINO_LOG_UNSUPPORTED_OPS=1` logs the reason.
+- The backend accepts some ops, for example `FLASH_ATTN_EXT`, only in the graph patterns of real models. Their other test cases print `not supported`.
+
+Run the tests of the OpenVINO CI job:
+
+```bash
+source /opt/intel/openvino/setupvars.sh
+# ./tmp/results: the logs. ./tmp/mnt: the model download directory.
+GG_BUILD_OPENVINO=1 GGML_OPENVINO_DEVICE=GPU GG_BUILD_LOW_PERF=1 bash ./ci/run.sh ./tmp/results ./tmp/mnt
+```
+
+- `ci/run.sh` builds in `build-ci-release`, then runs `ctest` and `test-backend-ops`. Without `GG_BUILD_LOW_PERF=1`, it also downloads models and runs the model tests.
+- For the OpenVINO build, `ctest` skips `test-llama-archs`, `test-llama-context` and `test-fp8-kv`.
+- With `GGML_OPENVINO_DEVICE=GPU`, `test-backend-ops` runs with one worker.
