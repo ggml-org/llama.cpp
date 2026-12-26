@@ -1039,7 +1039,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const bool has_tensor = props_dev->has_tensor;
 
     const bool prec_bf16 = props_dev->has_bfloat &&
-        ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
+        (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_acc(op) == GGML_PREC_BF16) && tsrc1 == GGML_TYPE_F32 &&
         (has_tensor ? tsrc0 == GGML_TYPE_F32 : tsrc0 != GGML_TYPE_BF16);
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
