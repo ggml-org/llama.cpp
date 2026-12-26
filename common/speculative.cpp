@@ -221,60 +221,55 @@ struct common_speculative_impl {
 
 struct common_speculative_impl_draft_dfly final : public common_speculative_impl {
     common_params_speculative_draft params;
-    llama_pos end = 0;
-    int32_t outputs = 0;
 
     common_speculative_impl_draft_dfly(const common_params_speculative & config, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY, n_seq, std::min(LLAMA_DFLY_N_DRAFT, config.draft.n_max))
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY, n_seq, config.draft.n_max)
         , params(config.draft) {
-        if (!params.ctx_dft || !params.ctx_tgt || n_seq != 1 || params.probabilistic) {
-            throw std::runtime_error("draft-dfly requires an HY4 Flash DFly2 sidecar, greedy drafting and -np 1");
+        if (!params.ctx_dft || !params.ctx_tgt || params.probabilistic) {
+            throw std::runtime_error("draft-dfly requires an HY4 Flash DFly2 sidecar and greedy drafting");
         }
-        llama_set_embeddings_nextn(params.ctx_tgt, true, true);
+        char buf[32];
+        const auto * model = llama_get_model(params.ctx_dft);
+        if (llama_model_meta_val_str(model, "hy_v4_next_dfly.block_size", buf, sizeof(buf)) < 0) {
+            throw std::runtime_error("missing DFly2 block size");
+        }
+        const int32_t limit = std::atoi(buf) - 1;
+        if (n_max > limit) {
+            LOG_WRN("%s: limiting DFly2 to %d proposals for this sidecar\n", __func__, limit);
+            n_max = limit;
+            params.n_min = std::min(params.n_min, n_max);
+        }
     }
 
     void begin(llama_seq_id, const llama_tokens &) override {}
     void accept(llama_seq_id, uint16_t, bool) override {}
-
-    bool process(const common_batch & batch) override {
-        outputs = 0;
-        if (batch.has_token() && !batch.has_embd() &&
-                batch.tokens.back().pos[0] >= 0 && batch.tokens.back().pos[0] < INT32_MAX) {
-            end = batch.tokens.back().pos[0] + 1;
-            for (auto it = batch.tokens.rbegin(); it != batch.tokens.rend() && outputs <= n_max; ++it) {
-                if (!it->output || it->seq_id != 0 || it->pos[0] != end - outputs - 1) {
-                    break;
-                }
-                ++outputs;
-            }
-        }
-        return true;
-    }
+    bool process(const common_batch &) override { return true; }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
-        auto & dp = dparams[0];
-        if (!dp.drafting || dp.n_max == 0 || n_max <= 0) {
+        std::vector<llama_dfly_request> requests;
+        int32_t width = 0;
+        for (llama_seq_id seq = 0; seq < (llama_seq_id) dparams.size(); ++seq) {
+            const auto & dp = dparams[seq];
+            if (dp.drafting && dp.n_max != 0 && n_max > 0) {
+                requests.push_back({seq, dp.id_last, dp.pos0, {}, {}});
+                width = std::max(width, dp.n_max < 0 ? n_max : std::min(dp.n_max, n_max));
+            }
+        }
+        if (requests.empty()) {
             return;
         }
-        // The target has rolled back any rejected suffix since process().
-        const int32_t available = outputs;
-        outputs = 0; // the draft can overwrite the shared target compute buffer
-        if (dp.pos0 <= 0 || end < dp.pos0 || end - dp.pos0 >= available) {
+        if (!llama_dfly_draft(params.ctx_dft, requests, width)) {
+            LOG_ERR("%s: DFly2 draft failed\n", __func__);
             return;
         }
-        const int32_t back = end - dp.pos0;
-        llama_token tokens[LLAMA_DFLY_N_DRAFT];
-        float confidence[LLAMA_DFLY_N_DRAFT];
-        const int n = llama_dfly_draft(params.ctx_dft, dp.id_last, dp.pos0, back, tokens, confidence);
-        if (n < 0) {
-            LOG_ERR("%s: DFly2 could not read target boundary at %d (back = %d)\n", __func__, dp.pos0, back);
-            return;
-        }
-        for (int i = 0; i < std::min(n, n_max) && confidence[i] >= params.p_min; ++i) {
-            dp.result->push_back(tokens[i]);
-        }
-        if ((int) dp.result->size() < params.n_min) {
-            dp.result->clear();
+        for (const auto & r : requests) {
+            auto & result = *dparams[r.seq_id].result;
+            for (size_t i = 0; i < r.tokens.size() && r.confidence[i] >= params.p_min; ++i) {
+                result.push_back(r.tokens[i]);
+            }
+            if ((int) result.size() < params.n_min) {
+                result.clear();
+            }
         }
     }
 };
@@ -3165,10 +3160,8 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
-                break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY:
-                n_max = std::max(n_max, std::min(LLAMA_DFLY_N_DRAFT, spec->draft.n_max));
+                n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);

@@ -2595,7 +2595,7 @@ struct llama_model_hy_v4_next_dfly : public llama_model_base {
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 16; }
+    uint32_t graph_nodes_per_tensor() const override { return 16 + hparams.dflash_block_size/4; }
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     // The block has no persistent KV of its own.
     llama_memory_i * create_memory(const llama_memory_params &, const llama_cparams &) const override { return nullptr; }
@@ -2638,6 +2638,7 @@ struct llama_model_hy_v4_flash : public llama_model_base {
     class llm_graph_input_pool;
 
     struct graph : public llm_graph_context {
+        ggml_tensor * inp_out_ids;
         graph(const llama_model & model, const llm_graph_params & params);
 
         // iHC, same layout as hy_v4

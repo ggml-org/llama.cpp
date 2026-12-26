@@ -11,7 +11,6 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
-#include "../src/llama-ext.h"
 #include "preset.h"
 
 #include <algorithm>
@@ -743,15 +742,15 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             }) || params.speculative.draft.probabilistic) {
             throw std::invalid_argument("draft-dfly requires greedy drafting and a dedicated draft model");
         }
-        if (!params.speculative.has_dft() || !params.mmproj.path.empty() || params.n_parallel != 1) {
-            throw std::invalid_argument("draft-dfly requires a text-only target, -md and -np 1");
+        if (!params.speculative.has_dft() || !params.mmproj.path.empty()) {
+            throw std::invalid_argument("draft-dfly requires a text-only target and -md");
         }
         auto & draft = params.speculative.draft;
         if (!draft.n_max_set) {
-            draft.n_max = LLAMA_DFLY_N_DRAFT;
+            draft.n_max = 5;
         }
-        if (draft.n_max > LLAMA_DFLY_N_DRAFT || draft.n_min > draft.n_max) {
-            throw std::invalid_argument("draft-dfly requires 0 <= n_min <= n_max <= 5");
+        if (draft.n_min < 0 || draft.n_min > draft.n_max) {
+            throw std::invalid_argument("draft-dfly requires 0 <= n_min <= n_max");
         }
     }
 }
@@ -984,11 +983,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     if (params.sampling.ignore_eos && !common_grammar_value(params.sampling.grammar).empty()) {
         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
-    }
-
-    const auto & spec_types = params.speculative.types;
-    if (params.n_parallel < 0 && std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLY) != spec_types.end()) {
-        params.n_parallel = 1;
     }
 
     const bool skip_model_download =

@@ -705,6 +705,9 @@ llama_context::llama_context(
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
     }
+    if (dfly_inputs && ctx_parent->cparams.n_dfly++ == 0) {
+        ctx_parent->sched_need_reserve = true;
+    }
 }
 
 llama_context::~llama_context() {
@@ -716,6 +719,12 @@ llama_context::~llama_context() {
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
+
+    if (dfly_inputs && --ctx_parent->cparams.n_dfly == 0) {
+        ctx_parent->synchronize();
+        ctx_parent->dfly_outputs.clear();
+        ctx_parent->sched_need_reserve = true;
+    }
 
     if (sched_child) {
         auto & children = ctx_parent->ctx_children;
@@ -2265,7 +2274,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
-    if (dfly_inputs && dfly_inputs->hidden.empty()) {
+    if (dfly_inputs && dfly_inputs->rows.empty()) {
         LLAMA_LOG_ERROR("%s: DFly2 requires llama_dfly_draft()\n", __func__);
         return -1;
     }
@@ -2654,6 +2663,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // Retain every possible accepted boundary across microbatches. Other slots
+    // may have completed their verification in an earlier decode call.
+    if (!dfly_outputs.empty()) {
+        synchronize();
+        for (const auto & t : batch_inp.tokens) {
+            for (auto seq_id : t.seq_ids) {
+                dfly_outputs.erase(seq_id);
+            }
+        }
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty() || !embd_span.empty()) {
@@ -2917,6 +2937,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+        if (cparams.n_dfly > 0 && n_outputs > 0) {
+            dfly_capture(ubatch, *res);
+        }
+
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before

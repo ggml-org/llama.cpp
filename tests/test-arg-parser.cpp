@@ -407,12 +407,13 @@ static void test(void) {
         assert(gguf_write_to_file(gguf, path.c_str(), true));
         gguf_free(gguf);
 
-        auto parse_dfly = [&](std::vector<std::string> args) {
+        auto parse_dfly = [&](std::vector<std::string> args, int32_t n_parallel = -1) {
             common_params dfly;
-            args.insert(args.begin(), {"binary_name", "-md", path, "-np", "1"});
+            args.insert(args.begin(), {"binary_name", "-md", path});
             assert(common_params_parse(args.size(), list_str_to_char(args).data(), dfly, LLAMA_EXAMPLE_SERVER));
             common_models_handler handler{};
             common_models_handler_apply(handler, dfly);
+            assert(dfly.n_parallel == n_parallel);
             assert(dfly.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY);
             assert(common_speculative_type_to_str(dfly.speculative.types.back()) == "draft-dfly");
             return common_speculative_n_max(&dfly.speculative);
@@ -420,9 +421,9 @@ static void test(void) {
 
         assert(parse_dfly({}) == 5);
         assert(parse_dfly({"--spec-type", "draft-dfly", "--spec-draft-n-max", "3"}) == 3);
-        assert_output_limits(512, 1, parse_dfly({"--spec-draft-n-max", "5"}), 6, 6);
+        assert_output_limits(512, 4, parse_dfly({"-np", "4", "--spec-draft-n-max", "7"}, 4), 32, 8);
         try {
-            parse_dfly({"--spec-draft-n-max", "6"});
+            parse_dfly({"--spec-draft-n-max", "6", "--spec-draft-n-min", "7"});
             assert(false);
         } catch (const std::invalid_argument &) {
         }

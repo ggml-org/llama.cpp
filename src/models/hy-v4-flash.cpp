@@ -839,16 +839,12 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
     // Sampling determines the last accepted row after the target graph has run.
-    if (cparams.embeddings_nextn && tail && n_kv > hparams.indexer_top_k &&
+    if (cparams.n_dfly > 0 && n_outputs > 0 && tail && n_kv > hparams.indexer_top_k &&
             std::binary_search(std::begin(llama_dfly_inputs::layers), std::end(llama_dfly_inputs::layers), il)) {
-        const int64_t rows = std::min<int64_t>(n_tokens, llama_dfly_inputs::n_block);
-        auto last_rows = [&](ggml_tensor * x) {
-            return ggml_view_2d(ctx0, x, x->ne[0], rows, x->nb[1], (n_tokens - rows)*x->nb[1]);
-        };
-        auto * picks = ggml_reshape_1d(ctx0, ggml_cont(ctx0, last_rows(top_k)), n_top_pool*rows);
-        auto * selected = ggml_get_rows(ctx0, inp_pool->pool_idxs, picks);
-        selected = ggml_reshape_2d(ctx0, selected, kpool*n_top_pool, rows);
-        selected = ggml_concat(ctx0, selected, last_rows(tail), 0);
+        auto * picks = ggml_get_rows(ctx0, top_k, inp_out_ids);
+        auto * selected = ggml_get_rows(ctx0, inp_pool->pool_idxs, ggml_reshape_1d(ctx0, picks, n_top_pool*n_outputs));
+        selected = ggml_reshape_2d(ctx0, selected, kpool*n_top_pool, n_outputs);
+        selected = ggml_concat(ctx0, selected, ggml_get_rows(ctx0, tail, inp_out_ids), 0);
         ggml_set_output(selected);
         ggml_build_forward_expand(gf, selected);
         res->t_dfly_cells[il] = selected;
@@ -1038,7 +1034,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
 
     llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn);
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    inp_out_ids = build_inp_out_ids();
 
     // Engram gathers go before the token embeddings, so the mixed embd copies after them land on the GPU
     // and the host split keeps only small single threaded lookups
