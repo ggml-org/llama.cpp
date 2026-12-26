@@ -10085,6 +10085,26 @@ static void test_chat_json_depth() {
     assert_equals(true, rejected([&] { common_chat_schema_from_json(json::parse(schema(128))); }));
     assert_equals(true, rejected([&] { json_schema_to_grammar(json::parse(schema(1000))); }));
 
+    // a "type" array copies the whole schema per entry, so this nesting grows as ~2^depth nodes
+    const auto wide = [](size_t n) {
+        std::string s = R"({"type": "object"})";
+        for (size_t i = 0; i < n; i++) {
+            s = R"({"type": ["object", "object"], "properties": {"a": )" + s + "}}";
+        }
+        return s;
+    };
+    const auto rejected_too_many_nodes = [](const std::function<void()> & fn) {
+        try {
+            fn();
+        } catch (const std::invalid_argument & e) {
+            return std::string(e.what()).find("expands to more than") != std::string::npos;
+        }
+        return false;
+    };
+    // depth 40 is well under 128, so only the node budget (not the depth limit) can stop it
+    assert_equals(true, rejected_too_many_nodes([&] { common_chat_schema_from_json(json::parse(wide(40))); }));
+    assert_equals(true, rejected_too_many_nodes([&] { json_schema_to_grammar(json::parse(wide(40))); }));
+
     // the jinja engine and the schema builder reject the inputs before they recurse too deep
     auto         tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
     const size_t deep  = 1000;
