@@ -87,6 +87,21 @@ OutputVector translate_rms_norm(const NodeContext & context) {
         eps *= q_scale * q_scale;
     }
 
+    // input is the f32 product of raw target features (MUL_MAT op_case 6), which can exceed the f16 range of the
+    // fused norm: scale it down before it is compressed, rms_norm(s*x, s*s*eps) == rms_norm(x, eps)
+    auto src = input_node.get_node_shared_ptr();
+    while (ov::is_type<ov::op::v1::Reshape>(src)) {
+        src = src->get_input_node_shared_ptr(0);
+    }
+    if (src->get_rt_info().count(GGML_OV_F32_FEATURES)) {
+        constexpr float scale = 1.0f / 256;
+        auto scaled = std::make_shared<ov::op::v1::Multiply>(
+            input_node, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1}, {scale}));
+        ov::disable_conversion(scaled, ov::element::f16);
+        input_node = scaled;
+        eps *= scale * scale;
+    }
+
     auto square = std::make_shared<ov::op::v1::Multiply>(input_node, input_node);
 
     auto mean = std::make_shared<ov::op::v1::ReduceMean>(

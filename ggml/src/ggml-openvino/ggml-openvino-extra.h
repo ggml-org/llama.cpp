@@ -341,6 +341,8 @@ bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor);
 
 // rt_info key on the weight node: the node of the zero-point rounding error of each [row, group] (ggml-quants.cpp)
 constexpr const char * GGML_OV_ZP_CORRECTION = "ggml_ov_zp_correction";
+// on the f32 MatMul of raw target features (MUL_MAT op_case 6): a following RMS_NORM scales its input into f16 range
+constexpr const char * GGML_OV_F32_FEATURES = "ggml_ov_f32_features";
 
 // =====================================================
 // OpenVINO Tensor Extra Types

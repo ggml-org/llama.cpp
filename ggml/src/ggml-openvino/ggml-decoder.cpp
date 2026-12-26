@@ -884,6 +884,21 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
             // In the case of `-fa off`, softmax is used, v_trans=true, the dynamic dim is ne[0] for cache_v
             op_case = 2;
         }
+        // op_case 6: raw f32 target features from outside the graph (DFlash/DSpark/EAGLE3 fc): a host input, or rows
+        // of the target's layer input buffer. They carry the target's large activations, so the product overflows f16.
+        const ggml_tensor * src1 = node->src[1];
+        if (src1->op == GGML_OP_GET_ROWS) {
+            src1 = src1->src[0];
+            if (src1->op != GGML_OP_NONE || (src1->flags & GGML_TENSOR_FLAG_INPUT) || src1->buffer == nullptr ||
+                ggml_backend_buffer_get_usage(src1->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                src1 = nullptr;
+            }
+        } else if (!is_inp_embd_leaf(src1, node)) {
+            src1 = nullptr;
+        }
+        if (op_case == 0 && src1 != nullptr && src1->type == GGML_TYPE_F32) {
+            op_case = 6;
+        }
         break;
     }
     case GGML_OP_GET_ROWS: {

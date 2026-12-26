@@ -168,9 +168,9 @@ OutputVector translate_mulmat(const NodeContext & context) {
         }
     }
 
-    // MUL_MAT stores the minimum src1 precision in op_params[3].
+    // MUL_MAT stores the minimum src1 precision in op_params[3]. op_case 6: raw target features (see compute_op_case).
     const auto * params = context.get_output_op_params();
-    const bool preserve_f32 = params != nullptr && params[3] == GGML_PREC_F32;
+    const bool preserve_f32 = (params != nullptr && params[3] == GGML_PREC_F32) || op_case == 6;
     if (preserve_f32) {
         if (A.get_element_type() != ov::element::f32) {
             A = std::make_shared<ov::op::v0::Convert>(A, ov::element::f32);
@@ -190,6 +190,9 @@ OutputVector translate_mulmat(const NodeContext & context) {
             ov::disable_conversion(node, ov::element::bf16);
             ov::mark_as_precision_sensitive(node->input(0));
             ov::mark_as_precision_sensitive(node->input(1));
+        }
+        if (op_case == 6) {
+            node->get_rt_info()[GGML_OV_F32_FEATURES] = true;
         }
         return node;
     };
