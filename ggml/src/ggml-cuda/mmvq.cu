@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -1367,7 +1368,7 @@ static void mul_mat_vec_q_moe_launch(
 // The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
 static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
-        const bool has_ids) {
+        const int nrows_x, const bool has_ids) {
     // How the K loop divides up at the baseline block width, both decisions below use these.
     constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
     constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
@@ -1380,6 +1381,12 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
         // Trigger when the full thread block covers all K blocks in a single loop iteration.
         const int  nwarps = calc_nwarps(type, 1, table_id);
         bool       use    = nwarps > 1 && blocks_per_row_x <= nwarps * blocks_per_iter_1warp;
+
+        // On Hopper this is also faster for a larger K, measured for 2048 and more rows (a group counts all its rows, MUL_MAT_ID those of one expert).
+        // The rows must be a multiple of nwarps as only the group kernel clamps them. TQ1_0 is slower.
+        if (cc == GGML_CUDA_CC_HOPPER && type != GGML_TYPE_TQ1_0 && nrows_x >= 2048 && nrows_x % nwarps == 0) {
+            use = true;
+        }
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
             GGML_TYPE_IQ3_XXS,
@@ -1477,7 +1484,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // Avoid compiling a second GB10 kernel for types whose block width does not change.
     static constexpr bool can_halve_iters =
         calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
-    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
+    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, nrows_x, has_ids) : std::pair<bool, bool>{};
     const bool small_k     = flags.first;
     const bool halve_iters = can_halve_iters && flags.second;
 
@@ -1739,12 +1746,13 @@ static void mul_mat_vec_q_group_switch_ncols_dst(
     const int                     cc        = ggml_cuda_info().devices[device].cc;
     const int                     warp_size = ggml_cuda_info().devices[device].warp_size;
     const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
+    const int                     nrows_x   = std::accumulate(args.stride_col_dst, args.stride_col_dst + args.n, 0);
 
     static_assert(MMVQ_MAX_GROUP_BATCH_SIZE <= 4, "the switch below handles 1 to 4 src1 columns");
     switch (ncols_dst) {
         case 1:
-            // small_k as each MUL_MAT alone gets it, so the outputs match the ungrouped launch; halve_iters needs the cc 12.1 table, which groups never get
-            if (mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, /*has_ids =*/ false).first) {
+            // small_k does not change nwarps, so the outputs match the ungrouped launches either way; halve_iters needs the cc 12.1 table, which groups never get
+            if (mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, nrows_x, /*has_ids =*/ false).first) {
                 mul_mat_vec_q_group_launch<type, 1, true>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
             } else {
                 mul_mat_vec_q_group_launch<type, 1>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);

@@ -2611,7 +2611,7 @@ struct test_mul_mat_id_shared : public test_case {
 // MUL_MATs on one src1 as consecutive nodes, which a backend can run as one grouped mat-vec
 struct test_mul_mat_group : public test_case {
     // weight rows of each MUL_MAT: the odd ones end in a partial block where a block has more than one row
-    static constexpr int64_t rows[] = { 96, 33, 64, 64, 160, 7, 256, 65, 96, 33 };
+    static constexpr int64_t rows[] = { 96, 33, 64, 64, 160, 7, 1664, 65, 96, 33 };
 
     const std::vector<ggml_type> types; // weight type of each MUL_MAT
     const int64_t     k;
@@ -4798,6 +4798,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(nm, type), 1024, 1));
         }
     }
+    // CUDA on Hopper: several rows per block also for a large K if the group has at least 2048 rows (2088 here)
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(7, GGML_TYPE_Q4_K), 2304, 1));
     for (int64_t n = 3; n <= 8; ++n) {
         test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, n));
     }
@@ -4905,13 +4907,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
-    // single-column gate fusion with K around the CUDA small-K limit, n is not a multiple of the rows per block
+    // single-column gate fusion with K around the CUDA small-K limit, 30 is not a multiple of the rows per block, 2048 rows have no such limit on Hopper
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
         for (int64_t k : {1792, 2048, 2304}) {
-            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 30, k,
-                false, 1, 1, false, false, true, false, {1, 1}));
+            for (int64_t n : {30, 2048}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, n, k,
+                    false, 1, 1, false, false, true, false, {1, 1}));
+            }
         }
     }
+    // the same with experts and a bias
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP4, GGML_GLU_OP_SWIGLU_OAI, 1, 2048, 2304, true, 4, 2, true, true, true, false, {1, 1}));
 
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
