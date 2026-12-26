@@ -892,7 +892,13 @@ struct test_lightning_indexer : public test_case {
 
     double max_nmse_err(ggml_backend_t backend) override {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
-        if (nb >= 8 && pad % 8 == 0 && strcmp(ggml_backend_reg_name(reg), "SYCL") == 0) {
+        const char * reg_name = ggml_backend_reg_name(reg);
+        if (type_K == GGML_TYPE_BF16 && nh >= 16 &&
+                (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0)) {
+            // BF16 MMA rounds FP32 Q to BF16 before FP32 accumulation.
+            return 1e-5;
+        }
+        if (nb >= 8 && pad % 8 == 0 && strcmp(reg_name, "SYCL") == 0) {
             // BF16 XMX rounds both operands before the F32 accumulation.
             const int type_bit = type_K == GGML_TYPE_F32 ? 1 : type_K == GGML_TYPE_F16 ? 2 : type_K == GGML_TYPE_BF16 ? 4 : 0;
             const char * enabled   = std::getenv("GGML_SYCL_LIGHTNING_INDEXER");
