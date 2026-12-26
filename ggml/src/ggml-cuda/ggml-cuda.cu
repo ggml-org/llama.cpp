@@ -3895,7 +3895,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return false;
             }
         case GGML_OP_DUP:
-                return true;
+            if (op->src[0]->type == GGML_TYPE_Q4_F || op->type == GGML_TYPE_Q4_F) {
+                return op->src[0]->type == op->type &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
+            }
+            return true;
         case GGML_OP_ARGMAX:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT32_MAX - 1024;
         case GGML_OP_COUNT_EQUAL:
@@ -4029,6 +4033,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
         }
         case GGML_OP_CONT:
+            if (op->src[0]->type == GGML_TYPE_Q4_F || op->type == GGML_TYPE_Q4_F) {
+                return op->src[0]->type == op->type &&
+                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
+            }
             return true;
         case GGML_OP_SOFT_MAX:
             return op->src[0]->type == GGML_TYPE_F32;
