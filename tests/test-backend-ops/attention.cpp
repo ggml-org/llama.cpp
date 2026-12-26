@@ -2058,6 +2058,30 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, 300, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 1057, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
 
+    // padded KV (kv % 256 == 0) non-f16 decode for fattn-vec: block quants at D=128/256 and GQA head grouping (ncols2 = 2, 4)
+    for (int hs : { 128, 256 }) {
+        for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
+            for (int nb : { 1, 2 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, t, t));
+            }
+        }
+    }
+    for (int hs : { 64, 128, 256 }) {
+        const int kv = hs == 256 ? 8192 : 4096;
+        const float softcap = hs >= 128 ? 30.0f : 0.0f;
+        for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {6, 2}, kv, 1, true, true, 0, softcap, GGML_PREC_F32, t, t));
+        }
+        for (ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 6, {4, 2}, kv, 1, true, true, 0, 0, GGML_PREC_F32, t, t));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 6, {4, 2}, 4096, 1, true,  true,  0, 30.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 6, {4, 2}, 8192, 1, true,  true,  0, 30.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 6, {4, 2}, 4096, 1, false, false, 0,  0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {6, 2}, 4096, 1, false, false, 0,  0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 6, {4, 2}, 4096, 1, true,  false, 0,  0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+
     // dense quant K/V at batch >= 64 for the remaining dequant+transpose types: prefill, the model-shaped 256/256 shape, and mixed pairs with different block layouts
     for (ggml_type type_KV : {GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL}) {
         test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 512, 512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, false));
