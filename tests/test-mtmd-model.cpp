@@ -4754,6 +4754,7 @@ static std::string get_tmp_gguf_path() {
 struct backend_config {
     std::string name;
     ggml_backend_dev_t dev; // nullptr = CPU
+    bool use_mmap = false;
 };
 
 static int g_verbosity = 0;
@@ -5012,6 +5013,7 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     mtmd_context_params params = mtmd_context_params_default();
     params.use_gpu       = bc.dev != nullptr;
     params.device        = bc.dev;
+    params.use_mmap      = bc.use_mmap;
     params.print_timings = false;
     params.n_threads     = 4;
     params.warmup        = true;
@@ -5019,6 +5021,11 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model, params));
     if (!ctx) {
         printf("    %s: failed to load\n", bc.name.c_str());
+        return false;
+    }
+
+    if (mtmd_uses_mmap(ctx.get()) != bc.use_mmap) {
+        printf("    %s: unexpected weight storage (expected %s)\n", bc.name.c_str(), bc.use_mmap ? "mmap" : "copy");
         return false;
     }
 
@@ -5043,7 +5050,8 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
 }
 
 static void usage(char ** argv) {
-    printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
+    printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-m] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
+    printf("  -m      also compare memory-mapped CPU weights with the regular CPU run\n");
     printf("  -t      also run the cases marked TODO\n");
     printf("  -d DIR  dump the outputs to DIR\n");
     printf("  -c DIR  compare the outputs with the dump in DIR (NMSE <= 1e-6)\n");
@@ -5054,11 +5062,14 @@ int main(int argc, char ** argv) {
     std::string filter;
     size_t seed = 1234;
     bool run_todo = false;
+    bool run_mmap = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             filter = argv[++i];
         } else if (strcmp(argv[i], "-v") == 0) {
             g_verbosity++;
+        } else if (strcmp(argv[i], "-m") == 0) {
+            run_mmap = true;
         } else if (strcmp(argv[i], "-t") == 0) {
             run_todo = true;
         } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
@@ -5089,6 +5100,13 @@ int main(int argc, char ** argv) {
         has_gpu = has_gpu || ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
     }
     std::vector<backend_config> backends = {{"CPU", nullptr}};
+    if (run_mmap) {
+        if (!llama_supports_mmap()) {
+            fprintf(stderr, "mmap is not supported on this platform\n");
+            return 1;
+        }
+        backends.push_back({"CPU_MMAP", nullptr, true});
+    }
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         const auto type = ggml_backend_dev_type(dev);
@@ -5145,7 +5163,12 @@ int main(int argc, char ** argv) {
                 out_ref = std::move(out);
                 continue;
             }
-            for (size_t i = 0; i < out.size() && i < out_ref.size(); i++) {
+            if (out.size() != out_ref.size()) {
+                printf("    %s: output count mismatch vs CPU\n", backends[ib].name.c_str());
+                ok = false;
+                continue;
+            }
+            for (size_t i = 0; i < out.size(); i++) {
                 if (out[i].size() != out_ref[i].size()) {
                     printf("    %s: input %zu: n_tokens mismatch vs CPU\n", backends[ib].name.c_str(), i);
                     ok = false;

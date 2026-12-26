@@ -1314,3 +1314,6 @@ size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx);
 
 // number of reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
 int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx);
+
+// Tests need to distinguish mmap from a fallback to copied weights.
+bool mtmd_uses_mmap(const mtmd_context * ctx);

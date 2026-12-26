@@ -1,5 +1,6 @@
 #include "llama-mmap.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 
 #include "ggml.h"
@@ -912,6 +913,13 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+std::shared_ptr<uint8_t> llama_mmap_file(const char * fname, size_t & size) {
+    llama_file file(fname, "rb");
+    auto mapping = std::make_shared<llama_mmap>(&file, 0);
+    size = mapping->size();
+    return { mapping, static_cast<uint8_t *>(mapping->addr()) };
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
