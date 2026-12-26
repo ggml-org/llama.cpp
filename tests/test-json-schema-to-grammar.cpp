@@ -1045,7 +1045,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "additionalProperties": {"type": "number"}
         })""",
         R"""(
-            additional-k ::= ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*) | [^"s] char*) | [n] ([d] char+ | [^"d] char*) | [^"ln] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*)? | [^"s] char*)? | [n] ([d] char+ | [^"d] char*)? | [^"ln] char*)? | [^"a] char* )? ["]
             additional-kv ::= additional-k ":" space number
             also-kv ::= "\"also\"" space ":" space number
             also-rest ::= ( "," space additional-kv )*
@@ -1125,7 +1125,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             ab-rest ::= ( "," space ac-kv )? ac-rest
             ac-kv ::= "\"ac\"" space ":" space integer
             ac-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] ([b] char+ | [c] char+ | [^"bc] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([b] char+ | [c] char+ | [^"bc] char*)? | [^"a] char* )? ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
