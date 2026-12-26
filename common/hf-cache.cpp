@@ -202,9 +202,20 @@ static common_json api_get(const std::string & url,
         if (res->status == 200) {
             return common_json::parse(res->body);
         }
-        try {
-            body = common_json::parse(res->body)["error"].get<std::string>();
-        } catch (...) { }
+        if (res->status == 429) {
+            body = "the Hugging Face API rate-limited your access. Use --offline to hide this message";
+            if (!is_valid_hf_token(token)) {
+                body += ", or use a free read token from https://huggingface.co/settings/tokens (export HF_TOKEN=\"hf_xxxxxxxx\")";
+            }
+        } else {
+            try {
+                body = common_json::parse(res->body)["error"].get<std::string>();
+            } catch (...) {
+                if (body.find("<html") != std::string::npos || body.find("<!DOCTYPE") != std::string::npos) {
+                    body = "(HTML response omitted)";
+                }
+            }
+        }
 
         throw std::runtime_error("GET failed (" + std::to_string(res->status) + "): " + body);
     } else {
