@@ -501,9 +501,196 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
+#if defined(__AVX2__) || defined(__AVX__)
+// Horizontal max of 8 floats. Inputs must not contain NaN.
+static inline float hmax_float_8(__m256 v) {
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_movehdup_ps(m));
+    return _mm_cvtss_f32(m);
+}
+
+#if defined(__AVX2__)
+// Scale 32 floats by mul, round, and pack to int8; also return the two
+// 16-quant partial sums for bsums.
+static inline void q32_avx2(__m256 mul, const float * x, __m256i * q, __m256i * sa, __m256i * sb) {
+    __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x +  0)));
+    __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x +  8)));
+    __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x + 16)));
+    __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x + 24)));
+
+    *sa = _mm256_add_epi32(i0, i1);
+    *sb = _mm256_add_epi32(i2, i3);
+
+    i0 = _mm256_packs_epi32(i0, i1);
+    i2 = _mm256_packs_epi32(i2, i3);
+    i0 = _mm256_packs_epi16(i0, i2);
+
+    // AVX2 pack instructions process 16-byte pieces independently;
+    // permute to restore the element order.
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    *q = _mm256_permutevar8x32_epi32(i0, perm);
+}
+#else
+// AVX1 variant: integer work in 128-bit lanes, two packed int8 halves out.
+static inline void q32_avx1(__m256 mul, const float * x, __m128i * q0, __m128i * q1,
+                            __m128i * sa, __m128i * sb) {
+    const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x +  0)));
+    const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x +  8)));
+    const __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x + 16)));
+    const __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(mul, _mm256_loadu_ps(x + 24)));
+
+    const __m128i ni0 = _mm256_castsi256_si128(i0);
+    const __m128i ni1 = _mm256_extractf128_si256(i0, 1);
+    const __m128i ni2 = _mm256_castsi256_si128(i1);
+    const __m128i ni3 = _mm256_extractf128_si256(i1, 1);
+    const __m128i ni4 = _mm256_castsi256_si128(i2);
+    const __m128i ni5 = _mm256_extractf128_si256(i2, 1);
+    const __m128i ni6 = _mm256_castsi256_si128(i3);
+    const __m128i ni7 = _mm256_extractf128_si256(i3, 1);
+
+    // first 16 quants = ni0..ni3, next 16 = ni4..ni7
+    *sa = _mm_add_epi32(_mm_add_epi32(ni0, ni1), _mm_add_epi32(ni2, ni3));
+    *sb = _mm_add_epi32(_mm_add_epi32(ni4, ni5), _mm_add_epi32(ni6, ni7));
+
+    const __m128i a = _mm_packs_epi32(ni0, ni1);
+    const __m128i b = _mm_packs_epi32(ni2, ni3);
+    const __m128i c = _mm_packs_epi32(ni4, ni5);
+    const __m128i d = _mm_packs_epi32(ni6, ni7);
+
+    *q0 = _mm_packs_epi16(a, b);
+    *q1 = _mm_packs_epi16(c, d);
+}
+#endif
+#endif
+
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+#if defined(__AVX2__) || defined(__AVX__)
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_K * GGML_RESTRICT yb = y;
+    const __m256 signmask = _mm256_set1_ps(-0.0f);
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float * xb = x + i*QK_K;
+
+        // Find the largest-magnitude element and keep its sign, matching
+        // quantize_row_q8_K_ref: iscale = -127.f/max, so a block whose dominant
+        // extreme is negative gets a negative d and negated quants.
+        //
+        // The sweep tracks max and min separately in 4x unrolled accumulators
+        // (finite inputs assumed; nearest_int() in the reference asserts on NaN/Inf).
+        __m256 vmax0 = _mm256_setzero_ps();
+        __m256 vmax1 = _mm256_setzero_ps();
+        __m256 vmax2 = _mm256_setzero_ps();
+        __m256 vmax3 = _mm256_setzero_ps();
+        __m256 vmin0 = _mm256_setzero_ps();
+        __m256 vmin1 = _mm256_setzero_ps();
+        __m256 vmin2 = _mm256_setzero_ps();
+        __m256 vmin3 = _mm256_setzero_ps();
+
+        for (int j = 0; j < QK_K; j += 32) {
+            const __m256 v0 = _mm256_loadu_ps(xb + j +  0);
+            const __m256 v1 = _mm256_loadu_ps(xb + j +  8);
+            const __m256 v2 = _mm256_loadu_ps(xb + j + 16);
+            const __m256 v3 = _mm256_loadu_ps(xb + j + 24);
+
+            vmax0 = _mm256_max_ps(v0, vmax0);
+            vmax1 = _mm256_max_ps(v1, vmax1);
+            vmax2 = _mm256_max_ps(v2, vmax2);
+            vmax3 = _mm256_max_ps(v3, vmax3);
+
+            vmin0 = _mm256_min_ps(v0, vmin0);
+            vmin1 = _mm256_min_ps(v1, vmin1);
+            vmin2 = _mm256_min_ps(v2, vmin2);
+            vmin3 = _mm256_min_ps(v3, vmin3);
+        }
+
+        const float hi  = hmax_float_8(_mm256_max_ps(_mm256_max_ps(vmax0, vmax1),
+                                                     _mm256_max_ps(vmax2, vmax3)));
+        const float nlo = hmax_float_8(_mm256_xor_ps(_mm256_min_ps(_mm256_min_ps(vmin0, vmin1),
+                                                                   _mm256_min_ps(vmin2, vmin3)),
+                                                     signmask));
+
+        float max  = 0;
+        float amax = 0;
+        if (hi > nlo) {
+            amax = hi;
+            max  = hi;
+        } else if (nlo > hi) {
+            amax = nlo;
+            max  = -nlo;
+        } else {
+            // Exact tie in magnitude: the reference keeps the FIRST element, so
+            // the sign has to come from a scan. Only ties pay for this.
+            amax = hi;
+            max  = 0.0f;
+            if (hi != 0.0f) {
+                for (int j = 0; j < QK_K; ++j) {
+                    if (fabsf(xb[j]) == hi) {
+                        max = xb[j];
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!amax) {
+            // Zero the whole block, including bsums (the reference leaves them
+            // untouched; clearing them is harmless since d == 0).
+            memset(&yb[i], 0, sizeof(block_q8_K));
+            continue;
+        }
+
+        const float iscale = -127.f/max;
+        const __m256 mul = _mm256_set1_ps(iscale);
+
+        int8_t * q8 = yb[i].qs;
+        for (int h = 0; h < QK_K/64; ++h) {
+            const float * xh = xb + 64*h;
+
+#if defined(__AVX2__)
+            // Two 32-float chunks per iteration. q32_avx2 packs each chunk and
+            // returns the two 16-quant partial sums (sa = first 16, sb = next 16).
+            __m256i qa, qb, t0, t1, t2, t3;
+            q32_avx2(mul, xh,      &qa, &t0, &t1);
+            q32_avx2(mul, xh + 32, &qb, &t2, &t3);
+
+            _mm256_storeu_si256((__m256i *)(q8 +  0), qa);
+            _mm256_storeu_si256((__m256i *)(q8 + 32), qb);
+
+            // hadd tree: each 128-bit lane ends up with {t0,t1,t2,t3} summed
+            // over its own four dwords; adding the two lanes gives the four
+            // 16-quant sums in order.
+            const __m256i g0 = _mm256_hadd_epi32(_mm256_hadd_epi32(t0, t1),
+                                                 _mm256_hadd_epi32(t2, t3));
+            const __m128i f0 = _mm_add_epi32(_mm256_castsi256_si128(g0),
+                                             _mm256_extracti128_si256(g0, 1));
+            _mm_storel_epi64((__m128i *)(yb[i].bsums + 4*h), _mm_packs_epi32(f0, f0));
+#else
+            // AVX1: integer work in 128-bit lanes; 16-quant sums come back as t0..t3 (see q32_avx1).
+            __m128i qa0, qa1, qb0, qb1, t0, t1, t2, t3;
+            q32_avx1(mul, xh,      &qa0, &qa1, &t0, &t1);
+            q32_avx1(mul, xh + 32, &qb0, &qb1, &t2, &t3);
+
+            _mm_storeu_si128((__m128i *)(q8 +  0), qa0);
+            _mm_storeu_si128((__m128i *)(q8 + 16), qa1);
+            _mm_storeu_si128((__m128i *)(q8 + 32), qb0);
+            _mm_storeu_si128((__m128i *)(q8 + 48), qb1);
+
+            const __m128i g0 = _mm_hadd_epi32(_mm_hadd_epi32(t0, t1),
+                                              _mm_hadd_epi32(t2, t3));
+            _mm_storel_epi64((__m128i *)(yb[i].bsums + 4*h), _mm_packs_epi32(g0, g0));
+#endif
+            q8 += 64;
+        }
+
+        yb[i].d = 1/iscale;
+    }
+#else
     quantize_row_q8_K_ref(x, y, k);
+#endif
 }
 
 //===================================== Dot products =================================
