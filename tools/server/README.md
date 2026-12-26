@@ -435,6 +435,19 @@ Note: `--ui-mcp-proxy` is unrelated, it only lets Llama Chat reach public MCP se
 
 Any server written against the [MCP specification](https://modelcontextprotocol.io) works as is, whether it uses an official SDK or not: the transport is one JSON-RPC message per line on stdio, so a script wrapping an existing program is a valid server too.
 
+For example, to attach [Claude-Mem](https://github.com/thedotmack/claude-mem) for persistent cross-session memory over local stdio (requires Node.js `^20.19.0 || >=22.12.0` and Bun `>=1.2.16`; no API key is required for local SQLite/FTS5 MCP reads):
+
+```json
+{
+  "mcpServers": {
+    "claude-mem": {
+      "command": "npx",
+      "args": ["-y", "claude-mem@17.18.1", "mcp"]
+    }
+  }
+}
+```
+
 ### Llama Chat's settings in ui.json
 
 Llama Chat keeps its settings in `${XDG_CONFIG_HOME:-~/.config}/llama/ui.json` (`%APPDATA%\llama\ui.json` on Windows), so every browser that opens the server starts with the same ones. The file is a flat object of the settings that differ from their defaults, the shape `--ui-config-file` takes, and never holds the API key or the MCP servers. Sending with Enter and the MCP switch also stay in each browser, as their defaults depend on it.
