@@ -1056,10 +1056,109 @@ inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
 }
 #endif
 
-inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
+// Bitwise select avoids float branches so compilers vectorize the loop.
+inline static float ggml_select_f32(int test, float yes, float no) {
+    uint32_t y;
+    uint32_t n;
+    const uint32_t mask = -(uint32_t) (test != 0);
+    memcpy(&y, &yes, sizeof(y));
+    memcpy(&n, &no,  sizeof(n));
+    y = (mask & y) | (~mask & n);
+    memcpy(&yes, &y, sizeof(yes));
+    return yes;
+}
+
+// Degree-32 even Chebyshev approximation of GELU_erf(x) on [-5.5, 5.5]: u * (2.75 + u * g_even(u)), u = x / 5.5.
+// Exact binary32 hex floats from a parity-factored Chebyshev fit (math fit error <= 7.25e-8, exhaustive binary32 eval error <= 1.30e-6 abs and <= 6.3e-7 normalized across FMA and -ffp-contract=off, exact at +/-0; reproducible via github.com/akrigen-labs/case-studies/tree/main/llama-gelu-erf).
+// Input is clamped to [-5.5, 5.5] before the basis so large finite x never raises FE_OVERFLOW.
+inline static float ggml_gelu_erf_fast_f32(float raw) {
+    const float x   = ggml_select_f32(raw < -5.5f, -5.5f, ggml_select_f32(raw > 5.5f, 5.5f, raw));
+    const float u   = x * 0x1.745d18p-3f; // 1 / 5.5
+    const float t2  = (u  + u)  * u  - 1.0f;
+    const float t4  = (t2 + t2) * t2 - 1.0f;
+    const float t8  = (t4 + t4) * t4 - 1.0f;
+    const float t16 = (t8 + t8) * t8 - 1.0f;
+
+    const float s1  = t2 * -0x1.0f8000p-18f + 0x1.44c000p-17f;
+    const float s2  = t2 * -0x1.50e000p-15f + 0x1.6be000p-14f;
+    const float s3  = t4 * s1 + s2;
+    const float s4  = t2 * -0x1.4a9280p-11f + 0x1.402080p-10f;
+    const float s5  = t2 * -0x1.fbd210p-9f  + 0x1.b70244p-8f;
+    const float s6  = t4 * s4 + s5;
+    const float s7  = t8 * s3 + s6;
+
+    const float s8  = t2 * -0x1.251cc4p-4f  + 0x1.c20bcep-4f;
+    const float s9  = t2 * -0x1.0179b0p-2f  + 0x1.637076p-2f;
+    const float s10 = t4 * s8 + s9;
+    const float s11 = t2 * -0x1.496522p+0f  + 0x1.a627fcp+0f;
+    const float s12 = t2 * -0x1.85ba70p+1f  + 0x1.52e08ap+2f;
+    const float s13 = t4 * s11 + s12;
+    const float s14 = t8 * s10 + s13;
+    const float s15 = t16 * s7 + s14;
+
+    const float val = u * (0x1.600000p+1f + u * s15);
+    return ggml_select_f32(raw != raw, raw, ggml_select_f32(raw > 5.5f, raw, ggml_select_f32(raw < -5.5f, 0.0f, val)));
+}
+
+// Negative tail uses exact erfcf in (-14.5, -4.5): below -14.5 erfcf underflows to 0, and on normal floats in [-4.5, -FLT_MIN] the polynomial stays strictly negative with <= 3.6% relative error (<= 2.65% with FMA).
+inline static void ggml_vec_gelu_erf_f32_sep(const int n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x) {
+    int has_neg_tail = 0;
     for (int i = 0; i < n; ++i) {
-        float xi = x[i];
-        y[i] = ggml_gelu_erf_f32(xi);
+        const float xi = x[i];
+        has_neg_tail |= (xi < -4.5f) & (xi > -14.5f);
+        y[i] = ggml_gelu_erf_fast_f32(xi);
+    }
+    if (has_neg_tail) {
+        for (int i = 0; i < n; ++i) {
+            const float xi = x[i];
+            if (xi < -4.5f && xi > -14.5f) {
+                y[i] = 0.5f * xi * erfcf(-xi * SQRT_2_INV);
+            }
+        }
+    }
+}
+
+inline static int ggml_f32_disjoint(const float * a, const float * b, int n) {
+    const uintptr_t ua = (uintptr_t) a;
+    const uintptr_t ub = (uintptr_t) b;
+    const uintptr_t bytes = (uintptr_t) ((size_t) n * sizeof(float));
+    return (ua >= ub) ? (ua - ub >= bytes) : (ub - ua >= bytes);
+}
+
+inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
+    if (n <= 0) {
+        return;
+    }
+    if (ggml_f32_disjoint(y, x, n)) {
+        ggml_vec_gelu_erf_f32_sep(n, y, x);
+        return;
+    }
+    if (y != x) {
+        for (int i = 0; i < n; ++i) {
+            y[i] = ggml_gelu_erf_f32(x[i]);
+        }
+        return;
+    }
+    // Chunked scratch preserves x for the rare (-14.5, -4.5) erfcf tail when y == x.
+    float tmp[64];
+    for (int i = 0; i < n; ) {
+        const int m = (n - i < 64) ? (n - i) : 64;
+        int has_neg_tail = 0;
+        for (int j = 0; j < m; ++j) {
+            const float xj = y[i + j];
+            has_neg_tail |= (xj < -4.5f) & (xj > -14.5f);
+            tmp[j] = ggml_gelu_erf_fast_f32(xj);
+        }
+        if (has_neg_tail) {
+            for (int j = 0; j < m; ++j) {
+                const float xj = y[i + j];
+                if (xj < -4.5f && xj > -14.5f) {
+                    tmp[j] = 0.5f * xj * erfcf(-xj * SQRT_2_INV);
+                }
+            }
+        }
+        memcpy(y + i, tmp, (size_t) m * sizeof(float));
+        i += m;
     }
 }
 
@@ -1641,10 +1740,35 @@ inline static void ggml_vec_swiglu_bf16(const int n, ggml_bf16_t * y, const ggml
     }
 }
 
-inline static void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g) {
+inline static void ggml_vec_geglu_erf_f32_sep(const int n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float * GGML_RESTRICT g) {
+    int has_neg_tail = 0;
     for (int i = 0; i < n; ++i) {
-        float xi = x[i];
-        y[i] = ggml_gelu_erf_f32(xi) * g[i];
+        const float xi = x[i];
+        has_neg_tail |= (xi < -4.5f) & (xi > -14.5f);
+        y[i] = ggml_gelu_erf_fast_f32(xi) * g[i];
+    }
+    if (has_neg_tail) {
+        for (int i = 0; i < n; ++i) {
+            const float xi = x[i];
+            if (xi < -4.5f && xi > -14.5f) {
+                y[i] = 0.5f * xi * erfcf(-xi * SQRT_2_INV) * g[i];
+            }
+        }
+    }
+}
+
+inline static void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g) {
+    if (n <= 0) {
+        return;
+    }
+    if (ggml_f32_disjoint(y, x, n) && ggml_f32_disjoint(y, g, n)) {
+        ggml_vec_geglu_erf_f32_sep(n, y, x, g);
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        const float xi = x[i];
+        const float gi = g[i];
+        y[i] = ((xi < -4.5f && xi > -14.5f) ? (0.5f * xi * erfcf(-xi * SQRT_2_INV)) : ggml_gelu_erf_fast_f32(xi)) * gi;
     }
 }
 
