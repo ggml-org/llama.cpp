@@ -624,6 +624,122 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+struct test_mul_mat_id_f32 : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::vector<float> expected;
+    ggml_tensor *      out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_F32";
+    }
+
+    double max_nmse_err() override { return 1e-10; }
+
+    bool run_whole_graph() override { return mode != MODE_SUPPORT; }
+    test_group group(ggml_tensor * out) override { return test_op_group(out->op); }
+
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        std::vector<ggml_tensor *> nodes = { out };
+        nodes.insert(nodes.end(), sentinels.begin(), sentinels.end());
+        return nodes;
+    }
+
+    bool supports_backend(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "CUDA") == 0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        out = test_mul_mat_id::build_graph(ctx);
+        ggml_prec_set_src(out, GGML_PREC_F32, 1);
+        add_sentinel(ctx);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (!ggml_is_view_op(t->op)) {
+                std::vector<uint8_t> zeros(ggml_nbytes(t), 0);
+                ggml_backend_tensor_set(t, zeros.data(), 0, zeros.size());
+            }
+        }
+
+        for (ggml_tensor * sentinel : sentinels) {
+            std::vector<float> guard(ggml_nelements(sentinel), 1.0f);
+            ggml_backend_tensor_set(sentinel, guard.data(), 0, ggml_nbytes(sentinel));
+        }
+
+        ggml_tensor *      weights    = out->src[0];
+        ggml_tensor *      activation = out->src[1];
+        ggml_tensor *      ids        = out->src[2];
+        std::vector<float> poison(ggml_nelements(out), -123.0f);
+        ggml_backend_tensor_set(out, poison.data(), 0, ggml_nbytes(out));
+        std::vector<float>   row(k, 0.0f);
+        std::vector<uint8_t> quantized(ggml_row_size(type_a, k));
+        for (int expert = 0; expert < n_mats; ++expert) {
+            for (int64_t r = 0; r < m; ++r) {
+                row[1] = 1.0f + expert + float(r % 7) / 8;
+                ggml_quantize_chunk(type_a, row.data(), quantized.data(), 0, 1, k, nullptr);
+                ggml_backend_tensor_set(weights, quantized.data(), expert * weights->nb[2] + r * weights->nb[1],
+                                        quantized.size());
+            }
+        }
+        for (int64_t token = 0; token < n; ++token) {
+            for (int64_t slot = 0; slot < activation->ne[1]; ++slot) {
+                std::fill(row.begin(), row.end(), 0.0f);
+                // Quantizing this row loses the small value next to the outlier.
+                row[0] = 1e5f;
+                row[1] = 1.0f + float(token) / 4 + float(slot) / 8;
+                ggml_backend_tensor_set(activation, row.data(), token * activation->nb[2] + slot * activation->nb[1],
+                                        k * sizeof(float));
+            }
+            for (int slot = 0; slot < n_used; ++slot) {
+                const int32_t expert = skip && slot == n_used - 1 ? -1 : (token + slot + 1) % n_mats;
+                ggml_backend_tensor_set(ids, &expert, token * ids->nb[1] + slot * ids->nb[0], sizeof(expert));
+            }
+        }
+
+        const std::vector<float> w       = tensor_to_float(weights);
+        const std::vector<float> x       = tensor_to_float(activation);
+        const std::vector<float> routing = tensor_to_float(ids);
+        expected.assign(m * n_used * n, 0.0f);
+        for (int64_t token = 0; token < n; ++token) {
+            for (int slot = 0; slot < n_used; ++slot) {
+                const int expert = int(routing[token * n_used + slot]);
+                if (expert < 0) {
+                    continue;
+                }
+                for (int64_t r = 0; r < m; ++r) {
+                    double sum = 0.0;
+                    for (int64_t col = 0; col < k; ++col) {
+                        sum += double(w[(expert * m + r) * k + col]) *
+                               double(x[(token * activation->ne[1] + (b ? 0 : slot)) * k + col]);
+                    }
+                    expected[(token * n_used + slot) * m + r] = float(sum);
+                }
+            }
+        }
+    }
+
+    double err(const float * actual, const float * cpu, size_t count) override {
+        GGML_UNUSED(cpu);
+        GGML_ASSERT(count == expected.size());
+        for (size_t i = 0; i < count; ++i) {
+            if (expected[i] == 0.0f && actual[i] != 0.0f) {
+                return INFINITY;
+            }
+        }
+        // The CPU quantized dot product is not an F32 activation reference.
+        return nmse(expected.data(), actual, count);
+    }
+};
+
 // MUL_MAT_ID with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_id_compute_type : public test_mul_mat_id {
     const ggml_type type_dst;
@@ -1765,6 +1881,22 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                 test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 37, 2, broadcast, 65, n, 256));
             }
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 37, 2, false, 65, n, 256, 0, false, true));
+        }
+    }
+
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0 }) {
+        for (int64_t m : { 1, 127, 128, 129 }) {
+            test_cases.emplace_back(new test_mul_mat_id_f32(type, GGML_TYPE_F32, 4, 2, false, m, 1, 256));
+        }
+        for (int64_t n : { 1, 3 }) {
+            for (bool broadcast : { false, true }) {
+                for (bool strided : { false, true }) {
+                    for (bool skip : { false, true }) {
+                        test_cases.emplace_back(new test_mul_mat_id_f32(type, GGML_TYPE_F32, 4, 2, broadcast, 33, n,
+                                                                        256, strided ? 40 : 0, strided, skip));
+                    }
+                }
+            }
         }
     }
 

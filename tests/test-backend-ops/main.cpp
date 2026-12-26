@@ -352,6 +352,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
             test_cases.end());
     }
 
+    for (auto & tc : test_cases) {
+        tc->mode = mode;
+    }
+
     if (mode == MODE_GRAD || mode == MODE_SUPPORT) {
         test_cases.erase(std::remove_if(test_cases.begin(), test_cases.end(),
             [](const std::unique_ptr<test_case> & tc) { return tc->run_whole_graph(); }),
