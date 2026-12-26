@@ -1577,6 +1577,32 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // Cache-layout prefill: K, V and Q permuted as the KV cache presents them ([dk, n_kv, n_head_kv],
+    // nb[2] < nb[1], rows packed), n_q >= 64, 64-aligned n_kv. The sweep above never packs rows, so
+    // it misses prefill KQ/KQV kernels that require them. GQA 8 at head size 256, GQA 4 at 128.
+    for (int kv : { 1024, 2048, }) {
+        for (int nb : { 64, 75, 256, }) {
+            for (bool sinks : { false, true, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {4, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+            }
+        }
+    }
+
+    // Short batches (2-8 queries, as in speculative verify and multi-slot serving) against a deep cache
+    // in the packed cache layout; other short-batch cases build operands per head. GQA 4 at head size
+    // 512 / 256 and GQA 8 at 128; sinks and ALiBi check the per-head mapping of the query rows.
+    for (int kv : { 1024, 4096, }) {
+        for (int nb : { 2, 4, 8, }) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 1024, 4, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 1024, 4, true, false, 8, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 1024, 4, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
@@ -1599,7 +1625,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                                         if ((nr2 == 2 || nr2 == 3) && hsk != 576) continue; // MLA with a GQA ratio below 4
                                         if (nr2 ==  8 && hsk != 192) continue;
                                         if (nr2 == 12 && hsk != 128) continue;
-                                        if (nr2 == 16 && hsk != 192) continue;
+                                        // gqa=16 at hsk=128 (32 query heads over 2 KV heads),
+                                        // which a backend may serve with a dedicated kernel.
+                                        if (nr2 == 16 && hsk != 192 && hsk != 128) continue;
                                         if (nr2 == 20 && (nh != 1 || hsk != 576)) continue;
                                         if (nr2 == 32 && (nh != 1 || hsk != 320)) continue;
                                         //for (int kv : { 1, 17, 31, 33, 61, 113, 65, 127, 129, 130, 255, 260, 371, 380, 407, 512, 1024, }) {
@@ -1727,6 +1755,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(320, 256, 1, {32, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, { 4, 1}, 512, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 2, { 4, 1}, 512, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, true));
+
+    // f16 KV decode at DK=128 with wide gqa groups past the split-KV switch: gqa 8 (4 KV heads) and
+    // gqa 16 (2 KV heads), with ragged KV length, ALiBi, a broadcast batch, and sinks with softcap.
+    for (int64_t nr2 : {8, 16}) {
+        const int64_t nh = nr2 == 8 ? 4 : 2;
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {nr2, 1}, 4096, 1, true, false, 0,    0,     GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {nr2, 1}, 4099, 1, true, false, 0,    0,     GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {nr2, 1}, 4096, 1, true, false, 8.0f, 0,     GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {nr2, 2}, 4096, 1, true, false, 0,    0,     GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, nh, {nr2, 1}, 4096, 1, true, true,  0,    10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
 
     // MLA shape: the V cache is a sub-view of the K cache, with quantized KV
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1},  113,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
@@ -2363,6 +2402,14 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 8, {8, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+
+    // 2 KV heads at gqa 16, dk = dv = 128 (32 query heads); the loop above fixes nh at 8 and never
+    // reaches this narrow KV grid. nb 1 is decode; nb 2..8 is the speculative verify batch.
+    for (int kv : { 4096, 16384, }) {
+        for (int nb : { 1, 2, 4, 8, }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
     }
 
     for (int col : {8192, 16384, 32768, 65536, 131072, 262144, 524288}) {
