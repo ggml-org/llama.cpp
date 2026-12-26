@@ -58,7 +58,8 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
     xxx = ggml_reshape_4d(ctx0, ggml_tanh(ctx0, build_lora_mm(layer.time_mix_w1, xxx)),
                           layer.time_mix_w1->ne[1] / 5, 1, 5, n_tokens);
 
-    xxx = ggml_cont(ctx0, ggml_permute(ctx0, xxx, 0, 1, 3, 2));
+    // Use the tokens as matrix columns for each of the five time-mix projections.
+    xxx = ggml_cont(ctx0, ggml_permute(ctx0, xxx, 0, 2, 3, 1));
 
     xxx = build_lora_mm(
         ggml_reshape_4d(ctx0, layer.time_mix_w2, layer.time_mix_w2->ne[0], layer.time_mix_w2->ne[1], 1, 5), xxx);
@@ -66,8 +67,6 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
     ggml_tensor *xw, *xk, *xv, *xr, *xg;
     if (layer.time_mix_lerp_fused) {
         // fusing these weights makes some performance improvement
-        sx  = ggml_reshape_3d(ctx0, sx, n_embd, 1, n_tokens);
-        cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
         xxx = ggml_add(ctx0, ggml_mul(ctx0, ggml_add(ctx0, xxx, layer.time_mix_lerp_fused), sx), cur);
         xw  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], 0);
         xk  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * sizeof(float));
