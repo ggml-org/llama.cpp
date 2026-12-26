@@ -1310,6 +1310,50 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 tm.n_embd_out = n_blocks * hp.n_proj;
                 tm.vision = true;
             } break;
+        case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+            {
+                // small SigLIP-style ViT with coarse connector and two deepstack taps
+                const uint32_t image_size = 32;
+                const uint32_t patch_size = 16;
+                const uint32_t scale_factor = 2;
+                const int64_t n_pos = (image_size / patch_size) * (image_size / patch_size);
+                const int64_t deepstack_in = hp.n_embd * scale_factor * scale_factor;
+                const std::vector<int32_t> feature_layers = {0, 1};
+
+                add_vision_kv(w, proj, hp, image_size, patch_size);
+                w.kv(KEY_USE_GELU, true);
+                w.kv(KEY_PROJ_SCALE_FACTOR, scale_factor);
+                w.kv(KEY_PREPROC_MAX_PATCHES, uint32_t(2));
+                w.kv(fmt(KEY_FEATURE_LAYERS, "vision"), feature_layers);
+                w.tensor(TN_PATCH_EMBD, {patch_size, patch_size, 3, hp.n_embd});
+                w.tensor(fmt(TN_POS_EMBD, "v"), {hp.n_embd, n_pos});
+
+                vit_opts o;
+                o.post_ln = false;
+                add_vit(w, "v", hp.n_layer, hp.n_embd, hp.n_ff, o);
+
+                w.norm(TN_MM_INP_NORM, hp.n_embd);
+                w.tensor(TN_MM_INP_NORM_B, {hp.n_embd});
+                w.tensor(TN_MM_INP_PROJ, {deepstack_in, hp.n_proj});
+                w.norm(fmt(TN_MM_PRE_NORM, "weight"), hp.n_proj);
+                w.tensor(fmt(TN_MM_PRE_NORM, "bias"), {hp.n_proj});
+                w.tensor(fmt(TN_MM_DOWN, "weight"), {hp.n_proj, hp.n_proj});
+                w.norm(fmt(TN_MM_POST_FC_NORM, "weight"), hp.n_proj);
+                w.tensor(fmt(TN_MM_POST_FC_NORM, "bias"), {hp.n_proj});
+
+                for (const int32_t il : feature_layers) {
+                    w.norm(fmt(TN_DEEPSTACK_NORM, il, "weight"), deepstack_in);
+                    w.tensor(fmt(TN_DEEPSTACK_NORM, il, "bias"), {deepstack_in});
+                    w.tensor(fmt(TN_DEEPSTACK_FC1, il, "weight"), {deepstack_in, hp.n_ff});
+                    w.tensor(fmt(TN_DEEPSTACK_FC1, il, "bias"), {hp.n_ff});
+                    w.tensor(fmt(TN_DEEPSTACK_FC2, il, "weight"), {hp.n_ff, hp.n_proj});
+                    w.tensor(fmt(TN_DEEPSTACK_FC2, il, "bias"), {hp.n_proj});
+                }
+
+                tm.n_embd_out = hp.n_proj * (1 + feature_layers.size());
+                tm.image_sizes = {{32, 32}, {64, 32}};
+                tm.vision = true;
+            } break;
         default:
             return false;
     }

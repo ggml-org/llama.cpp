@@ -53,6 +53,7 @@ add_library(mtmd
             models/glm4v.cpp
             models/granite-speech.cpp
             models/granite4-vision.cpp
+            models/granite-docling-v2.cpp
             models/hunyuanvl.cpp
             models/hy-v4.cpp
             models/inkling2v.cpp

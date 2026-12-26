@@ -18,6 +18,8 @@ struct build_vit_opts {
 
     // hook at layer output embeddings
     std::function<void(ggml_tensor * cur, int il)> callback_layer_out = nullptr;
+    // hook at the output after the FFN residual and optional layer scale
+    std::function<void(ggml_tensor * cur, int il)> callback_post_ffn = nullptr;
 
     // whether to skip the automatic post-layernorm (model.post_ln_w) applied at the end
     bool skip_post_ln = false;
