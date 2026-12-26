@@ -3745,6 +3745,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_TIMEOUT"));
     add_opt(common_arg(
+        {"--max-request-body"}, "N",
+        string_format("maximum HTTP request body size in MiB (default: %d)", params.max_request_body_mib),
+        [](common_params & params, int value) {
+            params.max_request_body_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MAX_REQUEST_BODY"));
+    add_opt(common_arg(
         {"--sse-ping-interval"}, "N",
         string_format("server SSE ping interval in seconds (-1 = disabled, default: %d)", params.sse_ping_interval),
         [](common_params & params, int value) {

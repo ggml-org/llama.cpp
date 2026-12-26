@@ -283,7 +283,8 @@ bool server_http_context::init_listener(const common_params & params) {
         SRV_ERR("got exception: %s\n", message.c_str());
     });
 
-    srv->set_error_handler([](const httplib::Request &, httplib::Response & res) {
+    const int32_t max_request_body_mib = params.max_request_body_mib;
+    srv->set_error_handler([max_request_body_mib](const httplib::Request &, httplib::Response & res) {
         if (res.status == 404) {
             res.set_content(
                 safe_json_to_str(json {
@@ -296,12 +297,28 @@ bool server_http_context::init_listener(const common_params & params) {
                 "application/json; charset=utf-8"
             );
         }
+        if (res.status == 413) {
+            res.set_content(
+                safe_json_to_str(json {
+                    {"error", {
+                        {"message", string_format("request body exceeds the maximum allowed size (%d MiB)", max_request_body_mib)},
+                        {"type", "invalid_request_error"},
+                        {"code", 413}
+                    }}
+                }),
+                "application/json; charset=utf-8"
+            );
+            SRV_WRN("request body exceeds the maximum allowed size (%d MiB)\n", max_request_body_mib);
+        }
         // for other error codes, we skip processing here because it's already done by res->error()
     });
 
     // set timeouts and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
+    if (params.max_request_body_mib > 0) {
+        srv->set_payload_max_length(static_cast<size_t>(params.max_request_body_mib) * 1024 * 1024);
+    }
     srv->set_socket_options([reuse_port = params.reuse_port](const socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
         if (reuse_port) {
