@@ -140,8 +140,15 @@ cmake -G "Ninja" .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX
     -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=ON
 if %errorlevel% neq 0 goto ERROR
 
+setlocal
+set "CMAKE_TLS_VERIFY=0"
 cmake --build . --config Release --target llama-app -j
-if %errorlevel% neq 0 goto ERROR
+if errorlevel 1 (
+    endlocal
+    echo Error: publish build failed.
+    exit /B 1
+)
+endlocal
 
 IF NOT DEFINED ONEAPI_ROOT SET "ONEAPI_ROOT=C:\Program Files (x86)\Intel\oneAPI"
 for %%F in (
