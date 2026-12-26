@@ -498,12 +498,13 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
-#if defined(DATA_A_IQ4_XS)
+#if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
 struct a_tile {
     uvec4 qs;
     float d;
 };
 
+#if defined(DATA_A_IQ4_XS)
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint ib = ib_a / 8;
     const uint ib32 = ib_a % 8;
@@ -520,6 +521,18 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 
     return t;
 }
+#else
+// one iq4_nl block holds one q8_1 block
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    a_tile t;
+    t.qs.x = pack32(u16vec2(data_a_packed16[ib_a].qs[0], data_a_packed16[ib_a].qs[1]));
+    t.qs.y = pack32(u16vec2(data_a_packed16[ib_a].qs[2], data_a_packed16[ib_a].qs[3]));
+    t.qs.z = pack32(u16vec2(data_a_packed16[ib_a].qs[4], data_a_packed16[ib_a].qs[5]));
+    t.qs.w = pack32(u16vec2(data_a_packed16[ib_a].qs[6], data_a_packed16[ib_a].qs[7]));
+    t.d = float(data_a[ib_a].d);
+    return t;
+}
+#endif
 
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
@@ -678,6 +691,115 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
     sum *= float(cache_b_ds.x);
 
     return sum;
+}
+#endif
+
+#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
+// Grid words hold magnitudes as int8x4, signs are separate bits (bit j for byte j).
+// Negate a byte as (v ^ 0xFF) + 1. No grid value is 0, so the +1 never carries into the next byte.
+int32_t iq_apply_signs4(const uint grid, const uint signs) {
+    const uint s = ((signs & 0xFu) * 0x00204081u) & 0x01010101u; // bit j -> lowest bit of byte j
+    return int32_t((grid ^ (s * 0xFFu)) + s);
+}
+
+// 7 stored sign bits, the 8th gives an even count (ksigns_iq2xs)
+uint iq_signs8(const uint s7) {
+    return s7 | ((bitCount(s7) & 1u) << 7);
+}
+
+struct a_tile {
+    i32vec4 qs0;
+    i32vec4 qs1;
+    float d0; // weights 0-15
+    float d1; // weights 16-31
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+
+    int32_t w[8];
+    float d0, d1;
+#if defined(DATA_A_IQ2_XXS)
+    const uint qs = pack32(u16vec2(data_a_packed16[ib].qs[4 * ib32 + 0], data_a_packed16[ib].qs[4 * ib32 + 1]));
+    const uint signscale = pack32(u16vec2(data_a_packed16[ib].qs[4 * ib32 + 2], data_a_packed16[ib].qs[4 * ib32 + 3]));
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uvec2 grid = iq2xxs_grid[bitfieldExtract(qs, 8 * int(l), 8)];
+        const uint signs = iq_signs8(bitfieldExtract(signscale, 7 * int(l), 7));
+        w[2 * l + 0] = iq_apply_signs4(grid.x, signs);
+        w[2 * l + 1] = iq_apply_signs4(grid.y, signs >> 4);
+    }
+    d0 = float(data_a[ib].d) * 0.25f * (0.5f + float(signscale >> 28));
+    d1 = d0;
+#elif defined(DATA_A_IQ2_XS)
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint q = uint(data_a[ib].qs[4 * ib32 + l]);
+        const uvec2 grid = iq2xs_grid[q & 511];
+        const uint signs = iq_signs8(q >> 9);
+        w[2 * l + 0] = iq_apply_signs4(grid.x, signs);
+        w[2 * l + 1] = iq_apply_signs4(grid.y, signs >> 4);
+    }
+    const uint scale = uint(data_a[ib].scales[ib32]);
+    d0 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale & 0xF));
+    d1 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale >> 4));
+#elif defined(DATA_A_IQ2_S)
+    const uint qs = pack32(u16vec2(data_a_packed16[ib].qs[2 * ib32 + 0], data_a_packed16[ib].qs[2 * ib32 + 1]));
+    const uint sg = pack32(u16vec2(data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32 + 0], data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32 + 1]));
+    const uint qh = uint(data_a[ib].qh[ib32]);
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uvec2 grid = iq2s_grid[bitfieldExtract(qs, 8 * int(l), 8) | ((qh << (8 - 2 * l)) & 0x300)];
+        const uint signs = bitfieldExtract(sg, 8 * int(l), 8);
+        w[2 * l + 0] = iq_apply_signs4(grid.x, signs);
+        w[2 * l + 1] = iq_apply_signs4(grid.y, signs >> 4);
+    }
+    const uint scale = uint(data_a[ib].scales[ib32]);
+    d0 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale & 0xF));
+    d1 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale >> 4));
+#elif defined(DATA_A_IQ3_XXS)
+    const uint signscale = pack32(u16vec2(data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32 + 0], data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32 + 1]));
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint idx = uint(data_a_packed16[ib].qs[4 * ib32 + l]);
+        const uint signs = iq_signs8(bitfieldExtract(signscale, 7 * int(l), 7));
+        w[2 * l + 0] = iq_apply_signs4(iq3xxs_grid[idx & 0xFF], signs);
+        w[2 * l + 1] = iq_apply_signs4(iq3xxs_grid[idx >> 8], signs >> 4);
+    }
+    d0 = float(data_a[ib].d) * 0.5f * (0.5f + float(signscale >> 28));
+    d1 = d0;
+#else // DATA_A_IQ3_S
+    const uint qh = uint(data_a[ib].qh[ib32]);
+    const uint sg = pack32(u16vec2(data_a_packed16[ib].signs[2 * ib32 + 0], data_a_packed16[ib].signs[2 * ib32 + 1]));
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint idx = uint(data_a_packed16[ib].qs[4 * ib32 + l]);
+        const uint signs = bitfieldExtract(sg, 8 * int(l), 8);
+        w[2 * l + 0] = iq_apply_signs4(iq3s_grid[(idx & 0xFF) | ((qh << (8 - 2 * l)) & 0x100)], signs);
+        w[2 * l + 1] = iq_apply_signs4(iq3s_grid[(idx >> 8)   | ((qh << (7 - 2 * l)) & 0x100)], signs >> 4);
+    }
+    const uint scale = (uint(data_a[ib].scales[ib32 / 2]) >> (4 * (ib32 & 1))) & 0xF;
+    d0 = float(data_a[ib].d) * float(1 + 2 * scale);
+    d1 = d0;
+#endif
+
+    a_tile t;
+    t.qs0 = i32vec4(w[0], w[1], w[2], w[3]);
+    t.qs1 = i32vec4(w[4], w[5], w[6], w[7]);
+    t.d0 = d0;
+    t.d1 = d1;
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum0 = 0;
+    q_sum0 += dotPacked4x8EXT(t.qs0.x, cache_b_qs[0]);
+    q_sum0 += dotPacked4x8EXT(t.qs0.y, cache_b_qs[1]);
+    q_sum0 += dotPacked4x8EXT(t.qs0.z, cache_b_qs[2]);
+    q_sum0 += dotPacked4x8EXT(t.qs0.w, cache_b_qs[3]);
+    int32_t q_sum1 = 0;
+    q_sum1 += dotPacked4x8EXT(t.qs1.x, cache_b_qs[4]);
+    q_sum1 += dotPacked4x8EXT(t.qs1.y, cache_b_qs[5]);
+    q_sum1 += dotPacked4x8EXT(t.qs1.z, cache_b_qs[6]);
+    q_sum1 += dotPacked4x8EXT(t.qs1.w, cache_b_qs[7]);
+
+    return FLOAT_TYPE(float(cache_b_ds.x) * (t.d0 * float(q_sum0) + t.d1 * float(q_sum1)));
 }
 #endif
 
