@@ -1395,16 +1395,64 @@ struct llama_moe_cache::impl {
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
+        // a group that cannot hold the experts of one token is not cached and its share goes to the other groups of the device
+        // first drop the groups that do not fit in the whole budget of the device, then the group furthest from fitting, until all groups fit
+        std::vector<size_t> need(groups.size(), 0);
+        std::vector<size_t> budgets(groups.size(), 0);
+        std::vector<bool>   dropped(groups.size(), false);
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const group  & g = groups[i];
+            const device & d = devices[g.id];
+            need[i]    = alloc_size(g, n_expert_used);
+            dropped[i] = (int64_t) g.layers.size()*g.ref[0]->ne[2] < n_expert_used || need[i] > (size_t) ((double) size*d.split/split_sum);
+        }
+        for (;;) {
+            std::vector<size_t> live_bytes(devices.size(), 0);
+            for (size_t i = 0; i < groups.size(); ++i) {
+                if (!dropped[i]) {
+                    live_bytes[groups[i].id] += groups[i].host_bytes;
+                }
+            }
+            int64_t worst       = -1;
+            double  worst_ratio = 0.0;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                if (dropped[i]) {
+                    continue;
+                }
+                const group  & g = groups[i];
+                const device & d = devices[g.id];
+                budgets[i] = (size_t) ((double) size*d.split/split_sum*g.host_bytes/live_bytes[g.id]);
+                if (need[i] <= budgets[i]) {
+                    continue;
+                }
+                const double ratio = (double) need[i]/(double) std::max<size_t>(budgets[i], 1);
+                if (ratio > worst_ratio) {
+                    worst_ratio = ratio;
+                    worst       = (int64_t) i;
+                }
+            }
+            if (worst < 0) {
+                break;
+            }
+            dropped[worst] = true;
+        }
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (dropped[i]) {
+                budgets[i] = 0;
+            }
+        }
+
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
-        for (group & g : groups) {
-            const device & d = devices[g.id];
+        for (size_t i = 0; i < groups.size(); ++i) {
+            group & g = groups[i];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            const size_t  budget    = budgets[i];
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
             }
+            LLAMA_LOG_DEBUG("%s: group %zu: %zu layers, budget %.2f MiB, %d slots\n", __func__, i, g.layers.size(), budget/1024.0/1024.0, g.n_slots);
             if (g.n_slots < n_expert_used) {
                 if (!g.host) {
                     throw std::runtime_error("MoE cache budget is too small for the experts that are not in host memory");
