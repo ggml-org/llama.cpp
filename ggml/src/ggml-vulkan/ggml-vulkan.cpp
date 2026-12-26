@@ -4092,8 +4092,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     // Intel spills registers with more than 4 B columns per pass for some types
     const uint32_t dmmv_col_chunk = device->vendor_id == VK_VENDOR_ID_INTEL ? 4 : 8;
-    // invocations per iq3_s block with up to 4 B columns, 8 spills registers on Intel
-    const uint32_t iq3s_tpb_small = device->vendor_id == VK_VENDOR_ID_INTEL ? 16 : 8;
+    // invocations per iq3_s block with 1 and with 2-4 B columns, 8 spills registers on Intel, but is faster on Xe1 with 1 column
+    const uint32_t iq3s_tpb_single = device->architecture == vk_device_architecture::INTEL_XE2 ? 16 : 8;
+    const uint32_t iq3s_tpb_small  = device->vendor_id == VK_VENDOR_ID_INTEL ? 16 : 8;
     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
         const uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
@@ -4130,7 +4131,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_IQ2_XS][i], arr_dmmv_iq2_xs_f32[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_IQ2_S][i], arr_dmmv_iq2_s_f32[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_IQ3_XXS][i], arr_dmmv_iq3_xxs_f32[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
-            create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_IQ3_S][i], arr_dmmv_iq3_s_f32[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk, i < 4 ? iq3s_tpb_small : 16u}, true, use_subgroups16, force_subgroup_size16);
+            create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_IQ3_S][i], arr_dmmv_iq3_s_f32[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk, i == 0 ? iq3s_tpb_single : i < 4 ? iq3s_tpb_small : 16u}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_IQ4_XS][i], arr_dmmv_iq4_xs_f32[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_IQ4_NL][i], arr_dmmv_iq4_nl_f32[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_MXFP4][i], OCP_DMMV_SHADERS(arr_dmmv_mxfp4_f32, reduc16), mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1}, true, use_subgroups16, force_subgroup_size16);
@@ -4160,7 +4161,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_IQ2_XS][i], arr_dmmv_iq2_xs_f16[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_IQ2_S][i], arr_dmmv_iq2_s_f16[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_IQ3_XXS][i], arr_dmmv_iq3_xxs_f16[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_IQ3_S][i], arr_dmmv_iq3_s_f16[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk, i < 4 ? iq3s_tpb_small : 16u}, true, use_subgroups16, force_subgroup_size16);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_IQ3_S][i], arr_dmmv_iq3_s_f16[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk, i == 0 ? iq3s_tpb_single : i < 4 ? iq3s_tpb_small : 16u}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_IQ4_XS][i], arr_dmmv_iq4_xs_f16[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1, 0, dmmv_col_chunk}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_IQ4_NL][i], arr_dmmv_iq4_nl_f16[reduc16], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1}, true, use_subgroups16, force_subgroup_size16);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_f16[w][GGML_TYPE_MXFP4][i], OCP_DMMV_SHADERS(arr_dmmv_mxfp4_f16, reduc16), mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, i+1}, true, use_subgroups16, force_subgroup_size16);
@@ -4230,7 +4231,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_IQ2_XS], arr_dmmv_id_iq2_xs_f32[reduc16], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_IQ2_S], arr_dmmv_id_iq2_s_f32[reduc16], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_IQ3_XXS], arr_dmmv_id_iq3_xxs_f32[reduc16], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
-        create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_IQ3_S], arr_dmmv_id_iq3_s_f32[reduc16], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, 1, 0, dmmv_col_chunk, iq3s_tpb_small}, true, use_subgroups16, force_subgroup_size16);
+        create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_IQ3_S], arr_dmmv_id_iq3_s_f32[reduc16], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq, 1, 0, dmmv_col_chunk, iq3s_tpb_single}, true, use_subgroups16, force_subgroup_size16);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_IQ4_XS], arr_dmmv_id_iq4_xs_f32[reduc16], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_IQ4_NL], arr_dmmv_id_iq4_nl_f32[reduc16], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_MXFP4], OCP_DMMV_SHADERS(arr_dmmv_id_mxfp4_f32, reduc16), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
@@ -8968,7 +8969,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
             case GGML_TYPE_Q5_1:
                 return true;
             case GGML_TYPE_Q5_K:
-                return false;
+                // MMVQ is faster for smaller matrices
+                if ((uint64_t)m * k > 4096 * 4096) {
+                    return false;
+                }
+                break;
             default:
                 break;
             }

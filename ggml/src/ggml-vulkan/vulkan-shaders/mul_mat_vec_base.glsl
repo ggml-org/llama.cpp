@@ -152,10 +152,14 @@ bool result_in_range(const uint e) {
     return NUM_RESULTS % BLOCK_SIZE == 0 || e < NUM_RESULTS;
 }
 
+#ifndef ROW_COUNT
+#define ROW_COUNT NUM_ROWS
+#endif
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
             temp[j][n] = subgroupAdd(temp[j][n]);
         }
     }
@@ -188,7 +192,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #if USE_SUBGROUP_ADD
     // sum up partial sums within a subgroup
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
             temp[j][n] = subgroupAdd(temp[j][n]);
         }
     }
@@ -196,7 +200,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     // Go through shared memory to sum partials across subgroups
     if (gl_SubgroupInvocationID == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
                 tmpsh[j][n][gl_SubgroupID] = temp[j][n];
             }
         }
@@ -217,7 +221,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #else
     // sum up partial sums and write back result
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
             tmpsh[j][n][tid] = temp[j][n];
         }
     }
@@ -225,7 +229,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
         if (tid < s) {
             [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-                [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
                     tmpsh[j][n][tid] += tmpsh[j][n][tid + s];
                 }
             }
