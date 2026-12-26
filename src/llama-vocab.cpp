@@ -2484,6 +2484,7 @@ struct llama_vocab::impl {
     std::vector<token_data>                      id_to_token;
 
     std::vector<llama_token> cache_special_tokens;
+    std::unordered_map<std::string_view, llama_token> cache_special_markers;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
@@ -3868,6 +3869,24 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             }
         }
     }
+
+    // A single special token already takes one search.
+    if (cache_special_tokens.size() < 2) {
+        return;
+    }
+
+    // Check after attribute overrides. These markers cannot overlap or contain each other.
+    for (const auto id : cache_special_tokens) {
+        const auto & data = id_to_token[id];
+        const std::string_view text = data.text;
+        if (text.size() < 4 || text.substr(0, 2) != "<|" || text.substr(text.size() - 2) != "|>" ||
+                text.substr(1, text.size() - 2).find_first_of("<>") != std::string_view::npos ||
+                (data.attr & (LLAMA_TOKEN_ATTR_LSTRIP | LLAMA_TOKEN_ATTR_RSTRIP)) ||
+                !cache_special_markers.emplace(text, id).second) {
+            cache_special_markers.clear();
+            break;
+        }
+    }
 }
 
 enum llama_vocab_type llama_vocab::impl::get_type() const {
@@ -4163,7 +4182,40 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
     std::vector<llama_token> output;
     std::forward_list<fragment_buffer_variant> fragment_buffer;
 
-    if (!raw_text.empty()) {
+    if (!cache_special_markers.empty()) {
+        const std::string_view text = raw_text;
+        auto tail = fragment_buffer.before_begin();
+        size_t start = 0;
+        size_t open = std::string_view::npos;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '<') {
+                open = i;
+            }
+            if (text[i] != '>' || open == std::string_view::npos) {
+                continue;
+            }
+
+            const size_t pos = open;
+            open = std::string_view::npos;
+            const auto it = cache_special_markers.find(text.substr(pos, i - pos + 1));
+            if (it == cache_special_markers.end()) {
+                continue;
+            }
+            const llama_token id = it->second;
+            if (!parse_special && (id_to_token[id].attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                continue;
+            }
+
+            if (pos > start) {
+                tail = fragment_buffer.emplace_after(tail, raw_text, start, pos - start);
+            }
+            tail = fragment_buffer.emplace_after(tail, id);
+            start = i + 1;
+        }
+        if (start < text.size()) {
+            fragment_buffer.emplace_after(tail, raw_text, start, text.size() - start);
+        }
+    } else if (!raw_text.empty()) {
         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
         tokenizer_st_partition(fragment_buffer, parse_special);
     }
