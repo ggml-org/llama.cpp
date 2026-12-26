@@ -1919,7 +1919,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
             auto & idxs = seq_idxs[seq_id];
 
-            if (!alibi) {
+            if (!alibi && !ubatch->solo.depth) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
                     const uint32_t srct = seq_srct[seq_id];
 
@@ -1961,6 +1961,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 // mask the token if not the same sequence
                 if (!cells.seq_has(j, seq_id)) {
                     goto skip;
+                }
+
+                if (ubatch->solo.depth) {
+                    const int key = cells.pos_get(j) - ubatch->pos[0];
+                    data[idst + c] = ubatch->solo.visible(i, key, swa ? n_swa : 0) ? mask_keep : mask_drop;
+                    continue;
                 }
 
                 p0 = cells.pos_get(j);

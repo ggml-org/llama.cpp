@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include "../src/llama-adapter.h"
 #include "../src/llama-batch.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-arch.h"
@@ -113,6 +114,15 @@ struct batch_builder {
 
 static void test_init(testing & t) {
     llama_vocab vocab;
+
+    t.test("clear_resets_solospec", [&](testing & t) {
+        llama_adapter_lora adapter(nullptr);
+        batch_builder bb;
+        t.assert_true(llama_batch_ext_set_solospec(&bb.b, &adapter, 5, false));
+        t.assert_true(bb.b.solo == llama_solo_layout{5, &adapter});
+        llama_batch_ext_clear(&bb.b);
+        t.assert_true(bb.b.solo == llama_solo_layout{});
+    });
 
     t.test("rejects_n_seq_max_too_large", [&](testing & t) {
         batch_builder bb(2, nullptr, LLAMA_MAX_SEQ + 1);

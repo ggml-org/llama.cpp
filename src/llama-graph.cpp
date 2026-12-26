@@ -270,6 +270,14 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
+            if (ubatch->solo.depth) {
+                std::vector<llama_pos> logical(n_tokens);
+                for (int i = 0; i < n_tokens; ++i) {
+                    logical[i] = ubatch->pos[0] + ubatch->solo.logical(i);
+                }
+                ggml_backend_tensor_set(pos, logical.data(), 0, logical.size()*sizeof(llama_pos));
+                return;
+            }
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
             return;
         }
@@ -1928,6 +1936,24 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
+
+    if (auto * adapter = ubatch.solo.adapter) {
+        if (auto * lw = adapter->get_weight(w)) {
+            const int v = ubatch.solo.adapter_start();
+            const int d = ubatch.solo.rows() - v;
+            GGML_ASSERT(!v || (cur->ne[1] == v+d && ggml_is_matrix(cur) && ggml_is_matrix(res)));
+            auto * tail = v ? ggml_view_2d(ctx0, cur, cur->ne[0], d, cur->nb[1], v*cur->nb[1]) : cur;
+            auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, tail));
+            delta = ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f));
+            if (!v) {
+                return ggml_add(ctx0, res, delta);
+            }
+            auto * verify = ggml_view_2d(ctx0, res, res->ne[0], v, res->nb[1], 0);
+            auto * draft  = ggml_view_2d(ctx0, res, res->ne[0], d, res->nb[1], v*res->nb[1]);
+            draft = ggml_add(ctx0, draft, delta);
+            return ggml_concat(ctx0, verify, draft, 1);
+        }
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);

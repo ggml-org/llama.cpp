@@ -48,6 +48,16 @@ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
 
+// The acceptance callback counts tokens with uint16_t.
+inline int32_t llama_solospec_rows(int32_t depth, bool draft_only) {
+    return depth > 0 && depth <= UINT16_MAX ? (draft_only ? depth + 1 : 3*depth + 2) : 0;
+}
+
+// Draft-only batches apply the adapter to every row. Packed batches leave the
+// first depth+1 rows causal and unadapted. Clearing the batch resets the layout.
+LLAMA_API bool llama_batch_ext_set_solospec(
+        llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only);
+
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
 LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);

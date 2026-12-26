@@ -61,12 +61,7 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
-    auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
-
-    result.total   = std::max<int32_t>(1, result.total);
-    result.per_seq = std::max<int32_t>(1, result.per_seq);
-    return result;
+    return common_speculative_get_output_limits(params);
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -1337,9 +1332,14 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
-        params_base.n_outputs_max_per_seq = output_limits.per_seq;
+        try {
+            const auto limits = server_output_limits(params_base);
+            params_base.n_outputs_max = limits.total;
+            params_base.n_outputs_max_per_seq = limits.per_seq;
+        } catch (const std::invalid_argument & e) {
+            SRV_ERR("invalid output limits: %s\n", e.what());
+            return false;
+        }
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -1495,7 +1495,6 @@ private:
                     return false;
                 }
 
-                params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
             }
 
@@ -1627,15 +1626,13 @@ private:
             slots.emplace_back();
         }
 
-        // try speculative decoding
-        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-            try {
-                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
-            } catch (const std::exception & e) {
-                SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
-                    return false;
-                }
+        params_base.speculative.draft.ctx_tgt = ctx_tgt;
+        try {
+            spec.reset(common_speculative_init(params_base, ctx_tgt_seq_rm_type));
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
+            if (params_base.speculative.required()) {
+                return false;
             }
         }
 
@@ -2332,7 +2329,7 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            bool use_backend_sampling = task.params.sampling.backend_sampling && !params_base.speculative.requires_logits();
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -5137,7 +5134,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = common_speculative_decode(spec.get(), ctx_tgt, batch.view);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }

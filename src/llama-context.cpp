@@ -2526,6 +2526,29 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const auto & solo = batch_inp.solo;
+    if (solo.depth) {
+        if (!memory ||
+            llama_model_is_recurrent(&model) || llama_model_is_hybrid(&model) ||
+            !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
+            !cparams.causal_attn || n_seq_max() != 1 || batch_inp.n_pos_per_embd != 1 ||
+            batch_inp.tokens.size() != size_t(solo.rows()) || batch_inp.tokens.size() > cparams.n_ubatch ||
+            batch_inp.tokens.size() > cparams.n_batch ||
+            !sampling.samplers.empty()) {
+            return -1;
+        }
+        const int64_t base = batch_inp.tokens.front().pos[0];
+        if (base < 0 || base + solo.rows() > n_ctx_seq()) {
+            return -1;
+        }
+        for (int i = 0; i < solo.rows(); ++i) {
+            const auto & t = batch_inp.tokens[i];
+            if (t.pos[0] != base+i || !t.output || t.seq_ids.size() != 1 || !t.seq_ids.count(0) ||
+                t.has_embd || t.has_state || t.span || t.attn_scope || t.id == LLAMA_TOKEN_NULL) {
+                return -1;
+            }
+        }
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2759,7 +2782,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        auto ubatch = mctx->get_ubatch();
+        if (solo.depth && ubatch.n_tokens != batch_inp.tokens.size()) {
+            return -1;
+        }
+        ubatch.solo = solo;
 
         // count the outputs in this ubatch
         {
