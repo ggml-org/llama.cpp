@@ -2775,8 +2775,8 @@ static void scale_f32_sycl(const float *x, float *dst, const float scale, const 
 }
 
 
-static void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
-                              const int nrows, queue_ptr stream) {
+void sum_rows_f32_sycl(const float *x, float *dst, const int ncols,
+                       const int nrows, queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
     stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
@@ -3258,10 +3258,12 @@ static void top_k_f32_sycl(
 }
 
 static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
-                               const int nrows, queue_ptr stream) {
+                               const int nrows, const int64_t s00, const int64_t s01,
+                               queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
     const size_t shared_mem = 256 * sizeof(float);
+    const int64_t col_step = 256 * s00;
 
     stream->submit([&](sycl::handler &cgh) {
         sycl::local_accessor<float, 1> shared_data(
@@ -3276,10 +3278,11 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                 const int row = item_ct1.get_global_id(1);
 
                 float max_val = -INFINITY;
-                int max_idx = -1;
+                int max_idx = tid;
 
-                for (int col = tid; col < ncols; col += 256) {
-                    float val = x[row * ncols + col];
+                const float * src = x + row * s01 + tid * s00;
+                for (int col = tid; col < ncols; col += 256, src += col_step) {
+                    float val = *src;
                     if (val > max_val) {
                         max_val = val;
                         max_idx = col;
@@ -3686,10 +3689,12 @@ inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * d
 
     const int64_t ncols = dst->src[0]->ne[0];
     const int64_t nrows = ggml_nrows(dst->src[0]);
-    // the kernel indexes in 32-bit
-    GGML_ASSERT(ncols * nrows <= INT32_MAX);
+    const int64_t s00   = dst->src[0]->nb[0] / sizeof(float);
+    const int64_t s01   = dst->src[0]->nb[1] / sizeof(float);
+    // the kernel counts columns and rows in 32-bit
+    GGML_ASSERT(ncols <= INT32_MAX - SYCL_ARGMAX_BLOCK_SIZE && nrows <= INT32_MAX);
 
-    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, s00, s01, main_stream);
 }
 
 static void tri_f32_sycl(
@@ -6429,7 +6434,7 @@ static void ggml_sycl_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 static void ggml_sycl_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
+    GGML_ASSERT(ggml_is_matrix(dst->src[0]));
     ggml_sycl_op_argmax(ctx, dst);
 }
 
@@ -8181,7 +8186,6 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             }
         case GGML_OP_CONCAT:
         case GGML_OP_DUP:
-        case GGML_OP_ARGMAX:
         case GGML_OP_NONE:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -8195,6 +8199,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_DIV:
         case GGML_OP_REPEAT:
             return true;
+        case GGML_OP_ARGMAX:
+            return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_PAD_REFLECT_1D:
             return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SQR:
@@ -8267,7 +8273,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_MEAN:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_ARGSORT:
-            return true;
+            return ggml_is_contiguous(op->src[0]);
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
             const int k = op->ne[0];
@@ -8328,8 +8334,10 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_DIAG:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-            return true;
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32;
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
