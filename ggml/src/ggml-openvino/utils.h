@@ -315,6 +315,8 @@ struct ov_compiled_model_cache {
 struct ov_runtime_context {
     // Serializes calls on this backend only, not inference in other contexts.
     std::mutex execution_mutex;
+    size_t profile_instance = 0;
+    size_t profile_callback = 0;
     std::shared_ptr<ov_compiled_model_cache> compiled_cache;
     mutable std::mutex ctx_mutex;
     std::string device;

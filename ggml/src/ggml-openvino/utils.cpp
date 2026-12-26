@@ -1957,6 +1957,70 @@ static bool is_split_part(const ggml_cgraph * cgraph, const graph_key & key) {
                        [](const auto & u) { return u.second < ggml_backend_buffer_get_size(u.first) / 2; });
 }
 
+struct graph_profile {
+    ov_runtime_context & context;
+    const char * mode;
+    const char * phase;
+    const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") != 0;
+    size_t callback = 0;
+    bool complete = false;
+    size_t compile_calls = 0;
+    size_t import_calls = 0;
+    size_t export_calls = 0;
+
+    graph_profile(ov_runtime_context & context, const char * mode, const char * phase,
+                  const ov_static_variant_key * key = nullptr) : context(context), mode(mode), phase(phase) {
+        if (enabled) {
+            if (context.profile_instance == 0) {
+                static std::atomic<size_t> instances{0};
+                context.profile_instance = instances.fetch_add(1, std::memory_order_relaxed) + 1;
+            }
+            callback = ++context.profile_callback;
+            event("begin", key);
+        }
+    }
+
+    ~graph_profile() {
+        if (enabled && !complete) {
+            event("aborted");
+        }
+    }
+
+    void event(const char * action, const ov_static_variant_key * key = nullptr,
+               ov::InferRequest * request = nullptr, int64_t binding_us = -1) const {
+        if (!enabled) {
+            return;
+        }
+        char variant[80] = "NA";
+        if (key) {
+            snprintf(variant, sizeof(variant), "%s:%d:%d:%d", key->prefill ? "prefill" : "decode",
+                     key->attention_size, key->attention_size_swa, key->output_len);
+        }
+        std::string devices;
+        if (request) {
+            try {
+                for (const auto & device : request->get_compiled_model().get_property(ov::execution_devices)) {
+                    if (!devices.empty()) {
+                        devices += ',';
+                    }
+                    devices += device;
+                }
+            } catch (const std::exception &) {
+                devices.clear();
+            }
+        }
+        char binding[32] = "NA";
+        if (binding_us >= 0) {
+            snprintf(binding, sizeof(binding), "%lld", static_cast<long long>(binding_us));
+        }
+        GGML_LOG_INFO("ggml-openvino: profile instance=%zu callback=%zu mode=%s phase=%s device=%s variant=%s "
+                      "event=%s compile_calls=%zu import_calls=%zu export_calls=%zu execution=%s binding_us=%s\n",
+                      context.profile_instance, callback, mode, phase, context.device.c_str(), variant,
+                      action, compile_calls, import_calls, export_calls, devices.empty() ? "NA" : devices.c_str(),
+                      binding);
+    }
+};
+
 enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::shared_ptr<ov_runtime_context> & r_ctx) {
     auto & core = ov_singleton_core();
     const auto & config = ggml_openvino_get_compile_config();
@@ -2016,6 +2080,8 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     const int64_t graph_param_compute_start_time = ggml_time_us();
     std::tie(m_params, c_params) = GgmlOvDecoder::compute_llm_params(cgraph, is_static, dynamic_vision);
     const int64_t graph_param_compute_time = ggml_time_us() - graph_param_compute_start_time;
+    graph_profile profile(*r_ctx, "dynamic", m_params.is_cacheless_attn || c_params.input_len > 1 ? "prefill" :
+                                             c_params.input_len == 1 ? "decode" : "NA");
 
     const bool cache_enabled = !model_is_splitted && !cache_disabled;
     const bool stateful_recurrent = r_ctx->stateful && m_params.state_size >= 0;
@@ -2085,6 +2151,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         auto & ov_output_names = entry->output_names;
 
         if (cache_hit) {
+            profile.event("instance_hit");
             std::map<std::string, std::shared_ptr<ov::Node>> model_weights;
             ggml_decoder->set_compute_params(c_params);
             ggml_decoder->set_model_params(m_params);
@@ -2298,6 +2365,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                         const ov::Tensor blob = ov::read_tensor_data(candidate_blob);
                         ov::CompiledModel cm;
                         auto remote_context = ggml_openvino_get_remote_context(device);
+                        ++profile.import_calls;
                         if (remote_context.has_value()) {
                             cm = core.import_model(blob, remote_context.value(), mc_config);
                         } else {
@@ -2316,6 +2384,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                             }
                         }
                         if (!compiled_model_matches_graph(cm, ov_input_names, ov_output_names, *ggml_decoder)) {
+                            profile.event("import_incompatible");
                             dynamic_incompatible |= candidate == 0;
                             ov_input_names.clear();
                             ov_output_names.clear();
@@ -2338,6 +2407,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                         }
                         GGML_LOG_INFO("ggml-openvino: model cache HIT %s\n", candidate_blob.c_str());
                     } catch (const std::exception & e) {
+                        profile.event("import_failed");
                         GGML_LOG_WARN("ggml-openvino: model cache import failed: %s\n", e.what());
                         dynamic_incompatible |= candidate == 0;
                         imported = false;
@@ -2380,6 +2450,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 return GGML_STATUS_FAILED;
             }
             if (imported) {
+                profile.event(reused_shared_model ? "shared_hit" : "imported");
                 decoder_end_time = conversion_end_time = compile_end_time = ggml_time_us();
             } else {
                 // The parts of a split model compile one after the other. If one part dropped the weights that it uploads, the next one would write all of them again from the model file.
@@ -2411,6 +2482,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 auto remote_context = ggml_openvino_get_remote_context(device);
                 {
                     ggml_openvino_spill_trim_scope trim_scope;
+                    ++profile.compile_calls;
                     if (remote_context.has_value()) {
                         compiled_model = core.compile_model(model, remote_context.value(), compile_config);
                     } else {
@@ -2418,6 +2490,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     }
                 }
                 compile_end_time = ggml_time_us();
+                profile.event("compiled");
 
                 for (const auto & ov_param : model->get_parameters()) {
                     ov_input_names.push_back(ov_param->get_friendly_name());
@@ -2443,11 +2516,13 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                                                                      ov_output_names)) {
                             std::ofstream blob_out(blob_tmp, std::ios::binary | std::ios::trunc);
                             if (blob_out.is_open()) {
+                                ++profile.export_calls;
                                 compiled_model.export_model(blob_out);
                                 blob_out.close();
                                 if (blob_out.good()) {
                                     if (ggml_openvino_model_cache_publish(blob_tmp, blob_path, manifest_tmp,
                                                                           manifest_path)) {
+                                        profile.event("published");
                                         GGML_LOG_INFO("ggml-openvino: model cache WROTE %s\n", blob_path.c_str());
                                     }
                                 } else {
@@ -2459,6 +2534,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                             }
                         }
                     } catch (const std::exception & e) {
+                        profile.event("export_failed");
                         GGML_LOG_WARN("ggml-openvino: model cache export failed: %s\n", e.what());
                     }
                 }
@@ -2769,17 +2845,22 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             }
         }
 
-        if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
+        if (profile.enabled) {
+            profile.complete = true;
+            profile.event("summary", nullptr, infer_request.get(), prepare_start - bind_start);
             GGML_LOG_INFO("\nGGML OpenVINO Backend: \n");
             GGML_LOG_INFO("  - Graph decoder time: %.3f ms \n", (decoder_end_time - start_time) / 1000.0);
             GGML_LOG_INFO("    - cache key compute time: %.3f ms \n", cache_key_compute_time / 1000.0);
             GGML_LOG_INFO("    - model split check time: %.3f ms \n", model_split_check_time / 1000.0);
             GGML_LOG_INFO("    - graph param compute time: %.3f ms \n", graph_param_compute_time / 1000.0);
             GGML_LOG_INFO("    - cache lookup time: %.3f ms \n", cache_lookup_time / 1000.0);
-            if (!cache_hit) {
+            if (profile.compile_calls) {
                 GGML_LOG_INFO("  - Graph conversion time: %.3f ms \n",
                               (conversion_end_time - decoder_end_time) / 1000.0);
                 GGML_LOG_INFO("  - Graph compile time: %.3f ms \n", (compile_end_time - conversion_end_time) / 1000.0);
+            } else if (!cache_hit) {
+                GGML_LOG_INFO("  - Graph conversion time: NA\n");
+                GGML_LOG_INFO("  - Graph compile time: NA\n");
             }
             GGML_LOG_INFO("  - Graph inference time: %.3f ms \n", (infer_end_time - compile_end_time) / 1000.0);
             GGML_LOG_INFO("    - Tensor binding time: %.3f ms \n", (prepare_start - bind_start) / 1000.0);
@@ -2879,9 +2960,10 @@ static std::runtime_error moe_device_routed_error(const char * stage, const std:
                               ". Unset GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED to route the experts on the host: " + what);
 }
 
-static void build_static_model(const static_build_args & a,
+static bool build_static_model(const static_build_args & a,
                                std::shared_ptr<GgmlOvDecoder> decoder,
-                               const char * tag,
+                               graph_profile & profile,
+                               const ov_static_variant_key & key,
                                std::shared_ptr<ov::Model> model,
                                const ov::AnyMap & model_config,
                                uint64_t model_fp,
@@ -2890,6 +2972,7 @@ static void build_static_model(const static_build_args & a,
                                std::vector<std::string> & names_out,
                                int64_t & local_conversion_end_time,
                                int64_t & local_compile_end_time) {
+    const char * tag = key.prefill ? "prefill" : "decode";
     auto & core = *a.core;
     const auto & device = a.device;
     const auto & model_cache_dir = a.model_cache_dir;
@@ -2908,12 +2991,14 @@ static void build_static_model(const static_build_args & a,
             import_config[ov::enable_weightless.name()] = true;
             std::ifstream blob_in(blob_path, std::ios::binary);
             const int64_t import_start_time = ggml_time_us();
+            ++profile.import_calls;
             compiled_model = core.import_model(blob_in, device, import_config);
             if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
                 fprintf(stderr, "ggml-openvino: model cache IMPORT %s: %.3f ms\n", tag,
                         (ggml_time_us() - import_start_time) / 1000.0);
             }
         } catch (const std::exception & e) {
+            profile.event("import_failed", &key);
             // out of memory says nothing about the entry, keep it. core.import_model() rethrows a plugin's std::bad_alloc as an ov::Exception with the same text, so match the text as well as the type.
             const std::string what = e.what();
             if (dynamic_cast<const std::bad_alloc *>(&e) != nullptr || what.find("bad_alloc") != std::string::npos ||
@@ -2959,8 +3044,9 @@ static void build_static_model(const static_build_args & a,
         }
         decoder->clear_model_weights();
         local_conversion_end_time = local_compile_end_time = ggml_time_us();
+        profile.event("imported", &key);
         GGML_LOG_INFO("ggml-openvino: model cache HIT (weightless bank) %s (%s)\n", blob_path.c_str(), tag);
-        return;
+        return true;
     }
 
     bool imported = false;
@@ -2976,6 +3062,7 @@ static void build_static_model(const static_build_args & a,
                 import_config[ov::hint::model.name()] = std::shared_ptr<const ov::Model>(model);
                 const int64_t import_start_time = ggml_time_us();
                 ggml_openvino_spill_trim_scope trim_scope;  // ov::hint::model: the import can read the weights
+                ++profile.import_calls;
                 compiled_model = core.import_model(blob_in, device, import_config);
                 const int64_t import_end_time = ggml_time_us();
                 if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
@@ -2985,6 +3072,7 @@ static void build_static_model(const static_build_args & a,
                 imported = true;
                 GGML_LOG_INFO("ggml-openvino: model cache HIT %s (%s)\n", blob_path.c_str(), tag);
             } catch (const std::exception & e) {
+                profile.event("import_failed", &key);
                 GGML_LOG_WARN("ggml-openvino: model cache import failed (%s), recompiling %s\n", e.what(), tag);
                 imported = false;
             }
@@ -2998,8 +3086,10 @@ static void build_static_model(const static_build_args & a,
         }
         ggml_openvino_spill_trim_scope trim_scope;
         try {
+            ++profile.compile_calls;
             compiled_model = core.compile_model(model, device, compile_config);
         } catch (const std::exception & e) {
+            profile.event("compile_failed", &key);
             if (std::string(tag) != "decode" || !ggml_openvino_npu_moe_device_routed_enabled() ||
                 !decoder->has_moe_block()) {
                 throw;
@@ -3008,6 +3098,7 @@ static void build_static_model(const static_build_args & a,
         }
     }
     local_compile_end_time = ggml_time_us();
+    profile.event(imported ? "imported" : "compiled", &key);
 
     for (const auto & ov_param : model->get_parameters()) {
         names_in.push_back(ov_param->get_friendly_name());
@@ -3029,10 +3120,12 @@ static void build_static_model(const static_build_args & a,
             if (manifest_ready) {
                 std::ofstream blob_out(blob_tmp, std::ios::binary | std::ios::trunc);
                 if (blob_out.is_open()) {
+                    ++profile.export_calls;
                     compiled_model.export_model(blob_out);
                     blob_out.close();
                     if (blob_out.good() &&
                         ggml_openvino_model_cache_publish(blob_tmp, blob_path, manifest_publish, manifest_path)) {
+                        profile.event("published", &key);
                         GGML_LOG_INFO("ggml-openvino: model cache WROTE %s (%s)\n", blob_path.c_str(), tag);
                     } else {
                         std::remove(blob_tmp.c_str());
@@ -3043,9 +3136,11 @@ static void build_static_model(const static_build_args & a,
                 }
             }
         } catch (const std::exception & e) {
+            profile.event("export_failed", &key);
             GGML_LOG_WARN("ggml-openvino: model cache export failed (%s): %s\n", tag, e.what());
         }
     }
+    return imported;
 }
 
 // A layer that reuses the KV cache of an earlier layer (Gemma 3n/4 E-series) reads a KV cache tensor that another
@@ -3349,7 +3444,8 @@ static std::map<ov_static_variant_key, static_converted> static_layout_weights(c
 static void static_load_variants(const static_graph_args & a,
                                  decoder_runtime_ctx & e,
                                  const std::vector<ov_static_variant_key> & keys,
-                                 const ov_static_variant_key & needed) {
+                                 const ov_static_variant_key & needed,
+                                 graph_profile & profile) {
     struct pending_model {
         ov_static_variant_key key;
         uint64_t fp;
@@ -3444,13 +3540,15 @@ static void static_load_variants(const static_graph_args & a,
         const int64_t t0 = ggml_time_us();
         ov_static_variant v;
         int64_t t_compile = 0;
-        build_static_model(static_build_args_of(a, e, p.import), p.conv.decoder, tag, std::move(p.conv.model),
-                           static_variant_config(a, e, *p.conv.decoder, p.key.prefill), fp, v.model, v.input_names,
-                           v.output_names, p.conv.t_conv, t_compile);
+        const bool imported = build_static_model(
+            static_build_args_of(a, e, p.import), p.conv.decoder, profile, p.key, std::move(p.conv.model),
+            static_variant_config(a, e, *p.conv.decoder, p.key.prefill), fp, v.model, v.input_names,
+            v.output_names, p.conv.t_conv, t_compile);
         v.device_routed =
             !p.key.prefill && ggml_openvino_npu_moe_device_routed_enabled() && p.conv.decoder->has_moe_block();
+        const bool log_import = profile.enabled ? imported : p.import;
         GGML_LOG_INFO("ggml-openvino: %s model of KV window %d %s in %.1f ms\n", tag, p.key.attention_size,
-                      p.import ? "imported" : "compiled", (ggml_time_us() - t0) / 1000.0);
+                  log_import ? "imported" : "compiled", (ggml_time_us() - t0) / 1000.0);
         p.conv = {};
         if (keep(p.key)) {
             e.variants.emplace(p.key, std::move(v));
@@ -3684,6 +3782,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         }
     }
     decoder_end_time = ggml_time_us();
+    graph_profile profile(*r_ctx, "static", is_prefill ? "prefill" : "decode", &needed);
     if (std::any_of(keys.begin(), keys.end(), [&](const auto & k) { return entry->variants.count(k) == 0; })) {
         if (!weightless_bank && is_prefill && entry->variants.count(needed) == 0) {
             // Without a model cache, keep one prefill model: each loaded prefill model keeps NPU memory for its
@@ -3694,12 +3793,13 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             }
         }
         std::lock_guard<std::mutex> compile_lock(r_ctx->compiled_cache->mutex);
-        static_load_variants(args, *entry, keys, needed);
+        static_load_variants(args, *entry, keys, needed, profile);
         if (entry->kv_only_prefill && is_prefill) {
             GGML_LOG_INFO("ggml-openvino: KV-only prefill model (outputs via one decode step)\n");
         }
     } else {
         cache_hit = true;
+        profile.event("instance_hit", &needed);
     }
     entry->prefill_prepared |= prepare_prefill;
     entry->decode_prepared |= prepare_decode;
@@ -3944,6 +4044,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                     const int64_t decode_us = ggml_time_us() - decode_start;
                     ov_raw_infer_total += decode_us;
                     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
+                        profile.event("kv_output", &decode_key, step_request.get());
                         fprintf(stderr,
                                 "GGML OpenVINO profiling: KV-only prefill output step: row=%lld, kv_window=%d, raw "
                                 "infer=%.3f ms\n",
@@ -3970,6 +4071,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 infer_request.reset();
                 entry->variants.clear();
                 entry->ptr.reset();
+                profile.complete = true;
+                profile.event("retry", &needed);
                 return ov_graph_compute_static(cgraph, r_ctx);
             }
         }
@@ -4026,12 +4129,14 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         }
     }
 
-    if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
+    if (profile.enabled) {
+        profile.complete = true;
+        profile.event("summary", &needed, infer_request.get());
         GGML_LOG_INFO("\nGGML OpenVINO Backend: \n");
         GGML_LOG_INFO("  - Graph decoder time: %.3f ms \n", (decoder_end_time - start_time) / 1000.0);
         if (!cache_hit) {
-            GGML_LOG_INFO("  - Graph conversion time: %.3f ms \n", (conversion_end_time - decoder_end_time) / 1000.0);
-            GGML_LOG_INFO("  - Graph compile time: %.3f ms \n", (compile_end_time - conversion_end_time) / 1000.0);
+            GGML_LOG_INFO("  - Graph variant preparation time: %.3f ms\n", (conversion_end_time - decoder_end_time) / 1000.0);
+            GGML_LOG_INFO("  - Graph compile time: NA\n");
         }
         GGML_LOG_INFO("  - Graph inference time: %.3f ms \n", (infer_end_time - compile_end_time) / 1000.0);
         GGML_LOG_INFO("  - OV raw infer time: %.3f ms \n", ov_raw_infer_total / 1000.0);
