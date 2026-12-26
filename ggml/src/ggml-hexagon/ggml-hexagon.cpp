@@ -3773,9 +3773,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
             opt_arch = 73;
         } else {
             opt_arch = hw_arch;
-            if (opt_arch < 73) {
-                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v73\n", opt_arch);
-                opt_arch = 73;
+            if (opt_arch < 69) {
+                GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is under supported range, capping at v69\n", opt_arch);
+                opt_arch = 69;
             } else if (opt_arch > 85) {
                 GGML_LOG_WARN("ggml-hex: Hexagon arch v%d is over supported range, capping at v85\n", opt_arch);
                 opt_arch = 85;
@@ -3847,6 +3847,10 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
             if (!comma) break;
             p = comma + 1;
         }
+    } else if (opt_arch < 73) {
+        // Hexagon v69 FastRPC drivers fail mmap on large single chunks, cap the buffers at 256 MiB
+        opt_mbuf_dyn    = 256ul * 1024 * 1024;
+        opt_mbuf_static = 256ul * 1024 * 1024;
     }
     opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
     opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
@@ -4053,6 +4057,30 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
         opt_fa_select = 2;
         GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on multi-session v73 hardware\n");
+    }
+    if (opt_arch < 73) {
+        if (opt_mm_select > 2) {
+            if (str_mm_select) {
+                GGML_LOG_WARN("ggml-hex: v%d: lowering GGML_HEXAGON_MM_SELECT from %d to 2\n", opt_arch, opt_mm_select);
+            }
+            opt_mm_select = 2;
+        }
+        if (opt_fa_select > 2) {
+            if (str_fa_select) {
+                GGML_LOG_WARN("ggml-hex: v%d: lowering GGML_HEXAGON_FA_SELECT from %d to 2\n", opt_arch, opt_fa_select);
+            }
+            opt_fa_select = 2;
+        }
+        // v69 HMX ignores per-column output scales (HMX_SET_BIAS is a no-op) and the
+        // lightning indexer HMX kernel folds |w| into them, so use the HVX kernel instead.
+        if (opt_li_select > 1) {
+            if (str_li_select) {
+                GGML_LOG_WARN("ggml-hex: v%d: lowering GGML_HEXAGON_LI_SELECT from %d to 1\n", opt_arch, opt_li_select);
+            }
+            opt_li_select = 1;
+        }
+        GGML_LOG_INFO("ggml-hex: v%d uses FP16 HMX matmul/GDN/FA (capping MM_SELECT=%d, FA_SELECT=%d, LI_SELECT=%d)\n",
+                      opt_arch, opt_mm_select, opt_fa_select, opt_li_select);
     }
 
     if (str_profile) {

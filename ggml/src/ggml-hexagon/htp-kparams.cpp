@@ -5060,7 +5060,9 @@ static bool htp_kparams_conv2d_win(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    // v69 HMX ignores per-column output scales (HMX_SET_BIAS is a no-op), which this kernel
+    // needs for its per-row-tile 2^-e overflow scaling; there is no HVX path, so use the CPU.
+    if (htp_session_n_hmx(sess) == 0 || opt_arch < 73) {
         return false;
     }
 
@@ -5369,7 +5371,8 @@ static bool htp_kparams_conv2d_tiled(
     const struct ggml_tensor * dst,
     struct htp_conv2d_kernel_params * kp
 ) {
-    if (htp_session_n_hmx(sess) == 0) {
+    // Same as the window path: no per-column output scales on v69 HMX (CONV_2D and CONV_3D).
+    if (htp_session_n_hmx(sess) == 0 || opt_arch < 73) {
         return false;
     }
 

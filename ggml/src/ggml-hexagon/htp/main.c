@@ -285,6 +285,13 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
 }
 
 static void vtcm_acquire(struct htp_context * ctx) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // TODO: v69 has no cached acquire/release, so VTCM stays held for the whole session lifetime
+    // (taken in vtcm_alloc, released only in vtcm_free on session close). The release callback
+    // ignores requests on v69, so other HTP/QNN sessions cannot reclaim VTCM meanwhile.
+    (void) ctx;
+    return;
+#else
     if (!atomic_load(&ctx->vtcm_valid)) {
         int err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
         if (err != 0) {
@@ -298,20 +305,35 @@ static void vtcm_acquire(struct htp_context * ctx) {
         // Drop the priority to make sure we get the release callback from other GGML-HTP and QNN-HTP sessions
         HAP_compute_res_update_priority(ctx->vtcm_rctx, ctx->thread_prio + 10);
     }
+#endif
 }
 
 static void vtcm_release(struct htp_context * ctx) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // TODO: no-op on v69, VTCM is held until vtcm_free (see vtcm_acquire)
+    (void) ctx;
+    return;
+#else
     if (atomic_load(&ctx->vtcm_valid)) {
         atomic_store(&ctx->vtcm_valid, false);
         atomic_store(&ctx->vtcm_needs_release, false);
         HAP_compute_res_release_cached(ctx->vtcm_rctx);
     }
+#endif
 }
 
 static int vtcm_release_callback(unsigned int rctx, void * state) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // v69 keeps VTCM for the whole session and vtcm_release() is a no-op, so nothing would
+    // clear the flag and process_ops() would stop reading the queue. Ignore the request.
+    (void) rctx;
+    (void) state;
+    return 0;
+#else
     struct htp_context * ctx = (struct htp_context *) state;
     atomic_store(&ctx->vtcm_needs_release, true);
     return 0;
+#endif
 }
 
 static unsigned int vtcm_query_size(void) {
@@ -332,7 +354,11 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
     compute_res_attr_t attr;
     HAP_compute_res_attr_init(&attr);
     HAP_compute_res_attr_set_serialize(&attr, 0);
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    HAP_compute_res_attr_set_cache_mode(&attr, 0);
+#else
     HAP_compute_res_attr_set_cache_mode(&attr, 1);
+#endif
     HAP_compute_res_attr_set_vtcm_param_v2(&attr, vtcm_size, vtcm_size, vtcm_size); // single page
     HAP_compute_res_attr_set_release_callback(&attr, vtcm_release_callback, (void *) ctx);
     HAP_compute_res_attr_set_hmx_param(&attr, 1);
@@ -354,7 +380,12 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
     ctx->vtcm_base          = (uint8_t *) vtcm_ptr;
     ctx->vtcm_size          = htp_vtcm_usable_size(vtcm_size);
     ctx->vtcm_rctx          = rctx;
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    FARF(MEDIUM, "ggml-hex v69 vtcm_base=%p usable_size=%zu raw_size=%u\n", vtcm_ptr, ctx->vtcm_size, vtcm_size);
+    atomic_store(&ctx->vtcm_valid, true);
+#else
     atomic_store(&ctx->vtcm_valid, false);
+#endif
     atomic_store(&ctx->vtcm_needs_release, false);
 
     return 0;
@@ -363,6 +394,7 @@ static int vtcm_alloc(struct htp_context * ctx, uint64_t size_override) {
 static void vtcm_free(struct htp_context * ctx) {
     if (ctx->vtcm_rctx) {
         HAP_compute_res_release(ctx->vtcm_rctx);
+        atomic_store(&ctx->vtcm_valid, false);
         ctx->vtcm_base = 0;
         ctx->vtcm_rctx = 0;
     }
@@ -502,6 +534,13 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
     if (n_hvx > hw_nth - 2) {
         n_hvx = hw_nth - 2;
     }
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
+    // v69 runs every work-queue callback under qurt_hvx_lock. Callbacks that spin on a barrier
+    // can deadlock if workers outnumber the HVX contexts, so never exceed the hardware count.
+    if (hw_nhvx > 0 && n_hvx > hw_nhvx) {
+        n_hvx = hw_nhvx;
+    }
+#endif
 
     uint32_t n_threads = hw_nth;
 
