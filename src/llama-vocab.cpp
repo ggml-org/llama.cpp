@@ -1012,10 +1012,6 @@ struct llm_tokenizer_bpe_session {
             word_collection = llama_vocab_regex_split(text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
         }
 
-        int final_prev_index = -1;
-
-        symbols_final.clear();
-
         if (vocab.get_metaspace_prepend_scheme() == LLAMA_METASPACE_PREPEND_SCHEME_ALWAYS) {
             // Metaspace pre-tokenizer (prepend_scheme = "always"): each non-newline chunk starts with an escaped space, and each escaped space starts a new word
             std::vector<std::string> words;
@@ -1038,25 +1034,52 @@ struct llm_tokenizer_bpe_session {
             word_collection = std::move(words);
         }
 
+        // Skip the cache for short inputs and bound its size for long prompts.
+        // Words stay in word_collection, but output can reallocate. Cache indices into it.
+        struct word_tokens {
+            std::string_view word;
+            size_t start;
+            size_t count;
+        };
+        std::vector<word_tokens> cache;
+        if (word_collection.size() >= 64) {
+            cache.resize(std::min<size_t>(word_collection.size(), 1024));
+        }
+
         for (const auto & word : word_collection) {
-            work_queue = llm_bigram_bpe::queue();
-            symbols.clear();
+            if (word.empty()) {
+                continue;
+            }
 
-            int index = 0;
-            size_t offset = 0;
-
-            //if (vocab.tokenizer_ignore_merges && vocab.token_to_id.find(word) != vocab.token_to_id.end()) {
-            if (vocab.get_ignore_merges() && vocab.text_to_token(word) != LLAMA_TOKEN_NULL) {
-                symbols.emplace_back(llm_symbol{-1, -1, word.c_str(), word.size()});
-                offset = word.size();
-            } else if ((tok_pre == LLAMA_VOCAB_PRE_TYPE_GEMMA4 || tok_pre == LLAMA_VOCAB_PRE_TYPE_MMBERT) && word.find_first_not_of('\n') == std::string::npos) {
-                // fix for gemma 4, ref: https://github.com/ggml-org/llama.cpp/pull/21343
-                auto tok = vocab.text_to_token(word);
-                if (tok != LLAMA_TOKEN_NULL) {
-                    symbols.emplace_back(llm_symbol{-1, -1, word.c_str(), word.size()});
-                    offset = word.size();
+            word_tokens * entry = nullptr;
+            if (!cache.empty()) {
+                entry = &cache[std::hash<std::string_view>{}(word) % cache.size()];
+                if (entry->word == word) {
+                    for (size_t i = 0; i < entry->count; ++i) {
+                        output.push_back(output[entry->start + i]);
+                    }
+                    continue;
                 }
             }
+
+            const size_t start = output.size();
+            // Gemma 4 can encode a run of newlines as a single token (see #21343).
+            if (vocab.get_ignore_merges() ||
+                    ((tok_pre == LLAMA_VOCAB_PRE_TYPE_GEMMA4 || tok_pre == LLAMA_VOCAB_PRE_TYPE_MMBERT) &&
+                     word.find_first_not_of('\n') == std::string::npos)) {
+                const auto token = vocab.text_to_token(word);
+                if (token != LLAMA_TOKEN_NULL) {
+                    output.push_back(token);
+                    if (entry) {
+                        *entry = {word, start, 1};
+                    }
+                    continue;
+                }
+            }
+
+            symbols.clear();
+            int index = 0;
+            size_t offset = 0;
 
             while (offset < word.size()) {
                 llm_symbol sym;
@@ -1099,25 +1122,7 @@ struct llm_tokenizer_bpe_session {
                 add_new_bigram(bigram.left, left_symbol.next);  // right side of current symbol
             }
 
-            // add the finished tokens to the final list keeping correct order for next and prev
-            for (auto & sym : symbols) {
-                if (sym.n > 0) {
-                    sym.prev = final_prev_index;
-                    sym.next = -1;
-                    if (final_prev_index != -1) {
-                        symbols_final[final_prev_index].next = symbols_final.size();
-                    }
-                    symbols_final.emplace_back(sym);
-                    final_prev_index = symbols_final.size() - 1;
-                }
-            }
-        }
-
-        symbols = symbols_final;
-
-        if (!symbols.empty()) {
-            for (int i = 0; i != -1; i = symbols[i].next) {
-                auto & symbol = symbols[i];
+            for (const auto & symbol : symbols) {
                 if (symbol.n == 0) {
                     continue;
                 }
@@ -1147,6 +1152,9 @@ struct llm_tokenizer_bpe_session {
                 } else {
                     output.push_back(token);
                 }
+            }
+            if (entry) {
+                *entry = {word, start, output.size() - start};
             }
         }
     }
@@ -1178,7 +1186,6 @@ private:
     const llm_tokenizer_bpe & tokenizer;
 
     std::vector<llm_symbol> symbols;
-    std::vector<llm_symbol> symbols_final;
     llm_bigram_bpe::queue work_queue;
 };
 
