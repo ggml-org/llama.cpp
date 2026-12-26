@@ -13,17 +13,16 @@ void ggml_tiled_unpack4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     _mm256_storeu_si256((__m256i *) lo, _mm256_and_si256(v, _mm256_set1_epi8(0x0F)));
     _mm256_storeu_si256((__m256i *) hi, _mm256_srli_epi32(_mm256_and_si256(v, _mm256_set1_epi8((int8_t) 0xF0)), 4));
 }
-// 2-bit values at bit offset S
-template <int S>
-void ggml_tiled_select2(const uint8_t * src, uint8_t * dst) {
+// 2-bit field at bit offset offset in each src byte
+void ggml_tiled_select2(const uint8_t * src, uint8_t * dst, int offset) {
     _mm256_storeu_si256((__m256i *) dst, _mm256_and_si256(
-        _mm256_srli_epi32(_mm256_loadu_si256((const __m256i *) src), S), _mm256_set1_epi8(0x03)));
+        _mm256_srlv_epi32(_mm256_loadu_si256((const __m256i *) src), _mm256_set1_epi32(offset)), _mm256_set1_epi8(0x03)));
 }
-// OR the M-bit value at bit offset S of src into bit offset D of dst
-template <int S, int D, int M>
-void ggml_tiled_unpack_or(uint8_t * dst, const uint8_t * src) {
-    const __m256i v = _mm256_slli_epi32(_mm256_and_si256(
-        _mm256_srli_epi32(_mm256_loadu_si256((const __m256i *) src), S), _mm256_set1_epi8((uint8_t) M)), D);
+// OR the n_bits-bit value at bit offset src_offset of each src byte into bit offset dst_offset of dst
+void ggml_tiled_unpack_or(const uint8_t * src, uint8_t * dst, int src_offset, int dst_offset, int n_bits) {
+    const __m256i v = _mm256_sllv_epi32(_mm256_and_si256(
+        _mm256_srlv_epi32(_mm256_loadu_si256((const __m256i *) src), _mm256_set1_epi32(src_offset)),
+        _mm256_set1_epi8((uint8_t) ((1 << n_bits) - 1))), _mm256_set1_epi32(dst_offset));
     _mm256_storeu_si256((__m256i *) dst, _mm256_or_si256(_mm256_loadu_si256((const __m256i *) dst), v));
 }
 // LUT value expansion for the LUT-based formats (iq4_xs, iq grids): the bit unpackers
@@ -62,13 +61,12 @@ void ggml_tiled_unpack_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
 void ggml_tiled_unpack4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }
-template <int S>
-void ggml_tiled_select2(const uint8_t * src, uint8_t * dst) {
-    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) ((src[l] >> S) & 3); }
+void ggml_tiled_select2(const uint8_t * src, uint8_t * dst, int offset) {
+    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) ((src[l] >> offset) & 3); }
 }
-template <int S, int D, int M>
-void ggml_tiled_unpack_or(uint8_t * dst, const uint8_t * src) {
-    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) (dst[l] | (((src[l] >> S) & M) << D)); }
+void ggml_tiled_unpack_or(const uint8_t * src, uint8_t * dst, int src_offset, int dst_offset, int n_bits) {
+    const uint8_t mask = (uint8_t) ((1 << n_bits) - 1);
+    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) (dst[l] | (((src[l] >> src_offset) & mask) << dst_offset)); }
 }
 void ggml_tiled_lut8(const uint8_t * lut, const uint8_t * src, uint8_t * dst) {
     for (int j = 0; j < 16; j++) { dst[j] = lut[src[j]]; }
@@ -89,31 +87,6 @@ void ggml_tiled_unpack_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
     for (int j = 0; j < 8; j++) { dst[j] = (uint8_t) (128 + (int) delta + 8 * (int8_t) src[j]); }
 }
 #endif
-
-template void ggml_tiled_select2<0>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_select2<2>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_select2<4>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_select2<6>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_unpack_or<0, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<1, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<2, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<3, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<4, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<5, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<6, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<7, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<0, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<2, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<4, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<6, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<0, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<1, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<2, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<3, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<4, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<5, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<6, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or<7, 2, 1>(uint8_t * dst, const uint8_t * src);
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
 

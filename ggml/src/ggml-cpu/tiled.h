@@ -85,10 +85,10 @@ static_assert(offsetof(ggml_tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in 
 static_assert(offsetof(ggml_tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
 
 void ggml_tiled_unpack4(const uint8_t * src, uint8_t * lo, uint8_t * hi);
-template <int S>
-void ggml_tiled_select2(const uint8_t * src, uint8_t * dst);
-template <int S, int D, int M>
-void ggml_tiled_unpack_or(uint8_t * dst, const uint8_t * src);
+// 2-bit field at bit offset offset in each src byte
+void ggml_tiled_select2(const uint8_t * src, uint8_t * dst, int offset);
+// OR the n_bits-bit value at bit offset src_offset of each src byte into bit offset dst_offset of dst
+void ggml_tiled_unpack_or(const uint8_t * src, uint8_t * dst, int src_offset, int dst_offset, int n_bits);
 
 void ggml_tiled_lut8(const uint8_t * lut, const uint8_t * src, uint8_t * dst);
 void ggml_tiled_unpack_sign32(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3, const uint8_t signs[4], uint8_t * dst32);
@@ -124,10 +124,8 @@ void ggml_tiled_repack_src0_generic(ggml_tiled_tile_src0 * tile, int n_rows, int
 void ggml_tiled_repack_src1_generic(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
 
 void ggml_tiled_unpack4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi);
-template <int S>
-void ggml_tiled_select2_generic(const uint8_t * src, uint8_t * dst);
-template <int S, int D, int M>
-void ggml_tiled_unpack_or_generic(uint8_t * dst, const uint8_t * src);
+void ggml_tiled_select2_generic(const uint8_t * src, uint8_t * dst, int offset);
+void ggml_tiled_unpack_or_generic(const uint8_t * src, uint8_t * dst, int src_offset, int dst_offset, int n_bits);
 
 void ggml_tiled_lut8_generic(const uint8_t * lut, const uint8_t * src, uint8_t * dst);
 void ggml_tiled_unpack_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uint64_t g3,

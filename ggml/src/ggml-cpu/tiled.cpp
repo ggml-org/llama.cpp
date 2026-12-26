@@ -106,14 +106,14 @@ static void ggml_tiled_unpack_src0(const block_q5_K * rows, int64_t row_stride, 
             ggml_tiled_unpack4(x.qs + 32, q + 64,  q + 96);
             ggml_tiled_unpack4(x.qs + 64, q + 128, q + 160);
             ggml_tiled_unpack4(x.qs + 96, q + 192, q + 224);
-            ggml_tiled_unpack_or<0, 4, 1>(q + 0,   x.qh);
-            ggml_tiled_unpack_or<1, 4, 1>(q + 32,  x.qh);
-            ggml_tiled_unpack_or<2, 4, 1>(q + 64,  x.qh);
-            ggml_tiled_unpack_or<3, 4, 1>(q + 96,  x.qh);
-            ggml_tiled_unpack_or<4, 4, 1>(q + 128, x.qh);
-            ggml_tiled_unpack_or<5, 4, 1>(q + 160, x.qh);
-            ggml_tiled_unpack_or<6, 4, 1>(q + 192, x.qh);
-            ggml_tiled_unpack_or<7, 4, 1>(q + 224, x.qh);
+            ggml_tiled_unpack_or(x.qh, q + 0, 0, 4, 1);
+            ggml_tiled_unpack_or(x.qh, q + 32, 1, 4, 1);
+            ggml_tiled_unpack_or(x.qh, q + 64, 2, 4, 1);
+            ggml_tiled_unpack_or(x.qh, q + 96, 3, 4, 1);
+            ggml_tiled_unpack_or(x.qh, q + 128, 4, 4, 1);
+            ggml_tiled_unpack_or(x.qh, q + 160, 5, 4, 1);
+            ggml_tiled_unpack_or(x.qh, q + 192, 6, 4, 1);
+            ggml_tiled_unpack_or(x.qh, q + 224, 7, 4, 1);
         }
     }
 }
@@ -138,10 +138,10 @@ static void ggml_tiled_unpack_src0(const block_q6_K * rows, int64_t row_stride, 
                 uint8_t * out = q + 128 * half;
                 ggml_tiled_unpack4(x.ql + 64 * half + 0,  out + 0,  out + 64);
                 ggml_tiled_unpack4(x.ql + 64 * half + 32, out + 32, out + 96);
-                ggml_tiled_unpack_or<0, 4, 3>(out + 0,  x.qh + 32 * half);
-                ggml_tiled_unpack_or<2, 4, 3>(out + 32, x.qh + 32 * half);
-                ggml_tiled_unpack_or<4, 4, 3>(out + 64, x.qh + 32 * half);
-                ggml_tiled_unpack_or<6, 4, 3>(out + 96, x.qh + 32 * half);
+                ggml_tiled_unpack_or(x.qh + 32 * half, out + 0, 0, 4, 2);
+                ggml_tiled_unpack_or(x.qh + 32 * half, out + 32, 2, 4, 2);
+                ggml_tiled_unpack_or(x.qh + 32 * half, out + 64, 4, 4, 2);
+                ggml_tiled_unpack_or(x.qh + 32 * half, out + 96, 6, 4, 2);
             }
             // scale is a plain int8 per 16-element subblock (16 per 256-K)
             for (int s = 0; s < NB; s++) { tile->scales[s_off + s] = (int32_t) (int8_t) x.scales[s]; }
@@ -172,14 +172,14 @@ static void ggml_tiled_unpack_src0(const block_q3_K * rows, int64_t row_stride, 
             const uint8_t * s1 = x.qs + 32;
             uint8_t * o0 = q;
             uint8_t * o1 = q + 128;
-            ggml_tiled_select2<0>(s0, o0);      ggml_tiled_unpack_or<0, 2, 1>(o0,      x.hmask);
-            ggml_tiled_select2<2>(s0, o0 + 32); ggml_tiled_unpack_or<1, 2, 1>(o0 + 32, x.hmask);
-            ggml_tiled_select2<4>(s0, o0 + 64); ggml_tiled_unpack_or<2, 2, 1>(o0 + 64, x.hmask);
-            ggml_tiled_select2<6>(s0, o0 + 96); ggml_tiled_unpack_or<3, 2, 1>(o0 + 96, x.hmask);
-            ggml_tiled_select2<0>(s1, o1);      ggml_tiled_unpack_or<4, 2, 1>(o1,      x.hmask);
-            ggml_tiled_select2<2>(s1, o1 + 32); ggml_tiled_unpack_or<5, 2, 1>(o1 + 32, x.hmask);
-            ggml_tiled_select2<4>(s1, o1 + 64); ggml_tiled_unpack_or<6, 2, 1>(o1 + 64, x.hmask);
-            ggml_tiled_select2<6>(s1, o1 + 96); ggml_tiled_unpack_or<7, 2, 1>(o1 + 96, x.hmask);
+            ggml_tiled_select2(s0, o0, 0);      ggml_tiled_unpack_or(x.hmask, o0, 0, 2, 1);
+            ggml_tiled_select2(s0, o0 + 32, 2); ggml_tiled_unpack_or(x.hmask, o0 + 32, 1, 2, 1);
+            ggml_tiled_select2(s0, o0 + 64, 4); ggml_tiled_unpack_or(x.hmask, o0 + 64, 2, 2, 1);
+            ggml_tiled_select2(s0, o0 + 96, 6); ggml_tiled_unpack_or(x.hmask, o0 + 96, 3, 2, 1);
+            ggml_tiled_select2(s1, o1, 0);      ggml_tiled_unpack_or(x.hmask, o1, 4, 2, 1);
+            ggml_tiled_select2(s1, o1 + 32, 2); ggml_tiled_unpack_or(x.hmask, o1 + 32, 5, 2, 1);
+            ggml_tiled_select2(s1, o1 + 64, 4); ggml_tiled_unpack_or(x.hmask, o1 + 64, 6, 2, 1);
+            ggml_tiled_select2(s1, o1 + 96, 6); ggml_tiled_unpack_or(x.hmask, o1 + 96, 7, 2, 1);
             // 6-bit scale decode (same kmask trick as the reference), stored as (scales - 32)
             static const uint32_t kmask1 = 0x03030303;
             static const uint32_t kmask2 = 0x0f0f0f0f;
@@ -217,10 +217,10 @@ static void ggml_tiled_unpack_src0(const block_q2_K * rows, int64_t row_stride, 
             for (int half = 0; half < 2; half++) {
                 const uint8_t * s = x.qs + 32 * half;
                 uint8_t * out = q + 128 * half;
-                ggml_tiled_select2<0>(s, out + 0);
-                ggml_tiled_select2<2>(s, out + 32);
-                ggml_tiled_select2<4>(s, out + 64);
-                ggml_tiled_select2<6>(s, out + 96);
+                ggml_tiled_select2(s, out + 0, 0);
+                ggml_tiled_select2(s, out + 32, 2);
+                ggml_tiled_select2(s, out + 64, 4);
+                ggml_tiled_select2(s, out + 96, 6);
             }
             // scale/min packed in one byte per 16-element subblock: low 4 bits = scale, high 4 = min
             for (int s = 0; s < NB; s++) {
@@ -1416,13 +1416,12 @@ template void ggml_tiled_run_microtile_generic<16, true, 0, false>(const ggml_ti
 void ggml_tiled_unpack4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }
-template <int S>
-void ggml_tiled_select2_generic(const uint8_t * src, uint8_t * dst) {
-    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) ((src[l] >> S) & 3); }
+void ggml_tiled_select2_generic(const uint8_t * src, uint8_t * dst, int offset) {
+    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) ((src[l] >> offset) & 3); }
 }
-template <int S, int D, int M>
-void ggml_tiled_unpack_or_generic(uint8_t * dst, const uint8_t * src) {
-    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) (dst[l] | (((src[l] >> S) & M) << D)); }
+void ggml_tiled_unpack_or_generic(const uint8_t * src, uint8_t * dst, int src_offset, int dst_offset, int n_bits) {
+    const uint8_t mask = (uint8_t) ((1 << n_bits) - 1);
+    for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) (dst[l] | (((src[l] >> src_offset) & mask) << dst_offset)); }
 }
 void ggml_tiled_lut8_generic(const uint8_t * lut, const uint8_t * src, uint8_t * dst) {
     for (int j = 0; j < 16; j++) { dst[j] = lut[src[j]]; }
@@ -1441,34 +1440,6 @@ void ggml_tiled_unpack_sign32_generic(uint64_t g0, uint64_t g1, uint64_t g2, uin
 void ggml_tiled_unpack_tern8_generic(const uint8_t * src, int8_t delta, uint8_t * dst) {
     for (int j = 0; j < 8; j++) { dst[j] = (uint8_t) (128 + (int) delta + 8 * (int8_t) src[j]); }
 }
-
-template void ggml_tiled_select2_generic<0>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_select2_generic<2>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_select2_generic<4>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_select2_generic<6>(const uint8_t * src, uint8_t * dst);
-
-template void ggml_tiled_unpack_or_generic<0, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<1, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<2, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<3, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<4, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<5, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<6, 4, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<7, 4, 1>(uint8_t * dst, const uint8_t * src);
-
-template void ggml_tiled_unpack_or_generic<0, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<2, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<4, 4, 3>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<6, 4, 3>(uint8_t * dst, const uint8_t * src);
-
-template void ggml_tiled_unpack_or_generic<0, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<1, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<2, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<3, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<4, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<5, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<6, 2, 1>(uint8_t * dst, const uint8_t * src);
-template void ggml_tiled_unpack_or_generic<7, 2, 1>(uint8_t * dst, const uint8_t * src);
 
 template <int SUBBLK>
 void ggml_tiled_repack_src0_generic(ggml_tiled_tile_src0 * tile, int n_rows, int num_k, int BIAS, bool corr) {
