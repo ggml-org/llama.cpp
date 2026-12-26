@@ -3,6 +3,9 @@
 #include "tiled-kernel.h"
 
 #include "ggml.h"
+#ifdef GGML_TILED_IQ2_S_SMALL
+#include "simd-mappings.h"
+#endif
 
 #include <cstring>
 
@@ -79,6 +82,66 @@ static void tiled_run_microtile_scalar(const tiled_tile_src0 & src0, const tiled
         }
     }
 }
+
+#ifdef GGML_TILED_IQ2_S_SMALL
+// Share the grid lookups across routed rows without packing a full activation tile.
+template <int N>
+static void tiled_mmid_iq2_s_vnni(const char * weights, size_t stride, int64_t nb, int64_t nr,
+                                 const block_q8_K * const * rows, float * const * cols, const uint64_t * grid) {
+    const __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 0x10001, 0x10001, 0x10001, 0x10001,
+                                         0x20002, 0x20002, 0x20002, 0x20002, 0x30003, 0x30003, 0x30003, 0x30003);
+    for (int64_t r = 0; r < nr; ++r) {
+        const block_iq2_s * x = (const block_iq2_s *) (weights + r * stride);
+        __m256 acc[N] = {};
+        for (int64_t i = 0; i < nb; ++i) {
+            const __m128i packed = _mm_loadl_epi64((const __m128i *) x[i].scales);
+            const __m128i lo = _mm_and_si128(_mm_unpacklo_epi8(packed, _mm_srli_epi16(packed, 4)), _mm_set1_epi8(15));
+            const __m128i odd = _mm_add_epi8(_mm_add_epi8(lo, lo), _mm_set1_epi8(1));
+            const __m512i scales = _mm512_castsi256_si512(_mm256_cvtepu8_epi16(odd));
+            __m512i sum[N] = {};
+            for (int g = 0; g < QK_K / 64; ++g) {
+                uint16_t high;
+                memcpy(&high, x[i].qh + 2*g, sizeof(high));
+                uint64_t values[8];
+                for (int j = 0; j < 8; ++j) {
+                    values[j] = grid[x[i].qs[8*g + j] | (((high >> (2*j)) & 3) << 8)];
+                }
+                uint64_t signs;
+                memcpy(&signs, x[i].qs + QK_K/8 + 8*g, sizeof(signs));
+                const __m512i q = _mm512_loadu_si512(values);
+                const __m512i sc = _mm512_permutexvar_epi16(_mm512_add_epi16(idx, _mm512_set1_epi16(4*g)), scales);
+                for (int c = 0; c < N; ++c) {
+                    const __m512i y = _mm512_loadu_si512(rows[c][i].qs + 64*g);
+                    const __m512i v = _mm512_mask_sub_epi8(y, signs, _mm512_setzero_si512(), y);
+                    sum[c] = _mm512_dpwssd_epi32(sum[c], _mm512_maddubs_epi16(q, v), sc);
+                }
+            }
+
+            // Keep the eight accumulation lanes and reduction order of the AVX2 dot product.
+            const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+            for (int c = 0; c < N; ++c) {
+                const __m256i s = _mm256_add_epi32(_mm512_castsi512_si256(sum[c]), _mm512_extracti64x4_epi64(sum[c], 1));
+                acc[c] = _mm256_fmadd_ps(_mm256_set1_ps(d * rows[c][i].d), _mm256_cvtepi32_ps(s), acc[c]);
+            }
+        }
+        for (int c = 0; c < N; ++c) {
+            __m128 s = _mm_add_ps(_mm256_extractf128_ps(acc[c], 1), _mm256_castps256_ps128(acc[c]));
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            cols[c][r] = 0.125f * _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
+        }
+    }
+}
+
+void tiled_mmid_iq2_s_small(const char * weights, size_t stride, int64_t nb, int64_t nr, int64_t n,
+                            const block_q8_K * const * rows, float * const * cols, const uint64_t * grid) {
+    switch (n) {
+        case 2: return tiled_mmid_iq2_s_vnni<2>(weights, stride, nb, nr, rows, cols, grid);
+        case 3: return tiled_mmid_iq2_s_vnni<3>(weights, stride, nb, nr, rows, cols, grid);
+        case 4: return tiled_mmid_iq2_s_vnni<4>(weights, stride, nb, nr, rows, cols, grid);
+        default: GGML_ABORT("unexpected IQ2_S row count");
+    }
+}
+#endif
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
 
