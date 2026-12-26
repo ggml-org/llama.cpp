@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import os
 import json
@@ -297,6 +297,16 @@ class SafetensorsLocal:
 
     tensors: dict[str, LocalTensor]
 
+    # bits per element, ref: Dtype::bitsize() in huggingface/safetensors
+    _dtype_bits = {
+        "F4": 4, "F6_E2M3": 6, "F6_E3M2": 6,
+        "BOOL": 8, "U8": 8, "I8": 8,
+        "F8_E4M3": 8, "F8_E5M2": 8, "F8_E8M0": 8, "F8_E4M3FNUZ": 8, "F8_E5M2FNUZ": 8,
+        "I16": 16, "U16": 16, "F16": 16, "BF16": 16,
+        "I32": 32, "U32": 32, "F32": 32,
+        "I64": 64, "U64": 64, "F64": 64, "C64": 64,
+    }
+
     def __init__(self, filename: Path):
         with open(filename, "rb") as f:
             metadata_length = int.from_bytes(f.read(8), byteorder='little')
@@ -311,6 +321,7 @@ class SafetensorsLocal:
                 raise ValueError(f"Failed to parse safetensors metadata as JSON: {e}")
 
             data_start_offset = f.tell()
+            SafetensorsLocal._check_layout(metadata, file_size - data_start_offset)
 
             tensors: dict[str, LocalTensor] = {}
             for name, meta in metadata.items():
@@ -331,6 +342,50 @@ class SafetensorsLocal:
             # order by name (same as default safetensors behavior)
             # ref: https://github.com/huggingface/safetensors/blob/0816a1ae1d6b731cefd67f061d80d1cadd0dd7bb/bindings/python/src/lib.rs#L606
             self.tensors = dict(sorted(tensors.items(), key=lambda t: t[0]))
+
+    @staticmethod
+    def _is_uint_list(value: Any) -> bool:
+        # exact type check, bool is a subclass of int
+        return isinstance(value, list) and all(type(x) is int and x >= 0 for x in value)
+
+    @staticmethod
+    def _check_layout(header: dict[str, Any], data_size: int) -> None:
+        # validate tensor layout and byte sizes
+        ranges: list[tuple[int, int, str]] = []
+        for name, meta in header.items():
+            if name == "__metadata__":
+                continue
+            dtype, shape, offsets = meta.get("dtype"), meta.get("shape"), meta.get("data_offsets")
+            bits = SafetensorsLocal._dtype_bits.get(dtype) if isinstance(dtype, str) else None
+            if bits is None:
+                raise ValueError(f"Tensor {name!r} has unknown dtype {dtype!r}")
+            if not SafetensorsLocal._is_uint_list(shape):
+                raise ValueError(f"Tensor {name!r}: shape must be a list of non-negative integers")
+            if not SafetensorsLocal._is_uint_list(offsets) or len(offsets) != 2:
+                raise ValueError(f"Tensor {name!r}: data_offsets must be two non-negative integers")
+            begin, end = offsets
+
+            # zero dims are skipped so that the bound matches safetensors, stop early on huge shapes
+            nbits = bits
+            for dim in shape:
+                nbits *= dim or 1
+                if nbits >= 2**64:
+                    raise ValueError(f"Tensor {name!r}: shape {shape} is too large")
+            if 0 in shape:
+                nbits = 0
+            # also rejects reversed offsets and sub-byte sizes that do not fill whole bytes
+            if (end - begin) * 8 != nbits:
+                raise ValueError(f"Tensor {name!r}: data_offsets {offsets} do not match {dtype} {shape}")
+            ranges.append((begin, end, name))
+
+        # in offset order the tensors must cover the data section: no gaps, overlaps or trailing bytes
+        position = 0
+        for begin, end, name in sorted(ranges):
+            if begin != position:
+                raise ValueError(f"Tensor {name!r} has invalid data_offsets: starts at {begin}, expected {position}")
+            position = end
+        if position != data_size:
+            raise ValueError(f"Tensors cover {position} bytes but the data section has {data_size}")
 
     def __enter__(self, *args, **kwargs):
         del args, kwargs  # unused
