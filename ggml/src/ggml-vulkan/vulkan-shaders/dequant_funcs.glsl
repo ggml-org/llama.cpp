@@ -844,3 +844,177 @@ vec2 get_dm(uint ib, uint a_offset) {
     return vec2(1, 0);
 }
 #endif
+
+#if defined(DATA_A_JQ2_K)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const int  ls   = int((data_a[a_offset + ib].scales[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF) - 8;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ2K_PHASE);
+    const uint qi   = 32 * (g / 4) + 16 * (ib16 & 1) + (iqs % 16);
+    const uint qsh  = 2 * (g % 4);
+
+    const uint q0 = (data_a[a_offset + ib].qs[qi    ] >> qsh) & 3;
+    const uint q1 = (data_a[a_offset + ib].qs[qi + 1] >> qsh) & 3;
+
+    return float(ls) * vec2(float(kvalues_jq2k[q0]) + ph, float(kvalues_jq2k[q1]) + ph);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const int  ls   = int((data_a[a_offset + ib].scales[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF) - 8;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ2K_PHASE);
+    const uint qi   = 8 * (g / 4) + 4 * (ib16 & 1) + (iqs % 16) / 4;
+
+    const u8vec4 q = unpack8((data_a_packed32[a_offset + ib].qs[qi] >> (2 * (g % 4))) & 0x03030303);
+
+    return float(ls) * (vec4(kvalues_jq2k[q.x], kvalues_jq2k[q.y], kvalues_jq2k[q.z], kvalues_jq2k[q.w]) + ph);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
+#if defined(DATA_A_JQ3_K)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const uint m    = (data_a[a_offset + ib].scales_l[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF;
+    const int  mag  = int(2 * m + 1);
+    const int  ls   = ((uint(data_a[a_offset + ib].scales_h) >> ib16) & 1) != 0 ? -mag : mag;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ3K_PHASE);
+    const uint qi   = 32 * (g / 4) + 16 * (ib16 & 1) + (iqs % 16);
+    const uint qhi  = 16 * (ib16 & 1) + (iqs % 16);
+    const uint qsh  = 2 * (g % 4);
+
+    const uint q0 = ((data_a[a_offset + ib].qs[qi    ] >> qsh) & 3) | (((data_a[a_offset + ib].qh[qhi    ] >> g) & 1) << 2);
+    const uint q1 = ((data_a[a_offset + ib].qs[qi + 1] >> qsh) & 3) | (((data_a[a_offset + ib].qh[qhi + 1] >> g) & 1) << 2);
+
+    return float(ls) * vec2(float(kvalues_jq3k[q0]) + ph, float(kvalues_jq3k[q1]) + ph);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const uint m    = (data_a[a_offset + ib].scales_l[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF;
+    const int  mag  = int(2 * m + 1);
+    const int  ls   = ((uint(data_a[a_offset + ib].scales_h) >> ib16) & 1) != 0 ? -mag : mag;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ3K_PHASE);
+    // the block is 2 mod 4 bytes, so each 4-byte payload is a pair of uint16 reads
+    const uint qi   = 16 * (g / 4) + 8 * (ib16 & 1) + (iqs % 16) / 2;
+    const uint qhi  = 8 * (ib16 & 1) + (iqs % 16) / 2;
+
+    const uint qs = pack32(u16vec2(data_a_packed16[a_offset + ib].qs[qi], data_a_packed16[a_offset + ib].qs[qi + 1]));
+    const uint qh = pack32(u16vec2(data_a_packed16[a_offset + ib].qh[qhi], data_a_packed16[a_offset + ib].qh[qhi + 1]));
+    const u8vec4 q = unpack8(((qs >> (2 * (g % 4))) & 0x03030303) | (((qh >> g) & 0x01010101) << 2));
+
+    return float(ls) * (vec4(kvalues_jq3k[q.x], kvalues_jq3k[q.y], kvalues_jq3k[q.z], kvalues_jq3k[q.w]) + ph);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
+#if defined(DATA_A_JQ4_K)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint sl   = (data_a[a_offset + ib].scales_l[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF;
+    const uint sh   = (data_a[a_offset + ib].scales_h[ib16 / 4] >> (2 * (ib16 % 4))) & 3;
+    const int  ls   = int(sl | (sh << 4)) - 32;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ4K_PHASE);
+    const uint qi   = 16 * (ib16 / 2) + (iqs % 16);
+    const uint qsh  = 4 * (ib16 & 1);
+
+    const uint q0 = (data_a[a_offset + ib].qs[qi    ] >> qsh) & 0xF;
+    const uint q1 = (data_a[a_offset + ib].qs[qi + 1] >> qsh) & 0xF;
+
+    return float(ls) * vec2(float(kvalues_jq4k[q0]) + ph, float(kvalues_jq4k[q1]) + ph);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint sl   = (data_a[a_offset + ib].scales_l[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF;
+    const uint sh   = (data_a[a_offset + ib].scales_h[ib16 / 4] >> (2 * (ib16 % 4))) & 3;
+    const int  ls   = int(sl | (sh << 4)) - 32;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ4K_PHASE);
+    const uint qi   = 4 * (ib16 / 2) + (iqs % 16) / 4;
+
+    const u8vec4 q = unpack8((data_a_packed32[a_offset + ib].qs[qi] >> (4 * (ib16 & 1))) & 0x0F0F0F0F);
+
+    return float(ls) * (vec4(kvalues_jq4k[q.x], kvalues_jq4k[q.y], kvalues_jq4k[q.z], kvalues_jq4k[q.w]) + ph);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
+#if defined(DATA_A_JQ5_K)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const uint sl   = (data_a[a_offset + ib].scales_l[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF;
+    const uint sh   = (data_a[a_offset + ib].scales_h[ib16 / 4] >> (2 * (ib16 % 4))) & 3;
+    const int  ls   = int(sl | (sh << 4)) - 32;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ5K_PHASE);
+    const uint qi   = 32 * (g / 2) + 16 * (ib16 & 1) + (iqs % 16);
+    const uint qhi  = 16 * (ib16 & 1) + (iqs % 16);
+    const uint qsh  = 4 * (g % 2);
+
+    const uint q0 = ((data_a[a_offset + ib].qs[qi    ] >> qsh) & 0xF) | (((data_a[a_offset + ib].qh[qhi    ] >> g) & 1) << 4);
+    const uint q1 = ((data_a[a_offset + ib].qs[qi + 1] >> qsh) & 0xF) | (((data_a[a_offset + ib].qh[qhi + 1] >> g) & 1) << 4);
+
+    return float(ls) * vec2(float(kvalues_jq5k[q0]) + ph, float(kvalues_jq5k[q1]) + ph);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const uint sl   = (data_a[a_offset + ib].scales_l[ib16 / 2] >> (4 * (ib16 & 1))) & 0xF;
+    const uint sh   = (data_a[a_offset + ib].scales_h[ib16 / 4] >> (2 * (ib16 % 4))) & 3;
+    const int  ls   = int(sl | (sh << 4)) - 32;
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ5K_PHASE);
+    const uint qi   = 8 * (g / 2) + 4 * (ib16 & 1) + (iqs % 16) / 4;
+    const uint qhi  = 4 * (ib16 & 1) + (iqs % 16) / 4;
+
+    const uint qs = (data_a_packed32[a_offset + ib].qs[qi] >> (4 * (g % 2))) & 0x0F0F0F0F;
+    const uint qh = (data_a_packed32[a_offset + ib].qh[qhi] >> g) & 0x01010101;
+    const u8vec4 q = unpack8(qs | (qh << 4));
+
+    return float(ls) * (vec4(kvalues_jq5k[q.x], kvalues_jq5k[q.y], kvalues_jq5k[q.z], kvalues_jq5k[q.w]) + ph);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
+#if defined(DATA_A_JQ6_K)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const float ls  = float(data_a[a_offset + ib].scales[ib16]);
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ6K_PHASE);
+    const uint qi   = 32 * (g / 2) + 16 * (ib16 & 1) + (iqs % 16);
+    const uint qhi  = 32 * (g / 4) + 16 * (ib16 & 1) + (iqs % 16);
+    const uint qsh  = 4 * (g % 2);
+    const uint hsh  = 2 * (g % 4);
+
+    const uint q0 = ((data_a[a_offset + ib].qs[qi    ] >> qsh) & 0xF) | (((data_a[a_offset + ib].qh[qhi    ] >> hsh) & 3) << 4);
+    const uint q1 = ((data_a[a_offset + ib].qs[qi + 1] >> qsh) & 0xF) | (((data_a[a_offset + ib].qh[qhi + 1] >> hsh) & 3) << 4);
+
+    return ls * vec2(float(kvalues_jq6k[q0]) + ph, float(kvalues_jq6k[q1]) + ph);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint ib16 = iqs / 16;
+    const uint g    = ib16 / 2;
+    const float ls  = float(data_a[a_offset + ib].scales[ib16]);
+    const float ph  = float(((uint(data_a[a_offset + ib].extra) >> ib16) & 1) * JQ6K_PHASE);
+    const uint qi   = 8 * (g / 2) + 4 * (ib16 & 1) + (iqs % 16) / 4;
+    const uint qhi  = 8 * (g / 4) + 4 * (ib16 & 1) + (iqs % 16) / 4;
+
+    const uint qs = (data_a_packed32[a_offset + ib].qs[qi] >> (4 * (g % 2))) & 0x0F0F0F0F;
+    const uint qh = (data_a_packed32[a_offset + ib].qh[qhi] >> (2 * (g % 4))) & 0x03030303;
+    const u8vec4 q = unpack8(qs | (qh << 4));
+
+    return ls * (vec4(kvalues_jq6k[q.x], kvalues_jq6k[q.y], kvalues_jq6k[q.z], kvalues_jq6k[q.w]) + ph);
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
