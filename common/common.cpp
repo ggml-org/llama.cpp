@@ -1301,6 +1301,8 @@ void common_moe_cache_fit(common_params & params) {
         std::vector<ggml_backend_dev_t> devs;
         common_device_memory_data_vec   mem;
         uint32_t n_expert = 0;
+        uint32_t n_layer_all   = 0; // with the NextN layers, which are the last n_layer_nextn
+        uint32_t n_layer_nextn = 0;
         // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
         std::vector<int64_t> dft_own;
     };
@@ -1319,15 +1321,16 @@ void common_moe_cache_fit(common_params & params) {
             if (n_ctx_auto) {
                 cparams.n_ctx = n_ctx_fit;
             }
-            // a paired draft context is created with the main context as its ctx_other, which stays loaded for it
+            // the main model stays loaded: it gives the NextN layers, and a paired draft context is created with the main context as its ctx_other
             common_fit_loaded loaded_main;
-            common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
-            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, &loaded_main, log_level);
             if (n_ctx_auto && n_ctx_fit == 0) {
                 n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
                 cparams.n_ctx = n_ctx_fit;
-                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, &loaded_main, log_level);
             }
+            m.n_layer_all   = n_gpu_layers + n_skip;
+            m.n_layer_nextn = (uint32_t) llama_model_n_layer_nextn(loaded_main.model.get());
             m.dft_own.assign(m.devs.size(), 0);
 
             // a draft model or an MTP context uses the same devices
@@ -1341,7 +1344,7 @@ void common_moe_cache_fit(common_params & params) {
                 cparams_dft.n_rs_seq  = 0;
                 cparams_dft.n_ctx     = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
                 // the context of some draft models (e.g. DFlash) cannot be created without it
-                cparams_dft.ctx_other = loaded_main.ctx.get();
+                cparams_dft.ctx_other = params.speculative.draft.ctx_paired ? loaded_main.ctx.get() : nullptr;
 
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
@@ -1469,6 +1472,7 @@ void common_moe_cache_fit(common_params & params) {
     const int64_t host_before = host_weights(m);
 
     std::string line_placement = "kept as given";
+    std::string placement_args;
     if (!placement_user) {
         bool fits = true;
         int64_t free_sum = 0;
@@ -1488,16 +1492,37 @@ void common_moe_cache_fit(common_params & params) {
         if (tbo.size() < llama_max_tensor_buft_overrides()) {
             tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
         }
-        tbo[0] = llm_ffn_exps_cpu_override();
-        params.moe_cache_size = 0;
-        const bool ok = measure(m);
-        params.moe_cache_size = size_user;
-        if (!ok || (room(m) <= 0 && size_user == 0)) {
+        const uint32_t il_nextn = m.n_layer_all - m.n_layer_nextn;
+        auto place_experts = [&](uint32_t n_nextn_dev) {
+            tbo[0] = llm_ffn_exps_cpu_override_except(il_nextn, n_nextn_dev);
+            params.moe_cache_size = 0;
+            const bool ok = measure(m);
+            params.moe_cache_size = size_user;
+            if (!ok) {
+                return false;
+            }
+            // the experts of the NextN layers stay on the devices only if the given cache, or some cache, still fits next to them
+            if (n_nextn_dev > 0) {
+                return room(m) > std::max<int64_t>((int64_t) size_user, 8*MiB);
+            }
+            return room(m) > 0 || size_user != 0;
+        };
+        // an MTP context on the main model has no MoE cache, so the experts of its NextN layers would run on the CPU
+        uint32_t n_nextn_dev = spec_mtp && !has_draft ? m.n_layer_nextn : 0;
+        bool placed = place_experts(n_nextn_dev);
+        if (!placed && n_nextn_dev > 0) {
+            LOG_WRN("%s: the experts of the MTP layers do not fit in the device memory next to a MoE cache, they run on the CPU, which makes MTP slow\n", __func__);
+            n_nextn_dev = 0;
+            placed = place_experts(n_nextn_dev);
+        }
+        if (!placed) {
             restore();
             LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
             return;
         }
-        line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
+        line_placement = string_format("all%s (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)",
+            n_nextn_dev > 0 ? " but those of the MTP layers" : ", as -cmoe", used_sum/MiB, free_sum/MiB);
+        placement_args = n_nextn_dev > 0 ? string_format("-ot '%s=CPU' ", tbo[0].pattern) : "-cmoe ";
     }
     const int64_t host_model   = host_weights(m);
     const int64_t host_experts = placement_user ? host_model : host_model - host_before;
@@ -1738,7 +1763,7 @@ void common_moe_cache_fit(common_params & params) {
     LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
     LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
     LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
-    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s%s\n", __func__, placement_user ? "" : "-cmoe ",
+    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s%s\n", __func__, placement_args.c_str(),
         (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
         params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
         params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "",

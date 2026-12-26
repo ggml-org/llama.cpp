@@ -43,7 +43,7 @@ build/bin/llama-server -m model.gguf --moe-cache-fit
 
 | Argument | Choice |
 |---|---|
-| experts in host memory | none and no cache, when the model fits in the free device memory with the margin of `--fit-target`; all of them (as `-cmoe`) otherwise |
+| experts in host memory | none and no cache, when the model fits in the free device memory with the margin of `--fit-target`; all of them (as `-cmoe`) otherwise. With `--spec-type draft-mtp` and no `-md`, the experts of the MTP layers stay on the devices if a cache still fits next to them: the MTP context has no cache, so in host memory they would run on the CPU |
 | `--ubatch-size`, `--batch-size` | A prompt uploads the experts that it uses once per ubatch, so a larger ubatch is faster, and its compute buffers take memory from the cache. Where the cache keeps experts in the compute buffers while only small ubatches run (CUDA and HIP, up to 31 sequences), that memory is not lost during generation: the largest of 8192, 4096, 2048 and 1024 whose larger compute buffers take at most half of the memory left for the cache, and `--batch-size` is raised to it. A given `--batch-size` is kept and limits the ubatch. On other devices: `--batch-size` (at most 2048), when they take at most a quarter; else 1024 by the same test. With a given `--moe-cache-mib`: the largest of these that leaves the margin of `--fit-target` on every device with that cache in place. The ubatch of a draft or MTP context does not grow with it, unless `--spec-draft-n-ubatch` is given: that context has no MoE cache, so it uploads no experts per ubatch, and its larger compute buffers would take memory from the cache of the main context |
 | `--load-mode` | `none`, with the CUDA backend and when the host weights and 4 GiB more fit in the available RAM: the host experts are in pinned memory, which the lookup within the graph needs. `dio` when the RAM cannot hold the file in the page cache next to the pinned copy. Tensors that are read on demand (`--lazy-mode`) are not loaded and do not count |
 | `--moe-cache-cpu-share` | not picked, it stays 0 unless you give it: whether the CPU helps with the misses depends on the machine. While the cache holds less than half of the host experts during generation, with the compute buffers that it uses, the log names the script below, which measures it. Not on an integrated GPU, and not when the host experts do not fit in the available RAM |
@@ -65,6 +65,34 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
 - **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
 - **`--markdown`:** prints Markdown tables to paste in a PR.
+
+## Speculative decoding
+
+Speculative decoding (for example `--spec-type draft-mtp`) checks a draft of several tokens in one small ubatch. The shared weights and the KV cache are read once for all of these tokens, but each token selects its own experts, so a step uploads more cache misses than a single token does. The draft context also takes device memory from the cache: it cannot share the compute buffers that the cache uses during generation, so it has its own. A small `--spec-draft-n-ubatch`, such as 512, keeps this buffer small.
+
+Speculative decoding is faster only when the uploads take a small part of the decode time. To find out, run the server without speculative decoding and read the statistics that it prints when it stops:
+
+```
+llama_moe_cache: ubatch <= 8: hits = ..., misses = ..., hit rate = ..., uploaded = ... MiB, 200.0 MiB per token
+```
+
+The upload share is the upload time per token divided by the time per token:
+
+```
+upload share = MiB per token x decode t/s / (upload GiB/s x 1024)
+```
+
+For example, 200 MiB per token at 60 t/s, with an upload speed of 30 GiB/s: 200 x 60 / (30 x 1024) = 39%. From pinned memory, a PCIe 5.0 x16 link uploads about 30 GiB/s and a PCIe 4.0 x16 link about half of that. `scripts/moe-cache-tune.py` measures the upload speed of your machine ("machine: uploads ... GiB/s").
+
+| upload share without speculative decoding | speculative decoding |
+|---|---|
+| less than about 30% | faster: `--spec-draft-n-max` 3 or 4 |
+| about 30% to 40% | about the same speed: `--spec-draft-n-max` 2 at most |
+| more than about 40% | slower: do not use it |
+
+These limits come from two MoE models with MTP on a PCIe 5.0 x16 link, where the draft was right about the first token 80% of the time. When fewer drafts are right (for example with sampled free-form text), the limits are lower. To be sure, compare the decode t/s with and without speculative decoding, both with `--moe-cache-fit`: each run then gets the cache that fits next to it.
+
+With speculative decoding on, "MiB per token" counts all the tokens that the ubatches check, including the draft tokens that are not accepted.
 
 ## Environment variables
 
