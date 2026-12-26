@@ -529,7 +529,9 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
     # caches one half of a merged weight until the other half arrives, then yields [a | b]
     def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # a pre-quantized checkpoint carries per-tensor scales, which one merged weight cannot hold
-        if not self._SHARED_INPUT_MERGES or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
+        # LoRA tensors have no such scales
+        is_quantized = not hasattr(data, "get_lora_A_B") and (self.hparams.get("quantization_config") or self._fp8_e4m3_preserved)
+        if not self._SHARED_INPUT_MERGES or bid is None or is_quantized or self.hadamard_folded_names():
             yield (new_name, data)
             return
 
