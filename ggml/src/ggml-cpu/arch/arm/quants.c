@@ -3860,6 +3860,76 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = sum;
 
+#elif defined(__ARM_FEATURE_DOTPROD) && defined(__aarch64__)
+    // same integer sums as the NEON code below, with fewer instructions
+    float sum = 0;
+
+    const uint8x16_t m33   = vdupq_n_u8(0x33);
+    const uint8x16_t mcc   = vdupq_n_u8(0xCC);
+    const int32x4_t  vzero = vdupq_n_s32(0);
+
+    for (int i = 0; i < nb; ++i) {
+
+        const float d_all = GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        const uint8_t * GGML_RESTRICT ql = x[i].ql;
+        const uint8_t * GGML_RESTRICT qh = x[i].qh;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        const ggml_int16x8x2_t q8sums = ggml_vld1q_s16_x2(y[i].bsums);
+        const int8x16_t scales = vld1q_s8(x[i].scales);
+        const ggml_int16x8x2_t q6scales = {{vmovl_s8(vget_low_s8(scales)), vmovl_s8(vget_high_s8(scales))}};
+
+        const int32x4_t prod = vaddq_s32(vaddq_s32(vmull_s16(vget_low_s16 (q8sums.val[0]), vget_low_s16 (q6scales.val[0])),
+                                                   vmull_s16(vget_high_s16(q8sums.val[0]), vget_high_s16(q6scales.val[0]))),
+                                         vaddq_s32(vmull_s16(vget_low_s16 (q8sums.val[1]), vget_low_s16 (q6scales.val[1])),
+                                                   vmull_s16(vget_high_s16(q8sums.val[1]), vget_high_s16(q6scales.val[1]))));
+        const int32_t isum_mins = vaddvq_s32(prod);
+
+        const int32x4_t sc[4] = {
+            vmovl_s16(vget_low_s16(q6scales.val[0])), vmovl_high_s16(q6scales.val[0]),
+            vmovl_s16(vget_low_s16(q6scales.val[1])), vmovl_high_s16(q6scales.val[1]),
+        };
+
+        int32x4_t acc0 = vzero, acc1 = vzero, acc2 = vzero, acc3 = vzero;
+
+        for (int j = 0; j < QK_K/128; ++j) {
+            const ggml_uint8x16x2_t hb = ggml_vld1q_u8_x2(qh + 32*j);
+            const ggml_uint8x16x4_t lb = ggml_vld1q_u8_x4(ql + 64*j);
+            const ggml_int8x16x4_t  a  = ggml_vld1q_s8_x4(q8 + 128*j);
+            const ggml_int8x16x4_t  b  = ggml_vld1q_s8_x4(q8 + 128*j + 64);
+
+            // each qh byte holds the high bits of 4 values, one shift-insert joins them with 16 low nibbles
+            const uint8x16_t lo0 = vandq_u8(hb.val[0], m33);
+            const uint8x16_t lo1 = vandq_u8(hb.val[1], m33);
+            const uint8x16_t hi0 = vshrq_n_u8(vandq_u8(hb.val[0], mcc), 2);
+            const uint8x16_t hi1 = vshrq_n_u8(vandq_u8(hb.val[1], mcc), 2);
+
+            const int8x16_t v0 = vreinterpretq_s8_u8(vsliq_n_u8(lb.val[0], lo0, 4));
+            const int8x16_t v1 = vreinterpretq_s8_u8(vsliq_n_u8(lb.val[1], lo1, 4));
+            const int8x16_t v2 = vreinterpretq_s8_u8(vsliq_n_u8(lb.val[2], hi0, 4));
+            const int8x16_t v3 = vreinterpretq_s8_u8(vsliq_n_u8(lb.val[3], hi1, 4));
+            const int8x16_t w0 = vreinterpretq_s8_u8(vsriq_n_u8(lo0, lb.val[0], 4));
+            const int8x16_t w1 = vreinterpretq_s8_u8(vsriq_n_u8(lo1, lb.val[1], 4));
+            const int8x16_t w2 = vreinterpretq_s8_u8(vsriq_n_u8(hi0, lb.val[2], 4));
+            const int8x16_t w3 = vreinterpretq_s8_u8(vsriq_n_u8(hi1, lb.val[3], 4));
+
+            const int32x4_t s_v = sc[2*j];
+            const int32x4_t s_w = sc[2*j + 1];
+            acc0 = vmlaq_laneq_s32(acc0, ggml_vdotq_s32(vzero, v0, a.val[0]), s_v, 0);
+            acc1 = vmlaq_laneq_s32(acc1, ggml_vdotq_s32(vzero, v1, a.val[1]), s_v, 1);
+            acc2 = vmlaq_laneq_s32(acc2, ggml_vdotq_s32(vzero, v2, a.val[2]), s_v, 2);
+            acc3 = vmlaq_laneq_s32(acc3, ggml_vdotq_s32(vzero, v3, a.val[3]), s_v, 3);
+            acc0 = vmlaq_laneq_s32(acc0, ggml_vdotq_s32(vzero, w0, b.val[0]), s_w, 0);
+            acc1 = vmlaq_laneq_s32(acc1, ggml_vdotq_s32(vzero, w1, b.val[1]), s_w, 1);
+            acc2 = vmlaq_laneq_s32(acc2, ggml_vdotq_s32(vzero, w2, b.val[2]), s_w, 2);
+            acc3 = vmlaq_laneq_s32(acc3, ggml_vdotq_s32(vzero, w3, b.val[3]), s_w, 3);
+        }
+        const int32_t isum = vaddvq_s32(vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3)));
+
+        sum += d_all * y[i].d * (isum - 32 * isum_mins);
+    }
+    *s = sum;
 #elif __ARM_NEON
     float sum = 0;
 
