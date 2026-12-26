@@ -214,20 +214,28 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                         {"tool_calls", json::array({tool_call})}
                     });
                 }
-            } else if (exists_and_is_string(item, "call_id") &&
-                (exists_and_is_string(item, "output") || exists_and_is_array(item, "output")) &&
-                exists_and_is_string(item, "type") &&
-                item.at("type") == "function_call_output"
+            } else if (exists_and_is_string(item, "type") &&
+                item.at("type") == "function_call_output" &&
+                (exists_and_is_string(item, "output") || exists_and_is_array(item, "output"))
             ) {
                 // #responses_create-input-input_item_list-item-function_tool_call_output
-                if (item.at("output").is_string()) {
-                    chatcmpl_messages.push_back(json {
-                        {"content",      item.at("output")},
-                        {"role",         "tool"},
-                        {"tool_call_id", item.at("call_id")},
-                    });
+                json message = {{"role", "tool"}};
+                const json & call_id = item["call_id"];
+                if (call_id.is_string() && call_id != "") {
+                    message["tool_call_id"] = call_id;
+                } else if ((call_id.is_null() || call_id == "") &&
+                           exists_and_is_string(item, "name") && item.at("name") != "") {
+                    // Standalone tool outputs have a name but no preceding function call.
+                    message["name"] = item.at("name");
+                    if (exists_and_is_string(item, "namespace")) {
+                        message["namespace"] = item.at("namespace");
+                    }
                 } else {
-                    json chatcmpl_outputs = item.at("output");
+                    throw std::invalid_argument("Function call output requires a valid 'call_id' or standalone 'name'");
+                }
+
+                json & chatcmpl_outputs = item.at("output");
+                if (chatcmpl_outputs.is_array()) {
                     for (json & chatcmpl_output : chatcmpl_outputs) {
                         if (!chatcmpl_output.contains("type")) {
                             throw std::invalid_argument("Output of tool call missing 'type' field");
@@ -248,12 +256,9 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                             };
                         }
                     }
-                    chatcmpl_messages.push_back(json {
-                        {"content",      chatcmpl_outputs},
-                        {"role",         "tool"},
-                        {"tool_call_id", item.at("call_id")},
-                    });
                 }
+                message["content"] = std::move(chatcmpl_outputs);
+                chatcmpl_messages.push_back(std::move(message));
             } else if (exists_and_is_array(item, "summary") &&
                 exists_and_is_string(item, "type") &&
                 item.at("type") == "reasoning") {
