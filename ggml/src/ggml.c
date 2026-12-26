@@ -8364,8 +8364,6 @@ size_t ggml_quantize_chunk(
                int64_t   nrows,
                int64_t   n_per_row,
            const float * imatrix) {
-    const int64_t n = nrows * n_per_row;
-
     if (ggml_quantize_requires_imatrix(type)) {
         GGML_ASSERT(imatrix != NULL);
     }
@@ -8374,6 +8372,8 @@ size_t ggml_quantize_chunk(
     GGML_ASSERT(n_per_row > 0);
     GGML_ASSERT(n_per_row % ggml_blck_size(type) == 0);
     GGML_ASSERT(start % n_per_row == 0);
+
+    const int64_t n = nrows * n_per_row;
 
     ggml_quantize_init(type); // this is noop if already initialized
 
