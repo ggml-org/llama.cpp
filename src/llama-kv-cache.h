@@ -130,6 +130,8 @@ public:
 
     // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
     static bool tensor_in_file(const ggml_tensor * t);
+    // in the pinned memory of LLAMA_KV_OFFLOAD_PINNED, which the GPU reads in place
+    static bool tensor_in_pinned_file(const ggml_tensor * t);
 
     //
     // llama_memory_i
@@ -344,13 +346,15 @@ private:
 
     // K/V of the sparse attention layers in a file mapped to host memory (--kv-offload-dir)
     struct kv_file_map {
-        void * addr = nullptr;
-        size_t size = 0;
-        int    fd   = -1;
+        void * addr   = nullptr;
+        size_t size   = 0;
+        int    fd     = -1;
+        bool   pinned = false;
         ~kv_file_map();
     };
     std::unique_ptr<kv_file_map> kv_file;
     std::set<int32_t>            kv_file_layers;
+    ggml_backend_dev_t           file_dev = nullptr; // device of the file layers
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
