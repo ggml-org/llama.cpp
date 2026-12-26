@@ -281,6 +281,45 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void ggml_cuda_arch_probe(int * dst) {
+    *dst = 1;
+}
+
+static void ggml_cuda_check_arch(int device, const cudaDeviceProp & prop) {
+    int previous_device;
+    if (cudaGetDevice(&previous_device) != cudaSuccess || (previous_device != device && cudaSetDevice(device) != cudaSuccess)) {
+        (void)cudaGetLastError();
+        return;
+    }
+
+    cudaFuncAttributes attr = {};
+    const cudaError_t err = cudaFuncGetAttributes(&attr, ggml_cuda_arch_probe);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (previous_device != device) {
+        CUDA_CHECK(cudaSetDevice(previous_device));
+    }
+
+    // SASS for a lower minor version can run natively within the same major version.
+    if (err == cudaSuccess && (attr.ptxVersion == 0 || attr.ptxVersion / 10 >= prop.major)) {
+        return;
+    }
+
+#ifdef __CUDA_ARCH_LIST__
+    const char * archs = STRINGIZE(__CUDA_ARCH_LIST__);
+#else
+    const char * archs = "unknown";
+#endif
+    const std::string reason = err == cudaSuccess
+        ? "falling back to JIT compilation of older PTX (compute_" + std::to_string(attr.ptxVersion) + ")"
+        : std::string("failed to load CUDA kernel: ") + cudaGetErrorString(err);
+    GGML_LOG_WARN("%s: device %d (%s, compute capability %d.%d, compiled archs: %s): %s. Rebuild with -DCMAKE_CUDA_ARCHITECTURES=%d%d%s-real\n",
+                  __func__, device, prop.name, prop.major, prop.minor, archs, reason.c_str(), prop.major, prop.minor, prop.major == 12 ? "a" : "");
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
@@ -479,6 +518,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = 100*prop.major + 10*prop.minor;
         if (info.devices[id].virtual_index == 0) {
+            ggml_cuda_check_arch(physical_id, prop);
             info.devices[id].prefer_fp32_acc = should_use_fp32_acc(prop, info.devices[id].cc);
         } else {
             info.devices[id].prefer_fp32_acc = info.devices[physical_id].prefer_fp32_acc;
