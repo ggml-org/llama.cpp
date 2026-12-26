@@ -2011,7 +2011,8 @@ static __global__ void flash_attn_ext_f16(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
 #if defined(AMD_WMMA_AVAILABLE)
-    if (ncols1*ncols2 < 16 || DKQ > 256) {
+    constexpr bool wmma_head_512 = DKQ == 512 && DV == 512 && ncols1 == 4 && ncols2 == 8;
+    if (ncols1*ncols2 < 16 || (DKQ > 256 && !wmma_head_512)) {
         NO_DEVICE_CODE;
         return;
     }
