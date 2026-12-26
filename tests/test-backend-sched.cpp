@@ -18,9 +18,12 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <random>
 #include <set>
 #include <string>
@@ -1480,6 +1483,435 @@ static test_result test_mul_mat_shared_src1(ggml_backend_t backend, ggml_backend
     return TEST_OK;
 }
 
+struct meta_split_table {
+    std::map<std::string, ggml_backend_meta_split_state> states;
+};
+
+static ggml_backend_meta_split_state meta_test_get_split_state(const ggml_tensor * tensor, void * userdata) {
+    const auto & states = ((const meta_split_table *) userdata)->states;
+    auto it = states.find(tensor->name);
+    return it != states.end() ? it->second : ggml_backend_meta_split_state{ GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+}
+
+static ggml_backend_meta_split_state make_split_state(ggml_backend_meta_split_axis axis, const std::vector<int64_t> & splits) {
+    ggml_backend_meta_split_state ss = { axis, { 0 }, { 1 }, 1 };
+    for (size_t j = 0; j < splits.size(); j++) {
+        ss.ne[j] = splits[j];
+    }
+    return ss;
+}
+
+static std::vector<int64_t> make_balanced_splits(int64_t total, size_t n_devs) {
+    std::vector<int64_t> splits(n_devs, 0);
+    for (size_t j = 0; j < n_devs; j++) {
+        splits[j] = total / (int64_t) n_devs + ((int64_t) j < (total % (int64_t) n_devs) ? 1 : 0);
+    }
+    return splits;
+}
+
+static std::vector<int64_t> make_zero_splits(size_t n_devs) {
+    if (n_devs == 2) {
+        return { 0, 32 };
+    }
+    std::vector<int64_t> splits(n_devs, 16);
+    splits[1] = 0;
+    return splits;
+}
+
+static int64_t sum_splits(const std::vector<int64_t> & splits) {
+    int64_t total = 0;
+    for (int64_t s : splits) {
+        total += s;
+    }
+    return total;
+}
+
+static ggml_context_ptr make_meta_ctx(size_t n_tensors, size_t graph_size = 0) {
+    const size_t bytes = n_tensors * ggml_tensor_overhead() + (graph_size > 0 ? ggml_graph_overhead_custom(graph_size, false) : 0);
+    return ggml_context_ptr(ggml_init({ bytes, nullptr, true }));
+}
+
+static ggml_backend_buffer_ptr alloc_meta_buf(ggml_context * ctx, ggml_backend_t backend, bool weights = false) {
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf != nullptr);
+    if (weights) {
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    return buf;
+}
+
+static bool cand_val_better(float a, float b) {
+    return (std::isnan(a) || std::isnan(b)) ? (!std::isnan(a) && std::isnan(b)) : a > b;
+}
+
+static test_result test_meta_top_k_axis0(
+        ggml_backend_dev_t meta_dev, meta_split_table & split_table, ggml_backend_t cpu,
+        const std::vector<int64_t> & splits, int64_t ne1, int64_t ne2, int64_t k, bool special_vals, bool test_nan = false) {
+    const int64_t ne0 = sum_splits(splits), n_rows = ne1 * ne2;
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    GGML_ASSERT(meta_backend != nullptr);
+    split_table.states = { { "a", make_split_state(GGML_BACKEND_SPLIT_AXIS_0, splits) } };
+
+    const size_t graph_size = 32;
+    ggml_backend_sched_ptr sched = create_test_scheduler({ meta_backend.get(), cpu }, graph_size, false);
+    ggml_context_ptr ctx_in = make_meta_ctx(4), ctx_c = make_meta_ctx(graph_size, graph_size);
+    ggml_tensor * a = ggml_set_name(ggml_new_tensor_3d(ctx_in.get(), GGML_TYPE_F32, ne0, ne1, ne2), "a");
+    ggml_backend_buffer_ptr buf_in = alloc_meta_buf(ctx_in.get(), meta_backend.get());
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx_c.get(), graph_size, false);
+    ggml_tensor * out = ggml_set_name(ggml_top_k(ctx_c.get(), a, (int) k), "top_k");
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+    if (!backend_supports_op(meta_backend.get(), out)) {
+        return skip("%s does not support TOP_K", ggml_backend_name(meta_backend.get()));
+    }
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_tensor_backend(sched.get(), out, meta_backend.get());
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return fail("failed to allocate graph");
+    }
+
+    std::vector<float> in_data((size_t) ne0 * (size_t) n_rows), ref_row((size_t) ne0), got_vals((size_t) k);
+    std::vector<int32_t> out_idx((size_t) k * (size_t) n_rows);
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+
+    // run twice on the same cgraph uid to cover graph reuse
+    for (int eval = 0; eval < 2; eval++) {
+        for (int64_t r = 0; r < n_rows; r++) {
+            const size_t base = (size_t) r * (size_t) ne0;
+            for (int64_t c = 0; c < ne0; c++) {
+                in_data[base + (size_t) c] = dist(rng);
+            }
+            if (special_vals && ne0 >= 6) {
+                in_data[base + 0] = -std::numeric_limits<float>::infinity();
+                if (test_nan) {
+                    in_data[base + 1] = std::numeric_limits<float>::quiet_NaN();
+                }
+                in_data[base + 2] = 5.0f;
+                in_data[base + ne0 - 1] = 5.0f;
+                in_data[base + ne0 / 2] = -std::numeric_limits<float>::infinity();
+                if (eval == 1) {
+                    in_data[base + ne0 - 2] = std::numeric_limits<float>::infinity();
+                }
+            }
+        }
+        ggml_backend_tensor_set(a, in_data.data(), 0, ggml_nbytes(a));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("eval %d: graph compute failed", eval);
+        }
+        ggml_backend_tensor_get(out, out_idx.data(), 0, ggml_nbytes(out));
+
+        for (int64_t r = 0; r < n_rows; r++) {
+            const float * row_ptr = in_data.data() + (size_t) r * (size_t) ne0;
+            std::copy(row_ptr, row_ptr + ne0, ref_row.begin());
+            std::sort(ref_row.begin(), ref_row.end(), cand_val_better);
+            std::set<int32_t> seen;
+            for (int64_t t = 0; t < k; t++) {
+                const int32_t idx = out_idx[(size_t) r * (size_t) k + (size_t) t];
+                if (idx < 0 || idx >= ne0 || !seen.insert(idx).second) {
+                    return fail("eval %d row %" PRId64 " pos %" PRId64 ": bad idx=%d", eval, r, t, idx);
+                }
+                got_vals[(size_t) t] = row_ptr[idx];
+            }
+            std::sort(got_vals.begin(), got_vals.end(), cand_val_better);
+            for (int64_t t = 0; t < k; t++) {
+                const float g = got_vals[(size_t) t], e = ref_row[(size_t) t];
+                if (!(std::isnan(g) && std::isnan(e)) && g != e) {
+                    return fail("eval %d row %" PRId64 " rank %" PRId64 ": val=%f expected=%f", eval, r, t, g, e);
+                }
+            }
+        }
+    }
+    return TEST_OK;
+}
+
+static test_result test_meta_get_rows_axis1(
+        ggml_backend_dev_t meta_dev, meta_split_table & split_table, ggml_backend_t cpu,
+        ggml_type w_type, int64_t d0, const std::vector<int64_t> & splits, int64_t n_idx, int64_t ne2, bool single_owner) {
+    const int64_t n_rows = sum_splits(splits);
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    GGML_ASSERT(meta_backend != nullptr);
+    split_table.states = { { "w", make_split_state(GGML_BACKEND_SPLIT_AXIS_1, splits) } };
+
+    const size_t graph_size = 32;
+    ggml_backend_sched_ptr sched = create_test_scheduler({ meta_backend.get(), cpu }, graph_size, false);
+    ggml_backend_sched_ptr sched_ref = create_test_scheduler({ cpu }, graph_size, false);
+
+    ggml_context_ptr ctx_in = make_meta_ctx(8), ctx_ref_in = make_meta_ctx(8);
+    ggml_tensor * w = ggml_set_name(ggml_new_tensor_3d(ctx_in.get(), w_type, d0, n_rows, ne2), "w");
+    ggml_tensor * idx = ggml_set_name(ggml_new_tensor_2d(ctx_in.get(), GGML_TYPE_I32, n_idx, ne2), "idx");
+    ggml_tensor * w_ref = ggml_new_tensor_3d(ctx_ref_in.get(), w_type, d0, n_rows, ne2);
+    ggml_tensor * idx_ref = ggml_new_tensor_2d(ctx_ref_in.get(), GGML_TYPE_I32, n_idx, ne2);
+    ggml_backend_buffer_ptr buf_in = alloc_meta_buf(ctx_in.get(), meta_backend.get());
+    ggml_backend_buffer_ptr buf_ref_in = alloc_meta_buf(ctx_ref_in.get(), cpu);
+
+    ggml_context_ptr ctx_c = make_meta_ctx(graph_size, graph_size), ctx_ref = make_meta_ctx(graph_size, graph_size);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx_c.get(), graph_size, false), * gf_ref = ggml_new_graph_custom(ctx_ref.get(), graph_size, false);
+    ggml_tensor * out = ggml_set_name(ggml_get_rows(ctx_c.get(), w, idx), "rows");
+    ggml_tensor * out_ref = ggml_get_rows(ctx_ref.get(), w_ref, idx_ref);
+    ggml_set_output(out);
+    ggml_set_output(out_ref);
+    ggml_build_forward_expand(gf, out);
+    ggml_build_forward_expand(gf_ref, out_ref);
+    if (!backend_supports_op(meta_backend.get(), out)) {
+        return skip("%s does not support GET_ROWS for %s", ggml_backend_name(meta_backend.get()), ggml_type_name(w_type));
+    }
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_tensor_backend(sched.get(), out, meta_backend.get());
+    ggml_backend_sched_reset(sched_ref.get());
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf) || !ggml_backend_sched_alloc_graph(sched_ref.get(), gf_ref)) {
+        return fail("failed to allocate graph");
+    }
+
+    std::vector<uint8_t> w_bytes(ggml_nbytes(w));
+    std::mt19937 rng(54321);
+    if (w_type == GGML_TYPE_I32) {
+        auto * p = (int32_t *) w_bytes.data();
+        for (int64_t i = 0; i < ggml_nelements(w); i++) {
+            p[i] = (int32_t) (i * 17 - 100);
+        }
+    } else {
+        std::vector<float> w_f32((size_t) ggml_nelements(w));
+        std::uniform_real_distribution<float> dist(-5.0f, 5.0f);
+        for (float & v : w_f32) {
+            v = dist(rng);
+        }
+        if (w_type == GGML_TYPE_F32 && w_f32.size() >= 4) {
+            w_f32[0] = -std::numeric_limits<float>::infinity();
+            w_f32.back() = std::numeric_limits<float>::quiet_NaN();
+        }
+        if (w_type == GGML_TYPE_F32) {
+            memcpy(w_bytes.data(), w_f32.data(), w_bytes.size());
+        } else {
+            ggml_quantize_chunk(w_type, w_f32.data(), w_bytes.data(), 0, n_rows * ne2, d0, nullptr);
+        }
+    }
+    ggml_backend_tensor_set(w, w_bytes.data(), 0, w_bytes.size());
+    ggml_backend_tensor_set(w_ref, w_bytes.data(), 0, w_bytes.size());
+
+    int64_t single_off = 0, single_len = 0;
+    for (int64_t s : splits) {
+        if (s > 0) {
+            single_len = s;
+            break;
+        }
+        single_off += s;
+    }
+
+    std::vector<int32_t> idx_data((size_t) n_idx * (size_t) ne2);
+    std::vector<uint8_t> got_bytes(ggml_nbytes(out)), ref_bytes(ggml_nbytes(out_ref));
+    for (int eval = 0; eval < 2; eval++) {
+        for (int64_t i = 0; i < n_idx * ne2; i++) {
+            idx_data[(size_t) i] = single_owner
+                ? (int32_t) (single_off + ((i + eval * 3) % single_len))
+                : (int32_t) ((i * 7 + eval * 5) % n_rows);
+        }
+        if (!single_owner && eval == 0 && n_idx * ne2 >= 2) {
+            idx_data[0] = 0;
+            idx_data[1] = (int32_t) (n_rows - 1);
+        }
+        ggml_backend_tensor_set(idx, idx_data.data(), 0, ggml_nbytes(idx));
+        ggml_backend_tensor_set(idx_ref, idx_data.data(), 0, ggml_nbytes(idx_ref));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS ||
+                ggml_backend_sched_graph_compute(sched_ref.get(), gf_ref) != GGML_STATUS_SUCCESS) {
+            return fail("eval %d: graph compute failed", eval);
+        }
+        ggml_backend_tensor_get(out, got_bytes.data(), 0, got_bytes.size());
+        ggml_backend_tensor_get(out_ref, ref_bytes.data(), 0, ref_bytes.size());
+
+        if (w_type == GGML_TYPE_F32 || w_type == GGML_TYPE_I32) {
+            if (memcmp(got_bytes.data(), ref_bytes.data(), got_bytes.size()) != 0) {
+                return fail("eval %d: bit-for-bit mismatch for %s", eval, ggml_type_name(w_type));
+            }
+        } else {
+            const float * g = (const float *) got_bytes.data(), * e = (const float *) ref_bytes.data();
+            for (int64_t i = 0; i < ggml_nelements(out); i++) {
+                if (std::fabs(g[i] - e[i]) > 1e-5f) {
+                    return fail("eval %d: elem %" PRId64 " got=%f expected=%f", eval, i, g[i], e[i]);
+                }
+            }
+        }
+    }
+    return TEST_OK;
+}
+
+static test_result test_meta_dflash2_selector_chain(
+        ggml_backend_dev_t meta_dev, meta_split_table & split_table,
+        ggml_backend_t downstream_backend, ggml_backend_t cpu,
+        size_t n_devs, int64_t n_tokens, bool split_downstream) {
+    const int64_t n_embd = 32, n_vocab = 67, top_k = 8;
+    const size_t graph_size = 64;
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    GGML_ASSERT(meta_backend != nullptr);
+    split_table.states = { { "output.weight", make_split_state(GGML_BACKEND_SPLIT_AXIS_1, make_balanced_splits(n_vocab, n_devs)) } };
+
+    std::vector<ggml_backend_t> sched_backends = { meta_backend.get() };
+    if (split_downstream && downstream_backend != cpu) {
+        sched_backends.push_back(downstream_backend);
+    }
+    sched_backends.push_back(cpu);
+    ggml_backend_sched_ptr sched = create_test_scheduler(sched_backends, graph_size, false);
+    ggml_backend_sched_ptr sched_ref = create_test_scheduler({ cpu }, graph_size, false);
+
+    ggml_backend_t tail_backend = split_downstream ? downstream_backend : meta_backend.get();
+    ggml_context_ptr ctx_meta_w = make_meta_ctx(4), ctx_tail_w = make_meta_ctx(8), ctx_ref_w = make_meta_ctx(8);
+    ggml_tensor * output_w = ggml_set_name(ggml_new_tensor_2d(ctx_meta_w.get(), GGML_TYPE_F32, n_embd, n_vocab), "output.weight");
+    ggml_tensor * hidden_in = ggml_set_name(ggml_new_tensor_2d(ctx_tail_w.get(), GGML_TYPE_F32, n_embd, n_tokens), "hidden_in");
+    ggml_tensor * h_zero = ggml_set_name(ggml_new_tensor_2d(ctx_tail_w.get(), GGML_TYPE_F32, n_embd, n_tokens), "h_zero");
+    ggml_tensor * bias = ggml_set_name(ggml_new_tensor_2d(ctx_tail_w.get(), GGML_TYPE_F32, top_k, n_tokens), "bias");
+    ggml_tensor * output_w_ref = ggml_new_tensor_2d(ctx_ref_w.get(), GGML_TYPE_F32, n_embd, n_vocab);
+    ggml_tensor * hidden_in_ref = ggml_new_tensor_2d(ctx_ref_w.get(), GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_tensor * h_zero_ref = ggml_new_tensor_2d(ctx_ref_w.get(), GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_tensor * bias_ref = ggml_new_tensor_2d(ctx_ref_w.get(), GGML_TYPE_F32, top_k, n_tokens);
+    ggml_backend_buffer_ptr buf_meta_w = alloc_meta_buf(ctx_meta_w.get(), meta_backend.get(), true);
+    ggml_backend_buffer_ptr buf_tail_w = alloc_meta_buf(ctx_tail_w.get(), tail_backend, true);
+    ggml_backend_buffer_ptr buf_ref_w  = alloc_meta_buf(ctx_ref_w.get(), cpu);
+
+    auto build_selector = [&](ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * w, ggml_tensor * h_in, ggml_tensor * hz, ggml_tensor * b,
+                              ggml_tensor *& out_cands, ggml_tensor *& out_unary, ggml_tensor *& out_final) {
+        ggml_tensor * logits = ggml_mul_mat(ctx, w, ggml_add(ctx, h_in, hz));
+        logits = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, logits, 1.0f / 30.0f)), 30.0f);
+        out_cands = ggml_set_name(ggml_top_k(ctx, logits, (int) top_k), "candidates");
+        out_unary = ggml_set_name(ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, logits->ne[0], n_tokens), out_cands), top_k, n_tokens), "unary");
+        out_final = ggml_set_name(ggml_add(ctx, out_unary, b), "final");
+        ggml_set_output(out_cands);
+        ggml_set_output(out_unary);
+        ggml_set_output(out_final);
+        ggml_build_forward_expand(gf, out_cands);
+        ggml_build_forward_expand(gf, out_final);
+    };
+
+    ggml_context_ptr ctx_c = make_meta_ctx(graph_size, graph_size), ctx_ref = make_meta_ctx(graph_size, graph_size);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx_c.get(), graph_size, false), * gf_ref = ggml_new_graph_custom(ctx_ref.get(), graph_size, false);
+    ggml_tensor * cands = nullptr, * unary = nullptr, * final_t = nullptr, * cands_ref = nullptr, * unary_ref = nullptr, * final_ref = nullptr;
+    build_selector(ctx_c.get(), gf, output_w, hidden_in, h_zero, bias, cands, unary, final_t);
+    build_selector(ctx_ref.get(), gf_ref, output_w_ref, hidden_in_ref, h_zero_ref, bias_ref, cands_ref, unary_ref, final_ref);
+    if (!backend_supports_op(meta_backend.get(), cands)) {
+        return skip("%s does not support TOP_K", ggml_backend_name(meta_backend.get()));
+    }
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_reset(sched_ref.get());
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf) || !ggml_backend_sched_alloc_graph(sched_ref.get(), gf_ref)) {
+        return fail("failed to allocate selector graph");
+    }
+    if (split_downstream && (ggml_backend_sched_get_tensor_backend(sched.get(), cands) != meta_backend.get() ||
+            ggml_backend_sched_get_tensor_backend(sched.get(), unary) != meta_backend.get() ||
+            ggml_backend_sched_get_tensor_backend(sched.get(), final_t) != tail_backend ||
+            ggml_backend_sched_get_n_splits(sched.get()) < 3)) {
+        return fail("unexpected split placement (n_splits=%d)", ggml_backend_sched_get_n_splits(sched.get()));
+    }
+
+    std::mt19937 rng(98765);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> w_data((size_t) n_embd * (size_t) n_vocab), h_data((size_t) n_embd * (size_t) n_tokens);
+    std::vector<float> hz_data((size_t) n_embd * (size_t) n_tokens, 0.0f), b_data((size_t) top_k * (size_t) n_tokens, 0.25f);
+    for (float & v : w_data) {
+        v = dist(rng);
+    }
+    ggml_backend_tensor_set(output_w, w_data.data(), 0, ggml_nbytes(output_w));
+    ggml_backend_tensor_set(output_w_ref, w_data.data(), 0, ggml_nbytes(output_w_ref));
+    ggml_backend_tensor_set(h_zero, hz_data.data(), 0, ggml_nbytes(h_zero));
+    ggml_backend_tensor_set(h_zero_ref, hz_data.data(), 0, ggml_nbytes(h_zero_ref));
+    ggml_backend_tensor_set(bias, b_data.data(), 0, ggml_nbytes(bias));
+    ggml_backend_tensor_set(bias_ref, b_data.data(), 0, ggml_nbytes(bias_ref));
+
+    const size_t n_out = (size_t) top_k * (size_t) n_tokens;
+    std::vector<int32_t> got_cands(n_out), ref_cands(n_out);
+    std::vector<float> got_unary(n_out), ref_unary(n_out), got_final(n_out);
+    const float tol = ggml_backend_dev_type(ggml_backend_get_device(downstream_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU ? 0.0f : 1e-4f;
+
+    for (int eval = 0; eval < 2; eval++) {
+        for (float & v : h_data) {
+            v = dist(rng);
+        }
+        ggml_backend_tensor_set(hidden_in, h_data.data(), 0, ggml_nbytes(hidden_in));
+        ggml_backend_tensor_set(hidden_in_ref, h_data.data(), 0, ggml_nbytes(hidden_in_ref));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS ||
+                ggml_backend_sched_graph_compute(sched_ref.get(), gf_ref) != GGML_STATUS_SUCCESS) {
+            return fail("eval %d: selector compute failed", eval);
+        }
+        ggml_backend_tensor_get(cands, got_cands.data(), 0, ggml_nbytes(cands));
+        ggml_backend_tensor_get(cands_ref, ref_cands.data(), 0, ggml_nbytes(cands_ref));
+        ggml_backend_tensor_get(unary, got_unary.data(), 0, ggml_nbytes(unary));
+        ggml_backend_tensor_get(unary_ref, ref_unary.data(), 0, ggml_nbytes(unary_ref));
+        ggml_backend_tensor_get(final_t, got_final.data(), 0, ggml_nbytes(final_t));
+
+        for (int64_t tok = 0; tok < n_tokens; tok++) {
+            std::vector<std::pair<int32_t, float>> got_pairs, ref_pairs;
+            for (int64_t t = 0; t < top_k; t++) {
+                const size_t pos = (size_t) tok * (size_t) top_k + (size_t) t;
+                got_pairs.emplace_back(got_cands[pos], got_unary[pos]);
+                ref_pairs.emplace_back(ref_cands[pos], ref_unary[pos]);
+                if (std::fabs(got_final[pos] - (got_unary[pos] + 0.25f)) > 1e-5f) {
+                    return fail("eval %d tok %" PRId64 " t %" PRId64 ": final=%f != unary+0.25", eval, tok, t, got_final[pos]);
+                }
+            }
+            std::sort(got_pairs.begin(), got_pairs.end());
+            std::sort(ref_pairs.begin(), ref_pairs.end());
+            for (int64_t t = 0; t < top_k; t++) {
+                if (got_pairs[(size_t) t].first != ref_pairs[(size_t) t].first ||
+                        std::fabs(got_pairs[(size_t) t].second - ref_pairs[(size_t) t].second) > tol) {
+                    return fail("eval %d tok %" PRId64 " rank %" PRId64 ": got=(%d, %f) ref=(%d, %f)",
+                        eval, tok, t, got_pairs[(size_t) t].first, got_pairs[(size_t) t].second,
+                        ref_pairs[(size_t) t].first, ref_pairs[(size_t) t].second);
+                }
+            }
+        }
+    }
+    return TEST_OK;
+}
+
+static void run_meta_tests(
+        std::vector<ggml_backend_dev_t> devs, ggml_backend_t downstream_backend, ggml_backend_t cpu, const char * label) {
+    static meta_split_table split_table;
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devs.data(), devs.size(), meta_test_get_split_state, &split_table);
+    const size_t n_devs = devs.size();
+    const std::vector<int64_t> uneven_splits = make_balanced_splits(37, n_devs), zero_splits = make_zero_splits(n_devs);
+    std::vector<int64_t> small_splits(n_devs, 2);
+    small_splits[0] = 3;
+    small_splits.back() = 29;
+
+    log_maybe("=== Meta backend tests: %s (%s) ===\n\n", label, ggml_backend_dev_name(meta_dev));
+
+    struct topk_case { const char * name; std::vector<int64_t> splits; int64_t ne1, ne2, k; bool special, nan; };
+    for (const topk_case & tc : {
+        topk_case{ "even 1-row",     make_balanced_splits(32, n_devs), 1, 1, 4, true,  false },
+        topk_case{ "uneven 3D",      uneven_splits,                    3, 2, 5, true,  false },
+        topk_case{ "small slice <k", small_splits,                     4, 1, 8, true,  true  },
+        topk_case{ "zero slice",     zero_splits,                      3, 1, 4, false, false },
+    }) {
+        case_begin("test_meta_top_k_axis0 %-8s %s", label, tc.name);
+        case_end(test_meta_top_k_axis0(meta_dev, split_table, cpu, tc.splits, tc.ne1, tc.ne2, tc.k, tc.special, tc.nan));
+    }
+
+    struct gr_case { const char * name; ggml_type type; int64_t d0; std::vector<int64_t> splits; int64_t n_idx, ne2; bool single; };
+    for (const gr_case & gc : {
+        gr_case{ "F32 d0=1 spread",      GGML_TYPE_F32,  1, uneven_splits, 6, 3, false },
+        gr_case{ "F32 d0=8 single",      GGML_TYPE_F32,  8, uneven_splits, 5, 2, true  },
+        gr_case{ "F16 d0=8",             GGML_TYPE_F16,  8, uneven_splits, 5, 2, false },
+        gr_case{ "Q8_0 d0=32",           GGML_TYPE_Q8_0, 32, uneven_splits, 5, 2, false },
+        gr_case{ "I32 d0=4",             GGML_TYPE_I32,  4, uneven_splits, 5, 2, false },
+        gr_case{ "F32 zero slice",       GGML_TYPE_F32,  4, zero_splits,   6, 2, false },
+    }) {
+        case_begin("test_meta_get_rows_axis1 %-8s %s", label, gc.name);
+        case_end(test_meta_get_rows_axis1(meta_dev, split_table, cpu, gc.type, gc.d0, gc.splits, gc.n_idx, gc.ne2, gc.single));
+    }
+
+    const bool meta_is_host = ggml_backend_buft_is_host(ggml_backend_dev_buffer_type(meta_dev));
+    for (bool split_downstream : { false, true }) {
+        if (split_downstream && meta_is_host) {
+            // host Meta buffers look host-accessible to CPU, so cross-split requires non-host devices
+            continue;
+        }
+        for (int64_t n_tokens : { 1, 16 }) {
+            case_begin("test_meta_dflash2_selector %-8s split=%d n_tokens=%" PRId64, label, split_downstream, n_tokens);
+            case_end(test_meta_dflash2_selector_chain(meta_dev, split_table, downstream_backend, cpu, n_devs, n_tokens, split_downstream));
+        }
+    }
+    log_maybe("\n");
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1552,11 +1984,33 @@ int main(int argc, char ** argv) {
 
     ggml_backend_load_all();
 
+    auto finish_tests = [&]() -> int {
+        if (print_log || n_ok + n_skip != n_test) {
+            printf("%d/%d tests passed", n_ok, n_test);
+            if (n_skip > 0) {
+                printf(", %d skipped", n_skip);
+            }
+            printf("\n");
+        }
+        return n_ok + n_skip == n_test ? 0 : 1;
+    };
+
+    // run CPU Meta tests even when no non-CPU backends exist
+    {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu_dev != nullptr) {
+            ggml_backend_ptr cpu_backend(ggml_backend_dev_init(cpu_dev, nullptr));
+            GGML_ASSERT(cpu_backend != nullptr);
+            run_meta_tests({ cpu_dev, cpu_dev }, cpu_backend.get(), cpu_backend.get(), "CPUx2");
+            run_meta_tests({ cpu_dev, cpu_dev, cpu_dev }, cpu_backend.get(), cpu_backend.get(), "CPUx3");
+        }
+    }
+
     std::vector<ggml_backend_ptr> backends;
 
-    // nothing to test with synchronous CPU backend only
+    // nothing else to test with synchronous CPU backend only
     if (!initialize_backends(backends)) {
-        return 0;
+        return finish_tests();
     }
 
     // the tests only borrow the backends, the ownership stays with this vector
@@ -1567,6 +2021,23 @@ int main(int argc, char ** argv) {
 
     ggml_backend_t cpu = backend_ptrs.back();
     const size_t n_non_cpu_backends = backend_ptrs.size() - 1;
+
+    // group homogeneous multi-GPU devices by backend registry for Meta tests
+    std::map<ggml_backend_reg_t, std::vector<size_t>> dev_groups;
+    for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[b_id]);
+        dev_groups[ggml_backend_dev_backend_reg(dev)].push_back(b_id);
+    }
+    for (const auto & entry : dev_groups) {
+        if (entry.second.size() < 2) {
+            continue;
+        }
+        std::vector<ggml_backend_dev_t> group_devs;
+        for (size_t b_id : entry.second) {
+            group_devs.push_back(ggml_backend_get_device(backend_ptrs[b_id]));
+        }
+        run_meta_tests(group_devs, backend_ptrs[entry.second[0]], cpu, ggml_backend_reg_name(entry.first));
+    }
 
     // Test cases for single backends against CPU backend
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
@@ -1686,13 +2157,5 @@ int main(int argc, char ** argv) {
         log_maybe("\n");
     }
 
-    if (print_log || n_ok + n_skip != n_test) {
-        printf("%d/%d tests passed", n_ok, n_test);
-        if (n_skip > 0) {
-            printf(", %d skipped", n_skip);
-        }
-        printf("\n");
-    }
-
-    return n_ok + n_skip == n_test ? 0 : 1;
+    return finish_tests();
 }
