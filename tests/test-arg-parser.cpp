@@ -109,8 +109,40 @@ static void test_config_and_data_dirs() {
 #endif
 }
 
+static void test_moe_expert_used_override_parser() {
+    std::vector<llama_model_expert_used_override> ovs;
+
+    assert(string_parse_moe_expert_used_override("all=3", ovs));
+    assert(ovs.size() == 1);
+    assert(ovs[0].layer == LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL && ovs[0].n_expert_used == 3);
+
+    ovs.clear();
+    assert(string_parse_moe_expert_used_override("2", ovs));
+    assert(ovs.size() == 1);
+    assert(ovs[0].layer == LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL && ovs[0].n_expert_used == 2);
+
+    ovs.clear();
+    assert(string_parse_moe_expert_used_override(" 0=2, 4-6=4, all=1 ", ovs));
+    assert(ovs.size() == 5);
+    assert(ovs[0].layer == 0 && ovs[0].n_expert_used == 2);
+    assert(ovs[1].layer == 4 && ovs[1].n_expert_used == 4);
+    assert(ovs[2].layer == 5 && ovs[2].n_expert_used == 4);
+    assert(ovs[3].layer == 6 && ovs[3].n_expert_used == 4);
+    assert(ovs[4].layer == LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL && ovs[4].n_expert_used == 1);
+
+    ovs.clear();
+    assert(!string_parse_moe_expert_used_override("", ovs));
+    assert(!string_parse_moe_expert_used_override("0=0", ovs));
+    assert(!string_parse_moe_expert_used_override("0=-1", ovs));
+    assert(!string_parse_moe_expert_used_override("3-1=2", ovs));
+    assert(!string_parse_moe_expert_used_override("0=2,", ovs));
+    assert(!string_parse_moe_expert_used_override("0=2=3", ovs));
+    assert(!string_parse_moe_expert_used_override("foo=2", ovs));
+}
+
 static void test(void) {
     test_config_and_data_dirs();
+    test_moe_expert_used_override_parser();
 
     common_params params;
 
@@ -284,6 +316,27 @@ static void test(void) {
     };
 
     std::vector<std::string> argv;
+
+    printf("test-arg-parser: test --moe-expert-used\n\n");
+    {
+        common_params p;
+        std::vector<std::string> argv_moe = {"binary_name", "-m", "model_file.gguf", "--moe-expert-used", "0=2,1-2=1"};
+        assert(common_params_parse((int) argv_moe.size(), list_str_to_char(argv_moe).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.moe_expert_used_overrides.size() == 4); // 0, 1, 2 and the terminator
+        assert(p.moe_expert_used_overrides[0].layer == 0 && p.moe_expert_used_overrides[0].n_expert_used == 2);
+        assert(p.moe_expert_used_overrides[1].layer == 1 && p.moe_expert_used_overrides[1].n_expert_used == 1);
+        assert(p.moe_expert_used_overrides[2].layer == 2 && p.moe_expert_used_overrides[2].n_expert_used == 1);
+        assert(p.moe_expert_used_overrides[3].n_expert_used == 0);
+
+        const auto mparams = common_model_params_to_llama(p);
+        assert(mparams.expert_used_overrides != nullptr);
+        assert(mparams.expert_used_overrides[0].layer == 0 && mparams.expert_used_overrides[0].n_expert_used == 2);
+        assert(mparams.expert_used_overrides[2].layer == 2 && mparams.expert_used_overrides[2].n_expert_used == 1);
+        assert(mparams.expert_used_overrides[3].n_expert_used == 0);
+
+        std::vector<std::string> argv_bad = {"binary_name", "-m", "model_file.gguf", "--moe-expert-used", "0=0"};
+        assert(!common_params_parse((int) argv_bad.size(), list_str_to_char(argv_bad).data(), p, LLAMA_EXAMPLE_COMMON));
+    }
 
     printf("test-arg-parser: test invalid usage\n\n");
 

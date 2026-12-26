@@ -2462,6 +2462,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    // honor per-layer expert_used_count metadata and llama_model_params.expert_used_overrides
+    if (selected_experts_in == nullptr && n_expert == (int64_t) hparams.n_expert &&
+            il >= 0 && (uint32_t) il < hparams.n_layer_all) {
+        const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+        if (n_expert_used_il > 0) {
+            n_expert_used = n_expert_used_il;
+        }
+    }
+
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
@@ -2826,10 +2835,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     assert(n_expert_used > 0);
 
     // order the views before the adds
-    // Use per-layer n_expert_used to bound the graph even during warmup (avoids
-    // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
-    // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    // n_expert_used already reflects the per-layer value when selected_experts_in is not provided
+    // (see the top of this function), so it bounds the graph correctly for heterogeneous models too.
+    // ref: https://github.com/ggml-org/llama.cpp/pull/14753
+    const uint32_t n_expert_used_il = (uint32_t) n_expert_used;
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 

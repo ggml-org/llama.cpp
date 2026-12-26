@@ -15,14 +15,18 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <limits>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -715,6 +719,123 @@ bool string_parse_kv_override(const char * data, std::vector<llama_model_kv_over
         return false;
     }
     overrides.emplace_back(std::move(kvo));
+    return true;
+}
+
+bool string_parse_moe_expert_used_override(const char * data, std::vector<llama_model_expert_used_override> & overrides) {
+    auto trim = [](std::string s) {
+        auto not_space = [](unsigned char c) { return !std::isspace(c); };
+        s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+        s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+        return s;
+    };
+
+    auto parse_u32 = [](const std::string & s, uint32_t & out) {
+        if (s.empty() || s[0] == '-' || s[0] == '+') {
+            return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+        if (errno != 0 || end == s.c_str() || *end != '\0' || v > std::numeric_limits<uint32_t>::max()) {
+            return false;
+        }
+        out = (uint32_t) v;
+        return true;
+    };
+
+    if (data == nullptr) {
+        return false;
+    }
+
+    // drop a terminator left by a previous parse of the same common_params
+    while (!overrides.empty() && overrides.back().n_expert_used == 0) {
+        overrides.pop_back();
+    }
+
+    const std::string input = trim(data);
+    if (input.empty()) {
+        COM_ERR("%s: empty MoE expert_used override\n", __func__);
+        return false;
+    }
+
+    // a bare number applies to all MoE layers
+    if (input.find('=') == std::string::npos) {
+        uint32_t k = 0;
+        if (!parse_u32(input, k) || k == 0) {
+            COM_ERR("%s: invalid MoE expert_used override '%s'\n", __func__, data);
+            return false;
+        }
+        overrides.push_back({LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL, k});
+        return true;
+    }
+
+    size_t start = 0;
+    while (true) {
+        const size_t comma = input.find(',', start);
+        const std::string item = trim(input.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (item.empty()) {
+            COM_ERR("%s: empty entry in MoE expert_used override '%s'\n", __func__, data);
+            return false;
+        }
+
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos || item.find('=', eq + 1) != std::string::npos) {
+            COM_ERR("%s: malformed MoE expert_used override entry '%s'\n", __func__, item.c_str());
+            return false;
+        }
+
+        std::string lhs = trim(item.substr(0, eq));
+        const std::string rhs = trim(item.substr(eq + 1));
+
+        uint32_t k = 0;
+        if (!parse_u32(rhs, k) || k == 0) {
+            COM_ERR("%s: invalid expert count '%s' in '%s'\n", __func__, rhs.c_str(), data);
+            return false;
+        }
+
+        std::transform(lhs.begin(), lhs.end(), lhs.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+
+        if (lhs == "all") {
+            overrides.push_back({LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL, k});
+        } else {
+            const size_t dash = lhs.find('-');
+            if (dash == std::string::npos) {
+                uint32_t layer = 0;
+                if (!parse_u32(lhs, layer) || layer > (uint32_t) std::numeric_limits<int32_t>::max()) {
+                    COM_ERR("%s: invalid layer '%s' in '%s'\n", __func__, lhs.c_str(), data);
+                    return false;
+                }
+                overrides.push_back({(int32_t) layer, k});
+            } else {
+                if (lhs.find('-', dash + 1) != std::string::npos) {
+                    COM_ERR("%s: invalid layer range '%s' in '%s'\n", __func__, lhs.c_str(), data);
+                    return false;
+                }
+                uint32_t first = 0;
+                uint32_t last  = 0;
+                if (!parse_u32(trim(lhs.substr(0, dash)), first) ||
+                        !parse_u32(trim(lhs.substr(dash + 1)), last) ||
+                        first > last || last > 4095) {
+                    COM_ERR("%s: invalid layer range '%s' in '%s'\n", __func__, lhs.c_str(), data);
+                    return false;
+                }
+                for (uint32_t il = first; il <= last; ++il) {
+                    overrides.push_back({(int32_t) il, k});
+                }
+            }
+        }
+
+        if (comma == std::string::npos) {
+            break;
+        }
+        start = comma + 1;
+        if (start == input.size()) {
+            COM_ERR("%s: trailing comma in MoE expert_used override '%s'\n", __func__, data);
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -2237,6 +2358,15 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     } else {
         GGML_ASSERT(params.tensor_buft_overrides.back().pattern == nullptr && "Tensor buffer overrides not terminated with empty pattern");
         mparams.tensor_buft_overrides = params.tensor_buft_overrides.data();
+    }
+
+    if (params.moe_expert_used_overrides.empty()) {
+        mparams.expert_used_overrides = NULL;
+    } else {
+        if (params.moe_expert_used_overrides.back().n_expert_used != 0) {
+            params.moe_expert_used_overrides.push_back({0, 0});
+        }
+        mparams.expert_used_overrides = params.moe_expert_used_overrides.data();
     }
 
     mparams.progress_callback           = params.load_progress_callback;
