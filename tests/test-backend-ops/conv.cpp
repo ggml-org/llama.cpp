@@ -590,9 +590,8 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_pool2d_fractional_padding({256, 3, 2, 2}, 0.0f, 0.5f));
     test_cases.emplace_back(new test_pool2d_fractional_padding({255, 3, 2, 2}, 0.5f, 0.5f));
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {259, 5, 3, 2}, 128, 1, 128, 1, 0, 0));
-    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 10, 3, 1}));
 
-    for (ggml_type type_input : {GGML_TYPE_F32}) {
+    for (ggml_type type_input : {GGML_TYPE_F32, GGML_TYPE_F16}) {
         for (ggml_op_pool pool_type : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
             for (int k0 : {1, 3}) {
                 for (int k1 : {1, 3}) {
@@ -1058,16 +1057,18 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
 void add_perf_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
-    // Gemma 4 E2B vision pooler: 16x16 patches from a 768x768 image, 768 channels.
-    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32,
-            {48, 48, 768, 1}, 3, 3, 3, 3, 0, 0));
+    for (ggml_type type_input : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        // Gemma 4 E2B vision pooler: 16x16 patches from a 768x768 image, 768 channels.
+        test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, type_input,
+                {48, 48, 768, 1}, 3, 3, 3, 3, 0, 0));
 
-    // POOL_2D max over MiniMax-M3 indexer block scores:
-    // sc is [n_ps, n_head=4, n_tokens] and gets ggml_pool_2d(.., MAX, blk=128, 1, blk=128, 1, 0, 0).
-    for (int64_t n_ps : { 8192, 32768 }) {
-        for (int64_t n_tokens : { 1, 512 }) {
-            test_cases.emplace_back(new test_pool2d(
-                GGML_OP_POOL_MAX, GGML_TYPE_F32, {n_ps, 4, n_tokens, 1}, 128, 1, 128, 1, 0, 0));
+        // POOL_2D max over MiniMax-M3 indexer block scores:
+        // sc is [n_ps, n_head=4, n_tokens] and gets ggml_pool_2d(.., MAX, blk=128, 1, blk=128, 1, 0, 0).
+        for (int64_t n_ps : { 8192, 32768 }) {
+            for (int64_t n_tokens : { 1, 512 }) {
+                test_cases.emplace_back(new test_pool2d(
+                    GGML_OP_POOL_MAX, type_input, {n_ps, 4, n_tokens, 1}, 128, 1, 128, 1, 0, 0));
+            }
         }
     }
 
