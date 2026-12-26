@@ -20823,6 +20823,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
 
+                // the shader reads f8 keys as 32-bit words
+                if (k->type == GGML_TYPE_F8_E4M3 && (k->nb[2] % 4 != 0 || k->nb[3] % 4 != 0)) {
+                    return false;
+                }
+
                 // the shader indexes the buffers by element stride, and is dispatched
                 // without allow_misalign
                 for (const ggml_tensor * t : {q, k, w, m, op}) {
