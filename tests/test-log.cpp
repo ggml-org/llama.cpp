@@ -3,7 +3,25 @@
 #include <cstdlib>
 #include <thread>
 
+// a flush on a full queue must not hang (#34794)
+static void test_flush_full_queue() {
+    for (int i = 0; i < 100; i++) {
+        common_log * log = common_log_init();
+        common_log_set_stdo(log, false);
+
+        // the default capacity is 512 entries, one of which stays free
+        for (int j = 0; j < 511; j++) {
+            common_log_add(log, GGML_LOG_LEVEL_INFO, "%d\n", j);
+        }
+
+        common_log_flush(log);
+        common_log_free(log);
+    }
+}
+
 int main() {
+    test_flush_full_queue();
+
     const int n_thread = 8;
 
     std::thread threads[n_thread];
