@@ -5,11 +5,13 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 static size_t align_up(size_t x, size_t align) {
@@ -918,6 +920,110 @@ static bool test_async_copy(ggml_backend_dev_t dev) {
     return true;
 }
 
+static bool test_set_rows_quant_nan(ggml_backend_dev_t dev) {
+    const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    const bool is_cpu  = strcmp(reg_name, "CPU") == 0;
+    const bool is_cuda = strcmp(reg_name, "CUDA") == 0;
+    if (!is_cpu && !is_cuda) {
+        return true;
+    }
+
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return false;
+    }
+
+    constexpr int64_t n_embd = 64;
+    constexpr int64_t n_dst  = 4;
+    constexpr int64_t n_set  = 3;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    for (ggml_type qtype : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_0 }) {
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__i386__) && !defined(_M_IX86)
+        if (is_cpu && qtype == GGML_TYPE_Q8_0) {
+            continue;
+        }
+#endif
+        ggml_init_params params = {};
+        params.mem_size = ggml_tensor_overhead()*16 + ggml_graph_overhead() + 1024;
+        params.no_alloc = true;
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return false;
+        }
+
+        ggml_tensor * dst      = ggml_new_tensor_2d(ctx.get(), qtype, n_embd, n_dst);
+        ggml_tensor * src      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, n_set);
+        ggml_tensor * set_idxs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_set);
+        ggml_tensor * get_idxs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_set);
+
+        ggml_tensor * upd = ggml_set_rows(ctx.get(), dst, src, set_idxs);
+        ggml_tensor * out = ggml_get_rows(ctx.get(), upd, get_idxs);
+        if (!ggml_backend_dev_supports_op(dev, upd) || !ggml_backend_dev_supports_op(dev, out)) {
+            continue;
+        }
+
+        ggml_cgraph * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, out);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        if (!buffer) {
+            return false;
+        }
+
+        std::vector<float> src_data(n_embd * n_set);
+        for (int64_t c = 0; c < n_embd; ++c) {
+            const float finite_v = 0.25f + 0.02f * float(c % 19);
+            src_data[0*n_embd + c] = qnan;
+            src_data[1*n_embd + c] = (c == 0 || c == 63) ? qnan : finite_v;
+            src_data[2*n_embd + c] = finite_v;
+        }
+        const int64_t rows64[n_set] = { 0, 1, 3 };
+        const int32_t rows32[n_set] = { 0, 1, 3 };
+
+        ggml_backend_tensor_memset(dst, 0, 0, ggml_nbytes(dst));
+        ggml_backend_tensor_set(src, src_data.data(), 0, src_data.size() * sizeof(float));
+        ggml_backend_tensor_set(set_idxs, rows64, 0, sizeof(rows64));
+        ggml_backend_tensor_set(get_idxs, rows32, 0, sizeof(rows32));
+
+        if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+
+        const size_t type_size = ggml_type_size(qtype);
+        const size_t row_bytes = ggml_row_size(qtype, n_embd);
+        const int64_t n_blocks = n_embd / ggml_blck_size(qtype);
+        std::vector<uint8_t> raw_dst(ggml_nbytes(dst));
+        std::vector<float> out_data(n_embd * n_set);
+        ggml_backend_tensor_get(upd, raw_dst.data(), 0, raw_dst.size());
+        ggml_backend_tensor_get(out, out_data.data(), 0, out_data.size() * sizeof(float));
+
+        for (int64_t r = 0; r < n_set; ++r) {
+            const bool expect_nan = r < 2;
+            const uint8_t * row_ptr = raw_dst.data() + size_t(rows64[r]) * row_bytes;
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                uint16_t d_bits = 0;
+                memcpy(&d_bits, row_ptr + size_t(b) * type_size, sizeof(d_bits));
+                const float d = ggml_fp16_to_fp32(d_bits);
+                if (expect_nan ? !std::isnan(d) : !std::isfinite(d)) {
+                    fprintf(stderr, "set_rows_quant_nan scale: dev=%s type=%s row=%lld block=%lld d=%g\n",
+                            ggml_backend_dev_name(dev), ggml_type_name(qtype), (long long) r, (long long) b, d);
+                    return false;
+                }
+            }
+            for (int64_t c = 0; c < n_embd; ++c) {
+                const float v = out_data[r*n_embd + c];
+                if (expect_nan ? !std::isnan(v) : !std::isfinite(v)) {
+                    fprintf(stderr, "set_rows_quant_nan dequant: dev=%s type=%s row=%lld col=%lld v=%g\n",
+                            ggml_backend_dev_name(dev), ggml_type_name(qtype), (long long) r, (long long) c, v);
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -930,7 +1036,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft) && test_async_copy(dev);
+        const bool ok = test_buft(buft) && test_async_copy(dev) && test_set_rows_quant_nan(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;
