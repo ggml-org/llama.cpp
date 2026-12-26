@@ -4113,7 +4113,7 @@ void ggml_cpu_init(void) {
             //    setenv("OMP_WAIT_POLICY", "active", 0)
             //}
 
-            if (!getenv("KMP_BLOCKTIME")) {
+            if (!getenv("KMP_BLOCKTIME") && !getenv("OMP_WAIT_POLICY")) {
                 // set the time to wait before sleeping a thread
                 // this is less aggressive than setting the wait policy to active, but should achieve similar results in most cases
 #ifdef _WIN32
