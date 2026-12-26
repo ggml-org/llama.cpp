@@ -354,7 +354,8 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
-    bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+    bool    backend_sampling = true; // offload draft sampling to the backend (default: on)
+    int32_t logits_top_k     = 0;    // retain K draft logits on the backend (0 - copy the full vocabulary)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 

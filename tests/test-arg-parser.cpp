@@ -399,6 +399,21 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        common_params draft_params;
+        assert(draft_params.speculative.draft.logits_top_k == 0);
+
+        argv = {"binary_name", "-m", "model.gguf", "--spec-draft-logits-top-k", "17"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_params, LLAMA_EXAMPLE_SPECULATIVE));
+        assert(draft_params.speculative.draft.logits_top_k == 17);
+    }
+
+    {
+        common_params draft_params;
+        argv = {"binary_name", "-m", "model.gguf", "--spec-draft-logits-top-k", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_params, LLAMA_EXAMPLE_SPECULATIVE));
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
