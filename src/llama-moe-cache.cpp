@@ -1030,7 +1030,18 @@ struct llama_moe_cache::impl {
         // banks and their views
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
+        std::vector<ggml_backend_buffer_ptr> additional_bufs;
         size_t buf_size = 0;
+
+        template <typename F>
+        void for_each_buffer(F && f) const {
+            if (buf) {
+                f(buf.get());
+            }
+            for (const auto & additional_buf : additional_bufs) {
+                f(additional_buf.get());
+            }
+        }
 
         borrowed borrow;
         int64_t  n_fill = 0; // times the borrowed banks were filled
@@ -1044,6 +1055,7 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> banks; // device storage of all slots, one per expert tensor
         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
         std::vector<llama_moe_cache_scales> scale_banks;
+        std::vector<size_t> layer_n_scalar; // per-tensor scales of each layer
         size_t n_scalar = 0; // per-tensor scales of all layers
         size_t host_bytes = 0;
         int32_t n_slots = 0;
@@ -1217,6 +1229,213 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
+    // returns true if one allocation of size bytes fits
+    // sizes <= max_size are packed into shared buffers by ggml_backend_buft_alloc_buffer_n_default and never probed
+    // only Vulkan devices are probed up to max_probe (or assumed to fit when no_alloc is true)
+    // if probed_buf is non-null, a successful probe allocation is kept there for reuse
+    // TODO: replace probe_fits with ggml_backend_buft_get_max_alloc_size needs ggml interface change
+    //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
+    static bool probe_fits(ggml_backend_buffer_type_t buft, size_t size, bool no_alloc, ggml_backend_buffer_ptr * probed_buf = nullptr) {
+        const size_t max_size = ggml_backend_buft_get_max_size(buft);
+        if (size <= max_size) {
+            return true;
+        }
+
+        // LLAMA_MOE_CACHE_PROBE_ALLOC=0 disables probing Vulkan allocation limits above max_size
+        const char * env_probe = getenv("LLAMA_MOE_CACHE_PROBE_ALLOC");
+        const bool enable_probe = env_probe == nullptr || *env_probe == '\0' || atoi(env_probe) != 0;
+
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const bool can_probe = reg != nullptr && enable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
+        if (!can_probe) {
+            return false;
+        }
+
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        const uint64_t gib = (uint64_t) 1 << 30;
+        const size_t max_probe = alignment < 4*gib ? (size_t) std::min<uint64_t>(4*gib - alignment, (uint64_t) SIZE_MAX) : 0;
+        if (size > max_probe) {
+            return false;
+        }
+        if (no_alloc) {
+            return true;
+        }
+
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, size));
+        const bool ok = buf != nullptr;
+        if (ok && probed_buf != nullptr) {
+            *probed_buf = std::move(buf);
+        }
+        LLAMA_LOG_INFO("%s: %s: probe allocation size %.2f MiB %s\n", __func__,
+            ggml_backend_dev_name(dev), size/1024.0/1024.0, ok ? "ok" : "failed");
+        return ok;
+    }
+
+    // padded size of the largest bank tensor for a group with n_slots live slots, matching ggml_backend_buft_alloc_buffer_n_plan
+    static size_t group_max_bank(const group & g, int32_t n_slots, size_t alignment, int32_t n_zero) {
+        size_t res = 0;
+        const size_t total_slots = (size_t) n_slots + n_zero + 1;
+        for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+            res = std::max(res, GGML_PAD(g.ref[ip]->nb[2]*total_slots, alignment));
+            for (int64_t rows : g.scale_rows[ip]) {
+                if (rows > 0) {
+                    res = std::max(res, GGML_PAD((size_t) rows*sizeof(float)*total_slots, alignment));
+                }
+            }
+        }
+        return res;
+    }
+
+    static std::vector<int32_t> compute_part_slots(int32_t n_layers, int32_t g_n_slots, int32_t k, int32_t n_expert_used, int32_t n_zero) {
+        auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/k); };
+        auto slot_bounds  = [&](int32_t n_slots, int32_t l) { return (int32_t) ((int64_t) n_slots*l/n_layers); };
+        const int32_t n_slots = g_n_slots - (k - 1)*(n_zero + 1);
+        std::vector<int32_t> part_slots(k);
+        for (int32_t i = 0; i < k; ++i) {
+            part_slots[i] = slot_bounds(n_slots, layer_bounds(i + 1)) - slot_bounds(n_slots, layer_bounds(i));
+        }
+        // with uneven layer ranges a part can get less slots than the experts of one token and would not be cached:
+        // move the missing slots from the biggest parts, they keep at least n_expert_used since the total is at least k*n_expert_used
+        for (int32_t i = 0; i < k; ++i) {
+            while (part_slots[i] < n_expert_used) {
+                const auto it_max = std::max_element(part_slots.begin(), part_slots.end());
+                GGML_ASSERT(*it_max > n_expert_used);
+                (*it_max)--;
+                part_slots[i]++;
+            }
+        }
+        return part_slots;
+    }
+
+    // splits the groups whose biggest bank does not fit in one allocation of the device into groups of
+    // contiguous layers with slots proportional to the layers of each group, each with its own LRU
+    // the zero and sentinel slots of the extra groups are taken from the cached slots, so the budget is kept
+    // probes the exact padded bank sizes of candidate splits on Vulkan devices
+    static void split_groups(std::vector<group> & groups, std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc) {
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.n_slots < n_expert_used) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = devices[g.id].buft;
+            const size_t alignment = ggml_backend_buft_get_alignment(buft);
+            size_t max_bank_bytes = 0;
+            auto fits = [&](int32_t n_slots) {
+                max_bank_bytes = group_max_bank(g, n_slots, alignment, n_zero);
+                ggml_backend_buffer_ptr probed;
+                const bool ok = probe_fits(buft, max_bank_bytes, no_alloc, &probed);
+                if (probed) {
+                    devices[g.id].additional_bufs.push_back(std::move(probed));
+                }
+                return ok;
+            };
+            if (fits(g.n_slots)) {
+                continue;
+            }
+            const char * dev_name  = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
+            const int32_t n_layers = (int32_t) g.layers.size();
+            const int64_t reserved = (int64_t) n_zero + 1;
+            const int64_t k_budget_max = ((int64_t) g.n_slots + reserved)/((int64_t) n_expert_used + reserved);
+            const int32_t k_max = (int32_t) std::min<int64_t>(n_layers, k_budget_max);
+
+            std::vector<int32_t> part_slots;
+            for (int32_t k = 2; k <= k_max; ++k) {
+                std::vector<int32_t> cand = compute_part_slots(n_layers, g.n_slots, k, n_expert_used, n_zero);
+                if (fits(*std::max_element(cand.begin(), cand.end()))) {
+                    part_slots = std::move(cand);
+                    break;
+                }
+            }
+            if (part_slots.empty()) {
+                if (n_layers < 2 && g.n_slots <= 1) {
+                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation is smaller than one expert slot");
+                }
+                if (k_budget_max < n_layers) {
+                    throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires groups with less slots than the experts of one token");
+                }
+                throw std::runtime_error(std::string(dev_name) + ": MoE cache: the max allocation requires more groups than layers");
+            }
+            const int32_t best_k = (int32_t) part_slots.size();
+            LLAMA_LOG_INFO("%s: %s: splitting %zu layers into %d groups, max bank %.2f MiB\n", __func__,
+                ggml_type_name(g.ref.back()->type), g.layers.size(), best_k, max_bank_bytes/1024.0/1024.0);
+            GGML_ASSERT(g.layer_n_scalar.size() == g.layers.size());
+            auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/best_k); };
+            std::vector<group> parts;
+            for (int32_t i = 0; i < best_k; ++i) {
+                group & p = parts.emplace_back();
+                p.id  = g.id;
+                p.host = g.host;
+                p.ref = g.ref;
+                p.scale_rows = g.scale_rows;
+                const int32_t l0 = layer_bounds(i);
+                const int32_t l1 = layer_bounds(i + 1);
+                p.layers.assign(g.layers.begin() + l0, g.layers.begin() + l1);
+                p.layer_n_scalar.assign(g.layer_n_scalar.begin() + l0, g.layer_n_scalar.begin() + l1);
+                for (size_t s : p.layer_n_scalar) {
+                    p.n_scalar += s;
+                }
+                p.n_slots = part_slots[i];
+                p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
+            }
+            g = std::move(parts[0]);
+            groups.insert(groups.begin() + ig + 1, std::make_move_iterator(parts.begin() + 1), std::make_move_iterator(parts.end()));
+            ig += (size_t) (best_k - 1);
+        }
+    }
+
+    static void reuse_probe_bufs(device & d, bool no_alloc) {
+        if (d.additional_bufs.empty()) {
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+            return;
+        }
+        std::vector<ggml_backend_buffer_ptr> probed = std::move(d.additional_bufs);
+        const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
+        bool has_unalloc = false;
+        for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+            if (t->data != nullptr || t->view_src != nullptr) {
+                continue;
+            }
+            const size_t padded = GGML_PAD(ggml_backend_buft_get_alloc_size(d.buft, t), alignment);
+            const auto it = std::find_if(probed.begin(), probed.end(), [padded](const ggml_backend_buffer_ptr & b) {
+                return ggml_backend_buffer_get_size(b.get()) == padded;
+            });
+            if (it == probed.end()) {
+                has_unalloc = true;
+                continue;
+            }
+            ggml_tallocr talloc = ggml_tallocr_new(it->get());
+            if (talloc.offset != 0) { // unaligned base cannot fit exact size
+                has_unalloc = true;
+                continue;
+            }
+            if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("failed to initialize buffer for MoE cache");
+            }
+            d.additional_bufs.push_back(std::move(*it));
+            probed.erase(it);
+        }
+        if (!probed.empty()) {
+            size_t unused_bytes = 0;
+            for (const auto & buf : probed) {
+                unused_bytes += ggml_backend_buffer_get_size(buf.get());
+            }
+            LLAMA_LOG_WARN("%s: %s: %zu probe buffer(s) (%.2f MiB) were not reused\n", __func__,
+                ggml_backend_dev_name(ggml_backend_buft_get_device(d.buft)), probed.size(), unused_bytes/1024.0/1024.0);
+        }
+        if (has_unalloc) {
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+        } else {
+            for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+                if (t->view_src != nullptr && t->buffer == nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("failed to initialize view for MoE cache");
+                }
+            }
+            d.buf = std::move(d.additional_bufs.back());
+            d.additional_bufs.pop_back();
+        }
+    }
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
@@ -1310,6 +1529,7 @@ struct llama_moe_cache::impl {
             layers[il].phys_il = (int32_t) il;
             owners.push_back({ (int32_t) il, id, experts, scales });
             it->layers.push_back(il);
+            it->layer_n_scalar.push_back(n_scalar);
             it->n_scalar += n_scalar;
             it->host = it->host && std::all_of(experts.begin(), experts.end(), [](const ggml_tensor * t) { return ggml_backend_buffer_is_host(t->buffer); });
             for (size_t ip = 0; ip < experts.size(); ++ip) {
@@ -1382,18 +1602,6 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
-        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
-            if (trace == nullptr) {
-                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
-            }
-            write_trace_header(split_sum);
-        }
-        // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
-        // and the trace needs the selected experts on the host
-        // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
-        const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1411,8 +1619,33 @@ struct llama_moe_cache::impl {
                 }
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
                 g.n_slots = 0;
+            }
+        }
+        if (std::all_of(groups.begin(), groups.end(), [](const group & g) { return g.n_slots == 0; })) {
+            throw std::runtime_error("MoE cache is too small to hold the experts of one token");
+        }
+        // banks bigger than a single allocation of the device can not be allocated (4 GiB on RADV)
+        split_groups(groups, devices, n_expert_used, n_zero, no_alloc);
+
+        // the trace records the groups after the split
+        if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
+            trace = fopen(path, "wb");
+            if (trace == nullptr) {
+                throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
+            }
+            write_trace_header(split_sum);
+        }
+        // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
+        // and the trace needs the selected experts on the host
+        // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
+        const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
+        bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        for (group & g : groups) {
+            if (g.n_slots == 0) {
                 continue;
             }
+            GGML_ASSERT(g.n_slots >= n_expert_used);
+            const int32_t n_expert = g.ref[0]->ne[2];
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -1514,10 +1747,13 @@ struct llama_moe_cache::impl {
             if (!d.ctx) {
                 continue;
             }
-            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+            reuse_probe_bufs(d, no_alloc);
             if (!no_alloc) {
-                ggml_backend_buffer_clear(d.buf.get(), 0);
-                d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+                d.buf_size = 0;
+                d.for_each_buffer([&](ggml_backend_buffer_t buf) {
+                    ggml_backend_buffer_clear(buf, 0);
+                    d.buf_size += ggml_backend_buffer_get_size(buf);
+                });
             }
         }
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
@@ -1646,9 +1882,7 @@ struct llama_moe_cache::impl {
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
-            if (d.buf) {
-                ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            }
+            d.for_each_buffer([](ggml_backend_buffer_t buf) { ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS); });
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
