@@ -3387,6 +3387,43 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
     }
 }
 
+// file type label for a majority tensor type, mirroring the loader guess
+static llama_ftype llama_ftype_from_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32: return LLAMA_FTYPE_ALL_F32;
+        case GGML_TYPE_F16: return LLAMA_FTYPE_MOSTLY_F16;
+        case GGML_TYPE_BF16: return LLAMA_FTYPE_MOSTLY_BF16;
+        case GGML_TYPE_Q4_0: return LLAMA_FTYPE_MOSTLY_Q4_0;
+        case GGML_TYPE_Q4_1: return LLAMA_FTYPE_MOSTLY_Q4_1;
+        case GGML_TYPE_Q5_0: return LLAMA_FTYPE_MOSTLY_Q5_0;
+        case GGML_TYPE_Q5_1: return LLAMA_FTYPE_MOSTLY_Q5_1;
+        case GGML_TYPE_Q8_0: return LLAMA_FTYPE_MOSTLY_Q8_0;
+        case GGML_TYPE_Q2_K: return LLAMA_FTYPE_MOSTLY_Q2_K;
+        case GGML_TYPE_Q3_K: return LLAMA_FTYPE_MOSTLY_Q3_K_M;
+        case GGML_TYPE_Q4_K: return LLAMA_FTYPE_MOSTLY_Q4_K_M;
+        case GGML_TYPE_Q5_K: return LLAMA_FTYPE_MOSTLY_Q5_K_M;
+        case GGML_TYPE_Q6_K: return LLAMA_FTYPE_MOSTLY_Q6_K;
+        case GGML_TYPE_TQ1_0: return LLAMA_FTYPE_MOSTLY_TQ1_0;
+        case GGML_TYPE_TQ2_0: return LLAMA_FTYPE_MOSTLY_TQ2_0;
+        case GGML_TYPE_PTQ1_0: return LLAMA_FTYPE_MOSTLY_PTQ1_0;
+        case GGML_TYPE_IQ2_XXS: return LLAMA_FTYPE_MOSTLY_IQ2_XXS;
+        case GGML_TYPE_IQ2_XS: return LLAMA_FTYPE_MOSTLY_IQ2_XS;
+        case GGML_TYPE_IQ2_S: return LLAMA_FTYPE_MOSTLY_IQ2_S;
+        case GGML_TYPE_IQ3_XXS: return LLAMA_FTYPE_MOSTLY_IQ3_XXS;
+        case GGML_TYPE_IQ1_S: return LLAMA_FTYPE_MOSTLY_IQ1_S;
+        case GGML_TYPE_IQ1_M: return LLAMA_FTYPE_MOSTLY_IQ1_M;
+        case GGML_TYPE_IQ4_NL: return LLAMA_FTYPE_MOSTLY_IQ4_NL;
+        case GGML_TYPE_IQ4_XS: return LLAMA_FTYPE_MOSTLY_IQ4_XS;
+        case GGML_TYPE_IQ3_S: return LLAMA_FTYPE_MOSTLY_IQ3_S;
+        case GGML_TYPE_MXFP4: return LLAMA_FTYPE_MOSTLY_MXFP4_MOE;
+        case GGML_TYPE_NVFP4: return LLAMA_FTYPE_MOSTLY_NVFP4;
+        case GGML_TYPE_Q1_0: return LLAMA_FTYPE_MOSTLY_Q1_0;
+        case GGML_TYPE_Q2_0: return LLAMA_FTYPE_MOSTLY_Q2_0;
+        case GGML_TYPE_F8_E4M3: return LLAMA_FTYPE_MOSTLY_F8_E4M3;
+        default: return LLAMA_FTYPE_ALL_F32;
+    }
+}
+
 static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<tensor_metadata> & metadata) {
     for (auto & tm : metadata) {
         tm.category = tensor_get_category(tm.name);
@@ -3753,6 +3790,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     metadata[i].target_type = it->second;
                     metadata[i].requires_imatrix = tensor_requires_imatrix(name.c_str(), metadata[i].target_type, ftype);
                 }
+            }
+            // the requested ftype is only a placeholder in target mode, label the majority chosen type
+            std::array<size_t, GGML_TYPE_COUNT> n_type = {};
+            ggml_type type_max = GGML_TYPE_COUNT;
+            for (const auto & tm : metadata) {
+                if (!tm.allows_quantization) { continue; }
+                if (++n_type[tm.target_type] > (type_max == GGML_TYPE_COUNT ? 0 : n_type[type_max])) {
+                    type_max = tm.target_type;
+                }
+            }
+            if (type_max != GGML_TYPE_COUNT) {
+                ftype = llama_ftype_from_type(type_max);
+                gguf_set_val_u32(ctx_outs[0].get(), ml.llm_kv(LLM_KV_GENERAL_FILE_TYPE).c_str(), ftype);
             }
         } else {
             throw std::runtime_error(format("--target-bpw/--target-size require an imatrix but none was provided\n"));
