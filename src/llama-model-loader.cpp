@@ -1212,6 +1212,9 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 
         LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
                 __func__, name.c_str(), ggml_nbytes(t)/1024/1024);
+    } else {
+        // an allocation-free load has no weight to record, the bytes are still left in the file
+        pending += ggml_nbytes(t);
     }
 
     return true;

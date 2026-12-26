@@ -1482,6 +1482,8 @@ struct llama_model::impl {
 
     size_t n_bytes = 0;
 
+    size_t n_bytes_lazy_read = 0;
+
     std::string desc_str;
 
     llama_ftype ftype = LLAMA_FTYPE_ALL_F32;
@@ -2203,6 +2205,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // every lazy decision is known once all tensors are laid out
+    pimpl->n_bytes_lazy_read = ml.lazy.n_bytes();
+
     if (ml.no_alloc) {
         return true;
     }
@@ -2654,6 +2659,10 @@ llama_ftype llama_model::ftype() const {
 
 size_t llama_model::size() const {
     return pimpl->n_bytes;
+}
+
+size_t llama_model::n_bytes_lazy_read() const {
+    return pimpl->n_bytes_lazy_read;
 }
 
 size_t llama_model::n_tensors() const {
@@ -3758,6 +3767,10 @@ llama_ftype llama_model_ftype(const llama_model * model) {
 
 uint64_t llama_model_size(const llama_model * model) {
     return model->size();
+}
+
+uint64_t llama_model_n_bytes_lazy_read(const llama_model * model) {
+    return model->n_bytes_lazy_read();
 }
 
 const char * llama_model_chat_template(const llama_model * model, const char * name) {
