@@ -232,6 +232,8 @@ extern "C" {
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
     // Set the number of threads for the backend
     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
+    // Wrap host memory of the caller in a buffer the device uses in place, without copies ("ggml_backend_dev_mapped_buffer_from_ptr"; NULL if not possible)
+    typedef ggml_backend_buffer_t        (*ggml_backend_dev_mapped_buffer_from_ptr_t)(ggml_backend_dev_t device, void * ptr, size_t size);
     // Get additional buffer types provided by the device (returns a NULL-terminated array)
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Preprocess a graph before scheduling, e.g. to prefetch supports_op results for all nodes so that later calls are cheap
