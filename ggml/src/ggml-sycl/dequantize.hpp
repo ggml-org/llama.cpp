@@ -18,20 +18,23 @@
 #include "convert.hpp"
 #include "quants.hpp"
 
-typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, dfloat2 & v);
-typedef void (*dequantize_kernel_t_reorder)(const void *d, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v);
+template <bool use_fp16>
+using dequantize_kernel_t = void (*)(const void * vx, const int64_t ib, const int iqs, dfloat2_t<use_fp16> & v);
+template <bool use_fp16>
+using dequantize_kernel_t_reorder = void (*)(const void * d, const int64_t ib, const void * qs,
+                                                  const int iqs, dfloat2_t<use_fp16> & v);
 typedef void (*dequantize_kernel_f32_t)(const void * vx, const int64_t ib, const int iqs, float & v0, float & v1);
 
 #if QK_K == 256
 static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t & d, uint8_t & m);
 #endif
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q2_0(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     const block_q2_0 * x = (const block_q2_0 *) vx;
 
-    const dfloat d = x[ib].d;
+    const dfloat_t<use_fp16> d = x[ib].d;
 
     const int byte_idx = iqs / 4;
     const int shift = (iqs % 4) * 2;
@@ -40,65 +43,62 @@ static __dpct_inline__ void dequantize_q2_0(const void *vx, const int64_t ib,
     v.x() = (vui >> shift) & 3;
     v.y() = (vui >> (shift + 2)) & 3;
 
-#ifdef GGML_SYCL_F16
-    v.s0() = ((dfloat)v.s0() - 1.0f) * d;
-    v.s1() = ((dfloat)v.s1() - 1.0f) * d;
-#else
-    v.x() = ((dfloat)v.x() - 1.0f) * d;
-    v.y() = ((dfloat)v.y() - 1.0f) * d;
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() = (sycl::half(v.s0()) - 1.0f) * d;
+        v.s1() = (sycl::half(v.s1()) - 1.0f) * d;
+    } else {
+        v.x() = (v.x() - 1.0f) * d;
+        v.y() = (v.y() - 1.0f) * d;
+    }
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q4_0(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     const block_q4_0 * x = (const block_q4_0 *) vx;
 
-    const dfloat d = x[ib].d;
+    const dfloat_t<use_fp16> d = x[ib].d;
 
     const int vui = x[ib].qs[iqs];
 
     v.x() = vui & 0xF;
     v.y() = vui >> 4;
 
-#ifdef GGML_SYCL_F16
-    // v = v - {8.0f, 8.0f};
-    // v = v * {d, d};
-    v.s0() = (v.s0() - 8.0f) * d;
-    v.s1() = (v.s1() - 8.0f) * d;
-
-#else
-    v.x() = (v.x() - 8.0f) * d;
-    v.y() = (v.y() - 8.0f) * d;
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() = (v.s0() - 8.0f) * d;
+        v.s1() = (v.s1() - 8.0f) * d;
+    } else {
+        v.x() = (v.x() - 8.0f) * d;
+        v.y() = (v.y() - 8.0f) * d;
+    }
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q4_0_reorder(const void *d_ptr, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     // const block_q4_0 * x = (const block_q4_0 *) vx;
 
-    const dfloat d = (const dfloat)*((const sycl::half*)d_ptr+ib);
+    const dfloat_t<use_fp16> d = (const dfloat_t<use_fp16>)*((const sycl::half*)d_ptr+ib);
 
     const int vui = *((const uint8_t *)qs+iqs);
 
     v.x() = vui & 0xF;
     v.y() = vui >> 4;
 
-#ifdef GGML_SYCL_F16
-    // v = v - {8.0f, 8.0f};
-    // v = v * {d, d};
-    v.s0() = (v.s0() - 8.0f) * d;
-    v.s1() = (v.s1() - 8.0f) * d;
-
-#else
-    v.x() = (v.x() - 8.0f) * d;
-    v.y() = (v.y() - 8.0f) * d;
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() = (v.s0() - 8.0f) * d;
+        v.s1() = (v.s1() - 8.0f) * d;
+    } else {
+        v.x() = (v.x() - 8.0f) * d;
+        v.y() = (v.y() - 8.0f) * d;
+    }
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q1_0_reorder(const void *d_ptr, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     // Q1_0 reorder layout: scale values followed by quantized bits
-    const dfloat d = (const dfloat)*((const sycl::half*)d_ptr+ib);
+    const dfloat_t<use_fp16> d = (const dfloat_t<use_fp16>)*((const sycl::half*)d_ptr+ib);
 
     const int bit_index_0 = iqs + 0;
     const int bit_index_1 = iqs + 1;
@@ -110,10 +110,11 @@ static __dpct_inline__ void dequantize_q1_0_reorder(const void *d_ptr, const int
     v.y() = (2 * bit_1 - 1) * d;
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q1_0(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     const block_q1_0 * x = (const block_q1_0 *) vx;
-    const dfloat d = x[ib].d;
+    const dfloat_t<use_fp16> d = x[ib].d;
 
     const int bit_index_0 = iqs + 0;
     const int bit_index_1 = iqs + 1;
@@ -125,39 +126,38 @@ static __dpct_inline__ void dequantize_q1_0(const void *vx, const int64_t ib,
     v.y() = (2 * bit_1 - 1) * d;
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q4_1(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     const block_q4_1 * x = (const block_q4_1 *) vx;
 
-    const dfloat d = x[ib].dm[0];
-    const dfloat m = x[ib].dm[1];
+    const dfloat_t<use_fp16> d = x[ib].dm[0];
+    const dfloat_t<use_fp16> m = x[ib].dm[1];
 
     const int vui = x[ib].qs[iqs];
 
     v.x() = vui & 0xF;
     v.y() = vui >> 4;
 
-#ifdef GGML_SYCL_F16
-    // v = v * {d, d};
-    // v = v + {m, m};
-    v.s0() = sycl::fma(v.s0(), d, m);
-    v.s1() = sycl::fma(v.s1(), d, m);
-
-#else
-    v.x() = sycl::fma(v.x(), d, m);
-    v.y() = sycl::fma(v.y(), d, m);
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() = sycl::fma(v.s0(), d, m);
+        v.s1() = sycl::fma(v.s1(), d, m);
+    } else {
+        v.x() = sycl::fma(v.x(), d, m);
+        v.y() = sycl::fma(v.y(), d, m);
+    }
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q4_K(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_q4_K * x = (const block_q4_K *) vx;
     const sycl::half2 dm = x[ib].dm;
     const float dall = dm[0];
     const float dmin = dm[1];
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int il = idx / 64;
         const int in = idx % 64;
         const int is = 2 * il + (in >= 32 ? 1 : 0);
@@ -170,7 +170,7 @@ static __dpct_inline__ void dequantize_q4_K(const void *vx, const int64_t ib,
 
         const uint8_t q = x[ib].qs[qsi];
         const uint8_t qv = (in >= 32) ? (q >> 4) : (q & 0xF);
-        return sycl::fma((dfloat) qv, (dfloat) (dall * sc), (dfloat) (-dmin * m));
+        return sycl::fma((dfloat_t<use_fp16>) qv, (dfloat_t<use_fp16>) (dall * sc), (dfloat_t<use_fp16>) (-dmin * m));
     };
 
     v.x() = dequantize_one(iqs + 0);
@@ -213,14 +213,15 @@ static __dpct_inline__ void dequantize_q4_K_f32(const void *vx, const int64_t ib
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q2_K(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_q2_K * x = (const block_q2_K *) vx;
     const float dall = x[ib].dm[0];
     const float dmin = x[ib].dm[1];
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int n = idx / 128;
         const int r = idx % 128;
         const int g = r / 32;
@@ -232,7 +233,7 @@ static __dpct_inline__ void dequantize_q2_K(const void *vx, const int64_t ib,
         const float d = dall * (sc & 0xF);
         const float m = dmin * (sc >> 4);
 
-        return (dfloat) d * (dfloat) ((q >> (2 * g)) & 3) - (dfloat) m;
+        return (dfloat_t<use_fp16>) d * (dfloat_t<use_fp16>) ((q >> (2 * g)) & 3) - (dfloat_t<use_fp16>) m;
     };
 
     v.x() = dequantize_one(iqs + 0);
@@ -271,13 +272,14 @@ static __dpct_inline__ void dequantize_q2_K_f32(const void *vx, const int64_t ib
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q3_K(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_q3_K * x = (const block_q3_K *) vx;
     const float d_all = x[ib].d;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int n = idx / 128;
         const int r = idx % 128;
         const int j = r / 32;
@@ -298,7 +300,7 @@ static __dpct_inline__ void dequantize_q3_K(const void *vx, const int64_t ib,
         const uint8_t h = x[ib].hmask[l];
         const int8_t qv = ((q >> shift) & 3) - ((h & m) ? 0 : 4);
 
-        return (dfloat) (dl * qv);
+        return (dfloat_t<use_fp16>) (dl * qv);
     };
 
     v.x() = dequantize_one(iqs + 0);
@@ -308,14 +310,15 @@ static __dpct_inline__ void dequantize_q3_K(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q5_K(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_q5_K * x = (const block_q5_K *) vx;
     const float dall = x[ib].dm[0];
     const float dmin = x[ib].dm[1];
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int il = idx / 64;
         const int in = idx % 64;
         const int is = 2 * il + (in >= 32 ? 1 : 0);
@@ -334,7 +337,7 @@ static __dpct_inline__ void dequantize_q5_K(const void *vx, const int64_t ib,
         const float mn = dmin * m;
         const uint8_t hm = 1 << (2 * il + (in >= 32 ? 1 : 0));
 
-        return sycl::fma((dfloat) (qv + ((h & hm) ? 16 : 0)), (dfloat) d, (dfloat) (-mn));
+        return sycl::fma((dfloat_t<use_fp16>) (qv + ((h & hm) ? 16 : 0)), (dfloat_t<use_fp16>) d, (dfloat_t<use_fp16>) (-mn));
     };
 
     v.x() = dequantize_one(iqs + 0);
@@ -380,13 +383,14 @@ static __dpct_inline__ void dequantize_q5_K_f32(const void *vx, const int64_t ib
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q6_K(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_q6_K * x = (const block_q6_K *) vx;
     const float d = x[ib].d;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ip = idx / 128;
         const int in = idx % 128;
         const int il = in & 31;
@@ -414,7 +418,7 @@ static __dpct_inline__ void dequantize_q6_K(const void *vx, const int64_t ib,
             scale = sc[6];
         }
 
-        return (dfloat) (d * scale * ((int8_t) qv - 32));
+        return (dfloat_t<use_fp16>) (d * scale * ((int8_t) qv - 32));
     };
 
     v.x() = dequantize_one(iqs + 0);
@@ -424,8 +428,9 @@ static __dpct_inline__ void dequantize_q6_K(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_mxfp4(const void *vx, const int64_t ib,
-                                             const int iqs, dfloat2 &v) {
+                                             const int iqs, dfloat2_t<use_fp16> &v) {
     const block_mxfp4 * x = (const block_mxfp4 *) vx;
     const float d = ggml_sycl_e8m0_to_fp32(x[ib].e);
     const uint8_t q = x[ib].qs[iqs];
@@ -434,11 +439,12 @@ static __dpct_inline__ void dequantize_mxfp4(const void *vx, const int64_t ib,
     v.y() = d * kvalues_mxfp4[q >> 4] * 0.5f;
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_nvfp4(const void *vx, const int64_t ib,
-                                             const int iqs, dfloat2 &v) {
+                                             const int iqs, dfloat2_t<use_fp16> &v) {
     const block_nvfp4 & xb = ((const block_nvfp4 *) vx)[ib];
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int sub = idx / QK_NVFP4_SUB;
         const int j = idx % QK_NVFP4_SUB;
         const int jh = j % (QK_NVFP4_SUB / 2);
@@ -454,12 +460,13 @@ static __dpct_inline__ void dequantize_nvfp4(const void *vx, const int64_t ib,
     v.y() = dequantize_one(iqs + 1);
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq2_xxs(const void *vx, const int64_t ib,
-                                               const int iqs, dfloat2 &v) {
+                                               const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq2_xxs * x = (const block_iq2_xxs *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int il = r / 8;
@@ -482,12 +489,13 @@ static __dpct_inline__ void dequantize_iq2_xxs(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq2_xs(const void *vx, const int64_t ib,
-                                              const int iqs, dfloat2 &v) {
+                                              const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq2_xs * x = (const block_iq2_xs *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int il = r / 8;
@@ -508,12 +516,13 @@ static __dpct_inline__ void dequantize_iq2_xs(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq2_s(const void *vx, const int64_t ib,
-                                             const int iqs, dfloat2 &v) {
+                                             const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq2_s * x = (const block_iq2_s *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int il = r / 8;
@@ -534,12 +543,13 @@ static __dpct_inline__ void dequantize_iq2_s(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq3_xxs(const void *vx, const int64_t ib,
-                                               const int iqs, dfloat2 &v) {
+                                               const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq3_xxs * x = (const block_iq3_xxs *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int il = r / 8;
@@ -566,12 +576,13 @@ static __dpct_inline__ void dequantize_iq3_xxs(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq3_s(const void *vx, const int64_t ib,
-                                             const int iqs, dfloat2 &v) {
+                                             const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq3_s * x = (const block_iq3_s *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int il = r / 8;
@@ -598,12 +609,13 @@ static __dpct_inline__ void dequantize_iq3_s(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq1_s(const void *vx, const int64_t ib,
-                                             const int iqs, dfloat2 &v) {
+                                             const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq1_s * x = (const block_iq1_s *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int il = r / 8;
@@ -625,12 +637,13 @@ static __dpct_inline__ void dequantize_iq1_s(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq1_m(const void *vx, const int64_t ib,
-                                             const int iqs, dfloat2 &v) {
+                                             const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq1_m * x = (const block_iq1_m *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int il = r / 8;
@@ -660,12 +673,13 @@ static __dpct_inline__ void dequantize_iq1_m(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq4_nl(const void *vx, const int64_t ib,
-                                              const int iqs, dfloat2 &v) {
+                                              const int iqs, dfloat2_t<use_fp16> &v) {
     const block_iq4_nl * x = (const block_iq4_nl *) vx;
     const float d = (float) x[ib].d;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         if (idx < 16) {
             return d * kvalues_iq4nl[x[ib].qs[idx] & 0xF];
         }
@@ -676,8 +690,9 @@ static __dpct_inline__ void dequantize_iq4_nl(const void *vx, const int64_t ib,
     v.y() = dequantize_one(iqs + 1);
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq4_nl_reorder(const void * d_ptr, const int64_t ib, const void * qs,
-                                                      const int iqs, dfloat2 & v) {
+                                                      const int iqs, dfloat2_t<use_fp16> &v) {
     const float   d = (float) ((const sycl::half *) d_ptr)[ib];
     const uint8_t q = ((const uint8_t *) qs)[iqs];
 
@@ -685,12 +700,13 @@ static __dpct_inline__ void dequantize_iq4_nl_reorder(const void * d_ptr, const 
     v.y() = d * kvalues_iq4nl[q >> 4];
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_iq4_xs(const void *vx, const int64_t ib,
-                                              const int iqs, dfloat2 &v) {
+                                              const int iqs, dfloat2_t<use_fp16> &v) {
 #if QK_K == 256
     const block_iq4_xs * x = (const block_iq4_xs *) vx;
 
-    auto dequantize_one = [&](const int idx) -> dfloat {
+    auto dequantize_one = [&](const int idx) -> dfloat_t<use_fp16> {
         const int ib8 = idx / 32;
         const int r = idx % 32;
         const int byte_idx = (r < 16) ? r : (r - 16);
@@ -709,11 +725,12 @@ static __dpct_inline__ void dequantize_iq4_xs(const void *vx, const int64_t ib,
 #endif
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q5_0(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     const block_q5_0 * x = (const block_q5_0 *) vx;
 
-    const dfloat d = x[ib].d;
+    const dfloat_t<use_fp16> d = x[ib].d;
 
     uint32_t qh;
     memcpy(&qh, x[ib].qh, sizeof(qh));
@@ -724,24 +741,22 @@ static __dpct_inline__ void dequantize_q5_0(const void *vx, const int64_t ib,
     v.x() = ((x[ib].qs[iqs] & 0xf) | xh_0);
     v.y() = ((x[ib].qs[iqs] >> 4) | xh_1);
 
-#ifdef GGML_SYCL_F16
-    // v = v - {16.0f, 16.0f};
-    // v = v * {d, d};
-    v.s0() = (v.s0() - 16.0f) * d;
-    v.s1() = (v.s1() - 16.0f) * d;
-
-#else
-    v.x() = (v.x() - 16.0f) * d;
-    v.y() = (v.y() - 16.0f) * d;
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() = (v.s0() - 16.0f) * d;
+        v.s1() = (v.s1() - 16.0f) * d;
+    } else {
+        v.x() = (v.x() - 16.0f) * d;
+        v.y() = (v.y() - 16.0f) * d;
+    }
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q5_1(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     const block_q5_1 * x = (const block_q5_1 *) vx;
 
-    const dfloat d = x[ib].dm[0];
-    const dfloat m = x[ib].dm[1];
+    const dfloat_t<use_fp16> d = x[ib].dm[0];
+    const dfloat_t<use_fp16> m = x[ib].dm[1];
 
     uint32_t qh;
     memcpy(&qh, x[ib].qh, sizeof(qh));
@@ -752,50 +767,49 @@ static __dpct_inline__ void dequantize_q5_1(const void *vx, const int64_t ib,
     v.x() = ((x[ib].qs[iqs] & 0xf) | xh_0);
     v.y() = ((x[ib].qs[iqs] >> 4) | xh_1);
 
-#ifdef GGML_SYCL_F16
-    // v = v * {d, d};
-    // v = v + {m, m};
-    v.s0() = sycl::fma(v.s0(), d, m);
-    v.s1() = sycl::fma(v.s1(), d, m);
-#else
-    v.x() = sycl::fma(v.x(), d, m);
-    v.y() = sycl::fma(v.y(), d, m);
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() = sycl::fma(v.s0(), d, m);
+        v.s1() = sycl::fma(v.s1(), d, m);
+    } else {
+        v.x() = sycl::fma(v.x(), d, m);
+        v.y() = sycl::fma(v.y(), d, m);
+    }
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q8_0_reorder(const void *d_ptr, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v) {
-    const dfloat d = (const dfloat)*((const sycl::half*)d_ptr + ib);
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
+    const dfloat_t<use_fp16> d = (const dfloat_t<use_fp16>)*((const sycl::half*)d_ptr + ib);
 
     v.x() = ((const int8_t *)qs)[iqs + 0];
     v.y() = ((const int8_t *)qs)[iqs + 1];
 
-#ifdef GGML_SYCL_F16
-    v.s0() *= d;
-    v.s1() *= d;
-#else
-    v.x() *= d;
-    v.y() *= d;
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() *= d;
+        v.s1() *= d;
+    } else {
+        v.x() *= d;
+        v.y() *= d;
+    }
 }
 
+template <bool use_fp16 = false>
 static __dpct_inline__ void dequantize_q8_0(const void *vx, const int64_t ib,
-                                            const int iqs, dfloat2 &v) {
+                                            const int iqs, dfloat2_t<use_fp16> &v) {
     const block_q8_0 * x = (const block_q8_0 *) vx;
 
-    const dfloat d = x[ib].d;
+    const dfloat_t<use_fp16> d = x[ib].d;
 
     v.x() = x[ib].qs[iqs + 0];
     v.y() = x[ib].qs[iqs + 1];
 
-#ifdef GGML_SYCL_F16
-    // v = v * {d, d};
-    v.s0() *= d;
-    v.s1() *= d;
-#else
-    v.x() *= d;
-    v.y() *= d;
-#endif // GGML_SYCL_F16
+    if constexpr (use_fp16) {
+        v.s0() *= d;
+        v.s1() *= d;
+    } else {
+        v.x() *= d;
+        v.y() *= d;
+    }
 }
 
 template<typename dst_t>
@@ -864,7 +878,7 @@ static void dequantize_block_q8_0_reorder(const void * __restrict__ vx, dst_t * 
                                   const sycl::nd_item<3> &item_ct1) {
     // two values per thread, like dequantize_block<dequantize_q8_0>; the reorder layout keeps all qs contiguous
     // grid-stride loop because the launcher may shrink the work-group to keep the global range below INT_MAX
-    // float math, not dequantize_q8_0_reorder: that helper computes in half with GGML_SYCL_F16, which changes f32 output
+    // Keep this path in float to preserve its f32 output.
     const int8_t *     qs     = (const int8_t *) vx;
     const sycl::half * d_ptr  = (const sycl::half *) ((const uint8_t *) vx + k);
     const int64_t      stride = 2 * item_ct1.get_local_range(2) * item_ct1.get_group_range(2);

@@ -18,7 +18,7 @@
 #include <algorithm>
 #include <limits>
 
-template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template<bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dequantize_kernel, typename dst_t>
 static void k_get_rows(
             const void * src0, const int32_t * src1, dst_t * dst,
             int64_t ne00, /*int64_t ne01, int64_t ne02, int64_t ne03,*/
@@ -55,7 +55,7 @@ static void k_get_rows(
     const int y_offset = qr == 1 ? 1 : qk/2;
 
     // dequantize
-    dfloat2 v;
+    dfloat2_t<use_fp16> v;
     dequantize_kernel(src0_row, ib, iqs, v);
 
     dst_row[iybs + iqs + 0] = v.x();
@@ -140,7 +140,7 @@ static void k_get_rows_float(
 }
 
 // src0 is in reorder layout: all qs of the tensor, then all d
-template<int qk, int qr, dequantize_kernel_t_reorder dequantize_kernel, typename dst_t>
+template<bool use_fp16, int qk, int qr, dequantize_kernel_t_reorder<use_fp16> dequantize_kernel, typename dst_t>
 static void k_get_rows_reorder(
             const void * src0_qs, const void * src0_d, const int32_t * src1, dst_t * dst,
             int64_t ne00, int64_t ne12,
@@ -173,7 +173,7 @@ static void k_get_rows_reorder(
     const int iybs = i00 - i00%qk;
     const int y_offset = qr == 1 ? 1 : qk/2;
 
-    dfloat2 v;
+    dfloat2_t<use_fp16> v;
     dequantize_kernel(src0_d, ib, src0_qs, ib*(qk/qr) + iqs, v);
 
     dst_row[iybs + iqs + 0] = v.x();
@@ -191,7 +191,7 @@ static void get_rows_launch_chunked(int64_t ne1112, int64_t ne10, int64_t block_
     }
 }
 
-template <int qk, int qr, dequantize_kernel_t dq>
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dq>
 static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *src0, const ggml_tensor *src1,
                           ggml_tensor *dst, const void *src0_dd,
                           const int32_t *src1_dd, float *dst_dd,
@@ -218,7 +218,7 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *sr
     get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
         stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                              [=](sycl::nd_item<3> item_ct1) {
-                                 k_get_rows<qk, qr, dq>(
+                                 k_get_rows<use_fp16, qk, qr, dq>(
                                      src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2,
                                      s3, nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1);
                              });
@@ -228,7 +228,7 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor *sr
     GGML_UNUSED(ctx);
 }
 
-template <int qk, int qr, dequantize_kernel_t_reorder dq>
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t_reorder<use_fp16> dq>
 static void get_rows_sycl_reorder(const ggml_tensor *src0, const ggml_tensor *src1,
                                   ggml_tensor *dst, const void *src0_dd,
                                   const int32_t *src1_dd, float *dst_dd,
@@ -256,7 +256,7 @@ static void get_rows_sycl_reorder(const ggml_tensor *src0, const ggml_tensor *sr
     get_rows_launch_chunked(ne11 * ne12, ne10, block_num_x, [&](const sycl::range<3> & block_nums, int64_t i10_0) {
         stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                              [=](sycl::nd_item<3> item_ct1) {
-                                 k_get_rows_reorder<qk, qr, dq>(
+                                 k_get_rows_reorder<use_fp16, qk, qr, dq>(
                                      src0_dd, src0_d, src1_dd, dst_dd, ne00, ne12, s1, s2,
                                      s3, s10, s11, s12, i10_0, item_ct1);
                              });
@@ -514,7 +514,8 @@ static void get_rows_back_sycl_float(ggml_backend_sycl_context & ctx, const ggml
     GGML_UNUSED(ctx);
 }
 
-void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+template <bool use_fp16>
+static void ggml_sycl_op_get_rows_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(dst->src[1]->type == GGML_TYPE_I32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_I32 );
 
@@ -547,27 +548,27 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             src1_i32, (int32_t *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q1_0:
-            get_rows_sycl<QK1_0, 1, dequantize_q1_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK1_0, 1, dequantize_q1_0<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_MXFP4:
-            get_rows_sycl<QK_MXFP4, 2, dequantize_mxfp4>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_MXFP4, 2, dequantize_mxfp4<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_NVFP4:
-            get_rows_sycl<QK_NVFP4, 1, dequantize_nvfp4>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_NVFP4, 1, dequantize_nvfp4<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ2_XXS:
-            get_rows_sycl<QK_K, 1, dequantize_iq2_xxs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq2_xxs<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ2_XS:
-            get_rows_sycl<QK_K, 1, dequantize_iq2_xs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq2_xs<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ2_S:
-            get_rows_sycl<QK_K, 1, dequantize_iq2_s>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq2_s<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ3_XXS:
@@ -580,15 +581,15 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_iq3_xxs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq3_xxs<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ1_S:
-            get_rows_sycl<QK_K, 1, dequantize_iq1_s>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq1_s<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ1_M:
-            get_rows_sycl<QK_K, 1, dequantize_iq1_m>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq1_m<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ3_S:
@@ -601,16 +602,16 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_iq3_s>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq3_s<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ4_NL:
             if (src0_reordered) {
-                get_rows_sycl_reorder<QK4_NL, QR4_NL, dequantize_iq4_nl_reorder>(dst->src[0], dst->src[1], dst, dst->src[0]->data,
+                get_rows_sycl_reorder<use_fp16, QK4_NL, QR4_NL, dequantize_iq4_nl_reorder<use_fp16>>(dst->src[0], dst->src[1], dst, dst->src[0]->data,
                 src1_i32, (float *)dst->data, ctx.stream());
                 break;
             }
-            get_rows_sycl<QK4_NL, 1, dequantize_iq4_nl>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK4_NL, 1, dequantize_iq4_nl<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_IQ4_XS:
@@ -623,7 +624,7 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_iq4_xs>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_iq4_xs<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q2_K:
@@ -649,20 +650,20 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_q3_K>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_q3_K<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q4_0:
             if (src0_reordered) {
-                get_rows_sycl_reorder<QK4_0, QR4_0, dequantize_q4_0_reorder>(dst->src[0], dst->src[1], dst, dst->src[0]->data,
+                get_rows_sycl_reorder<use_fp16, QK4_0, QR4_0, dequantize_q4_0_reorder<use_fp16>>(dst->src[0], dst->src[1], dst, dst->src[0]->data,
                 src1_i32, (float *)dst->data, ctx.stream());
                 break;
             }
-            get_rows_sycl<QK4_0, QR4_0, dequantize_q4_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK4_0, QR4_0, dequantize_q4_0<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q4_1:
-            get_rows_sycl<QK4_1, QR4_1, dequantize_q4_1>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK4_1, QR4_1, dequantize_q4_1<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q4_K:
@@ -678,11 +679,11 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q5_0:
-            get_rows_sycl<QK5_0, QR5_0, dequantize_q5_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK5_0, QR5_0, dequantize_q5_0<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q5_1:
-            get_rows_sycl<QK5_1, QR5_1, dequantize_q5_1>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK5_1, QR5_1, dequantize_q5_1<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q5_K:
@@ -707,22 +708,30 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     });
                 break;
             }
-            get_rows_sycl<QK_K, 1, dequantize_q6_K>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK_K, 1, dequantize_q6_K<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q8_0:
             if (src0_reordered) {
-                get_rows_sycl_reorder<QK8_0, QR8_0, dequantize_q8_0_reorder>(dst->src[0], dst->src[1], dst, dst->src[0]->data,
+                get_rows_sycl_reorder<use_fp16, QK8_0, QR8_0, dequantize_q8_0_reorder<use_fp16>>(dst->src[0], dst->src[1], dst, dst->src[0]->data,
                 src1_i32, (float *)dst->data, ctx.stream());
                 break;
             }
-            get_rows_sycl<QK8_0, QR8_0, dequantize_q8_0>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
+            get_rows_sycl<use_fp16, QK8_0, QR8_0, dequantize_q8_0<use_fp16>>(ctx, dst->src[0], dst->src[1], dst, (const float *)dst->src[0]->data,
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         default:
             // TODO: k-quants
             GGML_LOG_ERROR("%s: unsupported type: %s\n", __func__, ggml_type_name(dst->src[0]->type));
             GGML_ABORT("fatal error");
+    }
+}
+
+void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (g_ggml_sycl_fp16) {
+        ggml_sycl_op_get_rows_impl<true>(ctx, dst);
+    } else {
+        ggml_sycl_op_get_rows_impl<false>(ctx, dst);
     }
 }
 
