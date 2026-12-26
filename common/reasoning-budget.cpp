@@ -139,7 +139,10 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
         {
             // track the end sequence within forced_tokens so it is also reported on DONE
             const int32_t match = ctx->end_matcher.advance(token);
-            ctx->force_pos++;
+            // only increment force_pos on forcing tokens (required for prefill)
+            if (!ctx->forced_tokens.empty() && token == ctx->forced_tokens[ctx->force_pos]) {
+                ctx->force_pos++;
+            }
             // an end tag that is already in the prompt (e.g. "<think></think>") also ends forcing
             if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
                 ctx->state = REASONING_BUDGET_DONE;
