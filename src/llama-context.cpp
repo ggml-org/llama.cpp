@@ -1315,12 +1315,22 @@ llama_memory_t llama_context::get_memory() const {
 }
 
 bool llama_context::memory_update(bool optimize) {
+    return memory_update_status(optimize) > 0;
+}
+
+int32_t llama_context::memory_update_status(bool optimize) {
     if (!memory) {
-        return false;
+        return 0;
     }
+
+    bool update_ok = true;
 
     {
         const auto mctx = memory->init_update(this, optimize);
+        if (!mctx) {
+            LLAMA_LOG_ERROR("%s: failed to initialize memory update context\n", __func__);
+            return -1;
+        }
         switch (mctx->get_status()) {
             case LLAMA_MEMORY_STATUS_SUCCESS:
                 {
@@ -1329,13 +1339,13 @@ bool llama_context::memory_update(bool optimize) {
             case LLAMA_MEMORY_STATUS_NO_UPDATE:
                 {
                     // no updates need to be performed
-                    return false;
+                    return 0;
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
             case LLAMA_MEMORY_STATUS_FAILED_COMPUTE:
                 {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
-                    return false;
+                    return -1;
                 }
         }
 
@@ -1353,6 +1363,7 @@ bool llama_context::memory_update(bool optimize) {
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            update_ok = false;
         }
     }
 
@@ -1376,6 +1387,7 @@ bool llama_context::memory_update(bool optimize) {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+            update_ok = false;
         }
 
         // the memory module can raise its worst case with an update
@@ -1389,7 +1401,7 @@ bool llama_context::memory_update(bool optimize) {
         }
     }
 
-    return true;
+    return update_ok ? 1 : -1;
 }
 
 enum llama_pooling_type llama_context::pooling_type() const {
@@ -5192,14 +5204,14 @@ void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
 
-bool llama_context_memory_update(llama_context * ctx, bool optimize) {
+int32_t llama_context_memory_update(llama_context * ctx, bool optimize) {
     if (!ctx) {
-        return false;
+        return -1;
     }
     try {
-        return ctx->memory_update(optimize);
+        return ctx->memory_update_status(optimize);
     } catch (...) {
-        return false;
+        return -1;
     }
 }
 
@@ -5514,6 +5526,7 @@ bool llama_context_get_rope_params_layer(
         int32_t                    * out_n_offs,
         int32_t                    * out_rope_type,
         float                      * out_ext_factor,
+        bool                       * out_has_k_norm_after_rope,
         float                      * out_factors,
         uint32_t                     max_factors,
         uint32_t                   * out_n_factors) {
@@ -5525,30 +5538,34 @@ bool llama_context_get_rope_params_layer(
         return false;
     }
     const llama_rope_params rp = model.get_rope_params(ctx->get_cparams(), il);
-    if (out_freq_base)  { *out_freq_base  = rp.freq_base;  }
-    if (out_freq_scale) { *out_freq_scale = rp.freq_scale; }
-    if (out_n_rot)      { *out_n_rot      = rp.n_rot;      }
-    if (out_n_offs)     { *out_n_offs     = rp.n_offs;     }
-    if (out_rope_type)  { *out_rope_type  = (int32_t) rp.type; }
-    if (out_ext_factor) { *out_ext_factor = rp.ext_factor; }
-    if (out_n_factors)  { *out_n_factors  = 0; }
 
+    // Validate rp.factors BEFORE mutating any caller output pointer so errors stay atomic.
+    uint32_t n_factors = 0;
     if (rp.factors != nullptr) {
         if (rp.factors->type != GGML_TYPE_F32 || rp.factors->ne[0] <= 0 ||
             !rp.factors->buffer || !rp.factors->data) {
             return false;
         }
-        const uint32_t n = (uint32_t) rp.factors->ne[0];
-        if (out_n_factors) {
-            *out_n_factors = n;
+        n_factors = (uint32_t) rp.factors->ne[0];
+        if (out_factors != nullptr && max_factors < n_factors) {
+            if (out_n_factors) {
+                *out_n_factors = n_factors;
+            }
+            return false;
         }
         if (out_factors != nullptr) {
-            if (max_factors < n) {
-                return false;
-            }
-            ggml_backend_tensor_get(rp.factors, out_factors, 0, (size_t) n * sizeof(float));
+            ggml_backend_tensor_get(rp.factors, out_factors, 0, (size_t) n_factors * sizeof(float));
         }
     }
+
+    if (out_freq_base)             { *out_freq_base             = rp.freq_base;  }
+    if (out_freq_scale)            { *out_freq_scale            = rp.freq_scale; }
+    if (out_n_rot)                 { *out_n_rot                 = rp.n_rot;      }
+    if (out_n_offs)                { *out_n_offs                = rp.n_offs;     }
+    if (out_rope_type)             { *out_rope_type             = (int32_t) rp.type; }
+    if (out_ext_factor)            { *out_ext_factor            = rp.ext_factor; }
+    if (out_has_k_norm_after_rope) { *out_has_k_norm_after_rope = (rp.k_norm != nullptr); }
+    if (out_n_factors)             { *out_n_factors             = n_factors;     }
     return true;
 }
 

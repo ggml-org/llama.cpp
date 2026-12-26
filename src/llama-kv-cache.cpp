@@ -2699,6 +2699,87 @@ static bool kv_convert_to_f32(ggml_type src_type, const uint8_t * src, float * d
     return true;
 }
 
+static bool checked_mul_size(uint64_t a, uint64_t b, size_t & out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+        return false;
+    }
+    const uint64_t prod = a * b;
+    if (prod > std::numeric_limits<size_t>::max()) {
+        return false;
+    }
+    out = (size_t) prod;
+    return true;
+}
+
+static bool kv_validate_f32_for_type(ggml_type dst_type, const float * src, int64_t n_cols, int64_t n_rows) {
+    if (!src || n_cols <= 0 || n_rows <= 0) {
+        return false;
+    }
+    size_t total_sz = 0;
+    if (!checked_mul_size((uint64_t) n_cols, (uint64_t) n_rows, total_sz)) {
+        return false;
+    }
+    if (dst_type == GGML_TYPE_F32) {
+        for (size_t i = 0; i < total_sz; ++i) {
+            if (!std::isfinite(src[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (dst_type == GGML_TYPE_F16) {
+        for (size_t i = 0; i < total_sz; ++i) {
+            if (!std::isfinite(src[i])) {
+                return false;
+            }
+            const ggml_fp16_t h = ggml_fp32_to_fp16(src[i]);
+            if ((h & 0x7C00u) == 0x7C00u) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (dst_type == GGML_TYPE_BF16) {
+        for (size_t i = 0; i < total_sz; ++i) {
+            if (!std::isfinite(src[i])) {
+                return false;
+            }
+            const ggml_bf16_t b = ggml_fp32_to_bf16(src[i]);
+            if ((b.bits & 0x7F80u) == 0x7F80u) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const auto * traits = ggml_get_type_traits(dst_type);
+    if (!traits || !traits->from_float_ref || !traits->to_float || traits->blck_size <= 0 || (n_cols % traits->blck_size) != 0) {
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(dst_type, n_cols);
+    std::vector<uint8_t> row_dst(row_bytes);
+    std::vector<float> check_row((size_t) n_cols);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const float * row_src = src + (size_t) r * (size_t) n_cols;
+        for (int64_t c = 0; c < n_cols; ++c) {
+            if (!std::isfinite(row_src[c])) {
+                return false;
+            }
+        }
+        traits->from_float_ref(row_src, row_dst.data(), n_cols);
+        if (!ggml_validate_row_data(dst_type, row_dst.data(), row_bytes)) {
+            return false;
+        }
+        traits->to_float(row_dst.data(), check_row.data(), n_cols);
+        for (int64_t c = 0; c < n_cols; ++c) {
+            if (!std::isfinite(check_row[(size_t) c])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool kv_type_supports_sparse_f32_roundtrip(ggml_type type, uint32_t n_cols) {
     if (n_cols == 0) {
         return false;
@@ -2724,7 +2805,7 @@ bool llama_kv_cache::supports_sparse_kv() const {
     if (n_rot_k != 0 || n_rot_v != 0) {
         return false;
     }
-    if (hparams.n_pos_per_embd() != 1) {
+    if (hparams.n_pos_per_embd() != 1 || has_cell_ext()) {
         return false;
     }
     if (v_trans && ggml_is_quantized(type_v())) {
@@ -2792,7 +2873,21 @@ int32_t llama_kv_cache::validate_sparse_inject(
     const auto & cells = v_cells[strm];
     if (n_tokens > cells.size()) {
         LLAMA_LOG_ERROR("%s: not enough KV cells (%u > %u)\n", __func__, n_tokens, cells.size());
-        return -1;
+        return -2;
+    }
+
+    // Check reclaimable capacity BEFORE seq_rm() so full-cache calls preserve existing seq_id state!
+    const uint32_t free_cells = cells.size() - cells.get_used();
+    uint32_t seq_exclusive_cells = 0;
+    for (const auto & pc : cells.seq_pos_get(seq_id)) {
+        if (cells.seq_count(pc.second) == 1) {
+            ++seq_exclusive_cells;
+        }
+    }
+    if ((uint64_t) n_tokens > (uint64_t) free_cells + (uint64_t) seq_exclusive_cells) {
+        LLAMA_LOG_ERROR("%s: insufficient reclaimable KV cells for seq_id=%d (need %u, free=%u, exclusive=%u)\n",
+                __func__, seq_id, n_tokens, free_cells, seq_exclusive_cells);
+        return -2;
     }
 
     std::unordered_set<uint32_t> seen_layers;
@@ -2831,6 +2926,31 @@ int32_t llama_kv_cache::validate_sparse_inject(
             LLAMA_LOG_ERROR("%s: transposed quantized V cache unsupported\n", __func__);
             return -1;
         }
+        const uint64_t n_embd_gqa64 = (uint64_t) lv.n_kv_heads * (uint64_t) lv.head_dim;
+        if (n_embd_gqa64 == 0 || n_embd_gqa64 > std::numeric_limits<uint32_t>::max()) {
+            LLAMA_LOG_ERROR("%s: layer %u n_embd_gqa overflow\n", __func__, il);
+            return -1;
+        }
+        const uint32_t n_embd_gqa = (uint32_t) n_embd_gqa64;
+        size_t k_stage_bytes = 0;
+        size_t v_stage_bytes = 0;
+        if (!checked_mul_size(n_tokens, ggml_row_size(kv_l.k_stream[strm]->type, n_embd_gqa), k_stage_bytes) ||
+            !checked_mul_size(n_tokens, v_trans ? ggml_type_size(kv_l.v_stream[strm]->type)
+                                                : ggml_row_size(kv_l.v_stream[strm]->type, n_embd_gqa),
+                              v_stage_bytes)) {
+            LLAMA_LOG_ERROR("%s: layer %u staging byte size overflow\n", __func__, il);
+            return -1;
+        }
+        // Pre-validate K/V finiteness and target-type representability BEFORE seq_rm() so bad inputs
+        // never destroy pre-existing sequence state.
+        if (!kv_validate_f32_for_type(kv_l.k_stream[strm]->type, lv.k_f32, n_embd_gqa, n_tokens)) {
+            LLAMA_LOG_ERROR("%s: non-finite or out-of-range K values for layer %u\n", __func__, il);
+            return -1;
+        }
+        if (!kv_validate_f32_for_type(kv_l.v_stream[strm]->type, lv.v_f32, n_embd_gqa, n_tokens)) {
+            LLAMA_LOG_ERROR("%s: non-finite or out-of-range V values for layer %u\n", __func__, il);
+            return -1;
+        }
     }
     return 0;
 }
@@ -2856,12 +2976,16 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
         const auto & lv = req_layers[i];
         const auto & kv_l = layers[map_layer_ids.at((int32_t) lv.layer_idx)];
         const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
-        max_staging_bytes = std::max(max_staging_bytes, (size_t) n_tokens * ggml_row_size(kv_l.k_stream[strm]->type, n_embd_gqa));
-        if (!v_trans) {
-            max_staging_bytes = std::max(max_staging_bytes, (size_t) n_tokens * ggml_row_size(kv_l.v_stream[strm]->type, n_embd_gqa));
-        } else {
-            max_staging_bytes = std::max(max_staging_bytes, (size_t) n_tokens * ggml_type_size(kv_l.v_stream[strm]->type));
+        size_t k_bytes = 0;
+        size_t v_bytes = 0;
+        if (!checked_mul_size(n_tokens, ggml_row_size(kv_l.k_stream[strm]->type, n_embd_gqa), k_bytes) ||
+            !checked_mul_size(n_tokens, v_trans ? ggml_type_size(kv_l.v_stream[strm]->type)
+                                                : ggml_row_size(kv_l.v_stream[strm]->type, n_embd_gqa),
+                              v_bytes)) {
+            LLAMA_LOG_ERROR("%s: staging allocation size overflow\n", __func__);
+            return -1;
         }
+        max_staging_bytes = std::max(max_staging_bytes, std::max(k_bytes, v_bytes));
     }
     std::vector<uint8_t> staging;
     staging.reserve(max_staging_bytes);
@@ -2985,12 +3109,13 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
     return 0;
 }
 
-int32_t llama_kv_cache::seq_extract_sparse_kv(
+int32_t llama_kv_cache::validate_sparse_extract(
         llama_seq_id seq_id,
         llama_pos pos_start,
         uint32_t n_tokens,
         const llama_kv_layer_mut_view * req_layers,
-        uint32_t n_layers) const {
+        uint32_t n_layers,
+        std::vector<uint32_t> * out_pos_cells) const {
     if (!supports_sparse_kv()) {
         LLAMA_LOG_ERROR("%s: KV cache configuration does not support sparse KV extraction\n", __func__);
         return -1;
@@ -3014,6 +3139,51 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
 
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & cells = v_cells[strm];
+    if (n_tokens > cells.size()) {
+        LLAMA_LOG_ERROR("%s: requested tokens exceed KV cache capacity (%u > %u)\n",
+                __func__, n_tokens, cells.size());
+        return -1;
+    }
+
+    // Validate all requested layers before allocating pos_cells or mutating any caller output buffers.
+    std::unordered_set<uint32_t> seen_layers;
+    seen_layers.reserve(n_layers);
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        if (!lv.k_f32 || !lv.v_f32) {
+            return -1;
+        }
+        auto it = map_layer_ids.find((int32_t) lv.layer_idx);
+        if (it == map_layer_ids.end() || layers[it->second].il != lv.layer_idx) {
+            return -1;
+        }
+        if (!seen_layers.insert(lv.layer_idx).second) {
+            return -1;
+        }
+        const uint32_t il = lv.layer_idx;
+        if (lv.n_kv_heads != hparams.n_head_kv(il) ||
+            lv.head_dim != hparams.n_embd_head_k(il) ||
+            lv.head_dim != hparams.n_embd_head_v(il)) {
+            return -1;
+        }
+        const auto & kv_l = layers[it->second];
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+        ggml_tensor * v_tensor = kv_l.v_stream[strm];
+        if (!k_tensor || !v_tensor || !k_tensor->data || !v_tensor->data) {
+            return -1;
+        }
+        if (v_trans && ggml_is_quantized(v_tensor->type)) {
+            return -1;
+        }
+        const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
+        size_t tmp_bytes = 0;
+        if (!checked_mul_size(n_tokens, ggml_row_size(k_tensor->type, n_embd_gqa), tmp_bytes) ||
+            !checked_mul_size(n_tokens, v_trans ? ggml_type_size(v_tensor->type)
+                                                : ggml_row_size(v_tensor->type, n_embd_gqa),
+                              tmp_bytes)) {
+            return -1;
+        }
+    }
 
     // Map each position in [pos_start, pos_start + n_tokens) to its cell index
     std::vector<uint32_t> pos_cells(n_tokens, UINT32_MAX);
@@ -3039,6 +3209,27 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
         return -1;
     }
 
+    if (out_pos_cells) {
+        *out_pos_cells = std::move(pos_cells);
+    }
+    return 0;
+}
+
+int32_t llama_kv_cache::seq_extract_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * req_layers,
+        uint32_t n_layers) const {
+    std::vector<uint32_t> pos_cells;
+    const int32_t vrc = validate_sparse_extract(seq_id, pos_start, n_tokens, req_layers, n_layers, &pos_cells);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+
     struct cell_run {
         uint32_t cell_from;
         uint32_t cell_to;
@@ -3063,29 +3254,10 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
 
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
-        if (!lv.k_f32 || !lv.v_f32) {
-            return -1;
-        }
-        auto it = map_layer_ids.find((int32_t) lv.layer_idx);
-        if (it == map_layer_ids.end() || layers[it->second].il != lv.layer_idx) {
-            return -1;
-        }
         const uint32_t il = lv.layer_idx;
-        if (lv.n_kv_heads != hparams.n_head_kv(il) ||
-            lv.head_dim != hparams.n_embd_head_k(il) ||
-            lv.head_dim != hparams.n_embd_head_v(il)) {
-            return -1;
-        }
-
-        const auto & kv_l = layers[it->second];
+        const auto & kv_l = layers[map_layer_ids.at((int32_t) il)];
         ggml_tensor * k_tensor = kv_l.k_stream[strm];
         ggml_tensor * v_tensor = kv_l.v_stream[strm];
-        if (!k_tensor || !v_tensor || !k_tensor->data || !v_tensor->data) {
-            return -1;
-        }
-        if (v_trans && ggml_is_quantized(v_tensor->type)) {
-            return -1;
-        }
 
         const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
         const size_t k_row_bytes = ggml_row_size(k_tensor->type, n_embd_gqa);

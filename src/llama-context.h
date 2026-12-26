@@ -81,6 +81,9 @@ struct llama_context {
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
+    // tri-state variant: 1 = updated, 0 = no update needed, -1 = error
+    int32_t memory_update_status(bool optimize);
+
     enum llama_pooling_type pooling_type() const;
 
     float * get_logits();

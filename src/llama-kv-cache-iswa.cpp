@@ -324,15 +324,20 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
     }
 
     // Preflight-validate both sub-cache requests completely BEFORE mutating either sub-cache
-    // so validation failures leave existing sequence state intact.
-    if (kv_base->validate_sparse_inject(seq_id, pos_offset, n_tokens,
-            base_layers.data(), (uint32_t) base_layers.size()) != 0) {
-        return -1;
+    // so validation and capacity failures leave existing sequence state intact.
+    {
+        const int32_t vrc = kv_base->validate_sparse_inject(seq_id, pos_offset, n_tokens,
+                base_layers.data(), (uint32_t) base_layers.size());
+        if (vrc != 0) {
+            return vrc;
+        }
     }
-    if (!swa_layers.empty() &&
-        kv_swa->validate_sparse_inject(seq_id, pos_offset, n_tokens,
-            swa_layers.data(), (uint32_t) swa_layers.size()) != 0) {
-        return -1;
+    if (!swa_layers.empty()) {
+        const int32_t vrc = kv_swa->validate_sparse_inject(seq_id, pos_offset, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size());
+        if (vrc != 0) {
+            return vrc;
+        }
     }
 
     // Replacement begins here: any failure or exception clears both sub-caches for seq_id.
@@ -403,6 +408,22 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv(
             swa_layers.push_back(layers[i]);
         } else {
             return -1;
+        }
+    }
+
+    // Preflight-validate both sub-caches before mutating any caller output buffer.
+    if (!base_layers.empty()) {
+        const int32_t vrc = kv_base->validate_sparse_extract(seq_id, pos_start, n_tokens,
+                base_layers.data(), (uint32_t) base_layers.size());
+        if (vrc != 0) {
+            return vrc;
+        }
+    }
+    if (!swa_layers.empty()) {
+        const int32_t vrc = kv_swa->validate_sparse_extract(seq_id, pos_start, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size());
+        if (vrc != 0) {
+            return vrc;
         }
     }
 

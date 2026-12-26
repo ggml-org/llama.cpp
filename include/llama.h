@@ -629,6 +629,8 @@ extern "C" {
     // Copies layer's per-pair RoPE frequency factors (if present) into out_factors.
     // Returns number of factors written (>0), 0 if layer uses uniform 1.0 factors, or -1 on error.
     LLAMA_API int32_t  llama_model_rope_freq_factors  (const struct llama_model * model, int32_t il, float * out_factors, uint32_t max_factors);
+    // Returns the layer's rotary dimension count. Note: returns 0 both for out-of-range layers and
+    // for valid pure-NoPE layers (n_rot == 0); use llama_context_get_rope_params_layer() to distinguish.
     LLAMA_API uint32_t llama_model_n_rot_layer        (const struct llama_model * model, int32_t il);
     LLAMA_API uint32_t llama_model_n_head_kv_layer    (const struct llama_model * model, int32_t il);
     LLAMA_API uint32_t llama_model_n_embd_head_k_layer(const struct llama_model * model, int32_t il);
@@ -638,6 +640,10 @@ extern "C" {
     // Query effective runtime RoPE parameters for layer `il` on `ctx` (incorporating context overrides).
     // If out_factors is non-null and the layer uses per-pair frequency factors, writes them into
     // out_factors (up to max_factors) and sets *out_n_factors (0 when uniform 1.0 factors apply).
+    // *out_has_k_norm_after_rope (when non-null) is set to true if the model applies K-norm after RoPE
+    // on layer `il` (in which case raw post-norm cached K cannot be rotated directly by delta_pos).
+    // Valid pure-NoPE layers succeed with *out_n_rot == 0 and *out_rope_type == LLAMA_ROPE_TYPE_NONE.
+    // On failure, caller outputs are left unmodified (except *out_n_factors on a buffer-too-small query).
     // Returns true on success, false on invalid ctx/il, unavailable factor storage, or buffer overflow.
     LLAMA_API bool llama_context_get_rope_params_layer(
             const struct llama_context * ctx,
@@ -648,6 +654,7 @@ extern "C" {
             int32_t                    * out_n_offs,
             int32_t                    * out_rope_type,
             float                      * out_ext_factor,
+            bool                       * out_has_k_norm_after_rope,
             float                      * out_factors,
             uint32_t                     max_factors,
             uint32_t                   * out_n_factors);
@@ -920,9 +927,10 @@ extern "C" {
     // - Fails closed if any deferred stream copy or RoPE shift is pending; callers must
     //   flush pending memory updates (llama_context_memory_update(ctx, false)) and
     //   synchronize outstanding context compute (llama_synchronize) before calling.
-    // - Preflight validation failures (bad seq_id, coverage, geometry, pending ops) preserve
-    //   existing state; failures after replacement begins (allocation, non-finite conversion)
-    //   leave seq_id cleared.
+    // - Preflight validation (bad seq_id, coverage, geometry, pending ops, reclaimable cell
+    //   capacity, and input K/V finiteness/representability) runs before clearing seq_id, so
+    //   validation and capacity failures preserve existing state; unexpected post-allocation
+    //   failures leave seq_id cleared.
     // Returns 0 on success, -2 if KV cells cannot be allocated, or -1 on other errors.
     LLAMA_API int32_t llama_memory_seq_inject_sparse_kv(
             llama_memory_t                     mem,
@@ -1243,8 +1251,11 @@ extern "C" {
 
     // Apply pending memory updates (for example, deferred KV stream copies or RoPE shifts)
     // and optionally optimize the memory layout.
-    // Returns true if an update was performed, false if no update was needed or on error.
-    LLAMA_API bool llama_context_memory_update(struct llama_context * ctx, bool optimize);
+    // Returns:
+    //   1 if an update was performed,
+    //   0 if no update was needed,
+    //  <0 on error (invalid ctx, prepare/apply/graph-reserve failure, or exception).
+    LLAMA_API int32_t llama_context_memory_update(struct llama_context * ctx, bool optimize);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
