@@ -91,50 +91,6 @@ static void im2col_sycl(const float *   x,
                          });
 }
 
-static void im2col_sycl_f16(const float *   x,
-                            sycl::half *    dst,
-                            int64_t         IW,
-                            int64_t         IH,
-                            int64_t         OW,
-                            int64_t         OH,
-                            int64_t         KW,
-                            int64_t         KH,
-                            int64_t         IC,
-                            int64_t         N,
-                            int64_t         IC_IH_IW,
-                            int64_t         IH_IW,
-                            int             s0,
-                            int             s1,
-                            int             p0,
-                            int             p1,
-                            int             d0,
-                            int             d1,
-                            dpct::queue_ptr stream) {
-    im2col_sycl<sycl::half>(x, dst, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1, stream);
-}
-
-static void im2col_sycl_f32(const float *   x,
-                            float *         dst,
-                            int64_t         IW,
-                            int64_t         IH,
-                            int64_t         OW,
-                            int64_t         OH,
-                            int64_t         KW,
-                            int64_t         KH,
-                            int64_t         IC,
-                            int64_t         N,
-                            int64_t         IC_IH_IW,
-                            int64_t         IH_IW,
-                            int             s0,
-                            int             s1,
-                            int             p0,
-                            int             p1,
-                            int             d0,
-                            int             d1,
-                            dpct::queue_ptr stream) {
-    im2col_sycl<float>(x, dst, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1, stream);
-}
-
 void ggml_sycl_op_im2col(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -143,7 +99,11 @@ void ggml_sycl_op_im2col(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     dpct::queue_ptr     stream = ctx.stream();
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
-    GGML_ASSERT( dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+#ifdef GGML_SYCL_HAS_BF16
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16);
+#else
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+#endif
 
     const int32_t s0 = ((const int32_t*)(dst->op_params))[0];
     const int32_t s1 = ((const int32_t*)(dst->op_params))[1];
@@ -168,11 +128,23 @@ void ggml_sycl_op_im2col(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t N        = src1->ne[is_2D ? 3 : 2];
     const int64_t IH_IW    = src1->nb[is_2D ? 3 : 2] / 4; // nb is byte offset, src is type float32
 
-    if(dst->type == GGML_TYPE_F16) {
-        im2col_sycl_f16(src1_d, (sycl::half *) dst_d, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1,
+    switch (dst->type) {
+        case GGML_TYPE_F32:
+            im2col_sycl(src1_d, (float *) dst_d, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1,
+                        stream);
+            break;
+        case GGML_TYPE_F16:
+            im2col_sycl(src1_d, (sycl::half *) dst_d, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1,
                         d0, d1, stream);
-    } else {
-        im2col_sycl_f32(src1_d, (float *) dst_d, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1, stream);
+            break;
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16:
+            im2col_sycl(src1_d, (sycl::ext::oneapi::bfloat16 *) dst_d, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW,
+                        s0, s1, p0, p1, d0, d1, stream);
+            break;
+#endif
+        default:
+            GGML_ABORT("im2col: unsupported dst type %d", dst->type);
     }
 }
 
