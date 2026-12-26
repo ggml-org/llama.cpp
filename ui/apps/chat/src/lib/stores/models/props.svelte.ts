@@ -120,6 +120,11 @@ export class ModelPropsManager {
 
 	constructor(private host: ModelPropsHost) {}
 
+	/** Return props for a model, fetching them when missing or expired. */
+	async ensureModelProps(modelId: string): Promise<ApiLlamaCppServerProps | null> {
+		return this.fetchModelProps(modelId);
+	}
+
 	/** Fetch modalities for all loaded models from /props endpoint. */
 	async fetchModalitiesForLoadedModels(): Promise<void> {
 		const loadedModelIds = this.host.loadedModelIds;

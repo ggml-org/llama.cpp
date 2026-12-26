@@ -222,6 +222,16 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 		return model ? this.props.getModelContextSize(model) : null;
 	}
 
+	/** The context window of `model`, refreshing its props when missing or expired. */
+	async ensureContextSizeOf(model: string | null | undefined): Promise<number | null> {
+		if (!model) return null;
+
+		const props = await this.props.ensureModelProps(model);
+		const nCtx = props?.default_generation_settings?.n_ctx;
+
+		return typeof nCtx === 'number' ? nCtx : null;
+	}
+
 	/**
 	 * Auto-selects the first available model if none is selected.
 	 * Prioritizes:
