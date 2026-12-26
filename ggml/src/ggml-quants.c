@@ -181,6 +181,49 @@ void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_REST
     }
 }
 
+void quantize_row_q4_f_ref(const float * GGML_RESTRICT x, block_q4_f * GGML_RESTRICT y, int64_t k) {
+    const int qk = QK4_F;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        float min = FLT_MAX;
+        float max = -FLT_MAX;
+
+        for (int j = 0; j < qk; j++) {
+            const float v = x[i*qk + j];
+
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+
+        const float raw_span = max - min;
+        const float span = raw_span > 0.0f ? raw_span : fabsf(max);
+        const float dq = fmaxf(span / 15.0f, 1.0f / 16777216.0f);
+
+        y[i].d = GGML_FP32_TO_FP16(dq);
+        y[i].o = GGML_FP32_TO_FP16(min / GGML_FP16_TO_FP32(y[i].d));
+
+        const float scale = GGML_FP16_TO_FP32(y[i].d);
+        const float offset = GGML_FP16_TO_FP32(y[i].o);
+
+        for (int j = 0; j < qk/2; ++j) {
+            const float x0 = x[i*qk + 2*j + 0]/scale - offset;
+            const float x1 = x[i*qk + 2*j + 1]/scale - offset;
+
+            // clamp before the int cast; overflowing fp16 metadata can produce non-finite values
+            const float r0 = nearbyintf(x0);
+            const float r1 = nearbyintf(x1);
+            const int q0 = r0 > 0.0f ? (r0 < 15.0f ? (int) r0 : 15) : 0;
+            const int q1 = r1 > 0.0f ? (r1 < 15.0f ? (int) r1 : 15) : 0;
+
+            y[i].qs[j] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
+}
+
 void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK5_0;
 
@@ -496,6 +539,27 @@ void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRI
 
             y[i*qk + j + 0   ] = x0*d + m;
             y[i*qk + j + qk/2] = x1*d + m;
+        }
+    }
+}
+
+void dequantize_row_q4_f(const block_q4_f * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK4_F;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float o = GGML_FP16_TO_FP32(x[i].o);
+
+        for (int j = 0; j < qk/2; ++j) {
+            const int q0 = x[i].qs[j] & 0x0F;
+            const int q1 = x[i].qs[j] >> 4;
+
+            y[i*qk + 2*j + 0] = (q0 + o)*d;
+            y[i*qk + 2*j + 1] = (q1 + o)*d;
         }
     }
 }
@@ -2592,6 +2656,18 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     char * qrow = (char *)dst;
     for (int64_t row = 0; row < nrow; ++row) {
         quantize_row_ptq1_0_ref(src, (block_ptq1_0 *)qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrow * row_size;
+}
+
+size_t quantize_q4_f(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights;
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q4_F, n_per_row);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrow; ++row) {
+        quantize_row_q4_f_ref(src, (block_q4_f *)qrow, n_per_row);
         src  += n_per_row;
         qrow += row_size;
     }
@@ -5811,6 +5887,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_PTQ1_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
+            } break;
+        case GGML_TYPE_Q4_F:
+            {
+                const block_q4_f * q = (const block_q4_f *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].d, i) || !validate_fp16(q[i].o, i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_IQ1_S:
             {

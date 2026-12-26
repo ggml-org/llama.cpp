@@ -63,10 +63,13 @@ class GGMLQuants:
         self.libggml.ggml_quantize_requires_imatrix.restype = ctypes.c_bool
         self.libggml.ggml_quantize_requires_imatrix.argtypes = (ctypes.c_int,)
 
+        self.libggml.ggml_validate_row_data.restype = ctypes.c_bool
+        self.libggml.ggml_validate_row_data.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+
         for t in (
             "q4_0", "q4_1", "q5_0", "q5_1", "q8_0",
             "q2_K", "q3_K", "q4_K", "q5_K", "q6_K",
-            "tq1_0", "tq2_0", "ptq1_0",
+            "tq1_0", "tq2_0", "ptq1_0", "q4_f",
             "mxfp4",
             "nvfp4",
             "q1_0", "q2_0",
@@ -327,12 +330,133 @@ def do_test_ptq1_contract(libggml_path: Path):
     logger.info("PTQ1_0 contract: C/Python/scalar bytes, golden blocks, lossless g128, all-byte decode, TQ1_0 control, invalid widths passed")
 
 
+def do_test_q4_f_contract(libggml_path: Path):
+    import struct
+
+    c_quants = GGMLQuants(libggml_path)
+    qtype = GGMLQuantizationType.Q4_F
+    assert qtype.value == 144
+    assert gguf.GGML_QUANT_SIZES[qtype] == (256, 132)
+    assert gguf.LlamaFileType.MOSTLY_Q4_F == 144
+    assert gguf.quant_shape_to_byte_shape((2, 2048), qtype) == (2, 8 * 132)
+    assert gguf.quant_shape_from_byte_shape((2, 8 * 132), qtype) == (2, 2048)
+
+    def scalar_pack(data: np.ndarray) -> np.ndarray:
+        result = bytearray()
+        with np.errstate(over="ignore", invalid="ignore"):
+            for block in data.reshape((-1, 256)).astype(np.float32, copy=False):
+                low = np.float32(block.min())
+                high = np.float32(block.max())
+                span = np.float32(high - low)
+                if not span > 0:
+                    span = np.float32(abs(high))
+                d = np.float16(max(np.float32(span / np.float32(15)), np.float32(2.0 ** -24)))
+                d32 = np.float32(d)
+                o = np.float16(np.float32(low / d32))
+                o32 = np.float32(o)
+                q = np.clip(np.rint((block / d32 - o32).astype(np.float32)), 0, 15).astype(np.uint8)
+                result.extend(d.tobytes())
+                result.extend(o.tobytes())
+                result.extend((q[0::2] | (q[1::2] << 4)).tobytes())
+        return np.frombuffer(result, dtype=np.uint8).reshape(data.shape[:-1] + (-1,))
+
+    q = np.arange(256, dtype=np.uint8) % 16
+    half_split = np.where(np.arange(256) < 128, np.arange(256) % 16, 15 - np.arange(256) % 16).astype(np.uint8)
+    exact_fixtures = [
+        np.zeros((1, 256), dtype=np.float32),
+        (np.float32(0.5) * (q.astype(np.float32) - np.float32(2.5))).reshape(1, 256),
+        (np.float32(0.5) * (q.astype(np.float32) + np.float32(2.5))).reshape(1, 256),
+        (np.float32(0.5) * (half_split.astype(np.float32) - np.float32(2.5))).reshape(1, 256),
+        (np.float32(2.0 ** -24) * (q.astype(np.float32) + np.float32(1.5))).reshape(1, 256),
+        (np.float32(65504.0) * q.astype(np.float32)).reshape(1, 256),
+    ]
+    block_ds = [np.float32(0.25), np.float32(0.5), np.float32(1.5), np.float32(2.0 ** -20)]
+    block_os = [np.float32(0.0), np.float32(-2.5), np.float32(3.75), np.float32(1.5)]
+    multiple = np.concatenate([
+        d * (q.astype(np.float32) + o) for d, o in zip(block_ds, block_os)
+    ]).reshape(len(block_ds), 256)
+    exact_fixtures.append(multiple)
+
+    rng = np.random.default_rng(144)
+    random_fixture = rng.standard_normal((5, 1024)).astype(np.float32)
+
+    for data in exact_fixtures:
+        py_bytes = gguf.quantize(data, qtype)
+        c_bytes = c_quants.quantize(data, qtype)
+        np.testing.assert_array_equal(py_bytes, scalar_pack(data))
+        np.testing.assert_array_equal(py_bytes, c_bytes)
+        decoded = gguf.dequantize(py_bytes, qtype)
+        np.testing.assert_array_equal(decoded, data)
+        np.testing.assert_array_equal(decoded.view(np.uint32), c_quants.dequantize(py_bytes, qtype).view(np.uint32))
+        assert c_quants.libggml.ggml_validate_row_data(qtype.value, py_bytes.ctypes.data_as(ctypes.c_void_p), py_bytes.nbytes)
+
+    py_random = gguf.quantize(random_fixture, qtype)
+    c_random = c_quants.quantize(random_fixture, qtype)
+    np.testing.assert_array_equal(py_random, scalar_pack(random_fixture))
+    np.testing.assert_array_equal(py_random, c_random)
+    py_decoded = gguf.dequantize(c_random, qtype)
+    c_decoded = c_quants.dequantize(c_random, qtype)
+    np.testing.assert_array_equal(py_decoded.view(np.uint32), c_decoded.view(np.uint32))
+
+    packed = bytes((int(q[2 * j]) | (int(q[2 * j + 1]) << 4)) for j in range(128))
+    golden_data = (np.float32(0.5) * (q.astype(np.float32) - np.float32(2.5))).reshape(1, 256)
+    golden = struct.pack("=ee", 0.5, -2.5) + packed
+    assert gguf.quantize(golden_data, qtype).tobytes() == golden
+
+    zero = gguf.quantize(np.zeros((1, 256), dtype=np.float32), qtype)[0]
+    assert zero[:4].tobytes() == struct.pack("=ee", 2.0 ** -24, 0.0)
+    assert not np.any(zero[4:])
+
+    payload = rng.integers(0, 256, size=(4, 132), dtype=np.uint8)
+    payload[:, :2] = np.array([0.5, -14.75, 0.00390625, 1.25], dtype=np.float16).view(np.uint8).reshape(4, 2)
+    payload[:, 2:4] = np.array([3.5, -7.0, -1.5, 0.0625], dtype=np.float16).view(np.uint8).reshape(4, 2)
+    d = payload[:, :2].copy().view(np.float16).astype(np.float32)
+    o = payload[:, 2:4].copy().view(np.float16).astype(np.float32)
+    codes = np.stack([payload[:, 4:] & 0x0F, payload[:, 4:] >> 4], axis=-1).reshape(4, 256).astype(np.float32)
+    expected = (codes + o) * d
+    decoded = gguf.dequantize(payload, qtype)
+    np.testing.assert_array_equal(decoded.view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(decoded.view(np.uint32), c_quants.dequantize(payload, qtype).view(np.uint32))
+
+    for data, expected_d, expected_o, expected_code in (
+        (np.full((1, 256), 1.0e9, dtype=np.float32), np.inf, 0.0, 0),
+        (np.concatenate([np.array([60000.0], dtype=np.float32), np.array([60001.0], dtype=np.float32), np.full(254, 60000.0, dtype=np.float32)]).reshape(1, 256), None, np.inf, 0),
+        (np.concatenate([np.array([-60001.0], dtype=np.float32), np.array([-60000.0], dtype=np.float32), np.full(254, -60001.0, dtype=np.float32)]).reshape(1, 256), None, -np.inf, 15),
+    ):
+        with np.errstate(over="ignore", invalid="ignore"):
+            py_overflow = gguf.quantize(data, qtype)
+        c_overflow = c_quants.quantize(data, qtype)
+        np.testing.assert_array_equal(py_overflow, scalar_pack(data))
+        np.testing.assert_array_equal(py_overflow, c_overflow)
+        block = py_overflow[0]
+        d, o = struct.unpack("=ee", block[:4].tobytes())
+        codes = np.stack([block[4:] & 0x0F, block[4:] >> 4], axis=-1).reshape(256)
+        if expected_d is not None:
+            assert np.isinf(d) and np.sign(d) > 0
+        elif not np.isfinite(d) or d <= 0:
+            raise AssertionError(f"Q4_F offset overflow has invalid scale {d}")
+        if expected_o != 0.0:
+            assert np.isinf(o) and np.sign(o) == np.sign(expected_o)
+        assert np.all(codes == expected_code)
+        assert not c_quants.libggml.ggml_validate_row_data(qtype.value, py_overflow.ctypes.data_as(ctypes.c_void_p), py_overflow.nbytes)
+
+    for width in (1, 128, 255, 257):
+        try:
+            gguf.quantize(np.zeros((1, width), dtype=np.float32), qtype)
+        except gguf.quants.QuantError:
+            continue
+        raise AssertionError(f"Q4_F accepted non-block-aligned width {width}")
+
+    logger.info("Q4_F contract: C/Python/scalar bytes, golden blocks, arithmetic ordering, FP16 limits, overflow handling, invalid widths passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test Python (de)quantization against the reference C implementation")
     parser.add_argument("--libggml", type=Path, default=Path(__file__).parent.parent.parent / "build" / "bin" / "libggml.so", help="The path to libggml.so")
     parser.add_argument("--quick", action="store_true", help="Don't quantize with C when it's not strictly necessary")
     parser.add_argument("--type", type=str, help="The quant type to test (all by default)")
     parser.add_argument("--ptq1-contract", action="store_true", help="Run bounded PTQ1_0 byte and group-128 contract checks")
+    parser.add_argument("--q4-f-contract", action="store_true", help="Run bounded Q4_F byte, FP16 metadata and overflow contract checks")
 
     args = parser.parse_args()
 
@@ -340,5 +464,7 @@ if __name__ == "__main__":
 
     if args.ptq1_contract:
         do_test_ptq1_contract(args.libggml)
+    elif args.q4_f_contract:
+        do_test_q4_f_contract(args.libggml)
     else:
         do_test(args.libggml, args.quick, GGMLQuantizationType[args.type.upper()] if args.type is not None else None)

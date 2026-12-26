@@ -4,6 +4,7 @@
 
 #include "mmq-config.cuh"
 #include "mma.cuh"
+#include "quantize-unpack.cuh"
 
 using namespace ggml_cuda_mma;
 
@@ -130,6 +131,56 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #endif // FAST_FP16_AVAILABLE
 
                 sum[j0/nwarps*I/warp_size + i0/warp_size] += sumi * d4d8 + m4s8;
+            }
+        }
+    }
+}
+
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_f_q8_1(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int vdr         = 4;
+
+    const int   * x_qs = (const int   *) x;
+    const float * x_df = (const float *) (x_qs + MMQ_TILE_NE_K);
+    const int   * y_qs = (const int   *) y + 4;
+    const half2 * y_ds = (const half2 *) y;
+
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
+        const int k0 = k00 + k01;
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += nwarps) {
+            const int j = j0 + threadIdx.y;
+
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += warp_size) {
+                const int i = i0 + threadIdx.x;
+
+                int u[2*vdr];
+#pragma unroll
+                for (int l = 0; l < 2*vdr; ++l) {
+                    u[l] = y_qs[j*MMQ_TILE_Y_K + k01 + l];
+                }
+
+                int sumi = 0;
+                const int * x_row = x_qs + i*sram_stride + k0/QR4_F;
+#pragma unroll
+                for (int l = 0; l < vdr; ++l) {
+                    int v0, v1;
+                    unpack_q4_f_word((uint32_t) x_row[l], v0, v1);
+                    sumi = ggml_cuda_dp4a(v0, u[2*l + 0], sumi);
+                    sumi = ggml_cuda_dp4a(v1, u[2*l + 1], sumi);
+                }
+
+                const float d = x_df[i*sram_stride + 0];
+                const float o = x_df[i*sram_stride + 1];
+                const float2 ds = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+
+                sum[j0/nwarps*I/warp_size + i0/warp_size] += d * fmaf(float(sumi), ds.x, o * ds.y);
             }
         }
     }

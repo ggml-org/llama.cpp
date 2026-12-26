@@ -166,3 +166,17 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int * scales, co
     return ((scales[(ksc%2) + (ksc!=0)] >> (4 * (ksc & (ksc/2)))) & 0x0F0F0F0F) | // lower 4 bits
            ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);  // upper 2 bits
 }
+
+// Split four adjacent-pair bytes into eight Q4_F values in K order.
+static __device__ __forceinline__ void unpack_q4_f_word(uint32_t w, int & v0, int & v1) {
+    const uint32_t lo = w & 0x0f0f0f0fu;
+    const uint32_t hi = (w >> 4) & 0x0f0f0f0fu;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    v0 = int((lo & 0x000000ffu) | ((hi & 0x000000ffu) << 8) | ((lo & 0x0000ff00u) << 8) | ((hi & 0x0000ff00u) << 16));
+    v1 = int(((lo >> 16) & 0x000000ffu) | (((hi >> 16) & 0x000000ffu) << 8) |
+             (((lo >> 16) & 0x0000ff00u) << 8) | (((hi >> 16) & 0x0000ff00u) << 16));
+#else
+    v0 = __byte_perm(lo, hi, 0x5140);
+    v1 = __byte_perm(lo, hi, 0x7362);
+#endif
+}

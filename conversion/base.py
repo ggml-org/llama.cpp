@@ -151,6 +151,7 @@ class ModelBase:
         self._has_ple = False
         self.dir_model = dir_model
         self.ftype = ftype
+        self._ftype_requested = ftype
         self.fname_out = fname_out
         self.is_big_endian = is_big_endian
         self.endianess = gguf.GGUFEndian.BIG if is_big_endian else gguf.GGUFEndian.LITTLE
@@ -182,6 +183,7 @@ class ModelBase:
         self.dir_model_card = dir_model  # overridden in convert_lora_to_gguf.py
         self._is_nvfp4 = False
         self._is_mxfp4 = False
+        self._is_fractional_q4 = False
         self._nvfp4_global_algo: str | None = None # checkpoint-wide NVFP4 quant_algo
         self._nvfp4_layer_algo: dict[str, str | None] = {} # per-layer quant_algo, keyed by HF module path
         self._prec_a4: dict[str, bool] = {} # gguf tensor name -> can use 4-bit (A4) activations
@@ -386,6 +388,8 @@ class ModelBase:
 
         if (quant_config := self.hparams.get("quantization_config")) and isinstance(quant_config, dict):
             quant_method = quant_config.get("quant_method")
+            if quant_method == "fractional_q4":
+                return
 
             def dequant_bitnet(weight: Tensor, scale: Tensor) -> Tensor:
                 weight = weight.view(torch.uint8)
@@ -1514,6 +1518,79 @@ class ModelBase:
         scale_names = (name + "_scale", name + "_scale_inv", name.removesuffix("weight") + "qscale_weight", name.removesuffix(".weight") + ".scale")
         return any(scale_name in self.model_tensors for scale_name in scale_names)
 
+    def modify_fractional_q4_tensors(
+        self, name: str, weight_packed: Tensor, weight_scale: Tensor, weight_offset: Tensor, bid: int | None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return weight_packed, weight_scale, weight_offset
+
+    def fractional_q4_extra_tensors(self, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        return ()
+
+    def _has_fractional_q4_tensors(self) -> bool:
+        for name in self.model_tensors:
+            if not name.endswith(".weight_packed"):
+                continue
+            base_name = name.removesuffix("_packed")
+            if base_name + "_scale" in self.model_tensors and base_name + "_offset" in self.model_tensors:
+                return True
+        return False
+
+    def _generate_fractional_q4_tensors(self):
+        preserve_q4_f = self._ftype_requested in (gguf.LlamaFileType.GUESSED, gguf.LlamaFileType.MOSTLY_Q4_F)
+
+        for name in list(self.model_tensors.keys()):
+            if not name.endswith(".weight_packed"):
+                continue
+
+            base_name = name.removesuffix("_packed")
+            scale_name = base_name + "_scale"
+            offset_name = base_name + "_offset"
+            if scale_name not in self.model_tensors or offset_name not in self.model_tensors:
+                continue
+
+            weight_packed = LazyTorchTensor.to_eager(self.model_tensors[name]())
+            weight_scale = LazyTorchTensor.to_eager(self.model_tensors[scale_name]())
+            weight_offset = LazyTorchTensor.to_eager(self.model_tensors[offset_name]())
+
+            if weight_packed.ndim != 2 or weight_scale.ndim != 2 or weight_offset.ndim != 2:
+                raise ValueError(f"Fractional Q4 tensor {base_name!r} must have 2D packed, scale and offset tensors")
+            if weight_packed.dtype != torch.uint8:
+                raise ValueError(f"Fractional Q4 tensor {base_name!r} packed data must be uint8, got {weight_packed.dtype}")
+            if weight_scale.dtype != torch.float16 or weight_offset.dtype != torch.float16:
+                raise ValueError(f"Fractional Q4 tensor {base_name!r} scale and offset must be float16")
+            if weight_scale.shape != weight_offset.shape:
+                raise ValueError(f"Fractional Q4 tensor {base_name!r} scale shape {list(weight_scale.shape)} does not match offset shape {list(weight_offset.shape)}")
+            if weight_scale.shape[0] != weight_packed.shape[0] or weight_scale.shape[1] * 256 != weight_packed.shape[1] * 2:
+                raise ValueError(f"Fractional Q4 tensor {base_name!r} has incompatible shapes: packed {list(weight_packed.shape)}, scale {list(weight_scale.shape)}")
+
+            bid = next((int(part) for part in base_name.split(".") if part.isdecimal()), None)
+            if preserve_q4_f:
+                weight_packed, weight_scale, weight_offset = self.modify_fractional_q4_tensors(
+                    base_name, weight_packed, weight_scale, weight_offset, bid
+                )
+
+            n_rows, n_groups = weight_scale.shape
+            p = weight_packed.contiguous().view(torch.uint8).reshape(n_rows, n_groups, 128)
+            s = weight_scale.contiguous().view(torch.uint8).reshape(n_rows, n_groups, 2)
+            o = weight_offset.contiguous().view(torch.uint8).reshape(n_rows, n_groups, 2)
+            raw = torch.cat([s, o, p], dim=-1).reshape(n_rows, n_groups * 132).contiguous().numpy()
+
+            if preserve_q4_f:
+                mapped_name = self.map_tensor_name(base_name)
+                self.gguf_writer.add_tensor(mapped_name, raw, raw_dtype=gguf.GGMLQuantizationType.Q4_F)
+                logger.info(f"Repacked {mapped_name} with shape [{n_rows}, {n_groups * 256}] and quantization Q4_F")
+            else:
+                dequantized = gguf.dequantize(raw, gguf.GGMLQuantizationType.Q4_F)
+                self.model_tensors[base_name] = lambda data=dequantized: torch.from_numpy(data)
+
+            del self.model_tensors[name]
+            del self.model_tensors[scale_name]
+            del self.model_tensors[offset_name]
+
+            if preserve_q4_f:
+                for extra_name, extra_tensor in self.fractional_q4_extra_tensors(base_name, bid):
+                    self.gguf_writer.add_tensor(extra_name, extra_tensor.float().numpy())
+
     def prepare_tensors(self):
         for name, load in self.model_tensors.items():
             if not name.endswith(".weight"):
@@ -1561,6 +1638,7 @@ class ModelBase:
 
         self._is_nvfp4 = quant_algo in ("NVFP4", "W4A16_NVFP4")
         self._is_mxfp4 = quant_method == "mxfp4"
+        self._is_fractional_q4 = self._has_fractional_q4_tensors()
 
         # Per-tensor NVFP4 precision.
         self._nvfp4_layer_algo = {}
@@ -1614,6 +1692,9 @@ class ModelBase:
                         if input_scale_name not in self.model_tensors:
                             self.model_tensors[input_scale_name] = inverse_scale(self.model_tensors.pop(name))
             self._generate_nvfp4_tensors()
+
+        if self._is_fractional_q4:
+            self._generate_fractional_q4_tensors()
 
         self._prepare_fp8_e4m3_tensors()
         self.dequant_model()
@@ -1701,6 +1782,8 @@ class ModelBase:
                         data_qtype = gguf.GGMLQuantizationType.TQ1_0
                     elif self.ftype == gguf.LlamaFileType.MOSTLY_TQ2_0:
                         data_qtype = gguf.GGMLQuantizationType.TQ2_0
+                    elif self.ftype == gguf.LlamaFileType.MOSTLY_Q4_F:
+                        data_qtype = gguf.GGMLQuantizationType.Q4_F
                     else:
                         raise ValueError(f"Unknown file type: {self.ftype.name}")
 
@@ -1774,6 +1857,8 @@ class ModelBase:
                 self.ftype = gguf.LlamaFileType.MOSTLY_MXFP4_MOE
             elif self._fp8_e4m3_preserved:
                 self.ftype = gguf.LlamaFileType.MOSTLY_F8_E4M3
+        if self._is_fractional_q4 and self._ftype_requested == gguf.LlamaFileType.GUESSED:
+            self.ftype = gguf.LlamaFileType.MOSTLY_Q4_F
 
         # Generate parameter weight class (useful for leader boards) if not yet determined
         if self.metadata.size_label is None and total_params > 0:

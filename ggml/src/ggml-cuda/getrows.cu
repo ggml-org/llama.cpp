@@ -5,7 +5,7 @@
 #include "dequantize.cuh"
 #include "convert.cuh"
 
-template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t, bool adjacent = false>
 static __global__ void k_get_rows(
         const void * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
         const int64_t ne00, /*const int64_t ne01, const int64_t ne02, const int64_t ne03,*/
@@ -37,8 +37,13 @@ static __global__ void k_get_rows(
             float2 v;
             dequantize_kernel(src0_row, ib, iqs, v);
 
-            dst_row[iybs + iqs + 0]        = ggml_cuda_cast<dst_t>(v.x);
-            dst_row[iybs + iqs + y_offset] = ggml_cuda_cast<dst_t>(v.y);
+            if constexpr (adjacent) {
+                dst_row[i00 + 0] = ggml_cuda_cast<dst_t>(v.x);
+                dst_row[i00 + 1] = ggml_cuda_cast<dst_t>(v.y);
+            } else {
+                dst_row[iybs + iqs + 0]        = ggml_cuda_cast<dst_t>(v.x);
+                dst_row[iybs + iqs + y_offset] = ggml_cuda_cast<dst_t>(v.y);
+            }
         }
     }
 }
@@ -159,7 +164,7 @@ static __global__ void k_get_rows_back_float(
     }
 }
 
-template<int qk, int qr, dequantize_kernel_t dq, typename dst_t>
+template<int qk, int qr, dequantize_kernel_t dq, typename dst_t, bool adjacent = false>
 static void get_rows_cuda_q(
         const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
         const int64_t ne00, const size_t nb01, const size_t nb02, const size_t nb03,
@@ -187,7 +192,7 @@ static void get_rows_cuda_q(
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
 
-    k_get_rows<qk, qr, dq><<<block_nums, block_dims, 0, stream>>>(
+    k_get_rows<qk, qr, dq, dst_t, adjacent><<<block_nums, block_dims, 0, stream>>>(
         src0_d, src1_d, dst_d,
         ne00, /*ne01, ne02, ne03,*/
         /*ne10,*/ ne11, ne12_fdv, /*ne13,*/
@@ -345,6 +350,10 @@ static void ggml_cuda_get_rows_switch_src0_type(
             break;
         case GGML_TYPE_Q4_1:
             get_rows_cuda_q<QK4_1, QR4_1, dequantize_q4_1>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_Q4_F:
+            get_rows_cuda_q<QK4_F, QR4_F, dequantize_q4_f, dst_t, true>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q5_0:

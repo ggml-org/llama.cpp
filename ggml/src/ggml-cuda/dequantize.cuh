@@ -119,6 +119,18 @@ static __device__ __forceinline__ void dequantize_q4_1(const void * vx, const in
     v.y = (v.y * dm.x) + dm.y;
 }
 
+static __device__ __forceinline__ void dequantize_q4_f(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q4_f * x = (const block_q4_f *) vx;
+
+    const float d = __half2float(x[ib].d);
+    const float o = __half2float(x[ib].o);
+
+    const int vui = x[ib].qs[iqs];
+
+    v.x = (d) * ((vui & 0x0F) + o);
+    v.y = (d) * ((vui >>   4) + o);
+}
+
 static __device__ __forceinline__ void dequantize_q5_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q5_0 * x = (const block_q5_0 *) vx;
 

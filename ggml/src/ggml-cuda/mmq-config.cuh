@@ -27,6 +27,7 @@
 enum ggml_cuda_mmq_sram_layout {
     GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_0,
     GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1,
+    GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_F,
     GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0,
     GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1,
     GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K,
@@ -41,6 +42,8 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride_base(ggml
             return MMQ_TILE_NE_K + MMQ_TILE_NE_K/QI4_0;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1:
             return MMQ_TILE_NE_K + MMQ_TILE_NE_K/QI4_1;
+        case GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_F:
+            return MMQ_TILE_NE_K + 2;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0:
             return 2*MMQ_TILE_NE_K + 2*MMQ_TILE_NE_K/QI8_0;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1:
@@ -61,7 +64,8 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride_base(ggml
 static __host__ int ggml_cuda_mmq_get_sram_padding(const ggml_cuda_mmq_sram_layout sram_layout, const int cc) {
     return (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) ||
         GGML_CUDA_CC_IS_RDNA1(cc) || GGML_CUDA_CC_IS_RDNA2(cc) ||
-        sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_0 || sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1 ? 1 : 4;
+        sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_0 || sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1 ||
+        sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_F ? 1 : 4;
 }
 
 static constexpr __device__ int ggml_cuda_mmq_get_sram_padding(const ggml_cuda_mmq_sram_layout sram_layout) {
@@ -69,7 +73,8 @@ static constexpr __device__ int ggml_cuda_mmq_get_sram_padding(const ggml_cuda_m
     GGML_UNUSED(sram_layout);
     return 1;
 #else
-    return sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_0 || sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1 ? 1 : 4;
+    return sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_0 || sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1 ||
+           sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_F ? 1 : 4;
 #endif // (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA) || defined(RDNA1) || defined(RDNA2)
 }
 
@@ -105,10 +110,16 @@ struct ggml_cuda_mmq_config {
     }
 
     __host__ bool use_mma(const int cc) const {
+        if (type == GGML_TYPE_Q4_F) {
+            return false;
+        }
         return amd_mfma_available(cc) || amd_wmma_available(cc) || turing_mma_available(cc);
     }
 
     constexpr __device__ bool use_mma() const {
+        if (type == GGML_TYPE_Q4_F) {
+            return false;
+        }
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)
         return true;
 #else
@@ -352,6 +363,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_TQ1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_TQ2_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_1);
+extern DECL_MMQ_CASE(GGML_TYPE_Q4_F);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_1);
 extern DECL_MMQ_CASE(GGML_TYPE_Q8_0);
