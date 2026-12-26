@@ -1094,19 +1094,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     // the vec kernel cases with an indexed bias are selected above
-    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 &&
+        K->ne[1] % FATTN_KQ_STRIDE == 0 && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+    const bool kv_quantized  = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+    const bool kv_bf16       = !kv_quantized && (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16);
+    const bool kv_prefer_vec = can_use_vector_kernel && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+        (kv_quantized || (kv_bf16 && Q->ne[1] == 1 && gqa_ratio <= 6));
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
-            const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
-
             // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4, a quantized K/V needs a row converter
             const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
-                (!quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
+                (!kv_quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
-            if (!quantized) {
+            if (!kv_prefer_vec) {
                 if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
                         !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
                     return BEST_FATTN_KERNEL_VEC;
@@ -1193,7 +1196,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+        if (!kv_prefer_vec) {
             if (Q->ne[1] == 1) {
                 if (!gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
