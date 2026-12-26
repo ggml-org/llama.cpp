@@ -578,6 +578,13 @@ void ggml_cuda_op_swiglu_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
 /* CUDA kernel + launcher for xIELU */
 
+static __device__ __forceinline__ float op_xielu(float x, float alpha_n, float alpha_p, float beta, float eps) {
+    if (x > 0.0f) {
+        return alpha_p * x * x + beta * x;
+    }
+    return (expm1f(fminf(x, eps)) - x) * alpha_n + beta * x;
+}
+
 template <typename T>
 static __global__ void xielu_kernel(const T * x, T * dst, const int k, float alpha_n, float alpha_p, float beta, float eps) {
     const int i = blockDim.x*blockIdx.x + threadIdx.x;
@@ -586,46 +593,71 @@ static __global__ void xielu_kernel(const T * x, T * dst, const int k, float alp
         return;
     }
 
-    const float xi = ggml_cuda_cast<float>(x[i]);
-
-    const float gate_pos = (xi > 0.0f);
-    const float y_pos = alpha_p * xi * xi + beta * xi;
-    const float min_v_eps = fminf(xi, eps);
-    const float y_neg = (expm1f(min_v_eps) - xi) * alpha_n + beta * xi;
-    const float out = gate_pos * y_pos + (1.0f - gate_pos) * y_neg;
-
-    dst[i] = ggml_cuda_cast<T>(out);
+    dst[i] = ggml_cuda_cast<T>(op_xielu(ggml_cuda_cast<float>(x[i]), alpha_n, alpha_p, beta, eps));
 }
 
 template <typename T>
-static void xielu_cuda(const T * x, T * dst, const int k, float alpha_n, float alpha_p, float beta, float eps, cudaStream_t stream) {
-    const int num_blocks = (k + CUDA_XIELU_BLOCK_SIZE) / CUDA_XIELU_BLOCK_SIZE;
-    xielu_kernel<<<num_blocks, CUDA_XIELU_BLOCK_SIZE, 0, stream>>>(x, dst, k, alpha_n, alpha_p, beta, eps);
+static __global__ void xielu_kernel_strided(const T * x, T * dst, const int k,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb0, const size_t nb1, const size_t nb2, const size_t nb3,
+        float alpha_n, float alpha_p, float beta, float eps) {
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t i0 = i % ne00;
+    const int64_t i1 = (i / ne00) % ne01;
+    const int64_t i2 = (i / (ne00 * ne01)) % ne02;
+    const int64_t i3 = i / (ne00 * ne01 * ne02);
+
+    const T * x_ptr = (const T *)((const char *) x + i0*nb00 + i1*nb01 + i2*nb02 + i3*nb03);
+    T * dst_ptr = (T *)((char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+
+    *dst_ptr = ggml_cuda_cast<T>(op_xielu(ggml_cuda_cast<float>(*x_ptr), alpha_n, alpha_p, beta, eps));
 }
 
-void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const void * src0_d = src0->data;
-    void * dst_d = dst->data;
-    cudaStream_t stream = ctx.stream();
-
-    GGML_ASSERT(ggml_is_contiguous(src0));
-
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16 ||  dst->type == GGML_TYPE_BF16);
-    GGML_ASSERT(src0->type == dst->type);
+template <typename T>
+static void xielu_cuda(const ggml_tensor * src0, ggml_tensor * dst, cudaStream_t stream) {
+    const T * x = (const T *) src0->data;
+    T * dst_d = (T *) dst->data;
+    const int k = ggml_nelements(src0);
 
     const float alpha_n = ggml_get_op_params_f32(dst, 1);
     const float alpha_p = ggml_get_op_params_f32(dst, 2);
     const float beta    = ggml_get_op_params_f32(dst, 3);
     const float eps     = ggml_get_op_params_f32(dst, 4);
 
-    if (src0->type == GGML_TYPE_F16) {
-        xielu_cuda((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), alpha_n, alpha_p, beta, eps, stream);
-    } else if (src0->type == GGML_TYPE_BF16) {
-        xielu_cuda((const nv_bfloat16 *)src0_d, (nv_bfloat16 *)dst_d, ggml_nelements(src0), alpha_n, alpha_p, beta, eps, stream);
+    const int num_blocks = (k + CUDA_XIELU_BLOCK_SIZE - 1) / CUDA_XIELU_BLOCK_SIZE;
+
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        xielu_kernel<<<num_blocks, CUDA_XIELU_BLOCK_SIZE, 0, stream>>>(x, dst_d, k, alpha_n, alpha_p, beta, eps);
     } else {
-        xielu_cuda((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), alpha_n, alpha_p, beta, eps, stream);
+        xielu_kernel_strided<<<num_blocks, CUDA_XIELU_BLOCK_SIZE, 0, stream>>>(x, dst_d, k,
+                src0->ne[0], src0->ne[1], src0->ne[2],
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
+                alpha_n, alpha_p, beta, eps);
+    }
+}
+
+void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16 ||  dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(src0->type == dst->type);
+    GGML_ASSERT(ggml_are_same_shape(src0, dst));
+
+    if (src0->type == GGML_TYPE_F16) {
+        xielu_cuda<half>(src0, dst, stream);
+    } else if (src0->type == GGML_TYPE_BF16) {
+        xielu_cuda<nv_bfloat16>(src0, dst, stream);
+    } else {
+        xielu_cuda<float>(src0, dst, stream);
     }
 }
 
