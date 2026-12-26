@@ -1,6 +1,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -2961,15 +2962,16 @@ struct test_timestep_embedding : public test_case {
     const std::array<int64_t, 4> ne_a;
     const int dim;
     const int max_period;
+    const float t_max;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, dim, max_period);
+        return VARS_TO_STR5(type, ne_a, dim, max_period, t_max);
     }
 
     test_timestep_embedding(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {2, 1, 1, 1},
-            int dim = 320, int max_period=10000)
-        : type(type), ne_a(ne_a), dim(dim), max_period(max_period)  {}
+            int dim = 320, int max_period=10000, float t_max = 1.0f)
+        : type(type), ne_a(ne_a), dim(dim), max_period(max_period), t_max(t_max)  {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
@@ -2979,6 +2981,26 @@ struct test_timestep_embedding : public test_case {
         ggml_set_name(out, "out");
 
         return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -t_max, t_max);
+        }
+    }
+
+    // backends round freq = exp(...) differently, and a large timestep scales that difference
+    double max_nmse_err() override {
+        return t_max > 1.0f ? 1e-4 : test_case::max_nmse_err();
+    }
+
+    // only CPU and Vulkan reduce large arguments before cos/sin
+    double max_nmse_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (t_max > 1.0f && strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
+            return INFINITY;
+        }
+        return test_case::max_nmse_err(backend);
     }
 };
 
@@ -4904,6 +4926,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 2, 10000));
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 7, 1000));
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 256, 10000));
+    // large timesteps, e.g. Chroma embeds 344 modulation indices x 1000
+    test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {344, 1, 1, 1}, 32, 10000, 400000.0f));
     test_cases.emplace_back(new test_leaky_relu());
     test_cases.emplace_back(new test_leaky_relu(GGML_TYPE_F32, {33, 2, 1, 1}, -0.25f));
 
