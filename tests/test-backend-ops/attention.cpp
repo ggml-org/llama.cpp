@@ -1551,6 +1551,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_rope(type, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
     }
 
+    // Long-context RoPE (n_ctx = 262144 > 32768*pi ~ 102943.7): verifies large-angle sin/cos range reduction
+    // across modes, types, and forward/backward passes (Vulkan/SPIR-V only guarantees trig precision in [-pi, pi]).
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
+            for (bool fw : {true, false}) {
+                test_cases.emplace_back(new test_rope(type, {128, 4, 16, 1}, 128, mode, 262144, 1.0f, 0.0f, 1.0f, false, 0, fw, false, 0, 0, 500000.0f));
+            }
+        }
+    }
+
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
     for (int kv : { 1024, 2048, }) {
