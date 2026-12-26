@@ -678,4 +678,171 @@ template [[host_name("kernel_mul_mm_id_tensor_tq1_0_f16")]]   kernel mul_mm_id_t
 template [[host_name("kernel_mul_mm_id_tensor_f8_e4m3_bf16")]] kernel mul_mm_id_tensor_t kernel_mul_mm_id_tensor<bfloat, bfloat, block_f8_e4m3, 2, dequantize_f8_e4m3, float, bfloat>;
 #endif
 
+// Narrow-B Q4_K x F32 Metal 4 tensor GEMM: stages dequantized A and F16-converted B in threadgroup memory and runs four static NK=16 matmul2d tiles per 64-weight K step.
+template<int NRB>
+kernel void kernel_mul_mm_tensor_q4_K_f32_4x16(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    (void) sgitg;
+
+    constexpr int NRA             = 64;
+    constexpr int NK              = 16;
+    constexpr int NSG             = 4;
+    constexpr int NUM_THREADS     = N_SIMDWIDTH * NSG; // 128
+    constexpr int THREADS_PER_ROW = NUM_THREADS / NRA; // 2
+    constexpr int SA_ELEMS        = NRA * NK;
+    constexpr int SB_ELEMS        = NRB * NK;
+
+    static_assert(THREADS_PER_ROW == 2, "kernel expects 2 threads per A row");
+    static_assert(sizeof(block_q4_K) % 16 == 0, "block_q4_K must be 16-byte aligned for uint4 loads");
+
+    const int K = args.ne00;
+    const int M = args.ne0;
+    const int N = args.ne1;
+
+    const int im  = tgpig.z;
+    const int i12 = im % FC_mul_mm_ne12;
+    const int i13 = im / FC_mul_mm_ne12;
+
+    const uint64_t offset0 = (i12 / FC_mul_mm_r2) * args.nb02 + (i13 / FC_mul_mm_r3) * args.nb03;
+    const uint64_t offset1 = i12 * args.nb12 + i13 * args.nb13;
+
+    const int ra = tgpig.y * NRA;
+    const int rb = tgpig.x * NRB;
+
+    threadgroup half * sa0 = (threadgroup half *) shmem;
+    threadgroup half * sa1 = sa0 + SA_ELEMS;
+    threadgroup half * sa2 = sa1 + SA_ELEMS;
+    threadgroup half * sa3 = sa2 + SA_ELEMS;
+    threadgroup half * sb0 = sa3 + SA_ELEMS;
+    threadgroup half * sb1 = sb0 + SB_ELEMS;
+    threadgroup half * sb2 = sb1 + SB_ELEMS;
+    threadgroup half * sb3 = sb2 + SB_ELEMS;
+
+    using tA_t = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+
+    tA_t tA0(sa0, dextents<int32_t, 2>(NK, NRA));
+    tA_t tA1(sa1, dextents<int32_t, 2>(NK, NRA));
+    tA_t tA2(sa2, dextents<int32_t, 2>(NK, NRA));
+    tA_t tA3(sa3, dextents<int32_t, 2>(NK, NRA));
+    tB_t tB0(sb0, dextents<int32_t, 2>(NK, NRB));
+    tB_t tB1(sb1, dextents<int32_t, 2>(NK, NRB));
+    tB_t tB2(sb2, dextents<int32_t, 2>(NK, NRB));
+    tB_t tB3(sb3, dextents<int32_t, 2>(NK, NRB));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            NRB, NRA, NK, false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<NSG>> mm;
+
+    auto cT = mm.template get_destination_cooperative_tensor<tB_t, tA_t, float>();
+
+    const int a_row   = tiitg / THREADS_PER_ROW;
+    const int kh      = tiitg % THREADS_PER_ROW;
+    const bool a_valid = (ra + a_row) < M;
+    device const block_q4_K * a_row_ptr = a_valid
+        ? (device const block_q4_K *) (srcA + offset0 + (uint64_t) (ra + a_row) * args.nb01)
+        : nullptr;
+
+    threadgroup half4 * sa_lo_dst = (threadgroup half4 *) ((kh == 0 ? sa0 : sa1) + a_row * NK);
+    threadgroup half4 * sa_hi_dst = (threadgroup half4 *) ((kh == 0 ? sa2 : sa3) + a_row * NK);
+
+    device const char * b_base = srcB + offset1;
+
+    constexpr int B_F4_PER_ROW = NK / 4;
+    constexpr int B_TOTAL_F4   = NRB * B_F4_PER_ROW;
+
+    for (int loop_k = 0; loop_k < K; loop_k += 64) {
+        if (a_valid) {
+            const int blk  = loop_k >> 8;
+            const int pair = (loop_k >> 6) & 3;
+            device const block_q4_K * xb = a_row_ptr + blk;
+
+            const float d    = (float) xb->d;
+            const float dmin = (float) xb->dmin;
+
+            const uchar2 sc0 = get_scale_min_k4_just2(pair * 2, 0, xb->scales);
+            const uchar2 sc1 = get_scale_min_k4_just2(pair * 2, 1, xb->scales);
+
+            const half dl0 = half(d * (float) sc0[0]);
+            const half ml0 = half(-dmin * (float) sc0[1]);
+            const half dl1 = half(d * (float) sc1[0]);
+            const half ml1 = half(-dmin * (float) sc1[1]);
+
+            // each thread loads 16 qs bytes and unpacks 16 low-nibble + 16 high-nibble weights
+            const uint4 u = *(device const uint4 *) (xb->qs + 32 * pair + 16 * kh);
+            const uchar4 q0 = as_type<uchar4>(u.x);
+            const uchar4 q1 = as_type<uchar4>(u.y);
+            const uchar4 q2 = as_type<uchar4>(u.z);
+            const uchar4 q3 = as_type<uchar4>(u.w);
+
+            sa_lo_dst[0] = fma(half4(q0 & 0x0F), dl0, ml0);
+            sa_lo_dst[1] = fma(half4(q1 & 0x0F), dl0, ml0);
+            sa_lo_dst[2] = fma(half4(q2 & 0x0F), dl0, ml0);
+            sa_lo_dst[3] = fma(half4(q3 & 0x0F), dl0, ml0);
+
+            sa_hi_dst[0] = fma(half4(q0 >> 4), dl1, ml1);
+            sa_hi_dst[1] = fma(half4(q1 >> 4), dl1, ml1);
+            sa_hi_dst[2] = fma(half4(q2 >> 4), dl1, ml1);
+            sa_hi_dst[3] = fma(half4(q3 >> 4), dl1, ml1);
+        } else {
+            sa_lo_dst[0] = half4(0);
+            sa_lo_dst[1] = half4(0);
+            sa_lo_dst[2] = half4(0);
+            sa_lo_dst[3] = half4(0);
+
+            sa_hi_dst[0] = half4(0);
+            sa_hi_dst[1] = half4(0);
+            sa_hi_dst[2] = half4(0);
+            sa_hi_dst[3] = half4(0);
+        }
+
+        for (int idx4 = tiitg; idx4 < B_TOTAL_F4; idx4 += NUM_THREADS) {
+            const int b_row = idx4 / B_F4_PER_ROW;
+            const int b_c4  = idx4 % B_F4_PER_ROW;
+            const int off   = b_row * NK + b_c4 * 4;
+            if (rb + b_row < N) {
+                device const float4 * bp = (device const float4 *) (b_base + (uint64_t) (rb + b_row) * args.nb11) + (loop_k >> 2) + b_c4;
+                *((threadgroup half4 *) (sb0 + off)) = half4(bp[0]);
+                *((threadgroup half4 *) (sb1 + off)) = half4(bp[4]);
+                *((threadgroup half4 *) (sb2 + off)) = half4(bp[8]);
+                *((threadgroup half4 *) (sb3 + off)) = half4(bp[12]);
+            } else {
+                *((threadgroup half4 *) (sb0 + off)) = half4(0);
+                *((threadgroup half4 *) (sb1 + off)) = half4(0);
+                *((threadgroup half4 *) (sb2 + off)) = half4(0);
+                *((threadgroup half4 *) (sb3 + off)) = half4(0);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tB0, tA0, cT);
+        mm.run(tB1, tA1, cT);
+        mm.run(tB2, tA2, cT);
+        mm.run(tB3, tA3, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int tileM = min(NRA, M - ra);
+    const int tileN = min(NRB, N - rb);
+
+    device float * dstTile = (device float *) dst + (uint64_t) im * N * M + (uint64_t) rb * M + ra;
+    auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
+    cT.store(tD);
+}
+
+typedef decltype(kernel_mul_mm_tensor_q4_K_f32_4x16<16>) mul_mm_tensor_q4k_4x16_t;
+
+template [[host_name("kernel_mul_mm_tensor_q4_K_f32_4x16_m64_nb16")]] kernel mul_mm_tensor_q4k_4x16_t kernel_mul_mm_tensor_q4_K_f32_4x16<16>;
+template [[host_name("kernel_mul_mm_tensor_q4_K_f32_4x16_m64_nb32")]] kernel mul_mm_tensor_q4k_4x16_t kernel_mul_mm_tensor_q4_K_f32_4x16<32>;
+template [[host_name("kernel_mul_mm_tensor_q4_K_f32_4x16_m64_nb64")]] kernel mul_mm_tensor_q4k_4x16_t kernel_mul_mm_tensor_q4_K_f32_4x16<64>;
+
 #endif // GGML_METAL_HAS_TENSOR

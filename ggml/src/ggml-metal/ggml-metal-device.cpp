@@ -1056,6 +1056,34 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool use_tensor = has_tensor && !prec_f32;
 
+    if (ggml_metal_op_mul_mat_use_mm_tensor_q4_k_4x16(op, has_tensor)) {
+        constexpr int nra_nb = 64;
+        const int nrb_nb = (op->ne[1] <= 16) ? 16 : ((op->ne[1] <= 32) ? 32 : 64);
+
+        snprintf(base, 256, "kernel_mul_mm_tensor_q4_K_f32_4x16_m64_nb%d", nrb_nb);
+        snprintf(name, 256, "%s_ne12=%d_ne13=%d_r2=%d_r3=%d", base, ne12, ne13, r2, r3);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+        if (!res.pipeline) {
+            ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+            ggml_metal_cv_set_int16(cv, ne12, FC_MUL_MM + 2);
+            ggml_metal_cv_set_int16(cv, ne13, FC_MUL_MM + 3);
+            ggml_metal_cv_set_int16(cv, r2,   FC_MUL_MM + 4);
+            ggml_metal_cv_set_int16(cv, r3,   FC_MUL_MM + 5);
+
+            res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+            ggml_metal_cv_free(cv);
+        }
+
+        res.nr0  = nra_nb;
+        res.nr1  = nrb_nb;
+        res.smem = (size_t) (nra_nb + nrb_nb) * 64 * sizeof(ggml_fp16_t);
+        res.nsg  = 4;
+        return res;
+    }
+
     // src0 in the operand type can wrap device memory directly, which requires aligned rows
     const bool direct = use_tensor &&
         (tsrc0 == GGML_TYPE_F16 || (tsrc0 == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&

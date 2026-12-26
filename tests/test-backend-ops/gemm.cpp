@@ -1387,6 +1387,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    // Metal 4 narrow-B Q4_K tensor GEMM (nb16/nb32/nb64): non-multiple M/N, broadcast batches, padded src1 rows, positive activations
+    test_cases.emplace_back(new test_mul_mat    (GGML_TYPE_Q4_K, GGML_TYPE_F32, 4100, 16, 512, {2, 2}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat    (GGML_TYPE_Q4_K, GGML_TYPE_F32, 4100, 21, 512, {2, 2}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat    (GGML_TYPE_Q4_K, GGML_TYPE_F32, 4100, 43, 512, {2, 2}, {2, 1}));
+    test_cases.emplace_back(new test_mul_mat    (GGML_TYPE_Q4_K, GGML_TYPE_F32, 4100, 32, 512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 768));
+    test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4100, 43, 512, {1, 1}, {1, 1}));
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));

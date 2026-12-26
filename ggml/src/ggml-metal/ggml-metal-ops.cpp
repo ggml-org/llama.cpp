@@ -2854,7 +2854,9 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
-    if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+    if (props_dev->has_simdgroup_mm &&
+        !ggml_metal_op_mul_mat_use_mm_tensor_q4_k_4x16(op, props_dev->has_tensor) &&
+        ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 
