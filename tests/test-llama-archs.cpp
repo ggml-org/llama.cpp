@@ -55,6 +55,7 @@ struct tensor_data_params {
     size_t seed;
     float  stdev;
     bool   pos_invariant; // remove the dependency on the absolute position where weights allow it
+    bool   router_ramp = true; // see fill_exp_probs_b
 };
 
 // fills the values of one tensor, the name carries whatever the property needs
@@ -128,7 +129,12 @@ static void fill_resid_gate(std::vector<float> & dst, const char * name, const t
 }
 
 // a random router bias can tie within the noise between the backends, a ramp keeps the top-k selection the same
-static void fill_exp_probs_b(std::vector<float> & dst, const char *, const tensor_data_params &) {
+// without the ramp the selection depends on the input, used only where results are compared on the same device
+static void fill_exp_probs_b(std::vector<float> & dst, const char *, const tensor_data_params & params) {
+    if (!params.router_ramp) {
+        std::fill(dst.begin(), dst.end(), 0.0f);
+        return;
+    }
     for (size_t i = 0; i < dst.size(); i++) {
         dst[i] = 2.0f*i;
     }
@@ -1094,7 +1100,7 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, const bool router_ramp = true) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1104,7 +1110,7 @@ static llama_model_ptr get_model(
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
 
-    tensor_data_params tensor_params = { seed, stdev, pos_invariant };
+    tensor_data_params tensor_params = { seed, stdev, pos_invariant, router_ramp };
     llama_model_ptr model(gguf_ctx != nullptr ?
         llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
         llama_model_load_from_file_ptr(file, model_params));
@@ -1118,8 +1124,8 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f, const bool router_ramp = true) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, router_ramp);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1731,7 +1737,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 std::string status_nmse      = "\033[1;33mSKIP\033[0m";
                 std::string status_roundtrip = "\033[1;33mSKIP\033[0m";
                 std::string status_mixed     = "\033[1;33mSKIP\033[0m";
-                char nmse_str[12] = {0};
+                char nmse_str[32] = {0};
                 char mixed_str[12] = {0};
 
                 bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty()) ||
@@ -1759,6 +1765,19 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+
+                        // with the experts selected by the input, the copy of the host experts must match experts in device memory on the same device
+                        if (dc.experts && dc.moe_cache_size == 0) {
+                            auto ref  = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, nullptr,   0, 0.0f, false);
+                            auto host = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, 0, 0.0f, false);
+                            const double nmse_routed = nmse(get_logits(ref.first.get(), ref.second.get(), tokens, encode),
+                                                            get_logits(host.first.get(), host.second.get(), tokens, encode));
+                            snprintf(nmse_str, sizeof(nmse_str), "(%.2e, routed %.2e)", nmse_val, nmse_routed);
+                            if (!(nmse_routed <= 1e-4)) { // NaN fails too
+                                test_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m";
+                            }
                         }
 
                         // chunked decode matches a single batch only with causal attention over a memory
