@@ -879,8 +879,9 @@ static const ggml_backend_reg_i ggml_backend_hrx_reg_interface = {
 };
 
 ggml_backend_reg_t ggml_backend_hrx_reg(void) {
-    static ggml_hrx_reg_context reg_ctx;
-    static ggml_backend_reg     reg = { GGML_BACKEND_API_VERSION, ggml_backend_hrx_reg_interface, &reg_ctx };
+    // never freed: on Windows, HRX release at process exit waits forever for worker threads the OS already stopped
+    static ggml_hrx_reg_context & reg_ctx = *new ggml_hrx_reg_context;
+    static ggml_backend_reg       reg     = { GGML_BACKEND_API_VERSION, ggml_backend_hrx_reg_interface, &reg_ctx };
 
     static std::once_flag once;
     std::call_once(once, [] {
