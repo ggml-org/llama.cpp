@@ -946,8 +946,18 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    const bool threads_batch_auto = params.cpuparams_batch.n_threads < 0;
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+
+    // prompt processing is compute bound, so a hybrid CPU can use every P-core thread for it
+    if (threads_batch_auto && !params.cpuparams_batch.mask_valid) {
+        const int32_t n_threads_batch = common_cpu_get_num_math_batch();
+        if (n_threads_batch > 0) {
+            params.cpuparams_batch.n_threads = n_threads_batch;
+        }
+    }
 
     postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.cpuparams);
     postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);
