@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-memory-recurrent.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -201,6 +202,35 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+    }
+
+    // seq_id < 0 matches any sequence, but a recurrent state can only be removed whole
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_memory_recurrent mem(*model, true, GGML_TYPE_F32, GGML_TYPE_F32,
+                false, 4, 2, 0, false, [](int32_t) { return false; });
+
+        auto fill = [&]() {
+            mem.cells[0].pos = 0;
+            mem.cells[0].seq_id = { 0 };
+            mem.cells[1].pos = 0;
+            mem.cells[1].seq_id = { 1 };
+            mem.used = 2;
+        };
+
+        fill();
+        GGML_ASSERT(!mem.seq_rm(-1, 1, -1));
+        GGML_ASSERT(mem.used == 2);
+
+        GGML_ASSERT(mem.seq_rm(-1, -1, -1));
+        GGML_ASSERT(mem.used == 0);
+        GGML_ASSERT(mem.cells[0].is_empty() && mem.cells[1].is_empty());
+
+        fill();
+        GGML_ASSERT(!mem.seq_rm(2, -1, -1));
+        GGML_ASSERT(mem.used == 2);
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they
