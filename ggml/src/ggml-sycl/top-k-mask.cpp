@@ -429,73 +429,57 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     dpct::queue_ptr stream = ctx.stream();
 
-    const int max_wg_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
-    const size_t block_size = static_cast<size_t>(
-        max_wg_size > 0 ? std::min(SYCL_TOP_K_MASK_BLOCK_SIZE, max_wg_size) : SYCL_TOP_K_MASK_BLOCK_SIZE);
+    const int64_t e_extra = n_top * n_blk;
+    const int64_t n_wg    = std::max<int64_t>(n_top, 1);
 
-    const size_t n_blocks_y = static_cast<size_t>((n_res + static_cast<int64_t>(block_size) - 1) / static_cast<int64_t>(block_size));
-    const bool   use_slm    = n_top <= 4096;
-    const size_t slm_elems  = use_slm ? static_cast<size_t>(std::max<int64_t>(1, n_top)) : 1;
+    // one sub-group per pick: rank the pick among the picks of its row, then write its block at that rank
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(nrows), static_cast<size_t>(n_wg) * WARP_SIZE),
+                          sycl::range<2>(1, WARP_SIZE)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int64_t ir   = item.get_group(0);
+            const int64_t k    = item.get_group(1);
+            const int64_t lane = item.get_local_id(1);
+            const int64_t i1   = ir % ne1;
+            const int64_t i2   = (ir / ne1) % ne2;
+            const int64_t i3   = ir / (ne1 * ne2);
 
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<int32_t, 1> picks(sycl::range<1>(slm_elems), cgh);
-        cgh.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(nrows), n_blocks_y * block_size),
-                              sycl::range<2>(1, block_size)),
-            [=](sycl::nd_item<2> item) {
-                const int64_t ir  = item.get_group(0);
-                const int64_t by  = item.get_group(1);
-                const int64_t tid = item.get_local_id(1);
-                const int64_t wg  = item.get_local_range(1);
-                const int64_t i1  = ir % ne1;
-                const int64_t i2  = (ir / ne1) % ne2;
-                const int64_t i3  = ir / (ne1 * ne2);
+            T             * dst_row   = dst_d   + i1 * sd1 + i2 * sd2 + i3 * sd3;
+            const int32_t * top_k_row = top_k_d + i1 * sk1 + i2 * sk2 + i3 * sk3;
 
-                T             * dst_row   = dst_d   + i1 * sd1 + i2 * sd2 + i3 * sd3;
-                const int32_t * top_k_row = top_k_d + i1 * sk1 + i2 * sk2 + i3 * sk3;
-
-                if (use_slm) {
-                    for (int64_t j = tid; j < n_top; j += wg) {
-                        picks[j] = top_k_row[j * sk0];
-                    }
-                    sycl::group_barrier(item.get_group());
+            auto emit = [&](const int64_t e, int32_t c) {
+                c = (c >= 0 && c < n_kv) ? c : -1;
+                if constexpr (std::is_same_v<T, int32_t>) {
+                    dst_row[e] = c;
+                } else {
+                    dst_row[e] = static_cast<T>(c >= 0 ? 0.0f : -INFINITY);
                 }
+            };
 
-                const int64_t e = by * wg + tid;
-                if (e < n_res) {
-                    int32_t c = -1;
-                    int64_t d = e;
-                    if (e < n_top * n_blk) {
-                        const int64_t k = e / n_blk;
-                        const int32_t p = use_slm ? picks[k] : top_k_row[k * sk0];
-                        int64_t r = 0;
-                        for (int64_t j = 0; j < n_top; ++j) {
-                            const int32_t pj = use_slm ? picks[j] : top_k_row[j * sk0];
-                            r += (pj < p || (pj == p && j < k)) ? 1 : 0;
-                        }
-                        d = r * n_blk + (e % n_blk);
-                        bool live = (p >= 0 && p < n_pick);
-                        if (live && score_d) {
-                            live = score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY;
-                        }
-                        if (live) {
-                            c = blocks_d ? blocks_d[(e % n_blk) * sb0 + p * sb1] : p;
-                        }
-                    } else if (e < n_top * n_blk + n_extra) {
-                        c = extra_d[(e - n_top * n_blk) * se0 + i1 * se1 + i2 * se2 + i3 * se3];
-                    }
-                    if (c < 0 || c >= n_kv) {
-                        c = -1;
-                    }
-
-                    if constexpr (std::is_same_v<T, int32_t>) {
-                        dst_row[d] = c;
-                    } else {
-                        dst_row[d] = static_cast<T>(c >= 0 ? 0.0f : -INFINITY);
-                    }
+            if (k < n_top) {
+                const int32_t p = top_k_row[k * sk0];
+                int r = 0;
+                for (int64_t j = lane; j < n_top; j += WARP_SIZE) {
+                    const int32_t pj = top_k_row[j * sk0];
+                    r += (pj < p || (pj == p && j < k)) ? 1 : 0;
                 }
-            });
-    });
+                const int64_t d = sycl::reduce_over_group(item.get_sub_group(), r, sycl::plus<int>()) * n_blk;
+
+                bool live = p >= 0 && p < n_pick;
+                if (live && score_d) {
+                    live = score_d[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3] > -INFINITY;
+                }
+                for (int64_t i = lane; i < n_blk && d + i < n_res; i += WARP_SIZE) {
+                    emit(d + i, live ? (blocks_d ? blocks_d[i * sb0 + p * sb1] : p) : -1);
+                }
+            }
+
+            // the extra cells and the padding, written by all work-groups of the row
+            for (int64_t e = e_extra + k * WARP_SIZE + lane; e < n_res; e += n_wg * WARP_SIZE) {
+                const int64_t i = e - e_extra;
+                emit(e, i < n_extra ? extra_d[i * se0 + i1 * se1 + i2 * se2 + i3 * se3] : -1);
+            }
+        });
 }
 
 void ggml_sycl_op_top_k_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
