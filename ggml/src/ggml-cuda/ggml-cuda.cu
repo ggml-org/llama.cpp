@@ -2638,6 +2638,14 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+#ifdef GGML_USE_HIP
+    // HIP takes new kernel argument memory on each graph update and frees it only when the executable is destroyed
+    CUDA_CHECK(cudaGraphExecDestroy(instance));
+    instance.handle = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+    return;
+#endif // GGML_USE_HIP
+
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
