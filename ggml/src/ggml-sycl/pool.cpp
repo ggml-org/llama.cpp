@@ -54,7 +54,7 @@ static void pool2d_nchw_kernel(
             for (int j = bw; j < ew; j += 1) {
                 Ti cur = i_ptr[i * iw + j];
                 switch (op) {
-                    case GGML_OP_POOL_AVG: res += (cur / (kh * kw)); break;
+                    case GGML_OP_POOL_AVG: res += (To) cur / (kh * kw); break;
                     case GGML_OP_POOL_MAX: res = sycl::max(res, (To)cur); break;
                     default:
                         res = (To) sycl::nan(uint32_t(0));
@@ -113,12 +113,12 @@ static void pool1d_ncw_kernel(
     o_ptr[cur_ow] = res;
 }
 
-void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+template <typename T>
+static void ggml_sycl_op_pool2d_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
+    const T *     src0_dd = static_cast<const T *>(dst->src[0]->data);
     float *       dst_dd  = static_cast<float *>(dst->data);
 
     const int32_t * opts = (const int32_t *)dst->op_params;
@@ -152,12 +152,12 @@ void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         });
 }
 
-void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+template <typename T>
+static void ggml_sycl_op_pool1d_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
+    const T *     src0_dd = static_cast<const T *>(dst->src[0]->data);
     float *       dst_dd  = static_cast<float *>(dst->data);
 
     const int32_t * opts = (const int32_t *)dst->op_params;
@@ -182,4 +182,22 @@ void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                               parallel_elements, src0_dd, dst_dd, op,
                               item_ct1);
         });
+}
+
+void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->type == GGML_TYPE_F16) {
+        ggml_sycl_op_pool2d_impl<sycl::half>(ctx, dst);
+    } else {
+        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+        ggml_sycl_op_pool2d_impl<float>(ctx, dst);
+    }
+}
+
+void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->type == GGML_TYPE_F16) {
+        ggml_sycl_op_pool1d_impl<sycl::half>(ctx, dst);
+    } else {
+        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+        ggml_sycl_op_pool1d_impl<float>(ctx, dst);
+    }
 }
