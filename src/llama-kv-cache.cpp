@@ -2635,17 +2635,33 @@ static bool kv_convert_from_f32(ggml_type dst_type, const float * src, uint8_t *
     if (dst_type == GGML_TYPE_BF16) {
         auto * dst_bf16 = reinterpret_cast<ggml_bf16_t *>(dst);
         ggml_fp32_to_bf16_row(src, dst_bf16, total);
+        for (int64_t i = 0; i < total; ++i) {
+            if ((dst_bf16[i].bits & 0x7F80u) == 0x7F80u) {
+                return false;
+            }
+        }
         return true;
     }
 
     const auto * traits = ggml_get_type_traits(dst_type);
-    if (!traits || !traits->from_float_ref || traits->blck_size <= 0 || (n_cols % traits->blck_size) != 0) {
+    if (!traits || !traits->from_float_ref || !traits->to_float || traits->blck_size <= 0 || (n_cols % traits->blck_size) != 0) {
         return false;
     }
 
     const size_t row_bytes = ggml_row_size(dst_type, n_cols);
+    std::vector<float> check_row((size_t) n_cols);
     for (int64_t r = 0; r < n_rows; ++r) {
-        traits->from_float_ref(src + (size_t) r * (size_t) n_cols, dst + (size_t) r * row_bytes, n_cols);
+        uint8_t * row_dst = dst + (size_t) r * row_bytes;
+        traits->from_float_ref(src + (size_t) r * (size_t) n_cols, row_dst, n_cols);
+        if (!ggml_validate_row_data(dst_type, row_dst, row_bytes)) {
+            return false;
+        }
+        traits->to_float(row_dst, check_row.data(), n_cols);
+        for (int64_t c = 0; c < n_cols; ++c) {
+            if (!std::isfinite(check_row[(size_t) c])) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -2699,7 +2715,10 @@ static bool kv_type_supports_sparse_f32_roundtrip(ggml_type type, uint32_t n_col
 }
 
 bool llama_kv_cache::supports_sparse_kv() const {
-    if (other != nullptr || layers.empty() || kv_file != nullptr) {
+    if (other != nullptr || layers.empty() || kv_file != nullptr || ctxs_bufs.no_alloc || hparams.is_mla()) {
+        return false;
+    }
+    if (!layers[0].k || !layers[0].v) {
         return false;
     }
     if (n_rot_k != 0 || n_rot_v != 0) {
@@ -2723,7 +2742,10 @@ bool llama_kv_cache::supports_sparse_kv() const {
             return false;
         }
         const uint32_t n_embd_gqa = n_head_kv * head_dim_k;
-        if (kv_l.k_stream.empty() || kv_l.v_stream.empty() || !kv_l.k_stream[0] || !kv_l.v_stream[0]) {
+        if (!kv_l.k || !kv_l.v ||
+            kv_l.k_stream.empty() || kv_l.v_stream.empty() ||
+            !kv_l.k_stream[0] || !kv_l.v_stream[0] ||
+            !kv_l.k_stream[0]->data || !kv_l.v_stream[0]->data) {
             return false;
         }
         if (!kv_type_supports_sparse_f32_roundtrip(kv_l.k_stream[0]->type, n_embd_gqa) ||
@@ -2734,18 +2756,22 @@ bool llama_kv_cache::supports_sparse_kv() const {
     return true;
 }
 
-int32_t llama_kv_cache::seq_inject_sparse_kv(
+int32_t llama_kv_cache::validate_sparse_inject(
         llama_seq_id seq_id,
         llama_pos pos_offset,
         uint32_t n_tokens,
         const llama_kv_layer_view * req_layers,
-        uint32_t n_layers) {
+        uint32_t n_layers) const {
     if (!supports_sparse_kv()) {
         LLAMA_LOG_ERROR("%s: KV cache configuration does not support sparse KV injection\n", __func__);
         return -1;
     }
-    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
-        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+    if (has_pending_ops()) {
+        LLAMA_LOG_ERROR("%s: cannot inject sparse KV while deferred stream copy or RoPE shift is pending\n", __func__);
+        return -1;
+    }
+    if (!is_valid_sparse_seq_id(seq_id)) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d (n_seq_max=%u)\n", __func__, seq_id, n_seq_max);
         return -1;
     }
     if (pos_offset < 0 || n_tokens == 0 || !req_layers) {
@@ -2769,7 +2795,6 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
         return -1;
     }
 
-    // Validate all requested layers before mutating any cache state
     std::unordered_set<uint32_t> seen_layers;
     seen_layers.reserve(n_layers);
     for (uint32_t i = 0; i < n_layers; ++i) {
@@ -2779,8 +2804,8 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
             return -1;
         }
         auto it = map_layer_ids.find((int32_t) lv.layer_idx);
-        if (it == map_layer_ids.end()) {
-            LLAMA_LOG_ERROR("%s: layer %u not owned by this KV cache\n", __func__, lv.layer_idx);
+        if (it == map_layer_ids.end() || layers[it->second].il != lv.layer_idx) {
+            LLAMA_LOG_ERROR("%s: layer %u is not a canonical KV owner in this KV cache\n", __func__, lv.layer_idx);
             return -1;
         }
         if (!seen_layers.insert(lv.layer_idx).second) {
@@ -2797,8 +2822,9 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
             return -1;
         }
         const auto & kv_l = layers[it->second];
-        if (!kv_l.k_stream[strm] || !kv_l.v_stream[strm]) {
-            LLAMA_LOG_ERROR("%s: layer %u missing K/V stream tensor\n", __func__, il);
+        if (!kv_l.k_stream[strm] || !kv_l.v_stream[strm] ||
+            !kv_l.k_stream[strm]->data || !kv_l.v_stream[strm]->data) {
+            LLAMA_LOG_ERROR("%s: layer %u missing allocated K/V stream tensor\n", __func__, il);
             return -1;
         }
         if (v_trans && ggml_is_quantized(kv_l.v_stream[strm]->type)) {
@@ -2806,6 +2832,51 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
             return -1;
         }
     }
+    return 0;
+}
+
+int32_t llama_kv_cache::seq_inject_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * req_layers,
+        uint32_t n_layers) {
+    const int32_t vrc = validate_sparse_inject(seq_id, pos_offset, n_tokens, req_layers, n_layers);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+
+    // Preallocate staging/working buffers before mutating sequence state so ordinary OOM fails
+    // before replacement begins.
+    size_t max_staging_bytes = 0;
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        const auto & kv_l = layers[map_layer_ids.at((int32_t) lv.layer_idx)];
+        const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
+        max_staging_bytes = std::max(max_staging_bytes, (size_t) n_tokens * ggml_row_size(kv_l.k_stream[strm]->type, n_embd_gqa));
+        if (!v_trans) {
+            max_staging_bytes = std::max(max_staging_bytes, (size_t) n_tokens * ggml_row_size(kv_l.v_stream[strm]->type, n_embd_gqa));
+        } else {
+            max_staging_bytes = std::max(max_staging_bytes, (size_t) n_tokens * ggml_type_size(kv_l.v_stream[strm]->type));
+        }
+    }
+    std::vector<uint8_t> staging;
+    staging.reserve(max_staging_bytes);
+    std::vector<float> v_trans_f32;
+    if (v_trans) {
+        v_trans_f32.reserve(n_tokens);
+    }
+
+    struct cell_run {
+        uint32_t cell_from;
+        uint32_t cell_to;
+        uint32_t tok_off;
+    };
+    std::vector<cell_run> runs;
+    runs.reserve(n_tokens);
 
     // Clear existing sequence state and allocate cells via find_slot() + apply_ubatch()
     seq_rm(seq_id, -1, -1);
@@ -2827,12 +2898,20 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
 
     apply_ubatch(sinfo, ubatch);
 
-    struct cell_run {
-        uint32_t cell_from;
-        uint32_t cell_to;
-        uint32_t tok_off;
-    };
-    std::vector<cell_run> runs;
+    bool committed = false;
+    struct rollback_guard {
+        llama_kv_cache  * self;
+        llama_seq_id      seq_id;
+        uint32_t          strm;
+        const slot_info & sinfo;
+        bool            & committed;
+        ~rollback_guard() {
+            if (!committed) {
+                self->state_clear(seq_id, strm, sinfo);
+            }
+        }
+    } guard { this, seq_id, strm, sinfo, committed };
+
     {
         const auto & idxs = sinfo.idxs[0];
         uint32_t i0 = 0;
@@ -2847,8 +2926,6 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
     }
 
     const uint32_t kv_size = cells.size();
-    std::vector<uint8_t> staging;
-    std::vector<float>   v_trans_f32;
 
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
@@ -2866,7 +2943,6 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
             if (!kv_convert_from_f32(k_tensor->type, lv.k_f32 + (size_t) r.tok_off * n_embd_gqa,
                                      staging.data(), n_embd_gqa, rlen)) {
                 LLAMA_LOG_ERROR("%s: failed to convert/validate K values for layer %u\n", __func__, il);
-                state_clear(seq_id, strm, sinfo);
                 return -1;
             }
             ggml_backend_tensor_set(k_tensor, staging.data(), (size_t) r.cell_from * k_row_bytes, staging.size());
@@ -2880,7 +2956,6 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
                 if (!kv_convert_from_f32(v_tensor->type, lv.v_f32 + (size_t) r.tok_off * n_embd_gqa,
                                          staging.data(), n_embd_gqa, rlen)) {
                     LLAMA_LOG_ERROR("%s: failed to convert/validate V values for layer %u\n", __func__, il);
-                    state_clear(seq_id, strm, sinfo);
                     return -1;
                 }
                 ggml_backend_tensor_set(v_tensor, staging.data(), (size_t) r.cell_from * v_row_bytes, staging.size());
@@ -2897,7 +2972,6 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
                     }
                     if (!kv_convert_from_f32(v_tensor->type, v_trans_f32.data(), staging.data(), rlen, 1)) {
                         LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
-                        state_clear(seq_id, strm, sinfo);
                         return -1;
                     }
                     const size_t dst_off = ((size_t) r.cell_from + (size_t) j * kv_size) * v_el_bytes;
@@ -2907,6 +2981,7 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
         }
     }
 
+    committed = true;
     return 0;
 }
 
@@ -2920,8 +2995,12 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
         LLAMA_LOG_ERROR("%s: KV cache configuration does not support sparse KV extraction\n", __func__);
         return -1;
     }
-    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
-        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+    if (has_pending_ops()) {
+        LLAMA_LOG_ERROR("%s: cannot extract sparse KV while deferred stream copy or RoPE shift is pending\n", __func__);
+        return -1;
+    }
+    if (!is_valid_sparse_seq_id(seq_id)) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d (n_seq_max=%u)\n", __func__, seq_id, n_seq_max);
         return -1;
     }
     if (pos_start < 0 || n_tokens == 0 || !req_layers || n_layers == 0) {
@@ -2988,7 +3067,7 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
             return -1;
         }
         auto it = map_layer_ids.find((int32_t) lv.layer_idx);
-        if (it == map_layer_ids.end()) {
+        if (it == map_layer_ids.end() || layers[it->second].il != lv.layer_idx) {
             return -1;
         }
         const uint32_t il = lv.layer_idx;
@@ -3001,7 +3080,7 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
         const auto & kv_l = layers[it->second];
         ggml_tensor * k_tensor = kv_l.k_stream[strm];
         ggml_tensor * v_tensor = kv_l.v_stream[strm];
-        if (!k_tensor || !v_tensor) {
+        if (!k_tensor || !v_tensor || !k_tensor->data || !v_tensor->data) {
             return -1;
         }
         if (v_trans && ggml_is_quantized(v_tensor->type)) {
@@ -3092,6 +3171,8 @@ const slot_info_vec_t *   sinfos_in) {
         clear(true);
     }
 
+    bool any_cells_read = false;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
@@ -3103,6 +3184,8 @@ const slot_info_vec_t *   sinfos_in) {
             }
             continue;
         }
+
+        any_cells_read = true;
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
@@ -3125,6 +3208,13 @@ const slot_info_vec_t *   sinfos_in) {
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }
+    }
+
+    // For a per-sequence restore where the serialized sub-cache held zero cells across all streams
+    // (e.g. a global-only iSWA snapshot restoring over a destination that had SWA cells), clear
+    // the destination sequence once so stale sub-cache cells cannot survive restoration.
+    if (seq_id != -1 && !any_cells_read) {
+        seq_rm(seq_id, -1, -1);
     }
 }
 

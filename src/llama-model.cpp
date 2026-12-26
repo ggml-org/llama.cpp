@@ -3429,6 +3429,9 @@ int32_t llama_model_rope_freq_factors(
     if (rope_freqs->type != GGML_TYPE_F32 || rope_freqs->ne[0] <= 0) {
         return -1;
     }
+    if (!rope_freqs->buffer || !rope_freqs->data) {
+        return -1;
+    }
     const uint32_t n = (uint32_t) rope_freqs->ne[0];
     if (!out_factors || max_factors < n) {
         return -1;

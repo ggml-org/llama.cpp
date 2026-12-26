@@ -5192,6 +5192,17 @@ void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
 
+bool llama_context_memory_update(llama_context * ctx, bool optimize) {
+    if (!ctx) {
+        return false;
+    }
+    try {
+        return ctx->memory_update(optimize);
+    } catch (...) {
+        return false;
+    }
+}
+
 float * llama_get_logits(llama_context * ctx) {
     ctx->synchronize();
 
@@ -5494,12 +5505,63 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+bool llama_context_get_rope_params_layer(
+        const struct llama_context * ctx,
+        int32_t                      il,
+        float                      * out_freq_base,
+        float                      * out_freq_scale,
+        uint32_t                   * out_n_rot,
+        int32_t                    * out_n_offs,
+        int32_t                    * out_rope_type,
+        float                      * out_ext_factor,
+        float                      * out_factors,
+        uint32_t                     max_factors,
+        uint32_t                   * out_n_factors) {
+    if (!ctx || il < 0) {
+        return false;
+    }
+    const auto & model = ctx->get_model();
+    if ((uint32_t) il >= model.hparams.n_layer_all || (uint32_t) il >= model.layers.size()) {
+        return false;
+    }
+    const llama_rope_params rp = model.get_rope_params(ctx->get_cparams(), il);
+    if (out_freq_base)  { *out_freq_base  = rp.freq_base;  }
+    if (out_freq_scale) { *out_freq_scale = rp.freq_scale; }
+    if (out_n_rot)      { *out_n_rot      = rp.n_rot;      }
+    if (out_n_offs)     { *out_n_offs     = rp.n_offs;     }
+    if (out_rope_type)  { *out_rope_type  = (int32_t) rp.type; }
+    if (out_ext_factor) { *out_ext_factor = rp.ext_factor; }
+    if (out_n_factors)  { *out_n_factors  = 0; }
+
+    if (rp.factors != nullptr) {
+        if (rp.factors->type != GGML_TYPE_F32 || rp.factors->ne[0] <= 0 ||
+            !rp.factors->buffer || !rp.factors->data) {
+            return false;
+        }
+        const uint32_t n = (uint32_t) rp.factors->ne[0];
+        if (out_n_factors) {
+            *out_n_factors = n;
+        }
+        if (out_factors != nullptr) {
+            if (max_factors < n) {
+                return false;
+            }
+            ggml_backend_tensor_get(rp.factors, out_factors, 0, (size_t) n * sizeof(float));
+        }
+    }
+    return true;
+}
+
 bool llama_memory_supports_sparse_kv(llama_memory_t mem) {
     if (!mem) {
         return false;
     }
 
-    return mem->supports_sparse_kv();
+    try {
+        return mem->supports_sparse_kv();
+    } catch (...) {
+        return false;
+    }
 }
 
 int32_t llama_memory_seq_inject_sparse_kv(
@@ -5513,7 +5575,11 @@ int32_t llama_memory_seq_inject_sparse_kv(
         return -1;
     }
 
-    return mem->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens, layers, n_layers);
+    try {
+        return mem->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens, layers, n_layers);
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t llama_memory_seq_extract_sparse_kv(
@@ -5527,7 +5593,11 @@ int32_t llama_memory_seq_extract_sparse_kv(
         return -1;
     }
 
-    return mem->seq_extract_sparse_kv(seq_id, pos_start, n_tokens, layers, n_layers);
+    try {
+        return mem->seq_extract_sparse_kv(seq_id, pos_start, n_tokens, layers, n_layers);
+    } catch (...) {
+        return -1;
+    }
 }
 
 // llama state API

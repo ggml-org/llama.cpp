@@ -635,6 +635,23 @@ extern "C" {
     LLAMA_API bool     llama_model_is_swa_layer       (const struct llama_model * model, int32_t il);
     LLAMA_API bool     llama_model_has_kv_layer       (const struct llama_model * model, int32_t il);
 
+    // Query effective runtime RoPE parameters for layer `il` on `ctx` (incorporating context overrides).
+    // If out_factors is non-null and the layer uses per-pair frequency factors, writes them into
+    // out_factors (up to max_factors) and sets *out_n_factors (0 when uniform 1.0 factors apply).
+    // Returns true on success, false on invalid ctx/il, unavailable factor storage, or buffer overflow.
+    LLAMA_API bool llama_context_get_rope_params_layer(
+            const struct llama_context * ctx,
+            int32_t                      il,
+            float                      * out_freq_base,
+            float                      * out_freq_scale,
+            uint32_t                   * out_n_rot,
+            int32_t                    * out_n_offs,
+            int32_t                    * out_rope_type,
+            float                      * out_ext_factor,
+            float                      * out_factors,
+            uint32_t                     max_factors,
+            uint32_t                   * out_n_factors);
+
     // Returns the number of classifier outputs (only valid for classifier models)
     // Undefined behavior for non-classifier models
     LLAMA_API uint32_t llama_model_n_cls_out(const struct llama_model * model);
@@ -890,14 +907,23 @@ extern "C" {
         float  * v_f32; // [n_tokens * n_kv_heads * head_dim] row-major
     };
 
-    // Check if the memory supports sparse-layer external KV injection/extraction
+    // Check if the memory supports external KV storage import/export
     LLAMA_API bool llama_memory_supports_sparse_kv(llama_memory_t mem);
 
-    // Inject post-RoPE K/V tensors for a set of layers into seq_id at positions
-    // [pos_offset, pos_offset + n_tokens). Clears any existing state of seq_id first.
-    // For hybrid iSWA memories, each sub-cache (base / SWA) must receive either all
-    // or none of its layers; an omitted sub-cache stays empty for seq_id.
-    // Returns 0 on success, negative on error (leaving seq_id cleared on failure).
+    // Replace seq_id's KV state at positions [pos_offset, pos_offset + n_tokens) with post-RoPE
+    // K/V tensors for canonical physical KV-owning layers.
+    // - Ordinary KV caches require complete coverage of all physical layers.
+    // - Hybrid iSWA memories require complete coverage of base (global) layers and either all or
+    //   none of the SWA layers (SWA-only injection is rejected). When SWA layers are omitted,
+    //   kv_swa remains empty for seq_id while seq_pos_min()/seq_pos_max() fall back to kv_base
+    //   until ordinary decoding populates SWA positions.
+    // - Fails closed if any deferred stream copy or RoPE shift is pending; callers must
+    //   flush pending memory updates (llama_context_memory_update(ctx, false)) and
+    //   synchronize outstanding context compute (llama_synchronize) before calling.
+    // - Preflight validation failures (bad seq_id, coverage, geometry, pending ops) preserve
+    //   existing state; failures after replacement begins (allocation, non-finite conversion)
+    //   leave seq_id cleared.
+    // Returns 0 on success, -2 if KV cells cannot be allocated, or -1 on other errors.
     LLAMA_API int32_t llama_memory_seq_inject_sparse_kv(
             llama_memory_t                     mem,
             llama_seq_id                       seq_id,
@@ -906,8 +932,11 @@ extern "C" {
             const struct llama_kv_layer_view * layers,
             uint32_t                           n_layers);
 
-    // Extract stored K/V tensors for requested layers of seq_id at positions
+    // Extract stored K/V tensors for selected canonical KV-owning layers of seq_id at positions
     // [pos_start, pos_start + n_tokens) into caller-owned f32 buffers.
+    // Fails closed if any deferred stream copy or RoPE shift is pending; callers must
+    // flush pending memory updates (llama_context_memory_update(ctx, false)) and
+    // synchronize outstanding context compute (llama_synchronize) before calling.
     // Returns 0 on success, negative on error.
     LLAMA_API int32_t llama_memory_seq_extract_sparse_kv(
             llama_memory_t                         mem,
@@ -1211,6 +1240,11 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+
+    // Apply pending memory updates (for example, deferred KV stream copies or RoPE shifts)
+    // and optionally optimize the memory layout.
+    // Returns true if an update was performed, false if no update was needed or on error.
+    LLAMA_API bool llama_context_memory_update(struct llama_context * ctx, bool optimize);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

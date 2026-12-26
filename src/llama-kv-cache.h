@@ -187,6 +187,20 @@ public:
     //
 
     bool has_layer(uint32_t il) const { return map_layer_ids.find((int32_t) il) != map_layer_ids.end(); }
+    bool owns_layer(uint32_t il) const {
+        const auto it = map_layer_ids.find((int32_t) il);
+        return it != map_layer_ids.end() && layers[it->second].il == il;
+    }
+    bool is_valid_sparse_seq_id(llama_seq_id seq_id) const {
+        return seq_id >= 0 && (uint32_t) seq_id < n_seq_max && (size_t) seq_id < seq_to_stream.size();
+    }
+    bool has_pending_ops() const { return !sc_info.empty() || get_has_shift(); }
+    int32_t validate_sparse_inject(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * req_layers,
+            uint32_t n_layers) const;
     uint32_t get_n_layers() const { return (uint32_t) layers.size(); }
 
     uint32_t get_size()     const;

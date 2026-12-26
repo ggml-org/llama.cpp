@@ -280,6 +280,14 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
     if (!supports_sparse_kv() || !layers || n_layers == 0 || n_tokens == 0 || pos_offset < 0) {
         return -1;
     }
+    if (!kv_base->is_valid_sparse_seq_id(seq_id) || !kv_swa->is_valid_sparse_seq_id(seq_id)) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+        return -1;
+    }
+    if (kv_base->has_pending_ops() || kv_swa->has_pending_ops()) {
+        LLAMA_LOG_ERROR("%s: cannot inject sparse KV while deferred stream copy or RoPE shift is pending\n", __func__);
+        return -1;
+    }
 
     std::vector<llama_kv_layer_view> base_layers;
     std::vector<llama_kv_layer_view> swa_layers;
@@ -288,21 +296,24 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
 
     for (uint32_t i = 0; i < n_layers; ++i) {
         const uint32_t il = layers[i].layer_idx;
-        if (kv_base->has_layer(il)) {
+        if (kv_base->owns_layer(il)) {
             base_layers.push_back(layers[i]);
-        } else if (kv_swa->has_layer(il)) {
+        } else if (kv_swa->owns_layer(il)) {
             swa_layers.push_back(layers[i]);
         } else {
-            LLAMA_LOG_ERROR("%s: layer %u not owned by base or SWA KV cache\n", __func__, il);
+            LLAMA_LOG_ERROR("%s: layer %u is not a canonical owner in base or SWA KV cache\n", __func__, il);
             return -1;
         }
     }
 
-    if (base_layers.empty() && swa_layers.empty()) {
+    // Complete coverage or global-only coverage is supported; SWA-only injection is rejected
+    // because base must remain a superset of SWA positions once ordinary decoding appends.
+    if (base_layers.empty()) {
+        LLAMA_LOG_ERROR("%s: SWA-only sparse KV injection is unsupported; base layers are required\n", __func__);
         return -1;
     }
-    if (!base_layers.empty() && base_layers.size() != kv_base->get_n_layers()) {
-        LLAMA_LOG_ERROR("%s: base KV cache requires all %u layers or 0 (got %zu)\n",
+    if (base_layers.size() != kv_base->get_n_layers()) {
+        LLAMA_LOG_ERROR("%s: base KV cache requires all %u layers (got %zu)\n",
                 __func__, kv_base->get_n_layers(), base_layers.size());
         return -1;
     }
@@ -312,16 +323,40 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
         return -1;
     }
 
-    // Always clear both sub-caches for seq_id so an omitted sub-cache stays strictly empty
+    // Preflight-validate both sub-cache requests completely BEFORE mutating either sub-cache
+    // so validation failures leave existing sequence state intact.
+    if (kv_base->validate_sparse_inject(seq_id, pos_offset, n_tokens,
+            base_layers.data(), (uint32_t) base_layers.size()) != 0) {
+        return -1;
+    }
+    if (!swa_layers.empty() &&
+        kv_swa->validate_sparse_inject(seq_id, pos_offset, n_tokens,
+            swa_layers.data(), (uint32_t) swa_layers.size()) != 0) {
+        return -1;
+    }
+
+    // Replacement begins here: any failure or exception clears both sub-caches for seq_id.
+    bool committed = false;
+    struct iswa_rollback_guard {
+        llama_kv_cache * base;
+        llama_kv_cache * swa;
+        llama_seq_id     seq_id;
+        bool           & committed;
+        ~iswa_rollback_guard() {
+            if (!committed) {
+                base->seq_rm(seq_id, -1, -1);
+                swa ->seq_rm(seq_id, -1, -1);
+            }
+        }
+    } guard { kv_base.get(), kv_swa.get(), seq_id, committed };
+
     kv_base->seq_rm(seq_id, -1, -1);
     kv_swa ->seq_rm(seq_id, -1, -1);
 
-    if (!base_layers.empty()) {
+    {
         const int32_t rc = kv_base->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens,
                 base_layers.data(), (uint32_t) base_layers.size());
         if (rc != 0) {
-            kv_base->seq_rm(seq_id, -1, -1);
-            kv_swa ->seq_rm(seq_id, -1, -1);
             return rc;
         }
     }
@@ -330,12 +365,11 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
         const int32_t rc = kv_swa->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens,
                 swa_layers.data(), (uint32_t) swa_layers.size());
         if (rc != 0) {
-            kv_base->seq_rm(seq_id, -1, -1);
-            kv_swa ->seq_rm(seq_id, -1, -1);
             return rc;
         }
     }
 
+    committed = true;
     return 0;
 }
 
@@ -348,6 +382,13 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv(
     if (!supports_sparse_kv() || !layers || n_layers == 0 || n_tokens == 0 || pos_start < 0) {
         return -1;
     }
+    if (!kv_base->is_valid_sparse_seq_id(seq_id) || !kv_swa->is_valid_sparse_seq_id(seq_id)) {
+        return -1;
+    }
+    if (kv_base->has_pending_ops() || kv_swa->has_pending_ops()) {
+        LLAMA_LOG_ERROR("%s: cannot extract sparse KV while deferred stream copy or RoPE shift is pending\n", __func__);
+        return -1;
+    }
 
     std::vector<llama_kv_layer_mut_view> base_layers;
     std::vector<llama_kv_layer_mut_view> swa_layers;
@@ -356,9 +397,9 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv(
 
     for (uint32_t i = 0; i < n_layers; ++i) {
         const uint32_t il = layers[i].layer_idx;
-        if (kv_base->has_layer(il)) {
+        if (kv_base->owns_layer(il)) {
             base_layers.push_back(layers[i]);
-        } else if (kv_swa->has_layer(il)) {
+        } else if (kv_swa->owns_layer(il)) {
             swa_layers.push_back(layers[i]);
         } else {
             return -1;
