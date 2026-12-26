@@ -5006,6 +5006,136 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
     rc.check(name, std::move(out), n_rows);
 }
 
+// verify embd_cache parity across cold misses, warm hits, tiled chunks, audio bypass, and mixed batches
+static bool check_embd_cache(const std::string & fname, llama_model * text_model, const test_model & tm,
+        const backend_config & bc, const std::vector<std::vector<float>> & ref_outputs) {
+    mtmd_context_params params = mtmd_context_params_default();
+    params.use_gpu             = bc.dev != nullptr;
+    params.device              = bc.dev;
+    params.print_timings       = false;
+    params.n_threads           = 4;
+    params.warmup              = true;
+    params.embd_cache_size_mib = 16;
+
+    mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model, params));
+    if (!ctx) {
+        return false;
+    }
+
+    auto inputs = make_inputs(tm);
+    if (inputs.size() != ref_outputs.size()) {
+        return false;
+    }
+
+    auto encode_input = [&](mtmd_bitmap * bmp, std::vector<float> & out, mtmd::input_chunk_ptr * first_out) -> bool {
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        const std::string text = mtmd_default_marker();
+        mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+        const mtmd_bitmap * ptr = bmp;
+        if (mtmd_tokenize(ctx.get(), chunks.ptr.get(), &txt, &ptr, 1) != 0) {
+            return false;
+        }
+        out.clear();
+        for (size_t i = 0; i < chunks.size(); i++) {
+            const mtmd_input_chunk * chunk = chunks[i];
+            if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                continue;
+            }
+            if (first_out && !(*first_out)) {
+                first_out->reset(mtmd_input_chunk_copy(chunk));
+            }
+            mtmd::batch_ptr batch(mtmd_batch_init(ctx.get()));
+            if (mtmd_batch_add_chunk(batch.get(), chunk) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+                return false;
+            }
+            const size_t n = mtmd_input_chunk_get_n_tokens(chunk) * (size_t) tm.n_embd_out;
+            const float * embd = mtmd_batch_get_output_embd(batch.get(), chunk);
+            if (!embd) {
+                return false;
+            }
+            out.insert(out.end(), embd, embd + n);
+        }
+        return true;
+    };
+
+    mtmd::input_chunk_ptr cached_chunk;
+    for (size_t k = 0; k < inputs.size(); k++) {
+        mtmd_bitmap_set_id(inputs[k].bmp.ptr.get(), ("cache-" + inputs[k].name).c_str());
+        std::vector<float> cold, warm;
+        if (!encode_input(inputs[k].bmp.ptr.get(), cold, k == 0 ? &cached_chunk : nullptr) ||
+                !encode_input(inputs[k].bmp.ptr.get(), warm, nullptr)) {
+            return false;
+        }
+        if (cold.size() != ref_outputs[k].size() || !(nmse(ref_outputs[k], cold) < 1e-5)) {
+            return false;
+        }
+        if (tm.vision && warm != cold) {
+            return false;
+        }
+        if (!tm.vision && (warm.size() != ref_outputs[k].size() || !(nmse(ref_outputs[k], warm) < 1e-5))) {
+            return false;
+        }
+    }
+
+    // mixed hit + miss batch: cached_chunk hits cache while a fresh image misses and populates it
+    if (tm.test_batch && cached_chunk) {
+        std::vector<uint8_t> rgb(32 * 32 * 3, 64);
+        mtmd::bitmap fresh(32, 32, rgb.data());
+        mtmd_bitmap_set_id(fresh.ptr.get(), "cache-fresh-mix");
+        mtmd::input_chunks fresh_chunks(mtmd_input_chunks_init());
+        const std::string text = mtmd_default_marker();
+        mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+        const mtmd_bitmap * ptr = fresh.ptr.get();
+        if (mtmd_tokenize(ctx.get(), fresh_chunks.ptr.get(), &txt, &ptr, 1) != 0) {
+            return false;
+        }
+        const mtmd_input_chunk * fresh_chunk = nullptr;
+        for (size_t i = 0; i < fresh_chunks.size(); i++) {
+            if (mtmd_input_chunk_get_type(fresh_chunks[i]) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                fresh_chunk = fresh_chunks[i];
+                break;
+            }
+        }
+        if (!fresh_chunk) {
+            return false;
+        }
+        mtmd::batch_ptr mix(mtmd_batch_init(ctx.get()));
+        if (mtmd_batch_add_chunk(mix.get(), cached_chunk.get()) != 0 ||
+                mtmd_batch_add_chunk(mix.get(), fresh_chunk) != 0 ||
+                mtmd_batch_encode(mix.get()) != 0) {
+            return false;
+        }
+        const size_t n0 = mtmd_input_chunk_get_n_tokens(cached_chunk.get()) * (size_t) tm.n_embd_out;
+        const size_t n1 = mtmd_input_chunk_get_n_tokens(fresh_chunk) * (size_t) tm.n_embd_out;
+        const float * e0 = mtmd_batch_get_output_embd(mix.get(), cached_chunk.get());
+        const float * e1 = mtmd_batch_get_output_embd(mix.get(), fresh_chunk);
+        if (!e0 || !e1) {
+            return false;
+        }
+        const std::vector<float> got0(e0, e0 + n0);
+        const std::vector<float> got1(e1, e1 + n1);
+        const std::vector<float> ref0(ref_outputs[0].begin(), ref_outputs[0].begin() + n0);
+        if (!(nmse(ref0, got0) < 1e-5)) {
+            return false;
+        }
+        // re-encoding the same mixed batch should now be a full cache hit with bit-identical outputs
+        mtmd::batch_ptr mix2(mtmd_batch_init(ctx.get()));
+        if (mtmd_batch_add_chunk(mix2.get(), cached_chunk.get()) != 0 ||
+                mtmd_batch_add_chunk(mix2.get(), fresh_chunk) != 0 ||
+                mtmd_batch_encode(mix2.get()) != 0) {
+            return false;
+        }
+        const float * e0_hit = mtmd_batch_get_output_embd(mix2.get(), cached_chunk.get());
+        const float * e1_hit = mtmd_batch_get_output_embd(mix2.get(), fresh_chunk);
+        if (!e0_hit || !e1_hit ||
+                std::vector<float>(e0_hit, e0_hit + n0) != got0 ||
+                std::vector<float>(e1_hit, e1_hit + n1) != got1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // returns false on error, if an output is not finite, or if a step grows the compute buffers
 static bool run_model(const std::string & fname, llama_model * text_model, const test_model & tm,
         const backend_config & bc, std::vector<std::vector<float>> & outputs) {
@@ -5026,6 +5156,9 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     run_ctx rc = { bc, ctx.get(), mtmd_get_compute_buffer_size(ctx.get()), outputs };
     if (tm.vision || tm.audio) {
         run_encode(rc, tm);
+        if (rc.ok && tm.test_decode && !check_embd_cache(fname, text_model, tm, bc, outputs)) {
+            rc.fail("embd_cache", "cached and uncached outputs mismatch");
+        }
     }
     if (tm.stream) {
         run_stream(rc, tm);

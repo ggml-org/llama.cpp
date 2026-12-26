@@ -2740,6 +2740,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_BATCH_MAX_TOKENS"));
     add_opt(common_arg(
+        {"--mtmd-embd-cache-mib"}, "N",
+        string_format("maximum RAM in MiB for image embedding cache (default: %d, 0 = disabled)", params.mtmd_embd_cache_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --mtmd-embd-cache-mib must be >= 0");
+            }
+            params.mtmd_embd_cache_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_EMBD_CACHE_MIB"));
+    add_opt(common_arg(
         {"--video-fps"}, "N",
         string_format("target video frame rate (default: %.1f)", params.video_fps),
         [](common_params & params, const std::string & value) {

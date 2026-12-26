@@ -653,6 +653,7 @@ struct common_params {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
+    int mtmd_embd_cache_mib = 0;
 
     // for video input
     float       video_fps                   = 4.0f;
