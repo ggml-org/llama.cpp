@@ -1,6 +1,7 @@
 #include "rvv_kernels.h"
 
 #include "common.h"
+#include "ggml-cpu-impl.h"
 #include "ggml.h"
 #include "ops.h"
 #include "string.h"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 
 #if !defined(__riscv_v) || !defined(__riscv_v_intrinsic)
@@ -35,99 +37,11 @@ auto align_up(size_t value, size_t alignment) {
 }
 
 static inline bool flash_attn_ext_supported_d_vlen1024_vf16(int64_t d) {
-    return d > 0 && d <= 128;
+    return d > 0 && d <= 256;
 }
 
 static inline bool flash_attn_ext_supported_shape_vlen1024_vf16(int64_t DK, int64_t DV) {
     return flash_attn_ext_supported_d_vlen1024_vf16(DK) && flash_attn_ext_supported_d_vlen1024_vf16(DV);
-}
-
-static inline float reduce_sum_f32m4_vlen1024(vfloat32m4_t v, size_t vl) {
-    vfloat32m1_t s_v = __riscv_vfmv_v_f_f32m1(0.0f, 1);
-    s_v              = __riscv_vfredusum_vs_f32m4_f32m1(v, s_v, vl);
-    return __riscv_vfmv_f_s_f32m1_f32(s_v);
-}
-
-static inline float reduce_sum_f32m2_vlen1024(vfloat32m2_t v, size_t vl) {
-    vfloat32m1_t s_v = __riscv_vfmv_v_f_f32m1(0.0f, 1);
-    s_v              = __riscv_vfredusum_vs_f32m2_f32m1(v, s_v, vl);
-    return __riscv_vfmv_f_s_f32m1_f32(s_v);
-}
-
-// Adapted from ggml_v_expf_m2 in vec.h. This is accurate enough for softmax.
-static inline vfloat32m2_t rvv_expf_approx_f32m2(vfloat32m2_t x, size_t vl) {
-    const vfloat32m2_t r = __riscv_vfmv_v_f_f32m2(0x1.8p23f, vl);
-    const vfloat32m2_t z = __riscv_vfmacc_vf_f32m2(r, 0x1.715476p+0f, x, vl);
-    const vfloat32m2_t n = __riscv_vfsub_vv_f32m2(z, r, vl);
-    const vfloat32m2_t b =
-        __riscv_vfnmsac_vf_f32m2(__riscv_vfnmsac_vf_f32m2(x, 0x1.62e4p-1f, n, vl), 0x1.7f7d1cp-20f, n, vl);
-    const vuint32m2_t  e = __riscv_vsll_vx_u32m2(__riscv_vreinterpret_v_f32m2_u32m2(z), 23, vl);
-    const vfloat32m2_t k = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vadd_vx_u32m2(e, 0x3f800000, vl));
-    const vbool16_t    c = __riscv_vmfgt_vf_f32m2_b16(__riscv_vfabs_v_f32m2(n, vl), 126.0f, vl);
-    const vfloat32m2_t u = __riscv_vfmul_vv_f32m2(b, b, vl);
-    const vfloat32m2_t j = __riscv_vfmacc_vv_f32m2(
-        __riscv_vfmul_vf_f32m2(b, 0x1.ffffecp-1f, vl),
-        __riscv_vfmacc_vv_f32m2(
-            __riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(0x1.fffdb6p-2f, vl), 0x1.555e66p-3f, b, vl),
-            __riscv_vfmacc_vf_f32m2(__riscv_vfmv_v_f_f32m2(0x1.573e2ep-5f, vl), 0x1.0e4020p-7f, b, vl), u, vl),
-        u, vl);
-
-    if (!__riscv_vcpop_m_b16(c, vl)) {
-        return __riscv_vfmacc_vv_f32m2(k, j, k, vl);
-    }
-
-    const vbool16_t    dm = __riscv_vmfle_vf_f32m2_b16(n, 0.0f, vl);
-    const vuint32m2_t  d  = __riscv_vmerge_vxm_u32m2(__riscv_vmv_v_x_u32m2(0, vl), 0x82000000, dm, vl);
-    const vfloat32m2_t s1 = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vadd_vx_u32m2(d, 0x7f000000, vl));
-    const vfloat32m2_t s2 = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vsub_vv_u32m2(e, d, vl));
-    const vfloat32m2_t r1 =
-        __riscv_vmerge_vvm_f32m2(__riscv_vfmacc_vv_f32m2(k, k, j, vl),
-                                 __riscv_vfmul_vv_f32m2(__riscv_vfmacc_vv_f32m2(s2, s2, j, vl), s1, vl), c, vl);
-    return __riscv_vmerge_vvm_f32m2(r1, __riscv_vfmul_vv_f32m2(s1, s1, vl),
-                                    __riscv_vmfgt_vf_f32m2_b16(__riscv_vfabs_v_f32m2(n, vl), 192.0f, vl), vl);
-}
-
-static inline vfloat32m2_t rvv_tanh_approx_f32m2(vfloat32m2_t x, size_t vl) {
-    const vfloat32m2_t abs_x       = __riscv_vfabs_v_f32m2(x, vl);
-    const vfloat32m2_t neg_2_abs   = __riscv_vfmul_vf_f32m2(abs_x, -2.0f, vl);
-    const vfloat32m2_t exp_term    = rvv_expf_approx_f32m2(neg_2_abs, vl);
-    const vfloat32m2_t numerator   = __riscv_vfsub_vf_f32m2(exp_term, 1.0f, vl);
-    const vfloat32m2_t denominator = __riscv_vfadd_vf_f32m2(exp_term, 1.0f, vl);
-    const vfloat32m2_t tanh_abs    = __riscv_vfneg_v_f32m2(__riscv_vfdiv_vv_f32m2(numerator, denominator, vl), vl);
-    const vbool16_t    neg_mask    = __riscv_vmflt_vf_f32m2_b16(x, 0.0f, vl);
-    const vfloat32m2_t tanh_neg    = __riscv_vfneg_v_f32m2(tanh_abs, vl);
-    return __riscv_vmerge_vvm_f32m2(tanh_abs, tanh_neg, neg_mask, vl);
-}
-
-static void rvv_softcap_tanh_inplace_f32(float * dst, int64_t dst_stride, int64_t tile_rows, int64_t n, float softcap) {
-    for (int tq = 0; tq < tile_rows; ++tq, dst += dst_stride) {
-        float * dst_row   = dst;
-        int64_t remaining = n;
-        while (remaining > 0) {
-            const size_t vl = __riscv_vsetvl_e32m2(remaining);
-            vfloat32m2_t v  = __riscv_vle32_v_f32m2(dst_row, vl);
-            v               = rvv_tanh_approx_f32m2(v, vl);
-            v               = __riscv_vfmul_vf_f32m2(v, softcap, vl);
-            __riscv_vse32_v_f32m2(dst_row, v, vl);
-            dst_row += vl;
-            remaining -= vl;
-        }
-    }
-}
-
-static inline float rvv_softmax_exp_inplace_f32(float * dst, int64_t n, float max_value) {
-    float row_sum = 0.0f;
-    while (n > 0) {
-        const size_t vl = __riscv_vsetvl_e32m2(n);
-        vfloat32m2_t v  = __riscv_vle32_v_f32m2(dst, vl);
-        v               = __riscv_vfsub_vf_f32m2(v, max_value, vl);
-        v               = rvv_expf_approx_f32m2(v, vl);
-        __riscv_vse32_v_f32m2(dst, v, vl);
-        row_sum += reduce_sum_f32m2_vlen1024(v, vl);
-        dst += vl;
-        n -= vl;
-    }
-    return row_sum;
 }
 
 static inline float rvv_add_max_inplace_f32(float * dst, const float * src, int64_t n) {
@@ -174,135 +88,6 @@ static inline float rvv_softcap_add_max_inplace_f32(float * dst, const float * s
         n -= vl;
     }
     return max_val;
-}
-
-static inline void rvv_zero_f32(float * dst, int64_t n) {
-    while (n > 0) {
-        const size_t       vl = __riscv_vsetvl_e32m4(n);
-        const vfloat32m4_t z  = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-        __riscv_vse32_v_f32m4(dst, z, vl);
-        dst += vl;
-        n -= vl;
-    }
-}
-
-static inline void rvv_scale_f32(float * dst, float scale, int64_t n) {
-    while (n > 0) {
-        const size_t vl = __riscv_vsetvl_e32m4(n);
-        vfloat32m4_t v  = __riscv_vle32_v_f32m4(dst, vl);
-        v               = __riscv_vfmul_vf_f32m4(v, scale, vl);
-        __riscv_vse32_v_f32m4(dst, v, vl);
-        dst += vl;
-        n -= vl;
-    }
-}
-
-static inline void rvv_add_inplace_f32(float *       dst,
-                                       int64_t       dst_stride,
-                                       const float * src,
-                                       int64_t       src_stride,
-                                       int64_t       tile_rows,
-                                       int64_t       n) {
-    for (int tq = 0; tq < tile_rows; ++tq, dst += dst_stride, src += src_stride) {
-        int64_t       remaining = n;
-        float *       dst_row   = dst;
-        const float * src_row   = src;
-        while (remaining > 0) {
-            const size_t vl   = __riscv_vsetvl_e32m4(remaining);
-            vfloat32m4_t vdst = __riscv_vle32_v_f32m4(dst_row, vl);
-            vfloat32m4_t vsrc = __riscv_vle32_v_f32m4(src_row, vl);
-            vdst              = __riscv_vfadd_vv_f32m4(vdst, vsrc, vl);
-            __riscv_vse32_v_f32m4(dst_row, vdst, vl);
-            dst_row += vl;
-            src_row += vl;
-            remaining -= vl;
-        }
-    }
-}
-
-static inline float rvv_max_f32(const float * src, int64_t n) {
-    float max_val = -INFINITY;
-    while (n > 0) {
-        const size_t       vl   = __riscv_vsetvl_e32m4(n);
-        const vfloat32m4_t v    = __riscv_vle32_v_f32m4(src, vl);
-        vfloat32m1_t       seed = __riscv_vfmv_v_f_f32m1(max_val, 1);
-        seed                    = __riscv_vfredmax_vs_f32m4_f32m1(v, seed, vl);
-        max_val                 = __riscv_vfmv_f_s_f32m1_f32(seed);
-        src += vl;
-        n -= vl;
-    }
-    return max_val;
-}
-
-static void rvv_pack_f32_as_scaled_f16(void *       dst,
-                                       int64_t      dst_row_stride,
-                                       const void * src,
-                                       int64_t      src_row_stride,
-                                       int64_t      tile_rows,
-                                       int64_t      n,
-                                       float        scale) {
-    for (int tq = 0; tq < tile_rows; ++tq) {
-        const float * row_ptr     = (const float *) ((const char *) src + tq * src_row_stride);
-        _Float16 *    dst_row_ptr = (_Float16 *) ((char *) dst + tq * dst_row_stride);
-        int64_t       remaining   = n;
-        while (remaining > 0) {
-            const size_t vl        = __riscv_vsetvl_e32m4(remaining);
-            vfloat32m4_t v32       = __riscv_vle32_v_f32m4(row_ptr, vl);
-            v32                    = __riscv_vfmul_vf_f32m4(v32, scale, vl);
-            const vfloat16m2_t v16 = __riscv_vfncvt_f_f_w_f16m2(v32, vl);
-            __riscv_vse16_v_f16m2(dst_row_ptr, v16, vl);
-            dst_row_ptr += vl;
-            row_ptr += vl;
-            remaining -= vl;
-        }
-    }
-}
-
-static void rvv_pack_scaled_f16_as_f32(void *       dst,
-                                       int64_t      dst_row_stride,
-                                       const void * src,
-                                       int64_t      src_row_stride,
-                                       int64_t      tile_rows,
-                                       int64_t      n,
-                                       float        scale) {
-    for (int tq = 0; tq < tile_rows; ++tq) {
-        const _Float16 * row_ptr     = (const _Float16 *) ((const char *) src + tq * src_row_stride);
-        float *          dst_row_ptr = (float *) ((char *) dst + tq * dst_row_stride);
-        int64_t          remaining   = n;
-        while (remaining > 0) {
-            const size_t       vl  = __riscv_vsetvl_e16m2(remaining);
-            const vfloat16m2_t v16 = __riscv_vle16_v_f16m2(row_ptr, vl);
-            vfloat32m4_t       v32 = __riscv_vfwcvt_f_f_v_f32m4(v16, vl);
-            v32                    = __riscv_vfmul_vf_f32m4(v32, scale, vl);
-            __riscv_vse32_v_f32m4(dst_row_ptr, v32, vl);
-            dst_row_ptr += vl;
-            row_ptr += vl;
-            remaining -= vl;
-        }
-    }
-}
-
-static void rvv_pack_scaled_f32_as_f32(void *       dst,
-                                       int64_t      dst_row_stride,
-                                       const void * src,
-                                       int64_t      src_row_stride,
-                                       int64_t      tile_rows,
-                                       int64_t      n,
-                                       float *      scale) {
-    for (int tq = 0; tq < tile_rows; ++tq) {
-        const float * row_ptr     = (const float *) ((const char *) src + tq * src_row_stride);
-        float *       dst_row_ptr = (float *) ((char *) dst + tq * dst_row_stride);
-        int64_t       remaining   = n;
-        while (remaining > 0) {
-            const size_t vl  = __riscv_vsetvl_e32m4(remaining);
-            vfloat32m4_t v32 = __riscv_vle32_v_f32m4(row_ptr, vl);
-            v32              = __riscv_vfmul_vf_f32m4(v32, scale[tq], vl);
-            __riscv_vse32_v_f32m4(dst_row_ptr, v32, vl);
-            dst_row_ptr += vl;
-            row_ptr += vl;
-            remaining -= vl;
-        }
-    }
 }
 
 static inline void rvv_transposed_s32_mn_to_nm(int8_t * dst,
@@ -384,7 +169,8 @@ static inline void rvv_transposed_s32_mn_to_nm(int8_t * dst,
 
         : [src] "+r"(in), [dst] "+r"(out), [isz0] "+r"(m)
         : [isz1] "r"(n), [is0] "r"(m_src_stride), [os0] "r"(n_dst_stride)
-        : "cc", "t0", "t1", "t2", "t3", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "a1");
+        : "cc", "memory", "t0", "t1", "t2", "t3", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "a1", "v0", "v1",
+          "v2", "v3", "v4", "v5", "v6", "v7");
 }
 
 static inline void rvv_transposed_s16_mn_to_nm(int8_t * dst,
@@ -466,7 +252,8 @@ static inline void rvv_transposed_s16_mn_to_nm(int8_t * dst,
 
         : [src] "+r"(in), [dst] "+r"(out), [isz0] "+r"(m)
         : [isz1] "r"(n), [is0] "r"(m_src_stride), [os0] "r"(n_dst_stride)
-        : "cc", "t0", "t1", "t2", "t3", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "a1");
+        : "cc", "memory", "t0", "t1", "t2", "t3", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "a1", "v0", "v1",
+          "v2", "v3", "v4", "v5", "v6", "v7");
 }
 
 static inline void rvv_qk_dot_tile_f16_x1(float *          dst,
@@ -647,7 +434,64 @@ static void permute_transpose_impl(const ggml_tensor * src0,
     }
 }
 
-template <size_t QLEN>
+// Register groups for the row kernels, which keep a whole DK / DV row in one register group:
+// m2 / m4 covers 128 elements at VLEN=1024, m4 / m8 covers 256. Use the narrow one when it fits.
+#define FA_ROW_REGS(NAME, MAXD, L16, L32)                                         \
+    struct NAME {                                                                 \
+        static constexpr int64_t max_d = MAXD;                                    \
+        using f16                      = vfloat16##L16##_t;                       \
+        using f32                      = vfloat32##L32##_t;                       \
+        static f16 le16(const _Float16 * p, size_t vl) {                          \
+            return __riscv_vle16_v_f16##L16(p, vl);                               \
+        }                                                                         \
+        static f32 le32(const float * p, size_t vl) {                             \
+            return __riscv_vle32_v_f32##L32(p, vl);                               \
+        }                                                                         \
+        static void se16(_Float16 * p, f16 v, size_t vl) {                        \
+            __riscv_vse16_v_f16##L16(p, v, vl);                                   \
+        }                                                                         \
+        static void se32(float * p, f32 v, size_t vl) {                           \
+            __riscv_vse32_v_f32##L32(p, v, vl);                                   \
+        }                                                                         \
+        static void sse16(_Float16 * p, ptrdiff_t st, f16 v, size_t vl) {         \
+            __riscv_vsse16_v_f16##L16(p, st, v, vl);                              \
+        }                                                                         \
+        static f16 splat_f16(_Float16 x, size_t vl) {                             \
+            return __riscv_vfmv_v_f_f16##L16(x, vl);                              \
+        }                                                                         \
+        static f16 ncvt(f32 v, size_t vl) {                                       \
+            return __riscv_vfncvt_f_f_w_f16##L16(v, vl);                          \
+        }                                                                         \
+        static f32 wcvt(f16 v, size_t vl) {                                       \
+            return __riscv_vfwcvt_f_f_v_f32##L32(v, vl);                          \
+        }                                                                         \
+        static f32 wmul(f16 a, f16 b, size_t vl) {                                \
+            return __riscv_vfwmul_vv_f32##L32(a, b, vl);                          \
+        }                                                                         \
+        static f16 fmul_f16(f16 v, _Float16 x, size_t vl) {                       \
+            return __riscv_vfmul_vf_f16##L16(v, x, vl);                           \
+        }                                                                         \
+        static f32 fmul_f32(f32 v, float x, size_t vl) {                          \
+            return __riscv_vfmul_vf_f32##L32(v, x, vl);                           \
+        }                                                                         \
+        static f16 fmacc_f16(f16 acc, _Float16 x, f16 v, size_t vl) {             \
+            return __riscv_vfmacc_vf_f16##L16(acc, x, v, vl);                     \
+        }                                                                         \
+        static f32 fmacc_f32(f32 acc, float x, f32 v, size_t vl) {                \
+            return __riscv_vfmacc_vf_f32##L32(acc, x, v, vl);                     \
+        }                                                                         \
+        static float reduce_sum(f32 v, size_t vl) {                               \
+            vfloat32m1_t s_v = __riscv_vfmv_v_f_f32m1(0.0f, 1);                   \
+            s_v              = __riscv_vfredusum_vs_f32##L32##_f32m1(v, s_v, vl); \
+            return __riscv_vfmv_f_s_f32m1_f32(s_v);                               \
+        }                                                                         \
+    };
+
+FA_ROW_REGS(fa_row_regs_128, 128, m2, m4)
+FA_ROW_REGS(fa_row_regs_256, 256, m4, m8)
+#undef FA_ROW_REGS
+
+template <size_t QLEN, typename R>
 static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **            pq,
                                                                   const char *        k_data_row,
                                                                   const char *        v_data_row,
@@ -665,6 +509,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                                                                   void *              tcm_buffer,
                                                                   size_t              tcm_buffer_size) {
     GGML_ASSERT(flash_attn_ext_supported_shape_vlen1024_vf16(DK, DV));
+    GGML_ASSERT(DK <= R::max_d && DV <= R::max_d);
     float S[QLEN] = { 0.0f };       // sum
     float M[QLEN] = { -INFINITY };  // maximum KQ value
 
@@ -674,11 +519,11 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
     char *       kv_tile_buffer       = (char *) (qv_buffer + QLEN * DK);
 
     {
-        vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(static_cast<_Float16>(0.0f), DV);
+        auto VKQ16_v = R::splat_f16(static_cast<_Float16>(0.0f), DV);
         for (size_t i = 0; i < QLEN; ++i) {
-            __riscv_vse16_v_f16m2(kq16_buffer + i * DV, VKQ16_v, DV);
-            vfloat16m2_t Q_q_v = __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(pq[i], DK), DK);
-            __riscv_vse16_v_f16m2(qv_buffer + i * DK, Q_q_v, DK);
+            R::se16(kq16_buffer + i * DV, VKQ16_v, DV);
+            auto Q_q_v = R::ncvt(R::le32(pq[i], DK), DK);
+            R::se16(qv_buffer + i * DK, Q_q_v, DK);
         }
     }
 
@@ -713,10 +558,10 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                 const _Float16 * k_data = (const _Float16 *) (k_data_row + ic * nbk1);
                 const _Float16 * v_data = (const _Float16 *) (v_data_row + ic * nbv1);
 
-                const vfloat16m2_t k_data_v = __riscv_vle16_v_f16m2(k_data, DK);
-                const vfloat16m2_t v_data_v = __riscv_vle16_v_f16m2(v_data, DV);
-                __riscv_vsse16_v_f16m2(k_tile_pack + ic_step, k_tile_byte_stride, k_data_v, DK);
-                __riscv_vse16_v_f16m2(v_tile_pack + ic_step * DV, v_data_v, DV);
+                const auto k_data_v = R::le16(k_data, DK);
+                const auto v_data_v = R::le16(v_data, DV);
+                R::sse16(k_tile_pack + ic_step, k_tile_byte_stride, k_data_v, DK);
+                R::se16(v_tile_pack + ic_step * DV, v_data_v, DV);
                 mv_tile_pack[ic_step] = mv;
                 ic_step++;
             }
@@ -778,51 +623,45 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                         M[i]           = tile_max;
                         S[i] *= ms;
 
-                        vfloat16m2_t VKQ16_v = __riscv_vle16_v_f16m2(kq16_buffer + i * DV, DV);
-                        VKQ16_v              = __riscv_vfmul_vf_f16m2(VKQ16_v, (_Float16) ms, DV);
-                        __riscv_vse16_v_f16m2(kq16_buffer + i * DV, VKQ16_v, DV);
+                        auto VKQ16_v = R::le16(kq16_buffer + i * DV, DV);
+                        VKQ16_v      = R::fmul_f16(VKQ16_v, (_Float16) ms, DV);
+                        R::se16(kq16_buffer + i * DV, VKQ16_v, DV);
                     }
 
                     S[i] += rvv_softmax_exp_inplace_f32(row_ptr, ic_step, M[i]);
                 }
 
                 if constexpr (QLEN == 4) {
-                    vfloat16m2_t pv_acc0 = __riscv_vle16_v_f16m2(kq16_buffer + 0 * DV, DV);
-                    vfloat16m2_t pv_acc1 = __riscv_vle16_v_f16m2(kq16_buffer + 1 * DV, DV);
-                    vfloat16m2_t pv_acc2 = __riscv_vle16_v_f16m2(kq16_buffer + 2 * DV, DV);
-                    vfloat16m2_t pv_acc3 = __riscv_vle16_v_f16m2(kq16_buffer + 3 * DV, DV);
+                    auto pv_acc0 = R::le16(kq16_buffer + 0 * DV, DV);
+                    auto pv_acc1 = R::le16(kq16_buffer + 1 * DV, DV);
+                    auto pv_acc2 = R::le16(kq16_buffer + 2 * DV, DV);
+                    auto pv_acc3 = R::le16(kq16_buffer + 3 * DV, DV);
 
                     for (int64_t tk = 0; tk < ic_step; ++tk) {
-                        const vfloat16m2_t v16 = __riscv_vle16_v_f16m2(v_tile_pack + tk * DV, DV);
-                        pv_acc0 =
-                            __riscv_vfmacc_vf_f16m2(pv_acc0, (_Float16) kq_tile_buffer[0 * ic_tile_step + tk], v16, DV);
-                        pv_acc1 =
-                            __riscv_vfmacc_vf_f16m2(pv_acc1, (_Float16) kq_tile_buffer[1 * ic_tile_step + tk], v16, DV);
-                        pv_acc2 =
-                            __riscv_vfmacc_vf_f16m2(pv_acc2, (_Float16) kq_tile_buffer[2 * ic_tile_step + tk], v16, DV);
-                        pv_acc3 =
-                            __riscv_vfmacc_vf_f16m2(pv_acc3, (_Float16) kq_tile_buffer[3 * ic_tile_step + tk], v16, DV);
+                        const auto v16 = R::le16(v_tile_pack + tk * DV, DV);
+                        pv_acc0 = R::fmacc_f16(pv_acc0, (_Float16) kq_tile_buffer[0 * ic_tile_step + tk], v16, DV);
+                        pv_acc1 = R::fmacc_f16(pv_acc1, (_Float16) kq_tile_buffer[1 * ic_tile_step + tk], v16, DV);
+                        pv_acc2 = R::fmacc_f16(pv_acc2, (_Float16) kq_tile_buffer[2 * ic_tile_step + tk], v16, DV);
+                        pv_acc3 = R::fmacc_f16(pv_acc3, (_Float16) kq_tile_buffer[3 * ic_tile_step + tk], v16, DV);
                     }
 
-                    __riscv_vse16_v_f16m2(kq16_buffer + 0 * DV, pv_acc0, DV);
-                    __riscv_vse16_v_f16m2(kq16_buffer + 1 * DV, pv_acc1, DV);
-                    __riscv_vse16_v_f16m2(kq16_buffer + 2 * DV, pv_acc2, DV);
-                    __riscv_vse16_v_f16m2(kq16_buffer + 3 * DV, pv_acc3, DV);
+                    R::se16(kq16_buffer + 0 * DV, pv_acc0, DV);
+                    R::se16(kq16_buffer + 1 * DV, pv_acc1, DV);
+                    R::se16(kq16_buffer + 2 * DV, pv_acc2, DV);
+                    R::se16(kq16_buffer + 3 * DV, pv_acc3, DV);
                 } else {
                     static_assert(QLEN == 2, "unsupported QLEN");
-                    vfloat16m2_t pv_acc0 = __riscv_vle16_v_f16m2(kq16_buffer + 0 * DV, DV);
-                    vfloat16m2_t pv_acc1 = __riscv_vle16_v_f16m2(kq16_buffer + 1 * DV, DV);
+                    auto pv_acc0 = R::le16(kq16_buffer + 0 * DV, DV);
+                    auto pv_acc1 = R::le16(kq16_buffer + 1 * DV, DV);
 
                     for (int64_t tk = 0; tk < ic_step; ++tk) {
-                        const vfloat16m2_t v16 = __riscv_vle16_v_f16m2(v_tile_pack + tk * DV, DV);
-                        pv_acc0 =
-                            __riscv_vfmacc_vf_f16m2(pv_acc0, (_Float16) kq_tile_buffer[0 * ic_tile_step + tk], v16, DV);
-                        pv_acc1 =
-                            __riscv_vfmacc_vf_f16m2(pv_acc1, (_Float16) kq_tile_buffer[1 * ic_tile_step + tk], v16, DV);
+                        const auto v16 = R::le16(v_tile_pack + tk * DV, DV);
+                        pv_acc0 = R::fmacc_f16(pv_acc0, (_Float16) kq_tile_buffer[0 * ic_tile_step + tk], v16, DV);
+                        pv_acc1 = R::fmacc_f16(pv_acc1, (_Float16) kq_tile_buffer[1 * ic_tile_step + tk], v16, DV);
                     }
 
-                    __riscv_vse16_v_f16m2(kq16_buffer + 0 * DV, pv_acc0, DV);
-                    __riscv_vse16_v_f16m2(kq16_buffer + 1 * DV, pv_acc1, DV);
+                    R::se16(kq16_buffer + 0 * DV, pv_acc0, DV);
+                    R::se16(kq16_buffer + 1 * DV, pv_acc1, DV);
                 }
 
                 ic_step = 0;
@@ -835,20 +674,20 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
             const char * k_data = k_data_row + ic * nbk1;
             const char * v_data = v_data_row + ic * nbv1;
 
-            vfloat16m2_t k_data_v;
-            vfloat16m2_t v_data_v;
+            typename R::f16 k_data_v;
+            typename R::f16 v_data_v;
 
             if (mv != -INFINITY) {
-                k_data_v = __riscv_vle16_v_f16m2((_Float16 *) k_data, DK);
-                v_data_v = __riscv_vle16_v_f16m2((_Float16 *) v_data, DV);
+                k_data_v = R::le16((_Float16 *) k_data, DK);
+                v_data_v = R::le16((_Float16 *) v_data, DV);
             } else {
                 continue;
             }
 
             for (size_t i = 0; i < QLEN; ++i) {
-                vfloat16m2_t Q_q_v    = __riscv_vle16_v_f16m2(qv_buffer + i * DK, DK);
-                vfloat32m4_t qk_acc_v = __riscv_vfwmul_vv_f32m4(k_data_v, Q_q_v, DK);
-                float        s        = reduce_sum_f32m4_vlen1024(qk_acc_v, DK);
+                auto  Q_q_v           = R::le16(qv_buffer + i * DK, DK);
+                auto  qk_acc_v        = R::wmul(k_data_v, Q_q_v, DK);
+                float s               = R::reduce_sum(qk_acc_v, DK);
                 s                     = s * scale;
                 if (logit_softcap != 0.0f) {
                     s = logit_softcap * tanhf(s);
@@ -860,28 +699,28 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                 float ms = 1.0f;  // upon new higher max val, scale VKQ and KQ sum with this value
                 float vs = 1.0f;  // post-softmax KQ value, expf(s - M)
 
-                vfloat16m2_t VKQ16_v = __riscv_vle16_v_f16m2(kq16_buffer + i * DV, DV);
+                auto VKQ16_v = R::le16(kq16_buffer + i * DV, DV);
                 if (s > M[i]) {
                     // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
                     M[i] = s;
                     ms   = expf(Mold - M[i]);
 
                     // V = V*expf(Mold - M)
-                    VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, static_cast<_Float16>(ms), DV);
+                    VKQ16_v = R::fmul_f16(VKQ16_v, static_cast<_Float16>(ms), DV);
                 } else {
                     // no new maximum, ms == 1.0f, vs != 1.0f
                     vs = expf(s - M[i]);
                 }
-                VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, static_cast<_Float16>(vs), v_data_v, DV);
-                __riscv_vse16_v_f16m2(kq16_buffer + i * DV, VKQ16_v, DV);
+                VKQ16_v = R::fmacc_f16(VKQ16_v, static_cast<_Float16>(vs), v_data_v, DV);
+                R::se16(kq16_buffer + i * DV, VKQ16_v, DV);
                 S[i] = S[i] * ms + vs;  // scale and increment sum with partial sum
             }
         }
     }
 
     for (size_t i = 0; i < QLEN; ++i) {
-        vfloat16m2_t VKQ16_v = __riscv_vle16_v_f16m2(kq16_buffer + i * DV, DV);
-        vfloat32m4_t VKQ32_v = __riscv_vfwcvt_f_f_v_f32m4(VKQ16_v, DV);
+        auto VKQ16_v = R::le16(kq16_buffer + i * DV, DV);
+        auto VKQ32_v = R::wcvt(VKQ16_v, DV);
 
         // sinks
         if (sinks[i]) {
@@ -893,7 +732,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
             if (s > M[i]) {
                 ms      = expf(M[i] - s);
                 M[i]    = s;
-                VKQ32_v = __riscv_vfmul_vf_f32m4(VKQ32_v, ms, DV);
+                VKQ32_v = R::fmul_f32(VKQ32_v, ms, DV);
             } else {
                 vs = expf(s - M[i]);
             }
@@ -904,12 +743,13 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
         // V /= S
         const float S_inv = S[i] == 0.0f ? 0.0f : 1.0f / S[i];
 
-        VKQ32_v = __riscv_vfmul_vf_f32m4(VKQ32_v, S_inv, DV);
+        VKQ32_v = R::fmul_f32(VKQ32_v, S_inv, DV);
 
-        __riscv_vse32_v_f32m4(dst[i], VKQ32_v, DV);
+        R::se32(dst[i], VKQ32_v, DV);
     }
 }
 
+template <typename R>
 static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *       pq,
                                                                 const char *        k_data_row,
                                                                 const char *        v_data_row,
@@ -925,13 +765,14 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
                                                                 int64_t             DV,
                                                                 int64_t             DK) {
     GGML_ASSERT(flash_attn_ext_supported_shape_vlen1024_vf16(DK, DV));
+    GGML_ASSERT(DK <= R::max_d && DV <= R::max_d);
 
     float S = 0.0f;       // sum
     float M = -INFINITY;  // maximum KQ value
 
-    vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(static_cast<_Float16>(0.0f), DV);
+    auto VKQ16_v = R::splat_f16(static_cast<_Float16>(0.0f), DV);
 
-    vfloat16m2_t Q_q_v = __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(pq, DK), DK);
+    auto Q_q_v = R::ncvt(R::le32(pq, DK), DK);
 
     for (int64_t ic = 0; ic < nek1; ++ic) {
         const float mv = mp ? slope * ((_Float16 *) mp)[ic] : 0.0f;
@@ -941,10 +782,10 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
 
         const char * k_data = k_data_row + ic * nbk1;
 
-        vfloat16m2_t k_data_v = __riscv_vle16_v_f16m2((_Float16 *) k_data, DK);
+        auto k_data_v = R::le16((_Float16 *) k_data, DK);
 
-        vfloat32m4_t qk_acc_v = __riscv_vfwmul_vv_f32m4(k_data_v, Q_q_v, DK);
-        float        s        = reduce_sum_f32m4_vlen1024(qk_acc_v, DK);
+        auto  qk_acc_v = R::wmul(k_data_v, Q_q_v, DK);
+        float s        = R::reduce_sum(qk_acc_v, DK);
 
         s = s * scale;  // scale KQ value
 
@@ -961,7 +802,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
 
         const char * v_data = v_data_row + ic * nbv1;
 
-        vfloat16m2_t v_data_v = __riscv_vle16_v_f16m2((_Float16 *) v_data, DV);
+        auto v_data_v = R::le16((_Float16 *) v_data, DV);
 
         if (s > M) {
             // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
@@ -969,18 +810,18 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
             ms = expf(Mold - M);
 
             // V = V*expf(Mold - M)
-            VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, static_cast<_Float16>(ms), DV);
+            VKQ16_v = R::fmul_f16(VKQ16_v, static_cast<_Float16>(ms), DV);
         } else {
             // no new maximum, ms == 1.0f, vs != 1.0f
             vs = expf(s - M);
         }
 
-        VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, static_cast<_Float16>(vs), v_data_v, DV);
+        VKQ16_v = R::fmacc_f16(VKQ16_v, static_cast<_Float16>(vs), v_data_v, DV);
 
         S = S * ms + vs;  // scale and increment sum with partial sum
     }
 
-    vfloat32m4_t VKQ32_v = __riscv_vfwcvt_f_f_v_f32m4(VKQ16_v, DV);
+    auto VKQ32_v = R::wcvt(VKQ16_v, DV);
 
     // sinks
     if (sinks) {
@@ -992,7 +833,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
         if (s > M) {
             ms      = expf(M - s);
             M       = s;
-            VKQ32_v = __riscv_vfmul_vf_f32m4(VKQ32_v, ms, DV);
+            VKQ32_v = R::fmul_f32(VKQ32_v, ms, DV);
         } else {
             vs = expf(s - M);
         }
@@ -1003,9 +844,9 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
     // V /= S
     const float S_inv = S == 0.0f ? 0.0f : 1.0f / S;
 
-    VKQ32_v = __riscv_vfmul_vf_f32m4(VKQ32_v, S_inv, DV);
+    VKQ32_v = R::fmul_f32(VKQ32_v, S_inv, DV);
 
-    __riscv_vse32_v_f32m4(dst, VKQ32_v, DV);
+    R::se32(dst, VKQ32_v, DV);
 }
 
 }  // namespace
@@ -1118,12 +959,17 @@ void memcpy2d(void * dst, int64_t dst_stride, const void * src, int64_t src_stri
     }
 }
 
-void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_params * params,
-                                                        ggml_tensor *               dst,
-                                                        int                         ir0,
-                                                        int                         ir1,
-                                                        void *                      tcm_buffer,
-                                                        size_t                      tcm_buffer_size) {
+void transpose2d_s16(void * dst, int64_t dst_stride, const void * src, int64_t src_stride, int64_t rows, int64_t cols) {
+    rvv_transposed_s16_mn_to_nm((int8_t *) dst, dst_stride, (int8_t *) src, src_stride, rows, cols);
+}
+
+template <typename R>
+static void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16_impl(const ggml_compute_params * params,
+                                                                    ggml_tensor *               dst,
+                                                                    int                         ir0,
+                                                                    int                         ir1,
+                                                                    void *                      tcm_buffer,
+                                                                    size_t                      tcm_buffer_size) {
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -1262,13 +1108,13 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_param
             dst_buffer[2] = (float *) ((char *) dst->data + (iq3_2 * ne2 * ne1 + iq2_2 + iq1_2 * ne1) * nb1);
             dst_buffer[3] = (float *) ((char *) dst->data + (iq3_3 * ne2 * ne1 + iq2_3 + iq1_3 * ne1) * nb1);
 
-            flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow<4>(  //
-                pq_buffer.data(),                                      //
-                (const char *) k->data + (ik2 * nbk2 + ik3 * nbk3),    //
-                (const char *) v->data + (iv2 * nbv2 + iv3 * nbv3),    //
-                mp,                                                    //
-                sinks_buffer.data(),                                   //
-                dst_buffer.data(),                                     //
+            flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow<4, R>(  //
+                pq_buffer.data(),                                         //
+                (const char *) k->data + (ik2 * nbk2 + ik3 * nbk3),       //
+                (const char *) v->data + (iv2 * nbv2 + iv3 * nbv3),       //
+                mp,                                                       //
+                sinks_buffer.data(),                                      //
+                dst_buffer.data(),                                        //
                 scale, logit_softcap, slope, nek1, nbk1, nbv1, DV, DK, tcm_buffer, tcm_buffer_size);
         } else if (tcm_buffer != nullptr && 2 * KV_row_size < tcm_buffer_size && ir < (ir1 - 1) && mp_equal_2 &&
                    ik3_1 == ik3 && ik2_1 == ik2 && iv3_1 == iv3 && iv2_1 == iv2) {
@@ -1283,17 +1129,17 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_param
             dst_buffer[0] = (float *) ((char *) dst->data + (iq3 * ne2 * ne1 + iq2 + iq1 * ne1) * nb1);
             dst_buffer[1] = (float *) ((char *) dst->data + (iq3_1 * ne2 * ne1 + iq2_1 + iq1_1 * ne1) * nb1);
 
-            flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow<2>(  //
-                pq_buffer.data(),                                      //
-                (const char *) k->data + (ik2 * nbk2 + ik3 * nbk3),    //
-                (const char *) v->data + (iv2 * nbv2 + iv3 * nbv3),    //
-                mp,                                                    //
-                sinks_buffer.data(),                                   //
-                dst_buffer.data(),                                     //
+            flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow<2, R>(  //
+                pq_buffer.data(),                                         //
+                (const char *) k->data + (ik2 * nbk2 + ik3 * nbk3),       //
+                (const char *) v->data + (iv2 * nbv2 + iv3 * nbv3),       //
+                mp,                                                       //
+                sinks_buffer.data(),                                      //
+                dst_buffer.data(),                                        //
                 scale, logit_softcap, slope, nek1, nbk1, nbv1, DV, DK, tcm_buffer, tcm_buffer_size);
         } else {
             ir_step = 1;
-            flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(                             //
+            flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1<R>(                          //
                 pq,                                                                          //
                 (const char *) k->data + (ik2 * nbk2 + ik3 * nbk3),                          //
                 (const char *) v->data + (iv2 * nbv2 + iv3 * nbv3),                          //
@@ -1301,6 +1147,374 @@ void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_param
                 sinks ? ((float *) ((char *) sinks->data)) + h : nullptr,                    //
                 (float *) ((char *) dst->data + (iq3 * ne2 * ne1 + iq2 + iq1 * ne1) * nb1),  //
                 scale, logit_softcap, slope, nek1, nbk1, nbv1, DV, DK);
+        }
+    }
+}
+
+void forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16(const ggml_compute_params * params,
+                                                        ggml_tensor *               dst,
+                                                        int                         ir0,
+                                                        int                         ir1,
+                                                        void *                      tcm_buffer,
+                                                        size_t                      tcm_buffer_size) {
+    const int64_t DK = dst->src[1]->ne[0];
+    const int64_t DV = dst->src[2]->ne[0];
+    if (DK <= fa_row_regs_128::max_d && DV <= fa_row_regs_128::max_d) {
+        forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16_impl<fa_row_regs_128>(params, dst, ir0, ir1, tcm_buffer,
+                                                                                 tcm_buffer_size);
+    } else {
+        forward_flash_attn_ext_f16_one_chunk_vlen1024_vf16_impl<fa_row_regs_256>(params, dst, ir0, ir1, tcm_buffer,
+                                                                                 tcm_buffer_size);
+    }
+}
+
+// Split-KV decode: attention of a single query token, following co-seven's split-KV path in
+// spacemit-com/llama.cpp.
+//
+// One work unit is a (KV head, KV chunk) pair. It computes all the query heads that share the KV head, so each K/V
+// tile is read from the cache once per KV head and not once per query head. A unit leaves {M, S, VKQ[DV]} for every
+// query head: the maximum KQ value, the softmax sum relative to it, and the unnormalized output. After a barrier the
+// chunks of each query head are merged.
+static constexpr int64_t FA_SPLIT_KV_TILE     = ggml_fa_tile_config::KV;
+static constexpr int64_t FA_SPLIT_KV_MIN_ROWS = 2 * FA_SPLIT_KV_TILE;  // per chunk
+static constexpr int64_t FA_SPLIT_KV_MAX_GQA  = 32;                    // query heads per KV head
+
+static inline int64_t fa_split_kv_partial_stride(int64_t DV) {
+    return GGML_PAD(2 + DV, 16);
+}
+
+static inline size_t fa_split_kv_scratch_size(int64_t n_gqa, int64_t DK, int64_t DV) {
+    // Q, VKQ, K tile, V tile + KQ, mask
+    return GGML_PAD((n_gqa + FA_SPLIT_KV_TILE) * (DK + DV) * sizeof(_Float16) +
+                        (n_gqa + 1) * FA_SPLIT_KV_TILE * sizeof(float),
+                    64);
+}
+
+// KQ of G query rows for n packed K rows
+template <int G>
+static inline void fa_split_kv_qk(float * kq, const _Float16 * q, const _Float16 * k_tile, int64_t DK, int64_t n) {
+    static_assert(G == 1 || G == 2 || G == 4, "unsupported number of query rows");
+
+    const size_t vl = __riscv_vsetvl_e16m1(n);
+    vfloat32m2_t a0 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+    vfloat32m2_t a1 = a0;
+    vfloat32m2_t a2 = a0;
+    vfloat32m2_t a3 = a0;
+    for (int64_t d = 0; d < DK; ++d) {
+        const vfloat16m1_t k = __riscv_vle16_v_f16m1(k_tile + d * FA_SPLIT_KV_TILE, vl);
+        a0                   = __riscv_vfwmacc_vf_f32m2(a0, q[d], k, vl);
+        if constexpr (G >= 2) {
+            a1 = __riscv_vfwmacc_vf_f32m2(a1, q[DK + d], k, vl);
+        }
+        if constexpr (G == 4) {
+            a2 = __riscv_vfwmacc_vf_f32m2(a2, q[2 * DK + d], k, vl);
+            a3 = __riscv_vfwmacc_vf_f32m2(a3, q[3 * DK + d], k, vl);
+        }
+    }
+    __riscv_vse32_v_f32m2(kq, a0, vl);
+    if constexpr (G >= 2) {
+        __riscv_vse32_v_f32m2(kq + FA_SPLIT_KV_TILE, a1, vl);
+    }
+    if constexpr (G == 4) {
+        __riscv_vse32_v_f32m2(kq + 2 * FA_SPLIT_KV_TILE, a2, vl);
+        __riscv_vse32_v_f32m2(kq + 3 * FA_SPLIT_KV_TILE, a3, vl);
+    }
+}
+
+// VKQ of G query rows += probabilities * n V rows
+template <int G, typename R>
+static inline void fa_split_kv_pv(_Float16 *               vkq,
+                                  const float *            kq,
+                                  const _Float16 * const * v_rows,
+                                  int64_t                  DV,
+                                  int64_t                  n) {
+    static_assert(G == 1 || G == 2 || G == 4, "unsupported number of query rows");
+
+    auto a0 = R::le16(vkq, DV);
+    auto a1 = a0;
+    auto a2 = a0;
+    auto a3 = a0;
+    if constexpr (G >= 2) {
+        a1 = R::le16(vkq + DV, DV);
+    }
+    if constexpr (G == 4) {
+        a2 = R::le16(vkq + 2 * DV, DV);
+        a3 = R::le16(vkq + 3 * DV, DV);
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        const auto v = R::le16(v_rows[i], DV);
+        a0           = R::fmacc_f16(a0, (_Float16) kq[i], v, DV);
+        if constexpr (G >= 2) {
+            a1 = R::fmacc_f16(a1, (_Float16) kq[FA_SPLIT_KV_TILE + i], v, DV);
+        }
+        if constexpr (G == 4) {
+            a2 = R::fmacc_f16(a2, (_Float16) kq[2 * FA_SPLIT_KV_TILE + i], v, DV);
+            a3 = R::fmacc_f16(a3, (_Float16) kq[3 * FA_SPLIT_KV_TILE + i], v, DV);
+        }
+    }
+    R::se16(vkq, a0, DV);
+    if constexpr (G >= 2) {
+        R::se16(vkq + DV, a1, DV);
+    }
+    if constexpr (G == 4) {
+        R::se16(vkq + 2 * DV, a2, DV);
+        R::se16(vkq + 3 * DV, a3, DV);
+    }
+}
+
+// one work unit: n_gqa query heads against the rows [ic0, ic1) of their KV head
+template <typename R>
+static void fa_split_kv_unit(const ggml_tensor * dst,
+                             int64_t             ikv,
+                             int64_t             ic0,
+                             int64_t             ic1,
+                             float *             partials,
+                             int64_t             partials_stride,
+                             void *              scratch) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int64_t DK    = k->ne[0];
+    const int64_t DV    = v->ne[0];
+    const int64_t n_gqa = q->ne[2] / k->ne[2];
+
+    const float logit_softcap = ggml_get_op_params_f32(dst, 2);
+    const float scale         = ggml_get_op_params_f32(dst, 0) / (logit_softcap != 0.0f ? logit_softcap : 1.0f);
+
+    float *    kq     = (float *) scratch;
+    float *    mv     = kq + n_gqa * FA_SPLIT_KV_TILE;
+    _Float16 * k_tile = (_Float16 *) (mv + FA_SPLIT_KV_TILE);
+    _Float16 * v_tile = k_tile + FA_SPLIT_KV_TILE * DK;
+    _Float16 * q16    = v_tile + FA_SPLIT_KV_TILE * DV;
+    _Float16 * vkq    = q16 + n_gqa * DK;
+
+    float M[FA_SPLIT_KV_MAX_GQA];
+    float S[FA_SPLIT_KV_MAX_GQA];
+
+    for (int64_t i = 0; i < n_gqa; ++i) {
+        const float * q_row = (const float *) ((const char *) q->data + (ikv * n_gqa + i) * q->nb[2]);
+        R::se16(q16 + i * DK, R::ncvt(R::le32(q_row, DK), DK), DK);
+        R::se16(vkq + i * DV, R::splat_f16((_Float16) 0.0f, DV), DV);
+        M[i] = -INFINITY;
+        S[i] = 0.0f;
+    }
+
+    const char *     k_data = (const char *) k->data + ikv * k->nb[2];
+    const char *     v_data = (const char *) v->data + ikv * v->nb[2];
+    const _Float16 * mask16 = mask ? (const _Float16 *) mask->data : nullptr;
+
+    for (int64_t ic = ic0; ic < ic1;) {
+        // collect the next tile of visible rows
+        int64_t          rows[FA_SPLIT_KV_TILE];
+        const _Float16 * v_rows[FA_SPLIT_KV_TILE];
+        int64_t          n = 0;
+        for (; ic < ic1 && n < FA_SPLIT_KV_TILE; ++ic) {
+            const float m = mask16 ? (float) mask16[ic] : 0.0f;
+            if (m == -INFINITY) {
+                continue;
+            }
+            mv[n]     = m;
+            rows[n]   = ic;
+            v_rows[n] = (const _Float16 *) (v_data + ic * v->nb[1]);
+            n++;
+        }
+        if (n == 0) {
+            break;
+        }
+
+        // K is packed with the KV rows as the vector dimension
+        if (rows[n - 1] - rows[0] == n - 1) {
+            transpose2d_s16(k_tile, FA_SPLIT_KV_TILE * sizeof(_Float16), k_data + rows[0] * k->nb[1], k->nb[1], n, DK);
+        } else {
+            for (int64_t j = 0; j < n; ++j) {
+                R::sse16(k_tile + j, FA_SPLIT_KV_TILE * sizeof(_Float16),
+                         R::le16((const _Float16 *) (k_data + rows[j] * k->nb[1]), DK), DK);
+            }
+        }
+        // V is read once per group of query rows, copy it when there is more than one group
+        if (n_gqa > 4) {
+            for (int64_t j = 0; j < n; ++j) {
+                R::se16(v_tile + j * DV, R::le16(v_rows[j], DV), DV);
+                v_rows[j] = v_tile + j * DV;
+            }
+        }
+
+        for (int64_t i = 0; i < n_gqa;) {
+            const int64_t left = n_gqa - i;
+            const int64_t g    = left >= 4 ? 4 : left >= 2 ? 2 : 1;
+
+            float *          kq_g  = kq + i * FA_SPLIT_KV_TILE;
+            const _Float16 * q_g   = q16 + i * DK;
+            _Float16 *       vkq_g = vkq + i * DV;
+
+            switch (g) {
+                case 4:  fa_split_kv_qk<4>(kq_g, q_g, k_tile, DK, n); break;
+                case 2:  fa_split_kv_qk<2>(kq_g, q_g, k_tile, DK, n); break;
+                default: fa_split_kv_qk<1>(kq_g, q_g, k_tile, DK, n); break;
+            }
+
+            for (int64_t r = 0; r < g; ++r) {
+                float * kq_row = kq_g + r * FA_SPLIT_KV_TILE;
+                rvv_scale_f32(kq_row, scale, n);
+                const float max = rvv_softcap_add_max_inplace_f32(kq_row, mv, n, logit_softcap);
+                if (max > M[i + r]) {
+                    const float ms = expf(M[i + r] - max);
+                    M[i + r]       = max;
+                    S[i + r] *= ms;
+                    R::se16(vkq_g + r * DV, R::fmul_f16(R::le16(vkq_g + r * DV, DV), (_Float16) ms, DV), DV);
+                }
+                S[i + r] += rvv_softmax_exp_inplace_f32(kq_row, n, M[i + r]);
+            }
+
+            switch (g) {
+                case 4:  fa_split_kv_pv<4, R>(vkq_g, kq_g, v_rows, DV, n); break;
+                case 2:  fa_split_kv_pv<2, R>(vkq_g, kq_g, v_rows, DV, n); break;
+                default: fa_split_kv_pv<1, R>(vkq_g, kq_g, v_rows, DV, n); break;
+            }
+            i += g;
+        }
+    }
+
+    for (int64_t i = 0; i < n_gqa; ++i) {
+        float * partial = partials + i * partials_stride;
+        partial[0]      = M[i];
+        partial[1]      = S[i];
+        R::se32(partial + 2, R::wcvt(R::le16(vkq + i * DV, DV), DV), DV);
+    }
+}
+
+// merge the chunks of one query head; the attention sink, if any, takes part as one more KQ value with V = 0
+template <typename R>
+static void fa_split_kv_merge(float *       dst,
+                              const float * partials,
+                              int64_t       partial_stride,
+                              int64_t       n_chunks,
+                              const float * sink,
+                              int64_t       DV) {
+    float M = sink ? *sink : -INFINITY;
+    for (int64_t c = 0; c < n_chunks; ++c) {
+        M = std::max(M, partials[c * partial_stride]);
+    }
+    rvv_zero_f32(dst, DV);
+    if (M == -INFINITY) {
+        return;
+    }
+
+    float S = sink ? expf(*sink - M) : 0.0f;
+    for (int64_t c = 0; c < n_chunks; ++c) {
+        const float * partial = partials + c * partial_stride;
+        if (partial[0] == -INFINITY) {
+            continue;
+        }
+        const float w = expf(partial[0] - M);
+        S += w * partial[1];
+        R::se32(dst, R::fmacc_f32(R::le32(dst, DV), w, R::le32(partial + 2, DV), DV), DV);
+    }
+    rvv_scale_f32(dst, 1.0f / S, DV);
+}
+
+int64_t flash_attn_ext_f16_split_kv_chunks(const ggml_tensor * dst, int nth) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const float max_bias = ggml_get_op_params_f32(dst, 1);
+
+    const int64_t n_head    = q->ne[2];
+    const int64_t n_head_kv = k->ne[2];
+    const int64_t n_kv      = k->ne[1];
+
+    // one query token of one stream, the same mask for all heads, no list of KV rows
+    if (q->ne[1] != 1 || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || v->ne[2] != n_head_kv || max_bias != 0.0f ||
+        (mask && (mask->ne[2] != 1 || mask->ne[3] != 1)) || dst->src[5]) {
+        return 0;
+    }
+    // nothing to share without grouped query heads
+    if (n_head % n_head_kv != 0 || n_head < 2 * n_head_kv || n_head > FA_SPLIT_KV_MAX_GQA * n_head_kv) {
+        return 0;
+    }
+
+    // smallest number of chunks that gives every thread the same number of units
+    int64_t n_chunks = nth / std::gcd((int64_t) nth, n_head_kv);
+    n_chunks         = std::min(n_chunks, n_kv / FA_SPLIT_KV_MIN_ROWS);
+
+    // short context: one query head per thread keeps more threads busy
+    return n_head_kv * n_chunks < std::min((int64_t) nth, n_head) ? 0 : n_chunks;
+}
+
+size_t flash_attn_ext_f16_split_kv_work_size(const ggml_tensor * dst, int nth) {
+    const int64_t n_head = dst->src[0]->ne[2];
+    const int64_t n_gqa  = n_head / dst->src[1]->ne[2];
+    const int64_t DK     = dst->src[1]->ne[0];
+    const int64_t DV     = dst->src[2]->ne[0];
+
+    // n_chunks <= nth, also when the graph runs with fewer threads than planned
+    return n_head * nth * fa_split_kv_partial_stride(DV) * sizeof(float) + nth * fa_split_kv_scratch_size(n_gqa, DK, DV);
+}
+
+void forward_flash_attn_ext_f16_split_kv_vlen1024_vf16(const ggml_compute_params * params,
+                                                       ggml_tensor *               dst,
+                                                       int64_t                     n_chunks,
+                                                       void *                      tcm_buffer,
+                                                       size_t                      tcm_buffer_size) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * sinks = dst->src[4];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t DK        = k->ne[0];
+    const int64_t DV        = v->ne[0];
+    const int64_t n_kv      = k->ne[1];
+    const int64_t n_head    = q->ne[2];
+    const int64_t n_head_kv = k->ne[2];
+    const int64_t n_gqa     = n_head / n_head_kv;
+
+    GGML_ASSERT(flash_attn_ext_supported_shape_vlen1024_vf16(DK, DV));
+    GGML_ASSERT(params->wsize >= flash_attn_ext_f16_split_kv_work_size(dst, nth));
+
+    // partial results: [query head][chunk]
+    float *       partials        = (float *) params->wdata;
+    const int64_t partial_stride  = fa_split_kv_partial_stride(DV);
+    const int64_t partials_stride = n_chunks * partial_stride;
+
+    const size_t scratch_size = fa_split_kv_scratch_size(n_gqa, DK, DV);
+    void *       scratch      = tcm_buffer;
+    if (tcm_buffer == nullptr || tcm_buffer_size < scratch_size) {
+        scratch = (char *) (partials + n_head * partials_stride) + ith * scratch_size;
+    }
+
+    const bool    narrow     = DK <= fa_row_regs_128::max_d && DV <= fa_row_regs_128::max_d;
+    const int64_t chunk_size = (n_kv + n_chunks - 1) / n_chunks;
+
+    for (int64_t iu = ith; iu < n_head_kv * n_chunks; iu += nth) {
+        const int64_t ikv = iu / n_chunks;
+        const int64_t c   = iu % n_chunks;
+        const int64_t ic0 = std::min(n_kv, c * chunk_size);
+        const int64_t ic1 = std::min(n_kv, ic0 + chunk_size);
+
+        float * unit_partials = partials + ikv * n_gqa * partials_stride + c * partial_stride;
+        if (narrow) {
+            fa_split_kv_unit<fa_row_regs_128>(dst, ikv, ic0, ic1, unit_partials, partials_stride, scratch);
+        } else {
+            fa_split_kv_unit<fa_row_regs_256>(dst, ikv, ic0, ic1, unit_partials, partials_stride, scratch);
+        }
+    }
+
+    ggml_barrier(params->threadpool);
+
+    for (int64_t iq = ith; iq < n_head; iq += nth) {
+        float *       out  = (float *) ((char *) dst->data + iq * dst->nb[1]);
+        const float * sink = sinks ? (const float *) sinks->data + iq : nullptr;
+        if (narrow) {
+            fa_split_kv_merge<fa_row_regs_128>(out, partials + iq * partials_stride, partial_stride, n_chunks, sink, DV);
+        } else {
+            fa_split_kv_merge<fa_row_regs_256>(out, partials + iq * partials_stride, partial_stride, n_chunks, sink, DV);
         }
     }
 }
