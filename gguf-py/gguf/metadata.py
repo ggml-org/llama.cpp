@@ -15,6 +15,19 @@ import gguf
 logger = logging.getLogger("metadata")
 
 
+class _ModelCardLoader(yaml.SafeLoader):
+    # PyYAML uses YAML 1.1, where a plain "no" (e.g. the language code for Norwegian) is a boolean
+    # only accept true/false as booleans, like YAML 1.2
+    # ref: https://hitchdev.com/strictyaml/why/implicit-typing-removed/
+    yaml_implicit_resolvers = {
+        char: [(tag, regexp) for tag, regexp in resolvers if tag != "tag:yaml.org,2002:bool"]
+        for char, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+_ModelCardLoader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+
+
 @dataclass
 class Metadata:
     # Recommended Sampler Parameters to be written to GGUF KV Store
@@ -184,16 +197,13 @@ class Metadata:
                     lines_yaml.append(line)
             yaml_content = "\n".join(lines_yaml) + "\n"
 
-        # Quick hack to fix the Norway problem
-        # https://hitchdev.com/strictyaml/why/implicit-typing-removed/
-        yaml_content = yaml_content.replace("- no\n", "- \"no\"\n")
         # yaml should use 2 spaces instead of tab
         # this issue has came up with the Qwen/Qwen3-235B-A22B-Instruct-2507 model card
         #    (I've also sent a pr tp fix the modelcard too)
         yaml_content = yaml_content.replace("\t", "  ")
 
         if yaml_content:
-            data = yaml.safe_load(yaml_content)
+            data = yaml.load(yaml_content, Loader=_ModelCardLoader)
             if isinstance(data, dict):
                 return data
             else:
