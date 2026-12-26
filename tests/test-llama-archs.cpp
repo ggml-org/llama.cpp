@@ -1333,6 +1333,86 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// collects the output of every layer in execution order, a looped layer once per pass
+static bool l_out_capture_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    const bool want = strncmp(ggml_get_name(t), "l_out-", 6) == 0;
+    if (!ask && want) {
+        GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t));
+        std::vector<float> buf(ggml_nelements(t));
+        ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+        ((std::vector<std::vector<float>> *) user_data)->push_back(std::move(buf));
+    }
+    return ask ? want : true;
+}
+
+// layer input i must equal the output of layer i - 1 in a run that extracts nothing, with a row for every token
+static bool check_layer_inp(llama_model * model, const std::vector<llama_token> & tokens) {
+    const uint32_t n_layer = llama_model_n_layer(model);
+    const uint32_t n_embd  = llama_model_n_embd(model);
+    const uint32_t n_test  = std::min<size_t>(tokens.size(), 8);
+
+    std::vector<std::vector<float>> l_out;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    ctx_params.cb_eval           = l_out_capture_cb;
+    ctx_params.cb_eval_user_data = &l_out;
+    llama_context_ptr lctx_ref(llama_init_from_model(model, ctx_params));
+    if (!lctx || !lctx_ref) {
+        LOG_ERR("%s: failed to create llama context\n", __func__);
+        return false;
+    }
+
+    common_batch batch_ref(lctx_ref.get());
+    common_batch batch(lctx.get());
+    for (uint32_t i = 0; i < n_test; i++) {
+        batch_ref.add(tokens[i], (llama_pos) i, 0, true);
+        batch.add(tokens[i], (llama_pos) i, 0, i + 1 == n_test); // fewer outputs than tokens
+    }
+
+    if (llama_process(lctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, batch_ref.get()) != 0 || l_out.size() != n_layer) {
+        LOG_ERR("%s: reference decode failed, got %zu of %u layers\n", __func__, l_out.size(), n_layer);
+        return false;
+    }
+
+    for (uint32_t lid = 0; lid <= n_layer; lid++) {
+        llama_set_embeddings_layer_inp(lctx.get(), lid, true);
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        LOG_ERR("%s: host decode failed\n", __func__);
+        return false;
+    }
+    for (uint32_t lid = 0; lid <= n_layer; lid++) {
+        const float * embd = llama_get_embeddings_layer_inp(lctx.get(), lid);
+        if (embd == nullptr) {
+            LOG_ERR("%s: layer input %u is null\n", __func__, lid);
+            return false;
+        }
+        if (lid == 0) {
+            continue;
+        }
+        const std::vector<float> cur(embd, embd + (size_t) n_test*n_embd);
+        const double err = l_out[lid - 1].size() == cur.size() ? nmse(l_out[lid - 1], cur) : INFINITY;
+        if (!(err <= 1e-6)) {
+            LOG_ERR("%s: layer input %u differs from the output of layer %u, nmse = %.2e\n", __func__, lid, lid - 1, err);
+            return false;
+        }
+    }
+
+    llama_memory_clear(llama_get_memory(lctx.get()), true);
+    llama_set_embeddings_layer_inp_dev(lctx.get(), true);
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        LOG_ERR("%s: device decode failed\n", __func__);
+        return false;
+    }
+
+    return true;
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1820,6 +1900,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        if (!encode && (arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_GLM_LOOP) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            if (!check_layer_inp(model_and_ctx_dev.first.get(), tokens)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (layer_inp)";
                                 }
                                 test_ok = false;
                             }
