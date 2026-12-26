@@ -30,7 +30,9 @@ GGML_BACKEND_API void ggml_backend_rpc_start_server(
         const char * cache_dir,
         size_t n_threads,
         size_t n_devices,
-        ggml_backend_dev_t * devices);
+        ggml_backend_dev_t * devices,
+        ggml_backend_dev_t expert_cache_dev,   // device for the expert cache, NULL: the GPU with the most free memory
+        size_t expert_cache_size);             // bytes, 0: disabled
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
