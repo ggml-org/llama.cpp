@@ -4913,6 +4913,21 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
+    // PTQ1_0 dedicated mat-vec: gate fusion with SWIGLU/GEGLU (and SWIGLU_CLAMP, which falls back), with and
+    // without biases, single and multi-token, plus the expert path.
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_CLAMP}) {
+        for (bool with_bias : {false, true}) {
+            for (int64_t m_batch : {1, 2, 4}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, glu_op, m_batch, 300, 640,
+                    false, 1, 1, false, with_bias, true, false, {1, 1}));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, glu_op, 1, 32, 256,
+            true, 16, 8, false, false, true, false));
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PTQ1_0, GGML_GLU_OP_SWIGLU, 1, 300, 640,
+        false, 1, 1, false, true, false, false, {1, 1}));
+
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
