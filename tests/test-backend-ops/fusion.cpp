@@ -4386,6 +4386,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
     }
+    test_cases.emplace_back(new test_short_conv(256, 16, 1, 0, 0, true, 8, true)); // Ts > 8 with past in place takes the unfused path, ssm_conv runs with K = 8
     for (int64_t T : { 1, 3 }) {
         for (int64_t Q : { 1, 3, 4 }) {
             for (int64_t B : { 1, 3, 12, 16 }) {
@@ -4670,7 +4671,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
-    for (int64_t d_conv : {3, 4, 7, 9}) {
+    for (int64_t d_conv : {3, 4, 6, 7, 8, 9}) {
         for (int64_t d_inner : {1024, 1536, 2048}) {
             for (bool fuse_bias : {false, true}) {
                 // short token path (n_t <= 32)

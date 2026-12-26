@@ -525,7 +525,7 @@ struct test_rwkv_wkv7 : public test_case {
 
 void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
-    for (int64_t d_conv : {2, 3, 4, 7, 9}) {
+    for (int64_t d_conv : {2, 3, 4, 6, 7, 8, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2 * d_conv, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
@@ -535,6 +535,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
     }
+
+    // widths without a CUDA kernel: supports_op has to decline them instead of aborting in the op
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2 * 10, 1024, 1, 1}, {10, 1024, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {2 * 16, 1024, 1, 1}, {16, 1024, 1, 1}));
 
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
