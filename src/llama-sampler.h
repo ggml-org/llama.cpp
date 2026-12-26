@@ -36,6 +36,7 @@ struct llama_sampler_chain {
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+std::vector<int64_t> llama_sampler_backend_layout(llama_sampler * sampler, int64_t n_vocab);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
