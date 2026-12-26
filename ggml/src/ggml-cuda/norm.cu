@@ -326,6 +326,146 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
     }
 }
 
+// fused RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL (F32, 2D rows, block_size 1024, vpt 4). Bit-identical to rms_norm_f32<..., 1024, 4, true, true, true, false, float, void> followed by rms_norm_f32<..., 1024, 4, true, true, false, false, float, T_convert>: the second norm reuses the float4 values the first norm stored. do_convert: also write dst2 as q8_1 rows.
+template <bool do_convert>
+static __global__ void __launch_bounds__(1024, 1) rms_norm_2x_f32(
+        const float * x1, float * dst1, const float * mul1, const float * add1,
+        float * dst2, const float * mul2,
+        const int ncols, const int64_t s1_row, const int64_t a1_row,
+        const float eps1, const float eps2,
+        const rms_norm_convert_dst<block_q8_1> convert) {
+    constexpr int block_size = 1024;
+    constexpr int vpt        = 4;
+    const int     row        = blockIdx.x;
+    const int     tid        = threadIdx.x;
+    const int     ncols4     = ncols / 4;
+
+    ggml_cuda_pdl_lc();
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const float4 * x14 = (const float4 *) (x1 + row*s1_row);
+    const float4 * m14 = (const float4 *) mul1;
+    const float4 * a14 = (const float4 *) (add1 + row*a1_row);
+
+    float4 xs[vpt];
+    float  tmp = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            xs[k] = rms_norm_load4(x14, i);
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale1 = rsqrtf(tmp / ncols + eps1);
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            float4 r = make_float4(scale1*xs[k].x, scale1*xs[k].y, scale1*xs[k].z, scale1*xs[k].w);
+            const float4 m = m14[i];
+            r.x *= m.x;
+            r.y *= m.y;
+            r.z *= m.z;
+            r.w *= m.w;
+            const float4 a = rms_norm_load4(a14, i);
+            r.x += a.x;
+            r.y += a.y;
+            r.z += a.z;
+            r.w += a.w;
+            rms_norm_store4(dst1 + (int64_t) row*ncols, i, r);
+            xs[k] = r;
+        }
+    }
+
+    // the second norm reads the values the first norm wrote
+    __syncthreads();
+
+    float tmp2 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            tmp2 += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp2 = block_reduce<block_reduce_method::SUM, block_size>(tmp2, s_sum);
+    const float scale2 = rsqrtf(tmp2 / ncols + eps2);
+
+    const float4 * m24 = (const float4 *) mul2;
+    float4 *       d24 = (float4 *) (dst2 + (int64_t) row*ncols);
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            float4 r = make_float4(scale2*xs[k].x, scale2*xs[k].y, scale2*xs[k].z, scale2*xs[k].w);
+            const float4 m = m24[i];
+            r.x *= m.x;
+            r.y *= m.y;
+            r.z *= m.z;
+            r.w *= m.w;
+            rms_norm_store4(dst2 + (int64_t) row*ncols, i, r);
+            if constexpr (do_convert) {
+                xs[k] = r;
+            }
+        }
+    }
+
+    if constexpr (do_convert) {
+        block_q8_1 * q8c = convert.data + row*convert.stride_row;
+
+        // one q8_1 block = 8 float4 on 8 consecutive lanes; ncols4 % 8 == 0, so a group agrees on i < ncols4
+#pragma unroll
+        for (int k = 0; k < vpt; k++) {
+            const int  i     = tid + k*block_size;
+            const bool valid = i < ncols4;
+
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (valid) {
+                v = xs[k];
+            }
+
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = warp_reduce_max<8>(amax);
+
+            const float d = amax / 127.0f;
+            const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
+            const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
+            const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
+            const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+
+            const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+            if (valid) {
+                block_q8_1 * b = q8c + i/8;
+                char4 qv;
+                qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+                ((char4 *) b->qs)[i % 8] = qv;
+                if (i % 8 == 0) {
+                    b->ds = make_half2(d, d * sum);
+                }
+            }
+        }
+
+        // zero padding blocks, as quantize_q8_1 writes them
+        for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
+            block_q8_1 * b = q8c + ib;
+#pragma unroll
+            for (int j = 0; j < QK8_1/4; ++j) {
+                ((int *) b->qs)[j] = 0;
+            }
+            b->ds = make_half2(0.0f, 0.0f);
+        }
+    }
+}
+
 template <int block_size>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_back_f32(
         const float * grad, const float * xf, float * dst, const int ncols, const float eps) {
@@ -1107,6 +1247,73 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                               add_ncols, add_nrows, add_nchannels, add_nsamples,
                               eps, stream);
     });
+}
+
+// RMS_NORM -> MUL -> ADD followed by RMS_NORM -> MUL, see rms_norm_2x_f32
+void ggml_cuda_op_rms_norm_fused_add_mul(ggml_backend_cuda_context & ctx,
+                                         ggml_tensor *               norm1,
+                                         ggml_tensor *               mul1,
+                                         ggml_tensor *               add1,
+                                         ggml_tensor *               norm2,
+                                         ggml_tensor *               mul2) {
+    const ggml_tensor * x1 = norm1->src[0];
+    const ggml_tensor * w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor * a1 = add1->src[0] == mul1  ? add1->src[1] : add1->src[0];
+    const ggml_tensor * w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+
+    float eps1 = 0.0f;
+    float eps2 = 0.0f;
+    memcpy(&eps1, norm1->op_params, sizeof(float));
+    memcpy(&eps2, norm2->op_params, sizeof(float));
+    GGML_ASSERT(eps1 >= 0.0f && eps2 >= 0.0f);
+
+    GGML_ASSERT(x1->type == GGML_TYPE_F32 && norm1->type == GGML_TYPE_F32 && mul1->type == GGML_TYPE_F32 &&
+                add1->type == GGML_TYPE_F32 && norm2->src[0] == add1 && norm2->type == GGML_TYPE_F32 &&
+                mul2->type == GGML_TYPE_F32 && w1->type == GGML_TYPE_F32 && w2->type == GGML_TYPE_F32 &&
+                a1->type == GGML_TYPE_F32);
+
+    const int64_t ne00 = x1->ne[0];
+    const int64_t ne01 = x1->ne[1];
+    GGML_ASSERT(x1->ne[2] == 1 && x1->ne[3] == 1 && add1->ne[2] == 1 && add1->ne[3] == 1);
+    GGML_ASSERT(ggml_are_same_shape(x1, add1) && ggml_are_same_shape(add1, mul2));
+    GGML_ASSERT(ne00 % QK8_1 == 0 && ne00 / 4 <= 4096);
+    GGML_ASSERT(ggml_is_contiguous(add1) && ggml_is_contiguous(mul2));
+    GGML_ASSERT(x1->nb[0] == sizeof(float) && add1->nb[0] == sizeof(float) && a1->nb[0] == sizeof(float));
+
+    const int64_t s1_row = x1->nb[1] / sizeof(float);
+    const int64_t a1_row = a1->nb[1] / sizeof(float);
+
+    // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
+    ggml_tensor * scratch = ggml_cuda_convert_scratch(mul2);
+    rms_norm_convert_dst<block_q8_1> convert;
+    bool do_convert = false;
+    if (scratch != nullptr && ctx.curr_stream_no == 0) {
+        convert.data           = (block_q8_1 *) scratch->data;
+        convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
+        convert.stride_channel = convert.stride_row*ne01;
+        convert.stride_sample  = convert.stride_channel;
+        if (ne01*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+            do_convert = true;
+        }
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const dim3   blocks_num(ne01, 1, 1);
+    const dim3   block_dims(1024, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, 32 * sizeof(float), stream };
+
+    if (do_convert) {
+        ggml_cuda_kernel_launch(rms_norm_2x_f32<true>, launch_params,
+            (const float *) x1->data, (float *) add1->data, (const float *) w1->data, (const float *) a1->data,
+            (float *) mul2->data, (const float *) w2->data,
+            (int) ne00, s1_row, a1_row, eps1, eps2, convert);
+        ctx.convert_scratch_set(scratch, ne01, GGML_TYPE_Q8_1);
+    } else {
+        ggml_cuda_kernel_launch(rms_norm_2x_f32<false>, launch_params,
+            (const float *) x1->data, (float *) add1->data, (const float *) w1->data, (const float *) a1->data,
+            (float *) mul2->data, (const float *) w2->data,
+            (int) ne00, s1_row, a1_row, eps1, eps2, convert);
+    }
 }
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
