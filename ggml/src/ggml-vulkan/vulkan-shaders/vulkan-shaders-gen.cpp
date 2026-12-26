@@ -769,6 +769,10 @@ void process_shaders() {
     string_to_spv("fa_decode_ph2_q8_0", "flash_attn_decode_phase_2.comp", {{"KV_Q8_0", "1"}}, true, true, false, false);
     string_to_spv("fa_decode_ph1_q4_0", "flash_attn_decode_phase_1.comp", {{"KV_Q4_0", "1"}}, true, true, false, false);
     string_to_spv("fa_decode_ph2_q4_0", "flash_attn_decode_phase_2.comp", {{"KV_Q4_0", "1"}}, true, true, false, false);
+    string_to_spv("fa_decode_ph1_q8_0", "flash_attn_decode_phase_1.comp", {{"KV_ROWS", "1"}, {"KV_Q8_0", "1"}}, true, true, false, false, "_rows");
+    string_to_spv("fa_decode_ph2_q8_0", "flash_attn_decode_phase_2.comp", {{"KV_ROWS", "1"}, {"KV_Q8_0", "1"}}, true, true, false, false, "_rows");
+    string_to_spv("fa_decode_ph1_q4_0", "flash_attn_decode_phase_1.comp", {{"KV_ROWS", "1"}, {"KV_Q4_0", "1"}}, true, true, false, false, "_rows");
+    string_to_spv("fa_decode_ph2_q4_0", "flash_attn_decode_phase_2.comp", {{"KV_ROWS", "1"}, {"KV_Q4_0", "1"}}, true, true, false, false, "_rows");
     string_to_spv("fa_prefill", "flash_attn_prefill.comp", {}, true, true, false, false);
 
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
