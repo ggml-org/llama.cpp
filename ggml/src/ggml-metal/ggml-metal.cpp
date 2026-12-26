@@ -987,6 +987,15 @@ static int ggml_backend_metal_tuning_fa_vec_baseline_ne(int dk, int dv) {
     return ggml_metal_tuning::fa_vec_baseline_ne(dk, dv);
 }
 
+// test/tune-only override for the few-row MMA row cap, reached via proc_address.
+static void ggml_backend_metal_tuning_set_mma_rows_override(int rows_max) {
+    ggml_metal_tuning::mma_rows_set_override(rows_max);
+}
+
+static void ggml_backend_metal_tuning_clear_mma_rows_override(void) {
+    ggml_metal_tuning::mma_rows_clear_override();
+}
+
 static const char * ggml_backend_metal_tuning_device_token(ggml_backend_dev_t dev) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -1035,6 +1044,12 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_tuning_fa_vec_baseline_ne") == 0) {
         return (void *)ggml_backend_metal_tuning_fa_vec_baseline_ne;
+    }
+    if (strcmp(name, "ggml_backend_metal_tuning_set_mma_rows_override") == 0) {
+        return (void *)ggml_backend_metal_tuning_set_mma_rows_override;
+    }
+    if (strcmp(name, "ggml_backend_metal_tuning_clear_mma_rows_override") == 0) {
+        return (void *)ggml_backend_metal_tuning_clear_mma_rows_override;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_device_token") == 0) {
         return (void *)ggml_backend_metal_tuning_device_token;

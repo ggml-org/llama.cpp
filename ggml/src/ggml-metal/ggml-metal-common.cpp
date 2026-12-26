@@ -1,10 +1,12 @@
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
+#include "ggml-metal-tuning.h"
 
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -49,8 +51,8 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
-// the most src1 rows of the few-row MMA kernels
-static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
+// the most src1 rows of the few-row MMA kernels, unless ggml_metal_tuning::mma_rows_max_pick overrides it
+static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = ggml_metal_tuning::MMA_ROWS_MAX_DEFAULT;
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
@@ -150,7 +152,7 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     }
 }
 
-bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
+static bool ggml_metal_op_mul_mat_use_mma_rows(const struct ggml_tensor * op, int64_t rows_max) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
 
@@ -159,9 +161,21 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
         ((uintptr_t) src0->data) % 2 == 0 &&
-        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= rows_max &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
+}
+
+bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op, int device_id) {
+    const int rows_tuned = ggml_metal_tuning::mma_rows_max_pick(device_id, op->src[0]->type);
+
+    return ggml_metal_op_mul_mat_use_mma_rows(op, rows_tuned > 0 ? rows_tuned : GGML_METAL_MMA_ROWS_MAX);
+}
+
+bool ggml_metal_op_mul_mat_use_mma_any(const struct ggml_tensor * op) {
+    const int64_t rows_max = std::max<int64_t>(GGML_METAL_MMA_ROWS_MAX, ggml_metal_tuning::mma_rows_max_any(op->src[0]->type));
+
+    return ggml_metal_op_mul_mat_use_mma_rows(op, rows_max);
 }
 
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op) {

@@ -9,6 +9,7 @@ A non-zero exit code means bad arguments or a wrong environment (no Metal device
 | tuner | tunes | table |
 |---|---|---|
 | `fa-vec` | flash-attn vec `(Q, NE)` per `(dtype, head size, KV depth, batch width)` | `fa_vec_tuned_table` |
+| `mma-rows` | few-row MMA mat-mul row cap per src0 type | `mma_rows_tuned_table` |
 
 ## Adding a device to the FA-vec table
 
@@ -49,6 +50,29 @@ The tuner itself does no numerical checks, so the other head sizes have no autom
 
 If the device is not in `enum ggml_metal_device_id` yet, register it in `ggml/src/ggml-metal/ggml-metal-device.{h,m}` first.
 The tuner emits whatever token the runtime reports for the machine, so an unregistered device emits `GGML_METAL_DEVICE_GENERIC` and its rows would apply to every unknown device.
+
+## Adding a device to the MMA row-cap table
+
+Build `ggml-metal-tuning` as above, then run:
+
+```bash
+./build/bin/ggml-metal-tuning mma-rows > mma_rows.txt 2> mma_rows_sweep.log
+```
+
+For each src0 type, the tuner times the few-row MMA kernel against the default dispatch at 17, 24 and 32 src1 rows on four matrix shapes.
+A type gets a row (cap 32 instead of the default 16) only if MMA is no slower at every sampled point and at least 5% faster in aggregate.
+Each cell times both caps back to back in 5 shuffled rounds and decides on the median per-round ratio, so a clock change between rounds cancels out.
+Before each cell the tuner waits, up to `--cool-max-wait` seconds, until a fixed reference cell runs at its best time again; a cell whose round ratios disagree is re-measured up to `--cool-max-retry` times, then dropped, and its type keeps the default.
+`mma_rows.txt` holds nothing but rows keyed by the device token the runtime reported; paste them into `mma_rows_tuned_table`.
+Post both files. Run on AC power with other apps closed: memory pressure and background load make cells disagree, and the tuner then emits fewer rows.
+On a fanless machine, `--cool-max-wait 300` gives the GPU more time to recover between cells; tuning a few types at a time with `--dtype` also helps.
+
+Then validate the numerics:
+
+```bash
+./build/bin/test-backend-ops test -o MUL_MAT -b MTL0
+./build/bin/test-backend-ops test -o MUL_MAT_ADD -b MTL0
+```
 
 ## Thermal throttling
 

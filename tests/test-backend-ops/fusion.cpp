@@ -4774,6 +4774,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                               "permuted_view"}) {
         test_cases.emplace_back(new test_epilogue_alias(mode));
     }
+    // src1 rows at the few-row MMA cap: 16 by default, 32 for a tuned device and type
+    for (int64_t n : {16, 17, 31, 32, 33}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+            for (mul_mat_add_mode mode : {MUL_MAT_ADD_MM_RES, MUL_MAT_ADD_RES_MM, MUL_MAT_ADD_ROW, MUL_MAT_ADD_RES_INPLACE, MUL_MAT_ADD_MM_MM}) {
+                test_cases.emplace_back(new test_mul_mat_add(type_a, 1001, n, 1024, mode));
+            }
+            test_cases.emplace_back(new test_mul_mat_add(type_a, 1024, n, 1024, MUL_MAT_ADD_B_INPLACE));
+        }
+    }
     // BF16 mat-vec with short rows and the fused bias written in place (x_bias == dst)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
