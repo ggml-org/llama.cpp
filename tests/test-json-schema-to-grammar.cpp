@@ -799,7 +799,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "pattern": "^(\\([0-9]{1,3}\\))?[0-9]{3}-[0-9]{4} a{3,5}nd...$"
         })""",
         R"""(
-            dot ::= [^\x0A\x0D]
+            dot ::= ([^"\\\x00-\x1F] | "\\" (["\\/bfrt] | "u" [0-9a-fA-F]{4}))
             root ::= "\"" (("(" root-1{1,3} ")")? root-1{3,3} "-" root-1{4,4} " " "a"{3,5} "nd" dot dot dot) "\""
             root-1 ::= [0-9]
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -1558,6 +1558,45 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             root ::= "\"" ("a\-b") "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+    test({
+        SUCCESS,
+        "regexp dot excludes unescaped quote",
+        R"""({
+            "type": "string",
+            "pattern": "^.+$"
+        })""",
+        R"""(
+            dot ::= ([^"\\\x00-\x1F] | "\\" (["\\/bfrt] | "u" [0-9a-fA-F]{4}))
+            root ::= "\"" (dot+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp negated class excludes unescaped quote",
+        R"""({
+            "type": "string",
+            "pattern": "^[^x]+$"
+        })""",
+        R"""(
+            root ::= "\"" (([^"\\\x00-\x1Fx] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}))+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp range excludes unescaped quote and backslash",
+        R"""({
+            "type": "string",
+            "pattern": "^[ -~]+$"
+        })""",
+        R"""(
+            root ::= "\"" (([ -!#-[\]-~] | "\\\"" | "\\\\")+) "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });

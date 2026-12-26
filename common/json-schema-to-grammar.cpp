@@ -453,9 +453,9 @@ private:
             auto get_dot = [&]() {
                 std::string rule;
                 if (_dotall) {
-                    rule = "[\\U00000000-\\U0010FFFF]";
+                    rule = "([^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4}))";
                 } else {
-                    rule = "[^\\x0A\\x0D]";
+                    rule = "([^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\/bfrt] | \"u\" [0-9a-fA-F]{4}))";
                 }
                 return _add_rule("dot", rule);
             };
@@ -523,27 +523,145 @@ private:
                 } else if (c == '^' || c == '$') {
                     throw unsupported_pattern("anchor inside the pattern");
                 } else if (c == '[') {
-                    std::string square_brackets = std::string(1, c);
+                    std::string square_brackets_body;
                     i++;
+                    bool is_negated = false;
+                    if (i < length && sub_pattern[i] == '^') {
+                        is_negated = true;
+                        i++;
+                    }
                     while (i < length && sub_pattern[i] != ']') {
                         if (sub_pattern[i] == '\\') {
                             auto escape_length = gbnf_escape_length(sub_pattern, i);
                             if (escape_length == 0) {
                                 throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
                             }
-                            square_brackets += sub_pattern.substr(i, escape_length);
+                            square_brackets_body += sub_pattern.substr(i, escape_length);
                             i += escape_length;
                         } else {
-                            square_brackets += sub_pattern[i];
+                            square_brackets_body += sub_pattern[i];
                             i++;
                         }
                     }
                     if (i >= length) {
                         throw invalid_pattern("unterminated character class");
                     }
-                    square_brackets += ']';
                     i++;
-                    seq.emplace_back(square_brackets, false);
+
+                    if (is_negated) {
+                        // Exclude raw ", \, and control chars (\x00-\x1F) from negated classes inside JSON strings.
+                        // Also allow valid JSON escapes so escaped quotes/backslashes/etc. can still match.
+                        std::string negated_rule = "([^\"\\\\\\x00-\\x1F" + square_brackets_body + "] | \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4}))";
+                        seq.emplace_back(negated_rule, false);
+                    } else {
+                        // For positive character classes and ranges, split out raw ", \, and \x00-\x1F.
+                        auto decode_char = [&](size_t & pos) -> uint32_t {
+                            if (square_brackets_body[pos] == '\\') {
+                                char esc = square_brackets_body[pos + 1];
+                                if (esc == 'x' && pos + 3 < square_brackets_body.size()) {
+                                    uint32_t val = std::stoul(square_brackets_body.substr(pos + 2, 2), nullptr, 16);
+                                    pos += 4;
+                                    return val;
+                                } else if (esc == 'u' && pos + 5 < square_brackets_body.size()) {
+                                    uint32_t val = std::stoul(square_brackets_body.substr(pos + 2, 4), nullptr, 16);
+                                    pos += 6;
+                                    return val;
+                                } else if (esc == 'n') { pos += 2; return 0x0A; }
+                                  else if (esc == 'r') { pos += 2; return 0x0D; }
+                                  else if (esc == 't') { pos += 2; return 0x09; }
+                                  else {
+                                    uint32_t val = static_cast<unsigned char>(esc);
+                                    pos += 2;
+                                    return val;
+                                }
+                            }
+                            uint32_t val = static_cast<unsigned char>(square_brackets_body[pos]);
+                            pos += 1;
+                            return val;
+                        };
+
+                        auto format_gbnf_char = [](uint32_t cp) -> std::string {
+                            if (cp == '\\') return "\\\\";
+                            if (cp == ']')  return "\\]";
+                            if (cp == '-')  return "\\-";
+                            if (cp == '^')  return "\\^";
+                            if (cp == '"')  return "\\\"";
+                            if (cp >= 0x20 && cp <= 0x7E) return std::string(1, static_cast<char>(cp));
+                            char buf[16];
+                            if (cp <= 0xFF) {
+                                snprintf(buf, sizeof(buf), "\\x%02X", cp);
+                            } else if (cp <= 0xFFFF) {
+                                snprintf(buf, sizeof(buf), "\\u%04X", cp);
+                            } else {
+                                snprintf(buf, sizeof(buf), "\\U%08X", cp);
+                            }
+                            return buf;
+                        };
+
+                        auto append_range = [&](std::string & out, uint32_t lo, uint32_t hi) {
+                            if (lo > hi) return;
+                            if (lo == hi) {
+                                out += format_gbnf_char(lo);
+                            } else {
+                                out += format_gbnf_char(lo) + "-" + format_gbnf_char(hi);
+                            }
+                        };
+
+                        std::string filtered_body;
+                        bool allow_escaped_quote = false;
+                        bool allow_escaped_backslash = false;
+                        size_t pos = 0;
+                        while (pos < square_brackets_body.size()) {
+                            uint32_t lo = decode_char(pos);
+                            uint32_t hi = lo;
+                            if (pos + 1 < square_brackets_body.size() && square_brackets_body[pos] == '-') {
+                                pos++; // skip '-'
+                                hi = decode_char(pos);
+                            }
+                            if (lo <= '"' && '"' <= hi) allow_escaped_quote = true;
+                            if (lo <= '\\' && '\\' <= hi) allow_escaped_backslash = true;
+
+                            // Clamp away control characters [0x00, 0x1F]
+                            if (hi < 0x20) continue;
+                            if (lo < 0x20) lo = 0x20;
+
+                            // Split around '"' (0x22) and '\\' (0x5C)
+                            std::vector<std::pair<uint32_t, uint32_t>> segs = {{lo, hi}};
+                            for (uint32_t bad : {uint32_t('"'), uint32_t('\\')}) {
+                                std::vector<std::pair<uint32_t, uint32_t>> next_segs;
+                                for (const auto & s : segs) {
+                                    if (bad < s.first || bad > s.second) {
+                                        next_segs.push_back(s);
+                                    } else {
+                                        if (s.first < bad) next_segs.emplace_back(s.first, bad - 1);
+                                        if (bad < s.second) next_segs.emplace_back(bad + 1, s.second);
+                                    }
+                                }
+                                segs = std::move(next_segs);
+                            }
+                            for (const auto & s : segs) {
+                                append_range(filtered_body, s.first, s.second);
+                            }
+                        }
+
+                        std::vector<std::string> alts;
+                        if (!filtered_body.empty()) {
+                            alts.push_back("[" + filtered_body + "]");
+                        }
+                        if (allow_escaped_quote) {
+                            alts.push_back("\"\\\\\\\"\"");
+                        }
+                        if (allow_escaped_backslash) {
+                            alts.push_back("\"\\\\\\\\\"");
+                        }
+                        if (alts.empty()) {
+                            throw unsupported_pattern("character class matches no valid JSON string characters");
+                        } else if (alts.size() == 1) {
+                            seq.emplace_back(alts[0], false);
+                        } else {
+                            seq.emplace_back("(" + string_join(alts, " | ") + ")", false);
+                        }
+                    }
                 } else if (c == '|') {
                     seq.emplace_back("|", false);
                     i++;
