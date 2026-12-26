@@ -122,6 +122,9 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q5_0,         fa_q5_0)        \
     X(FA_Q5_1,         fa_q5_1)        \
     X(FA_Q8_0,         fa_q8_0)        \
+    X(FA_Q8_0_Q4_0,    fa_q8_0_q4_0)   \
+    X(FA_F16_Q4_0,     fa_f16_q4_0)    \
+    X(FA_F16_Q8_0,     fa_f16_q8_0)    \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
     X(FA_VEC_F16,      fa_vec_f16)     \
@@ -131,6 +134,9 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_VEC_Q5_0,     fa_vec_q5_0)    \
     X(FA_VEC_Q5_1,     fa_vec_q5_1)    \
     X(FA_VEC_Q8_0,     fa_vec_q8_0)    \
+    X(FA_VEC_Q8_0_Q4_0, fa_vec_q8_0_q4_0) \
+    X(FA_VEC_F16_Q4_0,  fa_vec_f16_q4_0)  \
+    X(FA_VEC_F16_Q8_0,  fa_vec_f16_q8_0)  \
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
@@ -1946,7 +1952,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
                 return false;
             }
-            if (op->src[1]->type != op->src[2]->type) {
+            const bool is_supported_mixed_kv =
+                (op->src[1]->type == GGML_TYPE_Q8_0 && op->src[2]->type == GGML_TYPE_Q4_0) ||
+                (op->src[1]->type == GGML_TYPE_F16  && op->src[2]->type == GGML_TYPE_Q4_0) ||
+                (op->src[1]->type == GGML_TYPE_F16  && op->src[2]->type == GGML_TYPE_Q8_0);
+            if (op->src[1]->type != op->src[2]->type && !is_supported_mixed_kv) {
                 return false;
             }
             switch (op->src[1]->type) {
