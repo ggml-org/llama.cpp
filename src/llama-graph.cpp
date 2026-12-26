@@ -27,6 +27,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 // dedup helpers
 
@@ -681,41 +682,104 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 
     const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type, bool causal, const int32_t * scope) {
         using T = std::remove_reference_t<decltype(*data)>;
-        std::fill(data, data + ne, llama_cast<T>(-INFINITY));
+        const T zero    = llama_cast<T>(0.0f);
+        const T neg_inf = llama_cast<T>(-INFINITY);
 
-        for (int i1 = 0; i1 < n_tokens; ++i1) {
-            const llama_seq_id s1 = ubatch->seq_id[i1][0];
-            const llama_pos    p1 = ubatch->pos[i1];
-            const int32_t      g1 = scope ? scope[i1] : 0;
-
-            const uint64_t idst = i1*n_kv;
-
-            for (int i0 = 0; i0 < n_tokens; ++i0) {
-                const llama_seq_id s0 = ubatch->seq_id[i0][0];
-                const llama_pos p0    = ubatch->pos[i0];
-                const int32_t   g0    = scope ? scope[i0] : 0;
-
-                // mask different sequences
-                if (s0 != s1) {
-                    continue;
+        const auto fill_span = [&](int64_t begin, int64_t end) {
+            if (!causal) {
+                if (begin == 0 && end == n_kv) {
+                    std::fill_n(data, n_tokens*n_kv, zero);
+                    return;
                 }
-
-                // mask other scopes, see llama_batch_ext_set_attn_scope()
-                if (g0 != 0 && g1 != 0 && g0 != g1) {
-                    continue;
+                for (int64_t i1 = begin; i1 < end; ++i1) {
+                    T * row = data + i1*n_kv;
+                    std::fill_n(row,         begin,       neg_inf);
+                    std::fill_n(row + begin, end - begin, zero);
+                    std::fill_n(row + end,   n_kv - end,  neg_inf);
                 }
-
-                // mask future tokens
-                if (causal && p0 > p1) {
-                    continue;
+            } else {
+                int64_t pos_end = begin;
+                for (int64_t i1 = begin; i1 < end; ++i1) {
+                    const llama_pos p1 = ubatch->pos[i1];
+                    while (pos_end < end && ubatch->pos[pos_end] <= p1) {
+                        ++pos_end;
+                    }
+                    T * row = data + i1*n_kv;
+                    std::fill_n(row,           begin,           neg_inf);
+                    std::fill_n(row + begin,   pos_end - begin, zero);
+                    std::fill_n(row + pos_end, n_kv - pos_end,  neg_inf);
                 }
+            }
+        };
 
-                // apply SWA if any
-                if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
-                    continue;
+        bool filled = false;
+        if (!hparams.use_alibi && !scope && swa_type == LLAMA_SWA_TYPE_NONE && n_tokens > 0 && n_tokens <= n_kv && n_tokens*n_kv <= ne) {
+            // Each sequence must form one span with non-decreasing positions for causal masks.
+            bool seen[LLAMA_MAX_SEQ] = {};
+            int64_t ends[LLAMA_MAX_SEQ];
+            int n_spans = 0;
+
+            int64_t i = 0;
+            for (; i < n_tokens; ++i) {
+                const llama_seq_id sid = ubatch->seq_id[i][0];
+                if (i == 0 || sid != ubatch->seq_id[i - 1][0]) {
+                    if (sid < 0 || sid >= LLAMA_MAX_SEQ || std::exchange(seen[sid], true)) {
+                        break;
+                    }
+                    ++n_spans;
+                } else if (causal && ubatch->pos[i] < ubatch->pos[i - 1]) {
+                    break;
                 }
+                ends[n_spans - 1] = i + 1;
+            }
 
-                data[idst + i0] = llama_cast<T>(hparams.use_alibi ? -std::abs(p0 - p1) : 0.0f);
+            if (i == n_tokens) {
+                // Each span writes full rows including padded columns. Mask any remaining rows.
+                for (int j = 0; j < n_spans; ++j) {
+                    fill_span(j == 0 ? 0 : ends[j - 1], ends[j]);
+                }
+                std::fill(data + n_tokens*n_kv, data + ne, neg_inf);
+                filled = true;
+            }
+        }
+
+        if (!filled) {
+            std::fill(data, data + ne, neg_inf);
+
+            for (int i1 = 0; i1 < n_tokens; ++i1) {
+                const llama_seq_id s1 = ubatch->seq_id[i1][0];
+                const llama_pos    p1 = ubatch->pos[i1];
+                const int32_t      g1 = scope ? scope[i1] : 0;
+
+                const uint64_t idst = i1*n_kv;
+
+                for (int i0 = 0; i0 < n_tokens; ++i0) {
+                    const llama_seq_id s0 = ubatch->seq_id[i0][0];
+                    const llama_pos p0    = ubatch->pos[i0];
+                    const int32_t   g0    = scope ? scope[i0] : 0;
+
+                    // mask different sequences
+                    if (s0 != s1) {
+                        continue;
+                    }
+
+                    // mask other scopes, see llama_batch_ext_set_attn_scope()
+                    if (g0 != 0 && g1 != 0 && g0 != g1) {
+                        continue;
+                    }
+
+                    // mask future tokens
+                    if (causal && p0 > p1) {
+                        continue;
+                    }
+
+                    // apply SWA if any
+                    if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                        continue;
+                    }
+
+                    data[idst + i0] = hparams.use_alibi ? llama_cast<T>(static_cast<float>(-std::abs(p0 - p1))) : zero;
+                }
             }
         }
 
@@ -1288,20 +1352,24 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 
     const auto fill_mask = [&](auto * data) {
         using T = std::remove_reference_t<decltype(*data)>;
+        const T zero    = llama_cast<T>(0.0f);
+        const T neg_inf = llama_cast<T>(-INFINITY);
+
         for (int i = 0; i < n_tokens; ++i) {
             GGML_ASSERT(!cross->seq_ids_enc.empty() && "llama_encode must be called first");
             for (int j = 0; j < n_enc; ++j) {
-                float f = -INFINITY;
+                T val = neg_inf;
 
                 for (int s = 0; s < ubatch->n_seq_id[i]; ++s) {
                     const llama_seq_id seq_id = ubatch->seq_id[i][s];
 
                     if (cross->seq_ids_enc[j].find(seq_id) != cross->seq_ids_enc[j].end()) {
-                        f = 0.0f;
+                        val = zero;
+                        break;
                     }
                 }
 
-                data[i*n_enc + j] = llama_cast<T>(f);
+                data[i*n_enc + j] = val;
             }
         }
     };

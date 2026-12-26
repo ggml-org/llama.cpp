@@ -1,15 +1,20 @@
 #include "testing.h"
 
 #include "llama.h"
+#include "ggml-cpp.h"
 
 #include "../src/llama-batch.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-arch.h"
+#include "../src/llama-graph.h"
 #include "../src/llama-hparams.h"
+#include "../src/llama-impl.h"
 #include "../src/llama-memory.h"
 #include "../src/llama-vocab.h"
 
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -1287,6 +1292,101 @@ static void test_mtp_embd_width(testing & t) {
     });
 }
 
+template<typename T>
+static void test_attn_masks(testing & t, ggml_type type) {
+    constexpr int n = 6;
+    llama_seq_id ids[n][2] = {};
+    llama_seq_id * seq[n];
+    int32_t counts[n] = { 2, 1, 1, 2, 1, 1 };
+    int32_t scopes[n] = { 1, 2, 0, 1, 2, 0 };
+    llama_pos pos[n] = { 0, 1, 1, 0, 1, 3 };
+    for (int i = 0; i < n; ++i) {
+        seq[i] = ids[i];
+        ids[i][0] = i < 3 ? 7 : 2;
+    }
+    ids[0][1] = 3;
+    ids[3][1] = 3;
+
+    llama_ubatch batch = {};
+    batch.n_tokens = n;
+    batch.seq_id   = seq;
+    batch.n_seq_id = counts;
+    batch.pos      = pos;
+
+    const T masked = llama_cast<T>(-INFINITY);
+    const T zero   = llama_cast<T>(0.0f);
+
+    auto check = [&](testing & t, int width, bool alibi, bool scoped) {
+        ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+        auto * dense = ggml_new_tensor_2d(ctx.get(), type, width, width == n ? n : n + 1);
+        auto * local = ggml_dup_tensor(ctx.get(), dense);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+
+        llama_hparams hp = {};
+        hp.use_alibi = alibi;
+        hp.swa_type  = LLAMA_SWA_TYPE_STANDARD;
+        hp.n_swa     = 2;
+        batch.attn_scope = scoped ? scopes : nullptr;
+
+        for (bool causal : { false, true }) {
+            llama_cparams cp = {};
+            cp.causal_attn = causal;
+            llm_graph_input_attn_no_cache input(hp, cp);
+            input.self_attn_mask.raw     = dense;
+            input.self_attn_mask_swa.raw = local;
+            ggml_backend_buffer_clear(buf.get(), 0x55);
+            input.set_input(&batch);
+
+            for (auto * mask : { dense, local }) {
+                std::vector<T> expected(ggml_nelements(mask), masked);
+                for (int i = 0; i < n; ++i) {
+                    for (int j = 0; j < n; ++j) {
+                        if (ids[i][0] != ids[j][0] || (causal && pos[j] > pos[i])) {
+                            continue;
+                        }
+                        if (mask == dense && scoped && scopes[i] && scopes[j] && scopes[i] != scopes[j]) {
+                            continue;
+                        }
+                        if (mask == local && pos[i] - pos[j] >= 2) {
+                            continue;
+                        }
+                        expected[i*width + j] = alibi ? llama_cast<T>(float(-std::abs(pos[i] - pos[j]))) : zero;
+                    }
+                }
+                t.assert_equal(mask == dense ? "dense" : "swa", 0, std::memcmp(mask->data, expected.data(), ggml_nbytes(mask)));
+            }
+        }
+    };
+
+    t.test("plateaus",    [&](testing & t) { check(t, n + 2, false, false); });
+    t.test("alibi",       [&](testing & t) { check(t, n,     true,  false); });
+    t.test("scopes",      [&](testing & t) { check(t, n,     false, true);  });
+    t.test("cross", [&](testing & t) {
+        llama_cross cross;
+        cross.seq_ids_enc = { { 7 }, { 3 }, { 2 }, { 9 } };
+        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+        auto * mask = ggml_new_tensor_2d(ctx.get(), type, 4, n);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        llm_graph_input_attn_cross input(&cross);
+        input.cross_attn_mask.raw = mask;
+        ggml_backend_buffer_clear(buf.get(), 0x55);
+        input.set_input(&batch);
+        for (int i = 0; i < n; ++i) {
+            const T row[] = { i < 3 ? zero : masked, counts[i] == 2 ? zero : masked, i >= 3 ? zero : masked, masked };
+            t.assert_equal(0, std::memcmp((T *) mask->data + 4*i, row, sizeof(row)));
+        }
+    });
+
+    ids[4][0] = 7;
+    t.test("interleaved", [&](testing & t) { check(t, n + 2, false, false); });
+    for (auto & id : ids) {
+        id[0] = 7;
+    }
+    t.test("decreasing",  [&](testing & t) { check(t, n, false, false); });
+    pos[3] = 1;
+    t.test("single",      [&](testing & t) { check(t, n, false, false); });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1311,6 +1411,9 @@ int main(int argc, char ** argv) {
     t.test("keep_tail",      test_keep_tail);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
+
+    t.test("mask_f16", [](testing & t) { test_attn_masks<ggml_fp16_t>(t, GGML_TYPE_F16); });
+    t.test("mask_f32", [](testing & t) { test_attn_masks<float>(t, GGML_TYPE_F32); });
 
     return t.summary();
 }
