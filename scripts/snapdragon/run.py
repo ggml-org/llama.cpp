@@ -418,22 +418,22 @@ def main():
 
     # Resolve executable path
     executable = cmd_args[0]
-    known_binaries = ["llama-cli", "llama-bench", "llama-completion", "llama-mtmd-cli", "llama-perplexity", "test-backend-ops", "test-llama-archs"]
-    if executable in known_binaries:
-        if target_type in ("android", "linux"):
-            resolved_exec = f"./bin/{executable}"
-        else:
-            if platform.system() == "Windows":
-                resolved_exec = os.path.normpath(os.path.join(package_path, "bin", f"{executable}.exe"))
-            else:
-                resolved_exec = os.path.normpath(os.path.join(package_path, "bin", executable))
-        cmd_args[0] = resolved_exec
-
-    # Infer device string to pass to the tool
     basename = os.path.basename(executable)
     if basename.endswith(".exe"):
         basename = basename[:-4]
 
+    known_binaries = ["llama-cli", "llama-bench", "llama-completion", "llama-server", "llama-mtmd-cli", "llama-perplexity", "test-backend-ops", "test-llama-archs"]
+    if not os.path.dirname(executable) and basename in known_binaries:
+        if target_type in ("android", "linux"):
+            resolved_exec = f"./bin/{basename}"
+        else:
+            if platform.system() == "Windows":
+                resolved_exec = os.path.normpath(os.path.join(package_path, "bin", f"{basename}.exe"))
+            else:
+                resolved_exec = os.path.normpath(os.path.join(package_path, "bin", basename))
+        cmd_args[0] = resolved_exec
+
+    # Infer device string to pass to the tool
     device_val = None
     if basename in ("test-backend-ops", "test-llama-archs"):
         if basename == "test-backend-ops":
@@ -558,8 +558,8 @@ def main():
         sys.exit(res.returncode)
 
     elif target_type == "windows":
-        logger.info("Windows target execution is currently a stub.")
-        sys.exit(0)
+        logger.error("Error: Windows target execution is not implemented. Omit --target to run locally on Windows.")
+        sys.exit(1)
 
     else:
         # Run locally

@@ -90,6 +90,7 @@ if (Test-Path $StrayTrace) {
 Write-Host ""
 Write-Host "Initializing ClangBuildAnalyzer..."
 ClangBuildAnalyzer --start $BuildDir
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host ""
 
 Write-Host "building..."
@@ -109,6 +110,7 @@ Write-Host ""
 
 Write-Host "Aggregating profile metrics..."
 ClangBuildAnalyzer --stop $BuildDir $OutputBin | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
 Write-Host ("=" * 80)
@@ -120,6 +122,7 @@ if (Test-Path $Report) {
 }
 
 ClangBuildAnalyzer --analyze $OutputBin | Tee-Object -FilePath $Report
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
 Write-Host "translation units: $TUs"
