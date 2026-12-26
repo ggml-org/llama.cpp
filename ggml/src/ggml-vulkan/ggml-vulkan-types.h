@@ -1209,6 +1209,8 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
     vk_pipeline pipeline_count_experts_bf16;
+    vk_pipeline pipeline_mmid_rows[GGML_TYPE_COUNT];
+    int32_t mmid_rows_mode = 0; // -1: disabled, 0: by device and rows per expert, 1: forced
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];

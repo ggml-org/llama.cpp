@@ -602,6 +602,11 @@ void process_shaders() {
             }
         }
 
+        // MUL_MAT_ID with few rows per expert
+        if (tname == "q4_k" || tname == "q5_k" || tname == "q6_k") {
+            string_to_spv("mul_mat_id_rows_" + tname + "_q8_1", "mul_mat_id_rows.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
+        }
+
         // Dequant shaders
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
