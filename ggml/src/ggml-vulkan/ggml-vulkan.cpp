@@ -20793,8 +20793,19 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_TIMESTEP_EMBEDDING:
             return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_CONV_2D_DW:
-            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16)
-                && op->src[1]->type == GGML_TYPE_F32;
+            {
+                const ggml_tensor * src0 = op->src[0];
+                const ggml_tensor * src1 = op->src[1];
+                const size_t type_size = ggml_type_size(src0->type);
+                const bool whcn = ggml_is_contiguous(src1) && ggml_is_contiguous(src0);
+                const bool cwhn = ggml_is_contiguous_channels(src1) &&
+                                  (src0->ne[3] == 1 || src0->nb[3] == type_size) &&
+                                  (src0->ne[0] == 1 || src0->nb[0] == src0->ne[3] * type_size) &&
+                                  (src0->ne[1] == 1 || src0->nb[1] == src0->ne[0] * src0->ne[3] * type_size);
+                return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)
+                    && src1->type == GGML_TYPE_F32
+                    && (whcn || cwhn);
+            }
         case GGML_OP_POOL_1D:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_2D:
