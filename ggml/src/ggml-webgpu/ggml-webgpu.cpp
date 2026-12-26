@@ -4556,6 +4556,12 @@ static void ggml_backend_webgpu_buffer_set_tensor_n(ggml_backend_buffer_t       
         }
         wgpu::Buffer buf    = ggml_webgpu_tensor_buf(tensors[i]);
         size_t       offset = ggml_webgpu_tensor_offset(tensors[i]) + offsets[i];
+        if (buf.GetSize() > max_binding_size) {
+            // the scatter shader binds the whole destination buffer
+            flush_tensors();
+            ggml_backend_webgpu_buffer_set_tensor(tensors[i]->buffer, tensors[i], data[i], offsets[i], sizes[i]);
+            continue;
+        }
         if (!descs.empty() && (dst_buf.Get() != buf.Get() || src.size() + 4 + sizes[i] > max_binding_size ||
                                (descs.size() + 4) * sizeof(uint32_t) > max_binding_size)) {
             flush_tensors();

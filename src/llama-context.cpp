@@ -3626,6 +3626,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    std::vector<size_t> upload_offsets;
+    std::vector<size_t> upload_sizes;
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
@@ -3656,11 +3659,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        if (size > 0) {
+            if (!lctx->moe_cache) {
+                upload_offsets.push_back(offset);
+                upload_sizes.push_back(size);
+            } else if (!lctx->moe_cache->upload_experts(src, dst, offset, size)) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
         }
 
         first = last + 1;
+    }
+
+    if (!upload_offsets.empty()) {
+        // The scheduler has synchronized the destination backend in single-copy mode.
+        std::vector<ggml_tensor *> upload_tensors(upload_offsets.size(), dst);
+        ggml_backend_tensor_set_n(upload_tensors.data(), src->data, upload_offsets.data(), upload_sizes.data(), upload_offsets.data(), upload_tensors.size());
     }
 
     if (lctx->moe_cache) {
