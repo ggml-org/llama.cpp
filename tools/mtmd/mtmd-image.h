@@ -165,7 +165,7 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
                                         int n_frames = 1, int temporal_factor = 1);
 };
 
-// LFM3-VL, same as qwen3vl but images are sized exactly as the transformers Qwen2-VL smart_resize
+// LFM3-VL, same as qwen3vl but images are sized as the transformers Qwen2-VL smart_resize, except very thin ones (see limit_long_edge)
 // an image above image_input_max_pixels is first downscaled to it, as Pillow does (d1 media.py cap_pixels)
 struct mtmd_image_preprocessor_lfm3vl : mtmd_image_preprocessor_qwen3vl {
     using mtmd_image_preprocessor_qwen3vl::mtmd_image_preprocessor_qwen3vl;
