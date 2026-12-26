@@ -35,6 +35,11 @@ int main(int argc, char ** argv){
 
     llama_context * ctx = llama_init->context();
 
+    if (ctx == nullptr) {
+        LOG_ERR("%s: failed to create context\n", __func__);
+        return 1;
+    }
+
     // tokenize the prompt
     std::vector<llama_token> inp;
     inp = common_tokenize(ctx, params.prompt, true, true);
