@@ -1124,7 +1124,7 @@ jobs:
             target: 'ggml-vulkan'
           - backend: 'opencl-adreno'
             arch: 'arm64'
-            defines: '-G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP/opencl-arm64-release" -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=OFF'
+            defines: '-G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake -DCMAKE_PREFIX_PATH="$env:RUNNER_TEMP/opencl-arm64-release" -DGGML_OPENCL=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON'
             target: 'ggml-opencl'
 
     steps:
@@ -1192,6 +1192,16 @@ jobs:
         id: pack_artifacts
         run: |
           7z a -snl llama-bin-win-${{ matrix.backend }}-${{ matrix.arch }}.zip .\build\bin\Release\${{ matrix.target }}.dll
+
+      - name: Pack Adreno binary kernel library
+        if: ${{ matrix.backend == 'opencl-adreno' }}
+        run: |
+          # fetched at configure time; without it the backend uses its builtin kernels
+          if (Test-Path .\build\bin\Release\adreno-opencl-kernels.dll) {
+            7z a -snl llama-bin-win-${{ matrix.backend }}-${{ matrix.arch }}.zip .\build\bin\Release\adreno-opencl-kernels.dll .\build\bin\Release\LICENSE-adreno-opencl-kernels.txt
+          } else {
+            echo "::warning::Adreno binary kernel library not fetched, packing ggml-opencl.dll only"
+          }
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
