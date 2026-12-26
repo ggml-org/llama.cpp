@@ -1679,8 +1679,18 @@ private:
             } else if (params_base.n_cache_reuse > 0) {
                 reason = "not compatible with --cache-reuse";
             } else if (n_swa > 0) {
-                // TODO: the SWA cache reuses a cell only if it has 1 sequence, so the shared cells fill it up
-                reason = "not supported with a sliding window, it needs --swa-full";
+                if (ctx_dft) {
+                    reason = "not supported with a sliding window and a draft model";
+                } else if (mctx) {
+                    reason = "not supported with a sliding window and a multimodal projector";
+                } else if (n_swa_reuse != n_swa || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                    reason = "not supported by the memory of this model";
+                } else if (!llama_uses_kv_rows(ctx_tgt)) {
+                    reason = "the model does not use KV rows";
+                } else {
+                    // the SWA cache keeps only the live window, so copy only at the end of the donor prompt
+                    share_prompt_exact = true;
+                }
             } else if (!is_supported(ctx_tgt_seq_rm_type)) {
                 reason = "not supported by the memory of this model";
             } else if (ctx_dft && !is_supported(ctx_dft_seq_rm_type)) {
@@ -1693,6 +1703,7 @@ private:
 
             can_share_prompt = reason == nullptr;
             slot_sched.donor_exact = share_prompt_exact;
+            slot_sched.donor_n_swa = n_swa;
 
             if (can_share_prompt) {
                 SRV_INF("prompt sharing between slots is enabled%s\n", share_prompt_exact ? " (copy at the end of the shared tokens only)" : "");
@@ -2082,7 +2093,23 @@ private:
 
             const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact);
 
-            if (n_donor > n_have) {
+            bool safe_donor = true;
+            if (n_swa > 0 && can_share_prompt) {
+                const auto pos_next = donor.prompt.tokens.pos_next();
+                const auto mem      = llama_get_memory(ctx_tgt);
+                const auto p_min    = llama_memory_seq_pos_min(mem, donor.id);
+                const auto p_max    = llama_memory_seq_pos_max(mem, donor.id);
+
+                // copy only the live end of the donor prompt, if the SWA window of the next token is there
+                safe_donor = n_donor > 0 && n_donor == donor.prompt.n_tokens() &&
+                    n_donor < slot.task->n_tokens() && pos_next == n_donor &&
+                    p_max == pos_next - 1 && server_prompt::live_state_ok(pos_next, n_swa, p_min);
+
+                SLT_DBG(slot, "bounded SWA donor check: safe=%d n_donor=%d actual=%d min=%d max=%d end=%d\n",
+                    int(safe_donor), n_donor, donor.prompt.n_tokens(), p_min, p_max, pos_next);
+            }
+
+            if (n_donor > n_have && safe_donor) {
                 SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
                 SLT_DBG(slot, "%s", "__TEST_TAG_SHARE_PROMPT__\n");
 

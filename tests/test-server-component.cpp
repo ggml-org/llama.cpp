@@ -703,6 +703,37 @@ static void test_server_slot_sched_donor(testing & t) {
         sched.donor_exact = false;
         t.assert_equal("same prompt: n_tokens", 900, (int) sched.select_donor({ make_info(0, *s0) }, same, 3, 0).n_tokens);
     }
+
+    // bounded SWA: only a live split that keeps the window of the next token can donate
+    {
+        sched.donor_exact = true;
+        sched.donor_n_swa = 128;
+
+        // the split must be at least n_swa - 1
+        const auto short_slot = make_slot(100, 900, 2000, 0);
+        t.assert_equal("swa: split shorter than the window", -1, sched.select_donor({ make_info(0, *short_slot) }, task, 3, 0).id_slot);
+        sched.donor_n_swa = 101;
+        t.assert_equal("swa: split at the start of the window", 0, sched.select_donor({ make_info(0, *short_slot) }, task, 3, 0).id_slot);
+        sched.donor_n_swa = 128;
+
+        // a slot past the split has no live prefix, its checkpoint does not count for bounded SWA
+        auto past = make_slot(500, 900, 2000, 501);
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min = ckpt->pos_max = 499;
+        ckpt->n_tokens = 500;
+        past->prompt.checkpoints.push_back(ckpt);
+        auto past_info = make_info(0, *past);
+        past_info.n_task_done = 501;
+
+        sched.donor_n_swa = 0;
+        t.assert_equal("exact: checkpoint of a slot past the split", 500, sched.select_donor({ past_info }, task, 3, 0).n_tokens);
+
+        sched.donor_n_swa = 128;
+        t.assert_equal("swa: slot past the split", -1, sched.select_donor({ past_info }, task, 3, 0).id_slot);
+        const auto donor = sched.select_donor({ past_info, make_info(1, *s1) }, task, 3, 0);
+        t.assert_equal("swa: the live slot donates instead: slot",     1,   donor.id_slot);
+        t.assert_equal("swa: the live slot donates instead: n_tokens", 300, (int) donor.n_tokens);
+    }
 }
 
 static void test_server_slot_sched(testing & t) {
@@ -885,6 +916,15 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+    });
+
+    t.test("live state", [&](testing & t) {
+        // n_swa is 8: a live state must reach back to pos_next - n_swa + 1
+        t.assert_true("window start present",    server_prompt::live_state_ok(110, 8, 103));
+        t.assert_true("state starts too late",  !server_prompt::live_state_ok(110, 8, 104));
+        t.assert_true("short state from 0",      server_prompt::live_state_ok(7, 8, 0));
+        t.assert_true("short state from 1",     !server_prompt::live_state_ok(7, 8, 1));
+        t.assert_true("no state",               !server_prompt::live_state_ok(110, 8, -1));
     });
 }
 
