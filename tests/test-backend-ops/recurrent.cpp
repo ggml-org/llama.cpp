@@ -166,6 +166,35 @@ struct test_ssm_scan : public test_case {
     }
 };
 
+struct test_ssm_scan_large_bc : public test_ssm_scan {
+    test_ssm_scan_large_bc() : test_ssm_scan(GGML_TYPE_F32, 256, 128, 8, 2, 257, 2) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_ssm_scan::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_SSM_SCAN) {
+                // With B = 24, the diagonal of C^T B is 6144 * C. Mix ordinary rows
+                // and signed overflows across groups, sequences and the one-token tail.
+                init_tensor_uniform(t->src[4], 24.0f, 24.0f);
+                ggml_tensor * C = t->src[5];
+                std::vector<float> data(ggml_nelements(C));
+                // Hit the exact round-to-nearest overflow threshold before and after one halving.
+                constexpr float edge = 65520.0f / (256 * 24.0f);
+                constexpr std::array<float, 5> values = { 4.0f, edge, -2.0f * edge, -24.0f, 48.0f };
+                for (int64_t s = 0; s < n_seqs; ++s) {
+                    for (int64_t i = 0; i < n_seq_tokens; ++i) {
+                        for (int64_t g = 0; g < n_group; ++g) {
+                            const int64_t offset = ((s * n_seq_tokens + i) * n_group + g) * d_state;
+                            std::fill_n(data.data() + offset, d_state, values[(s + i + g) % values.size()]);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(C, data.data(), 0, ggml_nbytes(C));
+            }
+        }
+    }
+};
+
 // GGML_OP_RWKV_WKV6
 struct test_rwkv_wkv6 : public test_case {
     const ggml_type type;
@@ -561,6 +590,14 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 65, 2)); // SSD one chunk + 1-token sequential tail
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 128, 2)); // SSD multi-chunk, no tail (exercises the chunk-to-chunk state handoff)
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 128, 2, false, /*K=*/1, /*weak_decay=*/true)); // SSD multi-chunk, carried state not numerically negligible
+    test_cases.emplace_back(new test_ssm_scan_large_bc());
+    // Cover the HIP and CUDA SSD crossovers with the model's strided x/B/C views.
+    for (int n_tok : {95, 96, 97, 129}) {
+        test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, n_tok, 2, false, 1, false, /*xbc_graph=*/true));
+    }
+    for (int n_tok : {8192, 8193}) {
+        test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 16, 4, 1, n_tok, 1));
+    }
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 64, 16, 2, 2048, 1)); // Mamba-2
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 256, 64,  8, 2, 300, 2)); // Falcon-H1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 128, 16, 16, 2, 64, 2)); // head_dim 16
