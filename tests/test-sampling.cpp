@@ -335,10 +335,92 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_logit_bias() {
+    // 1. logit_bias after top_k must clear cur_p->sorted so subsequent dist does not produce NaN
+    {
+        std::vector<llama_token_data> cur = {
+            { 0, -1.0f, 0.0f },
+            { 1,  0.0f, 0.0f },
+            { 2,  1.0f, 0.0f },
+            { 3,  2.0f, 0.0f },
+        };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+
+        const llama_logit_bias bias = { 3, -INFINITY };
+        auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(3));
+        llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(4, 1, &bias));
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(42));
+
+        llama_sampler_apply(chain, &cur_p);
+        GGML_ASSERT(cur_p.size == 3);
+        GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+        GGML_ASSERT(cur_p.data[cur_p.selected].id != 3);
+        const float e1 = expf(1.0f);
+        const float e0 = expf(0.0f);
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            GGML_ASSERT(std::isfinite(cur_p.data[i].p));
+            if (cur_p.data[i].id == 3) {
+                GGML_ASSERT(fabsf(cur_p.data[i].p - 0.0f) < 1e-5f);
+            } else if (cur_p.data[i].id == 2) {
+                GGML_ASSERT(fabsf(cur_p.data[i].p - e1 / (e1 + e0)) < 1e-5f);
+            } else if (cur_p.data[i].id == 1) {
+                GGML_ASSERT(fabsf(cur_p.data[i].p - e0 / (e1 + e0)) < 1e-5f);
+            }
+        }
+        llama_sampler_free(chain);
+    }
+
+    // 2. positive bias after top_k must invalidate sorted order for subsequent top_k
+    {
+        std::vector<llama_token_data> cur = {
+            { 0, -1.0f, 0.0f },
+            { 1,  0.0f, 0.0f },
+            { 2,  1.0f, 0.0f },
+            { 3,  2.0f, 0.0f },
+        };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+
+        const llama_logit_bias bias = { 1, 10.0f };
+        auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(3));
+        llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(4, 1, &bias));
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(1));
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+
+        llama_sampler_apply(chain, &cur_p);
+        GGML_ASSERT(cur_p.size == 1);
+        GGML_ASSERT(cur_p.data[cur_p.selected].id == 1);
+        llama_sampler_free(chain);
+    }
+
+    // 3. duplicate biases for the same token on sorted candidates must all be accumulated
+    {
+        std::vector<llama_token_data> cur = {
+            { 0, -1.0f, 0.0f },
+            { 1,  0.0f, 0.0f },
+            { 2,  1.0f, 0.0f },
+            { 3,  2.0f, 0.0f },
+        };
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+
+        const llama_logit_bias biases[2] = { { 2, 5.0f }, { 2, -INFINITY } };
+        auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(3));
+        llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(4, 2, biases));
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+
+        llama_sampler_apply(chain, &cur_p);
+        GGML_ASSERT(cur_p.data[cur_p.selected].id == 3);
+        llama_sampler_free(chain);
+    }
+}
+
 int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_logit_bias();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);
