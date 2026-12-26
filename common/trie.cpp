@@ -5,15 +5,12 @@
 #include <deque>
 
 common_trie::step common_trie::next(std::string_view sv, const std::vector<int32_t> & token_map, size_t pos) const {
-    if (!tokens.empty() && pos < token_map.size()) {
-        const int32_t id = token_map[pos];
-        if (id >= 0 && tokens.find(id) != tokens.end()) {
-            size_t end = pos + 1;
-            while (end < token_map.size() && token_map[end] < 0) {
-                ++end;
-            }
-            return { utf8_parse_result::SUCCESS, symbol::token(id), end - pos };
+    if (is_pattern_token(token_map, pos)) {
+        size_t end = pos + 1;
+        while (end < token_map.size() && token_map[end] < 0) {
+            ++end;
         }
+        return { utf8_parse_result::SUCCESS, symbol::token(token_map[pos]), end - pos };
     }
 
     auto result = common_parse_utf8_codepoint(sv, pos);
@@ -91,6 +88,8 @@ int32_t common_trie::insert(const std::vector<symbol> & symbols) {
 size_t common_trie::extend(size_t node, symbol ch) {
     if (ch.is_token()) {
         tokens.insert((int32_t) ch.value);
+    } else if (node == 0 && ch.value < 128) {
+        ascii_starts[ch.value] = true;
     }
     auto it = nodes[node].children.find(ch);
     if (it != nodes[node].children.end()) {
