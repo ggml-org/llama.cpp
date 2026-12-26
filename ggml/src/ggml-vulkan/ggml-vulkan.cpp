@@ -2262,7 +2262,7 @@ static bool ggml_vk_fa_type_needs_shmem(ggml_type type) {
 }
 
 static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type, ggml_type v_type) {
-    return device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered &&
+    return device->integer_dot_product && !device->integer_dot_emulated && device->integer_dot_signed && device->subgroup_clustered &&
            !ggml_vk_fa_type_needs_shmem(v_type) &&
            (k_type == GGML_TYPE_Q4_0 || k_type == GGML_TYPE_Q4_1 ||
             k_type == GGML_TYPE_Q5_0 || k_type == GGML_TYPE_Q5_1 ||
@@ -5874,6 +5874,12 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->integer_dot_signed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated;
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
+        // GCN has no packed 4x8 bit dot instructions, the emulated ones are still faster than the dequant mat-vec for some types
+        device->integer_dot_emulated = device->integer_dot_product && !device->integer_dot_signed && !device->integer_dot_mixed &&
+                                       device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_GCN;
+        if (device->integer_dot_emulated) {
+            device->integer_dot_signed = true;
+        }
         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
         if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID)) {
             device->integer_dot_product = false;
@@ -6098,6 +6104,11 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
+
+        if (device->integer_dot_product && !shader_integer_dot_product_features.shaderIntegerDotProduct) {
+            device->integer_dot_product  = false;
+            device->integer_dot_emulated = false;
+        }
 
         device->device_fault = device->device_fault && fault_features.deviceFault;
 
@@ -8462,7 +8473,7 @@ static bool ggml_vk_can_use_mmq(const vk_device & device, const ggml_tensor * ds
     const ggml_tensor * src1 = dst->src[1];
     const bool mul_mat_id = dst->op == GGML_OP_MUL_MAT_ID;
     const bool bf16 = src1->type == GGML_TYPE_BF16;
-    if (!(device->integer_dot_product || (!mul_mat_id && device->coopmat_int_support)) ||
+    if (!((device->integer_dot_product && !device->integer_dot_emulated) || (!mul_mat_id && device->coopmat_int_support)) ||
         (src1->type != GGML_TYPE_F32 && !bf16) || !ggml_is_contiguous(src1) ||
         (src1->ne[0] * src1->ne[1]) % (bf16 ? 8 : 4) != 0 || !ggml_vk_src1_prec_allows_q8(dst)) {
         return false;
@@ -8874,6 +8885,22 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         return true;
     } else if (device->mmvq_mode == -1) {
         return false;
+    }
+
+    // Emulated integer dot (GCN, measured on Polaris): MMVQ only wins for these types with enough k, also for n > 1
+    if (device->integer_dot_emulated) {
+        switch (src0_type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            return k >= 2048;
+        default:
+            return false;
+        }
     }
 
     // On Mali (measured on G720) MMVQ is slower than the dequant shader, also for n > 1.
