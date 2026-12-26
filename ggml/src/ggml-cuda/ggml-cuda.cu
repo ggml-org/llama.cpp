@@ -4000,8 +4000,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
                    (op->type         == GGML_TYPE_F32 || op->type         == GGML_TYPE_F16);
         case GGML_OP_SSM_SCAN: {
-            // every input except ids is read as F32
-            for (int i = 0; i < 6; ++i) {
+            // Every input except ids (or the pending count in replay mode) is read as F32.
+            const bool replay = op->src[9] != nullptr;
+            for (int i = 0; i < (replay ? 9 : 6); ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {
                     return false;
                 }
@@ -4014,7 +4015,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const int64_t d_state = op->src[0]->ne[0];
                 return (d_state == 64 || d_state == 96 || d_state == 128 || d_state == 256) && op->src[0]->ne[1] % 16 == 0;
             } else {
-                if (K > 1) {
+                if (K > 1 || replay) {
                     return false;
                 }
 

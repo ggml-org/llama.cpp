@@ -596,25 +596,37 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     int32_t * cols = (int32_t *) rep_cols->data;
 
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
+    GGML_ASSERT(!cols || ggml_backend_buffer_is_host(rep_cols->buffer));
+    GGML_ASSERT(!input_rows || ggml_backend_buffer_is_host(input_rows->buffer));
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
         reps[s] = n_rep*n_rep_stride;
+        if (rep_n->ne[1] == 2) {
+            const bool update = mctx->writes_state(s);
+            reps[n_seqs + s] = update;
+            if (input_rows) {
+                const int64_t width = input_rows->ne[0];
+                auto * dst = (int64_t *) input_rows->data + s*width;
+                std::iota(dst, dst + width, update ? 0 : reps[s]);
+            }
+        }
 
         // the conv history is [window | pending]: the window after the kept tokens
-        for (int64_t c = 0; c < n_conv; ++c) {
+        for (int64_t c = 0; cols && c < n_conv; ++c) {
             cols[s*n_conv + c] = n_rep + c;
         }
     }
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
-    const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
+    return can_reuse(params, static_cast<const llama_memory_recurrent_context *>(params.mctx));
+}
 
-    this->mctx = mctx;
+bool llm_graph_input_rs::can_reuse(const llm_graph_params & params, const llama_memory_recurrent_context * cur) {
+    mctx = cur;
 
     bool res = true;
 
@@ -626,7 +638,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
 
-    return res;
+    return res && has_rep == mctx->get_rs_replay() && (!has_rep || state_output == mctx->needs_state_output());
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -1347,13 +1359,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1395,13 +1401,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1469,13 +1469,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -1557,13 +1551,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->can_reuse(params, mctx->get_recr());
 
     return res;
 }
@@ -4491,7 +4479,8 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
-        inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_pend = std::max<uint32_t>(cparams.ssm_replay_window, cparams.n_rs_seq + 1);
+        inp->state_output = mctx_cur->needs_state_output();
         inp->n_rep_stride = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
@@ -4505,7 +4494,18 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->rep_cols_r = win(n_conv_r);
         inp->rep_cols_p = n_conv_p > 0 ? win(n_conv_p) : nullptr;
 
-        inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        // The windowed scan consumes the old prefix before the current block overwrites its columns.
+        const bool append = cparams.ssm_replay_window && ubatch.n_seq_tokens <= cparams.n_rs_seq + 1;
+        if (append) {
+            const int64_t n_cols = ubatch.n_seq_tokens + (cparams.n_rs_seq ? n_conv_r : 0);
+            inp->input_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I64, n_cols, n_seqs);
+            ggml_set_input(inp->input_rows);
+            ggml_set_name(inp->input_rows, "ssm_input_rows");
+            inp->ssm_rows = n_cols == ubatch.n_seq_tokens ? inp->input_rows :
+                ggml_view_2d(ctx0, inp->input_rows, ubatch.n_seq_tokens, n_seqs, inp->input_rows->nb[1], 0);
+        }
+        const bool mask = append || (cparams.ssm_replay_window && !cparams.n_rs_seq);
+        inp->rep_n = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_seqs, mask ? 2 : 1);
         ggml_set_input(inp->rep_n);
         ggml_set_name(inp->rep_n, "rs_rep_n");
     }

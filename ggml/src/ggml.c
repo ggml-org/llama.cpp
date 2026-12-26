@@ -5863,7 +5863,7 @@ struct ggml_tensor * ggml_ssm_conv(
 
 // ggml_ssm_scan
 
-struct ggml_tensor * ggml_ssm_scan(
+struct ggml_tensor * ggml_ssm_scan_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * s,
         struct ggml_tensor  * x,
@@ -5872,8 +5872,16 @@ struct ggml_tensor * ggml_ssm_scan(
         struct ggml_tensor  * B,
         struct ggml_tensor  * C,
         struct ggml_tensor  * ids,
-        int64_t               K) {
-    GGML_ASSERT(K >= 1);
+        int64_t               K,
+        struct ggml_tensor  * pend_x,
+        struct ggml_tensor  * pend_dt,
+        struct ggml_tensor  * pend_B,
+        struct ggml_tensor  * n_rep,
+        bool                  keep) {
+    const bool replay = n_rep != NULL;
+    GGML_ASSERT((pend_x != NULL) == replay && (pend_dt != NULL) == replay && (pend_B != NULL) == replay);
+    GGML_ASSERT((ids == NULL) == replay && (replay || !keep));
+    GGML_ASSERT(K >= (replay ? 0 : 1));
     GGML_ASSERT(K <= INT32_MAX);
     GGML_ASSERT(ggml_is_contiguous(s));
     GGML_ASSERT(ggml_is_contiguous(dt));
@@ -5885,7 +5893,6 @@ struct ggml_tensor * ggml_ssm_scan(
     GGML_ASSERT(B->nb[1] == B->ne[0]*B->nb[0]);
     GGML_ASSERT(C->nb[1] == C->ne[0]*C->nb[0]);
     GGML_ASSERT(ggml_are_same_shape(B, C));
-    GGML_ASSERT(ids->type == GGML_TYPE_I32);
 
     {
         const int64_t d_state      = s->ne[0];
@@ -5903,10 +5910,28 @@ struct ggml_tensor * ggml_ssm_scan(
         GGML_ASSERT(B->ne[0] == d_state);
         GGML_ASSERT(B->ne[2] == n_seq_tokens);
         GGML_ASSERT(B->ne[3] == n_seqs);
-        GGML_ASSERT(ids->ne[0] == n_seqs);
-        GGML_ASSERT(ggml_is_vector(ids));
         GGML_ASSERT(A->ne[1] == n_head);
         GGML_ASSERT(ggml_is_matrix(A));
+
+        if (replay) {
+            const int64_t n_pend = pend_x->ne[2];
+
+            GGML_ASSERT(K <= 1 && A->ne[0] == 1 && s->ne[3] == n_seqs);
+            GGML_ASSERT(B->ne[1] > 0 && n_head % B->ne[1] == 0);
+            GGML_ASSERT(n_pend > 0 && n_pend <= INT32_MAX);
+            GGML_ASSERT(n_seq_tokens > 0);
+            GGML_ASSERT(s->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32);
+            GGML_ASSERT(A->type == GGML_TYPE_F32 && B->type == GGML_TYPE_F32 && C->type == GGML_TYPE_F32);
+            GGML_ASSERT(pend_x->type == GGML_TYPE_F32 && pend_dt->type == GGML_TYPE_F32 && pend_B->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_is_contiguous(pend_x) && ggml_is_contiguous(pend_dt) && ggml_is_contiguous(pend_B));
+            GGML_ASSERT(pend_x->ne[0] == head_dim && pend_x->ne[1] == n_head && pend_x->ne[3] == n_seqs);
+            GGML_ASSERT(pend_dt->ne[0] == n_head && pend_dt->ne[1] == n_pend && pend_dt->ne[2] == n_seqs && ggml_is_3d(pend_dt));
+            GGML_ASSERT(pend_B->ne[0] == d_state && pend_B->ne[1] == B->ne[1] && pend_B->ne[2] == n_pend && pend_B->ne[3] == n_seqs);
+            GGML_ASSERT(n_rep->type == GGML_TYPE_I32 && ggml_is_contiguous(n_rep) && ggml_is_matrix(n_rep));
+            GGML_ASSERT(n_rep->ne[0] == n_seqs && (n_rep->ne[1] == 1 || n_rep->ne[1] == 2));
+        } else {
+            GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_seqs && ggml_is_vector(ids));
+        }
 
         if (A->ne[0] != 1) {
             // Mamba-1 has more granular decay factors
@@ -5916,7 +5941,7 @@ struct ggml_tensor * ggml_ssm_scan(
     }
 
     // concatenated y + ssm_states
-    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(x) + K*s->ne[0]*s->ne[1]*s->ne[2]*ids->ne[0]);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(x) + K*s->ne[0]*s->ne[1]*s->ne[2]*x->ne[3]);
 
     result->op   = GGML_OP_SSM_SCAN;
     result->src[0] = s;
@@ -5925,11 +5950,28 @@ struct ggml_tensor * ggml_ssm_scan(
     result->src[3] = A;
     result->src[4] = B;
     result->src[5] = C;
-    result->src[6] = ids;
+    result->src[6] = replay ? pend_x : ids;
+    result->src[7] = pend_dt;
+    result->src[8] = pend_B;
+    result->src[9] = n_rep;
 
     ggml_set_op_params_i32(result, 0, (int32_t) K);
+    ggml_set_op_params_i32(result, 1, replay ? (keep ? 2 : 1) : 0);
 
     return result;
+}
+
+struct ggml_tensor * ggml_ssm_scan(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * s,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * A,
+        struct ggml_tensor  * B,
+        struct ggml_tensor  * C,
+        struct ggml_tensor  * ids,
+        int64_t               K) {
+    return ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, ids, K, NULL, NULL, NULL, NULL, false);
 }
 
 // ggml_win_part

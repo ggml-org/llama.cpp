@@ -516,11 +516,14 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_IM2COL_3D:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
-            // every input except ids is read as F32
-            for (int i = 0; i < 6; ++i) {
+            // Replay replaces ids with three pending inputs and a per-sequence count.
+            for (int i = 0; i < (op->src[9] ? 9 : 6); ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {
                     return false;
                 }
+            }
+            if (op->src[9]) {
+                return op->src[9]->type == GGML_TYPE_I32 && op->src[3]->ne[0] == 1;
             }
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
         case GGML_OP_ADD:

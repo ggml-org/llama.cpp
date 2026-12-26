@@ -2372,7 +2372,14 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
-    GGML_API struct ggml_tensor * ggml_ssm_scan(
+    // Mamba-2 replay: pass all four pending tensors, ids = NULL and s in sequence order.
+    // K = 0 returns y alone. K = 1 returns one state per sequence. An optional second column
+    // of n_rep selects which states to update (zero preserves the input state).
+    // With two columns, !keep and multiple input tokens indicate ordinary prefill. All rows must update.
+    // Replay n_rep[i] rows per sequence from pend_x, pend_dt and pend_B (same shapes as x, dt and B with n_pend tokens).
+    // The output packs y, then the state after replay if keep is true, otherwise the final state.
+    // Without replay, pass ids, K snapshots, NULL pending tensors and keep = false.
+    GGML_API struct ggml_tensor * ggml_ssm_scan_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
             struct ggml_tensor  * x,
@@ -2381,7 +2388,24 @@ extern "C" {
             struct ggml_tensor  * B,
             struct ggml_tensor  * C,
             struct ggml_tensor  * ids,
-            int64_t               K);
+            int64_t               K,
+            struct ggml_tensor  * pend_x,
+            struct ggml_tensor  * pend_dt,
+            struct ggml_tensor  * pend_B,
+            struct ggml_tensor  * n_rep,
+            bool                  keep);
+
+    GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_ssm_scan(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * A,
+            struct ggml_tensor  * B,
+            struct ggml_tensor  * C,
+            struct ggml_tensor  * ids,
+            int64_t               K),
+        "use ggml_ssm_scan_ext instead");
 
     // partition into non-overlapping windows with padding if needed
     // example:
