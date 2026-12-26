@@ -116,6 +116,7 @@ export function seedServerHealth(): () => void {
 export const signInServers = {
 	needsClientId: server('github-tools', 'Code host'),
 	needsSignIn: server('notes', 'Notes'),
+	optional: server('wiki', 'Wiki'),
 	signedIn: server('tickets', 'Tickets'),
 	signingIn: server('calendar', 'Calendar')
 };
@@ -125,6 +126,7 @@ type FlowAccess = {
 	manualClientRequired: Set<string>;
 	signInRequired: Set<string>;
 	signingIn: Set<string>;
+	signInOffers: Map<string, string>;
 };
 
 const signInLogs: MCPConnectionLog[] = [
@@ -178,6 +180,8 @@ export function seedSignInStates(): () => void {
 		})
 	);
 	health.setState(signInServers.signedIn.id, states[servers.connected.id]);
+	health.setState(signInServers.optional.id, states[servers.connected.id]);
+	flow.signInOffers.set(signInServers.optional.id, 'auth.example.com');
 
 	return () => {
 		for (const target of all) {
@@ -186,6 +190,7 @@ export function seedSignInStates(): () => void {
 			flow.signInRequired.delete(target.id);
 			flow.signingIn.delete(target.id);
 			flow.manualClientRequired.delete(target.id);
+			flow.signInOffers.delete(target.id);
 		}
 	};
 }

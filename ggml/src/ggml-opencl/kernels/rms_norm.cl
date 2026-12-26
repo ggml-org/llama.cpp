@@ -18,6 +18,7 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 //------------------------------------------------------------------------------
 // rms_norm
 //------------------------------------------------------------------------------
@@ -94,7 +95,9 @@ kernel void kernel_rms_norm(
         }
     }
 }
+#endif
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2
 //------------------------------------------------------------------------------
 // rms_norm_mul
 //------------------------------------------------------------------------------
@@ -188,7 +191,9 @@ kernel void kernel_rms_norm_mul(
         y[i00] = (x[i00] * scale) * f[i00%(ne10/4)];
     }
 }
+#endif
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3
 //------------------------------------------------------------------------------
 // rms_norm + mul (norm weight) + add (residual), fused. Mirrors
 // kernel_rms_norm_mul with an extra residual operand src2: computes
@@ -275,7 +280,9 @@ kernel void kernel_rms_norm_mul_add(
         y[i00] = (x[i00] * scale) * f[i00%(ne10/4)] + g[i00%(ne20/4)];
     }
 }
+#endif
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 4
 //------------------------------------------------------------------------------
 // rms_norm + mul(norm weight) + add(residual) + mul(scalar scale), fused.
 // Computes y = ((rmsnorm(x) * w) + g) * s, where s is a broadcast SCALAR (e.g.
@@ -367,6 +374,7 @@ kernel void kernel_rms_norm_mul_add_scale(
         y[i00] = ((x[i00] * scale) * f[i00%(ne10/4)] + g[i00%(ne20/4)]) * sc;
     }
 }
+#endif
 
 //------------------------------------------------------------------------------
 // add (residual) + rms_norm + mul (norm weight), fused:
@@ -375,6 +383,7 @@ kernel void kernel_rms_norm_mul_add_scale(
 // One workgroup per row; a, b, s and y are contiguous rows of ne00 floats, w is one row.
 // Replaces the add dispatch that precedes every pre-norm in a transformer block.
 //------------------------------------------------------------------------------
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 5
 #ifdef INTEL_GPU
 REQD_SUBGROUP_SIZE_32
 #elif defined (ADRENO_GPU)
@@ -430,3 +439,4 @@ kernel void kernel_add_rms_norm_mul(
         y[i00] = (s[i00] * scale) * w[i00];
     }
 }
+#endif
