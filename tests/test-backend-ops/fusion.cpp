@@ -2779,8 +2779,9 @@ struct test_moe_router_prec_f32 : public test_case {
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (t->type == GGML_TYPE_I32) {
-                std::vector<int32_t> data(ggml_nelements(t), 0);
-                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+                // the top-k view is not contiguous, so size the zeros by bytes, not by elements
+                std::vector<uint8_t> data(ggml_nbytes(t), 0);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
             } else if (t->type == GGML_TYPE_F32) {
                 init_tensor_uniform(t);
             }
