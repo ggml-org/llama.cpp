@@ -2198,6 +2198,106 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// a head size or a group count of 0 in the GGUF must not crash the process (division by zero, GGML_ASSERT)
+static int test_zero_hparams(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    // the rejected loads log errors, show them only at a high verbosity
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            verbosity = std::max(verbosity, 4);
+        }
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const llm_kv keys[] = {
+        LLM_KV_ATTENTION_KEY_LENGTH,
+        LLM_KV_ATTENTION_VALUE_LENGTH,
+        LLM_KV_SSM_GROUP_COUNT,
+        LLM_KV_WKV_HEAD_SIZE,
+        LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,
+    };
+
+    // the tensor shapes follow the changed value, as in a file made with it
+    const auto model_loads = [&](gguf_context * gguf_ctx) {
+        try {
+            get_model_and_ctx(gguf_ctx, nullptr, seed, stdev, {});
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+
+    // a crash ends the process, so the test only counts the models that load and those that are rejected
+    size_t n_loaded   = 0;
+    size_t n_rejected = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        // these RWKV models only hang in decode, the test does not decode
+        const bool rwkv = arch == LLM_ARCH_RWKV6 || arch == LLM_ARCH_RWKV7 || arch == LLM_ARCH_ARWKV7;
+        if (!arch_supported(arch) && !rwkv) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if ((moe && !moe_implemented(arch)) || (!moe && moe_mandatory(arch))) {
+                continue;
+            }
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            if (!model_loads(gguf_ctx.get())) {
+                continue; // no valid model to start from
+            }
+            for (const llm_kv kid : keys) {
+                const std::string key = llama_arch_kv_name(arch, kid);
+                const int64_t id = gguf_find_key(gguf_ctx.get(), key.c_str());
+                if (id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) != GGUF_TYPE_UINT32) {
+                    continue;
+                }
+                const uint32_t value = id >= 0 ? gguf_get_val_u32(gguf_ctx.get(), id) : 0;
+                if (id >= 0 && value == 0) {
+                    continue;
+                }
+                LOG_INF("%s: %s %s, %s = 0\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", key.c_str());
+                gguf_set_val_u32(gguf_ctx.get(), key.c_str(), 0);
+                if (model_loads(gguf_ctx.get())) {
+                    n_loaded++;
+                } else {
+                    n_rejected++;
+                }
+                if (id >= 0) {
+                    gguf_set_val_u32(gguf_ctx.get(), key.c_str(), value);
+                } else {
+                    gguf_remove_key(gguf_ctx.get(), key.c_str());
+                }
+            }
+        }
+    }
+    LOG("Summary: zero hparams test passed, %zu models rejected, %zu loaded\n", n_rejected, n_loaded);
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return 0;
+}
+
 // LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
 // scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
 static int test_llama4_rope_pattern(const size_t seed, const float stdev, const int verbosity) {
@@ -2413,9 +2513,12 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
-            return test_llama4_rope_pattern(seed, stdev, verbosity);
+            ret = test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        if (ret == 0 && target_backend == nullptr) {
+            ret = test_zero_hparams(arch_filter, seed, stdev, verbosity);
         }
         return ret;
     } catch (const std::exception & err) {

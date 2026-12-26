@@ -228,6 +228,9 @@ struct llama_model_loader {
 
     bool get_key_or_arr(enum llm_kv kid, uint32_t & result, bool required = true);
 
+    // bad metadata must be catchable: a division by zero or a GGML_ASSERT stops the whole process
+    void require_nonzero(enum llm_kv kid, uint32_t value) const;
+
     std::string get_arch_name() const;
 
     enum llm_arch get_arch() const;
