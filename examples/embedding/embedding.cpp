@@ -58,12 +58,12 @@ static void batch_decode(llama_context * ctx, common_batch & batch, float * outp
             // try to get token embeddings
             embd = llama_get_embeddings_ith(ctx, i);
             embd_pos = i;
-            GGML_ASSERT(embd != NULL && "failed to get token embeddings");
+            GGML_ASSERT(embd != nullptr && "failed to get token embeddings");
         } else {
             // try to get sequence embeddings - supported only when pooling_type is not NONE
             embd = llama_get_embeddings_seq(ctx, batch.tokens[i].seq_id);
             embd_pos = batch.tokens[i].seq_id;
-            GGML_ASSERT(embd != NULL && "failed to get sequence embeddings");
+            GGML_ASSERT(embd != nullptr && "failed to get sequence embeddings");
         }
 
         float * out = output + embd_pos * n_embd_out;
