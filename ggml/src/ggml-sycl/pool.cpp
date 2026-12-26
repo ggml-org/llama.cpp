@@ -113,19 +113,12 @@ static void pool1d_ncw_kernel(
     o_ptr[cur_ow] = res;
 }
 
-// f(data of the tensor), with their type
-template <typename F> static void with_input(const ggml_tensor * src, const F & f) {
-    if (src->type == GGML_TYPE_F16) {
-        return f(static_cast<const sycl::half *>(src->data));
-    }
-    GGML_ASSERT(src->type == GGML_TYPE_F32);
-    f(static_cast<const float *>(src->data));
-}
-
-void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+template <typename T>
+static void ggml_sycl_op_pool2d_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const T *     src0_dd = static_cast<const T *>(dst->src[0]->data);
     float *       dst_dd  = static_cast<float *>(dst->data);
 
     const int32_t * opts = (const int32_t *)dst->op_params;
@@ -148,23 +141,23 @@ void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int parallel_elements = N * OC * OH * OW;
     const int num_blocks = (parallel_elements + SYCL_POOL2D_BLOCK_SIZE - 1) / SYCL_POOL2D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
-    with_input(dst->src[0], [&](const auto * src0_dd) {
-        main_stream->parallel_for(
-            sycl::nd_range<3>(block_nums *
-                                  sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) {
-                pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
-                                   parallel_elements, src0_dd, dst_dd, op,
-                                   item_ct1);
-            });
-    });
+    main_stream->parallel_for(
+        sycl::nd_range<3>(block_nums *
+                              sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
+                          sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
+        [=](sycl::nd_item<3> item_ct1) {
+            pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
+                               parallel_elements, src0_dd, dst_dd, op,
+                               item_ct1);
+        });
 }
 
-void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+template <typename T>
+static void ggml_sycl_op_pool1d_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const T *     src0_dd = static_cast<const T *>(dst->src[0]->data);
     float *       dst_dd  = static_cast<float *>(dst->data);
 
     const int32_t * opts = (const int32_t *)dst->op_params;
@@ -180,15 +173,31 @@ void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int parallel_elements = NC * OW;
     const int num_blocks = (parallel_elements + SYCL_POOL1D_BLOCK_SIZE - 1) / SYCL_POOL1D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
-    with_input(dst->src[0], [&](const auto * src0_dd) {
-        main_stream->parallel_for(
-            sycl::nd_range<3>(block_nums *
-                                  sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE),
-                              sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> item_ct1) {
-                pool1d_ncw_kernel(IW, OW, k0, s0, p0,
-                                  parallel_elements, src0_dd, dst_dd, op,
-                                  item_ct1);
-            });
-    });
+    main_stream->parallel_for(
+        sycl::nd_range<3>(block_nums *
+                              sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE),
+                          sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE)),
+        [=](sycl::nd_item<3> item_ct1) {
+            pool1d_ncw_kernel(IW, OW, k0, s0, p0,
+                              parallel_elements, src0_dd, dst_dd, op,
+                              item_ct1);
+        });
+}
+
+void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->type == GGML_TYPE_F16) {
+        ggml_sycl_op_pool2d_impl<sycl::half>(ctx, dst);
+    } else {
+        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+        ggml_sycl_op_pool2d_impl<float>(ctx, dst);
+    }
+}
+
+void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->type == GGML_TYPE_F16) {
+        ggml_sycl_op_pool1d_impl<sycl::half>(ctx, dst);
+    } else {
+        GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+        ggml_sycl_op_pool1d_impl<float>(ctx, dst);
+    }
 }
