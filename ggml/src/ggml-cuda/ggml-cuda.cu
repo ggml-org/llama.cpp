@@ -1533,6 +1533,105 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 // (NCCL communicators or the internal AllReduce pipeline) are initialised
 // eagerly during comm_init so any init failure surfaces at startup rather
 // than mid-run.
+
+constexpr int64_t GGML_CUDA_P2P_ONESHOT_MAX_NE = 32768;
+
+__global__ static void ggml_cuda_p2p_oneshot_bf16_kernel(
+        float * __restrict__ local_data,
+        volatile const uint16_t * __restrict__ local_peer_in_base,
+        volatile uint16_t * __restrict__ remote_peer_in_base,
+        volatile uint32_t * __restrict__ local_arrival_base,
+        volatile uint32_t * __restrict__ remote_arrival_base,
+        const int ne,
+        const bool has_compute) {
+    __shared__ uint32_t s_seq;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        const uint32_t next_seq = local_arrival_base[2] + 1u;
+        local_arrival_base[2] = next_seq;
+        s_seq = next_seq;
+    }
+    __syncthreads();
+    const uint32_t seq  = s_seq;
+    const uint32_t slot = seq & 1u;
+    const size_t slot_off = (size_t)slot * GGML_CUDA_P2P_ONESHOT_MAX_NE;
+    volatile const uint16_t * local_peer_in = local_peer_in_base + slot_off;
+    volatile uint16_t * remote_peer_in      = remote_peer_in_base + slot_off;
+
+    for (int i = tid; i < ne; i += blockDim.x) {
+        const float v = has_compute ? local_data[i] : 0.0f;
+        remote_peer_in[i] = __bfloat16_as_ushort(__float2bfloat16(v));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        remote_arrival_base[slot] = seq;
+        while ((int32_t)(local_arrival_base[slot] - seq) < 0) {
+            // spin-wait for peer BAR1 P2P write
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int i = tid; i < ne; i += blockDim.x) {
+        const float v = has_compute ? local_data[i] : 0.0f;
+        local_data[i] = v + __bfloat162float(__ushort_as_bfloat16(local_peer_in[i]));
+    }
+}
+
+struct ggml_cuda_p2p_oneshot_state {
+    bool ready = false;
+    int devs[2] = {-1, -1};
+    nv_bfloat16 * peer_in[2] = {nullptr, nullptr};
+    uint32_t * arrival[2] = {nullptr, nullptr};
+    uint32_t seq = 0;
+
+    void init(int d0, int d1) {
+        if (d0 == d1) return;
+        int can01 = 0, can10 = 0;
+        if (cudaDeviceCanAccessPeer(&can01, d0, d1) != cudaSuccess ||
+            cudaDeviceCanAccessPeer(&can10, d1, d0) != cudaSuccess ||
+            !can01 || !can10) {
+            (void) cudaGetLastError();
+            return;
+        }
+        devs[0] = d0;
+        devs[1] = d1;
+        for (int r = 0; r < 2; ++r) {
+            ggml_cuda_set_device(devs[r]);
+            cudaError_t pe = cudaDeviceEnablePeerAccess(devs[1 - r], 0);
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                (void) cudaGetLastError();
+                destroy();
+                return;
+            }
+            (void) cudaGetLastError();
+            if (cudaMalloc(&peer_in[r], 2 * GGML_CUDA_P2P_ONESHOT_MAX_NE * sizeof(nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&arrival[r], 3 * sizeof(uint32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                destroy();
+                return;
+            }
+            CUDA_CHECK(cudaMemset(arrival[r], 0, 3 * sizeof(uint32_t)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        ready = true;
+        GGML_LOG_INFO("%s: enabled 2-GPU One-Shot BAR1 P2P AllReduce (devs %d <-> %d, max_ne=%lld)
+",
+                      __func__, d0, d1, (long long) GGML_CUDA_P2P_ONESHOT_MAX_NE);
+    }
+
+    void destroy() {
+        for (int r = 0; r < 2; ++r) {
+            if (devs[r] >= 0) {
+                ggml_cuda_set_device(devs[r]);
+                if (peer_in[r]) { (void) cudaFree(peer_in[r]); peer_in[r] = nullptr; }
+                if (arrival[r]) { (void) cudaFree(arrival[r]); arrival[r] = nullptr; }
+            }
+        }
+        ready = false;
+    }
+};
+
 struct ggml_backend_cuda_comm_context {
     using try_allreduce_fn = bool(*)(ggml_backend_cuda_comm_context *, struct ggml_tensor **);
 
@@ -1548,6 +1647,7 @@ struct ggml_backend_cuda_comm_context {
 
     ggml_cuda_ar_pipeline *     ar_pipeline = nullptr;
 
+    ggml_cuda_p2p_oneshot_state p2p_oneshot;
     // Number of ranks in the communicator when each rank is a separate process. Zero unless
     // comm_init_rank created this context.
     int                         world_size = 0;
@@ -1571,6 +1671,7 @@ struct ggml_backend_cuda_comm_context {
         }
 #endif // GGML_USE_NCCL
         ggml_cuda_ar_pipeline_free(ar_pipeline);
+        p2p_oneshot.destroy();
     }
 };
 
@@ -1612,9 +1713,36 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
         GGML_ASSERT(ggml_is_contiguously_allocated(tensors[i]));
     }
 
+    static const int64_t p2p_oneshot_thresh = []() -> int64_t {
+        const char * v = getenv("GGML_CUDA_P2P_ONESHOT_THRESH");
+        return v ? atoll(v) : 0;
+    }();
+    if (comm_ctx->p2p_oneshot.ready && n_backends == 2 && n_ranks == 2 &&
+        ne <= p2p_oneshot_thresh && ne <= GGML_CUDA_P2P_ONESHOT_MAX_NE &&
+        tensors[0]->type == GGML_TYPE_F32) {
+        for (int r = 0; r < 2; ++r) {
+            ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[r]->context;
+            ggml_cuda_set_device(cuda_ctx->device);
+            const bool has_compute = (tensors[r]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+            ggml_cuda_p2p_oneshot_bf16_kernel<<<1, 256, 0, cuda_ctx->stream()>>>(
+                (float *) tensors[r]->data,
+                (volatile const uint16_t *) comm_ctx->p2p_oneshot.peer_in[r],
+                (volatile uint16_t *) comm_ctx->p2p_oneshot.peer_in[1 - r],
+                comm_ctx->p2p_oneshot.arrival[r],
+                comm_ctx->p2p_oneshot.arrival[1 - r],
+                (int) ne,
+                has_compute);
+        }
+        return true;
+    }
+
     // For F16/BF16 tensors and for small F32 tensors, simply reduce them in their own type.
     // The following heuristic for how "small" a tensor should be is based on RTX 4090s connected via 16x PCIe 4.0.
-    const bool small = (n_ranks <= 2 && ne < 32768) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
+    static const int64_t nccl_bf16_thresh = []() -> int64_t {
+        const char * v = getenv("GGML_CUDA_NCCL_BF16_THRESH");
+        return v ? atoll(v) : 32768;
+    }();
+    const bool small = (n_ranks <= 2 && (int64_t) ne < nccl_bf16_thresh) || (n_ranks == 3 && ne < 131072) || (n_ranks >= 4 && ne < 262144);
     if (type != GGML_TYPE_F32 || small) {
         for (size_t i = 0; i < n_backends; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -1786,6 +1914,9 @@ static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * re
     ret->comms.resize(n);
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
+        if (n == 2 && ret->world_size == 0) {
+            ret->p2p_oneshot.init(ret->dev_ids[0], ret->dev_ids[1]);
+        }
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
         return;
     }
