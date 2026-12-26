@@ -25,6 +25,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
 #include "ggml-cann/common.h"
+#include "ggml-cann/kernels/gdn/gdn.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 
@@ -2011,6 +2012,11 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cann_gated_linear_attn(ctx, dst);
             break;
+#ifdef GGML_CANN_CUSTOM_KERNELS
+        case GGML_OP_GATED_DELTA_NET:
+            ggml_cann_gated_delta_net(ctx, dst);
+            break;
+#endif
         case GGML_OP_SSM_CONV:
             ggml_cann_ssm_conv(ctx, dst);
             break;
@@ -2665,6 +2671,12 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_GATED_LINEAR_ATTN:
             return true;
+        case GGML_OP_GATED_DELTA_NET:
+#ifdef GGML_CANN_CUSTOM_KERNELS
+            return ggml_cann_gdn_supported(op);
+#else
+            return false;
+#endif
         case GGML_OP_OUT_PROD:
             {
 #ifdef ASCEND_310P
