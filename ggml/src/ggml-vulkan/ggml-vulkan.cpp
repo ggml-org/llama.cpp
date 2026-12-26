@@ -7609,7 +7609,13 @@ void ggml_vk_ctx_begin(vk_device& device, vk_context& subctx, bool one_time) {
     }
 }
 
-vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
+vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx, bool submit_transfers) {
+    // Submit pending transfer-queue uploads first, so compute work recorded below is ordered after them (#34002).
+    // event_wait opts out: it accumulates waits in the transfer context, and submitting there would split them.
+    if (submit_transfers) {
+        ggml_vk_submit_transfer_ctx(ctx);
+    }
+
     vk_context result;
     if (!ctx->compute_ctx.expired()) {
         result = ctx->compute_ctx.lock();
@@ -19975,7 +19981,7 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
     vk_event *vkev = (vk_event *)event->context;
 
-    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx, false);
 
     if (vkev->has_event) {
         // Wait for latest event
