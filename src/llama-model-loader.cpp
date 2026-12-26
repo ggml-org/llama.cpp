@@ -1769,12 +1769,10 @@ bool llama_model_loader::load_all_data(
     std::vector<ggml_backend_event_t> events;
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
-    ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
+    auto init_upload_backend = [&](const char * func) -> ggml_backend_t {
+        if (check_tensors) {
             return nullptr;
         }
-        // When not using mmaped io use async uploads from pinned memory to GPU memory.
-        // First determine if the backend supports the necessary features for async uploads.
         auto * buf = bufs.empty() ? nullptr : bufs[0];
         if (!buf) {
             LLAMA_LOG_DEBUG("%s: no buffer found for async uploads\n", func);
@@ -1782,10 +1780,18 @@ bool llama_model_loader::load_all_data(
         }
 
         auto * buft = ggml_backend_buffer_get_type(buf);
+        if (!buft) {
+            return nullptr;
+        }
         auto * dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
             LLAMA_LOG_DEBUG("%s: no device found for buffer type %s for async uploads\n", func,
                 ggml_backend_buft_name(buft));
+            return nullptr;
+        }
+
+        const bool is_meta = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META;
+        if (use_mmap && !is_meta) {
             return nullptr;
         }
 
@@ -1797,6 +1803,12 @@ bool llama_model_loader::load_all_data(
 
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
+
+        // Meta splits whole tensors across devices. File chunks can cross split boundaries.
+        if (is_meta) {
+            return props.caps.async ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+        }
+
         if (!props.caps.async || !props.caps.host_buffer || !props.caps.events) {
             LLAMA_LOG_DEBUG("%s: device %s does not support async, host buffers or events\n", func,
                 ggml_backend_dev_name(dev));
@@ -1841,14 +1853,26 @@ bool llama_model_loader::load_all_data(
         }
 
         return backend;
-    }(__func__);
+    };
+    ggml_backend_ptr upload_backend(init_upload_backend(__func__));
+    const bool upload_in_chunks = upload_backend && !events.empty();
 
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
-            ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
+            ggml_backend_dev_name(ggml_backend_get_device(upload_backend.get())),
             ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])),
-            ggml_backend_name(upload_backend));
+            ggml_backend_name(upload_backend.get()));
     }
+
+    auto upload_tensor = [&](ggml_tensor * tensor, const void * data, size_t size) {
+        if (upload_backend && !upload_in_chunks) {
+            // Submit all slices before waiting, then allow the source to be reused.
+            ggml_backend_tensor_set_async(upload_backend.get(), tensor, data, 0, size);
+            ggml_backend_synchronize(upload_backend.get());
+        } else {
+            ggml_backend_tensor_set(tensor, data, 0, size);
+        }
+    };
 
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
@@ -1922,7 +1946,7 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
+                upload_tensor(cur, data, n_size);
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -1936,8 +1960,7 @@ bool llama_model_loader::load_all_data(
                     }));
                 }
             } else {
-                // If upload_backend is valid load the tensor in chunks to pinned memory and upload the buffers asynchronously to the GPU.
-                if (upload_backend) {
+                if (upload_in_chunks) {
                     size_t offset = weight->offs;
                     alignment = file->read_alignment();
                     size_t aligned_offset = offset & ~(alignment - 1);
@@ -1979,9 +2002,9 @@ bool llama_model_loader::load_all_data(
                         }
 
                         // Async upload actual data to GPU
-                        ggml_backend_tensor_set_async(upload_backend, cur,
+                        ggml_backend_tensor_set_async(upload_backend.get(), cur,
                                                       reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
-                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        ggml_backend_event_record(events[buffer_idx], upload_backend.get());
 
                         data_read += data_to_copy;
                         bytes_read += read_size;
@@ -2012,7 +2035,7 @@ bool llama_model_loader::load_all_data(
                     file->read_raw_unsafe(read_dst, read_size);
 
                     const uint8_t * data = read_dst + pad;
-                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                    upload_tensor(cur, data, n_size);
                     if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
@@ -2031,7 +2054,6 @@ bool llama_model_loader::load_all_data(
     for (auto * buf : host_buffers) {
         ggml_backend_buffer_free(buf);
     }
-    ggml_backend_free(upload_backend);
 
     // check validation results
     bool validation_failed = false;
