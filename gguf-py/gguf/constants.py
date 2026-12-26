@@ -173,6 +173,16 @@ class Keys:
         TARGET_LAYERS                     = "{arch}.target_layers"
         TARGET_HIDDEN_SIZE                = "{arch}.target_hidden_size"
         TARGET_FEATURE_TAP                = "{arch}.target_feature_tap"
+        DFLY_SCHEMA_VERSION               = "{arch}.schema_version"
+        DFLY_TARGET_KV_LAYERS             = "{arch}.target_kv_layers"
+        DFLY_TARGET_INDEX_LAYERS          = "{arch}.target_index_layers"
+        DFLY_TARGET_INDEX_TOP_K           = "{arch}.target_index_top_k"
+        DFLY_HIDDEN_CORRECTION_LENGTH     = "{arch}.hidden_correction_length"
+        DFLY_LOGIT_CORRECTION_RANK        = "{arch}.logit_correction_rank"
+        DFLY_MTP_FUSION                   = "{arch}.mtp_fusion"
+        DFLY_ROPE_LAYOUT                  = "{arch}.rope_layout"
+        DFLY_SOURCE_MROPE_SECTIONS        = "{arch}.source_mrope_sections"
+        DFLY_HAS_CONFIDENCE_HEAD          = "{arch}.has_confidence_head"
         BLOCK_SIZE                        = "{arch}.block_size"
         CONV_KERNEL_SIZE                  = "{arch}.conv_kernel_size"
         CONV_GROUP_SIZE                   = "{arch}.conv_group_size"
@@ -759,6 +769,7 @@ class MODEL_ARCH(IntEnum):
     HY_V3            = auto()
     HY_V4            = auto()
     HY_V4_FLASH      = auto()
+    HY_V4_NEXT_DFLY  = auto()
     SMOLLM3          = auto()
     GPT_OSS          = auto()
     LFM2             = auto()
@@ -1580,6 +1591,20 @@ class MODEL_TENSOR(IntEnum):
     ENGRAM_LOOKUP_NORM     = auto()
     ENGRAM_PRE_GAMMA       = auto()
     ENGRAM_HC_SCALE        = auto()
+    DFLY_FUSION_ENORM      = auto()
+    DFLY_FUSION_HNORM      = auto()
+    DFLY_FUSION_EH         = auto()
+    DFLY_FUSION_GATE       = auto()
+    DFLY_FUSION_GATE1      = auto()
+    DFLY_FUSION_GATE2      = auto()
+    DFLY_CORRECTION_ENORM  = auto()
+    DFLY_CORRECTION_HNORM  = auto()
+    DFLY_CORRECTION_GATE   = auto()
+    DFLY_CORRECTION_UP     = auto()
+    DFLY_CORRECTION_DOWN   = auto()
+    DFLY_CORRECTION_SCALE  = auto()
+    DFLY_CORRECTION_OUT    = auto()
+    DFLY_CONFIDENCE        = auto()
     DFLASH_ATTN_CONV_BASE  = auto()
     DFLASH_ATTN_CONV_PROJ  = auto()
     DFLASH_FFN_CONV_BASE   = auto()
@@ -1810,6 +1835,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.HY_V3:            "hy_v3",
     MODEL_ARCH.HY_V4:            "hy_v4",
     MODEL_ARCH.HY_V4_FLASH:      "hy_v4_flash",
+    MODEL_ARCH.HY_V4_NEXT_DFLY:  "hy_v4_next_dfly",
     MODEL_ARCH.SMOLLM3:          "smollm3",
     MODEL_ARCH.GPT_OSS:          "gpt-oss",
     MODEL_ARCH.LFM2:             "lfm2",
@@ -2669,6 +2695,20 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ENGRAM_LOOKUP_NORM:        "blk.{bid}.engram_lookup_norm",
     MODEL_TENSOR.ENGRAM_PRE_GAMMA:          "blk.{bid}.engram_pre_gamma",
     MODEL_TENSOR.ENGRAM_HC_SCALE:           "blk.{bid}.engram_hc_scale",
+    MODEL_TENSOR.DFLY_FUSION_ENORM:         "dfly_fusion_enorm",
+    MODEL_TENSOR.DFLY_FUSION_HNORM:         "dfly_fusion_hnorm",
+    MODEL_TENSOR.DFLY_FUSION_EH:            "dfly_fusion_eh",
+    MODEL_TENSOR.DFLY_FUSION_GATE:          "dfly_fusion_gate",
+    MODEL_TENSOR.DFLY_FUSION_GATE1:         "dfly_fusion_gate1",
+    MODEL_TENSOR.DFLY_FUSION_GATE2:         "dfly_fusion_gate2",
+    MODEL_TENSOR.DFLY_CORRECTION_ENORM:     "dfly_correction_enorm",
+    MODEL_TENSOR.DFLY_CORRECTION_HNORM:     "dfly_correction_hnorm",
+    MODEL_TENSOR.DFLY_CORRECTION_GATE:      "dfly_correction_gate",
+    MODEL_TENSOR.DFLY_CORRECTION_UP:        "dfly_correction_up",
+    MODEL_TENSOR.DFLY_CORRECTION_DOWN:      "dfly_correction_down",
+    MODEL_TENSOR.DFLY_CORRECTION_SCALE:     "dfly_correction_scale",
+    MODEL_TENSOR.DFLY_CORRECTION_OUT:       "dfly_correction_out",
+    MODEL_TENSOR.DFLY_CONFIDENCE:           "dfly_confidence",
     MODEL_TENSOR.DFLASH_ATTN_CONV_BASE:     "blk.{bid}.attn_conv_base",
     MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ:     "blk.{bid}.attn_conv_proj",
     MODEL_TENSOR.DFLASH_FFN_CONV_BASE:      "blk.{bid}.ffn_conv_base",
@@ -6399,6 +6439,39 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE_SHEXP,
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
+    ],
+    MODEL_ARCH.HY_V4_NEXT_DFLY: [
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_SINKS,
+        MODEL_TENSOR.ATTN_Q_A,
+        MODEL_TENSOR.ATTN_Q_A_NORM,
+        MODEL_TENSOR.ATTN_Q_B,
+        MODEL_TENSOR.ATTN_KV_A_MQA,
+        MODEL_TENSOR.ATTN_KV_A_NORM,
+        MODEL_TENSOR.ATTN_K_B,
+        MODEL_TENSOR.ATTN_V_B,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.DFLY_FUSION_ENORM,
+        MODEL_TENSOR.DFLY_FUSION_HNORM,
+        MODEL_TENSOR.DFLY_FUSION_EH,
+        MODEL_TENSOR.DFLY_FUSION_GATE,
+        MODEL_TENSOR.DFLY_FUSION_GATE1,
+        MODEL_TENSOR.DFLY_FUSION_GATE2,
+        MODEL_TENSOR.DFLY_CORRECTION_ENORM,
+        MODEL_TENSOR.DFLY_CORRECTION_HNORM,
+        MODEL_TENSOR.DFLY_CORRECTION_GATE,
+        MODEL_TENSOR.DFLY_CORRECTION_UP,
+        MODEL_TENSOR.DFLY_CORRECTION_DOWN,
+        MODEL_TENSOR.DFLY_CORRECTION_SCALE,
+        MODEL_TENSOR.DFLY_CORRECTION_OUT,
+        MODEL_TENSOR.DFLY_CONFIDENCE,
     ],
     MODEL_ARCH.HY_V4_FLASH: [
         MODEL_TENSOR.TOKEN_EMBD,

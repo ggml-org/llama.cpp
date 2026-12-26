@@ -52,6 +52,34 @@ Supported EAGLE-3 draft models include:
 
 For the full and up-to-date list of supported models, see #18039.
 
+### HY4 Flash DFly2 (`draft-dfly`)
+
+Pair an [HY4 Flash target](https://huggingface.co/Serveurperso/Hy4-flash-GGUF) with the [AngelSlim DFly2 sidecar](https://huggingface.co/AngelSlim/Hy4-flash-GGUF/blob/c50d4dd30be42f2b91138e5731de0e2f32ad56b2/hy4-flash_dfly_Q8_0.gguf) (schema 1, `hy_v4_next_dfly`).
+HY4.1 Flash uses the DFly2.1 draft (schema 2), which corrects the logits instead of the hidden state and gives its first proposal at the anchor position. Each model needs its own draft.
+
+The draft is stored in the checkpoint of the target. Export it with:
+
+```bash
+python3 convert_hf_to_gguf.py --remote tencent/Hy4.1-flash --dfly --outtype q8_0
+```
+
+The draft reads the target's normalized hidden state, token embeddings, output head and selected MLA cache rows.
+Each active sequence gets one anchor and a configurable number of causal mask slots. The drafter batches these blocks with separate attention masks. The target verifies the proposals and discards the rejected suffix for each sequence.
+
+```bash
+llama-server -m models/Hy4-flash/Hy4-flash-220B-A12B-v1.0-Q3_K_L.gguf \
+    -md models/Hy4-flash/hy4-flash_dfly_Q8_0.gguf \
+    --spec-type draft-dfly --spec-draft-n-max 7 -np 4 -c 16384 -b 512 -ub 512 \
+    -ngl 99 -ot per_layer_token_embd=CPU -fa on --jinja
+```
+
+The example puts the large Engram table on the CPU. Adjust placement for your hardware.
+The server detects the local sidecar from `-md`. HY4 Flash shares the context budget across all slots.
+The default is five proposals. Set `--spec-draft-n-max` to change the graph width. One position is reserved for the anchor, so the eight-position AngelSlim GGUF supports up to seven proposals. Larger requests are clamped to the sidecar limit.
+Use text prompts and an unquantized target KV cache.
+The draft uses greedy proposals. Probabilistic drafting and combining this mode with other speculators are unsupported.
+Batched target evaluation can change close greedy decisions.
+
 ### DFlash (`draft-dflash`)
 
 DFlash produces an entire block of draft tokens in a single forward pass (block diffusion) and

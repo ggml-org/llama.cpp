@@ -12,6 +12,17 @@
 #include <string>
 #include <vector>
 
+// One request per active sequence. pos is the position of the anchor after rollback.
+struct llama_dfly_request {
+    llama_seq_id seq_id;
+    llama_token  anchor;
+    llama_pos    pos;
+    std::vector<llama_token> tokens;
+    std::vector<float> confidence;
+};
+
+LLAMA_API bool llama_dfly_draft(llama_context * ctx, std::vector<llama_dfly_request> & requests, int32_t n_draft);
+
 //
 // llama architecture queries
 //
