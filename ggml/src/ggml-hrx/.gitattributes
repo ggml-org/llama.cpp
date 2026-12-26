@@ -1,0 +1,2 @@
+# The inventory generator writes LF (line feed, aka "\n") on all platforms. Keep checkouts consistent with its output.
+dev_doc/kernel-inventory.md text eol=lf
