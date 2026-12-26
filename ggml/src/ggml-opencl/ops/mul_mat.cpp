@@ -1178,13 +1178,16 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq2_xxs_f32.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq2_xxs_grid_src + kernel_src).c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_iq2_xxs_f32", &err), err));
+        const std::string src = iq2_xxs_grid_src + kernel_src;
+        cl_program prog = nullptr;
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_xxs_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 1, "kernel_mul_mv_iq2_xxs_f32", &err), err));
         // MUL_MAT_ID over AoS iq2_xxs experts (the prefill GEMM is optional)
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq2_xxs_f32", &err), err));
-        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xxs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq2_xxs_f32_aos", &err);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xxs_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 2, "kernel_mul_mv_id_iq2_xxs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xxs_f32_aos = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 3, "kernel_gemm_moe_iq2_xxs_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xxs_f32_aos = nullptr; }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -1197,13 +1200,16 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq2_xs_f32.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq2_xs_grid_src + kernel_src).c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_iq2_xs_f32", &err), err));
+        const std::string src = iq2_xs_grid_src + kernel_src;
+        cl_program prog = nullptr;
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_xs_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 1, "kernel_mul_mv_iq2_xs_f32", &err), err));
         // MUL_MAT_ID over AoS iq2_xs experts (the prefill GEMM is optional)
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq2_xs_f32", &err), err));
-        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq2_xs_f32_aos", &err);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xs_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 2, "kernel_mul_mv_id_iq2_xs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xs_f32_aos = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 3, "kernel_gemm_moe_iq2_xs_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xs_f32_aos = nullptr; }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -1216,13 +1222,16 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq2_s_f32.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq2_s_grid_src + kernel_src).c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_s_f32 = clCreateKernel(prog, "kernel_mul_mv_iq2_s_f32", &err), err));
+        const std::string src = iq2_s_grid_src + kernel_src;
+        cl_program prog = nullptr;
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq2_s_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 1, "kernel_mul_mv_iq2_s_f32", &err), err));
         // MUL_MAT_ID over AoS iq2_s experts (the prefill GEMM is optional)
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq2_s_f32", &err), err));
-        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq2_s_f32_aos", &err);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 2, "kernel_mul_mv_id_iq2_s_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 3, "kernel_gemm_moe_iq2_s_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos = nullptr; }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -1342,13 +1351,16 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq1_m_f32.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq1_s_grid_src + kernel_src).c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq1_m_f32 = clCreateKernel(prog, "kernel_mul_mv_iq1_m_f32", &err), err));
+        const std::string src = iq1_s_grid_src + kernel_src;
+        cl_program prog = nullptr;
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq1_m_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 1, "kernel_mul_mv_iq1_m_f32", &err), err));
         // MUL_MAT_ID over AoS iq1_m experts (the prefill GEMM is optional)
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq1_m_f32", &err), err));
-        backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq1_m_f32_aos", &err);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 2, "kernel_mul_mv_id_iq1_m_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 3, "kernel_gemm_moe_iq1_m_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos = nullptr; }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -1399,13 +1411,16 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq3_s_f32.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq3_s_grid_src + kernel_src).c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq3_s_f32 = clCreateKernel(prog, "kernel_mul_mv_iq3_s_f32", &err), err));
+        const std::string src = iq3_s_grid_src + kernel_src;
+        cl_program prog = nullptr;
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq3_s_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 1, "kernel_mul_mv_iq3_s_f32", &err), err));
         // MUL_MAT_ID over AoS iq3_s experts (the prefill GEMM is optional)
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_s_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq3_s_f32", &err), err));
-        backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_s_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq3_s_f32_aos", &err);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_s_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 2, "kernel_mul_mv_id_iq3_s_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_s_f32_aos = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 3, "kernel_gemm_moe_iq3_s_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_s_f32_aos = nullptr; }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -1456,13 +1471,16 @@ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_iq3_xxs_f32.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, (iq3_xxs_grid_src + kernel_src).c_str(), compile_opts);
-        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq3_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_iq3_xxs_f32", &err), err));
+        const std::string src = iq3_xxs_grid_src + kernel_src;
+        cl_program prog = nullptr;
+        CL_CHECK((backend_ctx->mul_mat.kernel_mul_mv_iq3_xxs_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 1, "kernel_mul_mv_iq3_xxs_f32", &err), err));
         // MUL_MAT_ID over AoS iq3_xxs experts (the prefill GEMM is optional)
-        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_xxs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq3_xxs_f32", &err), err));
-        backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq3_xxs_f32_aos", &err);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_xxs_f32 = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 2, "kernel_mul_mv_id_iq3_xxs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos = cl_create_kernel_for(backend_ctx, src, compile_opts, prog, 3, "kernel_gemm_moe_iq3_xxs_f32_aos", &err);
         if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos = nullptr; }
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 

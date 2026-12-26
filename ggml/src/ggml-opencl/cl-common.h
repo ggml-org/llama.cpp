@@ -2443,6 +2443,7 @@ struct ggml_backend_opencl_buffer_context {
 };
 
 std::string read_file(const std::string & path);
+extern bool ggml_cl_e031_38_workarounds;
 cl_program build_program_from_source(
         ggml_backend_opencl_context * backend_ctx, const char * program_buffer,
         const std::string & compile_opts, bool fatal = true,

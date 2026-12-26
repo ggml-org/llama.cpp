@@ -898,6 +898,15 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->has_integer_dot =
         strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL;
 
+    // the E031.38 compiler (642L) advertises cl_khr_integer_dot_product without declaring its
+    // builtins, and gets partial qcom shuffle reductions wrong (same bound as split_kernel_programs)
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO &&
+        backend_ctx->adreno_cl_compiler_version.type == E031 &&
+        !backend_ctx->adreno_cl_compiler_version.newer_than_or_same(E031, 38, 11, 0)) {
+        ggml_cl_e031_38_workarounds = true;
+        backend_ctx->has_integer_dot = false;
+    }
+
     backend_ctx->alignment       = dev_ctx->alignment;
     backend_ctx->global_mem_size = dev_ctx->global_mem_size;
     backend_ctx->max_alloc_size  = dev_ctx->max_alloc_size;
