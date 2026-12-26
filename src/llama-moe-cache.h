@@ -9,6 +9,7 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+struct llama_test_moe_cache_host_info;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -54,8 +55,10 @@ class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // host_size is an optional bounded host RAM cache backing the GPU cache (0 = disabled)
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
+            size_t size, float cpu_share, size_t host_size = 0);
     ~llama_moe_cache();
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
@@ -133,6 +136,7 @@ public:
     void build_borrow(const llm_graph_context & g, bool decoder) const;
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
+    llama_test_moe_cache_host_info   host_info() const;
 
 private:
     struct impl;

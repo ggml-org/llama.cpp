@@ -1081,13 +1081,13 @@ static test_case host_case(int n_per_row, int n_rows, bool use_rows) {
 }
 
 // the room to borrow comes from the host experts that the device copies to its compute buffer for the large ubatches
-static bool copies_host_experts(ggml_backend_dev_t dev) {
+static bool copies_host_experts(ggml_backend_dev_t dev, int64_t n_tokens = 64) {
     ggml_tensor probe = {};
     probe.op    = GGML_OP_MUL_MAT_ID;
     probe.type  = GGML_TYPE_F32;
     probe.ne[0] = 1;
-    probe.ne[1] = 2;  // the experts used per token (see borrow_model_meta)
-    probe.ne[2] = 64; // the tokens of a large ubatch (see test_borrow)
+    probe.ne[1] = 2; // the experts used per token (see borrow_model_meta)
+    probe.ne[2] = n_tokens;
     probe.ne[3] = 1;
     return ggml_backend_dev_offload_op(dev, &probe);
 }
@@ -1095,6 +1095,213 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
 static test_case borrow_case() {
     return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
         return test_borrow(dev, err);
+    } };
+}
+
+static void set_host_test_tensor(ggml_tensor * t, void *) {
+    std::mt19937 gen(std::hash<std::string>{}(t->name));
+    std::normal_distribution<float> dist(0.0f, 0.1f);
+    std::vector<float> data(ggml_nelements(t));
+    // keep router scores varied across tokens so many experts are routed and evicted
+    const bool bias = strstr(t->name, "exp_probs_b") != nullptr;
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = bias ? 0.0f : dist(gen);
+    }
+    set_tensor(t, data);
+}
+
+static size_t sum_host_context_bytes(const llama_context * ctx) {
+    size_t total = 0;
+    for (const auto & [buft, data] : llama_get_memory_breakdown(ctx)) {
+        if (ggml_backend_buft_is_host(buft)) {
+            total += data.context;
+        }
+    }
+    return total;
+}
+
+static bool eval_and_check_nmse(
+        llama_context * ctx, const uint32_t * chunks, size_t n_chunks, int n_vocab,
+        const std::vector<std::vector<float>> & ref_logits, const char * name, double max_nmse, std::string & err) {
+    int pos = 0;
+    for (size_t ic = 0; ic < n_chunks; ++ic) {
+        const uint32_t n = chunks[ic];
+        common_batch batch(ctx);
+        for (uint32_t i = 0; i < n; ++i) {
+            batch.add((pos + i) % n_vocab, pos + i, 0, true);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            err = std::string(name) + ": decode failed at position " + std::to_string(pos);
+            return false;
+        }
+        double error = 0.0;
+        double norm  = 0.0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float * out = llama_get_logits_ith(ctx, i);
+            const float * r   = ref_logits[pos + i].data();
+            if (!out) {
+                err = std::string(name) + ": missing logits";
+                return false;
+            }
+            for (int j = 0; j < n_vocab; ++j) {
+                error += (out[j] - r[j])*(out[j] - r[j]);
+                norm  += r[j]*r[j];
+            }
+        }
+        if (!(error/norm <= max_nmse)) {
+            err = std::string(name) + ": logits at position " + std::to_string(pos) + ": NMSE " + std::to_string(error/norm);
+            return false;
+        }
+        pos += n;
+    }
+    return true;
+}
+
+static test_result test_host_cache(ggml_backend_dev_t dev, std::string & err) {
+    {
+        ggml_context_ptr ctx_ptr = make_context(8);
+        ggml_context *   ctx     = ctx_ptr.get();
+        ggml_tensor * slot_map = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 64);
+        ggml_tensor * ids      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+        ggml_tensor * get_rows = ggml_get_rows(ctx, slot_map, ids);
+        ggml_tensor * experts  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 192, 64);
+        ggml_tensor * b        = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 1, 1);
+        ggml_tensor * ids_2d   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 1);
+        ggml_tensor * mm_id    = ggml_mul_mat_id(ctx, experts, b, ids_2d);
+        if (!ggml_backend_dev_supports_op(dev, get_rows) || !ggml_backend_dev_supports_op(dev, mm_id)) {
+            return TEST_NOT_SUPPORTED;
+        }
+    }
+
+    gguf_context_ptr meta = borrow_model_meta();
+
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    mp.no_host               = true; // keep synthetic experts in pageable CPU memory (like mmap) rather than pinned host memory
+    mp.load_mtp              = true;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_host_test_tensor, nullptr, mp));
+    if (!model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    llama_context_params cp_base = llama_context_default_params();
+    cp_base.n_threads       = 4;
+    cp_base.n_threads_batch = 4;
+    cp_base.n_ctx           = 256;
+    cp_base.n_ubatch        = 64;
+    // small GPU cache (~13 slots across 5 MoE layers) so decode steps miss GPU and exercise host RAM
+    cp_base.moe_cache_size  = 4*1024*1024;
+
+    llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cp_base));
+    if (!ctx_ref) {
+        err = "failed to create reference context";
+        return TEST_FAIL;
+    }
+
+    const uint32_t chunks[] = { 1, 1, 2, 4, 1, 1, 2, 1, 1, 70, 1, 4, 1 };
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    // run reference once and save all logits
+    std::vector<std::vector<float>> ref_logits;
+    {
+        int pos = 0;
+        for (uint32_t n : chunks) {
+            common_batch batch(ctx_ref.get());
+            for (uint32_t i = 0; i < n; ++i) {
+                batch.add((pos + i) % n_vocab, pos + i, 0, true);
+            }
+            if (llama_process(ctx_ref.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "reference decode failed";
+                return TEST_FAIL;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                const float * lg = llama_get_logits_ith(ctx_ref.get(), i);
+                ref_logits.emplace_back(lg, lg + n_vocab);
+            }
+            pos += n;
+        }
+    }
+
+    struct cfg {
+        const char * name;
+        size_t       host_size;
+        bool         expect_enabled;
+        bool         expect_hits;
+        bool         check_no_alloc;
+    };
+    // 1 expert across 3 F32 projections is 288 KiB: lru gets ~56 slots, overflow gets 2 slots (cross-layer eviction + bypass)
+    const cfg configs[] = {
+        { "lru",       16*1024*1024, true,  true,  true  },
+        { "overflow",      768*1024, true,  false, false },
+        { "too_small",      16*1024, false, false, false },
+    };
+
+    const size_t ref_host_ctx_bytes = sum_host_context_bytes(ctx_ref.get());
+
+    for (const cfg & c : configs) {
+        llama_context_params cp = cp_base;
+        cp.moe_cache_host_size  = c.host_size;
+
+        size_t noalloc_host_ctx_bytes = 0;
+        if (c.check_no_alloc) {
+            llama_model_params mp_noalloc = mp;
+            mp_noalloc.no_alloc = true;
+            llama_model_ptr model_noalloc(llama_model_init_from_user(meta.get(), set_host_test_tensor, nullptr, mp_noalloc));
+            llama_context_ptr ctx_noalloc(model_noalloc ? llama_init_from_model(model_noalloc.get(), cp) : nullptr);
+            if (!ctx_noalloc) {
+                err = std::string(c.name) + ": failed to create no_alloc context";
+                return TEST_FAIL;
+            }
+            noalloc_host_ctx_bytes = sum_host_context_bytes(ctx_noalloc.get());
+        }
+
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx) {
+            err = std::string(c.name) + ": failed to create context";
+            return TEST_FAIL;
+        }
+        if (c.check_no_alloc) {
+            const size_t live_host_ctx_bytes = sum_host_context_bytes(ctx.get());
+            if (live_host_ctx_bytes != noalloc_host_ctx_bytes || live_host_ctx_bytes <= ref_host_ctx_bytes) {
+                err = std::string(c.name) + ": memory breakdown mismatch (live=" + std::to_string(live_host_ctx_bytes) +
+                    ", no_alloc=" + std::to_string(noalloc_host_ctx_bytes) + ", ref=" + std::to_string(ref_host_ctx_bytes) + ")";
+                return TEST_FAIL;
+            }
+        }
+
+        if (!eval_and_check_nmse(ctx.get(), chunks, std::size(chunks), n_vocab, ref_logits, c.name, 1e-5, err)) {
+            return TEST_FAIL;
+        }
+
+        const auto info = llama_test_get_moe_cache_host_info(ctx.get());
+        if (!c.expect_enabled) {
+            if (info.n_groups != 0 || info.n_slots != 0 || info.hits != 0 || info.misses != 0) {
+                err = std::string(c.name) + ": expected host cache disabled, got groups=" + std::to_string(info.n_groups);
+                return TEST_FAIL;
+            }
+            continue;
+        }
+        if (info.n_groups != 1 || info.n_slots <= 0 || info.misses == 0) {
+            err = std::string(c.name) + ": unexpected host info (groups=" + std::to_string(info.n_groups) +
+                ", slots=" + std::to_string(info.n_slots) + ", misses=" + std::to_string(info.misses) + ")";
+            return TEST_FAIL;
+        }
+        if (c.expect_hits && info.hits == 0) {
+            err = std::string(c.name) + ": expected host RAM cache hits, got 0";
+            return TEST_FAIL;
+        }
+    }
+
+    return TEST_OK;
+}
+
+static test_case host_cache_case() {
+    return { "host_cache", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_host_cache(dev, err);
     } };
 }
 
@@ -1152,9 +1359,11 @@ int main(void) {
 
         auto tests = ops;
         const auto type = ggml_backend_dev_type(dev);
-        if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
-                ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
-            tests.push_back(borrow_case());
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            tests.push_back(host_cache_case());
+            if (ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
+                tests.push_back(borrow_case());
+            }
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
