@@ -164,8 +164,17 @@ lspci -n | grep -Eo '19e5:d[0-9a-f]{3}' | cut -d: -f2
 | BF16                   | Support |    No   |
 
 > **310P note**
-> - `Q8_0`: data transform / buffer path is implemented, and `GET_ROWS` is supported, but quantized `MUL_MAT` / `MUL_MAT_ID` are not supported.
-> - `Q4_0`: data transform / buffer path is implemented, but quantized `MUL_MAT` / `MUL_MAT_ID` are not supported.
+> - With AscendC available at build time, `GET_ROWS`, `MUL_MAT`, and `MUL_MAT_ID` support contiguous `Q4_0` and `Q8_0` weights. Additional dense formats (`Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_1`, `Q8_K`) can use the INT8 Cube path when the toolkit provides `aclnnQuantMatmulWeightNz`.
+> - Matrix multiplication expects contiguous FP16/FP32 activations and an output width divisible by eight (Cube path: width divisible by 16). No extra environment variables are required; W8A8 with per-channel scales is the default.
+>
+> Verify with community tools:
+>
+> ```sh
+> ./build/bin/test-backend-ops test -b CANN0 -o 'GET_ROWS,MUL_MAT,MUL_MAT_ID' -p 'q4_0|q8_0'
+> ./build/bin/test-backend-ops perf -b CANN0 -o 'GET_ROWS,MUL_MAT,MUL_MAT_ID' -p 'f16|q4_0|q8_0'
+> ./build/bin/llama-bench -m model-Q4_0.gguf -p 512 -n 128
+> ./build/bin/llama-perplexity -m model-Q4_0.gguf -f wikitext-2-raw/wiki.test.raw
+> ```
 
 ## Docker
 
