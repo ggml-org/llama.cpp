@@ -2410,6 +2410,13 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                    uint32_t   il) const {
     const llama_rope_params rp = is_indexer ? model.get_rope_params_indexer(cparams, il) : model.get_rope_params(cparams, il);
 
+    const auto & layer = model.layers[il];
+    // Older Phi GGUFs identify LongRoPE only through the factor tensors.
+    const bool longrope = cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_LONGROPE ||
+        (rp.factors && (rp.factors == layer.rope_long || rp.factors == layer.rope_short));
+    // LongRoPE keys already include the attention scale.
+    const float attn_factor = longrope && rp.ext_factor == 0.0f ? 1.0f : rp.attn_factor;
+
     const auto rope_type = rp.type == LLAMA_ROPE_TYPE_MROPE || rp.type == LLAMA_ROPE_TYPE_IMROPE
                                 // @ngxson : this is a workaround
                                 // for M-RoPE, we want to rotate the whole vector when doing KV shift
@@ -2434,7 +2441,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
         return ggml_rope_ext_inplace(ctx, k_rope,
                 shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+                rp.ext_factor, attn_factor, rp.beta_fast, rp.beta_slow);
     }
 
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
@@ -2452,7 +2459,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
     tmp = ggml_rope_ext(ctx, tmp,
             shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-            rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+            rp.ext_factor, attn_factor, rp.beta_fast, rp.beta_slow);
     if (rp.n_offs > 0) {
         tmp = ggml_rope_set_offset(tmp, rp.n_offs);
     }
