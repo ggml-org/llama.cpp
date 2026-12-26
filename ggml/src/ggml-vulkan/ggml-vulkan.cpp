@@ -6,6 +6,11 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+static bool ggml_vk_is_intel_xe1(vk_device_architecture arch) {
+    return arch == vk_device_architecture::INTEL_XE_LP || arch == vk_device_architecture::INTEL_XE_HPG ||
+           arch == vk_device_architecture::INTEL_XE_LPG || arch == vk_device_architecture::INTEL_XE_LPG_PLUS;
+}
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -99,7 +104,28 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
             return vk_device_architecture::INTEL_XE2;
         } else if (subgroup_size_control_props.minSubgroupSize == 8 &&
                  integer_dot_product && integer_dot_props.integerDotProduct4x8BitPackedSignedAccelerated) {
-            return vk_device_architecture::INTEL_XE1;
+            const uint32_t id = props.deviceID;
+            switch (id) {
+            case 0x7D51:  // ARL-H
+            case 0x7DD1:  // ARL-H
+                return vk_device_architecture::INTEL_XE_LPG_PLUS;
+            case 0x7D40:  // MTL
+            case 0x7D45:  // MTL
+            case 0x7D55:  // MTL
+            case 0x7D60:  // MTL
+            case 0x7DD5:  // MTL
+            case 0x7D41:  // ARL-U
+            case 0x7D67:  // ARL-S
+            case 0xB640:  // ARL-U
+                return vk_device_architecture::INTEL_XE_LPG;
+            default:
+                break;
+            }
+            if (id >= 0x5690 && id <= 0x56C2) {
+                // DG2 (Alchemist) and ATS-M
+                return vk_device_architecture::INTEL_XE_HPG;
+            }
+            return vk_device_architecture::INTEL_XE_LP;
         }
     } else if (props.vendorID == VK_VENDOR_ID_NVIDIA) {
         const std::vector<vk::ExtensionProperties> ext_props = device.enumerateDeviceExtensionProperties();
@@ -1703,13 +1729,6 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_device& device, cons
     };
 }
 
-// Intel Arc Alchemist (DG2), including Arc Pro and Flex, by PCI device ID.
-// Other Xe1 devices with coopmat (e.g. Arrow Lake-H) keep their own tuning.
-static bool ggml_vk_intel_alchemist(const vk_device& device) {
-    const uint32_t id = device->properties.deviceID;
-    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE1 && id >= 0x5690 && id <= 0x56C2;
-}
-
 static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, const vk_xe_fa_pipeline_state& pipeline_state, bool use_prefill) {
     vk_xe_fa_tuning_params params {};
     size_t shmem_sz = 0;
@@ -1717,7 +1736,7 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
     std::array<uint32_t, 3> matrix_mnk = { 16u, 16u, 16u };
     bool intel_gpu = device->vendor_id == VK_VENDOR_ID_INTEL;
 
-    if (device->architecture == INTEL_XE1) {
+    if (ggml_vk_is_intel_xe1(device->architecture)) {
         sg_sz = 8u;
         matrix_mnk = { 8u, 8u, 16u };
     } else if (device->architecture == INTEL_XE2) {
@@ -1746,7 +1765,7 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
         uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
         uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
         // Alchemist, 65-256 dim heads: 16 KV rows per step spill less than 32
-        if (ggml_vk_intel_alchemist(device) && hsk > 64 && hsk <= 256) {
+        if (device->architecture == INTEL_XE_HPG && hsk > 64 && hsk <= 256) {
             p_per_iter = 16;
         }
         uint32_t q_in_shmem = hsk - q_in_reg;
@@ -2656,14 +2675,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
             l_warptile = { 512, 128, 128, 16, mm_warp_8, 32, 2, tm_l, tn_l, tk_l, mm_warp_8 };
-            if (ggml_vk_intel_alchemist(device)) {
+            if (device->architecture == INTEL_XE_HPG) {
                 // 16x16 per subgroup at SIMD8, larger blocks spill registers.
                 // The large tile would be the same as the medium one, so it is disabled below.
                 s_warptile      = {  32, 32, 32, 16, 16, 16, 1, tm_s, tn_s, tk_s, 8 };
                 s_warptile_mmq  = {  32, 32, 32, 32, 16, 16, 1, tm_s, tn_s, tk_s, 8 };
                 m_warptile      = { 128, 64, 64, 16, 16, 16, 1, tm_m, tn_m, tk_m, 8 };
                 m_warptile_mmq  = { 128, 64, 64, 32, 16, 16, 1, tm_m, tn_m, tk_m, 8 };
-            } else if (device->architecture == INTEL_XE1) {
+            } else if (ggml_vk_is_intel_xe1(device->architecture)) {
                 l_warptile_mmq  = { 512, 256, 128, 32, 32, 32, 2, tm_l, tn_l, tk_l, 16 };
                 l_mmq_wg_denoms = { 256, 128, 1 };
                 l_align         = 32;  //set as BK
@@ -2699,12 +2718,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool use_cm1_int = device->coopmat_int_support &&
                                  (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4 || cm1_int_xe2);
 
-        const bool alchemist_cm = device->coopmat_support && ggml_vk_intel_alchemist(device);
+        const bool xe_hpg_cm = device->coopmat_support && device->architecture == INTEL_XE_HPG;
 
         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
             ggml_type t = (ggml_type)i;
 
-            if (alchemist_cm) {
+            if (xe_hpg_cm) {
                 // Alchemist coopmat uses the s and m tiles only, for both coopmat and int8 dot product
                 device->mul_mat_l[i]        = false;
                 device->mul_mat_id_l[i]     = false;
@@ -3710,7 +3729,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   MATMUL_SHADERS(matmul_id_subgroup_q6_k_q8_1_cm1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  MATMUL_SHADER_F32(matmul_id_subgroup_nvfp4_q8_1_cm1),  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
         }
-        if (ggml_vk_intel_alchemist(device) && device->integer_dot_product) {
+        if (device->architecture == INTEL_XE_HPG && device->integer_dot_product) {
             // int8 dot product beats coopmat for quants on Alchemist, use it as without coopmat
             create_mmq_int();
             if (device->subgroup_ballot && device->subgroup_require_full_support && subgroup_min_size_16) {
@@ -4376,7 +4395,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size, 8}, 1, true);
 
 #if defined(VK_KHR_cooperative_matrix)
-    if (device->xe_fa_support) {
+    if (device->xe_fa_prefill_support || device->xe_fa_decode_support) {
         uint32_t shmem_sz = (uint32_t)device->properties.limits.maxComputeSharedMemorySize;
         vk_xe_fa_tuning_params xe_fa_params {};
 
@@ -6639,10 +6658,13 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->dsl = device->device.createDescriptorSetLayout(descriptor_set_layout_create_info);
 
 #if defined(VK_KHR_cooperative_matrix)
-        device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
-                                device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
-                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && (device->uma || ggml_vk_intel_alchemist(device))))) ||
-                                 (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
+        const bool intel_wildcat_lake = device->properties.deviceID == 0xFD80 || device->properties.deviceID == 0xFD81;
+        const bool xe_fa_features = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
+                                    device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit;
+        const bool xe_fa_force = device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && getenv("GGML_VK_FORCE_XE_FA") != nullptr;
+        device->xe_fa_decode_support = xe_fa_features &&
+                                       ((device->architecture == INTEL_XE2 && !intel_wildcat_lake) || device->architecture == INTEL_XE_LPG_PLUS || xe_fa_force);
+        device->xe_fa_prefill_support = device->xe_fa_decode_support || (xe_fa_features && device->architecture == INTEL_XE_HPG);
 #endif
 
         ggml_vk_load_shaders(device);
@@ -11439,7 +11461,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         GGML_ASSERT(t != nullptr && in != 0);
         return t->nb[1] % in == 0 && t->nb[2] % in == 0 && t->nb[3] % in == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % in == 0;
     };
-    const bool xe_fa_supported_platform = ctx->device->xe_fa_support && ctx->device->properties.deviceID != 0xFD80 && ctx->device->properties.deviceID != 0xFD81;
     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
     const bool xe_fa_decode = neq1 <= 8 && pv_ratio <= 64;
     auto xe_fa_kv_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
@@ -11453,22 +11474,36 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const size_t ts = ggml_type_size(t->type);
         return t->nb[1] % ts == 0 && t->nb[2] % ts == 0 && t->nb[3] % ts == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % 16 == 0;
     };
-    // Xe decode is not enabled on Alchemist
-    const bool xe_fa_alchemist = ggml_vk_intel_alchemist(ctx->device);
     const bool xe_fa_mask_ok = mask != nullptr || (!xe_fa_decode && !kv_rows);
     // Xe2 with 16x16x16 coopmat: cm1 is faster and the Xe prefill shader spills registers
     static const bool force_xe_fa = getenv("GGML_VK_FORCE_XE_FA") != nullptr;
     const bool xe2_cm1_fa = !force_xe_fa && ctx->device->architecture == INTEL_XE2 && ctx->device->coopmat1_fa_support &&
                             ctx->device->coopmat_support_16x16x16_f16acc && ctx->device->coopmat_support_16x16x16_f32acc;
-    const bool xe_fa_usage = xe_fa_supported_platform && !xe2_cm1_fa && neq0 % 32 == 0 && nev0 % 16 == 0 &&
-                             q->type == GGML_TYPE_F32 && !(xe_fa_alchemist && xe_fa_decode) &&
+    const bool xe_fa_usage = (xe_fa_decode ? ctx->device->xe_fa_decode_support : ctx->device->xe_fa_prefill_support) && !xe2_cm1_fa &&
+                             neq0 % 32 == 0 && nev0 % 16 == 0 && q->type == GGML_TYPE_F32 &&
                              xe_fa_mask_ok && (mask == nullptr || mask->type == GGML_TYPE_F16) &&
                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f;
     const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
-    // the xe prefill kernel reads row lists compacted into a dense scratch
-    const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
+    vk_xe_fa_tuning_params xe_fa_params {};
+    vk_xe_fa_pipeline_state xe_fa_prefill_state {};
+    // the xe prefill kernel reads dense f16 K/V, so quantized K/V and row lists need the scratch copy
+    bool xe_fa_prefill = !xe_fa_decode && (xe_fa_candidate || (xe_fa_usage && k_quant && v_quant && neq1 >= 64));
+    if (xe_fa_prefill) {
+        xe_fa_prefill_state.HSK = (uint32_t)neq0;
+        xe_fa_prefill_state.HSV = (uint32_t)nev0;
+        xe_fa_prefill_state.qk_ratio = qk_ratio;
+        xe_fa_prefill_state.pv_ratio = pv_ratio;
+        xe_fa_prefill_state.bias_bins = bias_bins;
+        xe_fa_prefill_state.unaligned_seq_len = KV % 32 != 0;
+        xe_fa_prefill_state.unaligned_q = ((nbq1 | nbq2 | nbq3) / ggml_type_size(q->type)) % 8 != 0;
+        xe_fa_prefill_state.partial_row_mask = neq1 > nem1;
+        xe_fa_prefill_state.multi_head_mask = nem2 > 1;
+        xe_fa_prefill_state.mask_enable = mask != nullptr;
+        xe_fa_params = get_xe_fa_tuning_params(ctx->device, xe_fa_prefill_state, true);
+        xe_fa_prefill = xe_fa_params.shmem_sz <= ctx->device->properties.limits.maxComputeSharedMemorySize;
+    }
     // compact row lists in a pre-pass instead of gathering in the FA shader
-    const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
+    const bool rows_compact = kv_rows && (xe_fa_prefill || (neq1 >= 64 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
                                (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                                 get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, kv_rows).path == FA_COOPMAT2))));
@@ -11518,10 +11553,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 v_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 dequant_kv_sz <= kv_scratch_limit &&
                                 (copy_dense_kv || (pack_fits(pack_k, k_nel / pack_div) && pack_fits(pack_v, v_nel / pack_div))) &&
-                                // Intel Xe1 regresses, see PR 25494. F8 has no int8 FA path to lose.
-                                (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
-                                 kv_f8 ||
-                                 (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
+                                // f16 scalar FA is slower than int8 MMQ on Xe-HPG and Xe-LPG+
+                                (xe_fa_prefill || !ggml_vk_fa_scalar_uses_mmq(ctx->device, k->type, v->type) ||
+                                 (ctx->device->architecture != INTEL_XE_HPG && ctx->device->architecture != INTEL_XE_LPG_PLUS)) &&
                                 // the F8 copy beats the cm2 decode callback at any reuse
                                 (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact || kv_f8));
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
@@ -11591,7 +11625,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
                             (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
 
-    // Intel needs more workgroups in flight
+    // Intel prefers more workgroups in flight
     const uint32_t intel_core_multiplier = ctx->device->architecture == INTEL_XE2 ? 4 : 2;
     const uint32_t shader_core_count_multiplier = ctx->device->vendor_id == VK_VENDOR_ID_INTEL ? intel_core_multiplier : 1;
 
@@ -11762,9 +11796,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     vk_pipeline pipeline = nullptr;
 
-    // quantized K/V prefill reads the f16 copy written by the dequant pass
-    const bool xe_fa_dequant_prefill = xe_fa_usage && !xe_fa_decode && use_dequant_kv && !kv_raw_strided;
-    bool xe_fa_opt = (xe_fa_candidate || xe_fa_dequant_prefill) && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
+    bool xe_fa_opt = !use_sparse && fp8.mode == FA_FP8_NONE && (xe_fa_decode ? xe_fa_candidate : xe_fa_prefill && (use_dequant_kv || (xe_fa_candidate && !kv_rows)));
     bool xe_fa_use_2phases = false;
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
@@ -11772,34 +11804,29 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     size_t size_p = 0;
     size_t size_group_max = 0;
     size_t size_decode_temp = 0;
-    vk_xe_fa_tuning_params xe_fa_params {};
 
     {
         std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
         if (xe_fa_opt) {
             if (!xe_fa_decode) {
-                uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
-                uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
-                vk_xe_fa_pipeline_state prefill_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, 0, false, false, false, false, bias_bins, false };
-                prefill_state.unaligned_seq_len = KV % 32 != 0;
-                prefill_state.unaligned_q = head_stride_q % 8 != 0 || q_stride % 8 != 0 || batch_stride_q % 8 != 0;
-                prefill_state.partial_row_mask = neq1 > nem1;
-                prefill_state.multi_head_mask = nem2 > 1;
-                prefill_state.mask_enable = mask != nullptr;
-                xe_fa_params = get_xe_fa_tuning_params(ctx->device, prefill_state, true);
-                if (xe_fa_params.shmem_sz <= ctx->device->properties.limits.maxComputeSharedMemorySize) {
-                    auto& xe_fa_pipelines = ctx->device->pipeline_xe_fa_prefill;
-                    auto it = xe_fa_pipelines.find(prefill_state);
-                    if (it != xe_fa_pipelines.end()) {
-                        xe_fa_pipeline = it->second;
-                    } else {
-                        xe_fa_pipelines[prefill_state] = xe_fa_pipeline = std::make_shared<vk_pipeline_struct>();
-                    }
+                auto& xe_fa_pipelines = ctx->device->pipeline_xe_fa_prefill;
+                auto it = xe_fa_pipelines.find(xe_fa_prefill_state);
+                if (it != xe_fa_pipelines.end()) {
+                    xe_fa_pipeline = it->second;
                 } else {
-                    xe_fa_opt = false;
+                    xe_fa_pipelines[xe_fa_prefill_state] = xe_fa_pipeline = std::make_shared<vk_pipeline_struct>();
                 }
             } else {
-                vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false, bias_bins, use_kv_rows, k->type, v->type };
+                vk_xe_fa_pipeline_state decode_state {};
+                decode_state.HSK = (uint32_t)neq0;
+                decode_state.HSV = (uint32_t)nev0;
+                decode_state.qk_ratio = qk_ratio;
+                decode_state.pv_ratio = pv_ratio;
+                decode_state.decode_n = (uint32_t)neq1;
+                decode_state.bias_bins = bias_bins;
+                decode_state.kv_rows = use_kv_rows;
+                decode_state.k_type = k->type;
+                decode_state.v_type = v->type;
                 decode_state.unaligned_seq_len = KV % 256 != 0;
                 xe_fa_params = get_xe_fa_tuning_params(ctx->device, decode_state, false);
                 const uint32_t split_p_size = xe_fa_params.decode_params.p_chunk_ph1;
@@ -21308,10 +21335,8 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
         }
         return true;
     case VK_VENDOR_ID_INTEL:
-        // The Windows driver fails test-backend-ops with coopmat on Xe1 dGPUs (Alchemist), so keep it disabled there.
-        return !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows &&
-                 arch == vk_device_architecture::INTEL_XE1 &&
-                 props.deviceType == vk::PhysicalDeviceType::eDiscreteGpu);
+        // The Windows driver fails test-backend-ops with coopmat on Alchemist, so keep it disabled there.
+        return !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows && arch == vk_device_architecture::INTEL_XE_HPG);
     case VK_VENDOR_ID_QUALCOMM:
         // Only allow Adreno GPUs with hardware matrix cores (Gen 6+).
         return arch == vk_device_architecture::QUALCOMM_ADRENO;
