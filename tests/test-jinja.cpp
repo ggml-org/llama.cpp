@@ -48,6 +48,7 @@ static void test_tts_norm_patterns(testing & t);
 static void test_tts_dict(testing & t);
 static void test_tts_template_zonos3(testing & t);
 static void test_tts_template_music3(testing & t);
+static void test_tts_template_phonon(testing & t);
 
 static void test_shared_render(testing & t);
 
@@ -106,6 +107,7 @@ int main(int argc, char *argv[]) {
     t.test("tts dict", test_tts_dict);
     t.test("tts template zonos3", test_tts_template_zonos3);
     t.test("tts template music3", test_tts_template_music3);
+    t.test("tts template phonon", test_tts_template_phonon);
     if (!g_python_mode) {
         t.test("shared render", test_shared_render);
         t.test("hasher", test_hasher);
@@ -1086,6 +1088,36 @@ static void test_filters(testing & t) {
         "bXnXnX"
     );
 
+    test_template(t, "replace with count",
+        "{{ 'banana'|replace('a', 'X', 2) }}",
+        json::object(),
+        "bXnXna"
+    );
+
+    test_template(t, "replace count larger than matches",
+        "{{ 'banana'|replace('a', 'X', 10) }}",
+        json::object(),
+        "bXnXnX"
+    );
+
+    test_template(t, "replace with count does not rescan the replacement",
+        "{{ 'aaa'|replace('a', 'aa', 2) }}",
+        json::object(),
+        "aaaaa"
+    );
+
+    test_template(t, "replace with count and empty old",
+        "{{ 'abc'|replace('', '-', 2) }}",
+        json::object(),
+        "-a-bc"
+    );
+
+    test_template(t, "replace count larger than length with empty old",
+        "{{ 'abc'|replace('', '-', 10) }}",
+        json::object(),
+        "-a-b-c-"
+    );
+
     test_template(t, "length (count alias) list",
         "{{ items|count }}",
         {{"items", json::array({1, 2, 3})}},
@@ -1116,6 +1148,12 @@ static void test_filters(testing & t) {
         "3,1,2"
     );
 
+    test_template(t, "unique case insensitive default",
+        "{{ items|unique|join(',') }}",
+        {{"items", json::array({"a", "A", "b", "B", "a"})}},
+        "a,b"
+    );
+
     test_template(t, "unique case sensitive",
         "{{ items|unique(case_sensitive=true)|join(',') }}",
         {{"items", json::array({"a", "A", "b", "B", "a"})}},
@@ -1136,6 +1174,16 @@ static void test_filters(testing & t) {
             json({{"id", "x"}, {"v", 3}}),
         })}},
         "12"
+    );
+
+    test_template(t, "unique with attribute case insensitive",
+        "{{ items|unique(attribute='id')|join(attribute='v') }}",
+        {{"items", json::array({
+            json({{"id", "x"}, {"v", 1}}),
+            json({{"id", "X"}, {"v", 2}}),
+            json({{"id", "y"}, {"v", 3}}),
+        })}},
+        "13"
     );
 
     test_template(t, "unique with attribute case sensitive",
@@ -1176,6 +1224,36 @@ static void test_filters(testing & t) {
         "{% for i in items|sort(true) %}{{ i }}{% endfor %}",
         {{"items", json::array({3, 1, 2})}},
         "321"
+    );
+
+    test_template(t, "sort case insensitive default",
+        "{{ items|sort|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,a,b,B"
+    );
+
+    test_template(t, "sort case insensitive preserves order on tie",
+        "{{ items|sort|join(',') }}",
+        {{"items", json::array({"a", "A"})}},
+        "a,A"
+    );
+
+    test_template(t, "sort case insensitive reverse",
+        "{{ items|sort(reverse=true)|join(',') }}",
+        {{"items", json::array({"a", "A", "b", "B"})}},
+        "b,B,a,A"
+    );
+
+    test_template(t, "sort case sensitive",
+        "{{ items|sort(case_sensitive=true)|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,B,a,b"
+    );
+
+    test_template(t, "sort case sensitive positional",
+        "{{ items|sort(false, true)|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,B,a,b"
     );
 
     test_template(t, "sort with attribute",
@@ -2247,6 +2325,12 @@ static void test_string_methods(testing & t) {
         "Hello world"
     );
 
+    test_template(t, "string.isalnum()",
+        "{% for s in items %}{{ 'y' if s.isalnum() else 'n' }}{% endfor %}",
+        {{"items", json::array({"abc123", "Z", "0", "a_b", "a b", "a.b", "-", ""})}},
+        "yyynnnnn"
+    );
+
     test_template(t, "string.startswith() true",
         "{% if s.startswith('hel') %}yes{% endif %}",
         {{"s", "hello"}},
@@ -2687,6 +2771,48 @@ static void test_array_methods(testing & t) {
         "{\"x\": 2}"
     );
 
+    test_template(t, "array|min case insensitive default",
+        "{{ ['B', 'a']|min }}",
+        json::object(),
+        "a"
+    );
+
+    test_template(t, "array|min case sensitive",
+        "{{ ['B', 'a']|min(case_sensitive=true) }}",
+        json::object(),
+        "B"
+    );
+
+    test_template(t, "array|min attribute case insensitive",
+        "{{ items|min(attribute='k')|tojson }}",
+        {{"items", json::array({
+            json({{"k", "B"}}),
+            json({{"k", "a"}}),
+        })}},
+        "{\"k\": \"a\"}"
+    );
+
+    test_template(t, "array|max case insensitive default",
+        "{{ ['B', 'a']|max }}",
+        json::object(),
+        "B"
+    );
+
+    test_template(t, "array|max case sensitive",
+        "{{ ['B', 'a']|max(case_sensitive=true) }}",
+        json::object(),
+        "a"
+    );
+
+    test_template(t, "array|max attribute case insensitive",
+        "{{ items|max(attribute='k')|tojson }}",
+        {{"items", json::array({
+            json({{"k", "B"}}),
+            json({{"k", "a"}}),
+        })}},
+        "{\"k\": \"B\"}"
+    );
+
     test_template(t, "array|map with filter int materialized",
         "{{ arr|map('int')|list|join(',') }}",
         {{"arr", json::array({"1", "2", "3"})}},
@@ -2943,10 +3069,34 @@ static void test_object_methods(testing & t) {
         "b=1 c=2 a=3 "
     );
 
+    test_template(t, "dictsort case insensitive default",
+        "{% for k, v in obj|dictsort %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"b", 2}, {"A", 1}, {"a", 3}, {"B", 4}}}},
+        "A=1 a=3 b=2 B=4 "
+    );
+
+    test_template(t, "dictsort case insensitive reverse",
+        "{% for k, v in obj|dictsort(reverse=true) %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"b", 2}, {"A", 1}, {"a", 3}, {"B", 4}}}},
+        "b=2 B=4 A=1 a=3 "
+    );
+
+    test_template(t, "dictsort by value case insensitive",
+        "{% for k, v in obj|dictsort(by='value') %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"x", "b"}, {"y", "A"}, {"z", "a"}}}},
+        "y=A z=a x=b "
+    );
+
     test_template(t, "dictsort case sensitive",
         "{% for k, v in obj|dictsort(case_sensitive=true) %}{{ k }}={{ v }} {% endfor %}",
         {{"obj", {{"a", 1}, {"A", 1}, {"b", 2}, {"B", 2}, {"c", 3}}}},
         "A=1 B=2 a=1 b=2 c=3 "
+    );
+
+    test_template(t, "dictsort non-string keys",
+        "{% for k, v in {10: true, 2: true}|dictsort %}{{ k }}={{ v }} {% endfor %}",
+        json::object(),
+        "2=True 10=True "
     );
 
     test_template(t, "object|tojson",
@@ -3846,6 +3996,44 @@ static void test_tts_template_music3(testing & t) {
             {"voice",    ""},
         };
         test_template(t, c[0], tmpl, vars, c[1], true);
+    }
+}
+
+static void test_tts_template_phonon(testing & t) {
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../models/templates/gradium-Phonon-tts.jinja";
+    std::ifstream fs(path, std::ios_base::binary);
+    if (!t.assert_true("template file is readable: " + path, fs.is_open())) {
+        return;
+    }
+    const std::string tmpl((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+
+    // language, text, expected prompt
+    const std::vector<std::array<std::string, 3>> cases = {
+        // sentence
+        { "ja", "\xe5\xa4\xa9\xe6\xb0\x97\xe3\x81\x8c\xe7\xa9\x8f\xe3\x82\x84\xe3\x81\x8b\xe3\x81\xa0\xe3\x81\xa3\xe3\x81\x9f\xe3\x81\xae\xe3\x81\xa7\xe3\x80\x81\xe5\xb0\x8f\xe3\x81\x95\xe3\x81\xaa\xe8\x88\xb9\xe3\x81\xa7\xe5\xb3\xb6\xe3\x81\xb8\xe8\xa1\x8c\xe3\x81\x8d\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f\xe3\x80\x82", "\xe5\xa4\xa9 \xe6\xb0\x97 \xe3\x81\x8c \xe7\xa9\x8f \xe3\x82\x84 \xe3\x81\x8b \xe3\x81\xa0 \xe3\x81\xa3 \xe3\x81\x9f \xe3\x81\xae \xe3\x81\xa7 \xe3\x80\x81 \xe5\xb0\x8f \xe3\x81\x95 \xe3\x81\xaa \xe8\x88\xb9 \xe3\x81\xa7 \xe5\xb3\xb6 \xe3\x81\xb8 \xe8\xa1\x8c \xe3\x81\x8d \xe3\x81\xbe \xe3\x81\x97 \xe3\x81\x9f \xe3\x80\x82" },
+        // a text ending on a character gets a full stop
+        { "ja", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf\xe3\x81\xa8\xe3\x81\xa6\xe3\x82\x82\xe8\x89\xaf\xe3\x81\x84\xe5\xa4\xa9\xe6\xb0\x97\xe3\x81\xa7\xe3\x81\x99\xe3\x81\xad", "\xe4\xbb\x8a \xe6\x97\xa5 \xe3\x81\xaf \xe3\x81\xa8 \xe3\x81\xa6 \xe3\x82\x82 \xe8\x89\xaf \xe3\x81\x84 \xe5\xa4\xa9 \xe6\xb0\x97 \xe3\x81\xa7 \xe3\x81\x99 \xe3\x81\xad \xe3\x80\x82" },
+        // spaces are dropped
+        { "ja", "\xe6\x9d\xb1\xe4\xba\xac \xe3\x82\xbf\xe3\x83\xaf\xe3\x83\xbc\xe3\x81\xb8\xe8\xa1\x8c\xe3\x81\x93\xe3\x81\x86\xef\xbc\x81", "\xe6\x9d\xb1 \xe4\xba\xac \xe3\x82\xbf \xe3\x83\xaf \xe3\x83\xbc \xe3\x81\xb8 \xe8\xa1\x8c \xe3\x81\x93 \xe3\x81\x86 \xef\xbc\x81" },
+        // runs of ASCII letters stay whole
+        { "ja", "\xe3\x83\xa1\xe3\x83\xbc\xe3\x83\xab\xe3\x81\xaf" "ABC\xe3\x81\xab\xe9\x80\x81\xe3\x81\xa3\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84", "\xe3\x83\xa1 \xe3\x83\xbc \xe3\x83\xab \xe3\x81\xaf ABC \xe3\x81\xab \xe9\x80\x81 \xe3\x81\xa3 \xe3\x81\xa6 \xe3\x81\x8f \xe3\x81\xa0 \xe3\x81\x95 \xe3\x81\x84 \xe3\x80\x82" },
+        // a point or comma between digits stays in the run
+        { "JA", "\xe4\xbe\xa1\xe6\xa0\xbc\xe3\x81\xaf" "2.5\xe3\x83\x89\xe3\x83\xab\xe3\x81\xa8v1,500\xe3\x81\xa7\xe3\x81\x99", "\xe4\xbe\xa1 \xe6\xa0\xbc \xe3\x81\xaf 2.5 \xe3\x83\x89 \xe3\x83\xab \xe3\x81\xa8 v1,500 \xe3\x81\xa7 \xe3\x81\x99 \xe3\x80\x82" },
+        // other languages pass through
+        { "", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf" },
+        // other languages pass through
+        { "en", "Hello there, 2.5 cats.", "Hello there, 2.5 cats." },
+    };
+    for (const auto & c : cases) {
+        // same variables as common_chat_get_tts_prompt()
+        const json vars = {
+            {"messages", json::array({{{"role", "user"}, {"content", c[1]}}})},
+            {"language", c[0]},
+            {"voice",    ""},
+        };
+        test_template(t, c[0] + ": " + c[1], tmpl, vars, c[2], true);
     }
 }
 

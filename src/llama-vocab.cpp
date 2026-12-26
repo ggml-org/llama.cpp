@@ -366,25 +366,13 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
     // words of the o200k regex, split on case
     const cset upper = any_of({Lu, Lt, Lm, Lo, M});
     const cset lower = any_of({Ll, Lm, Lo, M});
-    const expr o200k_words =
-        // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-        (prefix + star(upper) + plus(lower) + opt(contractions_i))
-            // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-            | (prefix + plus(upper) + star(lower) + opt(contractions_i));
-
-    // same words, but only the ASCII letters have a case
-    const cset upper_ascii = (L | M) - range("a", "z");
-    const cset lower_ascii = (L | M) - range("A", "Z");
     const expr tekken_words =
-        // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+
-        (prefix + star(upper_ascii) + plus(lower_ascii))
-            // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*
-            | (prefix + plus(upper_ascii) + star(lower_ascii));
-    const expr tekken_words_c =
-        // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-        (prefix + star(upper_ascii) + plus(lower_ascii) + opt(contractions_i))
-            // [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
-            | (prefix + plus(upper_ascii) + star(lower_ascii) + opt(contractions_i));
+        // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+        (prefix + star(upper) + plus(lower))
+            // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+            | (prefix + plus(upper) + star(lower));
+    // <tekken words>(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    const expr o200k_words = tekken_words + opt(contractions_i);
 
     const expr deepseek3 =
         // [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
@@ -468,8 +456,8 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
                 plus(space) + eol(),
                 // [<cjk and other scripts>]+
                 plus(ranges("一-龥ࠀ-一가-퟿")),
-                // \p{N}+
-                num_run,
+                // \p{N}
+                num1,
             };
             break;
         case LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM:
@@ -504,8 +492,8 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
         case LLAMA_VOCAB_PRE_TYPE_YOUTU:
             res.regexes = {
                 llama_vocab_regex(
-                    // [<hangul>]+
-                    plus(ranges("가-힣ㄱ-ㆎ"))
+                    // \p{Hangul}+
+                    plus(ranges("ᄀ-ᇿ\u302E-\u302Fㄱ-ㆎ㈀-㈞㉠-㉾ꥠ-ꥼ가-힣ힰ-ퟆퟋ-ퟻﾠ-ﾾￂ-ￇￊ-ￏￒ-ￗￚ-ￜ"))
                         // [<punctuation>]+
                         | plus(ranges("！…“”‘’—：；，、-〿︰-﹏"))
                         // [<bopomofo>]+
@@ -691,10 +679,9 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
         case LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI:
             // original regex from tokenizer.json:
             // "<o200k words>|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-            // only the ASCII letters have a case here, see tekken_words_c
             res.regexes = {
-                // <tekken words with contractions>
-                tekken_words_c
+                // <o200k words>
+                o200k_words
                     // \p{N}{1,3}
                     | rep(N, 1, 3)
                     // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
@@ -706,7 +693,7 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
         case LLAMA_VOCAB_PRE_TYPE_TINY_AYA:
             res.regexes = {
                 // \d{1,3}(?=(?:\d{3})*\b)
-                llama_vocab_regex(rep(digit, 1, 3) + ahead(star(rep(digit, 3, 3)) + word_b()), unicode_split_afmoe),
+                rep(digit, 1, 3) + ahead(star(rep(digit, 3, 3)) + word_b()),
                 // <o200k words>
                 o200k_words
                     // \p{N}{1,3}
@@ -798,16 +785,28 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
             break;
         case LLAMA_VOCAB_PRE_TYPE_AFMOE:
             res.regexes = {
-                // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
-                llama_vocab_regex(num3_right, unicode_split_afmoe),
-                // [<cjk and other asian scripts>]+
-                plus(ranges("一-鿿㐀-䶿豈-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟เ-๿຀-໿ក-៿က-႟ꩠ-ꩿꧠ-꧿가-힯ᄀ-ᇿ")),
+                num_run,
+                // \p{Nd}{1,3}(?=(?:\p{Nd}{3})*(?!\p{Nd}))
+                rep(digit, 1, 3) + ahead(star(rep(digit, 3, 3)) + not_ahead(digit)),
+                // [<cjk>]+
+                plus(ranges("一-鿿㐀-䶿\uF900-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟"))
+                    // [<thai>]+
+                    | plus(ranges("\u0E00-๿"))
+                    // [<lao>]+
+                    | plus(ranges("຀-໿"))
+                    // [<khmer>]+
+                    | plus(ranges("ក-៿"))
+                    // [<myanmar>]+
+                    | plus(ranges("က-႟ꩠ-ꩿꧠ-꧿"))
+                    // [<hangul>]+
+                    | plus(ranges("가-힯ᄀ-ᇿ")),
                 deepseek3,
             };
             break;
         case LLAMA_VOCAB_PRE_TYPE_LAGUNA:
             res.regexes = {
-                newlines,
+                // (?:\r?\n)+(?!\r?\n) with MergedWithNext, a lone \r stays in the text
+                plus(opt('\r') + '\n') + star(~crlf | (lit("\r") + not_ahead(lit("\n")))),
                 qwen2,
             };
             break;

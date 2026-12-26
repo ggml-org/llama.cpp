@@ -253,6 +253,18 @@ private:
         // the output of this child, also in log_rings under the model name
         std::shared_ptr<server_log_ring> log = nullptr;
 
+        bool occupies_slot() const {
+            return meta.is_running();
+        }
+
+        bool can_proxy() const {
+            return subproc && meta.is_running();
+        }
+
+        bool can_evict() const {
+            return req_count == 0 && meta.is_ready_or_sleep();
+        }
+
         // ask the child to exit (it handles the command on its stdin, see server_role::setup)
         void request_exit() const;
     };
@@ -452,6 +464,7 @@ public:
     // update the status of a model instance (thread-safe)
     // also send SSE notification to /models/sse endpoint
     void update_status(const std::string & name, const update_status_args & args);
+    void update_status(std::unique_lock<std::mutex> & lk, const std::string & name, const update_status_args & args);
     void update_download_progress(const std::string & name, const common_download_progress & progress, bool done, bool ok = true);
 
     // remove a cache model from disk and update the list (thread-safe)
@@ -464,17 +477,30 @@ public:
     void wait(const std::string & name, std::function<bool(const server_model_meta &)> predicate);
     void wait(std::unique_lock<std::mutex> & lk, const std::string & name, std::function<bool(const server_model_meta &)> predicate);
 
-    // ensure the model is in ready state (thread-safe)
+    struct request_guard {
+        server_models & models;
+        const std::string name;
+        const std::shared_ptr<server_subproc> proc;
+        const int port;
+        const bool waited;
+
+        request_guard(server_models & models, const std::string & name, instance_t & inst, bool waited);
+        request_guard(const request_guard &) = delete;
+        ~request_guard();
+    };
+
+    std::unique_ptr<request_guard> acquire_request(const std::string & name, bool autoload, bool update_last_used, const std::function<bool()> & should_stop);
+
     // return false if model is ready
     // otherwise, load the model and blocking wait until it's ready, then return true (meta may need to be refreshed)
     // if models_max is reached, the request waits in a queue until a slot frees up
     // throws if the load fails, or if should_stop fires while waiting
-    bool ensure_model_ready(const std::string & name, const std::function<bool()> & should_stop = nullptr);
+    bool ensure_model_ready(std::unique_lock<std::mutex> & lk, const std::string & name, const std::function<bool()> & should_stop);
 
     // proxy an HTTP request to the model instance
-    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached = false);
+    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, std::unique_ptr<request_guard> guard, bool detached = false);
     // forward a websocket connection to the child, returns when either side closes
-    void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name);
+    void proxy_ws(const server_http_req & req, server_http_context::ws_conn & conn, const std::string & name, bool autoload);
 
     // handle message sent from server_role::notify_to_router()
     // raw input must starts with CMD_CHILD_TO_ROUTER_STATE, followed by a JSON string
@@ -542,7 +568,7 @@ struct server_models_routes {
  * and relays the responses back.
  */
 struct server_http_proxy : server_http_res {
-    std::function<void()> cleanup = nullptr;
+    std::unique_ptr<server_models::request_guard> guard;
     server_http_proxy(const std::string & method,
                       const std::string & scheme,
                       const std::string & host,
@@ -559,9 +585,6 @@ struct server_http_proxy : server_http_res {
     ~server_http_proxy() {
         if (cleanup_pipes) {
             cleanup_pipes();
-        }
-        if (cleanup) {
-            cleanup();
         }
     }
 private:

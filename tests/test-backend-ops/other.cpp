@@ -4102,6 +4102,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     }
+    // i32 rows longer than one 512-wide workgroup
+    for (int n : {600, 1500}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, n, 5, 4, 1, 1, false, false));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, n, 5, 4, 2, 1, true, true, 3));
+    }
+    // quantized rows shorter than one workgroup
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q8_0, 96, 70, 50, 1, 1, true));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q4_K, 512, 70, 50, 2, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_IQ2_XXS, 256, 70, 50, 1, 1, false));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
     for (int n : { 31, 33, 64, 128, 256 }) {
@@ -4312,6 +4321,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {128, 2, 3, 1}, {128, 2, 3, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, false, {128, 4, 3, 1})); // strided dst
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {64, 16, 1, 1}, {1, 64, 16, 1}, {1, 2, 0, 3}, {0, 0, 0, 0}, false, {32, 64, 16, 1})); // permuted src, strided dst
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {64, 16, 1, 1}, {1, 64, 16, 1}, {1, 2, 0, 3}, {0, 0, 0, 0}, false, {32, 64, 16, 1})); // permuted src, strided dst
+    for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+            test_cases.emplace_back(new test_cpy(type_src, type_dst, {70, 33, 3, 1}, {33, 70, 3, 1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true, {40, 70, 3, 1}));
+        }
+    }
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {2, 2, 524281, 1}, {-1,-1,-1,-1}, {1, 0, 2, 3}));
     // CPY - different src/dst shapes (reshaping via CPY)
     // Use permutations of {3, 5, 7, 32}. Total elements: 3*5*7*32 = 3360.
@@ -4368,6 +4382,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     }
+
+    test_cases.emplace_back(new test_cont(GGML_TYPE_BF16, {8192, 515, 1, 1}));
 
     // source strides over 16 MB (24-bit DMA descriptor limit)
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {512, 8193, 2, 1}, false, {2, 1, 0, 3}));
@@ -4859,6 +4875,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_pad_reflect_1d());
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {1, 3, 2, 2}, 0, 0));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {5, 3, 2, 2}, 4, 1, true));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3, 2, 1, 2}, 2, 2, true));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {281, 128, 1, 1}, 2, 2));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {257, 7, 1, 1}, 0, 256));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {2, 16777217, 1, 1}, 1, 1));
@@ -4888,6 +4905,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 7, 1000));
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 256, 10000));
     test_cases.emplace_back(new test_leaky_relu());
+    test_cases.emplace_back(new test_leaky_relu(GGML_TYPE_F32, {33, 2, 1, 1}, -0.25f));
 
     test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 10, 5, 4, 3 }));
     test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 127, 5, 4, 3 }));
@@ -5038,6 +5056,10 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (int r : {1, 2048}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 2560, 65536, r, 1, 1, false));
     }
+    // short rows: the qwen4exp QSA pooled-key gather reads 128 of every 256 idx cache columns
+    for (int r : {512, 8256}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 128, 33024, r, 1, 1, false, true, 128));
+    }
 
     // Qwen3.8 27B: PAD of the decode row and of a batch
     for (int n : {1, 4, 512}) {
@@ -5141,6 +5163,9 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {768*1024, 256, 1, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F16, GGML_TYPE_F16, {768, 1024, 256, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
     test_cases.emplace_back(new test_cpy(GGML_TYPE_BF16, GGML_TYPE_BF16, {768, 1024, 256, 1}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, true));
+
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8192, 515, 1, 1}));
+    test_cases.emplace_back(new test_cont(GGML_TYPE_BF16, {8192, 515, 1, 1}));
 
 
     for (int64_t n : {256, 1024}) {

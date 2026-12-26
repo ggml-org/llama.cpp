@@ -4,8 +4,8 @@ from .base import ModelBase, gguf
 from .qwen import Qwen3Model
 
 
-@ModelBase.register("AionInstructForCausalLM")
-@ModelBase.example("microsoft/Aion-1.0-Instruct-2.3B")
+@ModelBase.register("AionInstructForCausalLM", "Y2kSwaForCausalLM")
+@ModelBase.example("microsoft/Aion-1.0-Instruct-2.3B", "GeneralReasoning/Relic-Y2K-20B-Chat")
 class AionModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.AION
 
@@ -18,7 +18,7 @@ class AionModel(Qwen3Model):
         layer_types = self.hparams["layer_types"]
         if any(layer_type not in ("full_attention", "sliding_attention") for layer_type in layer_types):
             raise ValueError("Unsupported Aion attention layer type")
-        if self.rope_parameters["sliding_attention"]["rope_type"] != "default":
+        if self.rope_parameters["sliding_attention"].get("rope_type", "default") != "default":
             raise ValueError("Aion sliding attention requires unscaled RoPE")
 
         self.gguf_writer.add_sliding_window(self.hparams["sliding_window"])
