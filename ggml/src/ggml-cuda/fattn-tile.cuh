@@ -780,6 +780,7 @@ static __global__ void flash_attn_tile(
         const float * sinks_ptr,
         const int   * KV_max_ptr,
         const int   * KV_rows_ptr,
+        const int   * q_tiles_ptr,
         float       * dst_ptr,
         float2      * dst_meta_ptr,
         const float scale,
@@ -808,6 +809,7 @@ static __global__ void flash_attn_tile(
     const int    * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
     float        * GGML_CUDA_RESTRICT dst      = dst_ptr;
     float2       * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
+    GGML_UNUSED(q_tiles_ptr); // length aware kv_rows run on the mma kernel only
 
     // Skip unused kernel variants for faster compilation:
 
@@ -1165,7 +1167,7 @@ static __global__ void flash_attn_tile(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, q_tiles_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
               s01,  s02,  s03,

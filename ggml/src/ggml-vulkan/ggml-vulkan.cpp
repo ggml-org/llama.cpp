@@ -20393,6 +20393,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->src[1]->ne[1] == 0 || (op->src[5] && op->src[5]->ne[0] == 0)) {
                     return false;
                 }
+                // slices with different column counts (ggml_flash_attn_ext_rows_ragged) are not implemented
+                if (op->src[8] != nullptr) {
+                    return false;
+                }
                 for (const ggml_tensor * t : op->src) {
                     if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
                         return false;
@@ -20898,6 +20902,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             {
                 const uint32_t S_v = op->src[2]->ne[0];
                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
+                    return false;
+                }
+                // the ragged layout (op param 3) is not implemented
+                if (((const int32_t *) op->op_params)[3] != 0) {
                     return false;
                 }
                 for (int i = 0; i < 6; i++) {
