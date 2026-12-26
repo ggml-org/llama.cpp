@@ -53,6 +53,20 @@ def test_server_multiple_addresses(monkeypatch):
     assert all(results)
 
 
+def test_server_start_n_batch_1():
+    global server
+    server.n_batch = 1
+    server.n_ubatch = 1
+    server.n_slots = 1
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time",
+        "n_predict": 4,
+    })
+    assert res.status_code == 200
+    assert res.body["tokens_predicted"] == 4
+
+
 def test_server_props():
     global server
     server.start()
