@@ -406,6 +406,68 @@ describe('MCPService stateless connection', () => {
 		await handler.close();
 	});
 
+	it('connects before the server accepts the list-changed stream', async () => {
+		const handler = createMcpHandler(() => buildServer(), { legacy: 'reject' });
+		const onAccepted = vi.fn();
+		const onToolsChanged = vi.fn();
+
+		let accept = () => {};
+
+		const accepted = new Promise<void>((resolve) => (accept = resolve));
+
+		serveWith(async (request, rpcMethod) => {
+			if (rpcMethod !== 'subscriptions/listen') return handler.fetch(request);
+
+			await accepted;
+
+			const response = await handler.fetch(request);
+
+			onAccepted();
+
+			return response;
+		});
+
+		const connection = await MCPService.connect('test-server', HTTP_CONFIG, {
+			listChangedHandlers: { tools: { onChanged: onToolsChanged } }
+		});
+
+		expect(connection.tools.map((tool) => tool.name)).toEqual(['ping']);
+		expect(onAccepted).not.toHaveBeenCalled();
+
+		accept();
+		await vi.waitFor(() => expect(onAccepted).toHaveBeenCalledTimes(1));
+
+		handler.notify.toolsChanged();
+		await vi.waitFor(() => expect(onToolsChanged).toHaveBeenCalledTimes(1));
+
+		await MCPService.disconnect(connection);
+		await handler.close();
+	});
+
+	it('does not ask again for a list-changed stream the server refused', async () => {
+		MCP_RECONNECT.INITIAL_DELAY = 20;
+
+		const handler = createMcpHandler(() => buildServer(), { legacy: 'reject' });
+		const requests = serveWith(async (request, rpcMethod) =>
+			rpcMethod === 'subscriptions/listen'
+				? new Response('Server busy', { status: 503 })
+				: handler.fetch(request)
+		);
+		const connection = await MCPService.connect('test-server', HTTP_CONFIG, {
+			listChangedHandlers: { tools: { onChanged: vi.fn() } }
+		});
+
+		await new Promise((resolve) => setTimeout(resolve, 100));
+
+		const listens = requests.filter((request) => request.rpcMethod === 'subscriptions/listen');
+
+		expect(listens).toHaveLength(1);
+		expect(connection.tools).toHaveLength(1);
+
+		await MCPService.disconnect(connection);
+		await handler.close();
+	});
+
 	it('lists from the server again when the server allows a cached answer', async () => {
 		const handler = createMcpHandler(
 			() => buildServer({ cacheHints: { 'tools/list': { ttlMs: 60_000 } } }),
