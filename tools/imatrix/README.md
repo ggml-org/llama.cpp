@@ -84,6 +84,11 @@ Recent versions of `llama-imatrix` store data in GGUF format by default. For the
 ```
 
 ```bash
+# calibrate a chat/reasoning model with special control tokens and output.weight included
+./llama-imatrix -m ggml-model-f16.gguf -f chat-and-prose-calib.txt --parse-special --process-output -ngl 99
+```
+
+```bash
 # analyze imatrix file and display summary statistics instead of running inference
 ./llama-imatrix -m ggml-model-f16.gguf --in-file imatrix.gguf --show-statistics
 ```
@@ -97,6 +102,12 @@ Recent versions of `llama-imatrix` store data in GGUF format by default. For the
 # add probes to an existing imatrix
 ./llama-imatrix -m ggml-model-f16.gguf -f calibration-data.txt --in-file imatrix.gguf --dkl-probe -o imatrix-probed.gguf -ngl 99
 ```
+
+## Calibration notes
+
+* **Chat and reasoning models (`--parse-special`)**: If the quantized model will be served with `--jinja` or a chat template that emits special control tokens (for example `<|im_start|>`, `<|channel|>`, `<|end|>`, or thinking delimiters), calibrating only on plain prose such as `wiki.train.raw` leaves those control-token activations unmeasured. Mix native chat-formatted examples into the calibration file and pass `--parse-special` so special tokens are tokenized as control IDs rather than literal text.
+* **Sub-4-bit `output.weight` (`--process-output`)**: `--process-output` defaults to `false` because `output.weight` is usually kept at `Q6_K` or `Q8_0`. When quantizing `output.weight` to aggressive sub-4-bit types (for example `IQ3_S` or `Q3_K` via `--output-tensor-type`) or running sensitivity probes on it, pass `--process-output` so `output.weight` is covered in the imatrix.
+* **Sparse MoE models (`--show-statistics`)**: On high-expert-count MoE models, a short or single-domain calibration file can leave rarely routed experts with very few activation samples. Inspect the resulting file with `--show-statistics`, or merge multiple calibration runs via `--in-file`, to check coverage before quantizing.
 
 ## Statistics
 Please note that if a value lacks statistical interpretability, **nan** will be shown instead.
