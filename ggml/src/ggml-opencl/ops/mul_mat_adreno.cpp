@@ -3833,6 +3833,26 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32 = clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32", &err), err));
         CL_CHECK((backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_mc3 = clCreateKernel(prog, "kernel_gemv_noshuffle_q6_K_f32_mc3", &err), err));
         CL_CHECK(clReleaseProgram(prog));
+
+        // The base GEMV again, reading the bin (32b-transposed) q6_K plane (-DQ6K_BIN) and
+        // a transposed copy of its scales, made in set_tensor. Not fatal: without it the bin
+        // layout keeps the one-row GEMV. GGML_OPENCL_Q6_K_BIN_GEMV2=0 skips it.
+        backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin = nullptr;
+        static const bool bin_gemv2_off = [] {
+            const char * e = getenv("GGML_OPENCL_Q6_K_BIN_GEMV2");
+            return e && e[0] == '0';
+        }();
+        if (!bin_gemv2_off) {
+            cl_program prog_bin = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                            CL_gemv_compile_opts + " -DQ6K_BIN", false);
+            if (prog_bin) {
+                cl_kernel kb = clCreateKernel(prog_bin, "kernel_gemv_noshuffle_q6_K_f32", &err);
+                if (err == CL_SUCCESS) {
+                    backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin = kb;
+                }
+                CL_CHECK(clReleaseProgram(prog_bin));
+            }
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -9730,6 +9750,57 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
         img_desc.image_width = (size_t)K * N / 4;
         img_desc.buffer      = b_sub_buf;
         CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
+
+        // Two rows per lane over the bin plane, K split across workgroups as in the noshuffle decode GEMV.
+        if (extra0_q6_K->s_t != nullptr) {
+            static const bool splitk_off = [] {
+                const char * e = getenv("GGML_OPENCL_Q6K_GEMV_SPLITK");
+                return e && e[0] == '0';
+            }();
+            const size_t gws_x  = (size_t)CEIL_DIV(M / 2, 64) * 64;
+            const int    ksplit = !splitk_off && backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32 != nullptr
+                ? ggml_cl_gemv_ksplit(backend_ctx, (int)(gws_x / 64), 4, MAX(1, MIN(8, K / 128)), "GGML_OPENCL_Q6K_GEMV_KSPLIT")
+                : 1;
+
+            cl_mem   out        = extrad->data_device;
+            cl_ulong out_offset = offsetd;
+            if (ksplit > 1) {
+                backend_ctx->prealloc_splitk_partial.allocate(context, (size_t)ksplit * M * sizeof(float));
+                out        = backend_ctx->prealloc_splitk_partial.buffer;
+                out_offset = 0;
+            }
+
+            cl_kernel kb = backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_K_f32_bin;
+            CL_CHECK(clSetKernelArg(kb, 0, sizeof(cl_mem),   &extra0_q6_K->ql_img));
+            CL_CHECK(clSetKernelArg(kb, 1, sizeof(cl_mem),   &extra0_q6_K->qh_img));
+            CL_CHECK(clSetKernelArg(kb, 2, sizeof(cl_mem),   &extra0_q6_K->s_t));
+            CL_CHECK(clSetKernelArg(kb, 3, sizeof(cl_mem),   &extra0_q6_K->d));
+            CL_CHECK(clSetKernelArg(kb, 4, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(kb, 5, sizeof(cl_mem),   &out));
+            CL_CHECK(clSetKernelArg(kb, 6, sizeof(cl_ulong), &out_offset));
+            CL_CHECK(clSetKernelArg(kb, 7, sizeof(cl_int),   &ne00));
+            CL_CHECK(clSetKernelArg(kb, 8, sizeof(cl_int),   &ne01));
+
+            size_t lb[3] = { 64, 4, 1 };
+            size_t gb[3] = { gws_x, (size_t)(4 * ksplit), 1 };
+            backend_ctx->enqueue_ndrange_kernel(kb, 3, gb, lb, dst);
+
+            if (ksplit > 1) {
+                cl_kernel kr = backend_ctx->mul_mat.kernel_gemv_splitk_reduce_f32;
+                CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &out));
+                CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &extrad->data_device));
+                CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &offsetd));
+                CL_CHECK(clSetKernelArg(kr, 3, sizeof(cl_int),   &ne01));
+                CL_CHECK(clSetKernelArg(kr, 4, sizeof(cl_int),   &ksplit));
+                size_t lr[3] = { 64, 1, 1 };
+                size_t gr[3] = { (size_t)CEIL_DIV(M, 64) * 64, 1, 1 };
+                backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
+            }
+
+            CL_CHECK(clReleaseMemObject(b_img));
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            return;
+        }
 
         kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q6_k_f32_32b_trans;
         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0_q6_K->ql_img));
