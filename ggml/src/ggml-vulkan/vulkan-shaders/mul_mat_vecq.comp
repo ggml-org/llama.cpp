@@ -8,6 +8,17 @@
 #define KVALUES_IQ4NL_I8
 #define B_TYPE block_q8_1_x4
 
+// Fixed row loops avoid register spills for the types with a shared memory LUT, but are slower for the others on Xe-HPG.
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ4_XS) || defined(DATA_A_MXFP4)
+#define MMVQ_FIXED_ROWS 1
+#define ROW_COUNT NUM_ROWS
+#define ROW_STEP(n) ((n) + 1 < num_rows ? p.ncols : 0)
+#else
+#define MMVQ_FIXED_ROWS 0
+#define ROW_COUNT num_rows
+#define ROW_STEP(n) p.ncols
+#endif
+
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -44,9 +55,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     // Load and unpack the weight block once per row, then reuse it for all columns.
     a_tile a_tiles[NUM_ROWS];
     uint ibi = first_row*p.ncols;
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+    [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
         const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
-        ibi += p.ncols;
+        ibi += ROW_STEP(n);
         a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
     }
 #endif
@@ -86,14 +97,14 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #endif
 
 #if MMVQ_USE_HOIST
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
             temp[j][n] += dot_a_tile(a_tiles[n]);
         }
 #else
         uint ibi = first_row*p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
             const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
-            ibi += p.ncols;
+            ibi += ROW_STEP(n);
             temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
         }
 #endif
@@ -110,7 +121,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        [[unroll]] for (uint n = 0; n < ROW_COUNT; ++n) {
             temp[j][n] = FLOAT_TYPE(0.0f);
         }
     }
@@ -163,7 +174,7 @@ void main() {
         if (first_row >= p.stride_d) {
             return;
         }
-#if MMVQ_USE_HOIST
+#if MMVQ_USE_HOIST && !MMVQ_FIXED_ROWS
         // Pass the known tail size to allow unrolling.
         if (NUM_ROWS == 2u) {
             compute_outputs(first_row, 1u);

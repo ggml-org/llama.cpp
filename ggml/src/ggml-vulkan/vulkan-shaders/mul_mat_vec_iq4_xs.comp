@@ -11,18 +11,18 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 // dedicated iq4_xs mat-vec, mirrors mul_mat_vec_iq3_s.comp
 // one packed32 word per l, so the 6-bit subblock scale is hoisted to a single fma after register accumulation
 
-void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const uint col0) {
     const uint y_idx = i * QUANT_K + 32 * ib32;
 
     uint ibi = a_offset + first_row * num_blocks_per_row + i;
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
         const float d = float(data_a[ibi].d);
         const uint sl = (data_a[ibi].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
         const uint sh = (data_a[ibi].scales_h >> (2 * ib32)) & 3;
         const float dscale = d * float(int(sl | (sh << 4)) - 32);
 
         FLOAT_TYPE sum[NUM_COLS];
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
             sum[j] = FLOAT_TYPE(0);
         }
 
@@ -31,7 +31,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
             const u8vec4 q0 = unpack8(w & 0x0F0F0F0F);
             const u8vec4 q1 = unpack8((w >> 4) & 0x0F0F0F0F);
 
-            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
                 const vec4 b0 = load_b_vec4((j*p.batch_stride_b + b_offset + y_idx) / 4 + l);
                 const vec4 b1 = load_b_vec4((j*p.batch_stride_b + b_offset + y_idx) / 4 + 4 + l);
 
@@ -47,11 +47,11 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
             }
         }
 
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
             temp[j][n] = fma(dscale, sum[j], temp[j][n]);
         }
 
-        ibi += num_blocks_per_row;
+        ibi += n + 1 < num_rows ? num_blocks_per_row : 0;
     }
 }
 
@@ -74,8 +74,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         }
     }
 
-    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
-        calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    [[unroll]] for (uint c = 0; c < NUM_COLS; c += COL_CHUNK)
+        [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg)
+            calc_superblock(a_offset, b_offset, itid, i, num_blocks_per_row, first_row, num_rows, c);
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
