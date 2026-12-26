@@ -962,8 +962,23 @@ mtmd_image_size mtmd_image_preprocessor_qwen3vl::smart_resize(int width, int hei
 
 bool mtmd_image_preprocessor_qwen3vl::get_video_frame_size(int n_frames, int width, int height, mtmd_image_size & out) const {
     // Qwen3VLVideoProcessor (and Lfm3VlVideoProcessor) size: shortest_edge 4096, longest_edge 25165824, temporal_patch_size 2
-    out = smart_resize(width, height, hparams.patch_size * hparams.n_merge, 4096, 25165824, n_frames, 2);
+    const int     factor      = hparams.patch_size * hparams.n_merge;
+    const int64_t min_pixels  = 4096;
+    if (hparams.video_max_frame_tokens <= 0) {
+        out = smart_resize(width, height, factor, min_pixels, 25165824, n_frames, 2);
+        return true;
+    }
+    // cap_pixels_per_frame of Qwen3VLVideoProcessor: an even frame count shares max_frames * frame_cap pixels, each frame at most frame_cap
+    const int     n          = n_frames + n_frames % 2;
+    const int64_t frame_cap  = (int64_t) hparams.video_max_frame_tokens * factor * factor;
+    const int64_t longest    = hparams.video_max_frames > 0 ? frame_cap * hparams.video_max_frames : 25165824;
+    const int64_t per_frame  = std::max(std::min(frame_cap, longest / n), (int64_t) (min_pixels * 1.05));
+    out = smart_resize(width, height, factor, min_pixels, per_frame * n, n, 2);
     return true;
+}
+
+int mtmd_image_preprocessor_qwen3vl::get_video_max_frames() const {
+    return hparams.video_max_frames;
 }
 
 mtmd_image_preproc_out mtmd_image_preprocessor_qwen3vl::preprocess_video_frame(const mtmd_image_u8 & img) const {

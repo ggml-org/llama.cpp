@@ -10,6 +10,9 @@
 // The environment does not set the NPU compiler type. Set by ggml_openvino_npu_build_compile_config().
 static bool npu_compiler_type_is_default = false;
 
+// NPUW_LLM_GENERATE_HINT=BEST_PERF in GGML_OPENVINO_NPU_CONFIG. Set by ggml_openvino_npu_build_compile_config().
+static bool npu_decode_best_perf = false;
+
 ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     ov::AnyMap compile_config = {
         {"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"   },
@@ -56,6 +59,18 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     // Comma-separated KEY=VALUE pairs appended last, so they override anything above.
     // Escape hatch for bisecting plugin options without a rebuild.
     ggml_openvino_apply_config_overrides(compile_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG"), "NPU");
+    // A property of the NPUW LLM pipeline, which the backend does not use: ggml_openvino_npu_decode_config() sets
+    // the decode graph properties that it selects there.
+    const auto hint = compile_config.find("NPUW_LLM_GENERATE_HINT");
+    npu_decode_best_perf = hint != compile_config.end() && hint->second.as<std::string>() == "BEST_PERF";
+    if (hint != compile_config.end()) {
+        if (!npu_decode_best_perf) {
+            GGML_LOG_WARN(
+                "ggml-openvino: GGML_OPENVINO_NPU_CONFIG: NPUW_LLM_GENERATE_HINT=%s is ignored, use BEST_PERF\n",
+                hint->second.as<std::string>().c_str());
+        }
+        compile_config.erase(hint);
+    }
     npu_compiler_type_is_default = compile_config.find("NPU_COMPILER_TYPE") == compile_config.end();
     if (npu_compiler_type_is_default) {
         compile_config["NPU_COMPILER_TYPE"] = "DRIVER";
@@ -86,9 +101,9 @@ ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base) {
     // address on a 32 GB system and the load hangs. A cache hit needs the same experts as an earlier token, which is
     // rare with 256 experts, so the pool is off by default.
     moe_config.insert({"NPUW_MOE_POOL_SIZE", "0"});
-    // Prefill runs the routed experts in chunks of tokens. By default NPUW compiles 8 chunk sizes (16 to 512); a
-    // 128-token chunk gives each of 256 experts about 4 tokens, so one small size is enough.
-    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", "16"});
+    // Prefill runs the routed experts in chunks of tokens. By default NPUW compiles 8 chunk sizes (16 to 512); one size
+    // uses less memory.
+    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", std::to_string(ggml_openvino_npu_moe_token_chunk())});
     // tags are appended to the ones that are set
     auto append_tag = [&](const char * key, const std::string & tag) {
         auto it = moe_config.find(key);
@@ -139,6 +154,10 @@ ov::AnyMap ggml_openvino_npu_decode_config(const ov::AnyMap & base, const std::s
     if (device == "NPU" && ggml_openvino_npu_decode_unfold_enabled() &&
         decode_config.find("NPUW_UNFOLD_IREQS") == decode_config.end()) {
         decode_config["NPUW_UNFOLD_IREQS"] = "YES";
+    }
+    // the generate config of the NPUW LLM pipeline for BEST_PERF: the decode graph is one NPUW subgraph
+    if (device == "NPU" && npu_decode_best_perf) {
+        decode_config.insert({"NPUW_ONLINE_PIPELINE", "NONE"});
     }
     return decode_config;
 }

@@ -253,6 +253,16 @@ struct vk_op_sleep_push_constants {
     uint32_t ticks;
 };
 
+struct vk_op_mul_mat_small_k_push_constants {
+    uint32_t M, K, ne11, ne12, ne13;
+    uint32_t nb00, nb01, nb02, nb03;
+    uint32_t nb10, nb11, nb12, nb13;
+    uint32_t a_offset, b_offset, d_offset;
+    uint32_t M_mp, ne11_mp, ne12_mp, r2_mp, r3_mp;
+    uint32_t M_L, ne11_L, ne12_L, r2_L, r3_L;
+    uint32_t total;
+};
+
 struct vk_op_fwht_push_constants {
     uint32_t n_rows;
     uint32_t src_offset;
@@ -538,6 +548,15 @@ inline void init_pushconst_fastdiv(vk_mat_mat_push_constants &p, uint32_t blocks
     init_fastdiv_values(blocks_n, p.blocks_n_mp, blocks_n_L);
     p.div_Ls0 = pack_fastdiv_L(k_units_L, blocks_m_L, blocks_n_L);
     init_pushconst_fastdiv(p);
+}
+
+// r2 and r3 are the broadcast factors ne12/ne02 and ne13/ne03
+inline void init_pushconst_fastdiv(vk_op_mul_mat_small_k_push_constants &p, uint32_t r2, uint32_t r3) {
+    init_fastdiv_values(p.M,    p.M_mp,    p.M_L);
+    init_fastdiv_values(p.ne11, p.ne11_mp, p.ne11_L);
+    init_fastdiv_values(p.ne12, p.ne12_mp, p.ne12_L);
+    init_fastdiv_values(r2,     p.r2_mp,   p.r2_L);
+    init_fastdiv_values(r3,     p.r3_mp,   p.r3_L);
 }
 
 template <> inline void init_pushconst_fastdiv(vk_mat_mat_stream_k_fixup_push_constants &p) {

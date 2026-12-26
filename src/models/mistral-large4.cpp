@@ -171,7 +171,8 @@ llama_memory_i * llama_model_mistral_large4::create_memory(const llama_memory_pa
             hparams.swa_type,
             nullptr,
             filter_lid,
-            reuse);
+            reuse,
+            cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
 llama_rope_params llama_model_mistral_large4::get_rope_params_indexer(const llama_cparams & cparams, int il) const {
