@@ -14,7 +14,7 @@
 #include "ops.h"
 #include "ggml.h"
 #include "common.h"
-#include "tiled/tiled.h"
+#include "tiled.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1372,11 +1372,13 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+#ifdef GGML_USE_CPU_TILED
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
+#endif
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1405,6 +1407,11 @@ void ggml_compute_forward_mul_mat(
     GGML_ASSERT(nb0 <= nb1);
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
+
+    if (ne00 % ggml_blck_size(src0->type) != 0) {
+        GGML_ABORT("MUL_MAT: src0 row length %lld is not a multiple of the block size of %s\n",
+                   (long long) ne00, ggml_type_name(src0->type));
+    }
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
@@ -1764,6 +1771,11 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
+    if (ne00 % ggml_blck_size(src0->type) != 0) {
+        GGML_ABORT("MUL_MAT_ID: src0 row length %lld is not a multiple of the block size of %s\n",
+                   (long long) ne00, ggml_type_name(src0->type));
+    }
+
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
@@ -1783,9 +1795,11 @@ static void ggml_compute_forward_mul_mat_id(
     char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
 
+#ifdef GGML_USE_CPU_TILED
     // Tiled matmul (see tiled.h); per-thread work buffers, 0 bytes when disabled. The
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
+#endif
 
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
@@ -1867,10 +1881,12 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
+#ifdef GGML_USE_CPU_TILED
         // tiled takes over if profitable for this expert (see tiled.h)
         if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
+#endif
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
@@ -3087,9 +3103,11 @@ struct ggml_cplan ggml_graph_plan(
                         if (node->src[1]->type != vec_dot_type) {
                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
                         }
+#ifdef GGML_USE_CPU_TILED
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+#endif
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -3109,9 +3127,11 @@ struct ggml_cplan ggml_graph_plan(
                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
                         // atomic_current_chunk
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+#ifdef GGML_USE_CPU_TILED
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+#endif
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
@@ -3260,7 +3280,6 @@ struct ggml_cplan ggml_graph_plan(
 
     return cplan;
 }
-
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.

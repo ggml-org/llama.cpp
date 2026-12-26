@@ -41,10 +41,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/amx/amx.h
         ggml-cpu/amx/mmq.cpp
         ggml-cpu/amx/mmq.h
-        ggml-cpu/tiled/tiled.cpp
-        ggml-cpu/tiled/tiled.h
-        ggml-cpu/tiled/tiled-kernel.cpp
-        ggml-cpu/tiled/tiled-kernel.h
+        ggml-cpu/tiled.cpp
+        ggml-cpu/tiled.h
         ggml-cpu/ggml-cpu-impl.h
         ggml-cpu/common.h
         ggml-cpu/binary-ops.h
@@ -283,6 +281,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         list(APPEND GGML_CPU_SOURCES
             ggml-cpu/arch/x86/quants.c
             ggml-cpu/arch/x86/repack.cpp
+            ggml-cpu/arch/x86/tiled.cpp
             )
 
         if (MSVC)
@@ -628,6 +627,10 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
 
     if (GGML_CPU_REPACK)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_REPACK)
+    endif()
+
+    if (GGML_CPU_TILED)
+        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_TILED)
     endif()
 
     if (GGML_CPU_KLEIDIAI)
