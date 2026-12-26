@@ -1094,7 +1094,19 @@ By default, it is read-only. To make POST request to change global properties, y
   },
   "media_marker": "<__media_YoNhud46VdDqbuFmKYEO9PY7A4ARzRfg__>",
   "build_info": "b(build number)-(build commit hash)",
-  "is_sleeping": false
+  "is_sleeping": false,
+  "slot_save_path": "",
+  "prompt_cache": {
+    "ram_mib": 8192,
+    "ram_explicit": false,
+    "disk_path": "",
+    "disk_max_size_mib": -1,
+    "disk_min_tokens": 1024
+  },
+  "slot_prompt_similarity": 0.1,
+  "kv_unified": false,
+  "kv_unified_per_slot": 0,
+  "cache_idle_slots": true
 }
 ```
 
@@ -1106,6 +1118,12 @@ By default, it is read-only. To make POST request to change global properties, y
 - `chat_template_caps` - capabilities of the chat template (see `common/jinja/caps.h` for more info), `reasoning_effort_levels` lists the `reasoning_effort` values the template renders distinctly, from lowest to highest, and `reasoning_effort_rejected` the ones it raises on, which are answered with a 400
 - `modalities` - the list of supported modalities
 - `is_sleeping` - sleeping status, see [Sleeping on idle](#sleeping-on-idle)
+- `slot_save_path` - the configured `--slot-save-path` directory (empty when slot save/restore is disabled); lets external supervisors verify their snapshot directory matches the server
+- `prompt_cache` - effective prompt-cache configuration: `ram_mib` (effective RAM cache size in MiB; `0` disabled, `-1` unlimited), `ram_explicit` (whether `--cache-ram` was explicitly set), `disk_path` (`--cache-disk` directory, empty when disabled), `disk_max_size_mib` (`--cache-disk-max-size`, `-1` unlimited), and `disk_min_tokens` (`--cache-disk-min-tokens`)
+- `slot_prompt_similarity` - the configured `--slot-prompt-similarity` value
+- `kv_unified` - whether unified KV mode is active
+- `kv_unified_per_slot` - per-slot context cap from `--kv-unified-per-slot` (`0` = unset)
+- `cache_idle_slots` - whether idle slots are cached/cleared when a new task starts
 
 ### POST `/props`: Change server global properties.
 

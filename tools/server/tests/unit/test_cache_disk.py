@@ -71,6 +71,11 @@ def create_server():
 
 def test_cache_disk_restart():
     server.start()
+    props = server.make_request("GET", "/props")
+    assert props.status_code == 200
+    assert props.body["prompt_cache"]["disk_path"] == cache_dir
+    assert props.body["prompt_cache"]["ram_mib"] == 8192
+    assert props.body["prompt_cache"]["disk_min_tokens"] == 0
     process_prompt(PROMPT_A)
     assert len(cache_files()) == 0
 

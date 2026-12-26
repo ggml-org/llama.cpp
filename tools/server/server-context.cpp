@@ -5733,6 +5733,17 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+
+        /* slot_save_path          */ impl->params_base.slot_save_path,
+        /* cache_ram_mib           */ impl->params_base.cache_ram_mib,
+        /* cache_ram_explicit      */ impl->params_base.cache_ram_explicit,
+        /* cache_disk_path         */ impl->params_base.cache_disk_path,
+        /* cache_disk_max_size_mib */ impl->params_base.cache_disk_max_size_mib,
+        /* cache_disk_min_tokens   */ impl->params_base.cache_disk_min_tokens,
+        /* slot_prompt_similarity  */ impl->params_base.slot_prompt_similarity,
+        /* kv_unified              */ impl->params_base.kv_unified,
+        /* kv_unified_per_slot     */ impl->params_base.kv_unified_per_slot,
+        /* cache_idle_slots        */ impl->params_base.cache_idle_slots,
     };
 }
 
@@ -6181,6 +6192,18 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "build_info",                  meta.build_info },
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
+        { "slot_save_path",              meta.slot_save_path },
+        { "prompt_cache",                json {
+            {"ram_mib",              meta.cache_ram_mib},
+            {"ram_explicit",         meta.cache_ram_explicit},
+            {"disk_path",            meta.cache_disk_path},
+            {"disk_max_size_mib",    meta.cache_disk_max_size_mib},
+            {"disk_min_tokens",      meta.cache_disk_min_tokens},
+        } },
+        { "slot_prompt_similarity",      meta.slot_prompt_similarity },
+        { "kv_unified",                  meta.kv_unified },
+        { "kv_unified_per_slot",         meta.kv_unified_per_slot },
+        { "cache_idle_slots",            meta.cache_idle_slots },
     };
 
     if (!params.server_connect_code.empty()) {
