@@ -16,6 +16,8 @@ class TensorNameMap:
         MODEL_TENSOR.LOOP_INPUT_MIX: ("model.loop_seam.input_mix", "loop_seam.input_mix"),
         MODEL_TENSOR.STATE_UPDATE: ("model.state_update.proj", "state_update.proj"),
         MODEL_TENSOR.STATE_ALPHA: ("model.state_update.base_alpha_raw", "state_update.base_alpha_raw"),
+        MODEL_TENSOR.LOOP_GATE_0: ("loop_region_gate_1_0",),
+        MODEL_TENSOR.LOOP_GATE_1: ("loop_region_gate_1_1",),
         MODEL_TENSOR.HC_HEAD_READ: ("wide_residual_readout.read_logit",),
 
         # Token embeddings

@@ -125,6 +125,8 @@ struct ggml_webgpu_binary_shader_decisions {
 struct ggml_webgpu_glu_shader_decisions {
     uint32_t wg_size     = 0;
     bool     src_overlap = false;
+    bool     inplace     = false;
+    bool     overlap     = false;
 };
 
 struct ggml_webgpu_processed_shader {
@@ -1205,9 +1207,12 @@ struct ggml_webgpu_glu_pipeline_key {
     ggml_type   type;
     bool        split;
     bool        src_overlap;
+    bool        inplace;
+    bool        overlap;
 
     bool operator==(const ggml_webgpu_glu_pipeline_key & other) const {
-        return glu_op == other.glu_op && type == other.type && split == other.split && src_overlap == other.src_overlap;
+        return glu_op == other.glu_op && type == other.type && split == other.split &&
+               src_overlap == other.src_overlap && inplace == other.inplace && overlap == other.overlap;
     }
 };
 
@@ -1218,6 +1223,8 @@ struct ggml_webgpu_glu_pipeline_key_hash {
         ggml_webgpu_hash_combine(seed, key.type);
         ggml_webgpu_hash_combine(seed, key.split);
         ggml_webgpu_hash_combine(seed, key.src_overlap);
+        ggml_webgpu_hash_combine(seed, key.inplace);
+        ggml_webgpu_hash_combine(seed, key.overlap);
         return seed;
     }
 };
@@ -3617,6 +3624,10 @@ class ggml_webgpu_shader_lib {
         key.type                         = context.dst->type;
         key.split                        = (context.src1 != nullptr);
         key.src_overlap                  = src_overlap;
+        // The graph allocator may reuse a split GLU input buffer for dst (ggml_op_can_inplace).
+        key.inplace = key.split && !key.src_overlap && ggml_webgpu_tensor_equal(context.src0, context.dst);
+        key.overlap =
+            key.split && !key.src_overlap && !key.inplace && ggml_webgpu_tensor_equal(context.src1, context.dst);
 
         auto it = glu_pipelines.find(key);
         if (it != glu_pipelines.end()) {
@@ -3676,6 +3687,13 @@ class ggml_webgpu_shader_lib {
             variant += "_src_overlap";
         } else if (key.split) {
             variant += "_split";
+            if (key.inplace) {
+                defines.push_back("INPLACE");
+                variant += "_inplace";
+            } else if (key.overlap) {
+                defines.push_back("OVERLAP");
+                variant += "_overlap";
+            }
         } else {
             defines.push_back("NO_SPLIT");
         }
@@ -3686,6 +3704,8 @@ class ggml_webgpu_shader_lib {
         auto decisions           = std::make_shared<ggml_webgpu_glu_shader_decisions>();
         decisions->wg_size       = context.max_wg_size;
         decisions->src_overlap   = key.src_overlap;
+        decisions->inplace       = key.inplace;
+        decisions->overlap       = key.overlap;
         webgpu_pipeline pipeline = ggml_webgpu_create_pipeline(device, processed, variant);
         pipeline.context         = decisions;
         glu_pipelines[key]       = pipeline;

@@ -456,7 +456,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
     if (stable_reject) { *stable_reject = false; }
     if (kernel == NULL) { return false; }
     if (src && opts &&
-        cl_program_cache_wg_reject_load(backend_ctx->program_cache, src, *opts, name, required_wg)) {
+        cl_program_cache_wg_reject_load(backend_ctx->get_program_cache(), src, *opts, name, required_wg)) {
         if (stable_reject) { *stable_reject = true; }
         return false;
     }
@@ -465,7 +465,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
         GGML_LOG_INFO("ggml_opencl: %s DK=%d DV=%d requires WG %zu > device max %zu; skipping registration (will fall back)\n",
                       name, dk, dv, required_wg, dev_max);
         if (src && opts) {
-            cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, *opts, name, required_wg);
+            cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, *opts, name, required_wg);
         }
         if (stable_reject) { *stable_reject = true; }
         return false;
@@ -483,7 +483,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
         GGML_LOG_INFO("ggml_opencl: %s DK=%d DV=%d per-kernel max %zu < required %zu; skipping registration (will fall back)\n",
                       name, dk, dv, kwg, required_wg);
         if (src && opts) {
-            cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, *opts, name, required_wg);
+            cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, *opts, name, required_wg);
         }
         if (stable_reject) { *stable_reject = true; }
         return false;
@@ -495,7 +495,7 @@ static bool ggml_opencl_fa_kernel_fits_wg(
 // A previous run that registered none of them left a marker; skip the build.
 static cl_program ggml_opencl_fa_build_optional(ggml_backend_opencl_context * backend_ctx,
                                                 const char * src, const std::string & opts, const char * tag) {
-    if (cl_program_cache_wg_reject_load(backend_ctx->program_cache, src, opts, "", 0)) {
+    if (cl_program_cache_wg_reject_load(backend_ctx->get_program_cache(), src, opts, "", 0)) {
         static const bool debug = [] {
             const char * e = std::getenv("GGML_OPENCL_KERNEL_CACHE_DEBUG");
             return e && *e;
@@ -531,7 +531,7 @@ static void ggml_opencl_fa_cache_unused_program(ggml_backend_opencl_context * ba
                                                 const char * src, const std::string & opts,
                                                 bool any_kept, bool any_stable_reject) {
     if (!any_kept && any_stable_reject) {
-        cl_program_cache_wg_reject_save(backend_ctx->program_cache, src, opts, "", 0);
+        cl_program_cache_wg_reject_save(backend_ctx->get_program_cache(), src, opts, "", 0);
     }
 }
 
@@ -1009,6 +1009,10 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
     if (fa_decode_only) {
         opts += " -D FA_DECODE_ONLY -D FA_DECODE_MINIMAL";
     }
+    // split variant only builds the prefill kernel
+    if (variant == FA_VARIANT_F32_F16_SPLIT) {
+        opts += " -D FA_PREFILL_ONLY";
+    }
 
     // c8 cluster width (GGML_OPENCL_FA_CL_C overrides): value = GQA4 cluster
     // width (kernel default 8); the g8 programs use 2x the value (default 16).
@@ -1042,7 +1046,7 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         case FA_VARIANT_Q4_0_SPLIT:      tag = "fa q4_0 split";      break;
         default: break;
     }
-    const std::string opts_main = opts + opts_cl_c_gqa4;
+    const std::string opts_main = (variant == FA_VARIANT_F32_F16_SPLIT) ? opts : (opts + opts_cl_c_gqa4);
     cl_program prog = build_program_from_source_cached_ex(backend_ctx, src.c_str(), opts_main,
         /*fatal=*/false, tag, backend_ctx->queue);
     if (!prog) {

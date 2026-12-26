@@ -3,11 +3,11 @@
 #include "common.cuh"
 
 static __device__ __forceinline__ void ggml_cuda_prefetch_l2(const void * p) {
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
     asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
 #else
     GGML_UNUSED(p);
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 }
 
 // The compiler is always able to unroll loops if they contain continue expressions.

@@ -824,6 +824,21 @@ This endpoint also supports multimodal embeddings. See the documentation for the
   >2: P-Norm
 ```
 
+`pool_groups`: Return one pooled embedding per group of ranges, instead of one per input. Each group is a list of `[start, end)` ranges. The ranges of a group can be disjoint, and can overlap other groups. Requires `--pooling mean`, `cls` or `last`, and exactly one text input. After the ranges are cut at every bound, a request can have at most 64 pieces. With `cls` or `last` pooling, the output of a group is its first or last token.
+
+`pool_unit`: Unit of the `pool_groups` ranges, `token` (default) or `byte`. With `token`, the positions are the ones returned by `/tokenize` with `add_special: true`. With `byte`, the positions are byte offsets in `content` (a string), and a range covers every token that it overlaps. If the tokenizer changes the text (for example, WordPiece removes accents), `byte` returns an error and `token` must be used.
+
+Example:
+
+```json
+{
+  "content": "Paris is the capital of France.",
+  "pool_groups": [[[1, 2]], [[4, 5], [6, 7]], [[1, 7]]]
+}
+```
+
+The response has the same shape as without `pool_groups`, with one row in `embedding` per group.
+
 ### POST `/reranking`: Rerank documents according to a given query
 
 > [!IMPORTANT]
@@ -2038,7 +2053,7 @@ Image input needs a model that supports it (for example: openjev, clef, cloudfla
 
 Images can be given in two ways, and both can be used in the same request:
 
-- The `files` field, or its aliases `images` and `audio`.
+- The `files` field, or its aliases `images`, `audio` and `videos` (`videos` only for vllm-d3).
 - A `state` made of chat messages, either an array of messages or an object with a `messages` array. An `image_url` part in the `content` of a message is taken as an image, in the same format as chat completions. Only data URLs are accepted. For lfm2-d1-omni, an `input_audio` part is taken as an audio clip, as base64 data.
 
 All the images are placed before the state in the prompt, the ones from `files`, `images` and `audio` first. The image parts are removed from the state.
@@ -2046,6 +2061,8 @@ All the images are placed before the state in the prompt, the ones from `files`,
 For lfm3-d1 and lfm3-d1-omni, the media are prepared as the reference does: an image above 1638400 pixels is first downscaled to it (with a multimodal projector converted with `image_input_max_pixels`), audio at another sample rate is resampled with a windowed sinc, and the frames of a video keep their stored size, without the pixel aspect ratio.
 
 For clef and cloudflare-clef-omni, the files are grouped by kind, as the models were trained: images, then audio clips, then videos. A video is rejected by cloudflare-clef-omni.
+
+vllm-d3 also reads videos (data URLs `data:video/...;base64,...`, in `videos`, `files` or as `video_url` parts of chat messages), placed after its images, as the reference does: 2 frames per second, at least 4 and at most 32 frames spread over the whole video, each frame kept at its stored size before it is resized to at most 200704 pixels. Video input needs a build with `MTMD_VIDEO` and `ffmpeg` in `PATH`. The frames of a video take many tokens (about 196 for every two frames at the largest size), they must fit in `--ubatch-size` with the rest of the prompt.
 
 *Response:*
 

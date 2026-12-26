@@ -7,6 +7,10 @@ ggml_add_backend_library(${TARGET_NAME}
                          ggml-opencl.cpp
                          cl-common.h
                          cl-common.cpp
+                         Conv3D_GMEM.cpp
+                         Conv3D_GMEM.h
+                         cl-recordable-queue.h
+                         opencl_profiling_info.h
                          ops.h
                          repack.cpp
                          unpack.cpp
@@ -65,6 +69,8 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/im2col.cpp
                          ops/im2col_3d.cpp
                          ops/col2im_1d.cpp
+                         ops/pool_1d.cpp
+                         ops/pool_2d.cpp
                          ops/argmax.cpp
                          ops/lightning_indexer.cpp
                          ops/top_k.cpp
@@ -80,6 +86,14 @@ ggml_add_backend_library(${TARGET_NAME}
                          ../../include/ggml-opencl.h)
 target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
 target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_INCLUDE_DIRS})
+
+if (NOT WIN32 AND OpenCL_LIBRARY MATCHES "\\.a$")
+    target_compile_definitions(${TARGET_NAME} PRIVATE GGML_OPENCL_STATIC)
+endif()
+
+if (GGML_OPENCL_TARGET_VERSION GREATER_EQUAL 210 OR GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
+    target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
+endif ()
 
 if (GGML_OPENCL_PROFILING)
     message(STATUS "OpenCL profiling enabled (increases CPU overhead)")
@@ -106,7 +120,6 @@ endif ()
 if (GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
     message(STATUS "OpenCL will use precompiled binary kernels for Adreno (improved performance on some platforms)")
     add_compile_definitions(GGML_OPENCL_USE_ADRENO_BIN_KERNELS)
-    target_link_libraries(${TARGET_NAME} PRIVATE ${CMAKE_DL_LIBS})
 endif ()
 
 # The library is only published for Windows on ARM64 and Android on ARM64. A
@@ -270,6 +283,8 @@ set(GGML_OPENCL_KERNELS
     im2col_3d_f32
     im2col_3d_f16
     col2im_1d
+    pool_1d
+    pool_2d
     mean
     mul_mv_f16_f16
     mul_mv_f16_f32_1row

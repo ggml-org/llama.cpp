@@ -84,6 +84,11 @@ struct server_decision_context {
         return type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
     }
 
+    // true if the model reads videos given in "videos" (or as video_url parts of chat messages)
+    bool can_use_videos() const {
+        return type == COMMON_DECISION_TYPE_VLLM_D3;
+    }
+
     // true if the prompt of the model has a place for images
     bool can_use_images() const {
         switch (type) {
