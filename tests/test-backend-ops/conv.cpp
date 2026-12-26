@@ -643,6 +643,7 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_pool2d_fractional_padding({255, 3, 2, 2}, 0.5f, 0.5f));
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {259, 5, 3, 2}, 128, 1, 128, 1, 0, 0));
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 10, 3, 1}));
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F16, {10, 10, 3, 1}));
 
     for (ggml_type type_input : {GGML_TYPE_F32}) {
         for (ggml_op_pool pool_type : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {

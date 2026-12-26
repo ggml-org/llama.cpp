@@ -54,7 +54,7 @@ static void pool2d_nchw_kernel(
             for (int j = bw; j < ew; j += 1) {
                 Ti cur = i_ptr[i * iw + j];
                 switch (op) {
-                    case GGML_OP_POOL_AVG: res += (cur / (kh * kw)); break;
+                    case GGML_OP_POOL_AVG: res += (To) cur / (kh * kw); break;
                     case GGML_OP_POOL_MAX: res = sycl::max(res, (To)cur); break;
                     default:
                         res = (To) sycl::nan(uint32_t(0));
@@ -113,12 +113,19 @@ static void pool1d_ncw_kernel(
     o_ptr[cur_ow] = res;
 }
 
+// f(data of the tensor), with their type
+template <typename F> static void with_input(const ggml_tensor * src, const F & f) {
+    if (src->type == GGML_TYPE_F16) {
+        return f(static_cast<const sycl::half *>(src->data));
+    }
+    GGML_ASSERT(src->type == GGML_TYPE_F32);
+    f(static_cast<const float *>(src->data));
+}
+
 void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
     float *       dst_dd  = static_cast<float *>(dst->data);
 
     const int32_t * opts = (const int32_t *)dst->op_params;
@@ -141,23 +148,23 @@ void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int parallel_elements = N * OC * OH * OW;
     const int num_blocks = (parallel_elements + SYCL_POOL2D_BLOCK_SIZE - 1) / SYCL_POOL2D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
-    main_stream->parallel_for(
-        sycl::nd_range<3>(block_nums *
-                              sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) {
-            pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
-                               parallel_elements, src0_dd, dst_dd, op,
-                               item_ct1);
-        });
+    with_input(dst->src[0], [&](const auto * src0_dd) {
+        main_stream->parallel_for(
+            sycl::nd_range<3>(block_nums *
+                                  sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) {
+                pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
+                                   parallel_elements, src0_dd, dst_dd, op,
+                                   item_ct1);
+            });
+    });
 }
 
 void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-    const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
     float *       dst_dd  = static_cast<float *>(dst->data);
 
     const int32_t * opts = (const int32_t *)dst->op_params;
@@ -173,13 +180,15 @@ void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int parallel_elements = NC * OW;
     const int num_blocks = (parallel_elements + SYCL_POOL1D_BLOCK_SIZE - 1) / SYCL_POOL1D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
-    main_stream->parallel_for(
-        sycl::nd_range<3>(block_nums *
-                              sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) {
-            pool1d_ncw_kernel(IW, OW, k0, s0, p0,
-                              parallel_elements, src0_dd, dst_dd, op,
-                              item_ct1);
-        });
+    with_input(dst->src[0], [&](const auto * src0_dd) {
+        main_stream->parallel_for(
+            sycl::nd_range<3>(block_nums *
+                                  sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) {
+                pool1d_ncw_kernel(IW, OW, k0, s0, p0,
+                                  parallel_elements, src0_dd, dst_dd, op,
+                                  item_ct1);
+            });
+    });
 }
