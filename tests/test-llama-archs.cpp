@@ -1870,6 +1870,29 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         }
     }
 
+    if (target_backend == nullptr && arch_matches(arch_filter, LLM_ARCH_MINICPM)) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_MINICPM, false);
+        kv_writer ms(LLM_ARCH_MINICPM, gguf_ctx.get());
+        // At n_embd = 256 the scale and its reciprocal are both 1.
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH, uint32_t(128));
+        ms.add_kv(LLM_KV_LOGIT_SCALE,      0.5f);
+
+        auto run = [&]() {
+            auto mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+            return get_logits(mc.first.get(), mc.second.get(), tokens);
+        };
+        const auto logits = run();
+        GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "minicpm.logit_scale") >= 0);
+        const double err = nmse(logits, run());
+        LOG("minicpm logit_scale: nmse(explicit, default) = %.2e\n", err);
+        n_tests++;
+        if (!(err < 1e-10)) {
+            LOG("FAIL: MiniCPM logits differ without minicpm.logit_scale\n");
+            n_failed++;
+            all_ok = false;
+        }
+    }
+
     if (n_tests == 0) {
         LOG("Summary: no tests executed\n");
     } else if (n_failed == 0) {
