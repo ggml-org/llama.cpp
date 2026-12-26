@@ -21220,7 +21220,12 @@ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& 
         return true;
     case VK_VENDOR_ID_INTEL:
         // The Windows driver fails test-backend-ops with coopmat on Alchemist, so keep it disabled there.
-        return !(driver_props.driverID == vk::DriverId::eIntelProprietaryWindows && arch == vk_device_architecture::INTEL_XE_HPG);
+        if (driver_props.driverID == vk::DriverId::eIntelProprietaryWindows && arch == vk_device_architecture::INTEL_XE_HPG) {
+            return false;
+        }
+        // Skip emulated coopmat on Xe-LP and Xe-LPG, which lack XMX.
+        // Arrow Lake-H (Xe-LPG+) has XMX and can use hardware coopmat.
+        return arch != vk_device_architecture::INTEL_XE_LP && arch != vk_device_architecture::INTEL_XE_LPG;
     case VK_VENDOR_ID_QUALCOMM:
         // Only allow Adreno GPUs with hardware matrix cores (Gen 6+).
         return arch == vk_device_architecture::QUALCOMM_ADRENO;
