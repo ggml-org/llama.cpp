@@ -3,6 +3,16 @@
 
 #include "common.hpp"
 
+void ggml_zdnn_quantize_row(const float  * row,
+                                  int64_t  ne0,
+                                  int64_t  group_size,
+                            const float  * channel_scales,
+                                  int8_t * quants,
+                                  int8_t * residuals,
+                                  int64_t  quants_stride,
+                                  float  * scales,
+                                  int64_t  scales_stride);
+
 void ggml_zdnn_dequantize_row(      float  * output,
                               const float  * partial,
                               const float  * partial_res,
