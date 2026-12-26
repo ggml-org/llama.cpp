@@ -32,6 +32,9 @@ struct caps {
 
     bool supports_object_arguments = false;
 
+    // renders a {"type": "tool_reference", "name": ...} content part, the result of a tool search
+    bool supports_tool_reference = false;
+
     // for reporting on server
     std::map<std::string, bool> to_map() const;
 
