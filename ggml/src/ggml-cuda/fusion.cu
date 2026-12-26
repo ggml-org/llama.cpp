@@ -2173,6 +2173,63 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 }
 
 // try and fuse nodes and return the number of nodes to skip
+static bool ggml_cuda_tensors_same_layout(const ggml_tensor * a, const ggml_tensor * b) {
+    return a->data == b->data && a->type == b->type && ggml_are_same_shape(a, b) && ggml_are_same_stride(a, b);
+}
+
+// RMS_NORM -> MUL(w) -> [views] -> UNARY(gate) -> MUL with a SILU or SIGMOID gate (gated norm of the GDN output)
+static int ggml_cuda_try_fuse_rms_norm_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        return 0;
+    }
+
+    // the views of the gate can sit between the MUL and the UNARY
+    int u = i + 2;
+    while (u < cgraph->n_nodes && u < i + 6 && ggml_cuda_is_view_or_noop(cgraph->nodes[u])) {
+        ++u;
+    }
+    const int     idxs[]    = { i, i + 1, u, u + 1 };
+    const ggml_op ops[]     = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+    const int     outputs[] = { u + 1 };
+    if (u + 1 >= cgraph->n_nodes || !ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outputs, 1)) {
+        return 0;
+    }
+
+    ggml_tensor * rms   = cgraph->nodes[i];
+    ggml_tensor * mul   = cgraph->nodes[i + 1];
+    ggml_tensor * unary = cgraph->nodes[u];
+    ggml_tensor * gmul  = cgraph->nodes[u + 1];
+
+    const ggml_unary_op op = ggml_get_unary_op(unary);
+    if (op != GGML_UNARY_OP_SILU && op != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    if (!((gmul->src[0] == mul && gmul->src[1] == unary) || (gmul->src[0] == unary && gmul->src[1] == mul))) {
+        return 0;
+    }
+
+    const ggml_tensor * x    = rms->src[0];
+    const ggml_tensor * w    = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const ggml_tensor * gate = unary->src[0];
+    if (gate->type != x->type || unary->type != x->type || gmul->type != x->type || gate->nb[0] != ggml_type_size(gate->type) ||
+            !ggml_are_same_shape(mul, x) || !ggml_are_same_shape(gate, x) || !ggml_are_same_shape(gmul, x) || !ggml_is_contiguous(gmul)) {
+        return 0;
+    }
+
+    // a block reads its row of x and a thread reads its value of the gate before it writes them: only an exact alias is safe
+    if (ggml_cuda_tensors_overlap(gmul, w)) {
+        return 0;
+    }
+    for (const ggml_tensor * src : { x, gate }) {
+        if (ggml_cuda_tensors_overlap(gmul, src) && !ggml_cuda_tensors_same_layout(gmul, src)) {
+            return 0;
+        }
+    }
+
+    ggml_cuda_op_rms_norm_fused_gate(*cuda_ctx, rms, mul, unary, gmul);
+    return u + 1 - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2194,6 +2251,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_rms_norm_gate(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
@@ -2763,6 +2826,48 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     return 0;
 }
 
+// keep the inputs of ggml_cuda_try_fuse_rms_norm_gate alive until the fused output,
+// so that the output does not get the memory of an input that the fused kernel still reads
+// no batch size checks here, graph_optimize must give the same node order for every ubatch size
+static void ggml_cuda_gate_alloc_deps(ggml_cgraph * cgraph, int i, ggml_backend_graph_optimize_params * params) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_RMS_NORM || i + 3 >= cgraph->n_nodes) {
+        return;
+    }
+    ggml_tensor * mul = cgraph->nodes[i + 1];
+    if (mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+        return;
+    }
+    auto is_gate_op = [](const ggml_tensor * t) {
+        if (t->op != GGML_OP_UNARY) {
+            return false;
+        }
+        const ggml_unary_op op = ggml_get_unary_op(t);
+        return op == GGML_UNARY_OP_SILU || op == GGML_UNARY_OP_SIGMOID;
+    };
+    auto reads = [](const ggml_tensor * m, const ggml_tensor * a, const ggml_tensor * b) {
+        return m->op == GGML_OP_MUL && ((m->src[0] == a && m->src[1] == b) || (m->src[0] == b && m->src[1] == a));
+    };
+
+    // the gate can be computed after the norm (qwen35: the z matmul), move the norm and the MUL down to the gate
+    int u = i + 2;
+    while (u + 1 < cgraph->n_nodes && u < i + 8 && !(is_gate_op(cgraph->nodes[u]) && reads(cgraph->nodes[u + 1], mul, cgraph->nodes[u]))) {
+        ++u;
+    }
+    if (u + 1 >= cgraph->n_nodes || u >= i + 8) {
+        return;
+    }
+    bool adjacent = true;
+    for (int j = i + 2; j < u; ++j) {
+        adjacent = adjacent && ggml_cuda_is_view_or_noop(cgraph->nodes[j]);
+    }
+    if (!adjacent && !ggml_cuda_gather_nodes(cgraph, { i, i + 1 }, u, nullptr)) {
+        return;
+    }
+    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_view_root(node->src[0])), cgraph->nodes[u + 1]);
+    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_cuda_view_root(cgraph->nodes[u]->src[0])), cgraph->nodes[u + 1]);
+}
+
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
@@ -2781,6 +2886,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        ggml_cuda_gate_alloc_deps(cgraph, i, params);
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
