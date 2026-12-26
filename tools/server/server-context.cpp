@@ -5828,6 +5828,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
             // Everything else, including multimodal completions.
+            // hybrid cache-aware tokenization hook for #11970
+            // Prefer exact slot-cache tokens on prompt prefix match, then normal tokenize for the remainder.
+            // Coordinates with regression test in #33368.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
