@@ -1673,7 +1673,8 @@ static bool htp_kparams_solve_binary_impl(
             }
         }
     } else {
-        if (ggml_is_permuted(src0) || ggml_is_permuted(dst) || !ggml_can_repeat(src1, src0)) {
+        // permuted src0/dst are fine as long as the rows are contiguous (checked in htp_binary_strides_safe), the kernels address rows through nb[1..3]
+        if (!ggml_can_repeat(src1, src0)) {
             return false;
         }
         if (!ggml_is_contiguous_rows(src1) && !ggml_is_permuted(src1)) {
@@ -1806,6 +1807,9 @@ static bool htp_kparams_solve_binary_impl(
     const bool src1_contig_dim2 = (src1->nb[3] == src1->ne[2] * src1->nb[2]);
     const bool dst_contig_dim2  = (dst->nb[3]  == src0->ne[2] * dst->nb[2]);
 
+    // the row stride of a permuted src0/dst is only uniform along dim 1, so keep each block within one ne01 run
+    const bool is_permuted = ggml_is_permuted(src0) || ggml_is_permuted(dst);
+
     bool split_at_ne01 = false;
     if (src0->ne[2] > 1) {
         if (kernel_type == HTP_BINARY_KERNEL_SAME_SHAPE) {
@@ -1816,7 +1820,7 @@ static bool htp_kparams_solve_binary_impl(
             split_at_ne01 = true;
         }
     }
-    if (split_at_ne01) {
+    if (split_at_ne01 || is_permuted) {
         kparams->flags |= HTP_BINARY_FLAG_SPLIT_NE01;
     }
 
