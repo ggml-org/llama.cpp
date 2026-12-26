@@ -4263,22 +4263,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
     } else {
         // vec kernel
-        // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
-        auto cfg = use_sparse
-                ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
-                : ggml_metal_tuning::fa_vec_pick(
-                          props_dev->gpu_family,
-                          (int) op->src[1]->type,
-                          (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
-                          ne11, ne01);
-
-        int nqptg = cfg.Q; // queries per threadgroup
-
         const int ncpsg = OP_FLASH_ATTN_EXT_VEC_NCPSG; // cache values per simdgroup !! sync with kernel template arguments !!
         const int nhptg = 1;                           // heads per threadgroup
 
-        GGML_ASSERT(nqptg <= 32);
-        GGML_ASSERT(nqptg == 1 || nqptg == 2 || nqptg == 4);  // only instantiated Q values
         GGML_ASSERT(ncpsg  % 32 == 0);
 
         bool need_sync = false;
@@ -4414,21 +4401,68 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             }
         }
 
-        // fall back to baseline (Q=1) if the tuned config exceeds threadgroup memory
-        if (fa_vec_smem(nsg, nqptg) > props_dev->max_theadgroup_memory_size) {
-            cfg   = ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20);
-            nqptg = cfg.Q;  // = 1
+        // fold GQA query heads sharing a KV head into the Q loop for wide F16 single-token decode at long context
+        // skip when a tuning override is active so ne01 == 1 sweeps measure the unfolded decode path
+        const int64_t gqa_ratio = (ne12 > 0 && ne02 % ne12 == 0) ? (ne02 / ne12) : 1;
+        const bool can_gqa_fold =
+            ne01 == 1 && !use_sparse && !has_bias && (!has_mask || ne32 == 1) &&
+            op->src[1]->type == GGML_TYPE_F16 &&
+            ne00 >= 192 && nsg == 4 && gqa_ratio >= 2 &&
+            !ggml_metal_tuning::fa_vec_has_override();
+
+        bool gqa_fold = false;
+        ggml_metal_tuning::fa_vec_cfg_t cfg{};
+
+        if (can_gqa_fold) {
+            const auto cfg_gqa = ggml_metal_tuning::fa_vec_pick(
+                    props_dev->gpu_family,
+                    (int) op->src[1]->type,
+                    (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
+                    ne11, gqa_ratio);
+
+            if (cfg_gqa.Q > 1 && gqa_ratio % cfg_gqa.Q == 0 &&
+                    fa_vec_smem(nsg, cfg_gqa.Q) <= props_dev->max_theadgroup_memory_size) {
+                cfg      = cfg_gqa;
+                gqa_fold = true;
+            }
         }
+
+        if (!gqa_fold) {
+            // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only
+            cfg = use_sparse
+                    ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
+                    : ggml_metal_tuning::fa_vec_pick(
+                              props_dev->gpu_family,
+                              (int) op->src[1]->type,
+                              (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
+                              ne11, ne01);
+
+            // fall back to baseline (Q=1) if the tuned config exceeds threadgroup memory
+            if (fa_vec_smem(nsg, cfg.Q) > props_dev->max_theadgroup_memory_size) {
+                cfg = ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20);
+            }
+        }
+
+        const int nqptg = cfg.Q; // queries per threadgroup
+
+        GGML_ASSERT(nqptg <= 32);
+        GGML_ASSERT(nqptg == 1 || nqptg == 2 || nqptg == 4);  // only instantiated Q values
+
+        const int64_t  ne01_eff = gqa_fold ? gqa_ratio : ne01;
+        const int64_t  ne02_eff = gqa_fold ? ne12      : ne02;
+        const uint64_t nb01_eff = gqa_fold ? nb02      : nb01;
+        const uint64_t nb02_eff = gqa_fold ? (uint64_t) gqa_ratio * nb02 : nb02;
+        const uint64_t nb31_eff = gqa_fold ? 0         : nb31;
 
         const int32_t ns10 = nb11_attn/nb10_attn;
         const int32_t ns20 = nb21_attn/nb20_attn;
 
         ggml_metal_kargs_flash_attn_ext_vec args = {
-            /*.ne01          =*/ ne01,
-            /*.ne02          =*/ ne02,
+            /*.ne01          =*/ (int32_t) ne01_eff,
+            /*.ne02          =*/ (int32_t) ne02_eff,
             /*.ne03          =*/ ne03,
-            /*.nb01          =*/ nb01,
-            /*.nb02          =*/ nb02,
+            /*.nb01          =*/ nb01_eff,
+            /*.nb02          =*/ nb02_eff,
             /*.nb03          =*/ nb03,
             /*.ne11          =*/ use_sparse ? n_kv_max_padded : (int32_t) ne11_attn,
             /*.ne_12_2       =*/ ne12,
@@ -4444,7 +4478,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.ne31          =*/ ne31,
             /*.ne32          =*/ ne32,
             /*.ne33          =*/ ne33,
-            /*.nb31          =*/ nb31,
+            /*.nb31          =*/ nb31_eff,
             /*.nb32          =*/ nb32,
             /*.nb33          =*/ nb33,
             /*.ne1           =*/ ne1,
@@ -4459,7 +4493,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_kv_max_padded =*/ n_kv_max_padded,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, gqa_fold, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4483,7 +4517,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01_eff + nqptg - 1)/nqptg, (ne02_eff + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
         } else {
             // sanity checks
             assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
@@ -4496,7 +4530,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer(enc, bid_tmp, 7);
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01_eff + nqptg - 1)/nqptg, (ne02_eff + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
 
             // sync the 2 kernels
             ggml_metal_op_concurrency_reset(ctx);
