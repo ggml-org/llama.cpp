@@ -3199,7 +3199,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(n_rows*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t decode   = sizeof(float)*(n_rows*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + CACHE_LINE_SIZE_F32)
+                                                        + n_tasks*ggml_fa_group_scratch(node));
 
                         cur += MAX(prefill, decode);
                     } break;
