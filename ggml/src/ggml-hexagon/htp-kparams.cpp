@@ -3805,7 +3805,7 @@ static bool htp_kparams_solve_cpy_transpose(
             break;
         }
     }
-    if (es > 128 || (es & (es - 1)) != 0) {
+    if (es <= 128 ? (es & (es - 1)) != 0 : es > HTP_COPY_TRANSPOSE_MAX_VEC_ES || es % 128 != 0) {
         return false;
     }
 
@@ -3823,9 +3823,12 @@ static bool htp_kparams_solve_cpy_transpose(
     if (a < 0 || k < 0 || a == k) {
         return false;
     }
+    if (es > 128 && (nbs[a] < ne[k] * es || nbd[k] < ne[a] * es)) {
+        return false;
+    }
 
     struct htp_copy_transpose_params tp = {};
-    tp.elem_size = (uint8_t) es;
+    tp.elem_size = (uint32_t) es;
     tp.ne[0]     = (uint32_t) ne[a];
     tp.ne[1]     = (uint32_t) ne[k];
     tp.ne[2]     = 1;
@@ -3860,7 +3863,12 @@ static bool htp_kparams_solve_cpy_transpose(
     const uint32_t n_hvx     = htp_session_n_hvx(sess);
     const size_t   vtcm_size = htp_session_vtcm_size(sess);
     uint64_t       vtcm      = 0;
-    for (uint32_t blk_bytes = HTP_COPY_TRANSPOSE_BLK_BYTES; ; blk_bytes /= 2) {
+    uint32_t max_blk_bytes = es <= 128 ? (uint32_t) HTP_COPY_TRANSPOSE_BLK_BYTES
+                                       : (uint32_t) (es <= 256 ? 192 : 256) * 1024;
+    if (es > 128 && n_hvx > 0) {
+        max_blk_bytes = (std::min)(max_blk_bytes, (uint32_t) (vtcm_size / (4u * n_hvx)));
+    }
+    for (uint32_t blk_bytes = max_blk_bytes; ; blk_bytes /= 2) {
         if (!htp_copy_transpose_layout_build(&tp, blk_bytes)) {
             return false;
         }
