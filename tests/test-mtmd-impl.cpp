@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "gguf.h"
 #include "mtmd-audio.h"
 #include "mtmd-subcontext.h"
 #include "mtmd-helper.h"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -127,6 +129,131 @@ MAKE_TEST(test_pixtral_resize_opencv) {
     img.set_size({2, 2}, true);
     const auto placeholder = preproc.preprocess(img);
     t.assert_true("placeholder", placeholder.entries.at(0).is_placeholder());
+}
+
+MAKE_TEST(test_image_resize_rejects_out_of_range_before_alloc) {
+    auto expect_out_of_range = [&](const std::string & label, auto && fn) {
+        std::string err;
+        bool got_bad_alloc = false;
+        try {
+            fn();
+        } catch (const std::bad_alloc &) {
+            got_bad_alloc = true;
+        } catch (const std::runtime_error & e) {
+            err = e.what();
+        }
+        t.assert_true(label + " must not attempt oversized allocation", !got_bad_alloc);
+        t.assert_true(label + " error mentions out of range (got: " + err + ")",
+            err.find("out of range") != std::string::npos);
+    };
+
+    mtmd_image_u8 img;
+    img.set_size({8, 8}, false);
+
+    // idefics3 with oversized preproc_image_size (PAD_NONE path)
+    for (int longest : {1000000000, INT32_MAX}) {
+        mtmd_model model = {};
+        model.hparams.image_size         = 64;
+        model.hparams.patch_size         = 16;
+        model.hparams.image_longest_edge = longest;
+        model.hparams.image_resize_algo  = RESIZE_ALGO_LANCZOS;
+        mtmd_image_preprocessor_idefics3 preproc(&model);
+        expect_out_of_range("idefics3 longest_edge=" + std::to_string(longest), [&]() {
+            (void) preproc.preprocess(img);
+        });
+    }
+
+    // fixed-size padded resize with oversized target (PAD_CEIL path)
+    {
+        mtmd_model model = {};
+        model.hparams.image_size        = 1000000000;
+        model.hparams.patch_size        = 16;
+        model.hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+        model.hparams.image_resize_pad  = PAD_CEIL;
+        mtmd_image_preprocessor_fixed_size preproc(&model);
+        expect_out_of_range("fixed_size padded 1e9", [&]() {
+            (void) preproc.preprocess(img);
+        });
+    }
+
+    // non-positive resize target
+    {
+        mtmd_model model = {};
+        model.hparams.image_size        = 0;
+        model.hparams.patch_size        = 16;
+        model.hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+        model.hparams.image_resize_pad  = PAD_NONE;
+        mtmd_image_preprocessor_fixed_size preproc(&model);
+        expect_out_of_range("fixed_size zero", [&]() {
+            (void) preproc.preprocess(img);
+        });
+    }
+
+    // valid idefics3 control case
+    {
+        mtmd_model model = {};
+        model.hparams.image_size         = 64;
+        model.hparams.patch_size         = 16;
+        model.hparams.image_longest_edge = 128;
+        model.hparams.image_resize_algo  = RESIZE_ALGO_LANCZOS;
+        for (int c = 0; c < 3; ++c) {
+            model.hparams.image_mean[c] = 0.0f;
+            model.hparams.image_std[c]  = 1.0f;
+        }
+        mtmd_image_preprocessor_idefics3 preproc(&model);
+        const auto out = preproc.preprocess(img);
+        t.assert_equal("valid idefics3 grid_x", 2, out.grid_x);
+        t.assert_equal("valid idefics3 grid_y", 2, out.grid_y);
+        t.assert_equal("valid idefics3 tiles", (size_t) 4, out.entries.size());
+        t.assert_equal("valid idefics3 overview width", 64, out.overview.nx());
+        t.assert_equal("valid idefics3 overview height", 64, out.overview.ny());
+    }
+}
+
+MAKE_TEST(test_model_load_rejects_oversized_preproc_image_size) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str (gguf.get(), "general.architecture", "clip");
+    gguf_set_val_bool(gguf.get(), KEY_HAS_VISION_ENC, true);
+    gguf_set_val_str (gguf.get(), KEY_PROJ_TYPE, "idefics3");
+    gguf_set_val_u32 (gguf.get(), "clip.vision.embedding_length", 32);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.attention.head_count", 2);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.feed_forward_length", 64);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.block_count", 1);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.projection_dim", 32);
+    gguf_set_val_f32 (gguf.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    gguf_set_val_u32 (gguf.get(), KEY_IMAGE_SIZE, 64);
+    gguf_set_val_u32 (gguf.get(), KEY_PATCH_SIZE, 16);
+    gguf_set_val_bool(gguf.get(), KEY_USE_GELU, true);
+    gguf_set_val_u32 (gguf.get(), KEY_PROJ_SCALE_FACTOR, 2);
+    gguf_set_val_u32 (gguf.get(), KEY_PREPROC_IMAGE_SIZE, 1000000000u);
+    const std::array<float, 3> mean = {0.0f, 0.0f, 0.0f};
+    const std::array<float, 3> stdv = {1.0f, 1.0f, 1.0f};
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_MEAN, GGUF_TYPE_FLOAT32, mean.data(), mean.size());
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_STD,  GGUF_TYPE_FLOAT32, stdv.data(), stdv.size());
+
+    const auto tmp_path = std::filesystem::temp_directory_path() / "llama_test_oversized_preproc_image_size.gguf";
+    struct temp_file_guard {
+        std::filesystem::path path;
+        ~temp_file_guard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } guard{tmp_path};
+
+    const bool wrote = gguf_write_to_file(gguf.get(), tmp_path.string().c_str(), false);
+    t.assert_true("wrote temp gguf", wrote);
+
+    std::string err;
+    try {
+        mtmd_model_params params;
+        params.no_alloc = true;
+        (void) mtmd_model_load(tmp_path.string().c_str(), params, ggml_backend_cpu_buffer_type());
+    } catch (const std::runtime_error & e) {
+        err = e.what();
+    }
+    t.assert_true("rejected oversized image_longest_edge (got: " + err + ")",
+        err.find("image_longest_edge") != std::string::npos &&
+        err.find("out of range") != std::string::npos);
 }
 
 MAKE_TEST(test_image_preprocessor_dyn_size) {

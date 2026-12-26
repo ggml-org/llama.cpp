@@ -1493,6 +1493,9 @@ struct mtmd_model_loader {
                     // cap prevents int32 overflow in n_patches = (image_size/patch_size)^2
                     throw std::runtime_error(mtmd_format("%s: image_size (%d) is too large (max 8192)\n", __func__, hparams.image_size));
                 }
+                if (hparams.image_longest_edge < 0 || hparams.image_longest_edge > 65536) {
+                    throw std::runtime_error(mtmd_format("%s: image_longest_edge (%d) is out of range (max 65536)\n", __func__, hparams.image_longest_edge));
+                }
                 if (hparams.patch_size <= 0 || hparams.patch_size >= 65536) {
                     throw std::runtime_error(mtmd_format("%s: patch_size (%d) must be positive and less than 65536\n", __func__, hparams.patch_size));
                 }

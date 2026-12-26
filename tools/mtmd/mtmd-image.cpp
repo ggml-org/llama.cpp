@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, const mtmd_image_u8 & img, bool normalized) {
@@ -95,6 +96,8 @@ void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image
 // set of tools to manipulate images
 // in the future, we can have HW acceleration by allowing this struct to access 3rd party lib like imagick or opencv
 struct img_tool {
+    static constexpr int max_resize_dim = 65536;
+
     static void resize(
             const mtmd_image_u8 & src,
             mtmd_image_u8 & dst,
@@ -102,15 +105,22 @@ struct img_tool {
             resize_algo algo,
             pad_style padding = PAD_CEIL,
             std::array<uint8_t, 3> pad_color = {0, 0, 0}) {
-        dst.set_size(target_resolution, src.is_placeholder());
+        if (target_resolution.width <= 0 || target_resolution.width > max_resize_dim ||
+            target_resolution.height <= 0 || target_resolution.height > max_resize_dim) {
+            throw std::runtime_error("resize target " + std::to_string(target_resolution.width) + "x" +
+                                     std::to_string(target_resolution.height) +
+                                     " is out of range (max " + std::to_string(max_resize_dim) + ")");
+        }
 
         if (src.is_placeholder()) {
             // no-op for placeholder image, just set the size and return
+            dst.set_size(target_resolution, true);
             return;
         }
 
-        if (dst.get_size() == src.get_size()) {
+        if (target_resolution == src.get_size()) {
             // no resize needed, simple copy
+            dst.set_size(target_resolution, false);
             dst.cpy_buf(src.get_ro_buf());
             return;
         }
@@ -137,6 +147,7 @@ struct img_tool {
             resize_pillow(src, resized_image, new_width, new_height, algo);
 
             // fill dst with pad_color
+            dst.set_size(target_resolution, false);
             fill(dst, pad_color);
 
             int offset_x, offset_y;
@@ -540,9 +551,10 @@ private:
         const int src_height = img.get_size().height;
 
         // sanity check on the target size
-        if (target_width <= 0 || target_width > 65536 || target_height <= 0 || target_height > 65536) {
+        if (target_width <= 0 || target_width > max_resize_dim || target_height <= 0 || target_height > max_resize_dim) {
             throw std::runtime_error("resize target " + std::to_string(target_width) + "x" +
-                                     std::to_string(target_height) + " is out of range (max 65536)");
+                                     std::to_string(target_height) +
+                                     " is out of range (max " + std::to_string(max_resize_dim) + ")");
         }
 
         bool need_horizontal = (target_width != src_width);
@@ -1346,21 +1358,21 @@ mtmd_image_preproc_out mtmd_image_preprocessor_idefics3::preprocess(const mtmd_i
 
         mtmd_image_size resized_size;
         if (original_size.width >= original_size.height) {
-            resized_size.width   = longest_edge;
-            resized_size.height  = (int) (longest_edge / aspect_ratio);
-            resized_size.height += resized_size.height % 2;
+            const int64_t h = (int64_t) (longest_edge / aspect_ratio);
+            resized_size.width  = longest_edge;
+            resized_size.height = (int) std::min<int64_t>(h + h % 2, std::numeric_limits<int>::max());
         } else {
-            resized_size.height  = longest_edge;
-            resized_size.width   = (int) (longest_edge * aspect_ratio);
-            resized_size.width  += resized_size.width % 2;
+            const int64_t w = (int64_t) (longest_edge * aspect_ratio);
+            resized_size.height = longest_edge;
+            resized_size.width  = (int) std::min<int64_t>(w + w % 2, std::numeric_limits<int>::max());
         }
+
+        mtmd_image_u8 resized_img;
+        img_tool::resize(img, resized_img, resized_size, hparams.image_resize_algo, PAD_NONE);
 
         const int grid_x = (resized_size.width  + tile_size - 1) / tile_size;
         const int grid_y = (resized_size.height + tile_size - 1) / tile_size;
         const mtmd_image_size refined_size = mtmd_image_size{grid_x * tile_size, grid_y * tile_size};
-
-        mtmd_image_u8 resized_img;
-        img_tool::resize(img, resized_img, resized_size, hparams.image_resize_algo, PAD_NONE);
 
         mtmd_image_u8 refined_img;
         img_tool::resize(resized_img, refined_img, refined_size, hparams.image_resize_algo, PAD_NONE);
