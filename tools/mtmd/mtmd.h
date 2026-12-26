@@ -506,6 +506,9 @@ struct mtmd_gen_audio_info {
     int32_t n_channels;  // 1 = mono, 2 = stereo (mtmd_gen_out::audio is interleaved)
     const char * model_variant; // name of the weight variant, can be nullptr if not applicable
     int32_t n_voices; // predefined voices, see mtmd_gen_audio_voice_name()
+    // interleaved text and speech: text tokens, then audio frames, per block; 0 if the model does not interleave
+    int32_t interleaved_n_text;
+    int32_t interleaved_n_audio;
 };
 
 MTMD_API struct mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx);

@@ -3054,6 +3054,8 @@ mtmd_gen_audio_info mtmd_gen_audio_get_info(const mtmd_context * ctx) {
         case PROJECTOR_TYPE_LFM3A_GEN:
             info.type = MTMD_GEN_AUDIO_TYPE_LFM3A;
             info.sample_rate = 24000;
+            info.interleaved_n_text  = ctx->ctx_gen_a->model.hparams.gen_interleaved_n_text;
+            info.interleaved_n_audio = ctx->ctx_gen_a->model.hparams.gen_interleaved_n_audio;
             break;
         case PROJECTOR_TYPE_CHATTERBOX:
             info.type = MTMD_GEN_AUDIO_TYPE_CHATTERBOX;

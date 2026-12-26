@@ -1860,6 +1860,12 @@ class GGUFWriter:
     def add_gen_audio_sampling_penalty_last_n(self, value: int) -> None:
         self.add_int32(Keys.ClipGenAudio.SAMPLING_PENALTY_LAST_N, value)
 
+    def add_gen_audio_interleaved_n_text(self, value: int) -> None:
+        self.add_uint32(Keys.ClipGenAudio.INTERLEAVED_N_TEXT, value)
+
+    def add_gen_audio_interleaved_n_audio(self, value: int) -> None:
+        self.add_uint32(Keys.ClipGenAudio.INTERLEAVED_N_AUDIO, value)
+
     def add_gen_audio_eos_threshold(self, value: float) -> None:
         self.add_float32(Keys.ClipGenAudio.EOS_THRESHOLD, value)
 
