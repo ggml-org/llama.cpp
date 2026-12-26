@@ -8122,6 +8122,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
             .run();
+
+        // Tool turn to an undeclared recipient degrades to content instead of failing the
+        // parse: the model emits bare " to=<name><|message|>args" turns when no tools are
+        // offered, or when it skips the ATEM wrapper on a declared tool.
+        tst.test(" to=special_function<|message|>arg1: 1<|eom|>"
+                "<|start|>assistant to=user<|message|>Done.")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("arg1: 1")
+            .run();
+
     }
 
     // Olala format tests
