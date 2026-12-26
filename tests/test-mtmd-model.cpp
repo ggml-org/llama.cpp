@@ -7,6 +7,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-impl.h"
+#include "mtmd-timestamps.h"
 
 #include <cinttypes>
 #include <cstdarg>
@@ -238,6 +239,8 @@ static void add_gen_audio_kv(mmproj_writer & w, projector_type proj, const enc_h
 // projector tables
 //
 
+static bool test_cohere_ctc_output(mtmd_context * ctx, std::vector<float> & out);
+
 struct test_model {
     uint32_t n_embd_out = 0;     // n_embd of the text model
     bool     vision     = false; // encode images
@@ -246,6 +249,9 @@ struct test_model {
     bool     text_mrope = false; // the text model uses M-RoPE
     bool     test_decode = false;
     bool     test_batch = false;
+    bool     enable_word_timestamps = false;
+    std::vector<int64_t> ctc_weight_shape;
+    std::vector<int64_t> ctc_bias_shape;
 
     // optional overrides of the inputs, see make_inputs()
     std::vector<std::pair<int, int>> image_sizes;
@@ -254,6 +260,7 @@ struct test_model {
     // audio generation: run a few steps with fixed inputs, append the outputs to out
     // the outputs are compared across backends, so they must not depend on random sampling
     std::function<bool(mtmd_context * ctx, std::vector<float> & out)> gen;
+    bool test_special_tokens = false;
 
     // non-empty: the case is known to fail, it is skipped and the reason is printed
     std::string todo;
@@ -1935,6 +1942,52 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 6, "bias"),   {hp.n_proj});
                 }
                 tm.audio = true;
+            } break;
+        case PROJECTOR_TYPE_COHERE_ASR_V2:
+            {
+                const uint32_t n_mel = 128;
+                const uint32_t k_dw  = 9;
+                const int64_t  n_ctc = 14965;
+                hp.n_layer = 9;
+                add_audio_kv(w, proj, hp, n_mel);
+                w.kv(KEY_AUDIO_SUBSMPL_FACTOR, uint32_t(8));
+                w.kv(KEY_A_CONV_KERNEL_SIZE, k_dw);
+                w.kv(KEY_A_TOKENIZER, "{}");
+                g4_add_mel_frontend(w, n_mel, 512, 400);
+                g4_add_pre_encode(w, hp, n_mel, 8);
+                vit_opts o;
+                o.qkv_bias  = false;
+                o.ffn_gate  = true;
+                o.ln_bias   = false;
+                add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, o);
+                const int64_t d_head = hp.n_embd / hp.n_head;
+                for (int il = 0; il < (int) hp.n_layer; il++) {
+                    for (const char * tn : {TN_ATTN_Q_NORM, TN_ATTN_K_NORM}) {
+                        w.norm(fmt(tn, "a", il, "weight"), d_head);
+                    }
+                    for (const char * tn : {TN_FFN_NORM, TN_FFN_NORM_1, TN_NORM_CONV}) {
+                        w.norm(fmt(tn, "a", il, "weight"), hp.n_embd);
+                    }
+                    w.tensor(fmt(TN_FFN_UP_1,   "a", il, "weight"), {hp.n_embd, hp.n_ff});
+                    w.tensor(fmt(TN_FFN_UP_1,   "a", il, "bias"),   {hp.n_ff});
+                    w.tensor(fmt(TN_FFN_GATE_1, "a", il, "weight"), {hp.n_embd, hp.n_ff});
+                    w.tensor(fmt(TN_FFN_GATE_1, "a", il, "bias"),   {hp.n_ff});
+                    w.tensor(fmt(TN_FFN_DOWN_1, "a", il, "weight"), {hp.n_ff, hp.n_embd});
+                    w.tensor(fmt(TN_FFN_DOWN_1, "a", il, "bias"),   {hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW1,   "a", il, "weight"), {hp.n_embd, 2 * hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW1,   "a", il, "bias"),   {2 * hp.n_embd});
+                    w.tensor(fmt(TN_CONV_DW,    "a", il, "weight"), {k_dw, hp.n_embd});
+                    w.tensor(fmt(TN_CONV_DW,    "a", il, "bias"),   {hp.n_embd});
+                    w.norm(fmt(TN_CONV_NORM,    "a", il, "weight"), hp.n_embd);
+                    w.tensor(fmt(TN_CONV_NORM,  "a", il, "bias"),   {hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW2,   "a", il, "weight"), {hp.n_embd, hp.n_embd});
+                    w.tensor(fmt(TN_CONV_PW2,   "a", il, "bias"),   {hp.n_embd});
+                }
+                w.tensor(fmt(TN_MM_AUDIO_FC, "weight"), {hp.n_embd, hp.n_proj});
+                w.tensor(fmt(TN_CTC_OUT,     "weight"), tm.ctc_weight_shape.empty() ? std::vector<int64_t>{hp.n_embd, n_ctc} : tm.ctc_weight_shape);
+                w.tensor(fmt(TN_CTC_OUT,     "bias"),   tm.ctc_bias_shape.empty()   ? std::vector<int64_t>{n_ctc}           : tm.ctc_bias_shape);
+                tm.gen = test_cohere_ctc_output;
+                tm.enable_word_timestamps = true;
             } break;
         case PROJECTOR_TYPE_PARAKEET:
             {
@@ -4679,6 +4732,9 @@ static llama_model_ptr make_text_model(uint32_t n_embd, bool mrope, ggml_backend
     gguf_set_arr_data(g.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
     gguf_set_arr_data(g.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
     gguf_set_val_u32 (g.get(), "tokenizer.ggml.bos_token_id", 0);
+    gguf_set_val_u32 (g.get(), "tokenizer.ggml.eos_token_id", 1);
+    gguf_set_val_bool(g.get(), "tokenizer.ggml.add_bos_token", true);
+    gguf_set_val_bool(g.get(), "tokenizer.ggml.add_eos_token", true);
 
     llama_model_params mparams = llama_model_default_params();
     ggml_backend_dev_t devices[] = { dev, nullptr };
@@ -4740,6 +4796,102 @@ static std::vector<test_input> make_inputs(const test_model & tm) {
     return res;
 }
 
+static bool test_cohere_ctc_output(mtmd_context * ctx, std::vector<float> & out) {
+    const int32_t n_classes = 14965;
+    const char * tokenizer = mtmd_get_alignment_tokenizer_json(ctx);
+    if (tokenizer == nullptr || strcmp(tokenizer, "{}") != 0) {
+        return false;
+    }
+
+    std::vector<float> pcm(1600);
+    for (size_t i = 0; i < pcm.size(); i++) {
+        pcm[i] = 0.3f * sinf(2.0f * TEST_PI * 440.0f * i / 16000.0f);
+    }
+    mtmd::bitmap bmp(mtmd_bitmap_init_from_audio(pcm.size(), pcm.data()));
+    const std::string text = mtmd_default_marker();
+    mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+    const mtmd_bitmap * bmp_ptr = bmp.ptr.get();
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize(ctx, chunks.ptr.get(), &txt, &bmp_ptr, 1) != 0) {
+        return false;
+    }
+    const mtmd_input_chunk * chunk = nullptr;
+    for (size_t i = 0; i < chunks.size(); i++) {
+        if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+            chunk = chunks[i];
+            break;
+        }
+    }
+    if (chunk == nullptr) {
+        return false;
+    }
+
+    mtmd::batch_ptr batch(mtmd_batch_init(ctx));
+    if (mtmd_batch_add_chunk(batch.get(), chunk) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+        return false;
+    }
+    const auto * named_output = mtmd_batch_get_output_ctc(batch.get(), chunk);
+    if (named_output == nullptr || named_output->n_cols != n_classes || named_output->n_frames_input <= 0 ||
+            named_output->n_rows != (named_output->n_frames_input + 7) / 8) {
+        return false;
+    }
+    const auto & named = *named_output;
+    for (int32_t i = 0; i < named.n_rows * named.n_cols; i++) {
+        if (!std::isfinite(named.data[i])) {
+            return false;
+        }
+    }
+    const float * embd = mtmd_batch_get_output_embd(batch.get(), chunk);
+    if (embd == nullptr) {
+        return false;
+    }
+    mtmd::input_chunk_ptr other(mtmd_input_chunk_copy(chunk));
+    const auto * wrong_chunk = mtmd_batch_get_output_ctc(batch.get(), other.get());
+    if (wrong_chunk != nullptr || mtmd_batch_add_chunk(batch.get(), other.get()) == 0) {
+        return false;
+    }
+    out = named.data;
+#ifdef MTMD_WORD_TIMESTAMPS
+    if (named.n_rows != 2) {
+        return false;
+    }
+
+    auto best_label = [&](int32_t row) {
+        const float * values = named.data.data() + row * named.n_cols;
+        return int32_t(std::max_element(values, values + named.n_cols) - values);
+    };
+    const int32_t first = best_label(0);
+    const int32_t second = best_label(1);
+    // CTC blank is not a word label, so skip that generated alignment case
+    if (first != named.n_cols - 1 && second != named.n_cols - 1) {
+        const bool distinct = first != second;
+        const std::string transcript = distinct ? "a b" : "a";
+        const std::string aligner_json =
+            R"json({"model":{"vocab":{"<unk>":0,"\u2581":14964,"a":)json" + std::to_string(first) +
+            R"json(,"b":)json" + std::to_string(second) +
+            R"json(,"\u2581a":)json" + std::to_string(first) +
+            R"json(,"\u2581b":)json" + std::to_string(second) +
+            R"json(},"merges":[["\u2581","a"],["\u2581","b"]]}})json";
+        const auto words = mtmd_align_word_timestamps(transcript, "", nullptr, aligner_json, named.data.data(), named.n_rows, named.n_cols, named.n_frames_input);
+        const std::vector<mtmd_timed_word> expected_words = distinct
+            ? std::vector<mtmd_timed_word>{{"a", 0.0, 0.08}, {"b", 0.08, 0.10}}
+            : std::vector<mtmd_timed_word>{{"a", 0.0, 0.10}};
+        if (words.size() != expected_words.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < words.size(); i++) {
+            if (words[i].text != expected_words[i].text ||
+                    std::fabs(words[i].start_s - expected_words[i].start_s) > 1e-9 ||
+                    std::fabs(words[i].end_s - expected_words[i].end_s) > 1e-9) {
+                return false;
+            }
+        }
+    }
+#endif
+    mtmd_batch_clear(batch.get());
+    return mtmd_batch_get_output_ctc(batch.get(), chunk) == nullptr;
+}
+
 //
 // runner
 //
@@ -4749,6 +4901,46 @@ static std::string get_tmp_gguf_path() {
     // a random id per process avoids clashes between processes that run at the same time
     static const unsigned int proc_id = std::random_device{}();
     return (std::filesystem::temp_directory_path() / ("test-mtmd-model-" + std::to_string(proc_id) + "-" + std::to_string(++id) + ".gguf")).string();
+}
+
+static bool test_cohere_invalid_ctc_shapes() {
+    const int64_t n_embd = 64;
+    const int64_t n_classes = 14965;
+    struct invalid_ctc_case {
+        const char * name;
+        std::vector<int64_t> weight;
+        std::vector<int64_t> bias;
+    };
+    const std::vector<invalid_ctc_case> cases = {
+        {"weight rank",        {n_embd, n_classes, 2}, {n_classes}},
+        {"weight input width", {n_embd - 1, n_classes}, {n_classes}},
+        {"bias rank",          {n_embd, n_classes}, {1, n_classes}},
+        {"bias width",         {n_embd, n_classes}, {n_classes - 1}},
+    };
+    for (const auto & item : cases) {
+        mmproj_writer w;
+        test_model tm;
+        tm.ctc_weight_shape = item.weight;
+        tm.ctc_bias_shape   = item.bias;
+        if (!make_mmproj(PROJECTOR_TYPE_COHERE_ASR_V2, w, tm)) {
+            return false;
+        }
+        const std::string fname = get_tmp_gguf_path();
+        gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+        llama_model_ptr text_model = make_text_model(tm.n_embd_out, tm.text_mrope);
+        mtmd_context_params params = mtmd_context_params_default();
+        params.use_gpu               = false;
+        params.warmup                = false;
+        params.print_timings         = false;
+        params.enable_word_timestamps = true;
+        mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model.get(), params));
+        std::filesystem::remove(fname);
+        if (ctx) {
+            printf("    malformed CTC %s was accepted\n", item.name);
+            return false;
+        }
+    }
+    return true;
 }
 
 struct backend_config {
@@ -5006,6 +5198,45 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
     rc.check(name, std::move(out), n_rows);
 }
 
+static bool test_prompt_special_tokens(mtmd_context * ctx, const llama_vocab * vocab) {
+    for (const bool add_special : {true, false}) {
+        mtmd_input_text text = { "tok_10", strlen("tok_10"), false, true };
+        mtmd_input_part part = { &text, nullptr };
+        const mtmd_input_part * parts[] = { &part };
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        if (mtmd_tokenize_from_parts(ctx, chunks.ptr.get(), parts, 1, add_special) != 0) {
+            return false;
+        }
+        std::vector<llama_token> actual;
+        for (size_t i = 0; i < chunks.size(); i++) {
+            size_t n_tokens = 0;
+            const auto * tokens = mtmd_input_chunk_get_tokens_text(chunks[i], &n_tokens);
+            if (tokens != nullptr) {
+                actual.insert(actual.end(), tokens, tokens + n_tokens);
+            }
+        }
+        llama_token middle[16];
+        const int n_middle = llama_tokenize(vocab, text.text, text.text_len, middle, 16, false, true);
+        if (n_middle < 0) {
+            return false;
+        }
+        std::vector<llama_token> expected(middle, middle + n_middle);
+        if (add_special) {
+            expected.insert(expected.begin(), 0);
+            expected.push_back(1);
+        }
+        if (actual != expected) {
+            printf("prompt special tokens: add_special=%d, actual=", add_special);
+            for (const auto token : actual) printf(" %d", token);
+            printf(", expected=");
+            for (const auto token : expected) printf(" %d", token);
+            printf("\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 // returns false on error, if an output is not finite, or if a step grows the compute buffers
 static bool run_model(const std::string & fname, llama_model * text_model, const test_model & tm,
         const backend_config & bc, std::vector<std::vector<float>> & outputs) {
@@ -5015,6 +5246,7 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     params.print_timings = false;
     params.n_threads     = 4;
     params.warmup        = true;
+    params.enable_word_timestamps = tm.enable_word_timestamps;
 
     mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model, params));
     if (!ctx) {
@@ -5038,6 +5270,9 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
             const size_t n = out.size();
             rc.check("gen", std::move(out), n);
         }
+    }
+    if (tm.test_special_tokens && !test_prompt_special_tokens(ctx.get(), llama_model_get_vocab(text_model))) {
+        rc.fail("prompt special tokens", "actual token sequence mismatch");
     }
     return rc.ok;
 }
@@ -5113,6 +5348,7 @@ int main(int argc, char ** argv) {
         }
         tm.test_batch = proj == PROJECTOR_TYPE_INTERNVL;
         tm.test_decode = tm.test_batch || proj == PROJECTOR_TYPE_MLP || proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_QWEN2A;
+        tm.test_special_tokens = proj == PROJECTOR_TYPE_MLP;
         printf("%s\n", name.c_str());
         if (!tm.todo.empty() && !run_todo) {
             printf("  TODO: %s\n", tm.todo.c_str());
@@ -5159,6 +5395,9 @@ int main(int argc, char ** argv) {
             }
         }
         std::filesystem::remove(fname);
+        if (proj == PROJECTOR_TYPE_COHERE_ASR_V2 && !test_cohere_invalid_ctc_shapes()) {
+            ok = false;
+        }
 
         printf("  %s\n", ok ? "OK" : "FAIL");
         ok ? n_ok++ : n_fail++;

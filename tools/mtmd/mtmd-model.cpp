@@ -1584,7 +1584,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool load_word_timestamps) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4461,6 +4461,9 @@ struct mtmd_model_loader {
                 } break;
             case PROJECTOR_TYPE_COHERE_ASR_V2:
                 {
+                    if (load_word_timestamps) {
+                        get_string(KEY_A_TOKENIZER, hparams.alignment_tokenizer_json, false);
+                    }
                     hparams.mel_filters = get_vector(TN_MEL_FILTERS);
                     hparams.window      = get_vector(TN_WINDOW);
 
@@ -4495,7 +4498,20 @@ struct mtmd_model_loader {
                         layer.ff_down_1_b = get_tensor(mtmd_format(TN_FFN_DOWN_1, prefix, il, "bias"));
                     }
 
-                    model.mm_fc_w = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
+                    model.mm_fc_w   = get_tensor(mtmd_format(TN_MM_AUDIO_FC, "weight"));
+                    if (load_word_timestamps) {
+                        model.ctc_out_w = get_tensor(mtmd_format(TN_CTC_OUT, "weight"), false);
+                        model.ctc_out_b = get_tensor(mtmd_format(TN_CTC_OUT, "bias"), false);
+                        if ((model.ctc_out_w == nullptr) != (model.ctc_out_b == nullptr)) {
+                            throw std::runtime_error("Cohere ASR requires both CTC weight and bias");
+                        }
+                        if (model.ctc_out_w != nullptr &&
+                                (ggml_n_dims(model.ctc_out_w) != 2 || model.ctc_out_w->ne[0] != hparams.n_embd ||
+                                 model.ctc_out_w->ne[1] <= 1 || model.ctc_out_w->ne[1] > std::numeric_limits<int32_t>::max() ||
+                                 ggml_n_dims(model.ctc_out_b) != 1 || model.ctc_out_b->ne[0] != model.ctc_out_w->ne[1])) {
+                            throw std::runtime_error(mtmd_format("%s: unexpected Cohere CTC tensor layout\n", __func__));
+                        }
+                    }
                 } break;
             case PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE:
                 {
@@ -4946,7 +4962,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.load_word_timestamps);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));

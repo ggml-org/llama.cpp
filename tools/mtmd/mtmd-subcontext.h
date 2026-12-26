@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "mtmd-impl.h"
+#include "mtmd-timestamps.h"
 #include "mtmd-model.h"
 
 #include <stddef.h>
@@ -29,6 +30,7 @@ enum mtmd_flash_attn_type {
 struct mtmd_subctx_params {
     enum mtmd_flash_attn_type flash_attn_type;
     bool warmup;
+    bool enable_word_timestamps;
 };
 
 // the device the weights and the graphs are placed on, nullptr means CPU
@@ -156,6 +158,7 @@ struct mtmd_subctx_kokoro_io {
 
 struct mtmd_output {
     std::vector<float> host;
+    mtmd_output_ctc ctc;
     size_t n_elements = 0;
     ggml_context_ptr ctx;
     std::shared_ptr<ggml_backend_buffer> buf;
@@ -228,6 +231,7 @@ struct mtmd_subcontext {
     bool is_allocated = false;
 
     bool debug_output_embeddings = false;
+    const bool enable_word_timestamps;
 
     bool support_batch = false;
 

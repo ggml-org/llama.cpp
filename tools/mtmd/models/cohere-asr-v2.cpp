@@ -85,6 +85,12 @@ ggml_cgraph * mtmd_graph_cohere_asr_v2::build() {
         x = build_ffn(x, layer.ff_up_1_w, layer.ff_up_1_b, layer.ff_gate_1_w, layer.ff_gate_1_b, layer.ff_down_1_w, layer.ff_down_1_b, FFN_SILU, il);
         cur = ggml_add(ctx0, cur, ggml_scale(ctx0, x, 0.5f));
         cb(cur, "layer_out", il);
+
+        if (il == word_timestamp_layer && model.ctc_out_w != nullptr && enable_word_timestamps) {
+            ggml_tensor * ctc_logits = ggml_add(ctx0, build_mm(model.ctc_out_w, cur), model.ctc_out_b);
+            cb(ctc_logits, "ctc_logits", -1);
+            ggml_build_forward_expand(gf, ctc_logits);
+        }
     }
 
     cur = build_norm(cur, model.post_ln_w, nullptr, NORM_TYPE_RMS, eps, -1);

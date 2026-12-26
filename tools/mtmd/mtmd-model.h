@@ -194,6 +194,8 @@ struct mtmd_hparams {
     std::vector<float> mel_filters;
     std::vector<float> window;
 
+    std::string alignment_tokenizer_json;
+
     // nemotron transcribe
     int32_t audio_rope_dims = 0;
     int32_t spk_n_embd      = 0;
@@ -1727,6 +1729,7 @@ struct mtmd_model_params {
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
+    bool load_word_timestamps = false;
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };

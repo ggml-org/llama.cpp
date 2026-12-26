@@ -620,6 +620,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* enable_word_timestamps */ false,
     };
     return params;
 }
@@ -953,6 +954,7 @@ struct mtmd_context {
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
+        model_params.load_word_timestamps        = ctx_params.enable_word_timestamps;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
@@ -981,6 +983,7 @@ struct mtmd_context {
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
             /* warmup            */ ctx_params.warmup,
+            /* enable_word_timestamps */ ctx_params.enable_word_timestamps,
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -2867,6 +2870,7 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
         return 0;
     }
     output.release_buffer();
+    output.ctc = {};
     out_embd.clear();
     if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
         if (!ctx->ctx_v) {
@@ -4932,6 +4936,7 @@ void mtmd_batch_free(mtmd_batch * batch) {
 void mtmd_batch_clear(mtmd_batch * batch) {
     batch->entries.clear();
     batch->output.release_buffer();
+    batch->output.ctc = {};
     batch->encoded = false;
 }
 
@@ -5053,6 +5058,13 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * 
     return (offset + mtmd_input_chunk_get_n_tokens(chunk))*width <= batch->output.host.size() ? data + offset*width : nullptr;
 }
 
+const mtmd_output_ctc * mtmd_batch_get_output_ctc(const mtmd_batch * batch, const mtmd_input_chunk * chunk) {
+    if (batch->entries.size() != 1 || batch->entries.front() != chunk || batch->output_offset(chunk) < 0 || batch->output.ctc.data.empty()) {
+        return nullptr;
+    }
+    return &batch->output.ctc;
+}
+
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     auto proj_type = ctx->proj_type_v();
     if (chunk && chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
@@ -5093,6 +5105,13 @@ int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
         return -1;
     }
     return ctx->ctx_a->model.hparams.audio_sample_rate;
+}
+
+const char * mtmd_get_alignment_tokenizer_json(const mtmd_context * ctx) {
+    if (!ctx->ctx_a || ctx->ctx_a->model.hparams.alignment_tokenizer_json.empty()) {
+        return nullptr;
+    }
+    return ctx->ctx_a->model.hparams.alignment_tokenizer_json.c_str();
 }
 
 mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_image_preprocessor * preproc,
