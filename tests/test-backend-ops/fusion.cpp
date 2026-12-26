@@ -4774,6 +4774,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                               "permuted_view"}) {
         test_cases.emplace_back(new test_epilogue_alias(mode));
     }
+    // mat-vec + bias [+ residual] for every weight type with a plain mat-vec kernel; n = 2 takes the unfused path
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0,
+                             GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int64_t n : {1, 2}) {
+            for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{"add"}, {"add", "add"}}) {
+                test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 1000, n, 1024, ops));
+                test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 1000, n, 1024, ops, GGML_TYPE_F32, true));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, 1, 1024, MUL_MAT_ADD_RES_MM));
+        test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, 1, 1024, MUL_MAT_ADD_RES_INPLACE));
+        test_cases.emplace_back(new test_mul_mat_add(type_a, 1024, 1, 1024, MUL_MAT_ADD_B_INPLACE));
+    }
     // BF16 mat-vec with short rows and the fused bias written in place (x_bias == dst)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
