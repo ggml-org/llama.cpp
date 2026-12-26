@@ -491,6 +491,8 @@ struct mock_config {
     bool cpy_n;
     bool cpy_n_result;
     int  set_calls;
+    int  set_2d_calls;
+    int  get_2d_calls;
     int  set_n_calls;
     int  get_n_calls;
     int  cpy_n_calls;
@@ -505,6 +507,8 @@ static void mock_config_reset(bool set_n, bool get_n, bool cpy_n, bool cpy_n_res
     g_mock.cpy_n = cpy_n;
     g_mock.cpy_n_result = cpy_n_result;
     g_mock.set_calls = 0;
+    g_mock.set_2d_calls = 0;
+    g_mock.get_2d_calls = 0;
     g_mock.set_n_calls = 0;
     g_mock.get_n_calls = 0;
     g_mock.cpy_n_calls = 0;
@@ -690,6 +694,88 @@ static bool test_mock_set_get_n(bool with_hooks) {
     return true;
 }
 
+static void mock_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    g_mock.set_2d_calls++;
+    for (size_t i = 0; i < n_copies; i++) {
+        mock_buffer_set_tensor(buffer, tensor, (const uint8_t *) data + i*stride_data, offset + i*stride_tensor, size);
+    }
+}
+
+static void mock_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    g_mock.get_2d_calls++;
+    for (size_t i = 0; i < n_copies; i++) {
+        mock_buffer_get_tensor(buffer, tensor, (uint8_t *) data + i*stride_data, offset + i*stride_tensor, size);
+    }
+}
+
+static bool test_mock_batch_2d() {
+    mock_config_reset(false, false, false, true);
+
+    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() + 2048, NULL, true }));
+    if (!ctx) {
+        return false;
+    }
+
+    std::vector<ggml_tensor *> tensors;
+    ggml_backend_buffer_ptr buf = alloc_tensors(ctx.get(), mock_buft(), { 8 }, tensors);
+    if (!buf) {
+        return false;
+    }
+    buf->iface.set_tensor_2d = mock_buffer_set_tensor_2d;
+    buf->iface.get_tensor_2d = mock_buffer_get_tensor_2d;
+
+    ggml_tensor * t = tensors[0];
+    ggml_tensor * batch[] = { t, t, t };
+    const size_t sizes[] = { 4, 4, 4 };
+    uint8_t input[32];
+    for (size_t i = 0; i < sizeof(input); i++) {
+        input[i] = (uint8_t) (i + 1);
+    }
+
+    const struct {
+        size_t stride_tensor;
+        size_t stride_data;
+        int    calls;
+    } cases[] = {
+        { 4, 4, 1 },
+        { 8, 6, 1 },
+        { 0, 4, 0 },
+        { 4, 0, 0 },
+        { 3, 4, 0 },
+        { 4, 3, 0 },
+    };
+
+    bool ok = true;
+    for (const auto & c : cases) {
+        const size_t offsets[] = { 1, 1 + c.stride_tensor, 1 + 2*c.stride_tensor };
+        const size_t data_offsets[] = { 2, 2 + c.stride_data, 2 + 2*c.stride_data };
+        uint8_t expected_set[32] = {};
+        uint8_t expected_get[32] = {};
+        uint8_t output[32] = {};
+        for (size_t i = 0; i < 3; i++) {
+            memcpy(expected_set + offsets[i], input + data_offsets[i], sizes[i]);
+            memcpy(expected_get + data_offsets[i], input + offsets[i], sizes[i]);
+        }
+
+        mock_config_reset(false, false, false, true);
+        memset(t->data, 0, sizeof(input));
+        ggml_backend_tensor_set_n(batch, input, offsets, sizes, data_offsets, 3);
+        const bool set_ok = memcmp(t->data, expected_set, sizeof(input)) == 0;
+
+        memcpy(t->data, input, sizeof(input));
+        ggml_backend_tensor_get_n(batch, output, offsets, sizes, data_offsets, 3);
+        if (!set_ok || memcmp(output, expected_get, sizeof(output)) != 0 ||
+                g_mock.set_2d_calls != c.calls || g_mock.get_2d_calls != c.calls) {
+            fprintf(stderr, "batch strides (%zu, %zu): set/get 2D calls %d/%d, expected %d each\n",
+                    c.stride_tensor, c.stride_data, g_mock.set_2d_calls, g_mock.get_2d_calls, c.calls);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 // verify that copy_n respects the all-or-nothing contract of cpy_tensor_n
 static bool test_mock_copy_n(bool hook_result) {
     mock_config_reset(false, false, true, hook_result);
@@ -851,6 +937,7 @@ static bool test_mock() {
     return
         test_mock_set_get_n(true)  &&
         test_mock_set_get_n(false) &&
+        test_mock_batch_2d()       &&
         test_mock_copy_n(true)     &&
         test_mock_copy_n(false)    &&
         test_mock_grouping()       &&
