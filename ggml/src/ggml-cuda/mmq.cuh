@@ -856,11 +856,10 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const bool tiles_by_col = args.ids_dst && ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst, J);
 
     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
-#ifdef GGML_USE_HIP
     // Use tiling when Stream-K is unlikely to improve performance:
     // Prefer tiling after one full wave for per-column tiles and two waves for other layouts.
     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
-    const bool force_tiling = multi_block_cu &&
+    const bool force_tiling = (multi_block_cu || (GGML_CUDA_CC_IS_NVIDIA(cc) && args.ids_dst != nullptr)) &&
         ((tiles_by_col && ntiles_dst >= stream_k_blocks) ||
          tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
          k_chunks <= config.occupancy * tiles_nwaves);
@@ -876,7 +875,6 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
              ntj_fd, make_uint3(0, 0, 0), args.type_dst);
         return;
     }
-#endif // GGML_USE_HIP
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
