@@ -45,6 +45,32 @@ def test_reasoning_effort_rejected_by_template():
     assert res.status_code == 200, res.body
 
 
+def test_tool_call_arguments_rejected_by_template():
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/Qwen4-35B-A3B.jinja'
+    server.start()
+
+    for arguments in ["[1,2]", "42", "true", '"hello"', "null", [1, 2]]:
+        res = server.make_request("POST", "/v1/chat/completions", data={
+            "max_tokens": 1,
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": arguments},
+                    },
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+            ],
+        })
+        assert res.status_code == 400, f"arguments={arguments!r}: {res.body}"
+        assert res.body["error"]["type"] == "invalid_request_error", res.body
+        assert "must be a JSON object" in res.body["error"]["message"], res.body
+
+
 @pytest.mark.parametrize("tools", [None, [], [TEST_TOOL]])
 @pytest.mark.parametrize("template_name,reasoning,expected_end", [
     ("deepseek-ai-DeepSeek-R1-Distill-Qwen-32B",  "on", "<think>\n"),
