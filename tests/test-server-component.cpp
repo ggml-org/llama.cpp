@@ -1847,6 +1847,51 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_responses_namespace_restore(testing & t) {
+    server_task_result_cmpl_final result{};
+    result.oaicompat_msg.role = "assistant";
+    result.oaicompat_msg.tool_calls = {
+        {"mydesk_store__catalog_search", "{\"query\":\"browser\"}", "call_a"},
+        {"get_weather",                  "{}",                      "call_b"},
+        {"other_store__catalog_search",  "{}",                      "call_c"},
+    };
+    result.oaicompat_resp_ns_map = json {
+        {"mydesk_store__catalog_search", {{"namespace", "mydesk_store"}, {"name", "catalog_search"}}},
+        {"other_store__catalog_search",  {{"namespace", "other_store"},  {"name", "catalog_search"}}},
+    };
+    result.stop = STOP_TYPE_EOS;
+
+    // non-streaming formation restores namespace + name from the table
+    const auto   response = result.to_json_oaicompat_resp();
+    const auto & output   = response.at("output");
+    t.assert_equal("output item count", (size_t) 3, output.size());
+    t.assert_true("namespaced name restored", output.at(0).at("name") == "catalog_search");
+    t.assert_true("namespace restored", output.at(0).at("namespace") == "mydesk_store");
+    t.assert_true("second namespace restored", output.at(2).at("name") == "catalog_search" && output.at(2).at("namespace") == "other_store");
+    t.assert_true("flat call passes through", output.at(1).at("name") == "get_weather");
+    t.assert_true("flat call has no namespace", !output.at(1).contains("namespace"));
+    t.assert_true("call ids unchanged", output.at(0).at("call_id") == "call_call_a" && output.at(2).at("call_id") == "call_call_c");
+    t.assert_true("arguments unchanged", output.at(0).at("arguments") == "{\"query\":\"browser\"}");
+
+    // streaming formation of the final result carries the same restored items
+    const auto   events   = result.to_json_oaicompat_resp_stream();
+    const auto & terminal = events.at(events.size() - 1);
+    const auto & streamed = terminal.at("data").at("response").at("output");
+    t.assert_equal("streamed item count", output.size(), streamed.size());
+    for (size_t i = 0; i < output.size(); ++i) {
+        t.assert_true("streamed item matches non-streamed", streamed.at(i) == output.at(i));
+    }
+
+    // an empty table leaves every name untouched (restore is total)
+    server_task_result_cmpl_final plain{};
+    plain.oaicompat_msg.role       = "assistant";
+    plain.oaicompat_msg.tool_calls = {{"mydesk_store__catalog_search", "{}", "call_a"}};
+    plain.stop                     = STOP_TYPE_EOS;
+    const auto plain_response = plain.to_json_oaicompat_resp();
+    t.assert_true("no table, name untouched", plain_response.at("output").at(0).at("name") == "mydesk_store__catalog_search");
+    t.assert_true("no table, no namespace", !plain_response.at("output").at(0).contains("namespace"));
+}
+
 static void test_server_slot_sched_paused(testing & t) {
     server_prompt prompt;
     server_slot_sched sched;
@@ -1922,6 +1967,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("responses_namespace_restore",     test_responses_namespace_restore);
 
     return t.summary();
 }

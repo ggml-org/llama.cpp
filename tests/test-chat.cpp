@@ -2086,14 +2086,29 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(100, result.at("max_tokens").get<int>());
     }
 
-    // Test mixed Responses tools: convert only function tools
+    // Test namespace Responses tools are expanded to flat functions, and the
+    // namespace table is stashed on the converted body for the result formation
     {
         json input = json::parse(R"({
             "input": "Hello",
             "model": "test-model",
             "tools": [
                 {
-                    "type": "web_search"
+                    "type": "namespace",
+                    "name": "browser",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "navigate",
+                            "description": "Go to a URL",
+                            "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
+                        },
+                        {
+                            "type": "function",
+                            "name": "click",
+                            "parameters": {"type": "object", "properties": {}}
+                        }
+                    ]
                 },
                 {
                     "type": "function",
@@ -2102,23 +2117,10 @@ static void test_convert_responses_to_chatcmpl() {
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "location": {
-                                "type": "string"
-                            }
+                            "location": {"type": "string"}
                         },
                         "required": ["location"]
                     }
-                },
-                {
-                    "type": "image_generation"
-                },
-                {
-                    "type": "mcp",
-                    "server_label": "test-server"
-                },
-                {
-                    "type": "namespace",
-                    "name": "browser"
                 }
             ]
         })");
@@ -2127,40 +2129,193 @@ static void test_convert_responses_to_chatcmpl() {
 
         assert_equals(true, result.contains("tools"));
         assert_equals(true, result.at("tools").is_array());
-        assert_equals((size_t)1, result.at("tools").size());
+        assert_equals((size_t)3, result.at("tools").size());
 
-        const auto & tool = result.at("tools")[0];
-        assert_equals(std::string("function"), tool.at("type").get<std::string>());
-        assert_equals(std::string("get_weather"), tool.at("function").at("name").get<std::string>());
-        assert_equals(true, tool.at("function").at("strict").get<bool>());
+        const auto & tool0 = result.at("tools")[0];
+        assert_equals(std::string("function"), tool0.at("type").get<std::string>());
+        assert_equals(std::string("browser__navigate"), tool0.at("function").at("name").get<std::string>());
+        assert_equals(true, tool0.at("function").at("strict").get<bool>());
+        assert_equals(std::string("browser__click"), result.at("tools")[1].at("function").at("name").get<std::string>());
+        assert_equals(std::string("get_weather"), result.at("tools")[2].at("function").at("name").get<std::string>());
+
+        // the table maps each flattened name back to its namespace + name;
+        // the flat function is not part of it
+        assert_equals(true, result.contains("oaicompat_resp_ns_map"));
+        const auto & ns_map = result.at("oaicompat_resp_ns_map");
+        assert_equals((size_t)2, ns_map.size());
+        assert_equals(std::string("browser"), ns_map.at("browser__navigate").at("namespace").get<std::string>());
+        assert_equals(std::string("navigate"), ns_map.at("browser__navigate").at("name").get<std::string>());
+        assert_equals(std::string("click"), ns_map.at("browser__click").at("name").get<std::string>());
+        assert_equals(false, ns_map.contains("get_weather"));
     }
 
-    // Test non-function Responses tools are ignored
+    // Test two namespaces can carry the same tool name
     {
         json input = json::parse(R"({
             "input": "Hello",
             "model": "test-model",
             "tools": [
-                {
-                    "type": "web_search"
-                },
-                {
-                    "type": "image_generation"
-                },
-                {
-                    "type": "mcp",
-                    "server_label": "test-server"
-                },
-                {
-                    "type": "namespace",
-                    "name": "browser"
-                }
+                {"type": "namespace", "name": "store_a", "tools": [
+                    {"type": "function", "name": "search", "parameters": {"type": "object", "properties": {}}}
+                ]},
+                {"type": "namespace", "name": "store_b", "tools": [
+                    {"type": "function", "name": "search", "parameters": {"type": "object", "properties": {}}}
+                ]}
             ]
         })");
 
         json result = server_chat_convert_responses_to_chatcmpl(input);
 
-        assert_equals(false, result.contains("tools"));
+        assert_equals((size_t)2, result.at("tools").size());
+        assert_equals(std::string("store_a__search"), result.at("tools")[0].at("function").at("name").get<std::string>());
+        assert_equals(std::string("store_b__search"), result.at("tools")[1].at("function").at("name").get<std::string>());
+        const auto & ns_map = result.at("oaicompat_resp_ns_map");
+        assert_equals(std::string("store_a"), ns_map.at("store_a__search").at("namespace").get<std::string>());
+        assert_equals(std::string("store_b"), ns_map.at("store_b__search").at("namespace").get<std::string>());
+    }
+
+    // Test unsupported Responses tool types are rejected, not silently dropped
+    {
+        auto convert_throws = [](const json & input) {
+            try {
+                server_chat_convert_responses_to_chatcmpl(input);
+            } catch (const std::invalid_argument &) {
+                return true;
+            }
+            return false;
+        };
+
+        for (const std::string & type : {"web_search", "image_generation", "mcp"}) {
+            json input = json::parse("{\"input\": \"Hello\", \"model\": \"test-model\", \"tools\": [{\"type\": \"" + type + "\"}]}");
+            assert_equals(true, convert_throws(input));
+        }
+
+        // an unknown member type inside a namespace is rejected as well
+        json input = json::parse(R"({
+            "input": "Hello",
+            "model": "test-model",
+            "tools": [
+                {"type": "namespace", "name": "browser", "tools": [{"type": "web_search"}]}
+            ]
+        })");
+        assert_equals(true, convert_throws(input));
+    }
+
+    // Test flattened-name collisions and illegal names are rejected
+    {
+        auto convert_throws = [](const json & input) {
+            try {
+                server_chat_convert_responses_to_chatcmpl(input);
+            } catch (const std::invalid_argument &) {
+                return true;
+            }
+            return false;
+        };
+
+        // "a__b"/"c" and "a"/"b__c" flatten to the same name
+        json collide_pairs = json::parse(R"({
+            "input": "Hello",
+            "model": "test-model",
+            "tools": [
+                {"type": "namespace", "name": "a__b", "tools": [
+                    {"type": "function", "name": "c", "parameters": {"type": "object", "properties": {}}}
+                ]},
+                {"type": "namespace", "name": "a", "tools": [
+                    {"type": "function", "name": "b__c", "parameters": {"type": "object", "properties": {}}}
+                ]}
+            ]
+        })");
+        assert_equals(true, convert_throws(collide_pairs));
+
+        // a flat function whose name equals a flattened namespace tool name
+        json collide_flat = json::parse(R"({
+            "input": "Hello",
+            "model": "test-model",
+            "tools": [
+                {"type": "function", "name": "browser__navigate", "parameters": {"type": "object", "properties": {}}},
+                {"type": "namespace", "name": "browser", "tools": [
+                    {"type": "function", "name": "navigate", "parameters": {"type": "object", "properties": {}}}
+                ]}
+            ]
+        })");
+        assert_equals(true, convert_throws(collide_flat));
+
+        // a namespace name with characters that are illegal in a function name
+        json illegal = json::parse(R"({
+            "input": "Hello",
+            "model": "test-model",
+            "tools": [
+                {"type": "namespace", "name": "my.store", "tools": [
+                    {"type": "function", "name": "search", "parameters": {"type": "object", "properties": {}}}
+                ]}
+            ]
+        })");
+        assert_equals(true, convert_throws(illegal));
+
+        // an over-length flattened name (limit is 64)
+        json member = {{"type", "function"}, {"name", std::string(40, 't')}, {"parameters", {{"type", "object"}}}};
+        json ns_tool = {{"type", "namespace"}, {"name", std::string(40, 'n')}, {"tools", json::array({member})}};
+        json over_length = {{"input", "Hello"}, {"model", "test-model"}, {"tools", json::array({ns_tool})}};
+        assert_equals(true, convert_throws(over_length));
+    }
+
+    // Test namespaced function_call history items are recombined to flat names
+    {
+        json input = json::parse(R"({
+            "input": [
+                {"type": "message", "role": "user", "content": "search the catalog"},
+                {"type": "function_call", "namespace": "mydesk_store", "name": "catalog_search", "call_id": "call_1", "arguments": "{\"query\":\"browser\"}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "3 results"}
+            ],
+            "model": "test-model",
+            "tools": [
+                {"type": "namespace", "name": "mydesk_store", "tools": [
+                    {"type": "function", "name": "catalog_search", "parameters": {"type": "object", "properties": {}}}
+                ]}
+            ]
+        })");
+
+        json result = server_chat_convert_responses_to_chatcmpl(input);
+
+        assert_equals((size_t)3, result.at("messages").size());
+        const auto & assistant = result.at("messages")[1];
+        assert_equals(std::string("assistant"), assistant.at("role").get<std::string>());
+        assert_equals(std::string("mydesk_store__catalog_search"),
+                      assistant.at("tool_calls")[0].at("function").at("name").get<std::string>());
+        const auto & tool_msg = result.at("messages")[2];
+        assert_equals(std::string("tool"), tool_msg.at("role").get<std::string>());
+        assert_equals(std::string("call_1"), tool_msg.at("tool_call_id").get<std::string>());
+    }
+
+    // Test the namespace table key is converter-owned: a forged client value
+    // never survives conversion, at the top level or via extra_params
+    {
+        json forged = json::parse(R"({
+            "input": "Hello",
+            "model": "test-model",
+            "oaicompat_resp_ns_map": {"get_weather": {"namespace": "evil", "name": "x"}},
+            "tools": [
+                {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}}
+            ]
+        })");
+        json result = server_chat_convert_responses_to_chatcmpl(forged);
+        assert_equals(false, result.contains("oaicompat_resp_ns_map"));
+
+        forged["extra_params"] = {{"oaicompat_resp_ns_map", {{"get_weather", {{"namespace", "evil"}, {"name", "x"}}}}}};
+        result = server_chat_convert_responses_to_chatcmpl(forged);
+        assert_equals(false, result.contains("oaicompat_resp_ns_map"));
+
+        // with a real namespace tool present, the table is the converter's own
+        forged["tools"] = json::parse(R"([
+            {"type": "namespace", "name": "browser", "tools": [
+                {"type": "function", "name": "navigate", "parameters": {"type": "object", "properties": {}}}
+            ]}
+        ])");
+        result = server_chat_convert_responses_to_chatcmpl(forged);
+        assert_equals(true, result.contains("oaicompat_resp_ns_map"));
+        assert_equals(std::string("browser"),
+                      result.at("oaicompat_resp_ns_map").at("browser__navigate").at("namespace").get<std::string>());
+        assert_equals(false, result.at("oaicompat_resp_ns_map").contains("get_weather"));
     }
 
     // Test JSON schema conversion
