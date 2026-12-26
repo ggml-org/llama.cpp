@@ -1,14 +1,15 @@
 /**
- * The Hugging Face account as a way to sign in to the Hub's MCP server.
+ * The Hugging Face account's token for the Hub's MCP server.
  *
- * The app has one Hugging Face sign-in, for sharing and the Hub alike, made with or without the
- * Hub's MCP server. Once signed in, that server takes the account's token as a Bearer header and
- * answers for the user, with no switch to turn on. Only the Hub's own MCP endpoint gets the token.
+ * The Hub's MCP server signs in like any other server. Without a sign-in of its own, it takes the
+ * token of the account the app is signed in with, if that token lets it act for the account, so
+ * the user does not sign in twice. Only the Hub's own MCP endpoint gets the token.
  */
 
 import { errorMessage, isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 import { HEADERS, HUGGING_FACE_ENABLED, HUGGING_FACE_MCP_SCOPE } from '#lib/constants/index.ts';
 import { bearerTokenOf, hasAuthorizationHeader } from '#lib/extensions/mcp/bearer-token.ts';
+import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 import { huggingFace } from '#lib/stores/index.ts';
 import { toast } from 'svelte-sonner';
 
@@ -33,11 +34,47 @@ export function huggingFaceAccountHeaders(
 	return { [HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${token}` };
 }
 
-/** The account's header for a server, with the token held now. */
+/** The account's token the Hub's MCP server refused: not sent again, so its own sign-in works. */
+let refusedToken: string | null = null;
+
+/** The account's header for a server, with the token held now. The server's own sign-in wins. */
 export function currentHuggingFaceAccountHeaders(
-	server: HuggingFaceAccountServer
+	server: HuggingFaceAccountServer & { id: string }
 ): Record<string, string> | undefined {
-	return huggingFaceAccountHeaders(server, HUGGING_FACE_ENABLED ? huggingFace.accessToken : null);
+	if (!HUGGING_FACE_ENABLED || !huggingFace.grants(HUGGING_FACE_MCP_SCOPE)) return undefined;
+
+	const token = huggingFace.accessToken;
+
+	if (token === refusedToken || mcpOAuthFlow.isSignedIn(server)) return undefined;
+
+	return huggingFaceAccountHeaders(server, token);
+}
+
+/** The account's token among the headers a server was sent, if it was sent that and not its own. */
+export function sentHuggingFaceAccountToken(
+	server: HuggingFaceAccountServer,
+	sentHeaders: Record<string, string> | undefined
+): string | null {
+	if (hasAuthorizationHeader(server.headers)) return null;
+
+	return sentHeaders?.[HEADERS.AUTHORIZATION]?.slice(HEADERS.BEARER.length) ?? null;
+}
+
+/**
+ * Stops sending the account's token once a server refused it.
+ * @returns Whether that token is what the server was sent, so it is worth connecting without it
+ */
+export function dropRefusedHuggingFaceAccount(
+	server: HuggingFaceAccountServer,
+	sentHeaders: Record<string, string> | undefined
+): boolean {
+	const sent = sentHuggingFaceAccountToken(server, sentHeaders);
+
+	if (!sent) return false;
+
+	refusedToken = sent;
+
+	return true;
 }
 
 /** Renews the account's token when it is due, so the next connection is built with a live one. */
@@ -47,7 +84,7 @@ export async function refreshHuggingFaceAccount(server: HuggingFaceAccountServer
 	try {
 		await huggingFace.freshToken();
 	} catch {
-		// a failed renewal leaves the old token, which the server refuses: the card says so
+		// a failed renewal leaves the old token: once refused, the server connects without it
 	}
 }
 
@@ -76,11 +113,4 @@ export function signOutHuggingFaceAccountOf(server: HuggingFaceAccountServer): v
 	const token = bearerTokenOf(server.headers);
 
 	if (token && token === huggingFace.accessToken) huggingFace.signOut();
-}
-
-/** Whether the account is signed in and its token lets the Hub's MCP server act for it. */
-export function huggingFaceAccountCanSignIn(): boolean {
-	return (
-		HUGGING_FACE_ENABLED && huggingFace.user !== null && huggingFace.grants(HUGGING_FACE_MCP_SCOPE)
-	);
 }

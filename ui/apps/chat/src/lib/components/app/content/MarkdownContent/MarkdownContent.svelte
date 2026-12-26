@@ -29,7 +29,7 @@
 		MERMAID_LANGUAGE,
 		SVG
 	} from '#lib/constants/index.ts';
-	import { AttachmentType, BooleanString, ColorMode, UrlProtocol } from '#lib/enums/index.ts';
+	import { AttachmentType, BooleanString, UrlProtocol } from '#lib/enums/index.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
 	import { mediaGalleryStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
@@ -37,7 +37,6 @@
 		copyCodeToClipboard,
 		copyToClipboard,
 		getImageErrorFallbackHtml,
-		loadHighlightTheme,
 		preprocessLaTeX,
 		splitGluedClosingCodeFences
 	} from '#lib/utils/index.ts';
@@ -51,7 +50,6 @@
 	import DOMPurify from 'dompurify';
 	import type { Root as HastRoot, RootContent as HastRootContent } from 'hast';
 	import type { Root as MdastRoot } from 'mdast';
-	import { mode } from 'mode-watcher';
 	import { onDestroy, tick } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 
@@ -620,13 +618,6 @@
 			isProcessing = false;
 		}
 	}
-
-	$effect(() => {
-		const currentMode = mode.current;
-		const isDark = currentMode === ColorMode.DARK;
-
-		loadHighlightTheme(isDark);
-	});
 
 	$effect(() => {
 		updateRenderedBlocks(content);
