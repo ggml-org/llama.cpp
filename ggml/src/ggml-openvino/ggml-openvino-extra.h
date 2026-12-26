@@ -336,7 +336,7 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
 // A requantized weight keeps an integer zero point, also a MoE expert that the GPU requantizes to Q4_1_64.
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor);
 
-// True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, opt-in with GGML_OPENVINO_ZP_CORRECTION=1.
+// True if a dense asymmetric weight keeps the rounded integer zero point, which the fast compressed MatMul of the GPU plugin needs, and MUL_MAT adds back the rounding error. GPU only, on by default for Q4_1, opt-in with GGML_OPENVINO_ZP_CORRECTION=1 for the other types, off with =0.
 bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor);
 
 // rt_info key on the weight node: the node of the zero-point rounding error of each [row, group] (ggml-quants.cpp)

@@ -1268,8 +1268,12 @@ bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor) {
     default:
         return false;
     }
+    // On by default for Q4_1: llama-quantize uses it for a few sensitive tensors of Q4_0 models (ffn_down), where
+    // the rounded zero point costs ~4% PPL, and the correction costs no measurable speed there.
+    const int zp_default = tensor->type == GGML_TYPE_Q4_1 ? 1 : 0;
     return ggml_openvino_is_gpu() && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
-           !ggml_openvino_use_exact_zero_point(tensor) && ggml_openvino_getenv_int("GGML_OPENVINO_ZP_CORRECTION") > 0;
+           !ggml_openvino_use_exact_zero_point(tensor) &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_ZP_CORRECTION", zp_default) > 0;
 }
 
 // =====================================================
