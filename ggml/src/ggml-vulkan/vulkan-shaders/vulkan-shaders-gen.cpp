@@ -1051,11 +1051,15 @@ void process_shaders() {
                 auto cm2_defines = defines;
                 cm2_defines["COOPMAT2"] = "1";
                 string_to_spv(name, "conv3d_mm.comp", cm2_defines, true, false, true);
+                cm2_defines["ACC_F32"] = "1";
+                string_to_spv(name, "conv3d_mm.comp", cm2_defines, true, false, true, false, "_acc32");
             }
             if (unroll) {
                 auto cm1_defines = defines;
                 cm1_defines["COOPMAT"] = "1";
                 string_to_spv(name, "conv3d_mm.comp", cm1_defines, true, true, false);
+                cm1_defines["ACC_F32"] = "1";
+                string_to_spv(name, "conv3d_mm.comp", cm1_defines, true, true, false, false, "_acc32");
             }
         }
     }
