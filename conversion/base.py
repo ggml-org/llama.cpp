@@ -2186,8 +2186,11 @@ class TextModel(ModelBase):
                 config = json.load(f)
             if config.get("tokenizer_class") != "TokenizersBackend" or config.get("auto_map"):
                 raise ValueError(f"TokenizersBackend fallback requires tokenizer_class=TokenizersBackend and no auto_map in {tokenizer_config}") from exc
-            # Transformers 4 uses PreTrainedTokenizerFast for this backend.
-            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
+            # Transformers 4 uses PreTrainedTokenizerFast for this backend, which expects extra_special_tokens to be a dict.
+            extra_kwargs: dict[str, Any] = {}
+            if isinstance(config.get("extra_special_tokens"), list):
+                extra_kwargs["extra_special_tokens"] = {}
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model, **extra_kwargs)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
@@ -2300,6 +2303,9 @@ class TextModel(ModelBase):
             res = "qwen2"
         if chkhsh == "1444df51289cfa8063b96f0e62b1125440111bc79a52003ea14b6eac7016fd5f":
             # ref: https://huggingface.co/openbmb/MiniCPM-V-4_6
+            res = "qwen35"
+        if chkhsh == "5487aa6b6d0878852c79e0742dfc188f2abaa7711fe7f48469fd28e5a0573afb":
+            # ref: https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B
             res = "qwen35"
         if chkhsh == "66b8d4e19ab16c3bfd89bce5d785fb7e0155e8648708a1f42077cb9fe002c273":
             # ref: https://huggingface.co/alvarobartt/grok-2-tokenizer
