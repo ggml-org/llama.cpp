@@ -56,7 +56,7 @@ var<workgroup> exp_sum_shmem: array<f32, Q_TILE>;
 
 fn calc_softmax_term(kv_idx: u32, q_tile_row: u32, slope: f32) -> f32 {
     var v = select(FLOAT_MIN,
-                   f32(inter_shmem[kv_idx + q_tile_row * KV_TILE]) * params.scale,
+                   f32(inter_shmem[kv_idx + q_tile_row * KV_TILE]),
                    kv_idx < KV_TILE);
 #ifdef LOGIT_SOFTCAP
     v = params.logit_softcap * tanh(v);
@@ -125,7 +125,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
     let head = f32(head_idx);
     let slope = select(1.0, select(pow(params.m1, 2.0 * (head - params.n_head_log2) + 1.0), pow(params.m0, head + 1.0), head < params.n_head_log2), params.max_bias > 0);
 
-    // load q tile into shared memory
+    // Scale Q on load to reduce the risk of overflow in the f16 dot product.
     for (var elem_idx = local_id.x; elem_idx < Q_TILE * HEAD_DIM_QK; elem_idx += WG_SIZE) {
         let q_row = elem_idx / HEAD_DIM_QK;
         let q_col = elem_idx % HEAD_DIM_QK;
@@ -133,7 +133,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
         let global_q_row_offset = q_head_offset + head_q_row * params.stride_q1;
         q_shmem[elem_idx] = f16(select(
             0.0,
-            Q[global_q_row_offset + q_col],
+            Q[global_q_row_offset + q_col] * params.scale,
             head_q_row < params.seq_len_q && q_col < HEAD_DIM_QK));
     }
 
