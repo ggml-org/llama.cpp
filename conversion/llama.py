@@ -75,6 +75,9 @@ class LlamaModel(TextModel):
             # if present, else derive from the target layer count.
             target_num_layers = target_config["num_hidden_layers"]
             aux_layer_ids = eagle3_raw_config.get("eagle_aux_hidden_state_layer_ids")
+            if not aux_layer_ids:
+                # SpecForge nests this under "eagle_config" (e.g. yschoi31/...-Eagle3)
+                aux_layer_ids = eagle3_raw_config.get("eagle_config", {}).get("eagle_aux_hidden_state_layer_ids")
             if aux_layer_ids:
                 target_layers = aux_layer_ids
             else:
