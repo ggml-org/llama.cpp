@@ -4028,6 +4028,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_INPUT_SPECIAL"));
     add_opt(common_arg(
+        {"--cache-reuse-chat"},
+        {"--no-cache-reuse-chat"},
+        "experimental: reuse sampled assistant tokens for matching chat histories across idle slots (default: disabled)\n"
+        "use only with trusted clients, matching text does not identify a session",
+        [](common_params & params, bool value) {
+            params.cache_reuse_chat = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_REUSE_CHAT"));
+    add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
         [](common_params & params, const std::string & value) {

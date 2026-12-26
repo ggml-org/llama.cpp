@@ -191,6 +191,15 @@ struct server_task {
     task_params   params;
     server_tokens tokens;
 
+    // Reply and template metadata for matching idle chat slots before scheduling.
+    struct chat_continuation {
+        std::string reply;
+        common_chat_msg_delimiters delimiters;
+    };
+    bool can_reuse_chat = false; // also gates use as a source for future turns
+    std::unique_ptr<chat_continuation> continuation;
+    std::unique_ptr<server_tokens> canonical_prompt;
+
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
     bool                    cli = false;

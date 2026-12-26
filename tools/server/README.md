@@ -256,6 +256,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--skip-chat-parsing, --no-skip-chat-parsing` | force a pure content parser, even if a Jinja template is specified; model will output everything in the content section, including any reasoning and/or tool calls (default: disabled)<br/>(env: LLAMA_ARG_SKIP_CHAT_PARSING) |
 | `--prefill-assistant, --no-prefill-assistant` | whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)<br/>when this flag is set, if the last message is an assistant message then it will be treated as a full message and not prefilled<br/><br/>(env: LLAMA_ARG_PREFILL_ASSISTANT) |
 | `--chat-input-special, --no-chat-input-special` | experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled)<br/>note: this is not a security feature, do not rely on it to prevent prompt injection<br/>(env: LLAMA_ARG_CHAT_INPUT_SPECIAL) |
+| `--cache-reuse-chat, --no-cache-reuse-chat` | experimental: reuse sampled assistant tokens for matching chat histories across idle slots (default: disabled)<br/>use only with trusted clients, matching text does not identify a session<br/>(env: LLAMA_ARG_CACHE_REUSE_CHAT) |
 | `-sps, --slot-prompt-similarity SIMILARITY` | how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.10, 0.0 = disabled) |
 | `--lora-init-without-apply` | load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: disabled) |
 | `--sleep-idle-seconds SECONDS` | number of seconds of idleness after which the server will sleep (default: -1; -1 = disabled) |
@@ -1537,6 +1538,14 @@ Given a ChatML-formatted json description in `messages`, it returns the predicte
 See [OpenAI Chat Completions API documentation](https://platform.openai.com/docs/api-reference/chat). llama.cpp `/completion`-specific features such as `mirostat` are also supported.
 
 The `response_format` parameter supports both plain JSON output (e.g. `{"type": "json_object"}`) and schema-constrained JSON (e.g. `{"type": "json_object", "schema": {"type": "string", "minLength": 10, "maxLength": 100}}` or `{"type": "json_schema", "schema": {"properties": { "name": { "title": "Name",  "type": "string" }, "date": { "title": "Date",  "type": "string" }, "participants": { "items": {"type: "string" }, "title": "Participants",  "type": "string" } } } }`), similar to other OpenAI-inspired API providers. The OpenAI wrapper form `{"type": "json_schema", "json_schema": {"name": ..., "strict": ..., "schema": {...}}}` is also accepted.
+
+With `--cache-reuse-chat` enabled, send the full history ending in an assistant text reply and a new user message. No extra request fields are needed. This requires `cache_prompt`, a single completion and text-only chat without adapters. Automatic matching uses idle slots when slot similarity matching is enabled. An explicit `id_slot` restricts the search to that slot.
+
+Requests with a top-level `tools` or `tool_calls` field, or any message with `tool_calls` or role `tool`, cannot supply or reuse sampled tokens. This includes empty arrays and requests with `tools` and `tool_choice: "none"`. Ordinary token-ID prefix caching still applies.
+
+If the canonical input matches a resident slot's last chat prompt, a retry uses the actual input IDs of the most recently completed match, excluding its generated answer. Otherwise the server checks whether the sampled reply matches at token boundaries and compares the estimated number of tokens left to evaluate across eligible slots. It keeps normal tokenization on ties or failed validation. The scheduler still checks token IDs for cache reuse.
+
+Use this option only for a single user or a trusted group sharing inference state. Matching text cannot establish session identity. Availability, replacement or eviction of a slot may change prompt token counts and predictions. Leave the option disabled for independent text replay.
 
 `chat_template_kwargs`: Allows sending additional parameters to the json templating system. For example: `{"enable_thinking": false}`
 
