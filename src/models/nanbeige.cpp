@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-impl.h"
 
 void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -31,7 +32,64 @@ void llama_model_nanbeige::load_arch_hparams(llama_model_loader & ml) {
         hparams.n_layer_all = (uint32_t) ((size_t) n_layer_phys * (size_t) n_loops);
     }
 
+    // hybrid KV: per-slot sliding window attention and loop-KV sharing
+    uint32_t n_swa = 0;
+    if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, n_swa, false) && n_swa > 0) {
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hparams.n_swa    = n_swa;
+
+        ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_SINK_TOKENS, hparams.n_swa_sink, false);
+        if (hparams.n_swa_sink >= hparams.n_swa) {
+            throw std::runtime_error(format("invalid sliding_window_sink_tokens: %u >= sliding_window %u", hparams.n_swa_sink, hparams.n_swa));
+        }
+
+        if (!ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl, hparams.n_layer_all, false)) {
+            throw std::runtime_error("sliding_window is set, but sliding_window_pattern is missing");
+        }
+
+        // all layers use the same RoPE parameters
+        hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+        ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+    }
+
+    if (ml.get_key_or_arr(LLM_KV_ATTENTION_KV_SOURCE_MAP, hparams.kv_source_impl, hparams.n_layer_all, false)) {
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            const uint32_t il_src = hparams.kv_source(il);
+            if (il_src > il || !hparams.has_kv(il_src)) {
+                throw std::runtime_error(format("invalid KV source layer %u for layer %u", il_src, il));
+            }
+        }
+    }
+
+    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+        int n_swa_layers = 0;
+        int n_full_layers = 0;
+        int n_shared_layers = 0;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (!hparams.has_kv(il)) {
+                ++n_shared_layers;
+            } else if (hparams.is_swa(il)) {
+                ++n_swa_layers;
+            } else {
+                ++n_full_layers;
+            }
+        }
+        LLAMA_LOG_INFO("%s: hybrid KV: %d full, %d sliding, %d shared (window = %u, sink = %u)\n",
+                __func__, n_full_layers, n_swa_layers, n_shared_layers, hparams.n_swa, hparams.n_swa_sink);
+    }
+
     type = LLM_TYPE_UNKNOWN;
+}
+
+llama_model::memory_layers llama_model_nanbeige::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+
+    res.reuse = [this](int32_t il) -> int32_t {
+        return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
+    };
+
+    return res;
 }
 
 void llama_model_nanbeige::load_arch_tensors(llama_model_loader &) {
@@ -94,7 +152,14 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp_pos = build_inp_pos();
 
-    auto * inp_attn = build_attn_inp_kv();
+    llm_graph_input_attn_kv      * inp_attn      = nullptr;
+    llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr;
+
+    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+        inp_attn_iswa = build_attn_inp_kv_iswa();
+    } else {
+        inp_attn = build_attn_inp_kv();
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
         ? 1.0f / sqrtf(float(n_embd_head))
@@ -110,20 +175,55 @@ llama_model_nanbeige::graph::graph(const llm_graph_params & params) :
         cb(cur, "attn_norm", il);
 
         {
+            ggml_tensor * Qcur;
+            ggml_tensor * Kcur = nullptr;
+            ggml_tensor * Vcur = nullptr;
 
-            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
-                    n_embd_head, n_head, n_head_kv, il);
+            if (hparams.has_kv(il)) {
+                auto qkv = build_qkv(model.layers[il], cur,
+                        n_embd_head, n_head, n_head_kv, il);
+
+                Qcur = qkv.q;
+                Kcur = build_rope(qkv.k, inp_pos, il);
+                Vcur = qkv.v;
+            } else if (model.layers[il].wqkv) {
+                // shared KV: only Q is computed, K/V come from the source layer
+                ggml_tensor * qkv = build_lora_mm(model.layers[il].wqkv, cur);
+                if (model.layers[il].wqkv_b) {
+                    qkv = ggml_add(ctx0, qkv, model.layers[il].wqkv_b);
+                }
+                cb(qkv, "wqkv", il);
+
+                const int64_t q_dim = n_embd_head * n_head;
+                Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv, q_dim, n_tokens, qkv->nb[1], 0));
+                Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+            } else {
+                Qcur = build_lora_mm(model.layers[il].wq, cur);
+                if (model.layers[il].wq_b) {
+                    Qcur = ggml_add(ctx0, Qcur, model.layers[il].wq_b);
+                }
+                Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+            }
 
             Qcur = build_rope(Qcur, inp_pos, il);
-            Kcur = build_rope(Kcur, inp_pos, il);
 
             cb(Qcur, "Qcur", il);
-            cb(Kcur, "Kcur", il);
-            cb(Vcur, "Vcur", il);
+            if (Kcur) {
+                cb(Kcur, "Kcur", il);
+            }
+            if (Vcur) {
+                cb(Vcur, "Vcur", il);
+            }
 
-            cur = build_attn(inp_attn,
-                    model.layers[il].wo, model.layers[il].wo_b,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            if (inp_attn_iswa) {
+                cur = build_attn(inp_attn_iswa,
+                        model.layers[il].wo, model.layers[il].wo_b,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            } else {
+                cur = build_attn(inp_attn,
+                        model.layers[il].wo, model.layers[il].wo_b,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
         }
 
