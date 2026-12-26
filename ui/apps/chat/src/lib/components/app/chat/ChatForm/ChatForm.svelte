@@ -1268,8 +1268,8 @@
 					{/if}
 
 					{#if isModelSelectorShown && !deviceStore.isMobile}
-						<!-- the reasoning effort sits in the model picker, under the models -->
-						<div class="flex">
+						<!-- the model selector and its reasoning trigger -->
+						<div class="flex items-center gap-0">
 							<ModelsSelector
 								bind:this={modelSelectorRef}
 								{disabled}

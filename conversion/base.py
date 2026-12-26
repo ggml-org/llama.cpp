@@ -292,6 +292,8 @@ class ModelBase:
                 assert model_part is not None
 
                 for name in model_part.keys():
+                    if name in tensor_names_from_parts:
+                        raise ValueError(f"Duplicate tensor '{name!r}' found in '{part_name!r}'")
                     tensor_names_from_parts.add(name)
                     if is_safetensors:
                         data: gguf.utility.LocalTensor = model_part[name]
