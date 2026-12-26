@@ -2289,7 +2289,6 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
 
     // output
     size_t               output_elem_size = sizeof(uint16_t);
-    size_t               output_nb[]      = { output_elem_size, dst->ne[0] * output_elem_size };
     ggml_cann_pool_alloc output_allocator(ctx.pool());
     void *               output_buffer = output_allocator.alloc(ggml_nelements(dst) * output_elem_size);
     size_t               output_stride = dst->ne[0] * dst->ne[1] * output_elem_size;
@@ -2297,7 +2296,14 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
     // aclnn
     int64_t              max_elem_size = 65535;
     int64_t              split_size    = (src0->ne[1] / max_elem_size) + 1;
-    ggml_cann_pool_alloc workspace_allocator(ctx.pool());
+
+    // WeightQuantBatchMatmulV2 requires a contiguous output tensor.
+    // Compute each split into a contiguous temp buffer, then cann_copy it back into the strided slice of output_buffer.
+    ggml_cann_pool_alloc split_output_allocator;
+    if (split_size > 1) {
+        split_output_allocator.alloc(ctx.pool(), max_elem_size * dst->ne[1] * output_elem_size);
+    }
+
     for (int64_t n1 = 0; n1 < src1->ne[3]; n1++) {
         for (int64_t c1 = 0; c1 < src1->ne[2]; c1++) {
             int64_t n0 = n1 / (src1->ne[3] / src0->ne[3]);
@@ -2310,12 +2316,12 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
                 (char *) input_buffer + batch1 * input_stride, ACL_FLOAT16, input_elem_size, input_ne, input_nb, 2);
 
             // first split
-            int64_t weight_ne_offset = 0;
-            int64_t weight_ne[2]     = { max_elem_size > src0->ne[1] ? src0->ne[1] : max_elem_size, src0->ne[0] };
-            int64_t scale_ne_offset  = 0;
-            int64_t scale_ne[2]      = { weight_ne[0], weight_ne[1] / QK8_0 };
-            int64_t output_ne_offset = 0;
-            int64_t output_ne[2]     = { weight_ne[0], dst->ne[1] };
+            int64_t weight_ne_offset  = 0;
+            int64_t weight_ne[2]      = { max_elem_size > src0->ne[1] ? src0->ne[1] : max_elem_size, src0->ne[0] };
+            int64_t scale_ne_offset   = 0;
+            int64_t scale_ne[2]       = { weight_ne[0], weight_ne[1] / QK8_0 };
+            int64_t output_row_offset = 0;
+            int64_t output_ne[2]      = { weight_ne[0], dst->ne[1] };
 
             acl_tensor_ptr acl_weight_tensor =
                 ggml_cann_create_tensor((char *) src0->data + batch0 * weight_stride, ggml_cann_type_mapping(type),
@@ -2323,16 +2329,43 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
             acl_tensor_ptr acl_scale_tensor =
                 ggml_cann_create_tensor(scale_offset + batch0 * scale_stride, ACL_FLOAT16, scale_elem_size, scale_ne,
                                         scale_nb, 2, ACL_FORMAT_ND, scale_ne_offset);
-            acl_tensor_ptr acl_output_tensor =
-                ggml_cann_create_tensor((char *) output_buffer + batch1 * output_stride, ACL_FLOAT16, output_elem_size,
-                                        output_ne, output_nb, 2, ACL_FORMAT_ND, output_ne_offset);
+
             int64_t antiquantGroupSize = 0;
             if (src0->ne[0] > QK8_0) {
                 antiquantGroupSize = QK8_0;
             }
-            GGML_CANN_CALL_ACLNN_OP(ctx, WeightQuantBatchMatmulV2, acl_input_tensor.get(), acl_weight_tensor.get(),
-                                    acl_scale_tensor.get(), nullptr, nullptr, nullptr, nullptr, antiquantGroupSize,
-                                    acl_output_tensor.get());
+
+            auto run_split = [&]() {
+                void * chunk_out_base;
+                size_t chunk_out_nb[2];
+                if (split_size > 1) {
+                    chunk_out_base  = split_output_allocator.get();
+                    chunk_out_nb[0] = output_elem_size;
+                    chunk_out_nb[1] = weight_ne[0] * output_elem_size;
+                } else {
+                    chunk_out_base  = (char *) output_buffer + batch1 * output_stride;
+                    chunk_out_nb[0] = output_elem_size;
+                    chunk_out_nb[1] = dst->ne[0] * output_elem_size;
+                }
+
+                acl_tensor_ptr acl_output_tensor =
+                    ggml_cann_create_tensor(chunk_out_base, ACL_FLOAT16, output_elem_size, output_ne, chunk_out_nb, 2);
+
+                GGML_CANN_CALL_ACLNN_OP(ctx, WeightQuantBatchMatmulV2, acl_input_tensor.get(), acl_weight_tensor.get(),
+                                        acl_scale_tensor.get(), nullptr, nullptr, nullptr, nullptr, antiquantGroupSize,
+                                        acl_output_tensor.get());
+
+                if (split_size > 1) {
+                    // strided slice of output_buffer: rows [output_row_offset, +output_ne[0])
+                    size_t dst_slice_nb[2] = { output_elem_size, dst->ne[0] * output_elem_size };
+                    acl_tensor_ptr acl_output_slice = ggml_cann_create_tensor(
+                        (char *) output_buffer + batch1 * output_stride + output_row_offset * output_elem_size,
+                        ACL_FLOAT16, output_elem_size, output_ne, dst_slice_nb, 2);
+                    cann_copy(ctx, acl_output_tensor.get(), acl_output_slice.get());
+                }
+            };
+
+            run_split();
 
             // other splits
             for (int64_t split = 1; split < split_size; split++) {
@@ -2341,7 +2374,7 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
                     max_elem_size * (split + 1) > src0->ne[1] ? src0->ne[1] - (max_elem_size * split) : max_elem_size;
                 scale_ne_offset += scale_elem_size * scale_ne[0] * scale_ne[1];
                 scale_ne[0] = weight_ne[0];
-                output_ne_offset += output_elem_size * output_ne[0] * output_ne[1];
+                output_row_offset += output_ne[0];
                 output_ne[0] = weight_ne[0];
 
                 acl_weight_tensor =
@@ -2350,12 +2383,8 @@ static void ggml_cann_mul_mat_quant(ggml_backend_cann_context & ctx, ggml_tensor
                 acl_scale_tensor =
                     ggml_cann_create_tensor(scale_offset + batch0 * scale_stride, ACL_FLOAT16, scale_elem_size,
                                             scale_ne, scale_nb, 2, ACL_FORMAT_ND, scale_ne_offset);
-                acl_output_tensor =
-                    ggml_cann_create_tensor((char *) output_buffer + batch1 * output_stride, ACL_FLOAT16,
-                                            output_elem_size, output_ne, output_nb, 2, ACL_FORMAT_ND, output_ne_offset);
-                GGML_CANN_CALL_ACLNN_OP(ctx, WeightQuantBatchMatmulV2, acl_input_tensor.get(), acl_weight_tensor.get(),
-                                        acl_scale_tensor.get(), nullptr, nullptr, nullptr, nullptr, antiquantGroupSize,
-                                        acl_output_tensor.get());
+
+                run_split();
             }
         }
     }
