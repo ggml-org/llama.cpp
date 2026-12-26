@@ -3533,8 +3533,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     // the n-gram drafters ignore p_min, and DSpark uses it as the cutoff of its confidence head
-    const bool uses_p_min = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
-        switch (impl->type) {
+    const auto impl_uses_p_min = [](common_speculative_type type) {
+        switch (type) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
@@ -3545,11 +3545,31 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             default:
                 return true;
         }
-    });
+    };
 
-    if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
-        LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
-                __func__, (double) params.draft.p_min);
+    bool has_dflash2     = false;
+    bool has_other_p_min = false;
+    for (const auto & impl : impls) {
+        if (!impl_uses_p_min(impl->type)) {
+            continue;
+        }
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            has_dflash2 = true;
+        } else {
+            has_other_p_min = true;
+        }
+    }
+
+    if (params.draft.probabilistic && params.draft.p_min > 0.0f) {
+        if (has_dflash2) {
+            LOG_WRN("%s: --spec-draft-p-min %.2f truncates sampled DFlash2 drafts by selector probability; "
+                    "0 maximizes acceptance length, while a moderate value can be faster at large n_max or high concurrency\n",
+                    __func__, (double) params.draft.p_min);
+        }
+        if (has_other_p_min) {
+            LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",
+                    __func__, (double) params.draft.p_min);
+        }
     }
 
     common_speculative_ptr result(new common_speculative {
