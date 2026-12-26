@@ -204,3 +204,27 @@ def test_kv_preempt_timings():
             assert float(line.split(" ", 1)[1]) == n_prompt
 
 
+# the prompt of a request with n_cmpl > 1 does not fit in the free cells, so its batch is split and another request is paused
+def test_kv_preempt_n_cmpl():
+    server.n_batch = 256  # the whole prompt is in one batch
+    server.start()
+    prompt = [300 + i % 200 for i in range(100)]
+    params = {"n_predict": 8, "ignore_eos": True}
+    ref = server.make_request("POST", "/completion", {"prompt": prompt, "cache_prompt": False, **params})
+    assert ref.status_code == 200
+
+    # leaves less than 100 free cells until it ends
+    stream = server.make_stream_request("POST", "/completion", data={
+        "prompt": [10 + i % 200 for i in range(160)],
+        "n_predict": 80,
+        "ignore_eos": True,
+        "stream": True,
+    })
+    next(stream)
+
+    res = server.make_request("POST", "/completion", {"prompt": prompt, "n_cmpl": 2, **params})
+    assert res.status_code == 200
+    assert [r["content"] for r in res.body] == [ref.body["content"]] * 2
+
+    assert list(stream)[-1]["timings"]["predicted_n"] == 80
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
