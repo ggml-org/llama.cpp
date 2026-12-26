@@ -1,4 +1,5 @@
 #include <cfloat>
+#include <cstdint>
 #include <initializer_list>
 #include <vector>
 
@@ -486,18 +487,31 @@ static bool ggml_sycl_topk_moe_fusion(const ggml_cgraph * cgraph, int node_idx, 
 bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, const int node_idx, const int node_count,
                                           const int * out_nodes, const int out_count, const bool is_topk_moe,
                                           const ggml_tensor * may_alias) {
+    auto get_base_buffer = [](const ggml_tensor * t) -> ggml_backend_buffer_t {
+        while (t && !t->buffer) {
+            t = t->view_src;
+        }
+        return t ? t->buffer : nullptr;
+    };
+
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
-        const int64_t a_start = (int64_t) a->data;
-        const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
-
-        const int64_t b_start = (int64_t) b->data;
-        const int64_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
-
-        if ((b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end)) {
-            return true;
+        if (!a || !b || !a->data || !b->data) {
+            return false;
         }
 
-        return false;
+        ggml_backend_buffer_t a_buf = get_base_buffer(a);
+        ggml_backend_buffer_t b_buf = get_base_buffer(b);
+        if (!a_buf || !b_buf || a_buf != b_buf) {
+            return false;
+        }
+
+        const uintptr_t a_start = (uintptr_t) a->data;
+        const size_t    a_size  = ggml_backend_buft_get_alloc_size(a_buf->buft, a);
+        const uintptr_t b_start = (uintptr_t) b->data;
+        const size_t    b_size  = ggml_backend_buft_get_alloc_size(b_buf->buft, b);
+
+        return a_start <= b_start ? (b_start - a_start < a_size)
+                                  : (a_start - b_start < b_size);
     };
 
     bool is_ok = true;
@@ -508,15 +522,26 @@ bool ggml_sycl_check_fusion_memory_ranges(const ggml_cgraph * cgraph, const int 
 
     for (int i = 0; i < out_count; ++i) {
         const ggml_tensor * dst = cgraph->nodes[out_nodes[i]];
+        ggml_backend_buffer_t dst_buf = get_base_buffer(dst);
 
         for (int j = node_idx; j < node_idx + node_count; ++j) {
             // loop over all srcs of all nodes in the fusion. If the src overlaps the destination and
             // the src is not an intermediate node that's being elided, then disable fusion.
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
+                if (!src) {
+                    continue;
+                }
 
-                if (!src || src->op == GGML_OP_NONE || src == may_alias ||
-                    (may_alias && src->data == may_alias->data && src->type == may_alias->type &&
+                ggml_backend_buffer_t src_buf = get_base_buffer(src);
+                // A GGML_OP_NONE src in the same non-weight buffer as dst may be a compute-buffer
+                // leaf (e.g. an RPC subgraph boundary input) and must still be checked for overlap.
+                const bool same_non_weight_buf = src_buf && dst_buf &&
+                    src_buf == dst_buf &&
+                    ggml_backend_buffer_get_usage(src_buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+
+                if ((src->op == GGML_OP_NONE && !same_non_weight_buf) || src == may_alias ||
+                    (may_alias && may_alias->data && src->data == may_alias->data && src->type == may_alias->type &&
                      ggml_nbytes(src) == ggml_nbytes(may_alias) && ggml_is_contiguous(src) &&
                      ggml_is_contiguous(may_alias))) {
                     continue;
