@@ -2629,6 +2629,51 @@ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_c
         if (prog) {
             CL_CHECK(clReleaseProgram(prog));
         }
+
+        // The base and fused GLU GEMVs again, reading the bin (32b-transposed) q4_K plane
+        // (-DQ4K_BIN). Not fatal: without them the bin layout keeps the one-row GEMV and the
+        // unfused GLU. GGML_OPENCL_Q4_K_BIN_GEMV2=0 skips them, and so do devices that
+        // build one program per kernel (both kernels share this program).
+        backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_bin     = nullptr;
+        backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu_bin = nullptr;
+        backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4 = nullptr;
+        backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4_glu = nullptr;
+        static const bool bin_gemv2_off = [] {
+            const char * e = getenv("GGML_OPENCL_Q4_K_BIN_GEMV2");
+            return e && e[0] == '0';
+        }();
+        if (!bin_gemv2_off && backend_ctx->has_vector_subgroup_broadcast && !backend_ctx->split_kernel_programs) {
+            cl_program prog_bin = build_program_from_source(backend_ctx, kernel_src.c_str(),
+                                                            CL_gemv_compile_opts + " -DQ4K_BIN", false);
+            if (prog_bin) {
+                cl_kernel kb = clCreateKernel(prog_bin, "kernel_gemv_noshuffle_q4_k_f32", &err);
+                cl_kernel kg = err == CL_SUCCESS ? clCreateKernel(prog_bin, "kernel_gemv_noshuffle_q4_k_f32_glu", &err) : nullptr;
+                if (err == CL_SUCCESS) {
+                    backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_bin     = kb;
+                    backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu_bin = kg;
+                    // Four rows per lane, all operands images: default on X1E and the 850 (not the
+                    // 840, where it is slower); GGML_OPENCL_Q4K_BIN_R4=0/1 turns it off/on.
+                    const char * r4_env = getenv("GGML_OPENCL_Q4K_BIN_R4");
+                    const bool r4 = (r4_env && r4_env[0]) ? r4_env[0] != '0' :
+                                    backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E ||
+                                    strstr(backend_ctx->device_name.c_str(), "850") != nullptr;
+                    if (r4) {
+                        cl_int err4;
+                        cl_kernel k4 = clCreateKernel(prog_bin, "kernel_gemv_q4_k_bin_r4", &err4);
+                        cl_kernel k4g = err4 == CL_SUCCESS ? clCreateKernel(prog_bin, "kernel_gemv_q4_k_bin_r4_glu", &err4) : nullptr;
+                        if (err4 == CL_SUCCESS) {
+                            backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4     = k4;
+                            backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4_glu = k4g;
+                        } else if (k4) {
+                            clReleaseKernel(k4);
+                        }
+                    }
+                } else if (kb) {
+                    clReleaseKernel(kb);
+                }
+                CL_CHECK(clReleaseProgram(prog_bin));
+            }
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -7863,6 +7908,20 @@ static int ggml_cl_gemv_ksplit(const ggml_backend_opencl_context * backend_ctx, 
     return best;
 }
 
+// Subgroups per workgroup (= K-split) of the four-row q4_K bin decode GEMVs: 12 up to
+// 4096 rows, 6 above, capped by the kernel's max workgroup. GGML_OPENCL_Q4K_BIN_R4_NSG
+// overrides.
+static size_t ggml_cl_q4_k_bin_r4_nsg(const ggml_backend_opencl_context * backend_ctx, cl_kernel kernel, int m) {
+    static const int env = [] {
+        const char * e = getenv("GGML_OPENCL_Q4K_BIN_R4_NSG");
+        return e ? atoi(e) : 0;
+    }();
+    size_t nsg = env > 0 ? (size_t) env : (m <= 4096 ? 12 : 6);
+    const size_t maxwg = backend_ctx->get_kernel_workgroup_size(kernel);
+    while (nsg > 1 && 64 * nsg > maxwg) { nsg--; }
+    return nsg;
+}
+
 static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const ggml_tensor * src0,
                                                 const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src0);
@@ -8122,6 +8181,66 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
             size_t lr[3] = { 64, 1, 1 };
             size_t gr[3] = { (size_t) CEIL_DIV(ne01, 64) * 64, 1, 1 };
             backend_ctx->enqueue_ndrange_kernel(kr, 3, gr, lr, dst);
+
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            CL_CHECK(clReleaseMemObject(b_img));
+            return;
+        }
+
+        // Four rows per lane, every operand an image (the images exist only where the
+        // kernel was built).
+        if (extra0_q4_k->q_img4 != nullptr) {
+            cl_kernel k4 = backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4;
+            CL_CHECK(clSetKernelArg(k4, 0, sizeof(cl_mem),   &extra0_q4_k->q_img4));
+            CL_CHECK(clSetKernelArg(k4, 1, sizeof(cl_mem),   &extra0_q4_k->d_img));
+            CL_CHECK(clSetKernelArg(k4, 2, sizeof(cl_mem),   &extra0_q4_k->dm_img));
+            CL_CHECK(clSetKernelArg(k4, 3, sizeof(cl_mem),   &extra0_q4_k->s_img));
+            CL_CHECK(clSetKernelArg(k4, 4, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(k4, 5, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(k4, 6, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(k4, 7, sizeof(cl_int),   &ne00));
+            CL_CHECK(clSetKernelArg(k4, 8, sizeof(cl_int),   &ne01));
+
+            const size_t nsg4 = ggml_cl_q4_k_bin_r4_nsg(backend_ctx, k4, ne01);
+            size_t l4[3] = { 64, nsg4, 1 };
+            size_t g4[3] = { (size_t) CEIL_DIV(ne01 / 4, 64) * 64, nsg4, 1 };
+            backend_ctx->enqueue_ndrange_kernel(k4, 3, g4, l4, dst);
+
+            CL_CHECK(clReleaseMemObject(b_sub_buf));
+            CL_CHECK(clReleaseMemObject(b_img));
+            return;
+        }
+
+        // Two rows per lane over the bin plane: each broadcast of the activation serves two
+        // rows. Same subgroup count as the noshuffle decode GEMV (16, capped by the max WG).
+        if (backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_bin != nullptr) {
+            const cl_uchar mask_d6 = 0x3F, mask_d4 = 0x0F, mask_hi2 = 0xC0;
+            cl_kernel kb = backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_bin;
+            CL_CHECK(clSetKernelArg(kb,  0, sizeof(cl_mem),   &extra0_q4_k->q_img));
+            CL_CHECK(clSetKernelArg(kb,  1, sizeof(cl_mem),   &extra0_q4_k->d));
+            CL_CHECK(clSetKernelArg(kb,  2, sizeof(cl_mem),   &extra0_q4_k->dm));
+            CL_CHECK(clSetKernelArg(kb,  3, sizeof(cl_mem),   &extra0_q4_k->s));
+            CL_CHECK(clSetKernelArg(kb,  4, sizeof(cl_mem),   &b_img));
+            CL_CHECK(clSetKernelArg(kb,  5, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kb,  6, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kb,  7, sizeof(cl_int),   &ne00));
+            CL_CHECK(clSetKernelArg(kb,  8, sizeof(cl_int),   &ne01));
+            CL_CHECK(clSetKernelArg(kb,  9, sizeof(cl_uchar), &mask_d6));
+            CL_CHECK(clSetKernelArg(kb, 10, sizeof(cl_uchar), &mask_d4));
+            CL_CHECK(clSetKernelArg(kb, 11, sizeof(cl_uchar), &mask_hi2));
+
+            static const bool wide_env = [] {
+                const char * e = getenv("GGML_OPENCL_Q4K_GEMV_WIDE");
+                return !e || e[0] == '\0' || e[0] != '0';
+            }();
+            size_t nsg_y = wide_env ? 16 : 4;
+            if (wide_env) {
+                const size_t maxwg = backend_ctx->get_kernel_workgroup_size(kb);
+                while (nsg_y > 4 && 64 * nsg_y > maxwg) { nsg_y >>= 1; }
+            }
+            size_t lb[3] = { 64, nsg_y, 1 };
+            size_t gb[3] = { (size_t)CEIL_DIV(ne01 / 2, 64) * 64, nsg_y, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kb, 3, gb, lb, dst);
 
             CL_CHECK(clReleaseMemObject(b_sub_buf));
             CL_CHECK(clReleaseMemObject(b_img));
@@ -12308,7 +12427,38 @@ void ggml_cl_mul_mat_q4_K_glu_fused(ggml_backend_t backend, ggml_tensor * gate_t
     img_desc.buffer      = b_sub_buf;
     CL_CHECK((b_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
 
-    cl_kernel kernel = backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu;
+    if (use_q4_k_bin_kernels(backend_ctx, Wg) && extra_g->q_img4 != nullptr && extra_u->q_img4 != nullptr) {
+        cl_kernel k4 = backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4_glu;
+        CL_CHECK(clSetKernelArg(k4,  0, sizeof(cl_mem),   &extra_g->q_img4));
+        CL_CHECK(clSetKernelArg(k4,  1, sizeof(cl_mem),   &extra_g->d_img));
+        CL_CHECK(clSetKernelArg(k4,  2, sizeof(cl_mem),   &extra_g->dm_img));
+        CL_CHECK(clSetKernelArg(k4,  3, sizeof(cl_mem),   &extra_g->s_img));
+        CL_CHECK(clSetKernelArg(k4,  4, sizeof(cl_mem),   &extra_u->q_img4));
+        CL_CHECK(clSetKernelArg(k4,  5, sizeof(cl_mem),   &extra_u->d_img));
+        CL_CHECK(clSetKernelArg(k4,  6, sizeof(cl_mem),   &extra_u->dm_img));
+        CL_CHECK(clSetKernelArg(k4,  7, sizeof(cl_mem),   &extra_u->s_img));
+        CL_CHECK(clSetKernelArg(k4,  8, sizeof(cl_mem),   &b_img));
+        CL_CHECK(clSetKernelArg(k4,  9, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(k4, 10, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(k4, 11, sizeof(cl_int),   &K));
+        CL_CHECK(clSetKernelArg(k4, 12, sizeof(cl_int),   &M));
+        CL_CHECK(clSetKernelArg(k4, 13, sizeof(cl_int),   &glu_op));
+        const size_t nsg4 = ggml_cl_q4_k_bin_r4_nsg(backend_ctx, k4, M);
+        size_t l4[3] = { 64, nsg4, 1 };
+        size_t g4[3] = { (size_t) CEIL_DIV(M / 4, 64) * 64, nsg4, 1 };
+        backend_ctx->enqueue_ndrange_kernel(k4, 3, g4, l4, dst);
+
+        CL_CHECK(clReleaseMemObject(qg_img));
+        CL_CHECK(clReleaseMemObject(qu_img));
+        CL_CHECK(clReleaseMemObject(b_img));
+        CL_CHECK(clReleaseMemObject(b_sub_buf));
+        return;
+    }
+
+    // the bin plane has the same texel count, so the same images serve its kernel
+    cl_kernel kernel = use_q4_k_bin_kernels(backend_ctx, Wg)
+                     ? backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu_bin
+                     : backend_ctx->mul_mat.kernel_gemv_noshuffle_q4_k_f32_glu;
     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &qg_img));
     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra_g->d));
     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra_g->dm));

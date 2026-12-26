@@ -2258,6 +2258,34 @@ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_te
 
             // Transpose s as uchar
             transpose_2d_as_8b(backend_ctx, extra->s, extra->s, size_s, K/256*12, M, true, true);
+
+            // Four-row views of the bin plane for the decode GEMV: q as uint4, d and dm as
+            // half4, s as uint (M % 64 == 0, so four rows never straddle a texel).
+            if (use_q4_k_bin_kernels(backend_ctx, tensor) && backend_ctx->mul_mat.kernel_gemv_q4_k_bin_r4 != nullptr) {
+                cl_int err;
+                cl_image_format fmt;
+                cl_image_desc   desc;
+                memset(&desc, 0, sizeof(desc));
+                desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+
+                fmt = { CL_RGBA, CL_UNSIGNED_INT32 };
+                desc.image_width = size_q / 16;
+                desc.buffer      = extra->q;
+                CL_CHECK((extra->q_img4 = clCreateImage(context, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &err), err));
+
+                fmt = { CL_RGBA, CL_HALF_FLOAT };
+                desc.image_width = size_d / 8;
+                desc.buffer      = extra->d;
+                CL_CHECK((extra->d_img = clCreateImage(context, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &err), err));
+                desc.image_width = size_dm / 8;
+                desc.buffer      = extra->dm;
+                CL_CHECK((extra->dm_img = clCreateImage(context, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &err), err));
+
+                fmt = { CL_R, CL_UNSIGNED_INT32 };
+                desc.image_width = size_s / 4;
+                desc.buffer      = extra->s;
+                CL_CHECK((extra->s_img = clCreateImage(context, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &err), err));
+            }
         }
 #endif // GGML_OPENCL_USE_ADRENO_KERNELS
         return;
