@@ -35,7 +35,7 @@ bool ggml_compute_forward_mul_mat_id_tiled(const struct ggml_compute_params * pa
 // ggml_tiled_run_microtile:  16x16 microkernel
 // ggml_tiled_repack_src0: Optional repack/recalculation of src0, per macrotile
 // ggml_tiled_repack_src1: Optional repack/recalculation of src1, per microtile-band
-// bit unpacking routines: ggml_tiled_unpack_nib4, ggml_tiled_unpack_2bit, ggml_tiled_unpack_or
+// bit field extraction routines: ggml_tiled_unpack4, ggml_tiled_select2, ggml_tiled_unpack_or
 // LUT value expansion routines: ggml_tiled_lut8, ggml_tiled_unpack_sign32, ggml_tiled_unpack_tern8
 
 #include "ggml-quants.h"
@@ -84,9 +84,9 @@ static_assert(offsetof(ggml_tiled_ws, src0) % 64 == 0, "src0 not 64B-aligned in 
 static_assert(offsetof(ggml_tiled_ws, src1) % 64 == 0, "src1 not 64B-aligned in the workspace");
 static_assert(offsetof(ggml_tiled_ws, acc)  % 64 == 0, "acc not 64B-aligned in the workspace");
 
-void ggml_tiled_unpack_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi);
+void ggml_tiled_unpack4(const uint8_t * src, uint8_t * lo, uint8_t * hi);
 template <int S>
-void ggml_tiled_unpack_2bit(const uint8_t * src, uint8_t * dst);
+void ggml_tiled_select2(const uint8_t * src, uint8_t * dst);
 template <int S, int D, int M>
 void ggml_tiled_unpack_or(uint8_t * dst, const uint8_t * src);
 
@@ -123,9 +123,9 @@ void ggml_tiled_repack_src0_generic(ggml_tiled_tile_src0 * tile, int n_rows, int
 
 void ggml_tiled_repack_src1_generic(ggml_tiled_tile_src1 * src1, int row0, int num_k, bool bias);
 
-void ggml_tiled_unpack_nib4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi);
+void ggml_tiled_unpack4_generic(const uint8_t * src, uint8_t * lo, uint8_t * hi);
 template <int S>
-void ggml_tiled_unpack_2bit_generic(const uint8_t * src, uint8_t * dst);
+void ggml_tiled_select2_generic(const uint8_t * src, uint8_t * dst);
 template <int S, int D, int M>
 void ggml_tiled_unpack_or_generic(uint8_t * dst, const uint8_t * src);
 

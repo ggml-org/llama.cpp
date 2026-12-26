@@ -7,7 +7,7 @@
 
 #if defined(__AVX2__)
 // packed 4-bit codes -> low nibbles (lo) + high nibbles (hi)
-void ggml_tiled_unpack_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
+void ggml_tiled_unpack4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     const __m256i v = _mm256_loadu_si256((const __m256i *) src);
     // mask before the lane shift so bits do not cross byte boundaries
     _mm256_storeu_si256((__m256i *) lo, _mm256_and_si256(v, _mm256_set1_epi8(0x0F)));
@@ -15,7 +15,7 @@ void ggml_tiled_unpack_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
 }
 // 2-bit values at bit offset S
 template <int S>
-void ggml_tiled_unpack_2bit(const uint8_t * src, uint8_t * dst) {
+void ggml_tiled_select2(const uint8_t * src, uint8_t * dst) {
     _mm256_storeu_si256((__m256i *) dst, _mm256_and_si256(
         _mm256_srli_epi32(_mm256_loadu_si256((const __m256i *) src), S), _mm256_set1_epi8(0x03)));
 }
@@ -59,11 +59,11 @@ void ggml_tiled_unpack_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
     _mm_storel_epi64((__m128i *) dst, _mm_packus_epi16(p, _mm_setzero_si128()));
 }
 #else
-void ggml_tiled_unpack_nib4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
+void ggml_tiled_unpack4(const uint8_t * src, uint8_t * lo, uint8_t * hi) {
     for (int l = 0; l < 32; l++) { lo[l] = (uint8_t) (src[l] & 0xF); hi[l] = (uint8_t) (src[l] >> 4); }
 }
 template <int S>
-void ggml_tiled_unpack_2bit(const uint8_t * src, uint8_t * dst) {
+void ggml_tiled_select2(const uint8_t * src, uint8_t * dst) {
     for (int l = 0; l < 32; l++) { dst[l] = (uint8_t) ((src[l] >> S) & 3); }
 }
 template <int S, int D, int M>
@@ -90,10 +90,10 @@ void ggml_tiled_unpack_tern8(const uint8_t * src, int8_t delta, uint8_t * dst) {
 }
 #endif
 
-template void ggml_tiled_unpack_2bit<0>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_unpack_2bit<2>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_unpack_2bit<4>(const uint8_t * src, uint8_t * dst);
-template void ggml_tiled_unpack_2bit<6>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_select2<0>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_select2<2>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_select2<4>(const uint8_t * src, uint8_t * dst);
+template void ggml_tiled_select2<6>(const uint8_t * src, uint8_t * dst);
 template void ggml_tiled_unpack_or<0, 4, 1>(uint8_t * dst, const uint8_t * src);
 template void ggml_tiled_unpack_or<1, 4, 1>(uint8_t * dst, const uint8_t * src);
 template void ggml_tiled_unpack_or<2, 4, 1>(uint8_t * dst, const uint8_t * src);
