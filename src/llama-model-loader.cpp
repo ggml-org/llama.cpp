@@ -1868,6 +1868,10 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    // exclude zero-I/O lazy tensors from progress while keeping size_done/size_data intact for end-of-load cleanup
+    const size_t size_lazy  = check_tensors ? 0 : lazy.n_bytes();
+    const size_t size_eager = size_data > size_lazy ? size_data - size_lazy : 0;
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
@@ -1878,8 +1882,11 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
-        if (progress_callback) {
-            if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+        const bool is_lazy_no_io = !check_tensors && lazy.has(cur);
+
+        if (progress_callback && !is_lazy_no_io && size_eager > 0) {
+            const float progress = std::min((float) size_done_eager / size_eager, 1.0f);
+            if (!progress_callback(progress, progress_callback_user_data)) {
                 return false;
             }
         }
@@ -2021,6 +2028,9 @@ bool llama_model_loader::load_all_data(
         }
 
         size_done += n_size;
+        if (!is_lazy_no_io) {
+            size_done_eager += n_size;
+        }
     }
 
     // free temporary resources used for async uploads
