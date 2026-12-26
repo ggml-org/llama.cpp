@@ -106,15 +106,6 @@ class Keys:
         LANGUAGES                  = "general.languages"
 
     class LLM:
-        INPUT_LAYER_COUNT                 = "{arch}.input_layer_count"
-        RECURRENT_LAYER_COUNT             = "{arch}.recurrent_layer_count"
-        OUTPUT_LAYER_COUNT                = "{arch}.output_layer_count"
-        LAYER_PATTERN                     = "{arch}.layer_pattern"
-        RECURRENT_KV_CACHE_MODE           = "{arch}.recurrent_kv_cache_mode"
-        LOOP_CONDITIONING_HIDDEN_SIZE     = "{arch}.loop_conditioning.hidden_size"
-        LOOP_CONDITIONING_MAX_LOOPS       = "{arch}.loop_conditioning.max_loops"
-        LOOP_ADAPTER_RANK                 = "{arch}.loop_adapter_rank"
-        LOOP_INPUT_MIXING                 = "{arch}.loop_input_mixing"
         VOCAB_SIZE                        = "{arch}.vocab_size"
         VOCAB_SIZE_OUT                    = "{arch}.vocab_size_out"
         VOCAB_SIZE_UNPADDED               = "{arch}.vocab_size_unpadded"
@@ -355,7 +346,6 @@ class Keys:
         CONTINUATION_LOGIT_LIMIT = "{arch}.metis.continuation_logit_limit"
 
     class SSM:
-        HOUSEHOLDER_COUNT = "{arch}.ssm.householder_count"
         CONV_KERNEL    = "{arch}.ssm.conv_kernel"
         DECAY_MIN      = "{arch}.ssm.decay_min"
         INNER_SIZE     = "{arch}.ssm.inner_size"
@@ -961,21 +951,6 @@ class MODEL_TENSOR(IntEnum):
     CONT_HIDDEN          = auto()
     CONT_OUTPUT          = auto()
     HC_HEAD_READ         = auto()
-    LOOP_COND_UP         = auto()
-    LOOP_COND_DOWN       = auto()
-    LOOP_ENTRY_NORM      = auto()
-    LOOP_ENTRY_GAMMA     = auto()
-    LOOP_ENTRY_BETA      = auto()
-    LOOP_EXIT_GATE       = auto()
-    LOOP_INPUT_MIX       = auto()
-    STATE_UPDATE         = auto()
-    STATE_ALPHA          = auto()
-    LOOP_GAMMA           = auto()
-    LOOP_BETA            = auto()
-    LOOP_GATE            = auto()
-    LOOP_ADAPTER_GATE    = auto()
-    LOOP_ADAPTER_UP      = auto()
-    LOOP_ADAPTER_DOWN    = auto()
     HC_MOE_READ          = auto()
     HC_ATTN_MIX          = auto()
     HC_ATTN_READ         = auto()
@@ -2027,21 +2002,6 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.CONT_HIDDEN:               "cont_hidden",
     MODEL_TENSOR.CONT_OUTPUT:               "cont_output",
     MODEL_TENSOR.HC_HEAD_READ:              "hc_head_read",
-    MODEL_TENSOR.LOOP_COND_UP:              "loop_cond_up",
-    MODEL_TENSOR.LOOP_COND_DOWN:            "loop_cond_down",
-    MODEL_TENSOR.LOOP_ENTRY_NORM:           "loop_entry_norm",
-    MODEL_TENSOR.LOOP_ENTRY_GAMMA:          "loop_entry_gamma",
-    MODEL_TENSOR.LOOP_ENTRY_BETA:           "loop_entry_beta",
-    MODEL_TENSOR.LOOP_EXIT_GATE:            "loop_exit_gate",
-    MODEL_TENSOR.LOOP_INPUT_MIX:            "loop_input_mix",
-    MODEL_TENSOR.STATE_UPDATE:              "state_update",
-    MODEL_TENSOR.STATE_ALPHA:               "state_alpha",
-    MODEL_TENSOR.LOOP_GAMMA:                "blk.{bid}.loop_gamma",
-    MODEL_TENSOR.LOOP_BETA:                 "blk.{bid}.loop_beta",
-    MODEL_TENSOR.LOOP_GATE:                 "blk.{bid}.loop_gate",
-    MODEL_TENSOR.LOOP_ADAPTER_GATE:         "blk.{bid}.loop_adapter_gate",
-    MODEL_TENSOR.LOOP_ADAPTER_UP:           "blk.{bid}.loop_adapter_up",
-    MODEL_TENSOR.LOOP_ADAPTER_DOWN:         "blk.{bid}.loop_adapter_down",
     MODEL_TENSOR.HC_MOE_READ:               "blk.{bid}.hc_moe_read",
     MODEL_TENSOR.HC_ATTN_MIX:               "blk.{bid}.hc_attn_mix",
     MODEL_TENSOR.HC_ATTN_READ:              "blk.{bid}.hc_attn_read",
@@ -7016,21 +6976,6 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_EXP_PROBS_B,
     ],
     MODEL_ARCH.NEMOCHONK: [
-        MODEL_TENSOR.LOOP_COND_UP,
-        MODEL_TENSOR.LOOP_COND_DOWN,
-        MODEL_TENSOR.LOOP_ENTRY_NORM,
-        MODEL_TENSOR.LOOP_ENTRY_GAMMA,
-        MODEL_TENSOR.LOOP_ENTRY_BETA,
-        MODEL_TENSOR.LOOP_EXIT_GATE,
-        MODEL_TENSOR.LOOP_INPUT_MIX,
-        MODEL_TENSOR.STATE_UPDATE,
-        MODEL_TENSOR.STATE_ALPHA,
-        MODEL_TENSOR.LOOP_GAMMA,
-        MODEL_TENSOR.LOOP_BETA,
-        MODEL_TENSOR.LOOP_GATE,
-        MODEL_TENSOR.LOOP_ADAPTER_GATE,
-        MODEL_TENSOR.LOOP_ADAPTER_UP,
-        MODEL_TENSOR.LOOP_ADAPTER_DOWN,
         MODEL_TENSOR.NEXTN_EH_PROJ,
         MODEL_TENSOR.NEXTN_ENORM,
         MODEL_TENSOR.NEXTN_HNORM,

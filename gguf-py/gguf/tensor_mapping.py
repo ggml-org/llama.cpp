@@ -7,15 +7,6 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
-        MODEL_TENSOR.LOOP_COND_UP: ("model.loop_conditioner.mlp.0", "loop_conditioner.mlp.0"),
-        MODEL_TENSOR.LOOP_COND_DOWN: ("model.loop_conditioner.mlp.2", "loop_conditioner.mlp.2"),
-        MODEL_TENSOR.LOOP_ENTRY_NORM: ("model.loop_seam.entry_norm", "loop_seam.entry_norm"),
-        MODEL_TENSOR.LOOP_ENTRY_GAMMA: ("model.loop_seam.entry_gamma", "loop_seam.entry_gamma"),
-        MODEL_TENSOR.LOOP_ENTRY_BETA: ("model.loop_seam.entry_beta", "loop_seam.entry_beta"),
-        MODEL_TENSOR.LOOP_EXIT_GATE: ("model.loop_seam.exit_gate", "loop_seam.exit_gate"),
-        MODEL_TENSOR.LOOP_INPUT_MIX: ("model.loop_seam.input_mix", "loop_seam.input_mix"),
-        MODEL_TENSOR.STATE_UPDATE: ("model.state_update.proj", "state_update.proj"),
-        MODEL_TENSOR.STATE_ALPHA: ("model.state_update.base_alpha_raw", "state_update.base_alpha_raw"),
         MODEL_TENSOR.LOOP_GATE_0: ("loop_region_gate_1_0",),
         MODEL_TENSOR.LOOP_GATE_1: ("loop_region_gate_1_1",),
         MODEL_TENSOR.HC_HEAD_READ: ("wide_residual_readout.read_logit",),
@@ -250,13 +241,6 @@ class TensorNameMap:
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
-        MODEL_TENSOR.LOOP_GAMMA: ("model.layers.{bid}.loop_conditioning.gamma_head", "layers.{bid}.loop_conditioning.gamma_head"),
-        MODEL_TENSOR.LOOP_BETA: ("model.layers.{bid}.loop_conditioning.beta_head", "layers.{bid}.loop_conditioning.beta_head"),
-        MODEL_TENSOR.LOOP_GATE: ("model.layers.{bid}.loop_conditioning.gate_head", "layers.{bid}.loop_conditioning.gate_head"),
-        MODEL_TENSOR.LOOP_ADAPTER_GATE: ("model.layers.{bid}.loop_conditioning.adapter_gate", "layers.{bid}.loop_conditioning.adapter_gate"),
-        MODEL_TENSOR.LOOP_ADAPTER_UP: ("model.layers.{bid}.loop_conditioning.up_proj", "layers.{bid}.loop_conditioning.up_proj"),
-        MODEL_TENSOR.LOOP_ADAPTER_DOWN: ("model.layers.{bid}.loop_conditioning.down_proj", "layers.{bid}.loop_conditioning.down_proj"),
-
         # Attention norm
         MODEL_TENSOR.ATTN_NORM: (
             "layers.{bid}.mixer_connection.norm",                   # metis16

@@ -48,9 +48,7 @@ class NemoChonkModel(TextModel):
                 return None
         elif cls.no_mtp and name.startswith("mtp_"):
             return None
-        if name.startswith("model."):
-            name = name.removeprefix("model.")
-        if name.endswith((".read_logit", ".write_logit", ".retention_logit", ".A_log", ".base_alpha_raw")):
+        if name.endswith((".read_logit", ".write_logit", ".retention_logit", ".A_log")):
             name += ".weight"
         elif name.endswith((".dt_bias", ".router_biases")):
             name += ".bias"
@@ -92,22 +90,6 @@ class NemoChonkModel(TextModel):
         if gdp["decay"]["lower_bound"] is not None:
             w.add_ssm_decay_min(gdp["decay"]["lower_bound"])
         w.add_hyper_connection_count(residual["num_residuals"])
-        if not self.mtp_only and "n_recurrent_layers" in hp:
-            n_trunk = self.block_count - (1 if self.has_mtp else 0)
-            b_ids = [bid for bid, blk in enumerate(self.blocks[:n_trunk]) for _ in blk]
-            in_sub, rec_sub = hp["n_input_layers"], hp["n_recurrent_layers"]
-            b_in  = b_ids[in_sub]
-            b_out = n_trunk - (b_ids[in_sub + rec_sub] if in_sub + rec_sub < len(b_ids) else n_trunk)
-            b_rec = n_trunk - b_in - b_out
-            w.add_input_layer_count(b_in)
-            w.add_recurrent_layer_count(b_rec)
-            w.add_output_layer_count(b_out)
-            w.add_num_loops(hp.get("n_recurrent_loops", 2))
-            w.add_recurrent_kv_cache_mode(hp.get("recurrent_kv_cache_mode", "per_loop"))
-            w.add_loop_conditioning_hidden_size(hp.get("loop_conditioning_hidden_size", 256))
-            w.add_loop_conditioning_max_loops(hp.get("loop_conditioning_max_loops", 4))
-            w.add_loop_adapter_rank(hp.get("loop_adapter_rank", 0))
-            w.add_loop_input_mixing(hp.get("loop_input_mixing", True))
 
     def _reorder_updates(self, weight: Tensor) -> Tensor:
         # delta-net processes all heads of one update before the next update
@@ -182,6 +164,6 @@ class NemoChonkModel(TextModel):
         yield self.map_tensor_name(name), data_torch
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
-        if name.endswith((".retention_logit.weight", "entry_norm.weight", "base_alpha_raw.weight")) or new_name.startswith("loop_cond_"):
+        if name.endswith(".retention_logit.weight"):
             return gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
