@@ -1410,8 +1410,9 @@ struct llama_moe_cache::impl {
         }
     }
 
-    static void reuse_probe_bufs(device & d) {
+    static void reuse_probe_bufs(device & d, bool no_alloc) {
         if (d.additional_bufs.empty()) {
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
             return;
         }
         std::vector<ggml_backend_buffer_ptr> probed = std::move(d.additional_bufs);
@@ -1448,7 +1449,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("%s: %s: %zu probe buffer(s) (%.2f MiB) were not reused\n", __func__,
                 ggml_backend_dev_name(ggml_backend_buft_get_device(d.buft)), probed.size(), unused_bytes/1024.0/1024.0);
         }
-        if (!has_unalloc) {
+        if (has_unalloc) {
+            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+        } else {
             for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
                 if (t->view_src != nullptr && t->buffer == nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
                     throw std::runtime_error("failed to initialize view for MoE cache");
@@ -1770,10 +1773,7 @@ struct llama_moe_cache::impl {
             if (!d.ctx) {
                 continue;
             }
-            reuse_probe_bufs(d);
-            if (!d.buf) {
-                d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
-            }
+            reuse_probe_bufs(d, no_alloc);
             if (!no_alloc) {
                 d.buf_size = 0;
                 d.for_each_buffer([&](ggml_backend_buffer_t buf) {
