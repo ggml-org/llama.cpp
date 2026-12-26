@@ -40,9 +40,51 @@ def test_reasoning_effort_rejected_by_template():
     ]:
         res = server.make_request("POST", path, data=data)
         assert res.status_code == 400, f"{path}: {res.body}"
+        # "none" and "off" disable thinking for any template, so the error lists them
+        assert "none, off" in res.body["error"]["message"], f"{path}: {res.body}"
 
     res = server.make_request("POST", "/chat/completions/input_tokens", data={"messages": messages, "reasoning_effort": "high"})
     assert res.status_code == 200, res.body
+
+
+def test_props_list_reasoning_effort_options():
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/IFM-K2-Horizon.jinja'
+    server.start()
+
+    res = server.make_request("GET", "/props")
+    assert res.status_code == 200
+    caps = res.body["chat_template_caps"]
+    # the server always accepts "none" and "off", so a client building an effort menu from /props needs them next to the template levels
+    assert caps["reasoning_effort_options"][:2] == ["none", "off"]
+    for level in caps["reasoning_effort_levels"]:
+        assert level in caps["reasoning_effort_options"]
+    for level in caps["reasoning_effort_rejected"]:
+        assert level not in caps["reasoning_effort_options"]
+
+
+@pytest.mark.parametrize("kwargs,expected_effort", [
+    ({"reasoning_effort": "off"}, "off"),
+    ({"reasoning_effort": "low"}, "low"),
+    ({"reasoning_effort": "off", "enable_thinking": False}, "off"),
+    ({"reasoning_effort": "off", "enable_thinking": True}, None),
+])
+def test_reasoning_effort_off_kwarg(kwargs: dict, expected_effort: str | None):
+    global server
+    server.jinja = True
+    server.chat_template_file = '../../../models/templates/Qwen4-35B-A3B.jinja'
+    server.start()
+
+    res = server.make_request("POST", "/apply-template", data={
+        "messages": [{"role": "user", "content": "Hello"}],
+        "chat_template_kwargs": kwargs,
+    })
+    if expected_effort is None:
+        assert res.status_code != 200, res.body
+        return
+    assert res.status_code == 200, res.body
+    assert f"Reasoning effort is set to {expected_effort}." in res.body["prompt"]
 
 
 @pytest.mark.parametrize("tools", [None, [], [TEST_TOOL]])
