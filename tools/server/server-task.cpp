@@ -560,6 +560,26 @@ static bool responses_tool_call_incomplete(stop_type stop, size_t call_index, si
     return responses_incomplete_reason(stop) != nullptr && call_index + 1 == call_count;
 }
 
+// Restore a flattened function name on a Responses output item to its
+// namespace + name form, using the per-request table built by the Responses
+// converter. Names missing from the table pass through unchanged.
+static void oaicompat_resp_restore_tool_name(const json & ns_map, json & item) {
+    if (!ns_map.is_object() || !item.contains("name") || !item.at("name").is_string()) {
+        return;
+    }
+    const std::string flat = item.at("name").get<std::string>();
+    if (!ns_map.contains(flat)) {
+        return;
+    }
+    const json & entry = ns_map.at(flat);
+    const std::string ns = json_value(entry, "namespace", std::string());
+    if (ns.empty()) {
+        return;
+    }
+    item["name"]      = json_value(entry, "name", item.at("name"));
+    item["namespace"] = ns;
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     const auto termination = responses_termination_for(stop);
 
@@ -609,14 +629,16 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     for (size_t i = 0; i < tool_calls.size(); ++i) {
         const auto & tool_call = tool_calls[i];
         const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
-        output.push_back(json {
+        json output_item = json {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
             {"status",    call_incomplete ? "incomplete" : "completed"},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name},
-        });
+        };
+        oaicompat_resp_restore_tool_name(oaicompat_resp_ns_map, output_item);
+        output.push_back(output_item);
     }
 
     std::time_t t = std::time(0);
@@ -728,7 +750,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         const auto & tool_call = tool_calls[i];
         const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         const size_t item_output_index = output_index++;
-        const json output_item = {
+        json output_item = {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
             {"status",    call_incomplete ? "incomplete" : "completed"},
@@ -736,6 +758,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name}
         };
+        oaicompat_resp_restore_tool_name(oaicompat_resp_ns_map, output_item);
         if (!call_incomplete) {
             server_sent_events.push_back(json {
                 {"event", "response.function_call_arguments.done"},
@@ -1367,19 +1390,21 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
         }
 
         if (!diff.tool_call_delta.name.empty()) {
+            json item = json {
+                {"id",        "fc_" + diff.tool_call_delta.id},
+                {"arguments", ""},
+                {"call_id",   "call_" + diff.tool_call_delta.id},
+                {"name",      diff.tool_call_delta.name},
+                {"type",      "function_call"},
+                {"status",    "in_progress"},
+            };
+            oaicompat_resp_restore_tool_name(oaicompat_resp_ns_map, item);
             events.push_back(json {
                 {"event", "response.output_item.added"},
                 {"data", json {
                     {"type",  "response.output_item.added"},
                     {"output_index", (anthropic_has_reasoning ? 1 : 0) + (text_block_started ? 1 : 0) + diff.tool_call_index},
-                    {"item", json {
-                        {"id",        "fc_" + diff.tool_call_delta.id},
-                        {"arguments", ""},
-                        {"call_id",   "call_" + diff.tool_call_delta.id},
-                        {"name",      diff.tool_call_delta.name},
-                        {"type",      "function_call"},
-                        {"status",    "in_progress"},
-                    }},
+                    {"item", item},
                 }},
             });
             oai_resp_fc_id = diff.tool_call_delta.id;

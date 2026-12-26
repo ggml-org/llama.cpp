@@ -3,21 +3,101 @@
 
 #include <sstream>
 
-json server_chat_convert_responses_tools(const json & tools) {
+// Body key that carries the per-request namespace table from the Responses
+// converter to the result formation, which extracts it into task_params. The
+// converter owns the key: it erases any client-supplied value before setting
+// its own, and the table stays inert for every other endpoint.
+static const char * const OAICOMPAT_RESP_NS_MAP_KEY = "oaicompat_resp_ns_map";
+
+// Per-request mapping between Responses namespace tools and the flat Chat
+// Completions function names they are expanded to. Built statelessly from one
+// request's tools array (plus any namespaced function_call history items in
+// the same request); the namespace is only ever recovered from this table,
+// never by splitting a flat name.
+struct responses_ns_table {
+    json by_flat = json::object(); // flat name -> {"namespace": ..., "name": ...}
+    std::map<std::pair<std::string, std::string>, std::string> by_pair; // (namespace, name) -> flat name
+    std::set<std::string> used_names; // every flat function name emitted for this request
+
+    // register one namespaced tool and return its flat name
+    std::string add(const std::string & ns, const std::string & name) {
+        const auto key = std::make_pair(ns, name);
+        if (auto it = by_pair.find(key); it != by_pair.end()) {
+            return it->second;
+        }
+        const std::string flat = ns + "__" + name;
+        bool legal = !flat.empty() && flat.size() <= 64; // Chat Completions function name limit
+        for (const char c : flat) {
+            legal = legal && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-');
+        }
+        if (!legal) {
+            throw std::invalid_argument("Responses tool '" + ns + "/" + name + "' does not map to a legal function name ('" + flat + "')");
+        }
+        if (used_names.count(flat) > 0) {
+            throw std::invalid_argument("Responses tool '" + ns + "/" + name + "' maps to function name '" + flat + "', which another tool in this request already uses");
+        }
+        used_names.insert(flat);
+        by_pair[key]  = flat;
+        by_flat[flat] = {{"namespace", ns}, {"name", name}};
+        return flat;
+    }
+};
+
+static json convert_responses_tools_impl(const json & tools, responses_ns_table * ns_table, bool strict) {
     if (!tools.is_array()) {
         throw std::invalid_argument("'tools' must be an array of objects");
     }
     json chatcmpl_tools = json::array();
     for (json resp_tool : tools) {
-        json chatcmpl_tool;
-
         const std::string type = json_value(resp_tool, "type", std::string());
+
+        if (type == "namespace" && ns_table != nullptr) {
+            // expand the namespace into one flat function per member tool
+            const std::string ns = json_value(resp_tool, "name", std::string());
+            if (ns.empty() || !resp_tool.contains("tools") || !resp_tool.at("tools").is_array()) {
+                throw std::invalid_argument("Responses 'namespace' tool requires 'name' and a 'tools' array");
+            }
+            for (json member : resp_tool.at("tools")) {
+                const std::string member_type = json_value(member, "type", std::string());
+                if (member_type != "function") {
+                    throw std::invalid_argument("unsupported Responses tool type '" + member_type + "' in namespace '" + ns + "'");
+                }
+                const std::string name = json_value(member, "name", std::string());
+                if (name.empty()) {
+                    throw std::invalid_argument("Responses 'function' tool in namespace '" + ns + "' requires 'name'");
+                }
+                member.erase("type");
+                member["name"] = ns_table->add(ns, name);
+                if (!member.contains("strict")) {
+                    member["strict"] = true;
+                }
+                chatcmpl_tools.push_back({
+                    {"type",     "function"},
+                    {"function", member},
+                });
+            }
+            continue;
+        }
+
         if (type != "function") {
             // Non-function Responses tools have no Chat Completions equivalent.
+            if (strict) {
+                throw std::invalid_argument("unsupported Responses tool type '" + type + "'");
+            }
             SRV_WRN("unsupported Responses tool type '%s' skipped\n", type.c_str());
             continue;
         }
+
+        if (ns_table != nullptr) {
+            const std::string name = json_value(resp_tool, "name", std::string());
+            if (ns_table->by_flat.contains(name)) {
+                throw std::invalid_argument("Responses tool '" + name + "' collides with a flattened namespace tool of the same name");
+            }
+            ns_table->used_names.insert(name);
+        }
+
         resp_tool.erase("type");
+        json chatcmpl_tool;
         chatcmpl_tool["type"] = "function";
 
         if (!resp_tool.contains("strict")) {
@@ -29,12 +109,24 @@ json server_chat_convert_responses_tools(const json & tools) {
     return chatcmpl_tools;
 }
 
+json server_chat_convert_responses_tools(const json & tools) {
+    return convert_responses_tools_impl(tools, nullptr, false);
+}
+
 json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     if (!response_body.contains("input")) {
         throw std::invalid_argument("'input' is required");
     }
     if (!json_value(response_body, "previous_response_id", std::string{}).empty()) {
         throw std::invalid_argument("llama.cpp does not support 'previous_response_id'.");
+    }
+
+    // convert the tools first: the namespace table built here is also needed to
+    // recombine namespaced function_call items in the input history below
+    responses_ns_table ns_table;
+    json chatcmpl_tools = json::array();
+    if (response_body.contains("tools")) {
+        chatcmpl_tools = convert_responses_tools_impl(response_body.at("tools"), &ns_table, true);
     }
 
     const json input_value = response_body.at("input");
@@ -193,10 +285,15 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 item.at("type") == "function_call"
             ) {
                 // #responses_create-input-input_item_list-item-function_tool_call
+                std::string name = item.at("name").get<std::string>();
+                if (exists_and_is_string(item, "namespace") && !item.at("namespace").get<std::string>().empty()) {
+                    // recombine with the namespace through the same mapping used for the tools array
+                    name = ns_table.add(item.at("namespace").get<std::string>(), name);
+                }
                 json tool_call = {
                     {"function", json {
                         {"arguments", item.at("arguments")},
-                        {"name",      item.at("name")},
+                        {"name",      name},
                     }},
                     {"id",   item.at("call_id")},
                     {"type", "function"},
@@ -290,7 +387,6 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     chatcmpl_body["messages"] = chatcmpl_messages;
 
     if (response_body.contains("tools")) {
-        const json chatcmpl_tools = server_chat_convert_responses_tools(response_body.at("tools"));
         chatcmpl_body.erase("tools");
         if (!chatcmpl_tools.empty()) {
             chatcmpl_body["tools"] = chatcmpl_tools;
@@ -347,6 +443,14 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 chatcmpl_body[key] = value;
             }
         }
+    }
+
+    // the namespace table is converter-owned per-request state for the result
+    // formation: erase any client-supplied value (top-level, or smuggled in via
+    // extra_params above) before setting our own; absent when the table is empty
+    chatcmpl_body.erase(OAICOMPAT_RESP_NS_MAP_KEY);
+    if (!ns_table.by_flat.empty()) {
+        chatcmpl_body[OAICOMPAT_RESP_NS_MAP_KEY] = ns_table.by_flat;
     }
 
     return chatcmpl_body;
