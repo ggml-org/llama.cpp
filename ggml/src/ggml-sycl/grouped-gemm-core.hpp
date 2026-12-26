@@ -197,6 +197,11 @@ using a_halves = simd<sycl::half, GROUPED_GEMM_RC * GROUPED_GEMM_QK>;
 
 } // namespace grouped_gemm_esimd
 
+// One contiguous packed B tile per K step in shared local memory.
+struct grouped_gemm_slm_b {
+    uint32_t offset;
+};
+
 // Accumulators and k loop of one thread. F: the weight format (grouped_gemm_esimd_a), T: the dpas operand
 // type (half, or bf16 rounded from the f16 decode), A: the grouped_gemm_arch, NT: dpas column tiles of NW
 // columns. KS > 1 reproduces the joint_matrix kernel's K split, KS ranges summed in ascending order, at the
@@ -282,8 +287,8 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
     }
 
     // k step kb against the packed-B columns from b0 (Npad columns a packed row)
-    template <typename Sl>
-    ESIMD_INLINE void step(const Sl & sl, const uint32_t * bp, const int Npad, const int K, const int b0,
+    template <typename Sl, typename B>
+    ESIMD_INLINE void step(const Sl & sl, B bp, const int Npad, const int K, const int b0,
                            const int kb) {
         using namespace sycl::ext::intel::esimd;
         namespace xmx     = ggml_sycl_xmx::esimd;
@@ -334,7 +339,10 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
             grouped_gemm_esimd::static_for<0, NT>::run(col_tile);
         } else {
             simd<uint32_t, 16 * NW> b[NT];  // [16 k pairs][NW columns] each
-            if constexpr (A::L2D) {
+            if constexpr (std::is_same_v<B, grouped_gemm_slm_b>) {
+                static_assert(NT == 1);
+                b[0] = slm_block_load<uint32_t, 16 * NW>(bp.offset + kb * 16 * NW * sizeof(uint32_t));
+            } else if constexpr (A::L2D) {
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
                     b[nt] = load_b(bp, bw, K, b0, kb, nt);

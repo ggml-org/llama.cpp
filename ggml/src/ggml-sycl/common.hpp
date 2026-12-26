@@ -151,6 +151,8 @@ extern int g_ggml_sycl_dynamic_precision;
 // GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: the XMX type an F32 src1 request may run on instead of f32
 // (TF32, or BF16 which also allows tf32). F32 (default): none. F16: src1 requests are ignored.
 extern int g_ggml_sycl_dynamic_required_precision;
+// GGML_SYCL_GDN_CHUNKED: XMX chunked gated delta net for long prompts (1, default) or the recurrent kernel (0)
+extern int g_ggml_sycl_gdn_chunked;
 
 // [TAG_GGML_PREC] src1 precision request of the MUL_MAT/MUL_MAT_ID op dst
 static inline int32_t ggml_sycl_src1_prec(const ggml_tensor * dst) {
@@ -383,6 +385,8 @@ struct sycl_device_info {
     sycl_hw_info hw_info;
     optimize_feature opt_feature;
     bool    usm_system_support; // support for USM system allocations
+    int     gdn_xmx_combo;      // XMX combination of the chunked gated delta net, -1: recurrent kernel
+    bool    gdn_fused_core;     // the chunked gated delta net uses the Xe2 fused GEMM core (ESIMD)
 #ifdef GGML_SYCL_GRAPH
     bool    graph_support;        // command graphs can be recorded and replayed
     bool    graph_update_support; // a finalized command graph can be updated
