@@ -7479,6 +7479,28 @@ static bool graph_node_is_in_local_device(ggml_backend_buffer_type_t device_buft
     return true;
 }
 
+// A wide batch that neither mmvq, mmq nor the XMX kernel takes ends in the oneMKL f16 gemm of
+// ggml_sycl_op_mul_mat_sycl(). That gemm waits on the host, so it cannot be recorded into a graph.
+static bool ggml_sycl_mul_mat_uses_host_wait_gemm(const ggml_backend_sycl_context * ctx, ggml_tensor * node) {
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+
+    if (src0->type != GGML_TYPE_F16 && !ggml_is_quantized(src0->type)) {
+        return false;
+    }
+#if GGML_SYCL_DNNL
+    if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ctx->device)) {
+        return false;
+    }
+#endif
+    if (ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD && ggml_sycl_fwht_supported(src1, node)) {
+        return false;
+    }
+    return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           src1->ne[1] > MMVQ_MAX_BATCH_SIZE && !can_use_xmx_batch(ctx->device, src0, src1) &&
+           !can_use_mul_mat_q(src0, src1, node);
+}
+
 static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
     if (ggml_sycl_info().active_device_count > 1) {
         // A sycl_ex::command_graph object can only be created for a single device
@@ -7545,6 +7567,11 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 #endif
                 break;
             case GGML_OP_MUL_MAT:
+                if (ggml_sycl_mul_mat_uses_host_wait_gemm(ctx, node)) {
+                    GGML_LOG_DEBUG("%s: disabling SYCL graphs due to %s with a gemm of %d columns\n", __func__,
+                                   ggml_op_name(node_op), (int) node->src[1]->ne[1]);
+                    return false;
+                }
                 // We cannot use graphs with ggml_sycl_mul_mat() when SYCL async memory allocation extensions are not available,
                 // as SYCL malloc / free and host wait calls are not supported when recording to a graph which are all present
                 // in reordering.
