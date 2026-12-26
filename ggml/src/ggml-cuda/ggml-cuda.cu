@@ -2973,9 +2973,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
-            if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
+            if (!properties_changed) {
+                if (graph->warmup_complete) {
+                    // Post-warmup: replay (capture if there are no instances)
+                    use_cuda_graph = true;
+                    cuda_graph_update_required = graph->instances.empty();
+                } else {
+                    // Warmup: need at least 2 calls with no property change on the 2nd call
                     graph->warmup_complete = true;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
@@ -2983,19 +2987,26 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     use_cuda_graph = true;
                     cuda_graph_update_required = true;
                 }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
-                    }
-                } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instances.empty();
+            } else if (graph->n_replays >= 3 && ggml_cuda_info().devices[cuda_ctx->device].vmm) {
+                // Properties changed after 3+ replays (e.g. the KV cache view grew) - skip warmup, capture at once
+                use_cuda_graph = true;
+                cuda_graph_update_required = true;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: CUDA graph warmup skipped\n", __func__);
                 }
+            } else {
+                // Properties changed (or first call) - reset warmup, execute directly until stable again
+                if (graph->warmup_complete && ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                }
+                graph->warmup_complete = false;
+            }
+
+            // Count consecutive replays: an eager run or a capture sets the count to 0
+            if (use_cuda_graph && !cuda_graph_update_required) {
+                graph->n_replays++;
+            } else {
+                graph->n_replays = 0;
             }
         }
     }
