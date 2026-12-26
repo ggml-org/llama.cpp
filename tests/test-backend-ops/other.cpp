@@ -4219,6 +4219,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I16, {10, 5, 4, ne3}, {1, 1, 1, 2}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_BF16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
     }
+    test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {64, 1, 1, 1}, {1, 1, 5, 1}));
+    test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {64, 1, 1, 1}, {1, 1, 5, 1}));
+    test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {64, 1, 2, 1}, {1, 3, 2, 2}));
 
     for (bool view : {false, true}) {
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 1}, view));

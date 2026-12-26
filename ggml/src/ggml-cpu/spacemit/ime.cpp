@@ -1087,7 +1087,7 @@ class tensor_traits_common : public tensor_traits_base {
                     const bool rows_equal         = ggml_nrows(op->src[0]) == ggml_nrows(op);
                     const bool broadcast_or_equal = op->src[0]->ne[0] == 1 || op->src[0]->ne[0] == op->ne[0];
 
-                    if (rows_equal && broadcast_or_equal) {
+                    if (!params->use_ref && rows_equal && broadcast_or_equal) {
                         switch (op->src[0]->type) {
                             case GGML_TYPE_F32:
                                 spacemit_kernels::rvv::forward_repeat_nrows<int32_t>(params, op);
@@ -1100,7 +1100,7 @@ class tensor_traits_common : public tensor_traits_base {
                         }
                     }
 
-                    if (op->src[0]->ne[1] == 1 && op->src[0]->ne[0] == op->ne[0]) {
+                    if (!params->use_ref && op->src[0]->ne[1] == 1 && op->src[0]->ne[0] == op->ne[0]) {
                         switch (op->src[0]->type) {
                             case GGML_TYPE_F32:
                                 spacemit_kernels::rvv::forward_repeat_dim1<int32_t>(params, op);
