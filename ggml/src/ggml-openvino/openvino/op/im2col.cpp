@@ -75,11 +75,11 @@ OutputVector translate_im2col(const NodeContext & context) {
     auto patches =
         std::make_shared<ov::op::v3::ExtractImagePatches>(pad, patch_sizes, strides, rates, ov::op::PadType::VALID);
 
-    // [N, KH*KW*IC, OH, OW] → [N, OH, OW, KH*KW*IC]
+    // [N, KH*KW*IC, OH, OW] -> [N, OH, OW, KH*KW*IC]
     auto perm1 = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 2, 3, 1});
     auto t1 = std::make_shared<ov::op::v1::Transpose>(patches, perm1);
 
-    // [N, OH, OW, KH*KW*IC] → [N, OH, OW, KH*KW, IC]
+    // [N, OH, OW, KH*KW*IC] -> [N, OH, OW, KH*KW, IC]
     auto spatial_shape = std::make_shared<ov::op::v8::Gather>(
         std::make_shared<ov::op::v3::ShapeOf>(t1, ov::element::i64),
         ov::op::v0::Constant::create(ov::element::i64, {3}, {0, 1, 2}),
@@ -89,7 +89,7 @@ OutputVector translate_im2col(const NodeContext & context) {
             std::vector<int64_t>{int64_t(KH * KW), int64_t(IC)})}, 0);
     auto r1 = std::make_shared<ov::op::v1::Reshape>(t1, reshape1_shape, false);
 
-    // [N, OH, OW, KH*KW, IC] → [N, OH, OW, IC, KH*KW]
+    // [N, OH, OW, KH*KW, IC] -> [N, OH, OW, IC, KH*KW]
     auto perm2 = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, std::vector<int64_t>{0, 1, 2, 4, 3});
     auto t2 = std::make_shared<ov::op::v1::Transpose>(r1, perm2);
 

@@ -257,14 +257,16 @@
 			{/if}
 
 			{#if showModelSelector}
-				<!-- the reasoning effort sits in the model picker, under the models -->
-				<ModelsSelector
-					bind:this={selectorModelRef}
-					{disabled}
-					forceForegroundText
-					showReasoning
-					useGlobalSelection
-				/>
+				<!-- the model selector and its reasoning trigger -->
+				<div class="flex items-center gap-0">
+					<ModelsSelector
+						bind:this={selectorModelRef}
+						{disabled}
+						forceForegroundText
+						showReasoning
+						useGlobalSelection
+					/>
+				</div>
 			{/if}
 		</div>
 	{/if}
@@ -314,11 +316,7 @@
 	{/snippet}
 
 	{#if showRecord}
-		<div class="flex items-center gap-0.5">
-			<ChatFormActionVoiceMenu {disabled} />
-
-			{@render record()}
-		</div>
+		<ChatFormActionVoiceMenu children={record} {disabled} />
 	{/if}
 
 	{#if showStop}
