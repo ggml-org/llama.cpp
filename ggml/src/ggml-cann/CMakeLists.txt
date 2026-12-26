@@ -33,9 +33,10 @@ string(TOUPPER ${SOC_TYPE_COMPILE_OPTION} SOC_TYPE_COMPILE_OPTION)
 message(STATUS "CANN: SOC_VERSION =  ${SOC_VERSION}")
 option(USE_ACL_GRAPH "Enable CANN graph execution (ACL graph mode)" OFF)
 
-if(USE_ACL_GRAPH AND (SOC_TYPE_MAJOR_SN STREQUAL "310P" OR SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P"))
+if(USE_ACL_GRAPH AND (SOC_TYPE_MAJOR_SN STREQUAL "310P" OR SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P" OR
+                     SOC_TYPE_MAJOR_SN STREQUAL "310B" OR SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310B"))
     message(FATAL_ERROR
-        "CANN Graph (ACL graph mode) is not supported on 310P devices. "
+        "CANN Graph (ACL graph mode) is not supported on 310P/310B devices. "
         "Please build with -DUSE_ACL_GRAPH=OFF or use a supported SOC.")
 endif()
 
