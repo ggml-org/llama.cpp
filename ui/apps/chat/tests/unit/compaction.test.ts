@@ -456,6 +456,15 @@ describe('estimateTokens', () => {
 			])
 		).toBe(2);
 	});
+
+	it('weights non-ASCII text denser than ASCII prose', () => {
+		const cjk = '\u4e2d'.repeat(30);
+
+		expect(estimateTokens([{ content: cjk }])).toBe(
+			Math.ceil(cjk.length / COMPACTION.NON_ASCII_CHARS_PER_TOKEN)
+		);
+		expect(estimateTokens([{ content: 'abcd' + '\u4e2d'.repeat(3) }])).toBe(3);
+	});
 });
 
 describe('keptSteps', () => {
