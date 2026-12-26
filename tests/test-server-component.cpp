@@ -707,6 +707,101 @@ static void test_server_slot_sched_donor(testing & t) {
 
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+
+    t.test("stop saving one-off branches", [](testing & t) {
+        server_prompt_cache cache(16, 1024);
+        server_prompt_split miss;
+        auto tokens = [](llama_token branch) {
+            return server_tokens(llama_tokens{1, 2, 3, branch}, false);
+        };
+        auto admit = [&](llama_token from, llama_token to) {
+            return cache.admit_split(0, miss, 3, tokens(from), tokens(to));
+        };
+
+        t.assert_equal("try the first branch", true, admit(4, 5));
+        server_prompt prompt;
+        prompt.tokens = tokens(4);
+        cache.alloc(prompt, 16, 0)->split_slot = 0;
+        prompt.tokens = tokens(8);
+        cache.alloc(prompt, 16, 0)->split_slot = 1;
+        prompt.tokens = tokens(9);
+        cache.alloc(prompt, 16, 0);
+
+        t.assert_equal("drop the unused save", false, admit(5, 6));
+        t.assert_equal("keep other slots and normal entries", size_t(32), cache.size());
+        t.assert_equal("another new branch", false, admit(6, 7));
+        t.assert_equal("return to the previous branch", true, admit(7, 6));
+    });
+
+    t.test("save before a recurrent prompt split", [](testing & t) {
+        server_slot_sched sched;
+        sched.slot_prompt_similarity = 0.1f;
+
+        server_prompt_cache cache(16, 1024);
+        server_prompt prompt;
+        prompt.tokens = server_tokens(llama_tokens{1, 2, 3, 4}, false);
+
+        server_slot_info slot;
+        slot.id     = 0;
+        slot.prompt = &prompt;
+        slot.n_ctx  = 1024;
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = server_tokens(llama_tokens{1, 2, 3, 5}, false);
+
+        t.assert_equal("partial removal keeps the prefix", false, sched.select({slot}, task, {}, &cache).update_cache);
+        sched.donor_exact = true;
+        t.assert_equal("no rollback to the split", true, sched.select({slot}, task, {}, &cache).update_cache);
+        t.assert_equal("cache disabled", false, sched.select({slot}, task, {}, nullptr).update_cache);
+
+        server_prompt empty;
+        server_slot_info idle = slot;
+        idle.id     = 1;
+        idle.prompt = &empty;
+        t.assert_equal("keep the live state when another slot is empty", 1, sched.select({slot, idle}, task, {}, &cache).id_slot);
+        t.assert_equal("use the empty slot even without RAM cache", 1, sched.select({slot, idle}, task, {}, nullptr).id_slot);
+
+        sched.cache_idle_slots = true;
+        const auto cached = sched.select({slot, idle}, task, {}, &cache);
+        t.assert_equal("avoid extra idle snapshots", 0, cached.id_slot);
+        t.assert_equal("save the outgoing prompt", true, cached.update_cache);
+        t.assert_equal("remember where the prompts split", size_t(3), cached.split);
+
+        server_prompt saved;
+        saved.tokens = task.tokens.clone();
+        cache.alloc(saved, 16, 0)->split_slot = 0;
+        const auto hit = sched.select({slot}, task, {}, &cache);
+        t.assert_equal("restore the cached branch", true, hit.update_cache);
+        t.assert_equal("a hit bypasses admission", size_t(0), hit.split);
+        cache.states.clear();
+
+        server_prompt other;
+        other.tokens = server_tokens(llama_tokens{1, 2, 3, 5}, false);
+        server_slot_info match = idle;
+        match.prompt = &other;
+        const auto better = sched.select({slot, match}, task, {}, &cache);
+        t.assert_equal("the second slot matches", 1, better.id_slot);
+        t.assert_equal("no save for the better match", false, better.update_cache);
+        sched.cache_idle_slots = false;
+
+        task.id_slot = 0;
+        const auto pinned = sched.select({slot, idle}, task, {}, &cache);
+        t.assert_equal("respect the requested slot", 0, pinned.id_slot);
+        t.assert_equal("save the requested slot", true, pinned.update_cache);
+        task.id_slot = -1;
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min  = 0;
+        ckpt->pos_max  = 2;
+        ckpt->n_tokens = 2;
+        prompt.checkpoints.push_back(ckpt);
+        t.assert_equal("checkpoint before the split", false, sched.select({slot}, task, {}, &cache).update_cache);
+        t.assert_equal("prefer a usable checkpoint", 0, sched.select({slot, idle}, task, {}, &cache).id_slot);
+        prompt.checkpoints.clear();
+
+        task.tokens = server_tokens(llama_tokens{1, 2, 3, 4, 5}, false);
+        t.assert_equal("extends the live state", false, sched.select({slot}, task, {}, &cache).update_cache);
+    });
 }
 
 //
