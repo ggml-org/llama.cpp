@@ -18,6 +18,16 @@
 //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
 #define AT_PRINTF(...)
 
+#if defined(_MSC_VER)
+static __declspec(thread) ggml_gallocr_t ggml_gallocr_cur = NULL;
+#else
+static _Thread_local ggml_gallocr_t ggml_gallocr_cur = NULL;
+#endif // defined(_MSC_VER)
+
+ggml_gallocr_t ggml_gallocr_get_cur(void) {
+    return ggml_gallocr_cur;
+}
+
 // ops that return true for this function must not use restrict pointers for their backend implementations
 bool ggml_op_can_inplace(enum ggml_op op) {
     switch (op) {
@@ -1167,6 +1177,9 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
     galloc->alloc_gen = galloc->pool->gen;
 
+    ggml_gallocr_t cur_prev = ggml_gallocr_cur;
+    ggml_gallocr_cur = galloc;
+
     // allocate the graph tensors from the previous assignments
     // leafs
     for (int i = 0; i < graph->n_leafs; i++) {
@@ -1187,6 +1200,8 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         }
         ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
     }
+
+    ggml_gallocr_cur = cur_prev;
 
     return true;
 }

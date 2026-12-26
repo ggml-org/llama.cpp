@@ -25,6 +25,9 @@ struct dummy_backend_context {
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
 
+    ggml_backend_buffer_type_t buft        = nullptr;
+    size_t                     reset_count = 0;
+
     size_t peak = 0; // largest allocated_total() after an allocation
 
     size_t allocated_total() const {
@@ -117,11 +120,32 @@ static void dummy_backend_buffer_clear(ggml_backend_buffer_t /*buft*/, uint8_t /
 
 // ggml_backend_device interface
 
+static const char * dummy_backend_device_get_name(ggml_backend_dev_t /*dev*/) {
+    return "dummy_device";
+}
+
+static const char * dummy_backend_device_get_description(ggml_backend_dev_t /*dev*/) {
+    return "dummy device";
+}
+
+static void dummy_backend_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    const dummy_backend_context * ctx = (const dummy_backend_context *) dev->context;
+    *free = *total = ctx->max_buffer_size;
+}
+
 static enum ggml_backend_dev_type dummy_backend_device_get_type(ggml_backend_dev_t /*dev*/) {
     return GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
 static void dummy_backend_device_get_props(ggml_backend_dev_t /*dev*/, ggml_backend_dev_props * /*props*/) {}
+
+static ggml_backend_t dummy_backend_device_init_backend(ggml_backend_dev_t dev, const char * /*params*/) {
+    return &((dummy_backend_context *) dev->context)->backend;
+}
+
+static ggml_backend_buffer_type_t dummy_backend_device_get_buffer_type(ggml_backend_dev_t dev) {
+    return ((dummy_backend_context *) dev->context)->buft;
+}
 
 static bool dummy_backend_device_supports_op(ggml_backend_dev_t /*dev*/, const ggml_tensor * /*x*/) {
     return true;
@@ -135,6 +159,12 @@ static bool dummy_backend_device_supports_buft(ggml_backend_dev_t device, ggml_b
 
 static const char * dummy_backend_get_name(ggml_backend_t /*backend*/) {
     return "dummy_backend";
+}
+
+static void dummy_backend_free(ggml_backend_t /*backend*/) {}
+
+static ggml_status dummy_backend_graph_compute(ggml_backend_t /*backend*/, ggml_cgraph * /*cgraph*/) {
+    return GGML_STATUS_SUCCESS;
 }
 
 // dummy_backend
@@ -158,15 +188,22 @@ static dummy_backend dummy_backend_init(size_t max_buffer_size, size_t alignment
     b.context->buffer_interface.get_tensor    = dummy_backend_buffer_get_tensor;
     b.context->buffer_interface.clear         = dummy_backend_buffer_clear;
 
-    b.context->device.context             = b.context.get();
-    b.context->device.iface.get_type      = dummy_backend_device_get_type;
-    b.context->device.iface.get_props     = dummy_backend_device_get_props;
-    b.context->device.iface.supports_op   = dummy_backend_device_supports_op;
-    b.context->device.iface.supports_buft = dummy_backend_device_supports_buft;
+    b.context->device.context               = b.context.get();
+    b.context->device.iface.get_name        = dummy_backend_device_get_name;
+    b.context->device.iface.get_description = dummy_backend_device_get_description;
+    b.context->device.iface.get_memory      = dummy_backend_device_get_memory;
+    b.context->device.iface.get_type        = dummy_backend_device_get_type;
+    b.context->device.iface.get_props       = dummy_backend_device_get_props;
+    b.context->device.iface.init_backend    = dummy_backend_device_init_backend;
+    b.context->device.iface.get_buffer_type = dummy_backend_device_get_buffer_type;
+    b.context->device.iface.supports_op     = dummy_backend_device_supports_op;
+    b.context->device.iface.supports_buft   = dummy_backend_device_supports_buft;
 
-    b.context->backend.context        = b.context.get();
-    b.context->backend.device         = &b.context->device;
-    b.context->backend.iface.get_name = dummy_backend_get_name;
+    b.context->backend.context             = b.context.get();
+    b.context->backend.device              = &b.context->device;
+    b.context->backend.iface.get_name      = dummy_backend_get_name;
+    b.context->backend.iface.free          = dummy_backend_free;
+    b.context->backend.iface.graph_compute = dummy_backend_graph_compute;
 
     b.buffer_type.device              = &b.context->device;
     b.buffer_type.context             = b.context.get();
@@ -1324,6 +1361,47 @@ static ggml_backend_sched_ptr make_child_sched(ggml_backend_sched_t parent, ggml
     return ggml_backend_sched_ptr(ggml_backend_sched_new_child(parent, &backend, &buft, 1, 16, false, false));
 }
 
+struct dummy_meta {
+    ggml_backend_dev_t         dev;
+    ggml_backend_buffer_type_t buft;
+};
+
+static ggml_backend_meta_split_state dummy_meta_get_split_state(const ggml_tensor * /*tensor*/, void * /*ud*/) {
+    return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
+}
+
+// ud is part of the meta device cache key, use a unique address per meta device
+static dummy_meta dummy_meta_init(dummy_backend & backend, void * ud) {
+    backend.context->buft = &backend.buffer_type;
+    ggml_backend_dev_t devs[1] = { &backend.context->device };
+    ggml_backend_dev_t dev     = ggml_backend_meta_device(devs, 1, dummy_meta_get_split_state, ud);
+    return { dev, ggml_backend_dev_buffer_type(dev) };
+}
+
+static ggml_backend_sched_ptr make_meta_sched(
+        ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+        ggml_backend_t cpu_backend, ggml_backend_buffer_type_t cpu_buft) {
+    ggml_backend_t             backends[2] = { backend, cpu_backend };
+    ggml_backend_buffer_type_t bufts[2]    = { buft, cpu_buft };
+    return ggml_backend_sched_ptr(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+}
+
+static ggml_backend_sched_ptr make_meta_child_sched(
+        ggml_backend_sched_t parent, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+        ggml_backend_t cpu_backend, ggml_backend_buffer_type_t cpu_buft) {
+    ggml_backend_t             backends[2] = { backend, cpu_backend };
+    ggml_backend_buffer_type_t bufts[2]    = { buft, cpu_buft };
+    return ggml_backend_sched_ptr(ggml_backend_sched_new_child(parent, backends, bufts, 2, 16, false, false));
+}
+
+static ggml_tensor * make_meta_scale_graph(
+        ggml_context * ctx, ggml_cgraph * graph, ggml_backend_sched_t sched, ggml_backend_t backend, size_t size_bytes) {
+    ggml_tensor * out = make_scale_graph(ctx, graph, size_bytes);
+    ggml_backend_sched_set_tensor_backend(sched, out->src[0], backend);
+    ggml_backend_sched_set_tensor_backend(sched, out, backend);
+    return out;
+}
+
 static void test_sched_share_buffers() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
     ggml_backend_t             backend_ptr = &backend.context->backend;
@@ -1382,7 +1460,9 @@ static void test_sched_share_buffers() {
     GGML_ASSERT(backend.context->allocated_total() == 0);
 }
 
-static void dummy_backend_buffer_reset(ggml_backend_buffer_t /*buffer*/) {}
+static void dummy_backend_buffer_reset(ggml_backend_buffer_t buffer) {
+    ((dummy_backend_context *) buffer->context)->reset_count++;
+}
 
 // when a reset of the buffer frees tensor state (e.g. extras), allocating a graph invalidates the graphs of the other schedulers
 static void test_sched_share_buffers_reset() {
@@ -1454,6 +1534,130 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+static void test_meta_shared_buffers() {
+    static int ud = 0;
+
+    dummy_backend sub  = dummy_backend_init(SIZE_MAX);
+    dummy_meta    meta = dummy_meta_init(sub, &ud);
+    dummy_backend cpu  = dummy_backend_init(SIZE_MAX);
+
+    ggml_backend_ptr       backend_a(ggml_backend_dev_init(meta.dev, nullptr));
+    ggml_backend_ptr       backend_b(ggml_backend_dev_init(meta.dev, nullptr));
+    ggml_backend_sched_ptr sched_a = make_meta_sched(backend_a.get(), meta.buft, &cpu.context->backend, &cpu.buffer_type);
+    ggml_backend_sched_ptr sched_b = make_meta_child_sched(sched_a.get(), backend_b.get(), meta.buft, &cpu.context->backend, &cpu.buffer_type);
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    ggml_tensor * out_a = make_meta_scale_graph(ctx_a, graph_a, sched_a.get(), backend_a.get(), 64);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_a) == GGML_STATUS_SUCCESS);
+
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    ggml_tensor * out_b = make_meta_scale_graph(ctx_b, graph_b, sched_b.get(), backend_b.get(), 16);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_b.get(), graph_b) == GGML_STATUS_SUCCESS);
+
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
+
+    // the mappings of both graphs stay alive in the shared meta buffer
+    char data[64] = {};
+    ggml_backend_tensor_set(out_a->src[0], data, 0, ggml_nbytes(out_a->src[0]));
+
+    // rebuilding the graph of A must keep the mapping of B
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    ggml_backend_sched_reset(sched_a.get());
+    make_meta_scale_graph(ctx_a2, graph_a2, sched_a.get(), backend_a.get(), 64);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_a2) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_b.get()));
+    ggml_backend_tensor_set(out_b->src[0], data, 0, ggml_nbytes(out_b->src[0]));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_b.get(), graph_b) == GGML_STATUS_SUCCESS);
+}
+
+// source tensor kept alive by graph_optimize, its views are mapped in the compute container of the source buffer
+static ggml_tensor * test_meta_source_tensor = nullptr;
+
+static void test_meta_graph_optimize_source_dep(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(graph->n_nodes > 0);
+    params->add_alloc_dep(params->user_data, test_meta_source_tensor, graph->nodes[graph->n_nodes - 1]);
+}
+
+static void test_meta_source_views() {
+    static int ud = 0;
+
+    dummy_backend sub = dummy_backend_init(SIZE_MAX);
+    sub.context->backend.iface.graph_optimize = test_meta_graph_optimize_source_dep;
+    dummy_meta    meta = dummy_meta_init(sub, &ud);
+    dummy_backend cpu  = dummy_backend_init(SIZE_MAX);
+
+    ggml_init_params params{};
+    params.mem_size = 8 * ggml_tensor_overhead();
+    params.no_alloc = true;
+
+    ggml_context *   ctx_w     = ggml_init(params);
+    ggml_context_ptr ctx_w_ptr(ctx_w);
+    test_meta_source_tensor = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 4);
+
+    ggml_tensor *            tensors[1] = { test_meta_source_tensor };
+    ggml_backend_buffer_ptr  weight_buf(ggml_backend_buft_alloc_buffer_n(meta.buft, tensors, 1));
+    GGML_ASSERT(weight_buf);
+
+    ggml_backend_ptr       backend(ggml_backend_dev_init(meta.dev, nullptr));
+    ggml_backend_sched_ptr sched = make_meta_sched(backend.get(), meta.buft, &cpu.context->backend, &cpu.buffer_type);
+    ggml_backend_sched_set_tensor_backend(sched.get(), test_meta_source_tensor, backend.get());
+
+    // more builds than the compute ctx of the source buffer holds views, the views of a graph must be freed when the next is computed
+    for (int i = 0; i < 512; i++) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+
+        ggml_tensor * in  = make_input_with_size(ctx, 16);
+        ggml_tensor * out = ggml_add(ctx, in, test_meta_source_tensor);
+        ggml_backend_sched_set_tensor_backend(sched.get(), in, backend.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, backend.get());
+        ggml_build_forward_expand(graph, out);
+
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+    }
+
+    test_meta_source_tensor = nullptr;
+}
+
+static void test_meta_buffer_reset() {
+    static int ud[2] = { 0, 0 };
+
+    for (int i = 0; i < 2; i++) {
+        dummy_backend sub = dummy_backend_init(SIZE_MAX);
+        if (i == 1) {
+            sub.context->buffer_interface.reset = dummy_backend_buffer_reset;
+        }
+        dummy_meta    meta = dummy_meta_init(sub, &ud[i]);
+        dummy_backend cpu  = dummy_backend_init(SIZE_MAX);
+
+        ggml_backend_ptr       backend(ggml_backend_dev_init(meta.dev, nullptr));
+        ggml_backend_sched_ptr sched_a = make_meta_sched(backend.get(), meta.buft, &cpu.context->backend, &cpu.buffer_type);
+        ggml_backend_sched_ptr sched_b = make_meta_child_sched(sched_a.get(), backend.get(), meta.buft, &cpu.context->backend, &cpu.buffer_type);
+
+        auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+        make_meta_scale_graph(ctx_a, graph_a, sched_a.get(), backend.get(), 64);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+
+        auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+        make_meta_scale_graph(ctx_b, graph_b, sched_b.get(), backend.get(), 16);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+
+        if (i == 0) {
+            // no sub-buffer reset: the meta buffer must not report one
+            GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
+        } else {
+            // sub-buffer reset: it is forwarded and invalidates the graph of A
+            GGML_ASSERT(sub.context->reset_count > 0);
+            GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
+        }
+    }
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1476,6 +1680,9 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_meta_shared_buffers", test_meta_shared_buffers);
+    run("test_meta_buffer_reset", test_meta_buffer_reset);
+    run("test_meta_source_views", test_meta_source_views);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

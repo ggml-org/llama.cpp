@@ -988,13 +988,6 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
-    // the meta backend (split mode tensor) keeps the per-device tensors of a graph in the compute buffer and recycles them
-    // when it builds another graph, so every allocation in a shared buffer would force both contexts to rebuild their graphs
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || parent->get_model().split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        LLAMA_LOG_INFO("%s: split mode tensor, not sharing the parent compute buffers\n", __func__);
-        return nullptr;
-    }
-
     bool ok = parent->sched != nullptr && parent->backend_ptrs.size() == backend_ptrs.size();
 
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
