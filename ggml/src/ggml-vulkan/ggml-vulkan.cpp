@@ -2050,6 +2050,13 @@ static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
     return device->integer_dot_mixed && !device->integer_dot_signed;
 }
 
+// Skipping single invocations in the scalar mul_mm MUL_MAT_ID shader can hang Intel GPUs with Mesa, skip whole subgroups there
+// https://gitlab.freedesktop.org/mesa/mesa/-/issues/17459
+// TODO: remove once that is fixed in Mesa
+static bool ggml_vk_mul_mat_id_skip_by_subgroup(const vk_device& device) {
+    return device->driver_id == vk::DriverId::eIntelOpenSourceMESA;
+}
+
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
@@ -3089,6 +3096,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     const int mul_mat_id_param_count = 5;
     constexpr uint32_t stream_k_spec_id = 15;
+    constexpr uint32_t skip_by_subgroup_spec_id = 16;
+
+    // For the scalar variants of mul_mm.comp, the coopmat variants do not declare skip_by_subgroup
+    auto const &scalar_spec = [&](std::vector<uint32_t> spec, bool mul_mat_id) {
+        if (mul_mat_id && ggml_vk_mul_mat_id_skip_by_subgroup(device)) {
+            if (spec.size() <= skip_by_subgroup_spec_id) {
+                spec.resize(skip_by_subgroup_spec_id + 1);
+            }
+            spec[skip_by_subgroup_spec_id] = 1;
+        }
+        return spec;
+    };
 
     struct vk_matmul_shader {
         size_t len;
@@ -3726,7 +3745,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                              uint32_t rsgs = 0) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
             if (!tc.empty()) create_mm_pipelines(key, tc, name, shaders, pc_size, pc,
-                [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); },
+                [&](const std::vector<uint32_t>& wt, bool a) { return scalar_spec(ggml_vk_mul_mm_spec(wt, a), key.mul_mat_id); },
                 false, rsgs > 0, rsgs);
         };
         auto sg_create_quant = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
@@ -3734,7 +3753,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                    uint32_t rsgs = 0) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
             if (!tc.empty()) {
-                spec_fn_t qs = [&, type_a=key.type_a](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type_a); };
+                spec_fn_t qs = [&, type_a=key.type_a](const std::vector<uint32_t>& wt, bool a) { return scalar_spec(ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type_a), key.mul_mat_id); };
                 create_mm_pipelines(key, tc, name, shaders, pc_size, pc, qs, false, rsgs > 0, rsgs);
             }
         };
@@ -3926,11 +3945,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         auto tc_bf16_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, false);
         auto tc_bf16_id_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, true);
         spec_fn_t bf16_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
+        spec_fn_t bf16_id_spec = [&](const std::vector<uint32_t>& wt, bool a) { return scalar_spec(ggml_vk_mul_mm_spec(wt, a), true); };
         if (!tc_bf16_filtered.empty()) {
             create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16_filtered, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native_fp32, matmul_bf16_fp32), sizeof(vk_mat_mat_push_constants), 3, bf16_spec);
         }
         if (!tc_bf16_id_filtered.empty()) {
-            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_bf16_id_filtered, "matmul_id_bf16", BF16_MATMUL_SHADERS(matmul_id_bf16_native_fp32, matmul_id_bf16_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, bf16_spec);
+            create_mm_pipelines({GGML_TYPE_BF16, GGML_TYPE_BF16, true, false}, tc_bf16_id_filtered, "matmul_id_bf16", BF16_MATMUL_SHADERS(matmul_id_bf16_native_fp32, matmul_id_bf16_fp32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, bf16_id_spec);
         }
     }
 

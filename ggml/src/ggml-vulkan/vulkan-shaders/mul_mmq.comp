@@ -244,6 +244,8 @@ void main() {
             const uint buf_ib = loadc_b + l;
 
 #ifdef MUL_MAT_ID
+            if (buf_ib >= _ne1) break;
+
             const u16vec2 row_idx = row_ids[buf_ib];
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK + (row_idx.x % p.ne11) * p.stride_b / BK;
 #else
@@ -261,6 +263,10 @@ void main() {
         pos_a_ib += BK_STEP;
         pos_b_ib += BK_STEP;
 
+#ifdef MUL_MAT_ID
+        // Experts rarely fill a tile, skip the invocations whose columns hold no row
+        if (warp_c * WN + tiwc * TN < _ne1) {
+#endif
         for (uint k_step = 0; k_step < BK_STEP; k_step++) {
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
@@ -288,6 +294,9 @@ void main() {
                 }
             }
         }
+#ifdef MUL_MAT_ID
+        }
+#endif
 
         barrier();
     }

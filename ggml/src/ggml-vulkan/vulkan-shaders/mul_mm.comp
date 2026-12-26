@@ -215,6 +215,8 @@ const bool APPLY_SLM_A_RESHAPE = false;
 
 #ifndef MUL_MAT_ID
 layout(constant_id = 15) const bool stream_k = false;
+#elif !defined(COOPMAT)
+layout(constant_id = 16) const bool skip_by_subgroup = false;
 #endif
 #define SHMEM_STRIDE (BK / 2 + SHMEM_STRIDE_PAD)
 
@@ -449,6 +451,10 @@ void main() {
         }
 #endif
 #else
+#ifdef MUL_MAT_ID
+        // Experts rarely fill a tile, skip the invocations whose columns hold no row
+        if (warp_c * WN + (skip_by_subgroup ? 0 : tiwc * TN) < _ne1) {
+#endif
         [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
@@ -482,6 +488,9 @@ void main() {
             }
 
         }
+#ifdef MUL_MAT_ID
+        }
+#endif
 #endif
 
         barrier();
