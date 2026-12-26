@@ -1327,6 +1327,79 @@ struct test_short_conv : public test_case {
     }
 };
 
+// token ids cast to F32 and packed with scores, as the DFlash2 selector builds it. A backend that lowers F32 to F16 must keep the ids exact
+struct test_int_cast_pack : public test_case {
+    const int64_t k, n;
+    const bool    repeat;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "INT_CAST_PACK";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(k, n, repeat);
+    }
+
+    test_int_cast_pack(int64_t k = 16, int64_t n = 8, bool repeat = false) : k(k), n(n), repeat(repeat) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, k);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, n);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * score = ggml_mul_mat(ctx, a, b);
+        ggml_tensor * cur   = ggml_cast(ctx, ids, GGML_TYPE_F32);
+        if (repeat) {
+            cur = ggml_repeat_4d(ctx, cur, 2*k, n, 1, 1);
+        }
+        cur = ggml_concat(ctx, cur, score, 0);
+        cur = ggml_pad(ctx, cur, 32, 0, 0, 0);
+        ggml_tensor * first = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0], 1), 0.0f);
+        ggml_tensor * out   = ggml_concat(ctx, first, cur, 1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (t->op != GGML_OP_NONE) {
+                    continue;
+                }
+                // odd ids up to 127999: most are not exact in F16, about half are above its maximum
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = 127999 - (int32_t) (i*1998 % 128000);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    // number of values that differ by 0.5 or more: an id that changed, or a wrong score
+    double err(const float * a, const float * b, size_t n) override {
+        double n_diff = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            if (!(std::fabs(a[i] - b[i]) < 0.5f)) {
+                n_diff += 1.0;
+            }
+        }
+        return n_diff;
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+};
+
 // the depth mix of Inkling 2 as mix() builds it: states = [stack; rms_norm(cur)], softmax of the scores against Q queries,
 // the weighted sum as [n, Q, T]; shared_norm: the norm of cur also has another use, so it is computed before the mix
 struct test_depth_mix : public test_case {
@@ -4406,6 +4479,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 1));
     test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1));
+    for (bool repeat : { false, true }) {
+        test_cases.emplace_back(new test_int_cast_pack(16, 1, repeat));
+        test_cases.emplace_back(new test_int_cast_pack(16, 8, repeat));
+    }
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
