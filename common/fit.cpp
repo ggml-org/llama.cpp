@@ -55,6 +55,29 @@ private:
     ggml_log_level min_level;
 };
 
+// size of the device buffer with the hidden states that a draft context reads from its target
+// the target allocates it when the speculative decoding starts, so it is in no memory breakdown (see layer_inp_dev_alloc and h_nextn_dev_alloc)
+static size_t common_draft_input_size(llama_context * ctx_dft, const llama_context_params & cparams_dft) {
+    const llama_context * ctx_tgt   = cparams_dft.ctx_other;
+    const llama_model   * model_tgt = llama_get_model(ctx_tgt);
+    const llama_model   * model_dft = llama_get_model(ctx_dft);
+
+    char arch[32] = {};
+    llama_model_meta_val_str(model_dft, "general.architecture", arch, sizeof(arch));
+    if (std::string(arch) == "dflash") {
+        return sizeof(float)*llama_model_target_layer_ids_n(model_dft)*llama_model_n_embd(model_tgt)*llama_n_batch(ctx_tgt);
+    }
+
+    // an MTP context that shares the memory of the target, or that has several heads, reads host rows
+    const bool mtp_dev_rows = cparams_dft.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+        llama_get_ctx_other(ctx_dft) != ctx_tgt && llama_model_n_layer_nextn(model_dft) <= 1;
+    if (mtp_dev_rows) {
+        return sizeof(float)*llama_model_n_embd_nextn(model_tgt)*(llama_n_batch(ctx_tgt) + llama_n_seq_max(ctx_tgt));
+    }
+
+    return 0;
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -114,6 +137,17 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
                 ret[i].mb.context += mb.context;
                 ret[i].mb.compute += mb.compute;
                 break;
+            }
+        }
+    }
+
+    if (cparams->ctx_other != nullptr) {
+        const llama_model * model_tgt = llama_get_model(cparams->ctx_other);
+        const int32_t       n_dev_tgt = llama_model_n_devices(model_tgt);
+        for (size_t i = 0; i < nd; i++) {
+            // the output device of the target
+            if (n_dev_tgt > 0 && llama_model_get_device(model, i) == llama_model_get_device(model_tgt, n_dev_tgt - 1)) {
+                ret[i].mb.context += common_draft_input_size(ctx, *cparams);
             }
         }
     }
