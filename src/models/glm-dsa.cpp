@@ -362,9 +362,17 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     // Difference vs Deepseek 3.2: shared indexer layers reuse the top_k from the previous full indexer layers
     // See https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L30
     ggml_tensor * prev_top_k = nullptr;
+    const bool tap_output = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
     for (int visit = 0; visit < n_layer; ++visit) {
         const bool second = visit >= end && visit < end + width;
         const int il = second ? (int) glm.n_phys + visit - end : visit < end ? visit : visit - width;
+        // layer inputs for draft models, numbered by visit: a looped layer counts once per pass
+        if ((size_t) visit < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[visit]) {
+            res->t_layer_inp[visit] = inpL;
+            cb(res->t_layer_inp[visit], "layer_inp", visit);
+            ggml_build_forward_expand(gf, res->t_layer_inp[visit]);
+        }
+
         if (loop_attn && (visit == start || visit == end)) {
             const int cycle = second ? 1 : 0;
             cycle_input = inpL;
@@ -556,7 +564,8 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         }
         // when unmasked nextn embeddings are requested, t_h_nextn must keep all rows,
         // so the early output masking has to be skipped (it is applied after the final norm instead)
-        if (visit == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        // the same goes for a draft model that reads the output of the last layer
+        if (visit == n_layer - 1 && !tap_output && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -617,6 +626,16 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
+
+    // the output of the last layer, before the final norm
+    if (tap_output) {
+        res->t_layer_inp[n_layer] = cur;
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        if (crop_before_nextn(inp_out_ids)) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 
