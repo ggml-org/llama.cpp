@@ -159,6 +159,10 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_Q3_8          = 43, // except 1d tensors (3.5625 bpw, 8w micro-block)
+        LLAMA_FTYPE_MOSTLY_Q2_8          = 44, // except 1d tensors (2.5625 bpw, 8w micro-block)
+        LLAMA_FTYPE_MOSTLY_Q2_16         = 45, // except 1d tensors (2.3125 bpw, 16w micro-block)
+        LLAMA_FTYPE_MOSTLY_Q3_16         = 46, // except 1d tensors (3.3125 bpw, 16w micro-block)
         LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file

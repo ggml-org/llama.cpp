@@ -551,6 +551,8 @@ template void tiled_run_microtile<32, false, 128, true>(const tiled_tile_src0 & 
 // iq2_xs, iq2_s, iq1_m: act-bias
 template void tiled_run_microtile<16, false, 128, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                   int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
+template void tiled_run_microtile<16, false, 128, false>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
 // q6_K: act-bias (Wmax 32)
 template void tiled_run_microtile<16, false, 32, true>(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
                                                  int i0, int j0, int num_k, int slab, float * buf, int buf_stride);
