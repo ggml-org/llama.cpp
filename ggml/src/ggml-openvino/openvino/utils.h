@@ -42,6 +42,9 @@ ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_i
 
 ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int input_index);
 
+// Returns the (x, g) inputs of a GLU op: src0 and src1, or the two halves of src0 along ne[0]. Applies the swapped flag.
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> get_glu_inputs(const NodeContext & context);
+
 bool is_recurrent_cache_reset_case(const NodeContext & context);
 
 OutputVector translate_recurrent_cache_reset(const NodeContext & context);
