@@ -107,10 +107,11 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * in
     cur                      = ggml_view_1d(ctx0, wkv_output, n_embd * n_tokens, 0);
     wkv_state = ggml_view_1d(ctx0, wkv_output, n_embd * head_size * n_seqs, n_embd * n_tokens * sizeof(float));
 
+    ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
     ggml_build_forward_expand(
         gf, ggml_cpy(ctx0, wkv_state,
-                     ggml_view_1d(ctx0, mctx_cur->get_s_l(il), hparams.n_embd_s() * n_seqs,
-                                  hparams.n_embd_s() * kv_head * ggml_element_size(mctx_cur->get_s_l(il)))));
+                     ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs,
+                                  ssm_states_all->nb[1], kv_head * ssm_states_all->nb[1])));
 
     if (layer.time_mix_ln && layer.time_mix_ln_b) {
         // group norm with head_count groups

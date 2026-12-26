@@ -590,6 +590,7 @@ llama_context::llama_context(
         params_mem = {
             /*.type_k    =*/ params.type_k,
             /*.type_v    =*/ params.type_v,
+            /*.type_s    =*/ params.type_s,
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
@@ -4943,6 +4944,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.type_s                      =*/ GGML_TYPE_F32,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kv_offload_dir              =*/ nullptr,
@@ -5074,6 +5076,39 @@ llama_context * llama_init_from_model(
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;
             }
+        }
+    }
+
+    if (params.type_s != GGML_TYPE_F32) {
+        const bool type_s_supported =
+            params.type_s == GGML_TYPE_F16 ||
+            params.type_s == GGML_TYPE_BF16 ||
+            params.type_s == GGML_TYPE_Q8_0;
+        if (!type_s_supported) {
+            LLAMA_LOG_ERROR("%s: unsupported recurrent state cache type %s (supported: f32, f16, bf16, q8_0)\n",
+                __func__, ggml_type_name(params.type_s));
+            return nullptr;
+        }
+        const bool uses_direct_ssm_scan =
+            model->arch == LLM_ARCH_MAMBA ||
+            model->arch == LLM_ARCH_MAMBA2 ||
+            model->arch == LLM_ARCH_JAMBA ||
+            model->arch == LLM_ARCH_FALCON_H1 ||
+            model->arch == LLM_ARCH_GRANITE_HYBRID ||
+            model->arch == LLM_ARCH_NEMOTRON_H ||
+            model->arch == LLM_ARCH_METIS16 ||
+            model->arch == LLM_ARCH_NEMOTRON_H_MOE;
+        if (uses_direct_ssm_scan) {
+            LLAMA_LOG_ERROR("%s: compacted recurrent state type %s is not yet supported for direct ggml_ssm_scan architecture '%s'\n",
+                __func__, ggml_type_name(params.type_s), llm_arch_name(model->arch));
+            return nullptr;
+        }
+        const uint32_t blck_size = ggml_blck_size(params.type_s);
+        const uint32_t n_embd_s  = model->hparams.n_embd_s();
+        if (n_embd_s > 0 && n_embd_s % blck_size != 0) {
+            LLAMA_LOG_ERROR("%s: recurrent state cache type %s with block size %u does not divide n_embd_s=%u\n",
+                __func__, ggml_type_name(params.type_s), blck_size, n_embd_s);
+            return nullptr;
         }
     }
 
