@@ -212,8 +212,8 @@ struct gguf_kv {
 };
 
 struct gguf_tensor_info {
-    struct ggml_tensor t; // for holding the equivalent info
-    uint64_t offset;      // offset from start of `data`, must be a multiple of `ALIGNMENT`
+    struct ggml_tensor t = {}; // for holding the equivalent info
+    uint64_t offset = 0;       // offset from start of `data`, must be a multiple of `ALIGNMENT`
 };
 
 struct gguf_context {
@@ -1448,7 +1448,8 @@ void gguf_set_tensor_data(struct gguf_context * ctx, const char * name, const vo
         GGML_ABORT("tensor not found: %s", name);
     }
 
-    ctx->info[tensor_id].t.data = (void *)(uintptr_t)data; // double cast suppresses warning about casting away const
+    ctx->info[tensor_id].t.buffer = nullptr;
+    ctx->info[tensor_id].t.data   = (void *)(uintptr_t)data; // double cast suppresses warning about casting away const
 }
 
 struct gguf_writer_base {
