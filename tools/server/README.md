@@ -374,7 +374,7 @@ llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 327
 
 Notes:
 
-- The files hold the prompt tokens as they are, so anyone who can read the directory can read the prompts.
+- The files hold the prompt tokens as they are, so anyone who can read them can read the prompts. On Linux and macOS, only the user who runs the server can read a new file, so servers that share the directory must run as the same user. On Windows, the files get the permissions of the directory.
 - While a large state is written or read, the other requests wait.
 - A new file needs enough free space for the whole state. The cache can temporarily exceed `--cache-disk-max-size` by one file because the server removes old files only after the new file is in place.
 - Several servers can share the directory, for example the models of a router, and `--cache-disk-max-size` then applies to all of them together. They take turns: while one reads or writes a file, the others wait.
