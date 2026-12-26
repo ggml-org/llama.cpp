@@ -828,7 +828,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
 
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id], -1);
+            if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id], -1)) {
+                LLAMA_LOG_WARN("%s: seq_rm refused on draft context (seq=%d)\n", __func__, seq_id);
+            }
 
             const int32_t idx = batch.add(dp.id_last, pending_pos_last[seq_id], seq_id, true);
             batch.set_embd(idx, { pending_g_last[seq_id].data(), 1, (size_t) n_embd_dec });
