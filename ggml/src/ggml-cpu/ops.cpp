@@ -10375,21 +10375,21 @@ static void ggml_compute_forward_ssm_scan_f32(
                         svfloat32_t r1_vector = GGML_F32_VEC_ZERO;
 
                         // d_state
-                        // TODO: what happens when (d_state % svcntw()) != 0?
                         for (int64_t k = 0; k < nc; k += svcntw()) {
-                            svfloat32_t vA = GGML_F32_VEC_LOAD(&A[h*nc + k]);
-                            svfloat32_t vB = GGML_F32_VEC_LOAD(&B[k + g*nc]);
-                            svfloat32_t vC = GGML_F32_VEC_LOAD(&C[k + g*nc]);
-                            svfloat32_t vs0 = GGML_F32_VEC_LOAD(&s0[ii*nc + k]);
+                            const svbool_t pg = svwhilelt_b32_s64(k, nc);
+                            svfloat32_t vA = svld1_f32(pg, &A[h*nc + k]);
+                            svfloat32_t vB = svld1_f32(pg, &B[k + g*nc]);
+                            svfloat32_t vC = svld1_f32(pg, &C[k + g*nc]);
+                            svfloat32_t vs0 = svld1_f32(pg, &s0[ii*nc + k]);
 
                             svfloat32_t t1 = GGML_F32_VEC_MUL(vdt_soft_plus, vA);
                             t1 = exp_ps_sve(svptrue_b32(), t1);
                             svfloat32_t t2 = GGML_F32_VEC_MUL(vx_dt, vB);
 
                             vs0 = GGML_F32_VEC_FMA(t2, vs0, t1);
-                            r1_vector = GGML_F32_VEC_ADD(GGML_F32_VEC_MUL(vs0, vC), r1_vector);
+                            r1_vector = svadd_f32_m(pg, r1_vector, GGML_F32_VEC_MUL(vs0, vC));
 
-                            GGML_F32_VEC_STORE(&s[ii*nc + k], vs0);
+                            svst1_f32(pg, &s[ii*nc + k], vs0);
                         }
                         y[ii] = GGML_F32xt_REDUCE_ONE(r1_vector);
 #else
