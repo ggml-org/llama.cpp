@@ -44,6 +44,7 @@ struct mtmd_graph {
     const float eps;
     float kq_scale; // TODO: maybe move this to hparams
     const mtmd_flash_attn_type flash_attn_type;
+    const bool enable_word_timestamps;
 
     // TODO [QWEN_VIDEO]: improve this in the future
     int n_batch = 1;

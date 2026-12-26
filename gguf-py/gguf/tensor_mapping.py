@@ -186,6 +186,7 @@ class TensorNameMap:
         ),
         MODEL_TENSOR.A_CTC_OUT: (
             "encoder.out",
+            "aux_ctc.heads.8.net.1",
         ),
         MODEL_TENSOR.A_CTC_OUT_MID: (
             "encoder.out_mid",

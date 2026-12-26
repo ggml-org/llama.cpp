@@ -9,6 +9,11 @@
 #include "chat.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-timestamps.h"
+
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#include <nlohmann/json.hpp>
+#endif
 
 #include <vector>
 #include <limits.h>
@@ -90,6 +95,17 @@ struct mtmd_cli_context {
 
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     std::string video_ffmpeg_bin_dir;
+    std::string generated_text_clean;
+
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+    struct pending_timestamp_input {
+        std::vector<float> logits;
+        int32_t n_rows = 0;
+        int32_t n_cols = 0;
+        int32_t n_frames_audio = 0;
+    };
+    std::vector<pending_timestamp_input> pending_timestamps;
+#endif
 
     // chat template
     common_chat_templates_ptr tmpls;
@@ -166,6 +182,9 @@ struct mtmd_cli_context {
         mparams.n_threads        = params.cpuparams.n_threads;
         mparams.flash_attn_type  = params.flash_attn_type;
         mparams.warmup           = params.warmup;
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+        mparams.enable_word_timestamps = std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr;
+#endif
         mparams.image_min_tokens = params.image_min_tokens;
         mparams.image_max_tokens = params.image_max_tokens;
         {
@@ -255,6 +274,7 @@ static int generate_response(mtmd_cli_context & ctx, int n_predict) {
     }
 
     std::string generated_text = common_detokenize(ctx.lctx, generated_tokens);
+    ctx.generated_text_clean = common_detokenize(ctx.lctx, generated_tokens, false);
     common_chat_msg msg;
     msg.role    = "assistant";
     msg.content = generated_text;
@@ -262,6 +282,74 @@ static int generate_response(mtmd_cli_context & ctx, int n_predict) {
 
     return 0;
 }
+
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+static std::string word_timestamp_language(const mtmd_cli_context & ctx) {
+    static const char * languages[] = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"};
+    for (const auto & msg : ctx.chat_history) {
+        if (msg.role != "system") {
+            continue;
+        }
+        for (const char * language : languages) {
+            if (msg.content.find("<|" + std::string(language) + "|>") != std::string::npos) {
+                return language;
+            }
+        }
+    }
+    return "";
+}
+
+static int emit_word_timestamps(mtmd_cli_context & ctx) {
+    const char * tokenizer_json = mtmd_get_alignment_tokenizer_json(ctx.ctx_vision.get());
+    if (tokenizer_json == nullptr || tokenizer_json[0] == '\0') {
+        LOG_ERR("%s: the mmproj does not embed an alignment tokenizer\n", __func__);
+        return 1;
+    }
+    if (ctx.pending_timestamps.size() != 1) {
+        LOG_ERR("%s: expected CTC output for exactly one audio chunk, got %zu\n", __func__, ctx.pending_timestamps.size());
+        return 1;
+    }
+    try {
+        const auto & input = ctx.pending_timestamps[0];
+        if (input.logits.size() != static_cast<size_t>(input.n_rows) * input.n_cols) {
+            LOG_ERR("%s: invalid CTC output dimensions\n", __func__);
+            return 1;
+        }
+        const std::string transcript = string_strip(ctx.generated_text_clean);
+        const auto words = mtmd_align_word_timestamps(
+            transcript,
+            word_timestamp_language(ctx),
+            ctx.vocab,
+            tokenizer_json,
+            input.logits.data(),
+            input.n_rows,
+            input.n_cols,
+            input.n_frames_audio);
+        const std::string language = word_timestamp_language(ctx);
+        nlohmann::json response;
+        if (language.empty()) {
+            response["language"] = nullptr;
+        } else {
+            response["language"] = language;
+        }
+        response["duration"] = std::round(input.n_frames_audio * 0.01 * 100.0) / 100.0;
+        response["text"] = transcript;
+        response["words"] = nlohmann::json::array();
+        for (const auto & item : words) {
+            response["words"].push_back({
+                {"word", item.text},
+                {"start", item.start_s},
+                {"end", item.end_s},
+            });
+        }
+        LOG("%s\n", response.dump(2).c_str());
+        return 0;
+    } catch (const std::exception & error) {
+        LOG_ERR("%s: %s\n", __func__, error.what());
+        return 1;
+    }
+}
+#endif
 
 // feed an audio file to a realtime model chunk by chunk, printing the transcript as it is produced
 static int run_audio_stream(mtmd_cli_context & ctx, const std::string & fname, int n_predict) {
@@ -366,11 +454,30 @@ static std::string chat_add_and_format(mtmd_cli_context & ctx, common_chat_msg &
     return formatted;
 }
 
-static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
+static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg, const std::string * system_prompt = nullptr) {
     inject_test_response_marker();
 
     bool add_bos = ctx.chat_history.empty();
-    auto formatted_chat = chat_add_and_format(ctx, msg);
+    std::string formatted_chat;
+    if (system_prompt != nullptr) {
+        // render an initial system turn with the user turn so the first request is special-tokenized once
+        common_chat_templates_inputs inputs;
+        inputs.use_jinja = ctx.use_jinja;
+        inputs.add_bos = llama_vocab_get_add_bos(ctx.vocab);
+        inputs.add_eos = llama_vocab_get_add_eos(ctx.vocab);
+        inputs.messages = ctx.chat_history;
+        common_chat_msg system;
+        system.role = "system";
+        system.content = *system_prompt;
+        inputs.messages.push_back(system);
+        inputs.messages.push_back(msg);
+        inputs.add_generation_prompt = msg.role == "user";
+        formatted_chat = common_chat_templates_apply(ctx.tmpls.get(), inputs).prompt.str();
+        ctx.chat_history.push_back(std::move(system));
+        ctx.chat_history.push_back(msg);
+    } else {
+        formatted_chat = chat_add_and_format(ctx, msg);
+    }
     LOG_DBG("formatted_chat.prompt: %s\n", formatted_chat.c_str());
 
     if (g_is_interrupted) return 0;
@@ -424,12 +531,27 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
         LOG_ERR("Unable to tokenize prompt, res = %d\n", res);
         return 1;
     }
+    const size_t n_chunks = mtmd_input_chunks_size(chunks.ptr.get());
+    if (std::getenv("MTMD_TEST_DUMP_TOKENS") != nullptr) {
+        for (size_t i = 0; i < n_chunks; i++) {
+            const auto * chunk = mtmd_input_chunks_get(chunks.ptr.get(), i);
+            size_t n_tokens = 0;
+            const auto * tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
+            if (tokens != nullptr) {
+                printf("PROMPT_TEXT_CHUNK %zu:", i);
+                for (size_t j = 0; j < n_tokens; j++) {
+                    printf(" %d", tokens[j]);
+                }
+                printf("\n");
+                fflush(stdout);
+            }
+        }
+    }
 
     ctx.bitmaps.entries.clear();
     ctx.videos.clear();
 
     // batch encode all media chunks, then decode each
-    size_t n_chunks = mtmd_input_chunks_size(chunks.ptr.get());
     auto eval_chunk = [&](size_t i) -> int {
         auto chunk = mtmd_input_chunks_get(chunks.ptr.get(), i);
         auto chunk_type = mtmd_input_chunk_get_type(chunk);
@@ -500,6 +622,26 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
                 return 1;
             }
             ctx.n_past = new_n_past;
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+            if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr) {
+                const auto * output = mtmd_batch_get_output_ctc(mbatch.get(), chunk);
+                if (output == nullptr || output->n_rows <= 0 || output->n_cols <= 1 || output->n_frames_input <= 0) {
+                    LOG_ERR("No CTC timestamp output was produced; use a timestamp-enabled mmproj and one audio chunk\n");
+                    return 1;
+                }
+                mtmd_cli_context::pending_timestamp_input pending;
+                const uint64_t n_elements = (uint64_t) output->n_rows * (uint64_t) output->n_cols;
+                if (n_elements > pending.logits.max_size()) {
+                    LOG_ERR("CTC timestamp output is too large\n");
+                    return 1;
+                }
+                pending.n_rows         = output->n_rows;
+                pending.n_cols         = output->n_cols;
+                pending.n_frames_audio = output->n_frames_input;
+                pending.logits.assign(output->data.begin(), output->data.end());
+                ctx.pending_timestamps.push_back(std::move(pending));
+            }
+#endif
         }
         return 0;
     };
@@ -510,6 +652,13 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
             media_idx.push_back(i);
         }
     }
+
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+    if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr && media_idx.size() > 1) {
+        LOG_ERR("The timestamp spike requires one single-chunk audio input\n");
+        return 1;
+    }
+#endif
 
     // the cross attention of an encoder-decoder model sees one media chunk, so each one gets its own response
     // the response to the last one is generated by the caller
@@ -558,6 +707,13 @@ int main(int argc, char ** argv) {
     }
 
     mtmd_helper_log_set(common_log_default_callback, nullptr);
+
+#ifndef MTMD_SPIKE_WORD_TIMESTAMPS
+    if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr) {
+        fprintf(stderr, "MTMD_WORD_TIMESTAMPS requires a build with -DMTMD_SPIKE_WORD_TIMESTAMPS=ON\n");
+        return 1;
+    }
+#endif
 
     if (params.mmproj.path.empty()) {
         show_additional_info(argc, argv);
@@ -621,7 +777,7 @@ int main(int argc, char ** argv) {
     LOG_WRN("WARN: This is an experimental CLI for testing multimodal capability.\n");
     LOG_WRN("      For normal use cases, please use the standard llama-cli\n");
 
-    if (eval_system_prompt_if_present()) {
+    if (!is_single_turn && eval_system_prompt_if_present()) {
         return 1;
     }
 
@@ -643,14 +799,25 @@ int main(int argc, char ** argv) {
                 return 1; // error is already printed by libmtmd
             }
         }
-        if (eval_message(ctx, msg)) {
+        if (eval_message(ctx, msg, params.system_prompt.empty() ? nullptr : &params.system_prompt)) {
             return 1;
         }
         if (!g_is_interrupted && generate_response(ctx, n_predict)) {
             return 1;
         }
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+        if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr && emit_word_timestamps(ctx)) {
+            return 1;
+        }
+#endif
 
     } else {
+#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+        if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr) {
+            LOG_ERR("The timestamp spike requires single-turn mode: pass one --audio file and -p\n");
+            return 1;
+        }
+#endif
         LOG("\n Running in chat mode, available commands:");
         if (mtmd_support_vision(ctx.ctx_vision.get())) {
             LOG("\n   /image <path>    load an image");

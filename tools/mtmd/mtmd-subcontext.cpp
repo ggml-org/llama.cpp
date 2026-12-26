@@ -197,7 +197,8 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         model(model),
         backends(backends),
         max_nodes(model.max_nodes),
-        flash_attn_type(params.flash_attn_type) {
+        flash_attn_type(params.flash_attn_type),
+        enable_word_timestamps(params.enable_word_timestamps) {
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
     }
@@ -3277,6 +3278,37 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (model.proj_type == PROJECTOR_TYPE_COHERE_ASR_V2 && enable_word_timestamps && imgs.entries.size() == 1) {
+        if (params->output == nullptr) {
+            LOG_ERR("%s: no output object for CTC logits\n", __func__);
+            return false;
+        }
+        ggml_tensor * ctc_logits = ggml_graph_get_tensor(gf, "ctc_logits");
+        if (ctc_logits == nullptr || ctc_logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(ctc_logits) || ggml_n_dims(ctc_logits) != 2) {
+            LOG_ERR("%s: CTC logits are unavailable or not a two-dimensional contiguous F32 tensor\n", __func__);
+            return false;
+        }
+        const int64_t n_rows = ctc_logits->ne[1];
+        const int64_t n_cols = ctc_logits->ne[0];
+        if (n_rows <= 0 || n_rows > std::numeric_limits<int32_t>::max() ||
+                n_cols <= 1 || n_cols > std::numeric_limits<int32_t>::max() || imgs.entries[0].nx() <= 0) {
+            LOG_ERR("%s: invalid CTC output dimensions [%lld, %lld]\n", __func__, (long long) n_cols, (long long) n_rows);
+            return false;
+        }
+        auto & out = params->output->ctc;
+        const uint64_t n_elements = (uint64_t) n_rows * (uint64_t) n_cols;
+        if (n_elements != (uint64_t) ggml_nelements(ctc_logits) ||
+                ggml_nbytes(ctc_logits) != n_elements * sizeof(float) || n_elements > out.data.max_size()) {
+            LOG_ERR("%s: invalid CTC output size\n", __func__);
+            return false;
+        }
+        out.n_rows         = (int32_t) n_rows;
+        out.n_cols         = (int32_t) n_cols;
+        out.n_frames_input = imgs.entries[0].nx();
+        out.data.resize((size_t) n_elements);
+        ggml_backend_tensor_get(ctc_logits, out.data.data(), 0, ggml_nbytes(ctc_logits));
     }
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
