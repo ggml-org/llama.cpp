@@ -643,6 +643,7 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
                                       int * __restrict__ KV_max,
                                       const int ne30,
                                       const int s31,
+                                      const int ne33,
                                       const int s33,
                                       int *     buf_iw) {
     auto      item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -651,7 +652,8 @@ static void flash_attn_mask_to_KV_max(const sycl::half2 * __restrict__ mask,
     const int sequence = item_ct1.get_group(1);
     const int jt       = item_ct1.get_group(2);
 
-    mask += sequence*s33 + jt*ncols1*s31;
+    // all sequences use the same mask when ne33 == 1
+    mask += (sequence % ne33)*s33 + jt*ncols1*s31;
 
     if (tid < warp_size) {
         buf_iw[tid] = 1;
@@ -1083,6 +1085,7 @@ void launch_fattn(
     if (scan_mask) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
         const int s33 = mask->nb[3] / sizeof(sycl::half2);
+        const int ne33 = mask->ne[3];
 
         const dpct::dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const dpct::dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
@@ -1104,7 +1107,7 @@ void launch_fattn(
                                  [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
                                      GGML_UNUSED(item_ct1);
                                      flash_attn_mask_to_KV_max<ncols1, warp_size>(
-                                         mask_data_ct0, KV_max_ptr_ct1, iter_k, s31, s33,
+                                         mask_data_ct0, KV_max_ptr_ct1, iter_k, s31, ne33, s33,
                                          buf_iw_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
                                  });
             });
