@@ -221,6 +221,58 @@ class BailingMoeV3VLModel(BailingMoeV3Model):
         # mrope_section is [t, h, w]; pad to the 4-wide sections array
         self.gguf_writer.add_rope_dimension_sections(list(mrope_section[:3]) + [0])
 
+    @staticmethod
+    def _normal_to_neox_tail(weights: Tensor, n_head: int, nope_dim: int, rope_dim: int) -> Tensor:
+        orig_shape = weights.shape
+        if len(orig_shape) == 1:
+            weights = weights.unsqueeze(1)
+        if len(weights.shape) != 2:
+            raise ValueError(f"Only 1D and 2D tensors are supported, got shape {orig_shape}")
+        head_dim = nope_dim + rope_dim
+        if weights.shape[0] != n_head * head_dim:
+            raise ValueError(f"Unexpected shape {orig_shape}, expected first dim {n_head * head_dim}")
+        if rope_dim % 2 != 0:
+            raise ValueError(f"qk_rope_head_dim must be even, got {rope_dim}")
+        if nope_dim == 0:
+            result = weights.reshape(n_head, rope_dim // 2, 2, -1).swapaxes(1, 2).reshape(weights.shape)
+        else:
+            # Split along dim=0 and cat 2D chunks along dim=0 so LoraTorchTensor works too.
+            chunks = weights.split([nope_dim, rope_dim] * n_head, dim=0)
+            reordered = [
+                chunk if idx % 2 == 0 else chunk.reshape(rope_dim // 2, 2, -1).swapaxes(0, 1).reshape(rope_dim, -1)
+                for idx, chunk in enumerate(chunks)
+            ]
+            result = torch.cat(reordered, dim=0)
+        return result if len(orig_shape) != 1 else result.squeeze(1)
+
+    def _permute_mla_rope_if_needed(self, data_torch: Tensor, name: str, bid: int | None) -> Tensor:
+        if self.hparams.get("rope_interleave", True) and bid is not None and self.is_full_attention(bid):
+            qk_rope_head_dim = self.hparams["qk_rope_head_dim"]
+            # llama.cpp M-RoPE uses NeoX ordering, so permute the trailing rope channels here
+            if name.endswith((".attention.q_proj.weight", ".attention.q_proj.bias",
+                              ".attention.q_b_proj.weight", ".attention.q_b_proj.bias")):
+                return self._normal_to_neox_tail(
+                    data_torch,
+                    self.hparams["num_attention_heads"],
+                    self.hparams["qk_nope_head_dim"],
+                    qk_rope_head_dim,
+                )
+            if name.endswith((".attention.kv_a_proj_with_mqa.weight", ".attention.kv_a_proj_with_mqa.bias")):
+                return self._normal_to_neox_tail(
+                    data_torch,
+                    1,
+                    self.hparams["kv_lora_rank"],
+                    qk_rope_head_dim,
+                )
+        return data_torch
+
+    def _repack_nvfp4(self, name: str, weight: Tensor, scale: Tensor, scale2: Tensor, input_scale: Tensor):
+        # Mirror the MLA Q/K M-RoPE permutation in modify_tensors; the NVFP4 path bypasses it.
+        bid = next((int(part) for part in name.split(".") if part.isdecimal()), None)
+        weight = self._permute_mla_rope_if_needed(weight, name, bid)
+        scale = self._permute_mla_rope_if_needed(scale, name, bid)
+        super()._repack_nvfp4(name, weight, scale, scale2, input_scale)
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
@@ -230,6 +282,10 @@ class BailingMoeV3VLModel(BailingMoeV3Model):
             return None
 
         return super().filter_tensors(item)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        data_torch = self._permute_mla_rope_if_needed(data_torch, name, bid)
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("BailingMoeV3VLForConditionalGeneration")
