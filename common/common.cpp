@@ -2064,8 +2064,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         }
-        llama_memory_clear(llama_get_memory(lctx), true);
+        // wait for the warmup decode before clearing, the clear does not wait for the queued compute
         llama_synchronize(lctx);
+        llama_memory_clear(llama_get_memory(lctx), true);
         llama_perf_context_reset(lctx);
 
         // reset samplers to reset RNG state after warmup to the seeded state
@@ -2147,8 +2148,9 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     }
 
 done:
-    llama_memory_clear(mem, true);
+    // wait for the probe decode before clearing, the clear does not wait for the queued compute
     llama_synchronize(ctx);
+    llama_memory_clear(mem, true);
 
     return res;
 }
