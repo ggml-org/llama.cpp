@@ -288,6 +288,8 @@ class DistilBertModel(BertModel):
     model_arch = gguf.MODEL_ARCH.BERT
 
     def set_gguf_parameters(self):
+        if "pre_classifier.weight" in self.model_tensors:
+            self.hparams.setdefault("classifier_activation", "relu")
         self.gguf_writer.add_layer_norm_eps(1e-12)
         logger.info("gguf: layer norm epsilon = 1e-12")
         super().set_gguf_parameters()

@@ -1349,6 +1349,7 @@ static const std::map<std::string, std::pair<llm_ffn_op_type, llm_ffn_op_type>> 
 // transformers names, "gelu" is the exact (erf) variant
 static const std::map<std::string, ggml_unary_op> LLM_CLS_ACT_TYPES_FROM_STRING = {
     { "gelu", GGML_UNARY_OP_GELU_ERF },
+    { "relu", GGML_UNARY_OP_RELU     },
     { "silu", GGML_UNARY_OP_SILU     },
     { "tanh", GGML_UNARY_OP_TANH     },
 };
