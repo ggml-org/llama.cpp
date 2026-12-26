@@ -2140,6 +2140,19 @@ private:
             if (params_base.kv_unified && params_base.cache_idle_slots) {
                 cache_idle_slots(slot.id);
 
+                // a slot that did not start its new task yet still holds the cells of its old prompt
+                // if the new task keeps less than half of that prompt, the prompt is in the cache already and can be cleared
+                for (auto & other : slots) {
+                    if (other.id == slot.id || other.state != SLOT_STATE_STARTED || !other.task) {
+                        continue;
+                    }
+
+                    if (2*other.prompt.tokens.get_common_prefix(other.task->tokens) < other.prompt.tokens.size()) {
+                        SLT_TRC(other, "%s", "clearing the previous prompt before the slot is processed\n");
+                        other.prompt_clear();
+                    }
+                }
+
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
                 if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
