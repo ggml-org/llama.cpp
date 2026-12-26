@@ -418,6 +418,27 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
     }
 
+    {
+        common_params checkpoint_params;
+        assert(checkpoint_params.min_checkpoint_tokens == 0);
+
+        argv = {"binary_name", "--min-checkpoint-tokens", "1024"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), checkpoint_params, LLAMA_EXAMPLE_SERVER));
+        assert(checkpoint_params.min_checkpoint_tokens == 1024);
+
+        argv = {"binary_name", "-mct", "2048"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), checkpoint_params, LLAMA_EXAMPLE_SERVER));
+        assert(checkpoint_params.min_checkpoint_tokens == 2048);
+
+        argv = {"binary_name", "--min-checkpoint-tokens", "0"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), checkpoint_params, LLAMA_EXAMPLE_SERVER));
+        assert(checkpoint_params.min_checkpoint_tokens == 0);
+
+        common_params invalid_checkpoint_params;
+        argv = {"binary_name", "--min-checkpoint-tokens", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_checkpoint_params, LLAMA_EXAMPLE_SERVER));
+    }
+
     argv = {"binary_name", "-lm", "none"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_NONE);
