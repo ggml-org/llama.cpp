@@ -4724,6 +4724,21 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
+    struct test_top_k_view : test_top_k {
+        using test_top_k::test_top_k;
+
+        std::string vars() override { return test_top_k::vars() + ",view=1"; }
+
+        ggml_tensor * build_graph(ggml_context * ctx) override {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type, ne[0], ne[1] + 1);
+            input = ggml_view_2d(ctx, a, ne[0], ne[1], a->nb[1], a->nb[1]);
+            return ggml_top_k(ctx, input, k);
+        }
+    };
+    for (int k : {10, 2048}) {
+        test_cases.emplace_back(new test_top_k_view(GGML_TYPE_F32, {8193, 2, 1, 1}, k));
+    }
+
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
 
     for (int i = 0; i < 20; ++i) {

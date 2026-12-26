@@ -32,6 +32,8 @@ layout (push_constant) uniform parameter {
     uint n_tps;    // QSA only
     uint n_blocks; // QSA only
     uint n_stream; // QSA only
+    uint a_offset;
+    uint d_offset;
 } p;
 
 #define RADIX_BITS 8
@@ -65,14 +67,14 @@ float gather(uint row, uint i) {
     const uint t = row % p.n_tps;
     const uint s = row / p.n_tps;
     const uint block = uint(cell_blk[s * p.ncols + i]);
-    const float a = data_a[(s * p.n_blocks + block) * p.n_tps + t];
+    const float a = data_a[p.a_offset + (s * p.n_blocks + block) * p.n_tps + t];
     const float m = float(mask[(s * p.n_tps + t) * p.ncols + i]);
     return a + m;
 }
 
 float load(uint row, uint i, bool first) {
     if (QSA == 0) {
-        return data_a[row * p.ncols + i];
+        return data_a[p.a_offset + row * p.ncols + i];
     }
     // materialize the scattered gather on the first pass and reuse it after; each
     // invocation only touches its own scratch entries, so no barrier is needed
@@ -89,7 +91,7 @@ float load(uint row, uint i, bool first) {
 void topk(const uint row) {
     const uint tid = gl_LocalInvocationID.x;
     const uint ncols = p.ncols;
-    const uint row_out = row * p.k;
+    const uint row_out = p.d_offset + row * p.k;
 
     uint prefix  = 0;     // fixed high bits of the threshold key
     uint desired = p.k;   // count still needed from the candidate range
