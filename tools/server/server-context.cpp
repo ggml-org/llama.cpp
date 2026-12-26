@@ -5322,6 +5322,19 @@ private:
                 return;
             }
 
+            // n_predict == 0: the prompt is evaluated, no token is sampled
+            if (!slot.has_budget()) {
+                slot.stop           = STOP_TYPE_LIMIT_TOKEN;
+                slot.has_next_token = false;
+                slot.i_batch        = -1;
+
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+
+                return;
+            }
+
             if (slot.can_speculate() && !slot.spec_draft.empty()) {
                 return; // sample using speculative decoding
             }
