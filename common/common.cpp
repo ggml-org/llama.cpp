@@ -2175,6 +2175,11 @@ void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
     this->ctx_dft = ctx_dft;
 }
 
+bool common_memory::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next) const {
+    return llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, pos_next, -1) &&
+           (!ctx_dft || llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos_next, -1));
+}
+
 void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
     if (ctx_dft) {

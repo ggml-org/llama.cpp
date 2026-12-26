@@ -424,6 +424,10 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    bool requires_context() const {
+        return has_synth();
+    }
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
@@ -1144,6 +1148,8 @@ struct common_memory {
     llama_context * ctx_dft = nullptr;
 
     void init(llama_context * ctx_tgt, llama_context * ctx_dft = nullptr);
+
+    bool seq_commit_path(llama_seq_id seq_id, llama_pos pos_next) const;
 
     // aborts execution on failure
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
