@@ -767,7 +767,7 @@ kernel void kernel_dsv4_hc_pre_f32(
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int it = tgpig.y;
-    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*N_SIMDWIDTH + tiisg;
 
     if (i0 >= args.n_embd) {
         return;
@@ -794,7 +794,7 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int it = tgpig.y;
-    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*N_SIMDWIDTH + tiisg;
 
     if (i0 >= args.n_embd) {
         return;
@@ -825,7 +825,7 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     constexpr ushort hc = 4;
 
     const int it = tgpig.y;
-    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*N_SIMDWIDTH + tiisg;
 
     float post_lane = 0.0f;
     if (tiisg < hc) {
@@ -863,7 +863,7 @@ kernel void kernel_dsv4_hc_post_f32(
     constexpr ushort hc = 4;
 
     const int it = tgpig.y;
-    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*32 + tiisg;
+    const int i0 = ((int) tgpig.x*ntg.y + sgitg)*N_SIMDWIDTH + tiisg;
 
     float coeff_lane = 0.0f;
     if (tiisg < hc) {

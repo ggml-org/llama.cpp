@@ -1859,10 +1859,13 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 1, 3));
         x = ggml_reshape_4d(ctx0, x, t.perm_hd*t.perm_nk*t.perm_rep, ne1, ne2, ne3);
     }
-    if (t.signs) {
+    if (t.signs && !hdmd->signs_after) {
         x = ggml_mul(ctx0, x, t.signs);
     }
     x = llama_mul_mat_hadamard(ctx0, x, t.rot);
+    if (t.signs && hdmd->signs_after) {
+        x = ggml_mul(ctx0, x, t.signs); // explicit-post: W_f = W*H*D, so W*x = W_f*(D*(H*x))
+    }
     res->set_hdmd_input(cur, t.rot, x);
     return x;
 }

@@ -800,6 +800,8 @@ struct llama_hadamard {
 
     bool gdn_v_grouped = false;
     bool tied_output = false;
+    // explicit-post: the signs multiply the input after the Hadamard (W_f = W*H*D), not before it
+    bool signs_after = false;
 
     llama_hadamard_rotations rot; // folded weight -> activation transform
     llama_hadamard_rotations inv; // latent lookup table -> inverse transform

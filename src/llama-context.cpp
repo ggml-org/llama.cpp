@@ -82,6 +82,10 @@ static void llama_verify_hadamard_graph(
             continue;
         }
         const ggml_tensor * src = unwrap(node->src[1]);
+        // explicit-post sign mode: the sign multiply follows the Hadamard, so look through it
+        if (src && src->op == GGML_OP_MUL) {
+            src = unwrap(src->src[0]);
+        }
         const bool transformed = src && src->op == GGML_OP_MUL_MAT &&
             ((const int32_t *) src->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD &&
             src->src[0] == it->second.rot;
