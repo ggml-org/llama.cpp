@@ -9,7 +9,7 @@
 #define MAX_CLASS  32
 #define INT64_MAX  0x7fffffffffffffffL
 
-shared int s_slot [MAX_EXPERT]; // slot of each expert, -2 if not selected, -1 if a miss without a slot yet
+shared int s_slot [MAX_EXPERT]; // slot of each selected expert, -1 if a miss without a slot yet
 shared int s_first[MAX_EXPERT]; // 1 + index of the expert in s_uniq, 0 if not selected
 shared int s_ids  [MAX_IDS];
 shared int s_uniq [MAX_IDS];    // selected experts in the order of their first use
@@ -29,7 +29,7 @@ void cache_find_victim(const int c, int s) {
     for (; s >= 0; s = NEXT(s)) {
         key = KEY(s);
         const int e = key - p.layer*p.n_expert;
-        if (e < 0 || e >= p.n_expert || s_slot[e] == -2) {
+        if (e < 0 || e >= p.n_expert || s_first[e] == 0) {
             break;
         }
     }
@@ -49,15 +49,12 @@ void main() {
     const int map_off = p.layer*p.n_expert;
 
     for (int e = tid; e < p.n_expert; e += BLOCK_SIZE) {
-        s_slot[e]  = -2;
         s_first[e] = 0;
     }
     barrier();
 
     for (int i = tid; i < p.n_ids; i += BLOCK_SIZE) {
-        const int e = p.ids.v[i];
-        s_ids[i]  = e;
-        s_slot[e] = p.map.v[map_off + e];
+        s_ids[i] = p.ids.v[i];
     }
     barrier();
 
@@ -78,8 +75,11 @@ void main() {
 
     // the CRF of the misses, the hits are left to cache_book
     for (int k = tid; k < s_n_uniq; k += BLOCK_SIZE) {
-        if (s_slot[s_uniq[k]] < 0) {
-            s_class[k] = cache_class(cache_use(map_off + s_uniq[k]));
+        const int e = s_uniq[k];
+        const int s = p.map.v[map_off + e];
+        s_slot[e] = s;
+        if (s < 0) {
+            s_class[k] = cache_class(cache_use(map_off + e));
         }
     }
     if (tid < p.n_class) {
