@@ -1032,6 +1032,11 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
+    sampling.reserved_nodes.clear();
+    for (const auto & [seq_id, sampler] : sampling.samplers) {
+        sampling.reserved_nodes[seq_id] = llama_sampler_backend_n_nodes(sampler);
+    }
+
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -2092,7 +2097,14 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        // the server sets a new chain for every request: reserve only if it has more nodes than the last reserve counted for this seq
+        const auto it = sampling.reserved_nodes.find(seq_id);
+        if (it == sampling.reserved_nodes.end() || llama_sampler_backend_n_nodes(sampler) > it->second) {
+            sched_need_reserve = true;
+        }
+
+        // the new chain can have the address of a freed chain, so do not reuse the previous graph
+        gf_res_prev_active = nullptr;
 
         return true;
     }
@@ -2109,9 +2121,8 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return false;
     }
 
+    // removing a sampler only removes nodes from the graph, the reserved buffers are still large enough
     sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
 
     return true;
 }
