@@ -127,7 +127,7 @@ static bool ggml_vk_cache_fill_supported(const vk_device & device, const ggml_te
         return false;
     }
     // the copy is in units of 4 bytes
-    if (rows->nb[dim] % 4 != 0 || rows->nb[dim]/4 > UINT32_MAX) {
+    if (rows->view_offs % 4 != 0 || rows->nb[dim] % 4 != 0 || rows->nb[dim]/4 > UINT32_MAX) {
         return false;
     }
 
