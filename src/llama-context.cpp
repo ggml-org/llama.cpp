@@ -1716,6 +1716,9 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
 void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
     LLAMA_LOG_DEBUG("%s: call\n", __func__);
 
+    // pending computations may still use the old callback and data
+    synchronize();
+
     this->abort_callback      = abort_callback;
     this->abort_callback_data = abort_callback_data;
 

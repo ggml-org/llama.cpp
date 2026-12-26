@@ -1150,6 +1150,8 @@ extern "C" {
     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
 
     // Set abort callback
+    // Waits for pending computations, the previous abort_callback_data can be freed after this returns
+    // Do not call this from the abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
     // Wait until all computations are finished
