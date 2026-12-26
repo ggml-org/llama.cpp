@@ -9936,7 +9936,7 @@ static void test_tool_choice_allowed_grammar() {
         { "excluded_tool", "Another tool",    R"({"type":"object","properties":{}})" },
     };
     const json named_tool = {{"type", "function"}, {"function", {{"name", "allowed_tool"}}}};
-    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(named_tool, inputs.tools);
+    const json allowed_tools = {{"type", "allowed_tools"}, {"allowed_tools", {{"mode", "auto"}, {"tools", json::array({named_tool})}}}};
 
     for (const char * path : {
             "models/templates/Cohere2MoE.jinja",
@@ -9962,12 +9962,15 @@ static void test_tool_choice_allowed_grammar() {
             "models/templates/thinkingmachines-Inkling.jinja",
         }) {
         LOG_DBG("%s\n", path);
-        auto tmpls  = read_templates(path);
-        auto params = common_chat_templates_apply(tmpls.get(), inputs);
-        assert_equals(true,  params.grammar.find("allowed_tool")  != std::string::npos);
-        assert_equals(false, params.grammar.find("excluded_tool") != std::string::npos);
-        // LFM2 also accepts calls to undeclared names, unless the choice is restricted
-        assert_equals(false, params.grammar.find("tool-undeclared") != std::string::npos);
+        auto tmpls = read_templates(path);
+        for (const auto & tool_choice : { named_tool, allowed_tools }) {
+            inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
+            auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            assert_equals(true,  params.grammar.find("allowed_tool")  != std::string::npos);
+            assert_equals(false, params.grammar.find("excluded_tool") != std::string::npos);
+            // LFM2 also accepts calls to undeclared names, unless the choice is restricted
+            assert_equals(false, params.grammar.find("tool-undeclared") != std::string::npos);
+        }
     }
 }
 
