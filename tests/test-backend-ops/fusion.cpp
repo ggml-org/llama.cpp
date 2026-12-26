@@ -647,6 +647,9 @@ struct test_add_rms_norm : public test_case {
     const std::array<int64_t, 4> ne;
     const float eps;
     const bool broadcast;
+    const bool with_fill;
+    ggml_tensor * a_in = nullptr, * b_in = nullptr, * kv_in = nullptr;
+    ggml_backend_t sched_backend = nullptr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -656,23 +659,25 @@ struct test_add_rms_norm : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, eps, broadcast);
+        return with_fill ? VARS_TO_STR5(type, ne, eps, broadcast, with_fill) : VARS_TO_STR4(type, ne, eps, broadcast);
     }
 
     test_add_rms_norm(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {64, 5, 4, 3},
-            float eps = 1e-6f, bool broadcast = false)
-        : type(type), ne(ne), eps(eps), broadcast(broadcast) {}
+            float eps = 1e-6f, bool broadcast = false, bool with_fill = false)
+        : type(type), ne(ne), eps(eps), broadcast(broadcast), with_fill(with_fill) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         std::array<int64_t, 4> broadcast_dims = {ne[0]*2, ne[1]*3, ne[2]*3, ne[3]*4};
 
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, broadcast ? broadcast_dims.data() : ne.data());
         ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
+        a_in = a; b_in = b;
+        kv_in = with_fill ? ggml_new_tensor_1d(ctx, type, 64) : nullptr;
 
-        ggml_set_param(a);
+        if (!with_fill) { ggml_set_param(a); }
         ggml_set_name(a, "a");
-        ggml_set_param(b);
+        if (!with_fill) { ggml_set_param(b); }
         ggml_set_name(b, "b");
 
         // ADD operation followed by RMS_NORM
@@ -689,6 +694,36 @@ struct test_add_rms_norm : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, -10.f, 10.f);
         }
+        if (with_fill) {
+            std::mt19937 rng(2);
+            std::vector<float> va(ggml_nelements(a_in)), vb(ggml_nelements(b_in));
+            for (size_t i = 0; i < vb.size(); ++i) {
+                va[i] = (float) (rng() >> 8) * (2.0f / 16777216.0f) - 1.0f;
+                vb[i] = (float) (rng() >> 8) * (2.0f / 16777216.0f) - 1.0f;
+            }
+            ggml_backend_tensor_set(a_in, va.data(), 0, va.size() * sizeof(float));
+            ggml_backend_tensor_set(b_in, vb.data(), 0, vb.size() * sizeof(float));
+        }
+    }
+
+    bool deterministic(ggml_backend_t backend) override { sched_backend = backend; return with_fill; }
+
+    bool same_output(ggml_tensor * t1, ggml_tensor * t2) override {
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true });
+        ggml_cgraph * g = ggml_new_graph(ctx);
+        ggml_tensor * out = ggml_rms_norm(ctx, ggml_add(ctx, a_in, b_in), eps);
+        ggml_set_output(out);
+        ggml_build_forward_expand(g, out);
+        ggml_build_forward_expand(g, ggml_fill(ctx, kv_in, 0.0f));
+        ggml_backend_t cpu = ggml_backend_dev_type(ggml_backend_get_device(sched_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU ? nullptr : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        ggml_backend_t backends[2] = { sched_backend, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, cpu ? 2 : 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+        ggml_backend_sched_graph_compute(sched, g);
+        const bool ok = test_case::same_output(t1, out) && test_case::same_output(t1, t2);
+        ggml_backend_sched_free(sched);
+        if (cpu) { ggml_backend_free(cpu); }
+        ggml_free(ctx);
+        return ok;
     }
 
     float grad_eps() override {
@@ -4572,6 +4607,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
         test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {n, 1, 1, 1}, 1e-6f, false));
     }
+    test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {2880, 1, 1, 1}, 1e-5f, false, true));
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 1025, 2, 3, 2 }, 1e-5f, false, true));
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 8192, 1, 1, 1 }, 1e-5f, false, true));
     for (uint32_t n : { 768, 1024, 1280 }) {
