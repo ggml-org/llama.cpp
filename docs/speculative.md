@@ -52,6 +52,26 @@ Supported EAGLE-3 draft models include:
 
 For the full and up-to-date list of supported models, see #18039.
 
+### HY4 Flash DFly2 (`draft-dfly`)
+
+Pair an [HY4 Flash target](https://huggingface.co/Serveurperso/Hy4-flash-GGUF) with the [AngelSlim DFly2 sidecar](https://huggingface.co/AngelSlim/Hy4-flash-GGUF/blob/c50d4dd30be42f2b91138e5731de0e2f32ad56b2/hy4-flash_dfly_Q8_0.gguf) (schema 1, `hy_v4_next_dfly`).
+The draft reads the target's normalized hidden state, token embeddings, output head and selected MLA cache rows.
+Each pass uses one anchor and five causal mask slots. The target verifies the proposals together and discards any rejected suffix.
+
+```bash
+llama-server -m models/Hy4-flash/Hy4-flash-220B-A12B-v1.0-Q3_K_L.gguf \
+    -md models/Hy4-flash/hy4-flash_dfly_Q8_0.gguf \
+    --spec-type draft-dfly --spec-draft-n-max 5 -np 1 -c 4096 -b 512 -ub 512 \
+    -ngl 99 -ot per_layer_token_embd=CPU -fa on -fit off --jinja
+```
+
+The example puts the large Engram table on the CPU. Adjust placement for your hardware.
+With `-md` and `-np 1`, the local draft file is detected automatically.
+The default maximum is five proposals. A smaller maximum truncates the proposed prefix after running the block.
+Use one text sequence, an unquantized KV cache and a target microbatch of at least six.
+The draft uses greedy proposals. Probabilistic drafting and combining this mode with other speculators are unsupported.
+Batched target evaluation can change close greedy decisions.
+
 ### DFlash (`draft-dflash`)
 
 DFlash produces an entire block of draft tokens in a single forward pass (block diffusion) and

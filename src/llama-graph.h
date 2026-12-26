@@ -1077,6 +1077,11 @@ public:
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
+    // DFly2 target selections for the last verification block and draft outputs.
+    std::map<int, ggml_tensor *> t_dfly_cells;
+    ggml_tensor * t_dfly_tokens = nullptr;
+    ggml_tensor * t_dfly_conf   = nullptr;
+
     std::vector<ggml_tensor *> t_layer_inp;
 
     std::vector<ggml_tensor *> t_sampled;

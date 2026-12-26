@@ -94,6 +94,8 @@ struct llama_context {
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
+    int32_t dfly_draft(llama_token anchor, llama_pos pos, int32_t back, llama_token * tokens, float * confidence);
+
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
@@ -491,6 +493,8 @@ private:
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
+    void validate_dfly_target(llama_context * target) const;
+    std::unique_ptr<llama_dfly_inputs> dfly_inputs;
     llm_graph_result * gf_res_prev_active = nullptr;
 
     // host buffer for the model output (logits and embeddings)

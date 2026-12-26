@@ -141,6 +141,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_HY_V3,            "hy_v3"            },
     { LLM_ARCH_HY_V4,            "hy_v4"            },
     { LLM_ARCH_HY_V4_FLASH,      "hy_v4_flash"      },
+    { LLM_ARCH_HY_V4_NEXT_DFLY,  "hy_v4_next_dfly"  },
     { LLM_ARCH_SMOLLM3,          "smollm3"          },
     { LLM_ARCH_OPENAI_MOE,       "gpt-oss"          },
     { LLM_ARCH_LFM2,             "lfm2"             },
@@ -463,6 +464,15 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_NORM_BEFORE_RESIDUAL,  "%s.norm_before_residual" },
     { LLM_KV_NORM_BEFORE_FC,        "%s.norm_before_fc"       },
 
+    { LLM_KV_DFLY_SCHEMA_VERSION,                      "%s.schema_version"                     },
+    { LLM_KV_DFLY_TARGET_KV_LAYERS,                    "%s.target_kv_layers"                   },
+    { LLM_KV_DFLY_TARGET_INDEX_LAYERS,                 "%s.target_index_layers"                },
+    { LLM_KV_DFLY_TARGET_INDEX_TOP_K,                  "%s.target_index_top_k"                 },
+    { LLM_KV_DFLY_HIDDEN_CORRECTION_LENGTH,            "%s.hidden_correction_length"           },
+    { LLM_KV_DFLY_MTP_FUSION,                          "%s.mtp_fusion"                         },
+    { LLM_KV_DFLY_ROPE_LAYOUT,                         "%s.rope_layout"                        },
+    { LLM_KV_DFLY_SOURCE_MROPE_SECTIONS,               "%s.source_mrope_sections"              },
+    { LLM_KV_DFLY_HAS_CONFIDENCE_HEAD,                 "%s.has_confidence_head"                },
     { LLM_KV_DFLASH_BLOCK_SIZE,                        "%s.block_size"                        },
     { LLM_KV_DFLASH_CONV_KERNEL_SIZE,                  "%s.conv_kernel_size"                  },
     { LLM_KV_DFLASH_CONV_GROUP_SIZE,                   "%s.conv_group_size"                   },
@@ -939,6 +949,16 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FC,                                     "fc" },
     { LLM_TENSOR_D2T,                                    "d2t" },
     { LLM_TENSOR_FC_NORM,                                "fc_norm" },
+    { LLM_TENSOR_DFLY_FUSION_ENORM,                      "dfly_fusion_enorm" },
+    { LLM_TENSOR_DFLY_FUSION_HNORM,                      "dfly_fusion_hnorm" },
+    { LLM_TENSOR_DFLY_FUSION_EH,                         "dfly_fusion_eh" },
+    { LLM_TENSOR_DFLY_FUSION_GATE,                       "dfly_fusion_gate" },
+    { LLM_TENSOR_DFLY_CORRECTION_ENORM,                  "dfly_correction_enorm" },
+    { LLM_TENSOR_DFLY_CORRECTION_HNORM,                  "dfly_correction_hnorm" },
+    { LLM_TENSOR_DFLY_CORRECTION_GATE,                   "dfly_correction_gate" },
+    { LLM_TENSOR_DFLY_CORRECTION_UP,                     "dfly_correction_up" },
+    { LLM_TENSOR_DFLY_CORRECTION_DOWN,                   "dfly_correction_down" },
+    { LLM_TENSOR_DFLY_CONFIDENCE,                        "dfly_confidence" },
     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
     { LLM_TENSOR_DSPARK_CONF_PROJ,                       "conf_proj" },
@@ -1391,6 +1411,16 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_D2T,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
     // dspark
     {LLM_TENSOR_FC_NORM,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_ENORM,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_HNORM,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_FUSION_EH,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_FUSION_GATE,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_CORRECTION_ENORM,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_CORRECTION_HNORM,      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_DFLY_CORRECTION_GATE,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_CORRECTION_UP,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_CORRECTION_DOWN,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_DFLY_CONFIDENCE,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
     {LLM_TENSOR_DSPARK_CONF_PROJ,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -1607,6 +1637,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
         case LLM_ARCH_GRANITE_SWITCH:
         case LLM_ARCH_EAGLE3:
         case LLM_ARCH_DFLASH:
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
         case LLM_ARCH_GEMMA4_ASSISTANT:
         case LLM_ARCH_LIMITE:
         case LLM_ARCH_INKLING2:
@@ -1642,6 +1673,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_HY_V4:
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
         case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_XING4_0:

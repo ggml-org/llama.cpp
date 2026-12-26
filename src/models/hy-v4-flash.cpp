@@ -4,6 +4,7 @@
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 
+#include <algorithm>
 #include <cmath>
 
 // hy_v4 iHC, gated MLA and sinks, plus: sparse and sliding-window layers over one MLA geometry,
@@ -17,7 +18,7 @@ static constexpr float HY_V4_FLASH_ENGRAM_EPS = 1.1920929e-07f;
 
 // the weights keep the reference's interleaved rope pairs, the M-RoPE kernels need NeoX halves
 // q and k get the same reorder, so their dot product does not change
-static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
+ggml_tensor * llama_model_hy_v4_flash::rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_rot = x->ne[0];
     x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot/2, x->ne[1], x->ne[2]);
     x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
@@ -751,7 +752,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_indexer_rope(
         int sections[GGML_MROPE_SECTIONS];
         std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
 
-        back = ggml_rope_multi(ctx0, hy_v4_flash_rope_to_neox(ctx0, back), pos, nullptr, n_rot, sections, rope_type, n_ctx_orig,
+        back = ggml_rope_multi(ctx0, rope_to_neox(ctx0, back), pos, nullptr, n_rot, sections, rope_type, n_ctx_orig,
                 freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     } else {
         back = ggml_rope_ext(ctx0, ggml_cont(ctx0, back), pos, nullptr, n_rot, rope_type, n_ctx_orig,
@@ -837,6 +838,22 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
+    // Sampling determines the last accepted row after the target graph has run.
+    if (cparams.embeddings_nextn && tail && n_kv > hparams.indexer_top_k &&
+            std::binary_search(std::begin(llama_dfly_inputs::layers), std::end(llama_dfly_inputs::layers), il)) {
+        const int64_t rows = std::min<int64_t>(n_tokens, llama_dfly_inputs::n_block);
+        auto last_rows = [&](ggml_tensor * x) {
+            return ggml_view_2d(ctx0, x, x->ne[0], rows, x->nb[1], (n_tokens - rows)*x->nb[1]);
+        };
+        auto * picks = ggml_reshape_1d(ctx0, ggml_cont(ctx0, last_rows(top_k)), n_top_pool*rows);
+        auto * selected = ggml_get_rows(ctx0, inp_pool->pool_idxs, picks);
+        selected = ggml_reshape_2d(ctx0, selected, kpool*n_top_pool, rows);
+        selected = ggml_concat(ctx0, selected, last_rows(tail), 0);
+        ggml_set_output(selected);
+        ggml_build_forward_expand(gf, selected);
+        res->t_dfly_cells[il] = selected;
+    }
+
     if (cparams.fused_top_k_mask) {
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
         ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);
@@ -900,8 +917,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
             ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
 
     if (hparams.use_mrope()) {
-        q_pe = hy_v4_flash_rope_to_neox(ctx0, q_pe);
-        k_pe = hy_v4_flash_rope_to_neox(ctx0, k_pe);
+        q_pe = rope_to_neox(ctx0, q_pe);
+        k_pe = rope_to_neox(ctx0, k_pe);
     }
     q_pe = build_rope(q_pe, inp_pos, il);
     cb(q_pe, "q_pe", il);

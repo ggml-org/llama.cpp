@@ -1,6 +1,7 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "gguf.h"
 #include "llama.h"
 #include "speculative.h"
 
@@ -397,6 +398,36 @@ static void test(void) {
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
+
+    {
+        // A metadata-only sidecar exercises auto-detection without downloading weights.
+        const std::string path = "test-arg-parser-dfly.gguf";
+        auto * gguf = gguf_init_empty();
+        gguf_set_val_str(gguf, "general.architecture", "hy_v4_next_dfly");
+        assert(gguf_write_to_file(gguf, path.c_str(), true));
+        gguf_free(gguf);
+
+        auto parse_dfly = [&](std::vector<std::string> args) {
+            common_params dfly;
+            args.insert(args.begin(), {"binary_name", "-md", path, "-np", "1"});
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), dfly, LLAMA_EXAMPLE_SERVER));
+            common_models_handler handler{};
+            common_models_handler_apply(handler, dfly);
+            assert(dfly.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY);
+            assert(common_speculative_type_to_str(dfly.speculative.types.back()) == "draft-dfly");
+            return common_speculative_n_max(&dfly.speculative);
+        };
+
+        assert(parse_dfly({}) == 5);
+        assert(parse_dfly({"--spec-type", "draft-dfly", "--spec-draft-n-max", "3"}) == 3);
+        assert_output_limits(512, 1, parse_dfly({"--spec-draft-n-max", "5"}), 6, 6);
+        try {
+            parse_dfly({"--spec-draft-n-max", "6"});
+            assert(false);
+        } catch (const std::invalid_argument &) {
+        }
+        std::filesystem::remove(path);
+    }
 
     {
         common_params synth_params;

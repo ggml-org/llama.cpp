@@ -255,6 +255,13 @@ llama_context::llama_context(
     ctx_parent = params.ctx_other;
 
     // TODO: more generic
+    if (model.arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
+        validate_dfly_target(params.ctx_other);
+        cparams.ctx_other = params.ctx_other;
+        dfly_inputs = std::make_unique<llama_dfly_inputs>();
+        cparams.dfly = dfly_inputs.get();
+    }
+
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
             // TODO: change from runtime_error to llama_exception to avoid printing error message
@@ -2258,6 +2265,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (dfly_inputs && dfly_inputs->hidden.empty()) {
+        LLAMA_LOG_ERROR("%s: DFly2 requires llama_dfly_draft()\n", __func__);
+        return -1;
+    }
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;

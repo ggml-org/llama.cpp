@@ -12,6 +12,12 @@
 #include <string>
 #include <vector>
 
+// The paired HY4 Flash target must provide masked NextN embeddings.
+// back counts rejected rows from the end of its last decode.
+constexpr int32_t LLAMA_DFLY_N_DRAFT = 5;
+LLAMA_API int32_t llama_dfly_draft(llama_context * ctx, llama_token anchor, llama_pos pos, int32_t back,
+                                   llama_token * tokens, float * confidence);
+
 //
 // llama architecture queries
 //

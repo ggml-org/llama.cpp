@@ -1,12 +1,25 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
+
+// HY4 Flash DFly2 uses an anchor and at most five causal mask slots.
+struct llama_dfly_inputs {
+    static constexpr int n_draft = LLAMA_DFLY_N_DRAFT;
+    static constexpr int n_block = n_draft + 1;
+    static constexpr int n_layer = 5;
+    static constexpr int top_k   = 2048;
+    static constexpr int layers[n_layer] = {25, 29, 33, 37, 41};
+
+    std::vector<float> hidden;
+    std::vector<int32_t> cells[n_layer];
+};
 
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
@@ -80,6 +93,7 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+    llama_dfly_inputs * dfly = nullptr; // owned by the draft context
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;

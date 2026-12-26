@@ -75,6 +75,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-dfly",     COMMON_SPECULATIVE_TYPE_DRAFT_DFLY},
     {"draft-dflash",   COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
@@ -216,6 +217,66 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+};
+
+struct common_speculative_impl_draft_dfly final : public common_speculative_impl {
+    common_params_speculative_draft params;
+    llama_pos end = 0;
+    int32_t outputs = 0;
+
+    common_speculative_impl_draft_dfly(const common_params_speculative & config, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY, n_seq, std::min(LLAMA_DFLY_N_DRAFT, config.draft.n_max))
+        , params(config.draft) {
+        if (!params.ctx_dft || !params.ctx_tgt || n_seq != 1 || params.probabilistic) {
+            throw std::runtime_error("draft-dfly requires an HY4 Flash DFly2 sidecar, greedy drafting and -np 1");
+        }
+        llama_set_embeddings_nextn(params.ctx_tgt, true, true);
+    }
+
+    void begin(llama_seq_id, const llama_tokens &) override {}
+    void accept(llama_seq_id, uint16_t, bool) override {}
+
+    bool process(const common_batch & batch) override {
+        outputs = 0;
+        if (batch.has_token() && !batch.has_embd() &&
+                batch.tokens.back().pos[0] >= 0 && batch.tokens.back().pos[0] < INT32_MAX) {
+            end = batch.tokens.back().pos[0] + 1;
+            for (auto it = batch.tokens.rbegin(); it != batch.tokens.rend() && outputs <= n_max; ++it) {
+                if (!it->output || it->seq_id != 0 || it->pos[0] != end - outputs - 1) {
+                    break;
+                }
+                ++outputs;
+            }
+        }
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto & dp = dparams[0];
+        if (!dp.drafting || dp.n_max == 0 || n_max <= 0) {
+            return;
+        }
+        // The target has rolled back any rejected suffix since process().
+        const int32_t available = outputs;
+        outputs = 0; // the draft can overwrite the shared target compute buffer
+        if (dp.pos0 <= 0 || end < dp.pos0 || end - dp.pos0 >= available) {
+            return;
+        }
+        const int32_t back = end - dp.pos0;
+        llama_token tokens[LLAMA_DFLY_N_DRAFT];
+        float confidence[LLAMA_DFLY_N_DRAFT];
+        const int n = llama_dfly_draft(params.ctx_dft, dp.id_last, dp.pos0, back, tokens, confidence);
+        if (n < 0) {
+            LOG_ERR("%s: DFly2 could not read target boundary at %d (back = %d)\n", __func__, dp.pos0, back);
+            return;
+        }
+        for (int i = 0; i < std::min(n, n_max) && confidence[i] >= params.p_min; ++i) {
+            dp.result->push_back(tokens[i]);
+        }
+        if ((int) dp.result->size() < params.n_min) {
+            dp.result->clear();
+        }
+    }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -3004,6 +3065,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY:     return "draft-dfly";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:   return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
@@ -3061,6 +3123,10 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     }
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    if (arch == "hy_v4_next_dfly") {
+        return { COMMON_SPECULATIVE_TYPE_DRAFT_DFLY };
+    }
+
     if (arch != "dflash") {
         const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
 
@@ -3100,6 +3166,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY:
+                n_max = std::max(n_max, std::min(LLAMA_DFLY_N_DRAFT, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -3337,9 +3406,19 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        const auto & types = params.speculative.types;
+        const bool dfly = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLY) != types.end();
+        char arch[64];
+        const bool dfly_model = llama_model_meta_val_str(model_dft, "general.architecture", arch, sizeof(arch)) >= 0 &&
+                                std::string(arch) == "hy_v4_next_dfly";
+        if (dfly != dfly_model) {
+            LOG_ERR("%s: draft-dfly and a hy_v4_next_dfly sidecar must be used together\n", __func__);
+            return;
+        }
+
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
-            LOG_ERR("%s: failed to create MTP context\n", __func__);
+            LOG_ERR("%s: failed to create draft context\n", __func__);
             return;
         }
 
@@ -3407,7 +3486,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3420,6 +3499,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY,     params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
@@ -3438,6 +3518,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_eagle3>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dfly>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {

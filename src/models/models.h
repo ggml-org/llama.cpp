@@ -2589,8 +2589,39 @@ struct llama_model_hy_v4 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// DFly2 shares the HY4 Flash token embeddings, output head and selected MLA rows.
+struct llama_model_hy_v4_next_dfly : public llama_model_base {
+    using llama_model_base::llama_model_base;
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 16; }
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
+    // The block has no persistent KV of its own.
+    llama_memory_i * create_memory(const llama_memory_params &, const llama_cparams &) const override { return nullptr; }
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    struct graph : llm_graph_context {
+        explicit graph(const llm_graph_params & params);
+    };
+
+    ggml_tensor * fusion_enorm;
+    ggml_tensor * fusion_hnorm;
+    ggml_tensor * fusion_eh;
+    ggml_tensor * fusion_gate;
+    ggml_tensor * correction_enorm;
+    ggml_tensor * correction_hnorm;
+    ggml_tensor * correction_gate;
+    ggml_tensor * correction_up;
+    ggml_tensor * correction_down;
+    ggml_tensor * confidence;
+    ggml_tensor * confidence_b;
+};
+
 // hy_v4 iHC, gated MLA and sinks, with sparse and sliding-window layers, sandwich norms and latent routed experts
 struct llama_model_hy_v4_flash : public llama_model_base {
+    static ggml_tensor * rope_to_neox(ggml_context * ctx, ggml_tensor * x);
+
     llama_model_hy_v4_flash(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
