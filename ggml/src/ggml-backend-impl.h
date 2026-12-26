@@ -264,6 +264,60 @@ extern "C" {
         void * context;
     };
 
+    //
+    // Backend repacking interface
+    //
+    // Optional interface exported by a backend registry via
+    // `ggml_backend_reg_get_proc_address(reg, "ggml_backend_repack_get_iface")`.
+    //
+
+    struct ggml_backend_repack_i {
+        // initialize to sizeof(struct ggml_backend_repack_i)
+        size_t struct_size;
+
+        // bitmask of enum ggml_backend_repack_caps supported by `buft` (0 if not a repack buft)
+        uint32_t (*buft_get_caps)(ggml_backend_buffer_type_t buft);
+
+        // query repacked layout details for `tensor` in `buft`;
+        // returns true and fills `*info` (with layout_id != 0) if `buft` repacks `tensor`
+        bool (*buft_get_info)(
+            ggml_backend_buffer_type_t        buft,
+            const struct ggml_tensor *        tensor,
+            struct ggml_backend_repack_info * info);
+
+        // (optional) asynchronously repack contiguous canonical `src` (in host memory or a buffer
+        // supported by `backend->device`) into repacked `dst` (not a view) on `backend`.
+        // Pass slice_start == 0, n_slices == 0 for the full tensor; otherwise repacks `n_slices`
+        // canonical slices from `src` (ne[2] == n_slices) into dst[..., slice_start : slice_start + n_slices].
+        enum ggml_status (*repack_async)(
+            ggml_backend_t             backend,
+            const struct ggml_tensor * src,
+            struct ggml_tensor *       dst,
+            int64_t                    slice_start,
+            int64_t                    n_slices);
+
+        // (optional) asynchronously unpack repacked `src` (not a view) into contiguous canonical `dst`
+        // (in host memory or a buffer supported by `backend->device`) on `backend`.
+        // Pass slice_start == 0, n_slices == 0 for the full tensor; otherwise unpacks
+        // src[..., slice_start : slice_start + n_slices] into `dst` (ne[2] == n_slices).
+        enum ggml_status (*unpack_async)(
+            ggml_backend_t             backend,
+            const struct ggml_tensor * src,
+            struct ggml_tensor *       dst,
+            int64_t                    slice_start,
+            int64_t                    n_slices);
+
+        // (optional) commit raw canonical bytes written via set_tensor(_async) into repacked layout.
+        // If `tensor == NULL`, finalizes all pending tensors in `buffer`.
+        enum ggml_status (*finalize_async)(
+            ggml_backend_t        backend,
+            ggml_backend_buffer_t buffer,
+            struct ggml_tensor *  tensor);
+    };
+
+    // Proc address name: "ggml_backend_repack_get_iface"
+    typedef const struct ggml_backend_repack_i * (*ggml_backend_repack_get_iface_t)(void);
+
     // Add backend dynamic loading support to the backend
 
     // Initialize the backend
