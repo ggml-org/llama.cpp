@@ -2050,7 +2050,7 @@ static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
     return device->integer_dot_mixed && !device->integer_dot_signed;
 }
 
-static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type, uint32_t id_step = 1) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
     const uint32_t fp_size   = device->fp16 ? 2u : 4u;
@@ -2119,8 +2119,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
 
     const uint32_t BM = warptile[1];
     const uint32_t BN = warptile[2];
-    // mul_mmq.comp: BK_STEP=1 for MUL_MAT_ID, 4 otherwise.
-    const uint32_t BK_STEP = mul_mat_id ? 1u : 4u;
+    // Match the staging depth of mul_mmq.comp.
+    const uint32_t BK_STEP = mul_mat_id ? id_step : 4u;
 
     const uint32_t buf_a_size = BM * BK_STEP * block_a_size;
     const uint32_t buf_b_size = BN * BK_STEP * block_b_size;
@@ -3284,10 +3284,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const bool n_first = device->architecture == AMD_GCN &&
                         std::find(gcn_mmq_n_first_types.begin(), gcn_mmq_n_first_types.end(), key.type_a) != gcn_mmq_n_first_types.end();
                     spec.push_back(n_first ? 1u : 0u);
+                } else if (key.sparse) {
+                    spec.push_back(4u); // constant_id 12 is BK_STEP for indexed MXFP4
                 }
                 return spec;
             };
             create_mm_pipelines(key, tc, name, shaders, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
+
+            // Keep the normal tiles for dense routing. Stage four blocks only if all selected tiles fit.
+            if (key.mul_mat_id && key.type_a == GGML_TYPE_MXFP4 &&
+                    (device->architecture == AMD_GCN || device->vendor_id == VK_VENDOR_ID_NVIDIA) &&
+                    std::all_of(tc.begin(), tc.end(), [&](const vk_tile_config & tile) {
+                        return ggml_vk_matmul_int_shmem_support(device, tile.warptile, true, key.type_a, 4);
+                    })) {
+                key.sparse = true;
+                create_mm_pipelines(key, tc, name + "_sparse", shaders, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
+            }
         }
     };
     auto create_mmq_int = [&]() {
@@ -10080,6 +10092,14 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, dst->type);
+
+    // At most 32 rows per expert on average. A larger batch can fill the tiles without masking.
+    if (src0->type == GGML_TYPE_MXFP4 && quantize_y && nei0 * nei1 <= 32 * n_as) {
+        const auto it = ctx->device->pipeline_matmul.find({src0->type, y_kernel_type, true, false, false, dst->type, true});
+        if (it != ctx->device->pipeline_matmul.end() && !it->second.empty()) {
+            mmp_map = &it->second;
+        }
+    }
 
     const bool qx_needs_dequant = mmp_map == nullptr || (x_non_contig && !quantize_y_fp8);
 
