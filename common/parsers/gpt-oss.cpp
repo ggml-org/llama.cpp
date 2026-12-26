@@ -120,7 +120,7 @@ common_chat_params gpt_oss_dialect::init(
             auto in_role    = p.choice();
             auto in_channel = p.choice();
 
-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+            foreach_function(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
                 const auto   params   = common_chat_tool_parameters(function);

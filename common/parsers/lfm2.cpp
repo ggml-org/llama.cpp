@@ -97,8 +97,8 @@ common_chat_params lfm2_dialect::init(
         auto tool_calls = p.rule("tool-calls",
             p.trigger_rule("tool-call",
                 p.literal(TOOL_CALL_START) +
-                p.python_style_tool_calls(inputs.tools, inputs.parallel_tool_calls, /* allow_json_literals = */ true,
-                                          /* allow_undeclared = */ true) +
+                p.python_style_tool_calls(inputs.tools, inputs.tool_choice, inputs.parallel_tool_calls, /* allow_json_literals = */ true,
+                                          /* allow_undeclared = */ inputs.tool_choice.allowed.empty()) +
                 p.literal(TOOL_CALL_END)
             )
         );
