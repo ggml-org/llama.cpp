@@ -265,7 +265,7 @@ export interface ApiLlamaCppServerProps {
 			grammar_lazy: boolean;
 			grammar_triggers: string[];
 			preserved_tokens: number[];
-			chat_format: string;
+			chat_dialect: string;
 			reasoning_format: string;
 			reasoning_in_content: boolean;
 			generation_prompt: string;

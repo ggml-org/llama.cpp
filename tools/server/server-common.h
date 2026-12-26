@@ -335,12 +335,12 @@ server_tokens process_mtmd_prompt(
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
 
 // tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
-// only the session's media marker is replaced by files, other markers are normal text
+// only the chat params' media marker is replaced by files, other markers are normal text
 // see process_mtmd_prompt() for is_placeholder
 server_tokens tokenize_chat_prompt(
                                         const llama_vocab * vocab,
                                         mtmd_context * mctx,
-                                        const common_chat_session & session,
+                                        const common_chat_params & chat,
                                         const std::vector<raw_buffer> & files,
                                         bool chat_input_special,
                                         const mtmd_helper_init_opt & init_opt,
@@ -409,7 +409,7 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session,
+    common_chat_params & out_chat,
     bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array

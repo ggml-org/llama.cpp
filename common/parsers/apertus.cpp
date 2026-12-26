@@ -79,7 +79,6 @@ common_chat_params apertus_1_5_dialect::init(
     auto adjusted_messages = apertus_1_5_adjust_messages(inputs.messages);
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);
     data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs, adjusted_messages);
-    data.format             = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking  = true;
     data.thinking_start_tag = INNER_START;
     data.thinking_end_tags  = {INNER_END};

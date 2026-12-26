@@ -19,7 +19,6 @@ common_chat_params qwen3_coder_dialect::init(
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
 
     auto supports_reasoning = tmpl.source().find("<think>") != std::string::npos;
 

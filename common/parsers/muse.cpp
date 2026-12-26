@@ -36,7 +36,6 @@ common_chat_params muse_dialect::init(
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = "<|start|>assistant";
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
     data.thinking_start_tag = "<|start|>assistant to=self<|message|>";

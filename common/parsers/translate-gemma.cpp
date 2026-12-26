@@ -56,7 +56,6 @@ common_chat_params translate_gemma_dialect::init(
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, messages);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, messages);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = false;
 
     if (inputs.has_continuation()) {

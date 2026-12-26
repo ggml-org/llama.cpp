@@ -49,7 +49,6 @@ common_chat_params lfm2_dialect::init(
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, adjusted_messages);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, adjusted_messages);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
     data.preserved_tokens  = { TOOL_CALL_START, TOOL_CALL_END, THINK_START, THINK_END };
     if (tool_list_tokens) {

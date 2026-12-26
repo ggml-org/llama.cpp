@@ -2,6 +2,150 @@
 
 namespace {
 
+class minimax_m3_mapper final : public common_chat_peg_mapper {
+  public:
+    static constexpr const char * TOOL_ARG_OBJECT = "tool-arg-object";
+    static constexpr const char * TOOL_ARG_ARRAY  = "tool-arg-array";
+    static constexpr const char * TOOL_ARG_ITEM   = "tool-arg-item";
+
+    using common_chat_peg_mapper::common_chat_peg_mapper;
+
+    void from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result) override {
+        for (const auto & node : result.nodes) {
+            visit(arena, node);
+        }
+    }
+
+  private:
+    static void collect(const common_peg_ast_arena &     arena,
+                        const common_peg_ast_node &      node,
+                        const std::string &              tag,
+                        std::vector<common_peg_ast_id> & out) {
+        for (auto child_id : node.children) {
+            const auto & child = arena.get(child_id);
+            if (child.tag == tag) {
+                out.push_back(child_id);
+            } else {
+                collect(arena, child, tag, out);
+            }
+        }
+    }
+
+    static common_peg_ast_id value_of(const common_peg_ast_arena & arena, const common_peg_ast_node & node) {
+        for (auto child_id : node.children) {
+            const auto & tag = arena.get(child_id).tag;
+            if (tag == common_chat_peg_builder::TOOL_ARG_VALUE ||
+                tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE ||
+                tag == TOOL_ARG_OBJECT ||
+                tag == TOOL_ARG_ARRAY) {
+                return child_id;
+            }
+        }
+        return COMMON_PEG_INVALID_AST_ID;
+    }
+
+    static std::string member_to_json(const common_peg_ast_arena & arena, const common_peg_ast_node & node) {
+        auto name_id = arena.find_by_tag(node, common_chat_peg_builder::TOOL_ARG_NAME);
+        if (name_id == COMMON_PEG_INVALID_AST_ID) {
+            return "";
+        }
+
+        return json(arena.get(name_id).text).dump() + ":" +
+               value_to_json(arena, value_of(arena, node), !node.is_partial);
+    }
+
+    static std::string container_to_json(const common_peg_ast_arena & arena,
+                                         const common_peg_ast_node & node,
+                                         bool                        is_object,
+                                         bool                        closed) {
+        const std::string tag = is_object ? common_chat_peg_builder::TOOL_ARG : TOOL_ARG_ITEM;
+
+        std::vector<common_peg_ast_id> entries;
+        collect(arena, node, tag, entries);
+
+        std::string out = is_object ? "{" : "[";
+
+        bool add_comma = false;
+        for (auto entry_id : entries) {
+            const auto & entry = arena.get(entry_id);
+
+            std::string text;
+            if (is_object) {
+                text = member_to_json(arena, entry);
+            } else {
+                text = value_to_json(arena, value_of(arena, entry), !entry.is_partial);
+            }
+
+            if (text.empty()) {
+                continue;
+            }
+
+            if (add_comma) {
+                out += ",";
+            }
+            add_comma = true;
+            out += text;
+        }
+
+        if (closed) {
+            out += is_object ? "}" : "]";
+        }
+        return out;
+    }
+
+    static std::string value_to_json(const common_peg_ast_arena & arena, common_peg_ast_id id, bool closed) {
+        if (id == COMMON_PEG_INVALID_AST_ID) {
+            return "";
+        }
+
+        const auto & node = arena.get(id);
+
+        if (node.tag == TOOL_ARG_OBJECT) {
+            return container_to_json(arena, node, /* is_object = */ true, closed);
+        }
+
+        if (node.tag == TOOL_ARG_ARRAY) {
+            return container_to_json(arena, node, /* is_object = */ false, closed);
+        }
+
+        if (node.tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE) {
+            return "\"" + common_chat_escape_json_string_inner(node.sanitized_text()) + (closed ? "\"" : "");
+        }
+
+        // Numbers and booleans are written verbatim by the template
+        return std::string(node.text);
+    }
+
+    void visit(const common_peg_ast_arena & arena, common_peg_ast_id id) {
+        const auto & node = arena.get(id);
+
+        if (node.tag == common_chat_peg_builder::REASONING) {
+            result.reasoning_content += node.sanitized_text();
+            return;
+        }
+
+        if (node.tag == common_chat_peg_builder::CONTENT) {
+            result.content += node.sanitized_text();
+            return;
+        }
+
+        if (node.tag == common_chat_peg_builder::TOOL) {
+            auto name_id = arena.find_by_tag(node, common_chat_peg_builder::TOOL_NAME);
+            if (name_id != COMMON_PEG_INVALID_AST_ID) {
+                common_chat_tool_call call;
+                call.name      = std::string(arena.get(name_id).text);
+                call.arguments = container_to_json(arena, node, /* is_object = */ true, !node.is_partial);
+                result.tool_calls.push_back(call);
+            }
+            return;
+        }
+
+        for (auto child_id : node.children) {
+            visit(arena, child_id);
+        }
+    }
+};
+
 struct minimax_m3_dialect final : common_chat_dialect {
     const char * name() const override { return "MiniMax-M3"; }
 
@@ -17,7 +161,6 @@ common_chat_params minimax_m3_dialect::init(
 
     data.prompt             = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt  = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    data.format             = COMMON_CHAT_FORMAT_PEG_MINIMAX_M3;
     data.supports_thinking  = true;
     data.thinking_start_tag = "<mm:think>";
     data.thinking_end_tags  = {"</mm:think>"};
@@ -54,7 +197,7 @@ common_chat_params minimax_m3_dialect::init(
 
     const std::string GEN_PROMPT = data.generation_prompt;
 
-    using mm3 = common_chat_peg_minimax_m3_mapper;
+    using mm3 = minimax_m3_mapper;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -234,6 +377,10 @@ common_chat_params minimax_m3_dialect::init(
             { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, FC_START },
         };
     }
+
+    data.mapper = [](common_chat_msg & msg, const common_peg_ast_arena & ast, const common_peg_parse_result & res) {
+        minimax_m3_mapper(msg).from_ast(ast, res);
+    };
 
     return data;
 }
