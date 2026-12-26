@@ -199,7 +199,7 @@ public:
       const slot_info_vec_t * sinfos_in);
 
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
-    void state_clear(llama_seq_id seq_id);
+    void state_clear(llama_seq_id seq_id, llama_state_seq_flags flags = 0);
 
     //
     // graph_build API
