@@ -1198,7 +1198,8 @@ static std::vector<ggml_backend_dev_t> parse_device_list(const std::string & val
         ggml_backend_load_all();
         for (const auto & device : dev_names) {
             auto * dev = ggml_backend_dev_by_name(device.c_str());
-            if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            // the CPU device is always used, the virtual CPU devices (GGML_CPU_DEVICES) can be selected
+            if (!dev || dev == ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
                 throw std::invalid_argument(string_format("invalid device: %s", device.c_str()));
             }
             devices.push_back(dev);
@@ -1214,9 +1215,10 @@ void common_print_available_devices() {
 
     ggml_backend_load_all();
 
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         auto * dev = ggml_backend_dev_get(i);
-        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        if (dev != cpu_dev) {
             devices.push_back(dev);
         }
     }

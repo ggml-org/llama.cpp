@@ -404,7 +404,8 @@ static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
     }
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-    return (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) && !llama_moe_cache_is_cpu_extra_buft(buft);
+    // only the CPU device: other CPU-type devices (e.g. virtual CPU devices) compute with their own weights
+    return (dev == nullptr || dev == ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) && !llama_moe_cache_is_cpu_extra_buft(buft);
 }
 
 // the scheduler only reads host weights, so the experts of other CPU buffers can only be read from the cache
