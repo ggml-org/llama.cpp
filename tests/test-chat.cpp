@@ -8192,6 +8192,19 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Final channel with a constraint type, with and without <|constrain|> (#31520)
         tst.test("<|channel|>final code<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
         tst.test("<|channel|>final <|constrain|>json<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
+        tst.test("<|channel|>final <|constrain|>response_format=markdown<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
+        tst.test("<|channel|>final <|constrain|>response_format=markdown<|message|>Hello, world!\nWhat's up?").tools({ special_function_tool }).expect(message_assist).run();
+
+        // A recipient after the final channel is not a constraint type: it must not parse as content
+        {
+            bool parsed = true;
+            try {
+                tst.test("<|channel|>final to=functions.special_function<|message|>{\"arg1\": 1}").tools({ special_function_tool }).expect(simple_assist_msg("{\"arg1\": 1}")).run();
+            } catch (const std::runtime_error &) {
+                parsed = false;
+            }
+            GGML_ASSERT(!parsed && "final channel recipient parsed as content");
+        }
 
         // Basic content only - commentary channel
         tst.test("<|channel|>commentary<|message|>Hello, world!\nWhat's up?").expect(message_assist).run();
