@@ -576,6 +576,10 @@ struct server_slot {
         preempt_tokens.clear();
         preempt_checkpoints.clear();
 
+        // Release large encoded MongrelKV page blobs before retaining metadata in task_prev.
+        if (task && task->mkkv_page) {
+            task->mkkv_page.reset();
+        }
         task_prev = std::move(task);
         task.reset();
 
@@ -1223,7 +1227,29 @@ public:
             err = "MongrelKV page must cover all layers of each targeted global/SWA KV sub-cache";
             return false;
         }
+        if (n_page_global == 0) {
+            err = "MongrelKV SWA-only pages are unsupported; global KV layers are required";
+            return false;
+        }
+        if (mongrelkv_decoded_bytes(parsed) > MONGRELKV_MAX_DECODED_BYTES) {
+            err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+            return false;
+        }
         return true;
+    }
+
+    bool has_draft_context() const {
+        return ctx_dft != nullptr;
+    }
+
+    bool has_active_lora_for_task(const server_task & task) const {
+        const auto loras = get_task_lora(task);
+        for (const auto & la : loras) {
+            if (la.scale != 0.0f) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static size_t resolve_mkkv_cache_bytes() {
@@ -2095,7 +2121,8 @@ private:
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
             info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
-            info.kv_pos_offset = (int32_t) slot.kv_pos_offset;
+            info.mkkv_n_tokens = (int32_t) slot.mkkv_n_tokens;
+            info.is_mkkv_injected = slot.mkkv_injected;
 
             res.push_back(info);
         }
@@ -4571,6 +4598,20 @@ private:
                             }
 
                             if (slot.task->has_mongrel_kv()) {
+                                if (ctx_dft != nullptr) {
+                                    send_error(slot,
+                                               "MongrelKV injection cannot be combined with draft-context speculative decoding",
+                                               ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
+                                if (has_active_lora_for_task(*slot.task)) {
+                                    send_error(slot,
+                                               "MongrelKV injection cannot be combined with active LoRA adapters",
+                                               ERROR_TYPE_INVALID_REQUEST);
+                                    slot.release();
+                                    return;
+                                }
                                 const auto & page = *slot.task->mkkv_page;
                                 const int64_t total_req_pos = (int64_t) slot.task->mkkv_pos_offset + (int64_t) page.n_tokens + (int64_t) slot.task->n_tokens();
                                 if (total_req_pos >= (int64_t) slot.n_ctx) {
@@ -4587,7 +4628,7 @@ private:
                                 mongrelkv_inject_stats inj_stats;
                                 std::string inj_err;
                                 bool kv_full = false;
-                                if (!mongrelkv_inject_into_context(
+                                bool injected = mongrelkv_inject_into_context(
                                         model_tgt,
                                         ctx_tgt,
                                         slot.id,
@@ -4596,7 +4637,22 @@ private:
                                         slot.task->mkkv_pos_offset,
                                         &inj_stats,
                                         inj_err,
-                                        &kv_full)) {
+                                        &kv_full);
+                                if (!injected && kv_full && try_clear_idle_slots()) {
+                                    inj_err.clear();
+                                    kv_full = false;
+                                    injected = mongrelkv_inject_into_context(
+                                            model_tgt,
+                                            ctx_tgt,
+                                            slot.id,
+                                            page.blob.data(),
+                                            page.blob.size(),
+                                            slot.task->mkkv_pos_offset,
+                                            &inj_stats,
+                                            inj_err,
+                                            &kv_full);
+                                }
+                                if (!injected) {
                                     SLT_ERR(slot, "MongrelKV injection failed: %s\n", inj_err.c_str());
                                     send_error(slot, "MongrelKV injection failed: " + inj_err,
                                                kv_full ? ERROR_TYPE_UNAVAILABLE : ERROR_TYPE_INVALID_REQUEST);
@@ -5218,6 +5274,9 @@ private:
         batch.remove_slot(victim->id, off);
 
         if (victim->mkkv_injected) {
+            const int32_t n_decoded_prompt = std::max<int32_t>(0, victim->prompt.n_tokens() - n_removed);
+            metrics.n_kv_preempted++;
+            metrics.n_kv_preempted_tokens += (int32_t) victim->mkkv_n_tokens + n_decoded_prompt;
             send_error(*victim, "MongrelKV slot preempted due to KV cache pressure", ERROR_TYPE_UNAVAILABLE);
             victim->release();
             return true;
@@ -5858,8 +5917,9 @@ server_context_meta server_context::get_meta() const {
         /* has_cap_chat            */ impl->has_cap_chat(),
         /* has_cap_tts             */ impl->has_cap_tts(),
         /* has_audio_stream        */ impl->mtmd_cap.audio_stream,
-        /* supports_mongrel_kv     */ llama_memory_supports_sparse_kv(llama_get_memory(impl->ctx_tgt))
-                                      && mongrelkv_model_is_compatible(impl->model_tgt),
+        /* supports_mongrel_kv     */ mongrelkv_model_is_compatible(impl->model_tgt)
+                                      && impl->ctx_dft == nullptr
+                                      && llama_memory_supports_sparse_kv(llama_get_memory(impl->ctx_tgt)),
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
@@ -6187,11 +6247,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (task.n_tokens() == 0) {
                     throw std::invalid_argument("MongrelKV injection requires a non-empty prompt");
                 }
-                if (task.tokens.has_mtmd) {
+                if (task.tokens.n_media() > 0) {
                     throw std::invalid_argument("MongrelKV injection cannot be combined with multimodal media");
                 }
                 if (!task.params.lora.empty()) {
                     throw std::invalid_argument("MongrelKV injection cannot be combined with per-request LoRA adapters");
+                }
+                if (ctx_server.has_draft_context()) {
+                    throw std::invalid_argument("MongrelKV injection cannot be combined with draft-context speculative decoding");
                 }
                 const int64_t total_req_pos = (int64_t) req_mkkv_pos_offset + (int64_t) req_mkkv_page->n_tokens + (int64_t) task.n_tokens();
                 if (total_req_pos >= (int64_t) meta->slot_n_ctx) {
@@ -6692,11 +6755,10 @@ void server_routes::init_routes() {
             blob.assign(decoded.begin(), decoded.end());
         }
 
-        // Validate wire & model geometry before admitting into store
+        // Validate wire & model geometry before admitting into store (put() runs numeric validation once)
         mongrelkv_parsed parsed;
         std::string merr;
         if (!mongrelkv_parse(blob.data(), blob.size(), parsed, merr) ||
-            !mongrelkv_validate_numeric(parsed, merr) ||
             !ctx_server.validate_mongrelkv_for_model(parsed, merr)) {
             res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
             return res;
@@ -7096,10 +7158,36 @@ void server_routes::init_routes() {
         return res;
     };
 
-    this->post_responses_oai = [this](const server_http_req & req) {
+    auto has_disallowed_mongrelkv_fields = [](const json & raw) -> bool {
+        auto check_obj = [](const json & obj) -> bool {
+            if (!obj.is_object()) {
+                return false;
+            }
+            for (const char * key : { "mongrel_kv_page_handle", "mongrelkv_page_handle", "mongrel_kv_v2_b64", "mongrel_kv_pos_offset" }) {
+                if (obj.contains(key) && !obj.at(key).is_null()) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (check_obj(raw)) {
+            return true;
+        }
+        if (raw.is_object() && raw.contains("extra_params") && check_obj(raw.at("extra_params"))) {
+            return true;
+        }
+        return false;
+    };
+
+    this->post_responses_oai = [this, has_disallowed_mongrelkv_fields](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
+        const json raw_body = json::parse(req.body);
+        if (has_disallowed_mongrelkv_fields(raw_body)) {
+            res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        json body = server_chat_convert_responses_to_chatcmpl(raw_body);
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
@@ -7397,10 +7485,15 @@ void server_routes::init_routes() {
         reader.join();
     };
 
-    this->post_anthropic_messages = [this](const server_http_req & req) {
+    this->post_anthropic_messages = [this, has_disallowed_mongrelkv_fields](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+        const json raw_body = json::parse(req.body);
+        if (has_disallowed_mongrelkv_fields(raw_body)) {
+            res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        json body = server_chat_convert_anthropic_to_oai(raw_body);
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;

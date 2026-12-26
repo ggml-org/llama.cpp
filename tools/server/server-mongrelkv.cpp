@@ -281,7 +281,12 @@ bool encode_tensor_from_f32(
     if (q == MONGRELKV_QUANT_BF16) {
         out_data.reserve(total_elems * 2u);
         for (size_t i = 0; i < total_elems; ++i) {
-            write_u16_le(out_data, mongrelkv_f32_to_bf16_bits(src[i]));
+            const uint16_t bits = mongrelkv_f32_to_bf16_bits(src[i]);
+            if ((bits & 0x7F80u) == 0x7F80u) {
+                err = "MongrelKV bf16 encode overflowed to Inf/NaN";
+                return false;
+            }
+            write_u16_le(out_data, bits);
         }
         return true;
     }
@@ -303,10 +308,14 @@ bool encode_tensor_from_f32(
                 amax = std::max(amax, std::fabs(grp[j]));
             }
             const float sc_raw = amax > 0.0f ? (amax / 127.0f) : 1.0f;
-            const uint16_t sb = mongrelkv_f32_to_f16_bits(sc_raw);
+            uint16_t sb = mongrelkv_f32_to_f16_bits(sc_raw);
             if ((sb & 0x7C00u) == 0x7C00u) {
                 err = "MongrelKV int8_g32 scale overflowed FP16";
                 return false;
+            }
+            if (amax > 0.0f && (sb & 0x7FFFu) == 0u) {
+                // Clamp non-zero underflowing scale to minimum positive FP16 subnormal (2^-24)
+                sb = 0x0001u;
             }
             write_u16_le(out_scales, sb);
             const float sc = mongrelkv_f16_to_f32(sb);
@@ -329,10 +338,14 @@ bool encode_tensor_from_f32(
                 amax = std::max(amax, std::fabs(grp[j]));
             }
             const float sc_raw = amax > 0.0f ? (amax / 7.0f) : 1.0f;
-            const uint16_t sb = mongrelkv_f32_to_f16_bits(sc_raw);
+            uint16_t sb = mongrelkv_f32_to_f16_bits(sc_raw);
             if ((sb & 0x7C00u) == 0x7C00u) {
                 err = "MongrelKV int4_g32 scale overflowed FP16";
                 return false;
+            }
+            if (amax > 0.0f && (sb & 0x7FFFu) == 0u) {
+                // Clamp non-zero underflowing scale to minimum positive FP16 subnormal (2^-24)
+                sb = 0x0001u;
             }
             write_u16_le(out_scales, sb);
             const float sc = mongrelkv_f16_to_f32(sb);
@@ -751,9 +764,15 @@ bool mongrelkv_rebase_rope_f32(
         const float * freq_factors,
         uint32_t n_freq_factors,
         int64_t delta_pos,
-        std::string & err) {
-    if (!keys || head_dim == 0 || (head_dim % 2u) != 0 || head_dim > MONGRELKV_MAX_HEAD_DIM) {
+        std::string & err,
+        int32_t rope_type,
+        double freq_scale) {
+    if ((!keys && n_vecs > 0) || head_dim == 0 || (head_dim % 2u) != 0 || head_dim > MONGRELKV_MAX_HEAD_DIM) {
         err = "invalid head_dim for RoPE rebase";
+        return false;
+    }
+    if (rope_type != LLAMA_ROPE_TYPE_NEOX && rope_type != LLAMA_ROPE_TYPE_NORM) {
+        err = "unsupported rope_type for RoPE rebase (only NEOX and NORM are supported)";
         return false;
     }
     if ((rope_dim % 2u) != 0 || rope_dim > head_dim) {
@@ -764,11 +783,14 @@ bool mongrelkv_rebase_rope_f32(
         err = "invalid rope_base for RoPE rebase";
         return false;
     }
+    if (!std::isfinite(freq_scale) || freq_scale <= 0.0) {
+        err = "invalid freq_scale for RoPE rebase";
+        return false;
+    }
     if (delta_pos == 0 || rope_dim == 0 || n_vecs == 0) {
         return true;
     }
 
-    const uint32_t half  = head_dim / 2u;
     const uint32_t pairs = rope_dim / 2u;
     if (freq_factors != nullptr && n_freq_factors < pairs) {
         err = "freq_factors shorter than rope_dim/2";
@@ -780,7 +802,7 @@ bool mongrelkv_rebase_rope_f32(
     std::vector<uint8_t> active(pairs, 0);
 
     const double dp = static_cast<double>(delta_pos);
-    const double denom = freq_factors != nullptr ? static_cast<double>(rope_dim) : static_cast<double>(head_dim);
+    const double denom = static_cast<double>(rope_dim);
 
     for (uint32_t j = 0; j < pairs; ++j) {
         double factor = 1.0;
@@ -797,27 +819,60 @@ bool mongrelkv_rebase_rope_f32(
             factor = static_cast<double>(f);
         }
         const double exponent = -(2.0 * static_cast<double>(j)) / denom;
-        const double theta = (dp * std::pow(rope_base, exponent)) / factor;
+        const double theta = (dp * freq_scale * std::pow(rope_base, exponent)) / factor;
         cos_t[j]  = std::cos(theta);
         sin_t[j]  = std::sin(theta);
         active[j] = 1;
     }
 
-    for (size_t v = 0; v < n_vecs; ++v) {
-        float * k = keys + v * static_cast<size_t>(head_dim);
-        for (uint32_t j = 0; j < pairs; ++j) {
-            if (!active[j]) {
-                continue;
+    if (rope_type == LLAMA_ROPE_TYPE_NEOX) {
+        for (size_t v = 0; v < n_vecs; ++v) {
+            float * k = keys + v * static_cast<size_t>(head_dim);
+            for (uint32_t j = 0; j < pairs; ++j) {
+                if (!active[j]) {
+                    continue;
+                }
+                const double x0 = static_cast<double>(k[j]);
+                const double x1 = static_cast<double>(k[j + pairs]);
+                const double c  = cos_t[j];
+                const double s  = sin_t[j];
+                k[j]         = static_cast<float>(x0 * c - x1 * s);
+                k[j + pairs] = static_cast<float>(x0 * s + x1 * c);
             }
-            const double x0 = static_cast<double>(k[j]);
-            const double x1 = static_cast<double>(k[j + half]);
-            const double c  = cos_t[j];
-            const double s  = sin_t[j];
-            k[j]        = static_cast<float>(x0 * c - x1 * s);
-            k[j + half] = static_cast<float>(x0 * s + x1 * c);
+        }
+    } else {
+        for (size_t v = 0; v < n_vecs; ++v) {
+            float * k = keys + v * static_cast<size_t>(head_dim);
+            for (uint32_t j = 0; j < pairs; ++j) {
+                if (!active[j]) {
+                    continue;
+                }
+                const uint32_t i0 = j * 2u;
+                const double x0 = static_cast<double>(k[i0]);
+                const double x1 = static_cast<double>(k[i0 + 1u]);
+                const double c  = cos_t[j];
+                const double s  = sin_t[j];
+                k[i0]      = static_cast<float>(x0 * c - x1 * s);
+                k[i0 + 1u] = static_cast<float>(x0 * s + x1 * c);
+            }
         }
     }
     return true;
+}
+
+size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed) {
+    size_t total = 0;
+    for (const auto & lv : parsed.layers) {
+        size_t th = 0, elems = 0, layer_bytes = 0;
+        if (mul_overflow(parsed.n_tokens, parsed.n_kv_heads, th) ||
+            mul_overflow(th, lv.head_dim, elems) ||
+            mul_overflow(elems, 2u * sizeof(float), layer_bytes) ||
+            total > std::numeric_limits<size_t>::max() - layer_bytes) {
+            return std::numeric_limits<size_t>::max();
+        }
+        total += layer_bytes;
+    }
+    return total;
 }
 
 bool mongrelkv_encode_v2(
@@ -858,6 +913,11 @@ bool mongrelkv_encode_v2(
             err = "MongrelKV v2 encode layer mismatch or null pointer";
             return false;
         }
+        size_t exp_data_len = 0, exp_scales_len = 0;
+        if (!expected_layer_lengths(inp.quant, n_tokens, n_kv_heads, inp.head_dim, exp_data_len, exp_scales_len)) {
+            err = "MongrelKV v2 encode invalid per-head geometry for quantization format";
+            return false;
+        }
         size_t th = 0, elems = 0;
         if (mul_overflow(n_tokens, n_kv_heads, th) || mul_overflow(th, inp.head_dim, elems)) {
             err = "MongrelKV v2 encode element overflow";
@@ -865,6 +925,11 @@ bool mongrelkv_encode_v2(
         }
         if (!encode_tensor_from_f32(inp.k_f32, elems, inp.quant, k_data, k_scales, err) ||
             !encode_tensor_from_f32(inp.v_f32, elems, inp.quant, v_data, v_scales, err)) {
+            return false;
+        }
+        if (k_data.size() != exp_data_len || v_data.size() != exp_data_len ||
+            k_scales.size() != exp_scales_len || v_scales.size() != exp_scales_len) {
+            err = "MongrelKV v2 encoded byte lengths mismatch canonical wire geometry";
             return false;
         }
         if (k_data.size() > std::numeric_limits<uint32_t>::max() ||
@@ -1012,8 +1077,11 @@ bool mongrelkv_inject_into_context(
         err = "non-zero mongrel_kv_pos_offset is unsupported for scopes containing local SWA layers";
         return false;
     }
-
-    const auto t_inj0 = std::chrono::steady_clock::now();
+    const size_t decoded_bytes = mongrelkv_decoded_bytes(parsed);
+    if (decoded_bytes > MONGRELKV_MAX_DECODED_BYTES) {
+        err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+        return false;
+    }
 
     std::vector<std::vector<float>> k_bufs(parsed.n_layers);
     std::vector<std::vector<float>> v_bufs(parsed.n_layers);
@@ -1048,28 +1116,47 @@ bool mongrelkv_inject_into_context(
             return false;
         }
         if (pos_offset > 0) {
-            const float freq_scale = llama_model_rope_freq_scale_train(model);
-            if (std::fabs(freq_scale - 1.0f) > 1e-6f) {
-                err = "non-zero mongrel_kv_pos_offset is unsupported for models with non-unit rope_freq_scale_train";
+            float    freq_base  = 0.0f;
+            float    freq_scale = 0.0f;
+            uint32_t n_rot      = 0;
+            int32_t  n_offs     = 0;
+            int32_t  rope_type  = 0;
+            float    ext_factor = 0.0f;
+            uint32_t n_factors  = 0;
+            rope_factors.assign(lv.head_dim / 2u, 1.0f);
+            if (!llama_context_get_rope_params_layer(
+                    ctx, il,
+                    &freq_base, &freq_scale, &n_rot, &n_offs, &rope_type, &ext_factor,
+                    rope_factors.data(), static_cast<uint32_t>(rope_factors.size()), &n_factors)) {
+                err = "failed to query effective runtime RoPE parameters for layer " + std::to_string(il);
                 return false;
             }
-            const uint32_t n_rot = llama_model_n_rot_layer(model, il);
-            const float freq_base = llama_model_rope_freq_base(model, il);
-            rope_factors.assign(lv.head_dim / 2u, 1.0f);
-            const int32_t nf = llama_model_rope_freq_factors(
-                    model, il, rope_factors.data(), static_cast<uint32_t>(rope_factors.size()));
-            if (nf < 0) {
-                err = "failed to query model RoPE frequency factors for layer " + std::to_string(il);
+            if (n_offs != 0) {
+                err = "non-zero mongrel_kv_pos_offset is unsupported for non-zero RoPE channel offset";
+                return false;
+            }
+            if (std::fabs(ext_factor) > 1e-6f) {
+                err = "non-zero mongrel_kv_pos_offset is unsupported when YaRN ext_factor is active";
+                return false;
+            }
+            if (rope_type != LLAMA_ROPE_TYPE_NEOX && rope_type != LLAMA_ROPE_TYPE_NORM) {
+                err = "non-zero mongrel_kv_pos_offset is unsupported for this RoPE layout type";
+                return false;
+            }
+            if (n_rot == 0 || n_rot > lv.head_dim || (n_rot % 2u) != 0) {
+                err = "invalid effective n_rot for RoPE rebase on layer " + std::to_string(il);
                 return false;
             }
             if (!mongrelkv_rebase_rope_f32(
                     k_bufs[i].data(), n_vecs, lv.head_dim,
-                    nf > 0 ? n_rot : (lv.is_global ? (lv.head_dim / 4u) : lv.head_dim),
+                    n_rot,
                     static_cast<double>(freq_base),
-                    nf > 0 ? rope_factors.data() : nullptr,
-                    nf > 0 ? static_cast<uint32_t>(nf) : 0u,
+                    n_factors > 0 ? rope_factors.data() : nullptr,
+                    n_factors,
                     static_cast<int64_t>(pos_offset),
-                    err)) {
+                    err,
+                    rope_type,
+                    static_cast<double>(freq_scale))) {
                 return false;
             }
         }
@@ -1083,6 +1170,11 @@ bool mongrelkv_inject_into_context(
         views[i].v_f32      = v_bufs[i].data();
     }
 
+    const auto t_inj0 = std::chrono::steady_clock::now();
+    // Flush any deferred KV updates (e.g. concurrent slot --ctx-shift / --cache-reuse / seq_cp)
+    // before synchronizing and performing direct sparse KV writes.
+    llama_context_memory_update(ctx, false);
+    llama_synchronize(ctx);
     const int32_t inj_rc = llama_memory_seq_inject_sparse_kv(
             mem, seq_id, pos_offset, parsed.n_tokens,
             views.data(), static_cast<uint32_t>(views.size()));

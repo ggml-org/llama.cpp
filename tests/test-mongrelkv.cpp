@@ -1,9 +1,13 @@
 #include "server-mongrelkv.h"
 #include "server-slot-sched.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 #include "common.h"
 
 #include <cassert>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -243,6 +247,49 @@ static void test_fail_closed_parsing() {
     CHECK(!mongrelkv_validate_numeric(parsed, err), "NaN BF16 must fail numeric validation");
 }
 
+static void run_ggml_rope_cpu(
+        const float * in_keys,
+        float * out_keys,
+        uint32_t head_dim,
+        uint32_t n_vecs,
+        uint32_t n_rot,
+        int32_t rope_mode,
+        float freq_base,
+        float freq_scale,
+        const float * freq_factors,
+        uint32_t n_freq_factors,
+        int32_t delta_pos) {
+    const size_t mem_sz = 16u * 1024u * 1024u;
+    std::vector<uint8_t> mem(mem_sz);
+    ggml_init_params ip = { mem_sz, mem.data(), false };
+    ggml_context * gctx = ggml_init(ip);
+    CHECK(gctx != nullptr, "ggml_init failed");
+
+    ggml_tensor * t_in = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, head_dim, n_vecs, 1);
+    std::memcpy(t_in->data, in_keys, (size_t) head_dim * n_vecs * sizeof(float));
+
+    ggml_tensor * t_pos = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 1);
+    static_cast<int32_t *>(t_pos->data)[0] = delta_pos;
+
+    ggml_tensor * t_ff = nullptr;
+    if (freq_factors != nullptr && n_freq_factors > 0) {
+        t_ff = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, n_freq_factors);
+        std::memcpy(t_ff->data, freq_factors, (size_t) n_freq_factors * sizeof(float));
+    }
+
+    ggml_tensor * t_out = ggml_rope_ext(
+            gctx, t_in, t_pos, t_ff,
+            (int) n_rot, rope_mode, 0,
+            freq_base, freq_scale,
+            0.0f, 1.0f, 0.0f, 0.0f);
+    ggml_cgraph * gf = ggml_new_graph(gctx);
+    ggml_build_forward_expand(gf, t_out);
+    ggml_graph_compute_with_ctx(gctx, gf, 1);
+
+    std::memcpy(out_keys, t_out->data, (size_t) head_dim * n_vecs * sizeof(float));
+    ggml_free(gctx);
+}
+
 static void test_proportional_rope_rebase_parity() {
     const uint32_t head_dim = 512;
     const uint32_t rope_dim = 128; // Gemma-4 partial_rotary_factor = 0.25
@@ -254,7 +301,7 @@ static void test_proportional_rope_rebase_parity() {
         orig[i] = std::sin(static_cast<float>(i) * 0.13f + 0.5f) * 2.0f;
     }
 
-    // Mode 1: Gemma-4 explicit freq_factors ([1.0 x 64, 1e30 x 192], n_rot = 512)
+    // Case 1: Gemma-4 proportional RoPE (head_dim=512, n_rot=512, freq_factors=[1.0 x 64, 1e30 x 192], NEOX)
     std::vector<float> factors(head_dim / 2u, 1e30f);
     for (uint32_t j = 0; j < rope_dim / 2u; ++j) {
         factors[j] = 1.0f;
@@ -263,20 +310,23 @@ static void test_proportional_rope_rebase_parity() {
     const int64_t deltas[] = {0, 1, 137, 4120};
     for (int64_t delta : deltas) {
         std::vector<float> k_factors = orig;
-        std::vector<float> k_analytic = orig;
+        std::vector<float> k_ggml(orig.size());
         std::string err;
 
         CHECK(mongrelkv_rebase_rope_f32(
                 k_factors.data(), n_vecs, head_dim, head_dim, rope_base,
-                factors.data(), static_cast<uint32_t>(factors.size()), delta, err), err.c_str());
+                factors.data(), static_cast<uint32_t>(factors.size()), delta, err,
+                LLAMA_ROPE_TYPE_NEOX, 1.0), err.c_str());
 
-        CHECK(mongrelkv_rebase_rope_f32(
-                k_analytic.data(), n_vecs, head_dim, rope_dim, rope_base,
-                nullptr, 0, delta, err), err.c_str());
+        run_ggml_rope_cpu(
+                orig.data(), k_ggml.data(), head_dim, (uint32_t) n_vecs, head_dim,
+                GGML_ROPE_TYPE_NEOX, (float) rope_base, 1.0f,
+                factors.data(), (uint32_t) factors.size(), (int32_t) delta);
 
-        // Both modes must be bit-exact with each other!
+        // Must match ggml_rope_ext directly! (Allow slight FP32 iterative theta*=theta_scale drift at large delta=4120.)
+        const float tol = delta > 200 ? 3e-3f : 1e-4f;
         for (size_t i = 0; i < orig.size(); ++i) {
-            CHECK(k_factors[i] == k_analytic[i], "freq_factors mode and analytic proportional RoPE diverged");
+            CHECK(std::fabs(k_factors[i] - k_ggml[i]) <= tol, "Gemma4 proportional RoPE diverged from ggml_rope_ext");
         }
 
         // Unrotated tail [64..256) and [320..512) must be BIT-EXACTLY unchanged
@@ -287,7 +337,6 @@ static void test_proportional_rope_rebase_parity() {
                 CHECK(a[j] == b[j], "unrotated first-half tail modified");
                 CHECK(a[j + head_dim / 2u] == b[j + head_dim / 2u], "unrotated second-half tail modified");
             }
-            // Norm preservation
             double n0 = 0.0, n1 = 0.0;
             for (uint32_t j = 0; j < head_dim; ++j) {
                 n0 += static_cast<double>(a[j]) * a[j];
@@ -299,9 +348,90 @@ static void test_proportional_rope_rebase_parity() {
         // Reverse shift by -delta must recover original within 1e-5
         CHECK(mongrelkv_rebase_rope_f32(
                 k_factors.data(), n_vecs, head_dim, head_dim, rope_base,
-                factors.data(), static_cast<uint32_t>(factors.size()), -delta, err), err.c_str());
+                factors.data(), static_cast<uint32_t>(factors.size()), -delta, err,
+                LLAMA_ROPE_TYPE_NEOX, 1.0), err.c_str());
         for (size_t i = 0; i < orig.size(); ++i) {
             CHECK(std::fabs(k_factors[i] - orig[i]) <= 1e-5f, "RoPE +delta/-delta roundtrip drift");
+        }
+    }
+
+    // Case 2: Partial rotary dim (head_dim=128, n_rot=64) + runtime freq_scale override (0.5)
+    // across BOTH LLAMA_ROPE_TYPE_NEOX and LLAMA_ROPE_TYPE_NORM vs ggml_rope_ext!
+    const uint32_t p_hd = 128, p_rot = 64;
+    std::vector<float> p_orig(4 * p_hd);
+    for (size_t i = 0; i < p_orig.size(); ++i) {
+        p_orig[i] = std::cos(static_cast<float>(i) * 0.17f - 0.3f) * 1.5f;
+    }
+    for (int32_t rtype : { (int32_t) LLAMA_ROPE_TYPE_NEOX, (int32_t) LLAMA_ROPE_TYPE_NORM }) {
+        std::vector<float> k_ours = p_orig;
+        std::vector<float> k_ggml(p_orig.size());
+        std::string err;
+        CHECK(mongrelkv_rebase_rope_f32(
+                k_ours.data(), 4, p_hd, p_rot, 500000.0,
+                nullptr, 0, 321, err, rtype, 0.5), err.c_str());
+        run_ggml_rope_cpu(
+                p_orig.data(), k_ggml.data(), p_hd, 4, p_rot,
+                rtype == LLAMA_ROPE_TYPE_NEOX ? GGML_ROPE_TYPE_NEOX : GGML_ROPE_TYPE_NORMAL,
+                500000.0f, 0.5f, nullptr, 0, 321);
+        for (size_t i = 0; i < p_orig.size(); ++i) {
+            CHECK(std::fabs(k_ours[i] - k_ggml[i]) <= 1e-4f, "partial RoPE + freq_scale override diverged from ggml_rope_ext");
+        }
+        // Unrotated tail [p_rot .. p_hd) must be untouched
+        for (size_t v = 0; v < 4; ++v) {
+            for (uint32_t j = p_rot; j < p_hd; ++j) {
+                CHECK(k_ours[v * p_hd + j] == p_orig[v * p_hd + j], "partial RoPE modified unrotated channels");
+            }
+        }
+    }
+
+    // Unsupported rope type must fail closed
+    {
+        std::vector<float> tmp = p_orig;
+        std::string err;
+        CHECK(!mongrelkv_rebase_rope_f32(
+                tmp.data(), 4, p_hd, p_rot, 10000.0,
+                nullptr, 0, 10, err, LLAMA_ROPE_TYPE_MROPE, 1.0), "MROPE rebase must fail closed");
+    }
+}
+
+static void test_encoder_edge_cases_p1_5_p2_8_p2_9() {
+    std::string err;
+    std::vector<uint8_t> blob;
+
+    // P1-5: BF16 encoder must reject finite FLT_MAX that rounds to Inf in BF16
+    {
+        std::vector<float> k(32, 0.0f), v(32, 1.0f);
+        k[0] = FLT_MAX;
+        std::vector<mongrelkv_layer_encode_input> enc = {{23u, 32u, MONGRELKV_QUANT_BF16, k.data(), v.data()}};
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1, 1, enc, blob, err),
+              "BF16 encoder must reject FLT_MAX overflow to Inf");
+    }
+
+    // P2-8: Group-32 per-head geometry check must reject head_dim=16 even when n_tokens*n_kv_heads*head_dim == 32
+    {
+        std::vector<float> k(32, 0.5f), v(32, -0.5f);
+        std::vector<mongrelkv_layer_encode_input> enc = {{23u, 16u, MONGRELKV_QUANT_INT8_G32, k.data(), v.data()}};
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1, 2, enc, blob, err),
+              "INT8_G32 encoder must reject head_dim not divisible by 32");
+    }
+
+    // P2-9: Small positive 1e-6 group underflow clamps to min positive FP16 subnormal (non-zero roundtrip!)
+    // while explicit all-zero group stays exact zero.
+    for (mongrelkv_quant q : { MONGRELKV_QUANT_INT8_G32, MONGRELKV_QUANT_INT4_G32 }) {
+        std::vector<float> k(64, 0.0f), v(64, 0.0f);
+        k[0] = 1e-6f;
+        k[1] = -1e-6f;
+        // Second group [32..64) remains explicit all-zero
+        std::vector<mongrelkv_layer_encode_input> enc = {{23u, 64u, q, k.data(), v.data()}};
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1, 1, enc, blob, err), err.c_str());
+        mongrelkv_parsed parsed;
+        CHECK(mongrelkv_parse(blob.data(), blob.size(), parsed, err), err.c_str());
+        CHECK(mongrelkv_validate_numeric(parsed, err), err.c_str());
+        std::vector<float> dk, dv;
+        CHECK(mongrelkv_dequant_layer(parsed.layers[0], 1, 1, dk, dv, err), err.c_str());
+        CHECK(dk[0] > 0.0f && dk[1] < 0.0f, "small non-zero group must not silently collapse to zero");
+        for (size_t i = 32; i < 64; ++i) {
+            CHECK(dk[i] == 0.0f && dv[i] == 0.0f, "explicit all-zero group must decode to exact zero");
         }
     }
 }
@@ -531,6 +661,8 @@ static int capture_from_model(
         mviews[i] = {lids[i], n_kv_heads, head_dim, k_bufs[i].data(), v_bufs[i].data()};
     }
 
+    llama_context_memory_update(ctx, false);
+    llama_synchronize(ctx);
     if (llama_memory_seq_extract_sparse_kv(llama_get_memory(ctx), 0, 0, n_tokens, mviews.data(), 4) != 0) {
         std::fprintf(stderr, "llama_memory_seq_extract_sparse_kv failed\n");
         llama_free(ctx);
@@ -580,6 +712,7 @@ static int capture_from_model(
 
 static void test_model_compat_and_slot_sched_offset() {
     CHECK(!mongrelkv_model_is_compatible(nullptr), "null model must not be compatible");
+    CHECK(!llama_context_memory_update(nullptr, false), "null context memory_update must return false");
 
     server_slot_sched sched;
     server_task task0(SERVER_TASK_TYPE_COMPLETION);
@@ -592,7 +725,8 @@ static void test_model_compat_and_slot_sched_offset() {
     server_prompt p1;
     p1.tokens = server_tokens(llama_tokens(29, 2), false);
 
-    // Slot 1 just injected 4120 MongrelKV cells and has 29 undecoded prompt tokens.
+    // Slot 1 injected 120 physical MongrelKV cells (even if logical pos_offset was 4000!)
+    // and has 29 undecoded prompt tokens.
     server_slot_info s0;
     s0.id = 0;
     s0.task = &task0;
@@ -600,7 +734,7 @@ static void test_model_compat_and_slot_sched_offset() {
     s0.is_running = true;
     s0.is_text_only = true;
     s0.prompt = &p0;
-    s0.n_ctx = 4200;
+    s0.n_ctx = 500;
 
     server_slot_info s1;
     s1.id = 1;
@@ -609,22 +743,30 @@ static void test_model_compat_and_slot_sched_offset() {
     s1.is_running = true;
     s1.is_text_only = true;
     s1.prompt = &p1;
-    s1.n_ctx = 4200;
-    s1.kv_pos_offset = 4120;
+    s1.n_ctx = 500;
+    s1.mkkv_n_tokens = 120;
+    s1.is_mkkv_injected = true;
 
-    // Victim must be slot 1 (newest task with 4120 injected cells, NOT skipped as n_cached == 0).
-    const int victim = sched.select_preempt_victim({s0, s1}, 0, {0, 29});
-    CHECK(victim == 1, "select_preempt_victim must count kv_pos_offset cells");
+    // P2-3: Prefer replayable slot 0 over newer terminal MongrelKV slot 1!
+    const int victim_pref = sched.select_preempt_victim({s0, s1}, 1, {0, 29});
+    CHECK(victim_pref == 0, "select_preempt_victim must prefer replayable victim over MongrelKV slot");
 
-    // A paused slot needing 200 tokens must NOT resume while slot 1 holds 4120 + 29 cells in n_ctx=4200.
+    // When only MongrelKV slot 1 has cached cells (slot 0 has 0 cached cells), fall back to slot 1
+    // (must count mkkv_n_tokens == 120, NOT skip as n_cached == 0!).
+    const int victim_fb = sched.select_preempt_victim({s0, s1}, 0, {100, 29});
+    CHECK(victim_fb == 1, "select_preempt_victim must count mkkv_n_tokens when no replayable victim exists");
+
+    // P2-2: A paused slot needing 200 tokens CAN resume next to slot 1's 120 + 29 = 149 physical cells in n_ctx=500
+    // (would have failed falsely if empty pos_offset gap 4000 were counted as occupied cells!),
+    // while n_ctx=300 must still block resume (149 + 1 + 200 + 1 = 351 > 300).
     server_prompt p0_empty;
     s0.prompt = &p0_empty;
     s0.is_running = false;
     s0.is_paused = true;
     s0.preempt_epoch = 1;
     s0.n_preempt_tokens = 200;
-    CHECK(!sched.can_resume({s0, s1}, 0, 2, 4200), "can_resume must account for other.kv_pos_offset");
-    CHECK(sched.can_resume({s0, s1}, 0, 2, 5000), "can_resume should allow resume when n_ctx fits kv_pos_offset");
+    CHECK(sched.can_resume({s0, s1}, 0, 2, 500), "can_resume must use physical mkkv_n_tokens (not pos_offset gap)");
+    CHECK(!sched.can_resume({s0, s1}, 0, 2, 300), "can_resume must block when physical mkkv_n_tokens + prompt exceeds n_ctx");
 }
 
 } // namespace
@@ -672,6 +814,7 @@ int main(int argc, char ** argv) {
     test_v1_exact_int4_signed_nibbles_and_bf16();
     test_fail_closed_parsing();
     test_proportional_rope_rebase_parity();
+    test_encoder_edge_cases_p1_5_p2_8_p2_9();
     test_tenant_isolated_page_store();
     test_model_compat_and_slot_sched_offset();
 
@@ -679,6 +822,6 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (6/6 test suites)\n");
+    std::printf("test-mongrelkv PASSED (7/7 test suites)\n");
     return 0;
 }

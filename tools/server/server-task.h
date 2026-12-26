@@ -266,7 +266,8 @@ struct server_task {
     mtmd_helper::gen_audio::inp tts_inp;
 
     // optional sparse-layer MongrelKV page injected before prompt tokens
-    std::shared_ptr<const mongrelkv_stored_page> mkkv_page;
+    // mutable so server_slot::reset() can release the blob before moving task into task_prev
+    mutable std::shared_ptr<const mongrelkv_stored_page> mkkv_page;
     int32_t mkkv_pos_offset = 0;
 
     bool has_mongrel_kv() const {

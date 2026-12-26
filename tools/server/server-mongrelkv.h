@@ -15,6 +15,7 @@ constexpr size_t   MONGRELKV_HEADER_BYTES      = 20u;
 constexpr size_t   MONGRELKV_V1_DESC_BYTES     = 22u;
 constexpr size_t   MONGRELKV_V2_DESC_BYTES     = 24u;
 constexpr size_t   MONGRELKV_MAX_BLOB_BYTES    = 256u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_MAX_DECODED_BYTES = 512u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_MAX_LAYERS        = 64u;
 constexpr uint32_t MONGRELKV_MAX_HEAD_DIM      = 2048u;
 constexpr size_t   MONGRELKV_MAX_HANDLE_LEN    = 128u;
@@ -90,15 +91,16 @@ struct mongrelkv_stored_page {
 struct mongrelkv_inject_stats {
     uint32_t n_tokens   = 0;
     uint32_t n_layers   = 0;
-    double   dequant_ms = 0.0;
-    double   inject_ms  = 0.0;
+    double   dequant_ms = 0.0; // dequantization + RoPE rebasing only (non-overlapping with inject_ms)
+    double   inject_ms  = 0.0; // context synchronization + KV memory write only
 };
 
-bool mongrelkv_is_global_layer(uint16_t layer_id);
-bool mongrelkv_scope_has_local(uint8_t scope_id);
-bool mongrelkv_validate_handle(const std::string & handle);
-bool mongrelkv_validate_tenant(const std::string & tenant);
-bool mongrelkv_model_is_compatible(const struct llama_model * model);
+bool   mongrelkv_is_global_layer(uint16_t layer_id);
+bool   mongrelkv_scope_has_local(uint8_t scope_id);
+bool   mongrelkv_validate_handle(const std::string & handle);
+bool   mongrelkv_validate_tenant(const std::string & tenant);
+bool   mongrelkv_model_is_compatible(const struct llama_model * model);
+size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed);
 
 // IEEE-754 exact conversions used by the wire format
 float    mongrelkv_bf16_to_f32(uint16_t bits);
@@ -128,12 +130,11 @@ bool mongrelkv_validate_numeric(
         const mongrelkv_parsed & parsed,
         std::string & err);
 
-// Apply split-half RoPE position shift by delta_pos in FP64 -> FP32.
-// When freq_factors != nullptr (length n_rot/2), follows ggml_rope_ext convention:
-//   theta_j = delta_pos * rope_base^(-2*j / n_rot) / freq_factors[j]
+// Apply RoPE position shift by delta_pos in FP64 -> FP32 matching ggml_rope_ext:
+//   theta_j = delta_pos * freq_scale * rope_base^(-2*j / rope_dim) / factor_j
 //   skipping pairs where freq_factors[j] >= 1e20 (unrotated proportional tail).
-// When freq_factors == nullptr, rotates pairs j in [0, rope_dim/2) with
-//   theta_j = delta_pos * rope_base^(-2*j / head_dim).
+// Supports LLAMA_ROPE_TYPE_NEOX (pairs j, j + rope_dim/2) and
+// LLAMA_ROPE_TYPE_NORM (adjacent pairs 2*j, 2*j + 1).
 bool mongrelkv_rebase_rope_f32(
         float * keys,
         size_t n_vecs,
@@ -143,7 +144,9 @@ bool mongrelkv_rebase_rope_f32(
         const float * freq_factors,
         uint32_t n_freq_factors,
         int64_t delta_pos,
-        std::string & err);
+        std::string & err,
+        int32_t rope_type = LLAMA_ROPE_TYPE_NEOX,
+        double freq_scale = 1.0);
 
 // Encode f32 K/V layers into a canonical MongrelKV v2 binary blob.
 bool mongrelkv_encode_v2(
@@ -168,7 +171,10 @@ bool mongrelkv_inject_into_context(
         std::string & err,
         bool * out_kv_full = nullptr);
 
-// Thread-safe, bounded, tenant-isolated in-memory store for resident MongrelKV pages.
+// Thread-safe, bounded, namespace-partitioned in-memory store for resident MongrelKV pages.
+// Note: tenant_id partitions handles into logical namespaces within a trusted single-service
+// deployment; llama-server's API key authorizes access to the service rather than binding
+// independent per-tenant authentication principals.
 class mongrelkv_page_store {
 public:
     explicit mongrelkv_page_store(
