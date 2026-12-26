@@ -178,6 +178,7 @@ class Keys:
         DFLY_TARGET_INDEX_LAYERS          = "{arch}.target_index_layers"
         DFLY_TARGET_INDEX_TOP_K           = "{arch}.target_index_top_k"
         DFLY_HIDDEN_CORRECTION_LENGTH     = "{arch}.hidden_correction_length"
+        DFLY_LOGIT_CORRECTION_RANK        = "{arch}.logit_correction_rank"
         DFLY_MTP_FUSION                   = "{arch}.mtp_fusion"
         DFLY_ROPE_LAYOUT                  = "{arch}.rope_layout"
         DFLY_SOURCE_MROPE_SECTIONS        = "{arch}.source_mrope_sections"
@@ -1594,11 +1595,15 @@ class MODEL_TENSOR(IntEnum):
     DFLY_FUSION_HNORM      = auto()
     DFLY_FUSION_EH         = auto()
     DFLY_FUSION_GATE       = auto()
+    DFLY_FUSION_GATE1      = auto()
+    DFLY_FUSION_GATE2      = auto()
     DFLY_CORRECTION_ENORM  = auto()
     DFLY_CORRECTION_HNORM  = auto()
     DFLY_CORRECTION_GATE   = auto()
     DFLY_CORRECTION_UP     = auto()
     DFLY_CORRECTION_DOWN   = auto()
+    DFLY_CORRECTION_SCALE  = auto()
+    DFLY_CORRECTION_OUT    = auto()
     DFLY_CONFIDENCE        = auto()
     DFLASH_ATTN_CONV_BASE  = auto()
     DFLASH_ATTN_CONV_PROJ  = auto()
@@ -2694,11 +2699,15 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLY_FUSION_HNORM:         "dfly_fusion_hnorm",
     MODEL_TENSOR.DFLY_FUSION_EH:            "dfly_fusion_eh",
     MODEL_TENSOR.DFLY_FUSION_GATE:          "dfly_fusion_gate",
+    MODEL_TENSOR.DFLY_FUSION_GATE1:         "dfly_fusion_gate1",
+    MODEL_TENSOR.DFLY_FUSION_GATE2:         "dfly_fusion_gate2",
     MODEL_TENSOR.DFLY_CORRECTION_ENORM:     "dfly_correction_enorm",
     MODEL_TENSOR.DFLY_CORRECTION_HNORM:     "dfly_correction_hnorm",
     MODEL_TENSOR.DFLY_CORRECTION_GATE:      "dfly_correction_gate",
     MODEL_TENSOR.DFLY_CORRECTION_UP:        "dfly_correction_up",
     MODEL_TENSOR.DFLY_CORRECTION_DOWN:      "dfly_correction_down",
+    MODEL_TENSOR.DFLY_CORRECTION_SCALE:     "dfly_correction_scale",
+    MODEL_TENSOR.DFLY_CORRECTION_OUT:       "dfly_correction_out",
     MODEL_TENSOR.DFLY_CONFIDENCE:           "dfly_confidence",
     MODEL_TENSOR.DFLASH_ATTN_CONV_BASE:     "blk.{bid}.attn_conv_base",
     MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ:     "blk.{bid}.attn_conv_proj",
@@ -6453,11 +6462,15 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLY_FUSION_HNORM,
         MODEL_TENSOR.DFLY_FUSION_EH,
         MODEL_TENSOR.DFLY_FUSION_GATE,
+        MODEL_TENSOR.DFLY_FUSION_GATE1,
+        MODEL_TENSOR.DFLY_FUSION_GATE2,
         MODEL_TENSOR.DFLY_CORRECTION_ENORM,
         MODEL_TENSOR.DFLY_CORRECTION_HNORM,
         MODEL_TENSOR.DFLY_CORRECTION_GATE,
         MODEL_TENSOR.DFLY_CORRECTION_UP,
         MODEL_TENSOR.DFLY_CORRECTION_DOWN,
+        MODEL_TENSOR.DFLY_CORRECTION_SCALE,
+        MODEL_TENSOR.DFLY_CORRECTION_OUT,
         MODEL_TENSOR.DFLY_CONFIDENCE,
     ],
     MODEL_ARCH.HY_V4_FLASH: [

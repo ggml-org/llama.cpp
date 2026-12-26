@@ -2589,7 +2589,7 @@ struct llama_model_hy_v4 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
-// DFly2 shares the HY4 Flash token embeddings, output head and selected MLA rows.
+// DFly2 and DFly2.1 share the HY4 Flash token embeddings, output head and selected MLA rows.
 struct llama_model_hy_v4_next_dfly : public llama_model_base {
     using llama_model_base::llama_model_base;
 
@@ -2605,17 +2605,27 @@ struct llama_model_hy_v4_next_dfly : public llama_model_base {
         explicit graph(const llm_graph_params & params);
     };
 
+    // DFly2.1 corrects the logits instead of the hidden state, and its anchor position already gives a proposal
+    bool logit_correction() const { return correction_out != nullptr; }
+    int32_t draft_width(int32_t n_draft) const { return logit_correction() ? n_draft : n_draft + 1; }
+
     ggml_tensor * fusion_enorm;
     ggml_tensor * fusion_hnorm;
     ggml_tensor * fusion_eh;
     ggml_tensor * fusion_gate;
+    ggml_tensor * fusion_gate1 = nullptr;
+    ggml_tensor * fusion_gate2 = nullptr;
     ggml_tensor * correction_enorm;
     ggml_tensor * correction_hnorm;
     ggml_tensor * correction_gate;
     ggml_tensor * correction_up;
     ggml_tensor * correction_down;
+    ggml_tensor * correction_scale = nullptr;
+    ggml_tensor * correction_out   = nullptr;
     ggml_tensor * confidence;
     ggml_tensor * confidence_b;
+
+    uint32_t correction_rank = 0; // DFly2.1 only
 };
 
 // hy_v4 iHC, gated MLA and sinks, with sparse and sliding-window layers, sandwich norms and latent routed experts

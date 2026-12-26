@@ -2302,8 +2302,9 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
 // that decoded the last token. Above the top-k of the indexer the pool scores of the fixture tie and each selection
 // breaks the tie in its own way: the rows that the target exports have to belong to the sequence, the proposals
 // can differ. With h_all the target keeps the hidden state of every token, not only of its outputs.
+// With v2 the draft is a DFly2.1 one.
 static int test_hy_v4_flash_dfly(
-        const size_t seed, const float stdev, const int verbosity, const char * target_backend, const bool h_all) {
+        const size_t seed, const float stdev, const int verbosity, const char * target_backend, const bool h_all, const bool v2) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -2341,6 +2342,11 @@ static int test_hy_v4_flash_dfly(
     gguf_context_ptr gguf_dft = get_gguf_ctx(LLM_ARCH_HY_V4_NEXT_DFLY, false);
     gguf_set_val_u32(gguf_tgt.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_FLASH,     LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), top_k);
     gguf_set_val_u32(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_TARGET_INDEX_TOP_K).c_str(), top_k);
+    if (v2) {
+        gguf_set_val_u32(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_SCHEMA_VERSION).c_str(),        2);
+        gguf_set_val_str(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_MTP_FUSION).c_str(),            "fuse012");
+        gguf_set_val_u32(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_LOGIT_CORRECTION_RANK).c_str(), 32);
+    }
 
     llama_model_ptr model_tgt = get_model(gguf_tgt.get(), nullptr, seed, stdev, devs);
     llama_model_ptr model_dft = get_model(gguf_dft.get(), nullptr, seed, stdev, devs);
@@ -2491,7 +2497,7 @@ static int test_hy_v4_flash_dfly(
     requests = { { 0, tokens[n_past], n_past, {}, {} } };
     check(!llama_dfly_draft(ctx_dft.get(), requests, 8), "more proposals than the block holds");
 
-    LOG("Summary: hy_v4_next_dfly test %s (hidden state of %s)\n", n_failed == 0 ? "passed" : "failed", h_all ? "all tokens" : "the outputs");
+    LOG("Summary: hy_v4_next_dfly schema %d test %s (hidden state of %s)\n", v2 ? 2 : 1, n_failed == 0 ? "passed" : "failed", h_all ? "all tokens" : "the outputs");
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
     return n_failed == 0 ? 0 : 1;
@@ -2640,9 +2646,11 @@ int main(int argc, char ** argv) {
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             ret = test_llama4_rope_pattern(seed, stdev, verbosity);
         }
-        for (const bool h_all : { false, true }) {
-            if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_HY_V4_NEXT_DFLY)) {
-                ret = test_hy_v4_flash_dfly(seed, stdev, verbosity, target_backend, h_all);
+        for (const bool v2 : { false, true }) {
+            for (const bool h_all : { false, true }) {
+                if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_HY_V4_NEXT_DFLY)) {
+                    ret = test_hy_v4_flash_dfly(seed, stdev, verbosity, target_backend, h_all, v2);
+                }
             }
         }
         return ret;

@@ -21,7 +21,7 @@ struct llama_dfly_inputs {
     const llama_cparams * cparams_tgt = nullptr; // rotation settings of the target layers
     std::vector<ggml_tensor *> keys;             // per draft layer, the MLA K rows of its target layer
 
-    int32_t width = 0; // anchor plus mask tokens
+    int32_t n_draft = 0; // proposals per block
     std::vector<row> rows;
 };
 

@@ -2467,7 +2467,7 @@ bool llama_context::dfly_draft(std::vector<llama_dfly_request> & requests, int32
     }
     auto * target = cparams.ctx_other;
     target->synchronize();
-    dfly_inputs->width = n_draft + 1;
+    dfly_inputs->n_draft = n_draft;
     llama_batch_ext batch(this);
     std::vector<llama_dfly_request *> active;
     auto run = [&]() {

@@ -20,7 +20,7 @@ ENGRAM_SEED_STRIDE = 10007
 class HYV4FlashModel(HYV4Model):
     """hy_v4 with sparse and sliding-window MLA layers, sandwich norms, latent routed experts, Engram and a k-pool indexer.
 
-    The MTP draft block is exported as one extra sparse layer. The vision tower and the dfly draft layers are not converted.
+    The MTP draft block is exported as one extra sparse layer. The vision tower goes to an mmproj, the dfly draft layers to a separate file (--dfly, HYV4FlashDFlyModel).
     """
 
     model_arch = gguf.MODEL_ARCH.HY_V4_FLASH
@@ -585,6 +585,102 @@ class HYV4FlashModel(HYV4Model):
             yield from ModelBase.modify_tensors(self, v_b, tn(gguf.MODEL_TENSOR.ATTN_V_B, bid), bid)
             return
 
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+class HYV4FlashDFlyModel(HYV4Model):
+    """DFly2 (Hy4 flash) or DFly2.1 (Hy4.1 flash) draft of the checkpoint (model.dfly_layers.*), export with --dfly.
+
+    The token embeddings, the output head and the past keys are the target's, shared at runtime.
+    """
+
+    model_arch = gguf.MODEL_ARCH.HY_V4_NEXT_DFLY
+
+    PREFIX = "model.dfly_layers."
+
+    # checkpoint tensors without a .weight suffix
+    BARE_TENSORS = (".gate", ".gate1", ".gate2", ".slot_scale", ".learnable_sink_param")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.block_count = self.hparams["dfly_num_hidden_layers"]
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
+
+    @classmethod
+    def filter_tensors(cls, item):
+        return item if item[0].startswith(cls.PREFIX) else None
+
+    def set_vocab(self):
+        super().set_vocab()
+        self.gguf_writer.add_mask_token_id(self.hparams["dfly_mask_token_id"])
+
+    def set_gguf_parameters(self):
+        hparams = self.hparams
+        w = self.gguf_writer
+        K = gguf.Keys.LLM
+
+        logit_correction = bool(hparams.get("dfly_enable_logit_correction"))
+        fusion = hparams["dfly_mtp_fusion"]
+        if fusion != ("fuse012" if logit_correction else "slot0"):
+            raise NotImplementedError(f"HY_V4_FLASH DFly: unsupported fusion {fusion!r}")
+        if bool(hparams.get("dfly_sample_from_anchor")) != logit_correction:
+            raise NotImplementedError("HY_V4_FLASH DFly: dfly_sample_from_anchor is only supported together with the logit correction")
+        if logit_correction and hparams["dfly_logit_correction_num_slots"] != hparams["dfly_block_size"] - 1:
+            raise NotImplementedError("HY_V4_FLASH DFly: expected one logit correction slot per proposal")
+        for key in ("dfly_context_local_window", "dfly_enable_ihc", "dfly_has_own_lm_head"):
+            if hparams.get(key):
+                raise NotImplementedError(f"HY_V4_FLASH DFly: {key} is not supported")
+
+        rope = next(hparams["rope_parameters"][t] for t in HYV4FlashModel.SPARSE_TYPES if t in hparams["rope_parameters"])
+        n_embd_head_k = hparams["kv_lora_rank"] + hparams["qk_rope_head_dim"]
+
+        w.add_uint32(K.DFLY_SCHEMA_VERSION.format(arch=w.arch), 2 if logit_correction else 1)
+        w.add_block_size(hparams["dfly_block_size"])
+        w.add_causal_attention(True)
+        w.add_block_count(self.block_count)
+        w.add_context_length(hparams["max_position_embeddings"])
+        w.add_embedding_length(hparams["hidden_size"])
+        w.add_feed_forward_length(self._tensor_shape("0.mlp.up_proj.weight")[0])
+        w.add_head_count(hparams["num_attention_heads"])
+        w.add_head_count_kv(1)
+        w.add_q_lora_rank(hparams["q_lora_rank"])
+        w.add_kv_lora_rank(hparams["kv_lora_rank"])
+        w.add_key_length(n_embd_head_k)
+        w.add_value_length(hparams["kv_lora_rank"])
+        w.add_key_length_mla(hparams["qk_head_dim"])
+        w.add_value_length_mla(hparams["v_head_dim"])
+        w.add_rope_dimension_count(hparams["qk_rope_head_dim"])
+        w.add_rope_freq_base(float(rope["rope_theta"]))
+        w.add_layer_norm_rms_eps(hparams["rms_norm_eps"])
+        w.add_array(K.DFLY_TARGET_KV_LAYERS.format(arch=w.arch), hparams["dfly_target_kv_layers"])
+        w.add_array(K.DFLY_TARGET_INDEX_LAYERS.format(arch=w.arch), hparams["dfly_target_index_layer"])
+        w.add_uint32(K.DFLY_TARGET_INDEX_TOP_K.format(arch=w.arch), hparams["dfly_target_index_topk"])
+        w.add_bool(K.DFLY_HAS_CONFIDENCE_HEAD.format(arch=w.arch), True)
+        w.add_string(K.DFLY_MTP_FUSION.format(arch=w.arch), fusion)
+        w.add_string(K.DFLY_ROPE_LAYOUT.format(arch=w.arch), "norm_adjacent")
+        w.add_array(K.DFLY_SOURCE_MROPE_SECTIONS.format(arch=w.arch), rope["mrope_section"])
+        if logit_correction:
+            w.add_uint32(K.DFLY_LOGIT_CORRECTION_RANK.format(arch=w.arch), hparams["dfly_logit_correction_rank"])
+        else:
+            w.add_uint32(K.DFLY_HIDDEN_CORRECTION_LENGTH.format(arch=w.arch), hparams["hidden_size"])
+        w.add_file_type(self.ftype)
+
+    def _tensor_shape(self, name: str) -> tuple[int, ...]:
+        return tuple(self.model_tensors[self.PREFIX + name]().shape)
+
+    def prepare_tensors(self):
+        self.hparams["num_key_value_heads"] = self.hparams["num_attention_heads"]
+        # straight to the grandparent: the draft owns no indexer
+        super(HYV4Model, self).prepare_tensors()
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int):
+        if new_name.startswith(("dfly_fusion_gate", "dfly_correction_scale", "dfly_confidence")):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: torch.Tensor, name: str, bid: int | None) -> Iterable[tuple[str, torch.Tensor]]:
+        if name.endswith(self.BARE_TENSORS):
+            name += ".weight"
         yield from super().modify_tensors(data_torch, name, bid)
 
 
