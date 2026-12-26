@@ -90,14 +90,14 @@ void llama_kv_cache_dsa::seq_keep(llama_seq_id seq_id) {
     kv_lid->seq_keep(seq_id);
 }
 
-void llama_kv_cache_dsa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
-    kv_mla->seq_add(seq_id, p0, p1, shift);
-    kv_lid->seq_add(seq_id, p0, p1, shift);
+bool llama_kv_cache_dsa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    return kv_mla->seq_add(seq_id, p0, p1, shift) &&
+           kv_lid->seq_add(seq_id, p0, p1, shift);
 }
 
-void llama_kv_cache_dsa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
-    kv_mla->seq_div(seq_id, p0, p1, d);
-    kv_lid->seq_div(seq_id, p0, p1, d);
+bool llama_kv_cache_dsa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    return kv_mla->seq_div(seq_id, p0, p1, d) &&
+           kv_lid->seq_div(seq_id, p0, p1, d);
 }
 
 llama_pos llama_kv_cache_dsa::seq_pos_min(llama_seq_id seq_id) const {

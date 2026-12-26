@@ -827,7 +827,8 @@ extern "C" {
     // Adds relative position "delta" to all tokens that belong to the specified sequence and have positions in [p0, p1)
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
-    LLAMA_API void llama_memory_seq_add(
+    // Returns false if shared KV cells could not be split due to insufficient free cells
+    LLAMA_API bool llama_memory_seq_add(
             llama_memory_t mem,
               llama_seq_id seq_id,
                  llama_pos p0,
@@ -837,7 +838,8 @@ extern "C" {
     // Integer division of the positions by factor of `d > 1`
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
-    LLAMA_API void llama_memory_seq_div(
+    // Returns false if shared KV cells could not be split due to insufficient free cells
+    LLAMA_API bool llama_memory_seq_div(
             llama_memory_t mem,
               llama_seq_id seq_id,
                  llama_pos p0,
