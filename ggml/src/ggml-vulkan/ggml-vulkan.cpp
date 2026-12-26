@@ -5122,7 +5122,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 gdn_data = gated_delta_net_f32_shmem_data;
             }
 
-            const uint32_t cols_per_wg = gdn_subgroup_size / lanes_per_column;
+            // Xe2: one column per subgroup needs more threads than the GPU has, and each thread loads all of q and k.
+            // Alchemist prefill is slower with more columns or packed rows.
+            const bool gdn_xe2 = device->architecture == INTEL_XE2 && S_V == 128u && lanes_per_column == 16u;
+            const uint32_t cols_per_lane = gdn_xe2 ? 4u : 1u;
+            const bool packed_rows = gdn_packed_rows || gdn_xe2;
+            // A vec3 reduction is slower than two scalar reductions on Intel.
+            const bool single_reduction = device->vendor_id != VK_VENDOR_ID_INTEL;
+
+            const uint32_t cols_per_wg = gdn_subgroup_size / lanes_per_column * cols_per_lane;
+            GGML_ASSERT((S_V % cols_per_wg) == 0);
             const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg};
 
             for (uint32_t kda = 0; kda < 2; kda++) {
@@ -5130,7 +5139,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
                         name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
-                        wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                        wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(packed_rows), rep, cols_per_lane, uint32_t(single_reduction)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                 }
             }
         }

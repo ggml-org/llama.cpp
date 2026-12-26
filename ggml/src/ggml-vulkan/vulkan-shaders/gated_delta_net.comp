@@ -10,15 +10,18 @@
 #endif
 
 // Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_V % LANES_PER_COLUMN == 0,
-// so no bounds checking is needed.
+// so no bounds checking is needed. COLS_PER_LANE <= LANES_PER_COLUMN.
 layout(constant_id = 0) const uint S_V = 128;
 layout(constant_id = 1) const uint KDA = 0;
 layout(constant_id = 2) const uint SUBGROUP_SIZE = 32;
 layout(constant_id = 3) const uint LANES_PER_COLUMN = 32;
 layout(constant_id = 4) const bool PACKED_ROWS = false;
 layout(constant_id = 5) const uint REPLAY = 0;
+// Columns that each group of LANES_PER_COLUMN lanes processes. They share the q and k loads.
+layout(constant_id = 6) const uint COLS_PER_LANE = 1;
+layout(constant_id = 7) const bool SINGLE_REDUCTION = true;
 
-const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN;
+const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN * COLS_PER_LANE;
 const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;
 
 uint row_index(uint r, uint lane) {
@@ -144,7 +147,7 @@ void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+    const uint col0 = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN) * COLS_PER_LANE;
 
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
@@ -156,9 +159,11 @@ void main() {
     const uint state_out_base      = (seq_id * H + head_id) * state_size;
     const uint state_size_per_snap = state_size * H * n_seqs;
 
-    FLOAT_TYPE s_shard[ROWS_PER_LANE];
-    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-        s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_V + row_index(r, lane)]);
+    FLOAT_TYPE s_shard[COLS_PER_LANE][ROWS_PER_LANE];
+    [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            s_shard[c][r] = FLOAT_TYPE(data_state[state_in_base + (col0 + c) * S_V + row_index(r, lane)]);
+        }
     }
 
     if (REPLAY != 0) {
@@ -187,25 +192,29 @@ void main() {
                 }
             }
 
-            const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col]);
-
             // same update as below, without the attention output
-            FLOAT_TYPE kv_shard = 0.0;
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
-            }
-            FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+            [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
+                const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col0 + c]);
 
-            FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+                FLOAT_TYPE kv_shard = 0.0;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    kv_shard += g_exp[r] * s_shard[c][r] * k_reg[r];
+                }
+                FLOAT_TYPE kv_col = reduce_partial(kv_shard);
 
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+                FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    s_shard[c][r] = g_exp[r] * s_shard[c][r] + k_reg[r] * delta_col;
+                }
             }
         }
 
         if (keep != 0) {
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_dst[s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane)] = s_shard[c][r];
+                }
             }
         }
     }
@@ -244,26 +253,50 @@ void main() {
             }
         }
 
-        const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
+        FLOAT_TYPE attn_out = 0.0;
+        [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
+            const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col0 + c]);
 
-        // The new state is g*s + k*delta, so the attention output sum(q * new state) is
-        // sum(g*s*q) + delta * sum(k*q). This way one reduction computes all sums of a token.
-        vec3 sums = vec3(0.0);
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[r] *= g_exp[r];
-            sums += vec3(s_shard[r] * k_reg[r], s_shard[r] * q_reg[r], k_reg[r] * q_reg[r]);
+            FLOAT_TYPE attn_col;
+            if (SINGLE_REDUCTION) {
+                // The new state is g*s + k*delta, so the attention output sum(q * new state) is
+                // sum(g*s*q) + delta * sum(k*q). This way one reduction computes all sums of a token.
+                vec3 sums = vec3(0.0);
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    s_shard[c][r] *= g_exp[r];
+                    sums += vec3(s_shard[c][r] * k_reg[r], s_shard[c][r] * q_reg[r], k_reg[r] * q_reg[r]);
+                }
+                sums = reduce_partial(sums);
+
+                const FLOAT_TYPE delta_col = (v_val - sums.x) * beta_val;
+                attn_col = sums.y + delta_col * sums.z;
+
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    s_shard[c][r] += k_reg[r] * delta_col;
+                }
+            } else {
+                FLOAT_TYPE kv_shard = 0.0;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    kv_shard += g_exp[r] * s_shard[c][r] * k_reg[r];
+                }
+                const FLOAT_TYPE delta_col = (v_val - reduce_partial(kv_shard)) * beta_val;
+
+                FLOAT_TYPE attn_partial = 0.0;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    s_shard[c][r] = g_exp[r] * s_shard[c][r] + k_reg[r] * delta_col;
+                    attn_partial += s_shard[c][r] * q_reg[r];
+                }
+                attn_col = reduce_partial(attn_partial);
+            }
+
+            // lane c writes column c
+            if (lane == c) {
+                attn_out = attn_col;
+            }
         }
-        sums = reduce_partial(sums);
 
-        const FLOAT_TYPE delta_col = (v_val - sums.x) * beta_val;
-        const FLOAT_TYPE attn_col = sums.y + delta_col * sums.z;
-
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[r] += k_reg[r] * delta_col;
-        }
-
-        if (lane == 0) {
-            data_dst[attn_off + col] = attn_col * scale;
+        if (lane < COLS_PER_LANE) {
+            data_dst[attn_off + col0 + lane] = attn_out * scale;
         }
 
         attn_off += S_V * H;
@@ -272,8 +305,10 @@ void main() {
             const int target_slot = int(n_tokens) - 1 - int(t);
             if (target_slot >= 0 && target_slot < int(K)) {
                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
-                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                    data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
+                    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                        data_dst[slot_base + (col0 + c) * S_V + row_index(r, lane)] = s_shard[c][r];
+                    }
                 }
             }
         }
@@ -281,8 +316,10 @@ void main() {
 
     // replay with keep: the state output is the state after the replay
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+        [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_dst[s_off + state_out_base + (col0 + c) * S_V + row_index(r, lane)] = s_shard[c][r];
+            }
         }
     }
 }
