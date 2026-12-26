@@ -90,9 +90,9 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(320, 256, 64, 256, 1,  32, 128, 128, 128, 1, false);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512,  8, 128, 2,  64, 128, 128, 128, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 16, 256, 1,  64, 128, 128, 128, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 32, 256, 1,  32, 128, 128, 128, 1, false);
-    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 64, 256, 1,  32, 128, 128, 128, 1, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 16, 256, 1,  64, 128, 128, 128, 2, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 32, 256, 1,  32, 128, 128, 128, 2, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(512, 512, 64, 256, 1,  32, 128, 128, 128, 2, false);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512,  8,  64, 4,  32, 288, 256, 128, 1, false);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(576, 512, 16,  64, 4,  32, 288, 256, 128, 1, false);
@@ -401,15 +401,26 @@ static constexpr __device__ bool ggml_cuda_fattn_mma_get_swizzled(const int DKQ,
 // ------------------------------------------------------------------------------------------------------------------
 
 static __host__ int ggml_cuda_fattn_mma_get_nstages(const int DKQ, const int DV, const int ncols1, const int ncols2, const int cc) {
-    return cp_async_available(cc) && ncols2 >= 2 ? ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2, cc) : 0;
+    if (!cp_async_available(cc) || ncols2 < 2) {
+        return 0;
+    }
+    const int nstages_target = ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2, cc);
+    // 2-stage DKQ=512 with ncols1=32 needs 101,888 B, exceeding the 99 KiB opt-in limit on sm_86/89/120.
+    if (DKQ == 512 && DV == 512 && ncols1 > 16 && nstages_target > 1) {
+        return 1;
+    }
+    return nstages_target;
 }
 
 static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
         const int DKQ, const int DV, const int ncols1, const int ncols2, const bool use_sparse) {
 #ifdef CP_ASYNC_AVAILABLE
     const int nstages_target = ncols2 >= 2 ? ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2) : 0;
-    // sparse gather is not implemented for multi-stage loading
-    return use_sparse && nstages_target > 1 ? 1 : nstages_target;
+    // sparse gather is not implemented for multi-stage loading; ncols1=32 at DKQ=512 exceeds 99 KiB shared memory
+    if ((use_sparse || (DKQ == 512 && DV == 512 && ncols1 > 16)) && nstages_target > 1) {
+        return 1;
+    }
+    return nstages_target;
 #else
     GGML_UNUSED_VARS(DKQ, DV, ncols1, ncols2, use_sparse);
     return 0;
@@ -622,15 +633,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     T_C_KQ KQ_C[nbatch_fa/(np*T_C_KQ::J)];
 #endif // defined(TURING_MMA_AVAILABLE)
 
+    constexpr int n_chunks_K = (DKQp/2 + nbatch_K2 - 1) / nbatch_K2;
+    constexpr int n_chunks_V = DVp / (2*nbatch_V2);
+    static_assert(DVp % (2*nbatch_V2) == 0, "bad loop size");
+
     if constexpr (nstages > 1) {
         static_assert(!oob_check, "OOB check incompatible with multi-stage pipeline");
         static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
-        static_assert(nbatch_K2 == DKQp/2, "batching not implemented for multi stage loading");
-        constexpr bool use_cp_async = true;
-        cp_async_wait_all();
-        __syncthreads();
-        flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-            (V_h2, tile_V, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+        static_assert((n_chunks_K == 1 && n_chunks_V == 1) ||
+            (DKQp == DKQ && DVp == DV && (DKQ/2) % nbatch_K2 == 0 && (DV/2) % nbatch_V2 == 0 &&
+             stride_tile_K == stride_tile_V && (n_chunks_K + n_chunks_V) % 2 == 0),
+            "chunked multi-stage pipeline requires even-parity equal-stride unpadded K/V tiles");
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
@@ -642,11 +655,26 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
     // For MLA K and V have the same data.
     // Therefore, iterate over K in reverse and later re-use the data if possible.
+    // Multi-stage loading iterates K forward to match the chunk-0 preload.
 #pragma unroll
-    for (int k0_start = (DKQp/2-1) - (DKQp/2-1) % nbatch_K2; k0_start >= 0; k0_start -= nbatch_K2) {
-        const int k0_stop = k0_start + nbatch_K2 < DKQp/2 ? k0_start + nbatch_K2 : DKQp/2;
+    for (int kc = 0; kc < n_chunks_K; ++kc) {
+        const int k0_start = (nstages > 1 ? kc : (n_chunks_K - 1 - kc)) * nbatch_K2;
+        const int k0_stop  = k0_start + nbatch_K2 < DKQp/2 ? k0_start + nbatch_K2 : DKQp/2;
+        half2 * const tile_K_cur = (nstages > 1 && kc % 2 == 1) ? tile_V : tile_K;
 
-        if constexpr (nstages <= 1) {
+        if constexpr (nstages > 1) {
+            constexpr bool use_cp_async = true;
+            half2 * const tile_K_next = kc % 2 == 0 ? tile_V : tile_K;
+            cp_async_wait_all();
+            __syncthreads();
+            if (kc + 1 < n_chunks_K) {
+                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+                    (K_h2 + k0_start + nbatch_K2, tile_K_next, nbatch_K2, stride_K, k_VKQ_0, k_VKQ_sup, indices);
+            } else {
+                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+                    (V_h2, tile_K_next, nbatch_V2 < DV/2 ? nbatch_V2 : DV/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+            }
+        } else {
             const int k0_diff = (k0_stop < DKQ/2 ? k0_stop : DKQ/2) - k0_start; // Only load the real head size from global memory.
             constexpr bool use_cp_async = nstages == 1;
             flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
@@ -665,7 +693,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #pragma unroll
                 for (int k_KQ_0 = k0_start; k_KQ_0 < k0_stop; k_KQ_0 += T_A_KQ::J) {
                     T_A_KQ K_A;
-                    load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
+                    load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K_cur, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
                     if constexpr (cols_per_warp == 8) {
                         mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[k_KQ_0/T_A_KQ::J]);
                     } else {
@@ -691,7 +719,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     const int i_KQ_0 = i_KQ_00 + (threadIdx.y % np)*T_A_KQ::I;
 
                     T_A_KQ K_A;
-                    load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
+                    load_ldmatrix_swizzled<stride_tile_K>(K_A, tile_K_cur, i_KQ_0*stride_tile_K + k_KQ_0-k0_start);
 
                     if constexpr (cols_per_warp == 8) {
                         mma(KQ_C[i_KQ_00/(np*T_A_KQ::I)], K_A, Q_B[0]);
@@ -989,34 +1017,36 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
-    if constexpr (nstages > 1) {
-        static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
-        static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
-        // Preload K tile for next iteration:
-        constexpr bool use_cp_async = true;
-        cp_async_wait_all();
-        __syncthreads();
-        if (!last_iter) {
-            if (ncols2 > 1 || mask_h) {
-                flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                    (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
-            }
-            if constexpr (bias_indexed) {
-                flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0_next*nbatch_fa, jt*ncols1, ne01);
-            }
-            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-                (K_h2, tile_K, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
-        }
-    }
-
-
     // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
 #pragma unroll
-    for (int i0_start = 0; i0_start < DVp; i0_start += 2*nbatch_V2) {
-        static_assert(DVp % (2*nbatch_V2) == 0, "bad loop size");
-        const int i0_stop = i0_start + 2*nbatch_V2;
+    for (int vc = 0; vc < n_chunks_V; ++vc) {
+        const int i0_start = vc * 2*nbatch_V2;
+        const int i0_stop  = i0_start + 2*nbatch_V2;
+        half2 * const tile_V_cur = (nstages > 1 && (n_chunks_K + vc) % 2 == 0) ? tile_K : tile_V;
 
-        if constexpr (nstages <= 1) {
+        if constexpr (nstages > 1) {
+            static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
+            static_assert(!V_is_K_view, "K data reuse not implemented multi-stage loading");
+            constexpr bool use_cp_async = true;
+            half2 * const tile_V_next = (n_chunks_K + vc) % 2 == 0 ? tile_V : tile_K;
+            cp_async_wait_all();
+            __syncthreads();
+            if (vc + 1 < n_chunks_V) {
+                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+                    (V_h2 + i0_stop/2, tile_V_next, nbatch_V2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+            } else if (!last_iter) {
+                // Preload mask and K tile for next iteration:
+                if (ncols2 > 1 || mask_h) {
+                    flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
+                        (mask_h, tile_mask, stride_mask, kb0_next*nbatch_fa, k_VKQ_sup, jt*ncols1, ne01, nullptr);
+                }
+                if constexpr (bias_indexed) {
+                    flash_attn_ext_f16_load_bias_bins<ncols1, nwarps, nbatch_fa>(bias, tile_mask, kb0_next*nbatch_fa, jt*ncols1, ne01);
+                }
+                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+                    (K_h2, tile_V_next, nbatch_K2 < DKQ/2 ? nbatch_K2 : DKQ/2, stride_K, kb0_next*nbatch_fa, k_VKQ_sup, indices);
+            }
+        } else {
             // An explicit DVp == DV short-circuit is needed here because the compiler may decide not to unroll the loop if the body is too large:
             const int i0_diff = ((DVp == DV || i0_stop < DV) ? i0_stop : DV) - i0_start; // Only load the real head size from global memory.
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
@@ -1040,7 +1070,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 const int k0 = k00 + (threadIdx.y % np)*T_A_VKQ::J;
 
                 T_A_VKQ A; // Transposed in SRAM but not in registers, gets transposed on load.
-                load_ldmatrix_trans_swizzled<stride_tile_V>(A, tile_V, tile_V_offset_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
+                load_ldmatrix_trans_swizzled<stride_tile_V>(A, tile_V_cur, tile_V_offset_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
                 if constexpr (T_B_KQ::I == 8) {
                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
                 } else {
@@ -1066,7 +1096,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 const int k0 = k00 + (threadIdx.y % np)*T_A_VKQ::I;
 
                 T_A_VKQ A; // Transposed in both SRAM and registers, load normally.
-                load_ldmatrix_swizzled<stride_tile_V>(A, tile_V, tile_V_offset_i + k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
+                load_ldmatrix_swizzled<stride_tile_V>(A, tile_V_cur, tile_V_offset_i + k0*stride_tile_V + (i_VKQ_0 - i0_start)/2);
                 mma(VKQ_C[i_VKQ_0/i0_stride], B[k00/(np*T_A_VKQ::I)], A);
             }
         }
@@ -1424,7 +1454,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // Preload mask and K data for first iteration when using cp_async with multiple stages:
     if constexpr (nstages > 1) {
         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
-        static_assert(nbatch_K2 == DKQp/2, "batching not implemented for multi-stage pipeline");
+        static_assert(nbatch_K2 == DKQp/2 || (DKQp == DKQ && DVp == DV && (DKQ/2) % nbatch_K2 == 0 && (DV/2) % nbatch_V2 == 0),
+            "unaligned batching not implemented for multi-stage pipeline");
         constexpr bool use_cp_async = true;
         constexpr bool oob_check    = false;
         constexpr int  k_VKQ_sup    = nbatch_fa;
