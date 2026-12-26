@@ -11,7 +11,7 @@
 #include "mtmd-helper.h"
 #include "mtmd-timestamps.h"
 
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
 #include <nlohmann/json.hpp>
 #endif
 
@@ -97,7 +97,7 @@ struct mtmd_cli_context {
     std::string video_ffmpeg_bin_dir;
     std::string generated_text_clean;
 
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
     struct pending_timestamp_input {
         std::vector<float> logits;
         int32_t n_rows = 0;
@@ -182,7 +182,7 @@ struct mtmd_cli_context {
         mparams.n_threads        = params.cpuparams.n_threads;
         mparams.flash_attn_type  = params.flash_attn_type;
         mparams.warmup           = params.warmup;
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
         mparams.enable_word_timestamps = std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr;
 #endif
         mparams.image_min_tokens = params.image_min_tokens;
@@ -283,7 +283,7 @@ static int generate_response(mtmd_cli_context & ctx, int n_predict) {
     return 0;
 }
 
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
 static std::string word_timestamp_language(const mtmd_cli_context & ctx) {
     static const char * languages[] = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"};
     for (const auto & msg : ctx.chat_history) {
@@ -622,7 +622,7 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg, const std
                 return 1;
             }
             ctx.n_past = new_n_past;
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
             if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr) {
                 const auto * output = mtmd_batch_get_output_ctc(mbatch.get(), chunk);
                 if (output == nullptr || output->n_rows <= 0 || output->n_cols <= 1 || output->n_frames_input <= 0) {
@@ -653,7 +653,7 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg, const std
         }
     }
 
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
     if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr && media_idx.size() > 1) {
         LOG_ERR("The timestamp spike requires one single-chunk audio input\n");
         return 1;
@@ -708,9 +708,9 @@ int main(int argc, char ** argv) {
 
     mtmd_helper_log_set(common_log_default_callback, nullptr);
 
-#ifndef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifndef MTMD_WORD_TIMESTAMPS
     if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr) {
-        fprintf(stderr, "MTMD_WORD_TIMESTAMPS requires a build with -DMTMD_SPIKE_WORD_TIMESTAMPS=ON\n");
+        fprintf(stderr, "MTMD_WORD_TIMESTAMPS requires a build with -DMTMD_WORD_TIMESTAMPS=ON\n");
         return 1;
     }
 #endif
@@ -805,14 +805,14 @@ int main(int argc, char ** argv) {
         if (!g_is_interrupted && generate_response(ctx, n_predict)) {
             return 1;
         }
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
         if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr && emit_word_timestamps(ctx)) {
             return 1;
         }
 #endif
 
     } else {
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
         if (std::getenv("MTMD_WORD_TIMESTAMPS") != nullptr) {
             LOG_ERR("The timestamp spike requires single-turn mode: pass one --audio file and -p\n");
             return 1;

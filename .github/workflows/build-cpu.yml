@@ -105,7 +105,7 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DLLAMA_FATAL_WARNINGS=ON \
             -DGGML_RPC=ON \
-            -DMTMD_SPIKE_WORD_TIMESTAMPS=${{ matrix.timestamps }}
+            -DMTMD_WORD_TIMESTAMPS=${{ matrix.timestamps }}
           time cmake --build build --config Release -j $(nproc)
 
       - name: ccache-buckets-save
@@ -137,7 +137,7 @@ jobs:
               printf 'timestamp request unexpectedly succeeded in an OFF build\n'
               exit 1
             fi
-            grep -F -- '-DMTMD_SPIKE_WORD_TIMESTAMPS=ON' <<< "$output"
+            grep -F -- '-DMTMD_WORD_TIMESTAMPS=ON' <<< "$output"
           fi
 
       - name: Test llama2c conversion

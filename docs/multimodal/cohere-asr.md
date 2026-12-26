@@ -5,7 +5,7 @@ Experimental Cohere Transcribe 2.0 timestamps use the layer-8 CTC head. Timestam
 This feature is disabled by default. Install the ICU development headers and library using your package manager (for example, `libicu-dev` on Debian/Ubuntu or `icu4c` on Homebrew), then configure the timestamp build:
 
 ```sh
-cmake -B build -DMTMD_SPIKE_WORD_TIMESTAMPS=ON
+cmake -B build -DMTMD_WORD_TIMESTAMPS=ON
 cmake --build build --target llama-mtmd-cli
 ```
 
