@@ -975,43 +975,55 @@ struct llm_tokenizer_bpe_session {
     }
 
     virtual void tokenize(const std::string & text, std::vector<llama_token> & output) {
-        auto tok_pre = vocab.get_pre_type();
+        if (text.empty()) {
+            return;
+        }
 
-        std::vector<std::string> word_collection;
+        tokenize(unicode_cpts_from_utf8(text), output);
+    }
+
+    std::vector<std::string> split_words(std::vector<uint32_t> cpts) const {
+        const auto tok_pre = vocab.get_pre_type();
         if (tok_pre == LLAMA_VOCAB_PRE_TYPE_NEMOTRON_3_5_EMBD) {
-            static const std::string zwnj = "\xe2\x80\x8c";
-            std::string normalized_text = text;
-            replace_all(normalized_text, "[" + zwnj, "[");
-            replace_all(normalized_text, "<" + zwnj, "<");
-            word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+            // Remove the zero-width non-joiner after '[' or '<'.
+            size_t n = 0;
+            for (size_t i = 0; i < cpts.size(); ++i) {
+                if (cpts[i] == 0x200C && i > 0 && (cpts[i - 1] == '[' || cpts[i - 1] == '<')) {
+                    continue;
+                }
+                cpts[n++] = cpts[i];
+            }
+            cpts.resize(n);
         } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
-            std::string normalized_text;
+            std::vector<uint32_t> normalized;
+            normalized.reserve(cpts.size());
             bool space = false;
-            for (uint32_t cpt : unicode_cpts_from_utf8(text)) {
+            for (uint32_t cpt : cpts) {
                 if (unicode_cpt_flags_from_cpt(cpt).is_whitespace) {
                     if (!space) {
-                        normalized_text += ' ';
+                        normalized.push_back(' ');
                     }
                     space = true;
                 } else {
                     // Unicode full lowercase expands LATIN CAPITAL LETTER I WITH DOT ABOVE.
-                    normalized_text += cpt == 0x0130 ? "i\xcc\x87" : unicode_cpt_to_utf8(unicode_tolower(cpt));
+                    if (cpt == 0x0130) {
+                        normalized.push_back('i');
+                        normalized.push_back(0x0307);
+                    } else {
+                        normalized.push_back(unicode_tolower(cpt));
+                    }
                     space = false;
                 }
             }
-            word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
-        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
-            // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
-            // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
-            std::string normalized_text;
-            for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
-                normalized_text += unicode_cpt_to_utf8(cpt);
-            }
-            word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
-        } else {
-            word_collection = llama_vocab_regex_split(text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+            cpts = std::move(normalized);
         }
 
+        return llama_vocab_regex_split(cpts, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+    }
+
+    void tokenize(std::vector<uint32_t> cpts, std::vector<llama_token> & output) {
+        const auto tok_pre = vocab.get_pre_type();
+        auto word_collection = split_words(std::move(cpts));
         int final_prev_index = -1;
 
         symbols_final.clear();
@@ -1193,9 +1205,9 @@ struct llm_tokenizer_wpm : llm_tokenizer {
 struct llm_tokenizer_wpm_session {
     llm_tokenizer_wpm_session(const llama_vocab & vocab) : vocab(vocab) {}
 
-    void tokenize(const std::string & text, std::vector<llama_token> & output) {
+    void tokenize(std::vector<uint32_t> cpts, std::vector<llama_token> & output) {
         // normalize and split by whitespace
-        std::vector<std::string> words = preprocess(text, vocab.get_normalizer_opts());
+        std::vector<std::string> words = preprocess(std::move(cpts), vocab.get_normalizer_opts());
         // bos token prepended already
 
         // find the longest tokens that form the words
@@ -1240,8 +1252,7 @@ struct llm_tokenizer_wpm_session {
     }
 
     // TODO: reduce string copies by using cpts_offs array
-    static std::vector<std::string> preprocess(const std::string & text, const llama_vocab::normalizer_options & normalizer_opts)  {
-        std::vector<uint32_t> cpts = unicode_cpts_from_utf8(text);
+    static std::vector<std::string> preprocess(std::vector<uint32_t> cpts, const llama_vocab::normalizer_options & normalizer_opts)  {
         if (normalizer_opts.strip_accents) {
             cpts = unicode_cpts_normalize_nfd(cpts);
         }
@@ -1403,20 +1414,7 @@ struct llm_tokenizer_ugm_session {
 
         // normalize the input first
         std::string normalized;
-        if (vocab.get_normalizer_opts().nfc) {
-            try {
-                std::string canonical;
-                for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
-                    canonical += unicode_cpt_to_utf8(cpt);
-                }
-                normalize(canonical, &normalized);
-            } catch (const std::invalid_argument &) {
-                // Use the existing UGM normalization path for malformed input.
-                normalize(text, &normalized);
-            }
-        } else {
-            normalize(text, &normalized);
-        }
+        normalize(text, &normalized);
         size_t input_len = normalized.size();
         if (input_len == 0) {
             return;
@@ -1942,8 +1940,7 @@ struct llm_tokenizer_plamo2 : llm_tokenizer {
         }
     }
 
-    std::vector<llama_token> encode(const std::string & text) const {
-        std::vector<uint32_t> unicode_data = unicode_cpts_from_utf8(text);
+    std::vector<llama_token> encode(std::vector<uint32_t> unicode_data) const {
         // The PLaMo-3 tokenizer keeps a leading U+FEFF in the input.
         if (!pre_segment_) {
             if (!unicode_data.empty() && unicode_data[0] == 0xFEFF) {
@@ -2150,8 +2147,8 @@ private:
 struct llm_tokenizer_plamo2_session {
     llm_tokenizer_plamo2_session(const llm_tokenizer_plamo2 & tokenizer) : tokenizer(tokenizer) {}
 
-    void tokenize(const std::string & text, std::vector<llama_token> & output) {
-        std::vector<llama_token> tokens = tokenizer.encode(text);
+    void tokenize(std::vector<uint32_t> cpts, std::vector<llama_token> & output) {
+        std::vector<llama_token> tokens = tokenizer.encode(std::move(cpts));
         output.insert(output.end(), tokens.begin(), tokens.end());
     }
 
@@ -2533,6 +2530,9 @@ struct llama_vocab::impl {
 
     void tokenizer_st_partition(std::forward_list<fragment_buffer_variant> & buffer, bool parse_special) const;
 
+    std::vector<uint32_t> tokenizer_cpts(const fragment_buffer_variant & fragment) const;
+    std::string tokenizer_normalize(const fragment_buffer_variant & fragment) const;
+
     std::string token_to_piece_for_cache(
                   llama_token   token,
                          bool   special) const;
@@ -2904,6 +2904,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 clean_spaces = false;
             } else if (tokenizer_pre == "raon") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_RAON;
+                normalizer_opts.nfc = true;
                 clean_spaces = false;
             } else if (tokenizer_pre == "bilge") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_BILGE;
@@ -4125,6 +4126,22 @@ std::string llama_vocab::impl::token_to_piece_for_cache(llama_token token, bool 
     return piece;
 }
 
+std::vector<uint32_t> llama_vocab::impl::tokenizer_cpts(const fragment_buffer_variant & fragment) const {
+    auto cpts = unicode_cpts_from_utf8(fragment.raw_text.data() + fragment.offset, fragment.length);
+    if (normalizer_opts.nfc) {
+        cpts = unicode_cpts_normalize_nfc(cpts);
+    }
+    return cpts;
+}
+
+std::string llama_vocab::impl::tokenizer_normalize(const fragment_buffer_variant & fragment) const {
+    if (!normalizer_opts.nfc) {
+        return fragment.raw_text.substr(fragment.offset, fragment.length);
+    }
+
+    return unicode_cpts_to_utf8(tokenizer_cpts(fragment));
+}
+
 static void llama_escape_whitespace(std::string & text) {
     replace_all(text, " ", escaped_space);
 }
@@ -4186,7 +4203,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
-                        std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
+                        std::string text = tokenizer_normalize(fragment);
                         llama_escape_whitespace(text);
 
                         if (prepend_space && (!prepend_first || text.rfind(escaped_space, 0) != 0)) {
@@ -4223,6 +4240,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 // here just cast it to bpe tokenizer object
                 const llm_tokenizer_bpe * tok_bpe = static_cast<const llm_tokenizer_bpe *>(tokenizer.get());
 
+                bool split_cpts = false;
                 std::unique_ptr<llm_tokenizer_bpe_session> session;
                 if (vocab.get_tokenizer_model() == "hybriddna") {
                     session = std::make_unique<llm_tokenizer_hybriddna_session>(vocab, *tok_bpe);
@@ -4230,6 +4248,8 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                     session = std::make_unique<llm_tokenizer_whitespace_session>(vocab, *tok_bpe);
                 } else {
                     session = std::make_unique<llm_tokenizer_bpe_session>(vocab, *tok_bpe);
+                    // Skip the UTF-8 round trip if no text preprocessing is needed.
+                    split_cpts = normalizer_opts.nfc && !escape_whitespaces && metaspace_prepend_scheme != LLAMA_METASPACE_PREPEND_SCHEME_FIRST;
                 }
 
                 if (add_special) {
@@ -4237,7 +4257,17 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 }
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
-                        std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
+                        if (split_cpts) {
+                            auto cpts = tokenizer_cpts(fragment);
+#ifdef PRETOKENIZERDEBUG
+                            const std::string text = unicode_cpts_to_utf8(cpts);
+                            LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
+#endif
+                            session->tokenize(std::move(cpts), output);
+                            continue;
+                        }
+
+                        std::string text = tokenizer_normalize(fragment);
 
                         if (escape_whitespaces) {
                             llama_escape_whitespace(text);
@@ -4274,12 +4304,12 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
-                        std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
-
+                        auto cpts = tokenizer_cpts(fragment);
 #ifdef PRETOKENIZERDEBUG
+                        const std::string text = unicode_cpts_to_utf8(cpts);
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        session.tokenize(text, output);
+                        session.tokenize(std::move(cpts), output);
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         output.push_back(fragment.token);
                     }
@@ -4301,7 +4331,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
-                        std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
+                        std::string text = tokenizer_normalize(fragment);
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
@@ -4328,7 +4358,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 llm_tokenizer_rwkv_session session(vocab, *static_cast<const llm_tokenizer_rwkv *>(tokenizer.get()));
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
-                        std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
+                        std::string text = tokenizer_normalize(fragment);
 
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
@@ -4350,13 +4380,12 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 llm_tokenizer_plamo2_session session(*static_cast<const llm_tokenizer_plamo2 *>(tokenizer.get()));
                 for (const auto & fragment : fragment_buffer) {
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
-                        std::string text = fragment.raw_text.substr(fragment.offset, fragment.length);
-
+                        auto cpts = tokenizer_cpts(fragment);
 #ifdef PRETOKENIZERDEBUG
+                        const std::string text = unicode_cpts_to_utf8(cpts);
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-
-                        session.tokenize(text, output);
+                        session.tokenize(std::move(cpts), output);
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         output.push_back(fragment.token);
                     }

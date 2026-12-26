@@ -103,7 +103,10 @@ std::string unicode_cpt_to_utf8  (uint32_t cpt);
 void        unicode_cpt_to_utf8  (uint32_t cpt, std::string & out); // append to out
 uint32_t    unicode_cpt_from_utf8(const std::string & utf8, size_t & offset);
 
+std::string unicode_cpts_to_utf8(const std::vector<uint32_t> & cps);
+
 std::vector<uint32_t> unicode_cpts_from_utf8(const std::string & utf8);
+std::vector<uint32_t> unicode_cpts_from_utf8(const char * utf8, size_t length);
 
 std::vector<uint32_t> unicode_cpts_normalize_nfd(const std::vector<uint32_t> & cpts);
 std::vector<uint32_t> unicode_cpts_normalize_nfc(const std::vector<uint32_t> & cpts);

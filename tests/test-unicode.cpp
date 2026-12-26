@@ -190,7 +190,9 @@ int main(int argc, char ** argv) {
         auto expected = test.expected;
         expected.insert(expected.begin(), 'a');
         expected.push_back('b');
-        if (unicode_cpts_from_utf8("a" + test.text + "b") != expected) {
+        const std::string text = "a" + test.text + "b";
+        if (unicode_cpts_from_utf8(text) != expected ||
+            unicode_cpts_from_utf8(text.data() + 1, test.text.size()) != test.expected) {
             fprintf(stderr, "unexpected UTF-8 decoding for bytes:");
             for (const unsigned char byte : test.text) {
                 fprintf(stderr, " %02x", byte);
@@ -198,6 +200,11 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "\n");
             success = false;
         }
+    }
+
+    if (unicode_cpts_from_utf8("\xC3\xA9", 1) != std::vector<uint32_t>{0xfffd}) {
+        fprintf(stderr, "UTF-8 decoding crossed the fragment boundary\n");
+        success = false;
     }
 
     using namespace llama_vocab_regex_dsl;
