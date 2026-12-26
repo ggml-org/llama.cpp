@@ -375,6 +375,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
     struct ggml_tensor * ffn_up_exps_b     = nullptr;
     struct ggml_tensor * ffn_gate_up_exps_b = nullptr;
+    struct ggml_tensor * ffn_moe_adapter_gate = nullptr;
+    struct ggml_tensor * ffn_moe_adapter_down = nullptr;
+    struct ggml_tensor * ffn_moe_adapter_up = nullptr;
 
     // ff MoE latent proj
     struct ggml_tensor * ffn_latent_down = nullptr;
