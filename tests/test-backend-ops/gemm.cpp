@@ -239,6 +239,27 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// MUL_MAT with zero-sized dimensions: valid empty output shape and graph
+struct test_mul_mat_zero_dim : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",zero_dim=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        GGML_ASSERT(out->op == GGML_OP_MUL_MAT);
+        GGML_ASSERT(out->ne[0] == m);
+        GGML_ASSERT(out->ne[1] == n);
+        GGML_ASSERT(out->ne[2] == bs[0]*nr[0]);
+        GGML_ASSERT(out->ne[3] == bs[1]*nr[1]);
+        return out;
+    }
+};
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -1008,6 +1029,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         // many columns, the last block is not full
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 100003, 3, {1, 1}, {1, 1}));
     }
+    // zero-sized broadcast dims or zero output rows produce valid empty results
+    test_cases.emplace_back(new test_mul_mat_zero_dim(GGML_TYPE_F32, GGML_TYPE_F32, 32, 16, 32, {0, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_zero_dim(GGML_TYPE_F32, GGML_TYPE_F32, 32, 16, 32, {1, 0}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_zero_dim(GGML_TYPE_F32, GGML_TYPE_F32, 32, 16, 32, {0, 0}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_zero_dim(GGML_TYPE_F32, GGML_TYPE_F32, 0, 16, 32, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_zero_dim(GGML_TYPE_F32, GGML_TYPE_F32, 32, 16, 32, {1, 1}, {0, 1}));
+    test_cases.emplace_back(new test_mul_mat_zero_dim(GGML_TYPE_F32, GGML_TYPE_F32, 32, 16, 32, {1, 1}, {1, 0}));
     // just outside the small-K limits, a strided src0 view and a broadcast
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 17, 4096, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 9, {1, 1}, {1, 1}));

@@ -470,6 +470,29 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// FLASH_ATTN_EXT with zero-sized head or slice dimensions: valid empty output shape and graph
+struct test_flash_attn_ext_zero_dim : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",zero_dim=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        GGML_ASSERT(out->op == GGML_OP_FLASH_ATTN_EXT);
+        GGML_ASSERT(out->ne[0] == GGML_PAD(hsv, ggml_blck_size(type_V)));
+        GGML_ASSERT(out->ne[1] == nh*nr23[0]);
+        GGML_ASSERT(out->ne[2] == nb);
+        GGML_ASSERT(out->ne[3] == nr23[1]);
+        return out;
+    }
+};
+
 struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t n_swa;
     const int64_t pos_shift;
@@ -1641,6 +1664,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
+
+    // zero-sized head or slice dimensions produce valid empty results
+    test_cases.emplace_back(new test_flash_attn_ext_zero_dim(64, 64, 0, {1, 1}, 64, 2, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_zero_dim(64, 64, 4, {0, 1}, 64, 2, false, false));
+    test_cases.emplace_back(new test_flash_attn_ext_zero_dim(64, 64, 4, {1, 0}, 64, 2, false, false));
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
