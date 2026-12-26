@@ -103,6 +103,16 @@ class LlamaModel(TextModel):
             logger.info(f"EAGLE-3: norm_before_fc = {norm_before_fc}")
             self.gguf_writer.add_norm_before_fc(norm_before_fc)
 
+    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+        tokens, toktypes, tokpre = super().get_vocab_base()
+        if tokpre == "granite-docling" and "<doctag>" in tokens:
+            # DocTags tokens are model output, CONTROL would suppress them in llama-server
+            for i, tok in enumerate(tokens):
+                is_chat_or_image = tok.startswith(("<|", "<row_")) or tok in ("<image>", "<fake_token_around_image>", "<global-img>")
+                if toktypes[i] == gguf.TokenType.CONTROL and not is_chat_or_image:
+                    toktypes[i] = gguf.TokenType.USER_DEFINED
+        return tokens, toktypes, tokpre
+
     def set_vocab(self):
         # eagle3: use tokenizer from target model if provided
         original_dir_model = None
