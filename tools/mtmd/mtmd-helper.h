@@ -70,6 +70,9 @@ struct mtmd_helper_init_opt {
     struct mtmd_helper_video_init_params video_params;
     // audio: decode at the source rate, then resample with a windowed sinc as torchaudio.functional.resample (default: false, miniaudio linear)
     bool audio_resample_sinc;
+    // image: max decoded pixels (width * height) for mtmd_helper_bitmap_init_from_*() image decoding;
+    // 0 = default (67108864, 8192x8192); does not affect mtmd_helper_get_media_meta()
+    uint64_t image_max_pixels;
 };
 typedef struct mtmd_helper_init_opt mtmd_helper_init_opt;
 

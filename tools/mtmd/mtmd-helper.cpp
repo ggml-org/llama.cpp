@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <numeric>
 #include <cinttypes>
 #include <vector>
@@ -544,13 +545,47 @@ int64_t mtmd_helper_resampler_process(mtmd_helper_resampler * ctx, const float *
     return (int64_t) n_done_out;
 }
 
+static constexpr uint64_t MTMD_HELPER_DEFAULT_IMAGE_MAX_PIXELS = 64ULL * 1024 * 1024;
+
+static uint64_t resolve_image_max_pixels(uint64_t image_max_pixels) {
+    return image_max_pixels == 0 ? MTMD_HELPER_DEFAULT_IMAGE_MAX_PIXELS : image_max_pixels;
+}
+
+static bool validate_image_dimensions(int64_t nx, int64_t ny, uint64_t max_pixels, const char * kind) {
+    if (nx <= 0 || ny <= 0 || nx > INT32_MAX || ny > INT32_MAX) {
+        LOG_ERR("%s: invalid %s dimensions %" PRId64 "x%" PRId64 "\n", __func__, kind, nx, ny);
+        return false;
+    }
+    const uint64_t n_pixels = (uint64_t) nx * (uint64_t) ny;
+    if (n_pixels > max_pixels || n_pixels > SIZE_MAX / 4) {
+        const uint64_t effective_limit = n_pixels > max_pixels ? max_pixels : (uint64_t) (SIZE_MAX / 4);
+        LOG_ERR("%s: %s dimensions %" PRId64 "x%" PRId64 " (%" PRIu64 " pixels) exceed limit (%" PRIu64 ")\n",
+                __func__, kind, nx, ny, n_pixels, effective_limit);
+        return false;
+    }
+    return true;
+}
+
+static bool is_wuffs_image_magic(const unsigned char * buf, size_t len) {
+    if (!buf) {
+        return false;
+    }
+    const bool is_png  = len >= 8 && memcmp(buf, "\x89PNG\r\n\x1a\n", 8) == 0;
+    const bool is_jpeg = len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF;
+    const bool is_gif  = len >= 6 && (memcmp(buf, "GIF87a", 6) == 0 || memcmp(buf, "GIF89a", 6) == 0);
+    const bool is_bmp  = len >= 2 && buf[0] == 'B' && buf[1] == 'M';
+    const bool is_pnm  = len >= 3 && buf[0] == 'P' && buf[1] >= '1' && buf[1] <= '7' &&
+                         (buf[2] == ' ' || buf[2] == '\t' || buf[2] == '\n' || buf[2] == '\r');
+    return is_png || is_jpeg || is_gif || is_bmp || is_pnm;
+}
+
 static bool is_webp_file(const unsigned char * buf, size_t len) {
     // WEBP ref: https://developers.google.com/speed/webp/docs/riff_container
     return len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0;
 }
 
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
-                                        const mtmd_helper_video_init_params & params);
+                                        const mtmd_helper_init_opt & opt, bool prefer_builtin = true);
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
                                       const mtmd_helper_video_init_params & params);
 static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string & id);
@@ -586,19 +621,42 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         return {result, nullptr};
     }
 
-    // otherwise, we assume it's an image
-    int nx, ny;
-    auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
-    if (data) {
-        auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+    // otherwise, we assume it's an image; check header dimensions before decoding pixels
+    const uint64_t max_pixels = resolve_image_max_pixels(opt.image_max_pixels);
+    int nx = 0;
+    int ny = 0;
+    if (wuffs_image_info_from_memory(buf, len, &nx, &ny)) {
+        if (!validate_image_dimensions((int64_t) nx, (int64_t) ny, max_pixels, "image")) {
+            return {nullptr, nullptr};
+        }
+        mtmd_bitmap * result = nullptr;
+        if (placeholder) {
+            result = mtmd_bitmap_init((uint32_t) nx, (uint32_t) ny, nullptr);
+        } else {
+            auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
+            if (!data) {
+                LOG_ERR("%s: failed to decode image buffer\n", __func__);
+                return {nullptr, nullptr};
+            }
+            if (!validate_image_dimensions((int64_t) nx, (int64_t) ny, max_pixels, "image")) {
+                wuffs_image_free(data);
+                return {nullptr, nullptr};
+            }
+            result = mtmd_bitmap_init((uint32_t) nx, (uint32_t) ny, data);
+            wuffs_image_free(data);
+        }
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-        wuffs_image_free(data);
         return {result, nullptr};
+    }
+
+    if (is_wuffs_image_magic(buf, len)) {
+        LOG_ERR("%s: failed to parse image header\n", __func__);
+        return {nullptr, nullptr};
     }
 
     // Wuffs is built without webp; decode it with the video decoder as a single frame
     if (is_webp_file(buf, len)) {
-        auto * result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
+        auto * result = decode_still_image(fname, buf, len, placeholder, opt);
         if (!result) {
             LOG_ERR("%s: failed to decode webp buffer\n", __func__);
             return {nullptr, nullptr};
@@ -1041,17 +1099,24 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
     if (!ctx) {
         return nullptr;
     }
+    if (!validate_image_dimensions((int64_t) src.width, (int64_t) src.height,
+                                   MTMD_HELPER_DEFAULT_IMAGE_MAX_PIXELS, "video")) {
+        return nullptr;
+    }
 
     if (src.n_frames <= 0 && src.duration > 0.0f && src.fps > 0.0f) {
         // containers like WebM/VP9-in-MP4 may omit nb_frames while providing stream/format duration
         src.n_frames = (int32_t) std::nearbyint((double) src.duration * (double) src.fps);
     }
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
-    ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
+    const mtmd_video_config cfg = mctx != nullptr ?
+                                      mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps) :
+                                      mtmd_video_config{ MTMD_VIDEO_TEMPLATE_DEFAULT, 0.0f, 0, 0, 0 };
+    ctx->configure(cfg, src, params.fps_target);
     if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
         return nullptr;
     }
-    if (!params.no_soundtrack) {
+    if (mctx != nullptr && !params.no_soundtrack) {
         ctx->load_soundtrack(mctx);
     }
     ctx->src_alive = true;
@@ -1059,15 +1124,19 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
 }
 
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
-                                        const mtmd_helper_video_init_params & params) {
+                                        const mtmd_helper_init_opt & opt, bool prefer_builtin) {
     // an application's decoder may not read images, prefer the built-in one
-    mtmd_helper_video_init_params still_params = params;
-    if (video_builtin_decoder()) {
+    mtmd_helper_video_init_params still_params = opt.video_params;
+    if (prefer_builtin && video_builtin_decoder()) {
         still_params.decoder = nullptr;
     }
     mtmd_helper_video_stream_info src;
     auto vctx = video_open(path, buf, len, still_params, src);
     if (!vctx) {
+        return nullptr;
+    }
+    if (!validate_image_dimensions((int64_t) src.width, (int64_t) src.height,
+                                   resolve_image_max_pixels(opt.image_max_pixels), "webp")) {
         return nullptr;
     }
     if (placeholder) {
@@ -1085,6 +1154,11 @@ static mtmd_bitmap * decode_still_image(const char * path, const unsigned char *
         mtmd_bitmap_set_is_video(frame, false);
     }
     return frame;
+}
+
+mtmd_bitmap * mtmd_helper_decode_still_image(const unsigned char * buf, size_t len, bool placeholder,
+                                             const mtmd_helper_init_opt & opt) {
+    return decode_still_image(nullptr, buf, len, placeholder, opt, false);
 }
 
 static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string & id) {
@@ -1111,12 +1185,19 @@ int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_h
         return 0;
     }
 
-    int nx, ny;
+    int nx = 0;
+    int ny = 0;
     if (wuffs_image_info_from_memory(buf, len, &nx, &ny)) {
+        if (nx <= 0 || ny <= 0) {
+            return 1;
+        }
         out->type   = MTMD_HELPER_MEDIA_TYPE_IMAGE;
         out->width  = (uint32_t) nx;
         out->height = (uint32_t) ny;
         return 0;
+    }
+    if (is_wuffs_image_magic(buf, len)) {
+        return 1;
     }
 
     // webp (not read by Wuffs) and video go through the video decoder
@@ -1154,6 +1235,7 @@ mtmd_helper_init_opt mtmd_helper_init_opt_default() {
     return {
         /* video_params        */ mtmd_helper_video_init_params_default(),
         /* audio_resample_sinc */ false,
+        /* image_max_pixels    */ MTMD_HELPER_DEFAULT_IMAGE_MAX_PIXELS,
     };
 }
 
