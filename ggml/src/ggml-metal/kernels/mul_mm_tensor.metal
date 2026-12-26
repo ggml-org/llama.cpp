@@ -504,7 +504,125 @@ template [[host_name("kernel_mul_mm_tensor_mxfp4_f32")]]   kernel mul_mm_tensor_
 template [[host_name("kernel_mul_mm_tensor_nvfp4_f32")]]   kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_nvfp4,   4,     dequantize_nvfp4,   float, float>;
 template [[host_name("kernel_mul_mm_tensor_q2_K_f32")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q2_K,    QK_NL, dequantize_q2_K,    float, float>;
 template [[host_name("kernel_mul_mm_tensor_q3_K_f32")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q3_K,    QK_NL, dequantize_q3_K,    float, float>;
-template [[host_name("kernel_mul_mm_tensor_q4_K_f32")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, float>;
+template<typename SA, typename SB, typename T0, typename T1>
+kernel void kernel_mul_mm_tensor_q4k_ks64_swar(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    (void) sgitg;
+    const int K = args.ne00;
+    const int M = args.ne0;
+    const int N = args.ne1;
+
+    const int im  = tgpig.z;
+    const int i12 = im % FC_mul_mm_ne12;
+    const int i13 = im / FC_mul_mm_ne12;
+    const uint64_t offset0 = (i12/FC_mul_mm_r2)*args.nb02 + (i13/FC_mul_mm_r3)*args.nb03;
+
+    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X; // 128
+    constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y; // 64
+    constexpr int KS  = N_MM_NK_Q4_K;
+    constexpr int NUM_THREADS = N_SIMDWIDTH * N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
+    static_assert(NRA == 64 && NUM_THREADS == 128 && KS == 64, "mapping assumes 64 rows, 128 threads and a K tile of 64");
+
+    const int ra   = tgpig.y * NRA;
+    const int rb   = tgpig.x * NRB;
+    const int row  = int(tiitg) >> 1;
+    const int part = int(tiitg) & 1;
+
+    threadgroup SA * sa = (threadgroup SA *)(shmem);
+    device T1 * ptrB = (device T1 *)(srcB + args.nb12*i12 + args.nb13*i13);
+    const int strideB = args.nb11 / sizeof(T1);
+
+    auto tA = tensor(sa, dextents<int32_t, 2>(KS, NRA), array<int, 2>({1, KS}));
+    auto tB_dummy = tensor(ptrB, dextents<int32_t, 2>(K, N), array<int, 2>({1, strideB}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            NRB, NRA, static_cast<int>(dynamic_extent), false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
+
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB_dummy), decltype(tA), float>();
+
+    threadgroup half4 * out0 = (threadgroup half4 *)(sa + row * KS +  0 + part * 16);
+    threadgroup half4 * out1 = (threadgroup half4 *)(sa + row * KS + 32 + part * 16);
+
+    for (int kb = 0; kb < K; kb += 256) {
+        device const uchar * block = (device const uchar *)srcA;
+        float d = 0.0f, dmin = 0.0f;
+        uint s0 = 0, s1 = 0, s2 = 0;
+
+        if (ra + row < M) {
+            block = (device const uchar *)(
+                srcA + (uint64_t)(ra + row) * args.nb01 + offset0 +
+                (uint64_t)(kb >> 8) * sizeof(block_q4_K));
+            device const half * dm = (device const half *)block;
+            device const uint * scales = (device const uint *)(block + 4);
+            d    = float(dm[0]);
+            dmin = float(dm[1]);
+            s0   = scales[0];
+            s1   = scales[1];
+            s2   = scales[2];
+        }
+
+        FOR_UNROLL (int c = 0; c < 4; ++c) {
+            const int loop_k = kb + c * KS;
+            if (ra + row < M) {
+                const int shift = (c & 1) * 16;
+                uint sp, mp;
+                if (c < 2) {
+                    sp = (s0 >> shift) & 0x3f3fu;
+                    mp = (s1 >> shift) & 0x3f3fu;
+                } else {
+                    sp = ((s2 >> shift) & 0x0f0fu) | ((s0 >> (shift + 2)) & 0x3030u);
+                    mp = ((s2 >> (shift + 4)) & 0x0f0fu) | ((s1 >> (shift + 2)) & 0x3030u);
+                }
+
+                const float dl0 = d    * float(sp & 63u);
+                const float dl1 = d    * float((sp >> 8) & 63u);
+                const float ml0 = dmin * float(mp & 63u);
+                const float ml1 = dmin * float((mp >> 8) & 63u);
+
+                device const uint * qs = (device const uint *)(block + 16 + c * 32 + part * 16);
+                FOR_UNROLL (int i = 0; i < 4; ++i) {
+                    const uint q = qs[i];
+                    const uchar4 ql = as_type<uchar4>(q & 0x0f0f0f0fu);
+                    const uchar4 qh = as_type<uchar4>((q >> 4) & 0x0f0f0f0fu);
+                    out0[i] = half4(fma(float4(ql), float4(dl0), float4(-ml0)));
+                    out1[i] = half4(fma(float4(qh), float4(dl1), float4(-ml1)));
+                }
+            } else {
+                FOR_UNROLL (int i = 0; i < 4; ++i) {
+                    out0[i] = half4(0);
+                    out1[i] = half4(0);
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tBv = tensor(ptrB + loop_k + (uint64_t)rb * strideB,
+                              dextents<int32_t, 2>(KS, N - rb),
+                              array<int, 2>({1, strideB}));
+            mm.run(tBv, tA, cT);
+            if (loop_k + KS < K) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    const int tileM = min(NRA, M - ra);
+    const int tileN = min(NRB, N - rb);
+    device float * dstTile = (device float *)dst + (uint64_t)im * N * M + (uint64_t)rb * M + ra;
+    auto tD = tensor(dstTile, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, M}));
+    cT.store(tD);
+}
+
+template [[host_name("kernel_mul_mm_tensor_q4_K_f32")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor_q4k_ks64_swar<half, half, float, float>;
 template [[host_name("kernel_mul_mm_tensor_q5_K_f32")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q5_K,    QK_NL, dequantize_q5_K,    float, float>;
 template [[host_name("kernel_mul_mm_tensor_q6_K_f32")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, float>;
 template [[host_name("kernel_mul_mm_tensor_iq2_xxs_f32")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float, float>;
@@ -533,7 +651,7 @@ template [[host_name("kernel_mul_mm_tensor_mxfp4_f16")]]   kernel mul_mm_tensor_
 template [[host_name("kernel_mul_mm_tensor_nvfp4_f16")]]   kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_nvfp4,   4,     dequantize_nvfp4,   float, half>;
 template [[host_name("kernel_mul_mm_tensor_q2_K_f16")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q2_K,    QK_NL, dequantize_q2_K,    float, half>;
 template [[host_name("kernel_mul_mm_tensor_q3_K_f16")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q3_K,    QK_NL, dequantize_q3_K,    float, half>;
-template [[host_name("kernel_mul_mm_tensor_q4_K_f16")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q4_K,    QK_NL, dequantize_q4_K,    float, half>;
+template [[host_name("kernel_mul_mm_tensor_q4_K_f16")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor_q4k_ks64_swar<half, half, float, half>;
 template [[host_name("kernel_mul_mm_tensor_q5_K_f16")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q5_K,    QK_NL, dequantize_q5_K,    float, half>;
 template [[host_name("kernel_mul_mm_tensor_q6_K_f16")]]    kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_q6_K,    QK_NL, dequantize_q6_K,    float, half>;
 template [[host_name("kernel_mul_mm_tensor_iq2_xxs_f16")]] kernel mul_mm_tensor_t kernel_mul_mm_tensor<half, half, block_iq2_xxs, QK_NL, dequantize_iq2_xxs, float, half>;

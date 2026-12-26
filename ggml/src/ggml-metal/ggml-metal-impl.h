@@ -8,6 +8,7 @@
 #define SZ_SIMDGROUP 16
 #define N_MM_NK 2
 #define N_MM_NK_TOTAL (SZ_SIMDGROUP * N_MM_NK)
+#define N_MM_NK_Q4_K  64 // K tile of the q4_K tensor mul_mm kernel
 
 #define N_MM_BLOCK_X 4
 #define N_MM_BLOCK_Y 2
