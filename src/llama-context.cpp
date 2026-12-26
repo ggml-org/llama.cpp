@@ -9,12 +9,14 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -1022,6 +1024,19 @@ void llama_context::sched_sync_family() {
     }
 }
 
+// LLAMA_FATTN_VEC_ROWS_FORCE selects the in-place vec kernel for flash-attn with kv_rows, see ggml_cuda_get_best_fattn_kernel in ggml-cuda/fattn.cu
+static void llama_fattn_vec_rows_force_set(int force) {
+#if defined(_WIN32)
+    _putenv_s("LLAMA_FATTN_VEC_ROWS_FORCE", force ? "1" : "");
+#else
+    if (force) {
+        setenv("LLAMA_FATTN_VEC_ROWS_FORCE", "1", 1);
+    } else {
+        unsetenv("LLAMA_FATTN_VEC_ROWS_FORCE");
+    }
+#endif
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -1131,6 +1146,20 @@ void llama_context::sched_reserve() {
                     /*.op_offload =*/ cparams.op_offload,
                 });
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+            }
+            if (!gf && !model.no_alloc()) {
+                // the MMA flash-attn kernels convert the whole KV cache to f16 for row-list attention, and that buffer alone can exceed the free memory; retry with the vec kernel reading the rows in place
+                LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying with the vec flash-attn kernel for kv_rows\n", __func__);
+                llama_fattn_vec_rows_force_set(1);
+                sched_new({
+                    /*.max_nodes  =*/ max_nodes,
+                    /*.parallel   =*/ cparams.pipeline_parallel,
+                    /*.op_offload =*/ cparams.op_offload,
+                });
+                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                if (!gf) {
+                    llama_fattn_vec_rows_force_set(0);
+                }
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
