@@ -787,6 +787,9 @@ void process_shaders() {
 
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);
+    for (const std::string & tname : {"q4_k", "q5_k", "iq4_xs", "iq3_s", "iq3_xxs", "iq2_xs"}) {
+        string_to_spv("matmul_" + tname + "_f8_e4m3", "mul_mm_q_f8_cm1.comp", {{"DATA_A_" + to_uppercase(tname), "1"}}, true, true);
+    }
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "uvec4"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "uvec4"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true);
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"MUL_MAT_ID", "1"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "floate4m3_t"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "fe4m3vec4"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true);
     string_to_spv("quantize_f8_e4m3_f32", "quantize_f8_e4m3.comp", {{"A_TYPE", "float"}, {"A_TYPEV4", "vec4"}});

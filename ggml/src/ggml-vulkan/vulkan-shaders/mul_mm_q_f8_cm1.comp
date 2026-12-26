@@ -1,0 +1,801 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_float_e4m3 : require
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : enable
+
+#if defined(DATA_A_IQ4_XS)
+#define KVALUES_IQ4NL_I8
+#endif
+#include "types.glsl"
+#include "mul_mm_schedule.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+layout(constant_id = 1) const uint BM = 128;
+layout(constant_id = 2) const uint BN = 128;
+layout(constant_id = 3) const uint WM = 64;
+layout(constant_id = 4) const uint WN = 64;
+layout(constant_id = 5) const uint TM = 16;
+layout(constant_id = 6) const uint TN = 16;
+layout(constant_id = 7) const uint TK = 16;
+
+#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XS)
+layout(binding = 0) readonly buffer A_PACKED16 { A_TYPE_PACKED16 data_a_packed16[]; };
+#endif
+#if defined(DATA_A_IQ4_XS)
+layout(binding = 0) readonly buffer A_U2  { uvec2    data_a_u2[]; };
+#endif
+#if defined(DATA_A_IQ3_S)
+layout(binding = 0) readonly buffer A_U32 { uint32_t data_a_u32[]; };
+#endif
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+layout(binding = 0) readonly buffer A_U4  { uvec4    data_a_u4[]; };
+#endif
+
+// B is OCP FP8 E4M3FN written by quantize_f8_e4m3.comp: each padded row of stride_b bytes
+// ends with a 16-byte slot holding the per-row float scale_b in .x.
+layout(binding = 1) readonly buffer B_U4 { uvec4 data_b_u4[]; };
+
+layout(binding = 2) writeonly buffer D      { float data_d[]; };
+layout(binding = 2) writeonly buffer D_VEC4 { vec4  data_d_v4[]; };
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_d;
+    uint num_batches;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+    uint d_vec4_aligned;
+    float w_scale;
+    float inv_w_scale;
+} p;
+
+// buf_a is always 80 B/row (uvec4[BM * S_A], 0 bank conflict, 2x ds_store_b128).
+// For IQ3_S (iq3s_grid = 2048 B), buf_b uses 72 B/row (uvec2) so _l128 stays at
+// 128*80 + 128*72 + 2048 = 21504 B (3 WGs/CU = 6 WGs/WGP on RDNA4).
+#define BK 64u
+#define S_A 5u
+
+#ifndef S_DW_PAD
+#if defined(DATA_A_IQ3_S)
+#define S_DW_PAD 2
+#else
+#define S_DW_PAD 4
+#endif
+#endif
+
+#if (S_DW_PAD % 4) == 0
+#define USE_B_U4 1
+#define S_B 5u
+#else
+#define USE_B_U4 0
+#define S_B 9u
+#endif
+
+#if defined(DATA_A_Q4_K)
+#define BLOCK_BYTES 144u
+#elif defined(DATA_A_Q5_K)
+#define BLOCK_BYTES 176u
+#elif defined(DATA_A_IQ4_XS)
+#define BLOCK_BYTES 136u
+#elif defined(DATA_A_IQ3_S)
+#define BLOCK_BYTES 110u
+#elif defined(DATA_A_IQ3_XXS)
+#define BLOCK_BYTES 98u
+#elif defined(DATA_A_IQ2_XS)
+#define BLOCK_BYTES 74u
+#else
+#define BLOCK_BYTES 128u
+#endif
+
+// buf_a is reused as the per-subgroup 16x16 float epilogue staging tile
+// (4 * 16 * 16 * 4 B = 4 KB <= min BM * S_A * 16 = 5120 B) after the K loop completes.
+shared uvec4 buf_a[BM * S_A];
+#if USE_B_U4
+shared uvec4 buf_b[BN * S_B];
+#else
+shared uvec2 buf_b[BN * S_B];
+#endif
+
+uint32_t fp8_pack_u32_fast(vec4 v) {
+    return pack32(floate4m3BitsToUintEXT(fe4m3vec4(v)));
+}
+
+uint32_t fp8_pack_u32_sat(vec4 v) {
+    fe4m3vec4 q;
+    saturatedConvertEXT(q, v);
+    return pack32(floate4m3BitsToUintEXT(q));
+}
+
+#if defined(DATA_A_Q4_K)
+// 144 B = 9 * uvec4: [0]=dm+scales, [1..8]=qs (4 seg64 * 2 half_k).
+struct a_header_t {
+    vec2  dm;
+    uvec3 scales;
+};
+
+struct a_prefetch_t {
+    uvec4 qs;
+};
+
+a_header_t load_a_header(uint ib_k, uint half_k) {
+    const uvec4 h = data_a_u4[ib_k * 9u];
+    a_header_t out_h;
+    out_h.dm = unpackHalf2x16(h.x) * p.w_scale;
+    out_h.scales = h.yzw;
+    return out_h;
+}
+
+a_prefetch_t load_a_tile(uint ib_k, uint k_block_global, uint half_k) {
+    a_prefetch_t pf;
+    const uint seg64 = k_block_global & 3u;
+    pf.qs = data_a_u4[ib_k * 9u + 1u + seg64 * 2u + half_k];
+    return pf;
+}
+
+void store_a_tile(a_prefetch_t pf, a_header_t hdr, uint row_local, uint k_block_global, uint half_k) {
+    const uint seg64 = k_block_global & 3u;
+    const uint shift = (seg64 & 1u) * 16u;
+    const uint a16 = (hdr.scales.x >> shift) & 0xFFFFu;
+    const uint b16 = (hdr.scales.y >> shift) & 0xFFFFu;
+    const uint c16 = (hdr.scales.z >> shift) & 0xFFFFu;
+
+    const bool lo_seg = (seg64 < 2u);
+    const uint sc0 = lo_seg ? ( a16        & 0x3Fu) : (( c16        & 0x0Fu) | (((a16 >>  6u) & 0x03u) << 4u));
+    const uint mn0 = lo_seg ? ( b16        & 0x3Fu) : (((c16 >> 4u) & 0x0Fu) | (((b16 >>  6u) & 0x03u) << 4u));
+    const uint sc1 = lo_seg ? ((a16 >> 8u) & 0x3Fu) : (((c16 >> 8u) & 0x0Fu) | (((a16 >> 14u) & 0x03u) << 4u));
+    const uint mn1 = lo_seg ? ((b16 >> 8u) & 0x3Fu) : (((c16 >>12u) & 0x0Fu) | (((b16 >> 14u) & 0x03u) << 4u));
+
+    const float d0 = hdr.dm.x * float(sc0);
+    const float m0 = hdr.dm.y * float(mn0);
+    const float d1 = hdr.dm.x * float(sc1);
+    const float m1 = hdr.dm.y * float(mn1);
+
+    const uint row_off = row_local * S_A;
+    // q in [0..15]: guarantee all 16 values lie in [-448, 448] (and no NaN/Inf) before unsat cvt.
+    const bool safe0 = (d0 >= 0.0) && (m0 >= 0.0) && (m0 <= 448.0) && (fma(15.0, d0, -m0) <= 448.0);
+    const bool safe1 = (d1 >= 0.0) && (m1 >= 0.0) && (m1 <= 448.0) && (fma(15.0, d1, -m1) <= 448.0);
+    uvec4 v_lo, v_hi;
+
+    if (safe0 && safe1) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint q = pf.qs[j];
+            v_lo[j] = fp8_pack_u32_fast(fma(vec4(unpack8(q & 0x0F0F0F0Fu)), vec4(d0), vec4(-m0)));
+            v_hi[j] = fp8_pack_u32_fast(fma(vec4(unpack8((q >> 4u) & 0x0F0F0F0Fu)), vec4(d1), vec4(-m1)));
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint q = pf.qs[j];
+            v_lo[j] = fp8_pack_u32_sat(fma(vec4(unpack8(q & 0x0F0F0F0Fu)), vec4(d0), vec4(-m0)));
+            v_hi[j] = fp8_pack_u32_sat(fma(vec4(unpack8((q >> 4u) & 0x0F0F0F0Fu)), vec4(d1), vec4(-m1)));
+        }
+    }
+    buf_a[row_off + half_k]      = v_lo;
+    buf_a[row_off + 2u + half_k] = v_hi;
+}
+
+#elif defined(DATA_A_Q5_K)
+// 176 B = 11 * uvec4: [0]=dm+scales, [1..2]=qh (half_k=0/1), [3..10]=qs (4 seg64 * 2 half_k).
+struct a_header_t {
+    vec2  dm;
+    uvec3 scales;
+    uvec4 qh;
+};
+
+struct a_prefetch_t {
+    uvec4 qs;
+};
+
+a_header_t load_a_header(uint ib_k, uint half_k) {
+    const uint base = ib_k * 11u;
+    const uvec4 h = data_a_u4[base];
+    a_header_t out_h;
+    out_h.dm = unpackHalf2x16(h.x) * p.w_scale;
+    out_h.scales = h.yzw;
+    out_h.qh = data_a_u4[base + 1u + half_k];
+    return out_h;
+}
+
+a_prefetch_t load_a_tile(uint ib_k, uint k_block_global, uint half_k) {
+    a_prefetch_t pf;
+    const uint seg64 = k_block_global & 3u;
+    pf.qs = data_a_u4[ib_k * 11u + 3u + seg64 * 2u + half_k];
+    return pf;
+}
+
+void store_a_tile(a_prefetch_t pf, a_header_t hdr, uint row_local, uint k_block_global, uint half_k) {
+    const uint seg64 = k_block_global & 3u;
+    const uint sub0 = seg64 * 2u;
+    const uint sub1 = sub0 + 1u;
+    const uint shift = (seg64 & 1u) * 16u;
+    const uint a16 = (hdr.scales.x >> shift) & 0xFFFFu;
+    const uint b16 = (hdr.scales.y >> shift) & 0xFFFFu;
+    const uint c16 = (hdr.scales.z >> shift) & 0xFFFFu;
+
+    const bool lo_seg = (seg64 < 2u);
+    const uint sc0 = lo_seg ? ( a16        & 0x3Fu) : (( c16        & 0x0Fu) | (((a16 >>  6u) & 0x03u) << 4u));
+    const uint mn0 = lo_seg ? ( b16        & 0x3Fu) : (((c16 >> 4u) & 0x0Fu) | (((b16 >>  6u) & 0x03u) << 4u));
+    const uint sc1 = lo_seg ? ((a16 >> 8u) & 0x3Fu) : (((c16 >> 8u) & 0x0Fu) | (((a16 >> 14u) & 0x03u) << 4u));
+    const uint mn1 = lo_seg ? ((b16 >> 8u) & 0x3Fu) : (((c16 >>12u) & 0x0Fu) | (((b16 >> 14u) & 0x03u) << 4u));
+
+    const float d0 = hdr.dm.x * float(sc0);
+    const float m0 = hdr.dm.y * float(mn0);
+    const float d1 = hdr.dm.x * float(sc1);
+    const float m1 = hdr.dm.y * float(mn1);
+
+    const uint row_off = row_local * S_A;
+    // q in [0..31]: guarantee all 16 values lie in [-448, 448] (and no NaN/Inf) before unsat cvt.
+    const bool safe0 = (d0 >= 0.0) && (m0 >= 0.0) && (m0 <= 448.0) && (fma(31.0, d0, -m0) <= 448.0);
+    const bool safe1 = (d1 >= 0.0) && (m1 >= 0.0) && (m1 <= 448.0) && (fma(31.0, d1, -m1) <= 448.0);
+    uvec4 v_lo, v_hi;
+
+    if (safe0 && safe1) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint q = pf.qs[j];
+            const uint h = hdr.qh[j];
+            const uint q_lo_u = (q & 0x0F0F0F0Fu) | (((h >> sub0) & 0x01010101u) << 4u);
+            const uint q_hi_u = ((q >> 4u) & 0x0F0F0F0Fu) | (((h >> sub1) & 0x01010101u) << 4u);
+            v_lo[j] = fp8_pack_u32_fast(fma(vec4(unpack8(q_lo_u)), vec4(d0), vec4(-m0)));
+            v_hi[j] = fp8_pack_u32_fast(fma(vec4(unpack8(q_hi_u)), vec4(d1), vec4(-m1)));
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint q = pf.qs[j];
+            const uint h = hdr.qh[j];
+            const uint q_lo_u = (q & 0x0F0F0F0Fu) | (((h >> sub0) & 0x01010101u) << 4u);
+            const uint q_hi_u = ((q >> 4u) & 0x0F0F0F0Fu) | (((h >> sub1) & 0x01010101u) << 4u);
+            v_lo[j] = fp8_pack_u32_sat(fma(vec4(unpack8(q_lo_u)), vec4(d0), vec4(-m0)));
+            v_hi[j] = fp8_pack_u32_sat(fma(vec4(unpack8(q_hi_u)), vec4(d1), vec4(-m1)));
+        }
+    }
+    buf_a[row_off + half_k]      = v_lo;
+    buf_a[row_off + 2u + half_k] = v_hi;
+}
+
+#elif defined(DATA_A_IQ4_XS)
+// 136 B superblock = 17 * uvec2 (8-byte aligned header + qs, no odd_blk shift).
+// 256-entry pair LUT (1024 B LDS): kvalues_iq4nl[-127..113] are exact in fp16.
+shared uint32_t iq4nl_pair_lut[256];
+
+struct a_header_t {
+    float    d;
+    uint32_t scales_h;
+    uint32_t scales_l;
+};
+
+struct a_prefetch_t {
+    uvec2 qs0;
+    uvec2 qs1;
+};
+
+a_header_t load_a_header(uint ib_k, uint half_k) {
+    a_header_t h;
+    const uvec2 w = data_a_u2[ib_k * 17u];
+    h.d        = float(unpackHalf2x16(w.x).x) * p.w_scale;
+    h.scales_h = w.x >> 16u;
+    h.scales_l = w.y;
+    return h;
+}
+
+a_prefetch_t load_a_tile(uint ib_k, uint k_block_global, uint half_k) {
+    a_prefetch_t pf;
+    const uint sub = (k_block_global & 3u) * 2u + half_k;
+    const uint qs_u2 = ib_k * 17u + 1u + sub * 2u;
+    pf.qs0 = data_a_u2[qs_u2 + 0u];
+    pf.qs1 = data_a_u2[qs_u2 + 1u];
+    return pf;
+}
+
+void store_a_tile(a_prefetch_t pf, a_header_t hdr, uint row_local, uint k_block_global, uint half_k) {
+    const uint sub = (k_block_global & 3u) * 2u + half_k;
+    const uint sl = (hdr.scales_l >> (4u * sub)) & 0xFu;
+    const uint sh = (hdr.scales_h >> (2u * sub)) & 3u;
+    const float d_sub = hdr.d * float(int(sl | (sh << 4u)) - 32);
+
+    // max(|kvalues_iq4nl|) = 127 -> safe iff abs(d_sub) * 127 <= 448 (and not NaN/Inf).
+    const bool safe = (abs(d_sub) <= (448.0 / 127.0));
+    const uvec4 qs = uvec4(pf.qs0, pf.qs1);
+    uvec4 v_lo, v_hi;
+    if (safe) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint q = qs[j];
+            const vec2 p0 = unpackHalf2x16(iq4nl_pair_lut[ q         & 0xFFu]);
+            const vec2 p1 = unpackHalf2x16(iq4nl_pair_lut[(q >>  8u) & 0xFFu]);
+            const vec2 p2 = unpackHalf2x16(iq4nl_pair_lut[(q >> 16u) & 0xFFu]);
+            const vec2 p3 = unpackHalf2x16(iq4nl_pair_lut[ q >> 24u         ]);
+            v_lo[j] = fp8_pack_u32_fast(vec4(p0.x, p1.x, p2.x, p3.x) * d_sub);
+            v_hi[j] = fp8_pack_u32_fast(vec4(p0.y, p1.y, p2.y, p3.y) * d_sub);
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint q = qs[j];
+            const vec2 p0 = unpackHalf2x16(iq4nl_pair_lut[ q         & 0xFFu]);
+            const vec2 p1 = unpackHalf2x16(iq4nl_pair_lut[(q >>  8u) & 0xFFu]);
+            const vec2 p2 = unpackHalf2x16(iq4nl_pair_lut[(q >> 16u) & 0xFFu]);
+            const vec2 p3 = unpackHalf2x16(iq4nl_pair_lut[ q >> 24u         ]);
+            v_lo[j] = fp8_pack_u32_sat(vec4(p0.x, p1.x, p2.x, p3.x) * d_sub);
+            v_hi[j] = fp8_pack_u32_sat(vec4(p0.y, p1.y, p2.y, p3.y) * d_sub);
+        }
+    }
+    const uint row_off = row_local * S_A + half_k * 2u;
+    buf_a[row_off + 0u] = v_lo;
+    buf_a[row_off + 1u] = v_hi;
+}
+
+#elif defined(DATA_A_IQ3_XXS)
+struct a_header_t {
+    float d;
+};
+
+struct a_prefetch_t {
+    uint16_t qs[4];
+    uint32_t signs;
+};
+
+a_header_t load_a_header(uint ib_k, uint half_k) {
+    a_header_t h;
+    h.d = float(data_a_packed16[ib_k].d) * p.w_scale;
+    return h;
+}
+
+a_prefetch_t load_a_tile(uint ib_k, uint k_block_global, uint half_k) {
+    a_prefetch_t pf;
+    const uint sub = (k_block_global & 3u) * 2u + half_k;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        pf.qs[i] = data_a_packed16[ib_k].qs[sub * 4u + i];
+    }
+    const uint is = 32u + 2u * sub;
+    pf.signs = pack32(u16vec2(data_a_packed16[ib_k].qs[is], data_a_packed16[ib_k].qs[is + 1u]));
+    return pf;
+}
+
+void store_a_tile(a_prefetch_t pf, a_header_t hdr, uint row_local, uint k_block_global, uint half_k) {
+    const float db = hdr.d * (0.5 * (0.5 + float(pf.signs >> 28u)));
+    // max byte in iq3xxs_grid is 62 -> safe iff abs(db) * 62 <= 448 (and not NaN/Inf).
+    const bool safe = (abs(db) <= (448.0 / 62.0));
+    const uint row_off = row_local * S_A + half_k * 2u;
+    uvec4 out_v[2];
+    if (safe) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint qs = uint(pf.qs[r]);
+            const uint sign7 = bitfieldExtract(pf.signs, int(7u * r), 7);
+            const uint signs = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
+            const uint32_t sm0 = (( signs        & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t sm1 = (((signs >> 4u) & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t g0 = iq3xxs_grid[ qs        & 0xFFu];
+            const uint32_t g1 = iq3xxs_grid[(qs >> 8u) & 0xFFu];
+            const uint32_t f0 = fp8_pack_u32_fast(vec4(unpack8(g0)) * db) ^ sm0;
+            const uint32_t f1 = fp8_pack_u32_fast(vec4(unpack8(g1)) * db) ^ sm1;
+            if ((r & 1u) == 0u) { out_v[r >> 1].xy = uvec2(f0, f1); } else { out_v[r >> 1].zw = uvec2(f0, f1); }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint qs = uint(pf.qs[r]);
+            const uint sign7 = bitfieldExtract(pf.signs, int(7u * r), 7);
+            const uint signs = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
+            const uint32_t sm0 = (( signs        & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t sm1 = (((signs >> 4u) & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t g0 = iq3xxs_grid[ qs        & 0xFFu];
+            const uint32_t g1 = iq3xxs_grid[(qs >> 8u) & 0xFFu];
+            const uint32_t f0 = fp8_pack_u32_sat(vec4(unpack8(g0)) * db) ^ sm0;
+            const uint32_t f1 = fp8_pack_u32_sat(vec4(unpack8(g1)) * db) ^ sm1;
+            if ((r & 1u) == 0u) { out_v[r >> 1].xy = uvec2(f0, f1); } else { out_v[r >> 1].zw = uvec2(f0, f1); }
+        }
+    }
+    buf_a[row_off + 0u] = out_v[0];
+    buf_a[row_off + 1u] = out_v[1];
+}
+
+#elif defined(DATA_A_IQ2_XS)
+struct a_header_t {
+    float d;
+};
+
+struct a_prefetch_t {
+    uint16_t qs[4];
+    uint16_t sc;
+};
+
+a_header_t load_a_header(uint ib_k, uint half_k) {
+    a_header_t h;
+    h.d = float(data_a_packed16[ib_k].d) * p.w_scale * 0.25;
+    return h;
+}
+
+a_prefetch_t load_a_tile(uint ib_k, uint k_block_global, uint half_k) {
+    a_prefetch_t pf;
+    const uint sub = (k_block_global & 3u) * 2u + half_k;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        pf.qs[i] = data_a_packed16[ib_k].qs[sub * 4u + i];
+    }
+    pf.sc = data_a_packed16[ib_k].scales[sub >> 1];
+    return pf;
+}
+
+void store_a_tile(a_prefetch_t pf, a_header_t hdr, uint row_local, uint k_block_global, uint half_k) {
+    const uint sub = (k_block_global & 3u) * 2u + half_k;
+    const uint sc8 = (uint(pf.sc) >> ((sub & 1u) * 8u)) & 0xFFu;
+    const float db0 = hdr.d * (0.5 + float(sc8 & 0xFu));
+    const float db1 = hdr.d * (0.5 + float(sc8 >> 4u));
+
+    // max byte in iq2xs_grid is 43 -> safe iff both abs(db0), abs(db1) <= 448/43 (explicitly NaN-safe).
+    const bool safe = (abs(db0) <= (448.0 / 43.0)) && (abs(db1) <= (448.0 / 43.0));
+    const uint row_off = row_local * S_A + half_k * 2u;
+    uvec4 out_v[2];
+    if (safe) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint qs = uint(pf.qs[r]);
+            const uint sign7 = qs >> 9u;
+            const uint signs = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
+            const uint32_t sm0 = (( signs        & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t sm1 = (((signs >> 4u) & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uvec2 g = iq2xs_grid[qs & 511u];
+            const float db = (r < 2u) ? db0 : db1;
+            const uint32_t f0 = fp8_pack_u32_fast(vec4(unpack8(g.x)) * db) ^ sm0;
+            const uint32_t f1 = fp8_pack_u32_fast(vec4(unpack8(g.y)) * db) ^ sm1;
+            if ((r & 1u) == 0u) { out_v[r >> 1].xy = uvec2(f0, f1); } else { out_v[r >> 1].zw = uvec2(f0, f1); }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint qs = uint(pf.qs[r]);
+            const uint sign7 = qs >> 9u;
+            const uint signs = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
+            const uint32_t sm0 = (( signs        & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t sm1 = (((signs >> 4u) & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uvec2 g = iq2xs_grid[qs & 511u];
+            const float db = (r < 2u) ? db0 : db1;
+            const uint32_t f0 = fp8_pack_u32_sat(vec4(unpack8(g.x)) * db) ^ sm0;
+            const uint32_t f1 = fp8_pack_u32_sat(vec4(unpack8(g.y)) * db) ^ sm1;
+            if ((r & 1u) == 0u) { out_v[r >> 1].xy = uvec2(f0, f1); } else { out_v[r >> 1].zw = uvec2(f0, f1); }
+        }
+    }
+    buf_a[row_off + 0u] = out_v[0];
+    buf_a[row_off + 1u] = out_v[1];
+}
+
+#elif defined(DATA_A_IQ3_S)
+struct a_header_t {
+    float    d;
+    uint16_t scales[2];
+    uint32_t qh0;
+    uint32_t qh1;
+};
+
+struct a_prefetch_t {
+    uint32_t qs_w0;
+    uint32_t qs_w1;
+    uint32_t qs_w2;
+    uint32_t sg_w0;
+    uint32_t sg_w1;
+    uint32_t odd_blk;
+};
+
+a_header_t load_a_header(uint ib_k, uint half_k) {
+    a_header_t h;
+    const uint base_b = ib_k * 110u;
+    const uint odd_blk = ib_k & 1u;
+    h.d         = float(data_a_packed16[ib_k].d) * p.w_scale;
+    h.scales[0] = data_a_packed16[ib_k].scales[0];
+    h.scales[1] = data_a_packed16[ib_k].scales[1];
+    const uint qh_dw = (base_b + 66u) >> 2;
+    const uint32_t q0 = data_a_u32[qh_dw + 0u];
+    const uint32_t q1 = data_a_u32[qh_dw + 1u];
+    const uint32_t q2 = (odd_blk == 0u) ? data_a_u32[qh_dw + 2u] : 0u;
+    h.qh0 = (odd_blk != 0u) ? q0 : ((q0 >> 16u) | (q1 << 16u));
+    h.qh1 = (odd_blk != 0u) ? q1 : ((q1 >> 16u) | (q2 << 16u));
+    return h;
+}
+
+a_prefetch_t load_a_tile(uint ib_k, uint k_block_global, uint half_k) {
+    a_prefetch_t pf;
+    const uint sub = (k_block_global & 3u) * 2u + half_k;
+    const uint base_b = ib_k * 110u;
+    const uint qs_dw = (base_b + 2u + sub * 8u) >> 2;
+    const uint sg_dw = (base_b + 74u + sub * 4u) >> 2;
+    pf.odd_blk = ib_k & 1u;
+    pf.qs_w0 = data_a_u32[qs_dw + 0u];
+    pf.qs_w1 = data_a_u32[qs_dw + 1u];
+    pf.qs_w2 = (pf.odd_blk == 0u) ? data_a_u32[qs_dw + 2u] : 0u;
+    pf.sg_w0 = data_a_u32[sg_dw + 0u];
+    pf.sg_w1 = (pf.odd_blk == 0u) ? data_a_u32[sg_dw + 1u] : 0u;
+    return pf;
+}
+
+void store_a_tile(a_prefetch_t pf, a_header_t hdr, uint row_local, uint k_block_global, uint half_k) {
+    const uint sub = (k_block_global & 3u) * 2u + half_k;
+    const uint sc_word = uint((sub < 4u) ? hdr.scales[0] : hdr.scales[1]);
+    const uint scale4 = (sc_word >> ((sub & 3u) * 4u)) & 0xFu;
+    const float d_sub = hdr.d * float(1u + 2u * scale4);
+
+    const uint32_t qs_lo = (pf.odd_blk != 0u) ? pf.qs_w0 : ((pf.qs_w0 >> 16u) | (pf.qs_w1 << 16u));
+    const uint32_t qs_hi = (pf.odd_blk != 0u) ? pf.qs_w1 : ((pf.qs_w1 >> 16u) | (pf.qs_w2 << 16u));
+    const uint32_t sg_u32 = (pf.odd_blk != 0u) ? pf.sg_w0 : ((pf.sg_w0 >> 16u) | (pf.sg_w1 << 16u));
+
+    const uint32_t qh_word = (sub < 4u) ? hdr.qh0 : hdr.qh1;
+    const uint qh_base = qh_word >> ((sub & 3u) * 8u);
+    // max byte in iq3s_grid is 15 -> safe iff abs(d_sub) * 15 <= 448 (and not NaN/Inf).
+    const bool safe = (abs(d_sub) <= (448.0 / 15.0));
+
+    const uint row_off = row_local * S_A + half_k * 2u;
+    uvec4 out_v[2];
+    if (safe) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint32_t qs_src = (r < 2u) ? qs_lo : qs_hi;
+            const uint qs = (qs_src >> ((r & 1u) * 16u)) & 0xFFFFu;
+            const uint qh = qh_base >> (2u * r);
+            const uint signs = sg_u32 >> (r * 8u);
+            const uint32_t sm0 = (( signs        & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t sm1 = (((signs >> 4u) & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t g0 = iq3s_grid[( qs        & 0xFFu) | ((qh & 1u) << 8u)];
+            const uint32_t g1 = iq3s_grid[((qs >> 8u) & 0xFFu) | ((qh & 2u) << 7u)];
+            const uint32_t f0 = fp8_pack_u32_fast(vec4(unpack8(g0)) * d_sub) ^ sm0;
+            const uint32_t f1 = fp8_pack_u32_fast(vec4(unpack8(g1)) * d_sub) ^ sm1;
+            if ((r & 1u) == 0u) { out_v[r >> 1].xy = uvec2(f0, f1); } else { out_v[r >> 1].zw = uvec2(f0, f1); }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            const uint32_t qs_src = (r < 2u) ? qs_lo : qs_hi;
+            const uint qs = (qs_src >> ((r & 1u) * 16u)) & 0xFFFFu;
+            const uint qh = qh_base >> (2u * r);
+            const uint signs = sg_u32 >> (r * 8u);
+            const uint32_t sm0 = (( signs        & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t sm1 = (((signs >> 4u) & 0xFu) * 0x10204080u) & 0x80808080u;
+            const uint32_t g0 = iq3s_grid[( qs        & 0xFFu) | ((qh & 1u) << 8u)];
+            const uint32_t g1 = iq3s_grid[((qs >> 8u) & 0xFFu) | ((qh & 2u) << 7u)];
+            const uint32_t f0 = fp8_pack_u32_sat(vec4(unpack8(g0)) * d_sub) ^ sm0;
+            const uint32_t f1 = fp8_pack_u32_sat(vec4(unpack8(g1)) * d_sub) ^ sm1;
+            if ((r & 1u) == 0u) { out_v[r >> 1].xy = uvec2(f0, f1); } else { out_v[r >> 1].zw = uvec2(f0, f1); }
+        }
+    }
+    buf_a[row_off + 0u] = out_v[0];
+    buf_a[row_off + 1u] = out_v[1];
+}
+#endif
+
+void main() {
+    if (p.M == 0u || p.N == 0u || p.K == 0u) {
+        return;
+    }
+
+#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XS)
+    init_iq_shmem(gl_WorkGroupSize);
+    barrier();
+#elif defined(DATA_A_IQ4_XS)
+    for (uint i = gl_LocalInvocationIndex; i < 256u; i += BLOCK_SIZE) {
+        iq4nl_pair_lut[i] = packHalf2x16(vec2(float(kvalues_iq4nl_const[i & 0xFu]), float(kvalues_iq4nl_const[i >> 4u])));
+    }
+    barrier();
+#endif
+
+    const uint wg_z = gl_WorkGroupID.z;
+    const uint num_wg_m = (p.M + BM - 1u) / BM;
+    const uint num_wg_n = (p.N + BN - 1u) / BN;
+
+    uvec2 tile = uvec2(gl_WorkGroupID.x, gl_WorkGroupID.y);
+    if (num_wg_n > 1u) {
+        const uint a_panel_bytes = max(1u, BM * (p.K >> 8) * BLOCK_BYTES);
+        tile = remap_matmul_tile(num_wg_m, num_wg_n, a_panel_bytes, GROUP_A_BUDGET);
+    }
+
+    const uint bm = tile.x * BM;
+    const uint bn = tile.y * BN;
+
+    const uint batch_idx = wg_z % p.num_batches;
+    const uint i3 = batch_idx / p.ne12;
+    const uint i2 = batch_idx % p.ne12;
+    const uint a_batch_idx = (i3 / p.broadcast3) * p.ne02 + (i2 / p.broadcast2);
+
+    const uint n_blk_row = p.stride_a >> 8;
+    const uint a_batch_blk = a_batch_idx * p.batch_stride_a;
+    const uint b_batch_row = batch_idx * p.N;
+    const uint d_batch_off = batch_idx * p.batch_stride_d;
+
+    const uint tid = gl_LocalInvocationIndex;
+    const uint a_rows_per_iter = BLOCK_SIZE >> 1;
+    const uint a_row_base = tid >> 1;
+    const uint a_half_k = tid & 1u;
+    const uint A_ITERS = (BM + a_rows_per_iter - 1u) / a_rows_per_iter;
+
+    const uint b_row_base = tid >> 2;
+    const uint b_k_chunk = tid & 3u;
+    const uint b_rows_per_iter = BLOCK_SIZE >> 2;
+    const uint B_ITERS = (BN + b_rows_per_iter - 1u) / b_rows_per_iter;
+
+    const uint num_sg_n = BN / WN;
+    const uint sg_m = (gl_SubgroupID / num_sg_n) * WM;
+    const uint sg_n = (gl_SubgroupID % num_sg_n) * WN;
+
+    const uint CM_M = WM / TM;
+    const uint CM_N = WN / TN;
+
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[CM_M][CM_N];
+    [[unroll]] for (uint m = 0u; m < CM_M; ++m) {
+        [[unroll]] for (uint n = 0u; n < CM_N; ++n) {
+            sums[m][n] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    const uint n_sb = p.K >> 8;
+    const uint stride_b_u4 = p.stride_b >> 4;
+    const uint scale_u4_off = (p.stride_b - 16u) >> 4;
+
+    // Clamp row indices once outside the K loop to eliminate bounds branches inside hot loads.
+    uint row_ib[A_ITERS];
+    a_header_t hdr_a[A_ITERS];
+    a_prefetch_t pf_a[A_ITERS];
+    [[unroll]] for (uint ai = 0u; ai < A_ITERS; ++ai) {
+        const uint row_local = ai * a_rows_per_iter + a_row_base;
+        const uint row_a = min(bm + row_local, p.M - 1u);
+        row_ib[ai] = a_batch_blk + row_a * n_blk_row;
+        if (row_local < BM) {
+            hdr_a[ai] = load_a_header(row_ib[ai], a_half_k);
+            pf_a[ai]  = load_a_tile(row_ib[ai], 0u, a_half_k);
+        }
+    }
+
+    uint b_row_off[B_ITERS];
+    uvec4 pf_b[B_ITERS];
+    [[unroll]] for (uint bi = 0u; bi < B_ITERS; ++bi) {
+        const uint row_local = bi * b_rows_per_iter + b_row_base;
+        const uint row_b = min(bn + row_local, p.N - 1u);
+        b_row_off[bi] = (b_batch_row + row_b) * stride_b_u4;
+        if (row_local < BN) {
+            pf_b[bi] = data_b_u4[b_row_off[bi] + b_k_chunk];
+        }
+    }
+
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        const uint sb_k4 = sb * 16u + b_k_chunk;
+        [[unroll]] for (uint seg = 0u; seg < 4u; ++seg) {
+            [[unroll]] for (uint ai = 0u; ai < A_ITERS; ++ai) {
+                const uint row_local = ai * a_rows_per_iter + a_row_base;
+                if (row_local < BM) {
+                    store_a_tile(pf_a[ai], hdr_a[ai], row_local, seg, a_half_k);
+                }
+            }
+            [[unroll]] for (uint bi = 0u; bi < B_ITERS; ++bi) {
+                const uint row_local = bi * b_rows_per_iter + b_row_base;
+                if (row_local < BN) {
+                    const uvec4 v = pf_b[bi];
+#if USE_B_U4
+                    buf_b[row_local * S_B + b_k_chunk] = v;
+#else
+                    const uint off_u2 = row_local * S_B + b_k_chunk * 2u;
+                    buf_b[off_u2 + 0u] = v.xy;
+                    buf_b[off_u2 + 1u] = v.zw;
+#endif
+                }
+            }
+
+            barrier();
+
+            if (seg < 3u) {
+                [[unroll]] for (uint ai = 0u; ai < A_ITERS; ++ai) {
+                    const uint row_local = ai * a_rows_per_iter + a_row_base;
+                    if (row_local < BM) {
+                        pf_a[ai] = load_a_tile(row_ib[ai], seg + 1u, a_half_k);
+                    }
+                }
+                const uint k_dw4_next = sb_k4 + (seg + 1u) * 4u;
+                [[unroll]] for (uint bi = 0u; bi < B_ITERS; ++bi) {
+                    const uint row_local = bi * b_rows_per_iter + b_row_base;
+                    if (row_local < BN) {
+                        pf_b[bi] = data_b_u4[b_row_off[bi] + k_dw4_next];
+                    }
+                }
+            } else if (sb + 1u < n_sb) {
+                [[unroll]] for (uint ai = 0u; ai < A_ITERS; ++ai) {
+                    const uint row_local = ai * a_rows_per_iter + a_row_base;
+                    if (row_local < BM) {
+                        row_ib[ai] += 1u;
+                        hdr_a[ai] = load_a_header(row_ib[ai], a_half_k);
+                        pf_a[ai]  = load_a_tile(row_ib[ai], 0u, a_half_k);
+                    }
+                }
+                const uint k_dw4_next = sb_k4 + 16u;
+                [[unroll]] for (uint bi = 0u; bi < B_ITERS; ++bi) {
+                    const uint row_local = bi * b_rows_per_iter + b_row_base;
+                    if (row_local < BN) {
+                        pf_b[bi] = data_b_u4[b_row_off[bi] + k_dw4_next];
+                    }
+                }
+            }
+
+            // Stream b_frag one at a time to lower register pressure with zero extra LDS traffic.
+            [[unroll]] for (uint ks = 0u; ks < (BK / TK); ++ks) {
+                coopmat<floate4m3_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> a_frag[CM_M];
+                [[unroll]] for (uint m = 0u; m < CM_M; ++m) {
+                    coopMatLoad(a_frag[m], buf_a, (sg_m + m * TM) * S_A + ks * (TK / 16u), S_A, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint n = 0u; n < CM_N; ++n) {
+                    coopmat<floate4m3_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> b_frag;
+#if USE_B_U4
+                    coopMatLoad(b_frag, buf_b, (sg_n + n * TN) * S_B + ks * (TK / 16u), S_B, gl_CooperativeMatrixLayoutColumnMajor);
+#else
+                    coopMatLoad(b_frag, buf_b, (sg_n + n * TN) * S_B + ks * (TK / 8u), S_B, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+                    [[unroll]] for (uint m = 0u; m < CM_M; ++m) {
+                        sums[m][n] = coopMatMulAdd(a_frag[m], b_frag, sums[m][n]);
+                    }
+                }
+            }
+
+            if (seg < 3u || sb + 1u < n_sb) {
+                barrier();
+            }
+        }
+    }
+
+    // Wait for all subgroups to finish reading buf_a before reusing it as epilogue staging.
+    barrier();
+
+    const uint d_sg_base = gl_SubgroupID * ((TM * TN) / 4u);
+    const uint d_stride_st = TM / 4u;
+    const uint lane = gl_SubgroupInvocationID;
+    const bool vec4_ok = p.d_vec4_aligned != 0u && ((p.M | p.stride_d | d_batch_off) & 3u) == 0u;
+    const uint stride_d_v4 = p.stride_d >> 2;
+    const uint d_batch_v4 = d_batch_off >> 2;
+
+    [[unroll]] for (uint n = 0u; n < CM_N; ++n) {
+        const uint n_tile = bn + sg_n + n * TN;
+        if (n_tile >= p.N) {
+            continue;
+        }
+        // Load all TN column scales once per n tile and broadcast via subgroupShuffle (works on Wave32 & Wave64).
+        const float my_sb = (lane < TN && n_tile + lane < p.N)
+            ? uintBitsToFloat(data_b_u4[(b_batch_row + n_tile + lane) * stride_b_u4 + scale_u4_off].x) * p.inv_w_scale
+            : 0.0;
+
+        [[unroll]] for (uint m = 0u; m < CM_M; ++m) {
+            const uint m_tile = bm + sg_m + m * TM;
+            coopMatStore(sums[m][n], buf_a, d_sg_base, d_stride_st, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupBarrier();
+            if (vec4_ok) {
+                for (uint i = lane; i < (TM * TN) / 4u; i += gl_SubgroupSize) {
+                    const uint elem_idx = i * 4u;
+                    const uint row_in_tile = elem_idx % TM;
+                    const uint col_in_tile = elem_idx / TM;
+                    const uint gm = m_tile + row_in_tile;
+                    const uint gn = n_tile + col_in_tile;
+                    const float scale_b = subgroupShuffle(my_sb, col_in_tile);
+                    if (gm < p.M && gn < p.N) {
+                        const vec4 v = uintBitsToFloat(buf_a[d_sg_base + i]) * scale_b;
+                        data_d_v4[d_batch_v4 + gn * stride_d_v4 + (gm >> 2)] = v;
+                    }
+                }
+            } else {
+                for (uint i = lane; i < TM * TN; i += gl_SubgroupSize) {
+                    const uint row_in_tile = i % TM;
+                    const uint col_in_tile = i / TM;
+                    const uint gm = m_tile + row_in_tile;
+                    const uint gn = n_tile + col_in_tile;
+                    const float scale_b = subgroupShuffle(my_sb, col_in_tile);
+                    if (gm < p.M && gn < p.N) {
+                        const uint bits = buf_a[d_sg_base + (i >> 2)][i & 3u];
+                        data_d[d_batch_off + gn * p.stride_d + gm] = uintBitsToFloat(bits) * scale_b;
+                    }
+                }
+            }
+            subgroupBarrier();
+        }
+    }
+}

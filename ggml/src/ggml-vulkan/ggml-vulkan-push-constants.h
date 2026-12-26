@@ -33,6 +33,17 @@ struct vk_mat_mat_push_constants {
     uint32_t a_index_size = 0;
 };
 
+struct vk_mat_mat_q_f8_push_constants {
+    uint32_t M; uint32_t N; uint32_t K;
+    uint32_t stride_a; uint32_t stride_b; uint32_t stride_d;
+    uint32_t batch_stride_a; uint32_t batch_stride_d;
+    uint32_t num_batches;
+    uint32_t ne02; uint32_t ne12; uint32_t broadcast2; uint32_t broadcast3;
+    uint32_t d_vec4_aligned;
+    float w_scale;
+    float inv_w_scale;
+};
+
 struct vk_mat_mat_stream_k_fixup_push_constants {
     uint32_t M; uint32_t N;
     uint32_t BM; uint32_t BN;
