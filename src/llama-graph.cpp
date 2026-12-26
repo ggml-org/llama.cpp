@@ -4419,9 +4419,12 @@ ggml_tensor * llm_graph_context::build_rs(
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
 
     // Clear a single state which will then be copied to the other cleared states.
-    // Note that this is a no-op when the view is zero-sized.
-    ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
-    ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
+    // Note that this is a no-op when the view is zero-sized. Quantized state rows
+    // (e.g. Q8_0) are zeroed directly via ggml_backend_tensor_memset in apply().
+    if (!ggml_is_quantized(states->type)) {
+        ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+        ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
+    }
 
     // copy states
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
@@ -4533,7 +4536,8 @@ ggml_tensor * llm_graph_context::build_rs(
     const bool in_place = inp->rs_in_place && !get_state_rows && !gathered;
 
     // the snapshot mode is fixed per context, so the graph shape is stable
-    const bool from_cache = !gathered && !kv_state->get_rs_snapshots();
+    // non-F32 recurrent states always gather via ggml_get_rows into F32 registers
+    const bool from_cache = !gathered && !kv_state->get_rs_snapshots() && s->type == GGML_TYPE_F32;
     GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
