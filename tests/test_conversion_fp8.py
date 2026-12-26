@@ -158,6 +158,28 @@ class TestFP8Conversion(unittest.TestCase):
         expected = scale.repeat_interleave(2, 0).repeat_interleave(16, 1)[:3, :32]
         np.testing.assert_array_equal(data, expected.numpy())
 
+    def test_compressed_mxfp4_experts(self):
+        # E2M1 codes, low nibble first, one E8M0 exponent per 32 values
+        codes = torch.arange(64, dtype=torch.uint8).reshape(2, 32) % 16
+        packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        exponents = torch.tensor([[126], [128]], dtype=torch.uint8)
+        magnitude = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+        values = magnitude[(codes & 7).long()] * (1 - 2 * (codes >> 3).float()) * (exponents.float() - 127).exp2()
+        tensors = {}
+        for i in range(2):
+            for proj in ("gate", "up", "down"):
+                prefix = f"model.layers.0.mlp.experts.{i}.{proj}_proj.weight"
+                tensors[prefix + "_packed"] = packed.clone()
+                tensors[prefix + "_scale"] = exponents.clone()
+        config = {"quant_method": "compressed-tensors", "format": "mxfp4-pack-quantized", "config_groups": {
+            "group_0": {"weights": {"type": "float", "num_bits": 4, "strategy": "group", "group_size": 32}},
+        }}
+        result = self.convert(Qwen2MoeModel, tensors, ftype=gguf.LlamaFileType.ALL_F32, hparams_override={"quantization_config": config})
+        for name in ("blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"):
+            dtype, data = result[name]
+            self.assertEqual(dtype, gguf.GGMLQuantizationType.F32)
+            np.testing.assert_array_equal(data, torch.stack((values, values)).numpy())
+
     def test_mixed_compressed_fp8_block_layout_errors(self):
         name = "model.layers.0.self_attn.q_proj.weight"
         tensors = {
@@ -989,10 +1011,13 @@ class TestQwen4ExpPleScale(unittest.TestCase):
     TABLE = "per_layer_token_embd.weight"
     SCALE = "per_layer_token_embd.scale"
 
-    def convert(self, ftype=gguf.LlamaFileType.GUESSED, scaled=True, quant_method="modelopt", **kwargs):
+    def convert(self, ftype=gguf.LlamaFileType.GUESSED, scaled=True, quant_method="modelopt", shard_scales=None, quant_config=None, **kwargs):
         # shard 1 first: the row order must follow the shard index
         tensors = {self.PREFIX + f"shard_{i}.weight": self.SHARDS[i].to(torch.float8_e4m3fn) for i in (1, 0)}
-        if scaled:
+        if shard_scales is not None:
+            for i, scale in enumerate(shard_scales):
+                tensors[self.PREFIX + f"shard_{i}.weight_scale"] = scale
+        elif scaled:
             tensors[self.PREFIX + "weight_scale"] = torch.tensor([0.25], dtype=torch.bfloat16)
         hparams = {
             "model_type": "qwen4exp",
@@ -1000,7 +1025,7 @@ class TestQwen4ExpPleScale(unittest.TestCase):
             "num_hidden_layers": 2,
             "mtp_num_hidden_layers": 1,
             "split_ngram_parts": 2,
-            "quantization_config": {"quant_method": quant_method},
+            "quantization_config": quant_config or {"quant_method": quant_method},
         }
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -1058,6 +1083,42 @@ class TestQwen4ExpPleScale(unittest.TestCase):
                 np.testing.assert_array_equal(data, values * 0.25)
                 with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
                     self.convert(scaled=False, **kwargs)
+
+    def test_per_shard_channel_scales(self):
+        # compressed-tensors FP8 with one scale per shard row, no shared scale
+        scales = (torch.tensor([[0.5], [2.0]], dtype=torch.bfloat16), torch.tensor([[0.25], [4.0]], dtype=torch.bfloat16))
+        config = {"quant_method": "compressed-tensors", "format": "float-quantized",
+                  "config_groups": {"group_0": {"weights": {"type": "float", "num_bits": 8, "strategy": "channel"}}}}
+        result = self.convert(ftype=gguf.LlamaFileType.ALL_F32, shard_scales=scales, quant_config=config)
+        self.assertEqual(set(result), {self.TABLE})
+        dtype, data = result[self.TABLE]
+        self.assertEqual(dtype, gguf.GGMLQuantizationType.F32)
+        np.testing.assert_array_equal(data, (torch.cat(self.SHARDS) * torch.cat(scales).float()).numpy())
+
+    MX_CONFIG = {"quant_method": "compressed-tensors", "format": "mixed-precision", "config_groups": {
+        "group_0": {"format": "mxfp8-quantized", "weights": {"type": "float", "num_bits": 8, "strategy": "group", "group_size": 32}},
+        "group_1": {"format": "mxfp4-pack-quantized", "weights": {"type": "float", "num_bits": 4, "strategy": "group", "group_size": 32}},
+    }}
+
+    def test_mxfp8_shard_scales(self):
+        # Intel AutoRound layout: MXFP8 n-gram shards with one E8M0 exponent per 32 values
+        exponents = (torch.tensor([[126], [128]], dtype=torch.uint8), torch.tensor([[127], [129]], dtype=torch.uint8))
+        for ftype in (gguf.LlamaFileType.GUESSED, gguf.LlamaFileType.ALL_F32):
+            with self.subTest(ftype=ftype):
+                result = self.convert(ftype=ftype, shard_scales=exponents, quant_config=self.MX_CONFIG)
+                self.assertEqual(set(result), {self.TABLE})
+                dtype, data = result[self.TABLE]
+                expected = torch.cat(self.SHARDS) * (torch.cat(exponents).float() - 127).exp2()
+                np.testing.assert_array_equal(gguf.dequantize(data, dtype), expected.numpy())
+
+    def test_unsupported_mixed_precision_groups(self):
+        scales = tuple(torch.full((2, 1), 127, dtype=torch.uint8) for _ in self.SHARDS)
+        config = json.loads(json.dumps(self.MX_CONFIG))
+        config["config_groups"]["group_1"]["format"] = "int-quantized"
+        with self.assertRaisesRegex(ValueError, "unsupported block/group scale"):
+            self.convert(shard_scales=scales, quant_config=config)
+        with self.assertRaisesRegex(NotImplementedError, r"'mixed-precision' with config groups \['int-quantized', 'mxfp8-quantized'\] is not supported yet"):
+            self.convert(ftype=gguf.LlamaFileType.MOSTLY_F16, shard_scales=scales, quant_config=config)
 
 
 if __name__ == "__main__":
