@@ -214,6 +214,21 @@ static void test(void) {
         }
     }
 
+    {
+        common_params base;
+        base.speculative.draft.mparams.path = "draft.gguf";
+        base.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+        assert(common_base_params_to_speculative(base).split_mode == LLAMA_SPLIT_MODE_TENSOR);
+
+        base.speculative.draft.devices = { nullptr }; // -devd none
+        const auto draft = common_base_params_to_speculative(base);
+        assert(draft.devices == base.speculative.draft.devices);
+        assert(draft.split_mode == LLAMA_SPLIT_MODE_LAYER);
+
+        base.split_mode = LLAMA_SPLIT_MODE_NONE;
+        assert(common_base_params_to_speculative(base).split_mode == LLAMA_SPLIT_MODE_NONE);
+    }
+
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
     for (int ex = 0; ex < LLAMA_EXAMPLE_COUNT; ex++) {
         try {
