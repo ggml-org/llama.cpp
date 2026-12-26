@@ -1,5 +1,5 @@
-// checks the MUL_MAT+ADD packs of the Metal graph reorder (devices, pack readers, src1 rows), and that the encoder fuses
-// no MUL_MAT+ADD the reorder leaves unpacked
+// checks the MUL_MAT+ADD packs of the Metal graph reorder (devices, pack readers, src1 rows), that the encoder fuses
+// no MUL_MAT+ADD the reorder leaves unpacked, and that the fusion alloc deps match the reordered graph
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -8,6 +8,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -273,13 +274,65 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+// v7 and v8 are ADDs in a row that do not fuse, and the reorder runs v8 before v5
+// a dep that keeps v5 until v8 then ends before v5 is computed, and v2 gets the memory of x while v8 still needs x
+static bool check_alloc_deps_after_reorder() {
+    ggml_backend_t gpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t backends[] = { gpu, cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+
+    ggml_context * ctx = graph_ctx();
+    ggml_tensor * x  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_k);
+    ggml_tensor * v1 = ggml_scale(ctx, x, 0.7f);
+    ggml_tensor * v2 = ggml_add(ctx, v1, x);
+    ggml_tensor * v3 = ggml_sub(ctx, x, v2);
+    ggml_tensor * v4 = ggml_neg(ctx, v1);
+    ggml_tensor * v5 = ggml_add(ctx, v2, v3);
+    ggml_tensor * v6 = ggml_sub(ctx, v2, x);
+    ggml_tensor * v7 = ggml_add(ctx, v5, v6);
+    ggml_tensor * v8 = ggml_add(ctx, v4, x); // 0.3*x
+    ggml_set_input(x);
+    ggml_set_output(v8);
+
+    const std::vector<ggml_tensor *> nodes = { v1, v2, v3, v4, v5, v6, v7, v8 };
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    expand_all(graph, nodes);
+    for (ggml_tensor * t : nodes) {
+        ggml_backend_sched_set_tensor_backend(sched, t, gpu);
+    }
+    ggml_backend_sched_alloc_graph(sched, graph);
+
+    std::vector<float> data(n_k);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = (float) i;
+    }
+    ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+    ggml_backend_sched_graph_compute(sched, graph);
+    ggml_backend_tensor_get(v8, data.data(), 0, ggml_nbytes(v8));
+
+    int n_bad = 0;
+    for (size_t i = 0; i < data.size(); ++i) {
+        n_bad += std::fabs(data[i] - 0.3f*(float) i) <= 1e-3f ? 0 : 1;
+    }
+
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+
+    const bool ok = n_bad == 0;
+    std::printf("alloc deps of a reordered graph, wrong values %d (expected 0): %s\n", n_bad, ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_alloc_deps_after_reorder() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
