@@ -28,7 +28,7 @@ layout(constant_id = 5) const bool BIAS = false;
 layout(constant_id = 6) const bool DOWN_SUM = false;
 layout(constant_id = 7) const uint OP = 0;           // the GLU op (ggml_glu_op)
 layout(constant_id = 8) const uint KSPLIT = 1;       // gate+up: subgroups that split K for the same rows
-const uint MAX_ROWS = 2;                             // the most ROWS (see ggml_vk_moe_vec_config)
+const uint MAX_ROWS = 4;                             // the most ROWS (see ggml_vk_moe_vec_config)
 const uint ROW_LANES = SG * KSPLIT;                  // the lanes that work on the same rows
 
 #include "unary_ops.glsl"
