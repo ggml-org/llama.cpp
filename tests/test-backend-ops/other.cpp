@@ -4176,6 +4176,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     }
+    for (ggml_type dst_type : {GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL}) {
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, dst_type, GGML_TYPE_I32, { 256, 5, 1, 3 }, { 1, 1 }, 1, false));
+    }
 
     // sycl backend will limit task global_range < MAX_INT
     // test cases for 2D im2col with large input W and H (occurs in stable-diffusion)
@@ -5166,6 +5169,12 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {8192, 515, 1, 1}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_BF16, {8192, 515, 1, 1}));
+
+    for (int r : {1, 512}) {
+        for (ggml_type dst_type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, dst_type, GGML_TYPE_I64, {128, 4096, 8, 1}, {1, 1}, r));
+        }
+    }
 
 
     for (int64_t n : {256, 1024}) {
