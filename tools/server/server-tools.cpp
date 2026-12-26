@@ -3262,7 +3262,7 @@ void server_tools::setup_tasks_routes() {
                 return true;
             }
             for (int idle = 0; ; idle++) {
-                server_task_result_ptr result = client->events.recv_with_timeout({client->id}, 1);
+                server_task_result_ptr result = client->events.recv_with_timeout({client->id}, std::chrono::seconds(1));
                 if (req.should_stop()) {
                     return false;
                 }
