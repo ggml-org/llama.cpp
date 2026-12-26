@@ -11,6 +11,10 @@ export const DEFAULT_REASONING_EFFORT = ReasoningEffort.MEDIUM;
 /** The reasoning effort row's label, in the desktop and phone model pickers. */
 export const REASONING_EFFORT_ROW_LABEL = 'Reasoning';
 
+/** The button under a reasoning block that ends its reasoning while it streams */
+export const SKIP_REASONING_LABEL = 'Skip reasoning';
+export const SKIP_REASONING_TITLE = 'End the reasoning now and let the answer go on';
+
 export const REASONING_EFFORT_LABELS: Record<string, string> = {
 	[ReasoningEffort.HIGH]: 'High',
 	[ReasoningEffort.LOW]: 'Low',
