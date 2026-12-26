@@ -331,7 +331,7 @@ void ggml_vk_check_results_1(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
 bool ggml_vk_lightning_indexer_k_type_supported(ggml_type type);
 void ggml_vk_print_device_fault_info(const vk_device& device);
 uint64_t ggml_vk_get_node_flops(const ggml_tensor * node);
-void ggml_vk_print_node_list(const ggml_cgraph * cgraph, int start, int end);
+std::string ggml_vk_format_node_list(const ggml_cgraph * cgraph, int start, int end);
 void ggml_vk_print_device_lost_info(const vk_device& device);
 // true the first time, which also logs the loss
 bool ggml_vk_set_device_lost(const vk_device& device);
