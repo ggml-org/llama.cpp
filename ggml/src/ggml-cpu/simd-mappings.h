@@ -59,6 +59,10 @@ extern "C" {
         return res;
     }
 #elif defined(__F16C__)
+    // Load F16 value assuming it's safe to read 8 bytes (so vcvtph2ps can use m64 operand)
+    static inline float f16c_unsafe(const ggml_fp16_t * x) {
+        return _mm_cvtss_f32(_mm_cvtph_ps(_mm_loadu_si64(x)));
+    }
     #ifdef _MSC_VER
         #define GGML_CPU_COMPUTE_FP16_TO_FP32(x) _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x)))
         #define GGML_CPU_COMPUTE_FP32_TO_FP16(x) _mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(x), 0), 0)
