@@ -1714,7 +1714,11 @@ static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
     } else if (j.is_boolean()) {
         return mk_val<value_bool>(j.get<bool>());
     } else if (j.is_number_integer()) {
-        return mk_val<value_int>(j.get<int64_t>());
+        const int64_t val = j.get<int64_t>();
+        if (val < 0 && j.dump()[0] != '-') {
+            return mk_val<value_int>(j.get<uint64_t>(), value_int_t::from_unsigned{});
+        }
+        return mk_val<value_int>(val);
     } else if (j.is_number_float()) {
         return mk_val<value_float>(j.get<double>());
     } else if (j.is_string()) {
@@ -1933,7 +1937,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
     } else if (is_val<value_bool>(val)) {
         oss << (val->as_bool() ? "true" : "false");
     } else if (is_val<value_int>(val)) {
-        oss << val->as_int();
+        oss << val->as_string().str();
     } else if (is_val<value_float>(val)) {
         oss << float_json(val->as_float());
     } else if (is_val<value_string>(val)) {

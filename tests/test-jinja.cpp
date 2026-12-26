@@ -1691,6 +1691,13 @@ static void test_literals(testing & t) {
         "42"
     );
 
+    // gh-35803: unsigned 64-bit integers must not turn negative
+    test_template(t, "uint64 integer",
+        "{{ x }}|{{ x|tojson }}|{{ data|tojson }}",
+        json::parse(R"({"x": 18446744073709551615, "data": {"maximum": 18446744073709551615}})"),
+        "18446744073709551615|18446744073709551615|{\"maximum\": 18446744073709551615}"
+    );
+
     test_template(t, "float|abs",
         "{{ -3.14 | abs }}",
         json::object(),
