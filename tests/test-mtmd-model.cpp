@@ -4959,6 +4959,44 @@ static void run_encode(run_ctx & rc, const test_model & tm) {
     }
 }
 
+// encode full batches of the same chunk, like the server does with several images of the same size
+static void run_encode_batch(run_ctx & rc, const test_model & tm) {
+    auto inputs = make_inputs(tm);
+    for (auto & inp : inputs) {
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        const std::string text = mtmd_default_marker();
+        mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+        const mtmd_bitmap * bmp = inp.bmp.ptr.get();
+        if (mtmd_tokenize(rc.ctx, chunks.ptr.get(), &txt, &bmp, 1) != 0) {
+            rc.fail(inp.name, "failed to tokenize");
+            return;
+        }
+        for (size_t i = 0; i < chunks.size(); i++) {
+            const mtmd_input_chunk * chunk = chunks[i];
+            if (mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                continue;
+            }
+            mtmd::batch_ptr batch(mtmd_batch_init(rc.ctx));
+            int n_batch = 0;
+            while (mtmd_batch_add_chunk(batch.get(), chunk) == 0) {
+                n_batch++;
+            }
+            if (n_batch < 2) {
+                continue;
+            }
+            const std::string name = fmt("%s, chunk %zu x%d", inp.name.c_str(), i, n_batch);
+            if (mtmd_batch_encode(batch.get()) != 0) {
+                rc.fail(name, "failed to encode");
+                return;
+            }
+            const size_t n_rows = mtmd_input_chunk_get_n_tokens(chunk) * n_batch;
+            const float * embd = mtmd_batch_get_output_embd(batch.get(), chunk);
+            // the outputs of the copies are contiguous
+            rc.check(name, std::vector<float>(embd, embd + n_rows * tm.n_embd_out), n_rows);
+        }
+    }
+}
+
 // push a few seconds of audio in pieces, then read every row
 static void run_stream(run_ctx & rc, const test_model & tm) {
     const std::string name = "stream";
@@ -5026,6 +5064,9 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     run_ctx rc = { bc, ctx.get(), mtmd_get_compute_buffer_size(ctx.get()), outputs };
     if (tm.vision || tm.audio) {
         run_encode(rc, tm);
+    }
+    if (tm.vision) {
+        run_encode_batch(rc, tm);
     }
     if (tm.stream) {
         run_stream(rc, tm);

@@ -197,6 +197,7 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         model(model),
         backends(backends),
         max_nodes(model.max_nodes),
+        batch_max_tokens(params.batch_max_tokens),
         flash_attn_type(params.flash_attn_type) {
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_AUTO && !model.flash_attn_auto) {
         flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
@@ -212,8 +213,25 @@ mtmd_subcontext::mtmd_subcontext(const mtmd_model & model, mtmd_backends & backe
         support_batch = mtmd_get_graph_builder(this, batch)->support_batch();
     }
     if (params.warmup) {
+        fill_dummy_batch(batch);
         warmup(batch);
     }
+}
+
+void mtmd_subcontext::fill_dummy_batch(mtmd_image_f32_batch & batch) const {
+    GGML_ASSERT(batch.entries.size() == 1);
+    if (!support_batch) {
+        return;
+    }
+    // round up: smaller images can fill the batch better
+    const int n_tokens = std::max(1, model.n_output_tokens(&batch.entries[0]));
+    const int n_batch  = std::max(1, (int) std::ceil((double) batch_max_tokens / n_tokens));
+
+    // the graph only reads the sizes, so the copies have no data
+    mtmd_image_f32 img = batch.entries[0];
+    img.set_size(img.get_size(), true, false);
+    batch.entries.resize(n_batch, img);
+    LOG_INF("%s: warmup with batch size = %d\n", __func__, n_batch);
 }
 
 mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
@@ -352,6 +370,7 @@ void mtmd_subcontext::warmup_steps() {
                 img.set_size({tile_size, tile_size * model.hparams.preproc_max_tiles}, true, false);
                 mtmd_image_f32_batch batch;
                 batch.entries.push_back(std::move(img));
+                fill_dummy_batch(batch);
                 reserve_step(batch, {});
             } break;
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
