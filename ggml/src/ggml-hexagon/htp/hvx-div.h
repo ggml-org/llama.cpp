@@ -51,6 +51,21 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f16(HVX_Vector vec1_hf, HVX
     return HVX_OP_MUL_F16(vec1_hf, const_inv_hf);
 }
 
+// v69: the qf16 reciprocal and the f16 reciprocal constant below are only good to ~1e-4, which flips the last f16
+// bit in ~40% of the results. Do the division in f32 (Newton reciprocal) and round once to f16.
+static inline HVX_Vector hvx_div_f16_v69_const(HVX_Vector vec_hf, HVX_Vector inv_sf) {
+    HVX_VectorPair p = hvx_vec_f16_to_f32(vec_hf);
+    return hvx_vec_f32_to_f16(hvx_vec_mul_f32_f32(Q6_V_lo_W(p), inv_sf), hvx_vec_mul_f32_f32(Q6_V_hi_W(p), inv_sf));
+}
+
+static inline HVX_Vector hvx_div_f16_v69(HVX_Vector vec1, HVX_Vector vec2, HVX_Vector f32_nan_inf_mask) {
+    HVX_VectorPair p1  = hvx_vec_f16_to_f32(vec1);
+    HVX_VectorPair p2  = hvx_vec_f16_to_f32(vec2);
+    HVX_Vector     r0  = hvx_vec_mul_f32_f32(Q6_V_lo_W(p1), hvx_vec_inverse_f32_guard(Q6_V_lo_W(p2), f32_nan_inf_mask));
+    HVX_Vector     r1  = hvx_vec_mul_f32_f32(Q6_V_hi_W(p1), hvx_vec_inverse_f32_guard(Q6_V_hi_W(p2), f32_nan_inf_mask));
+    return hvx_vec_f32_to_f16(r0, r1);
+}
+
 #define hvx_div_scaler_f16_loop_body(dst_type, src_type, vec_store)                                    \
     do {                                                                                               \
         dst_type * restrict vdst = (dst_type *) dst;                                                   \
@@ -66,7 +81,9 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f16(HVX_Vector vec1_hf, HVX
         _Pragma("unroll(4)")                                                                           \
         for (; i < nvec; i++) {                                                                        \
             HVX_Vector res;                                                                            \
-            if (__HVX_ARCH__ < 79) {                                                                   \
+            if (__HVX_ARCH__ < 73) {                                                                   \
+                res = hvx_div_f16_v69_const(vsrc[i], val_vec_f32);                                     \
+            } else if (__HVX_ARCH__ < 79) {                                                            \
                 res = hvx_div_mul_f16_const_using_f16(vsrc[i], val_vec_f16);                           \
             } else {                                                                                   \
                 res = hvx_div_mul_f16_const_using_f32(vsrc[i], val_vec_f32, hf_one);                   \
@@ -75,7 +92,9 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f16(HVX_Vector vec1_hf, HVX
         }                                                                                              \
         if (nloe) {                                                                                    \
             HVX_Vector res;                                                                            \
-            if (__HVX_ARCH__ < 79) {                                                                   \
+            if (__HVX_ARCH__ < 73) {                                                                   \
+                res = hvx_div_f16_v69_const(vsrc[i], val_vec_f32);                                     \
+            } else if (__HVX_ARCH__ < 79) {                                                            \
                 res = hvx_div_mul_f16_const_using_f16(vsrc[i], val_vec_f16);                           \
             } else {                                                                                   \
                 res = hvx_div_mul_f16_const_using_f32(vsrc[i], val_vec_f32, hf_one);                   \
@@ -153,7 +172,9 @@ static inline HVX_Vector hvx_vec_div_f16_using_f32(HVX_Vector vec1, HVX_Vector v
 
 // Hybrid approach: f16 reciprocal for <v79, f32 precision for >=v79
 static inline HVX_Vector hvx_vec_hybrid_div_f16(HVX_Vector vec1, HVX_Vector vec2, HVX_Vector f32_nan_inf_mask, HVX_Vector f16_nan_inf_mask, HVX_Vector vec_hf_one_1_0) {
-#if __HVX_ARCH__ < 79
+#if __HVX_ARCH__ < 73
+    return hvx_div_f16_v69(vec1, vec2, f32_nan_inf_mask);
+#elif __HVX_ARCH__ < 79
     // For older architectures, use f16 reciprocal to avoid NaN/-inf issues
     HVX_Vector vec2_inv = hvx_vec_inverse_f16_guard(vec2, f16_nan_inf_mask);
     return HVX_OP_MUL_F16(vec1, vec2_inv);

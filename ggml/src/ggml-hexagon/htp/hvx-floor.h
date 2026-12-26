@@ -105,4 +105,32 @@ static inline HVX_Vector hvx_vec_ceil_f32(HVX_Vector in_vec) {
     return Q6_V_vmux_QVV(q_zero, in_vec, vout);
 }
 
+// Native FP16 ceil on the raw halfword bits: no f16->f32->f16 conversion, so it does not depend on the
+// qf32 conversion path. For positive values round the magnitude up by adding the fraction mask and clearing
+// it (a carry into the exponent is the correct result); for negative values truncate the magnitude.
+static inline HVX_Vector hvx_vec_ceil_f16(HVX_Vector in_vec) {
+    const HVX_Vector zero    = Q6_V_vzero();
+    const HVX_Vector exp_msk = Q6_Vh_vsplat_R(0x1f);
+    const HVX_Vector bias    = Q6_Vh_vsplat_R(15);
+    const HVX_Vector ten     = Q6_Vh_vsplat_R(10);
+    const HVX_Vector mant    = Q6_Vh_vsplat_R(0x3ff);
+
+    HVX_VectorPred q_neg = Q6_Q_vcmp_gt_VhVh(zero, in_vec);
+
+    HVX_Vector e  = Q6_Vh_vsub_VhVh(Q6_V_vand_VV(Q6_Vh_vasr_VhR(in_vec, 10), exp_msk), bias);
+    HVX_VectorPred q_small = Q6_Q_vcmp_gt_VhVh(zero, e);  // |x| < 1
+
+    HVX_Vector ec = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(e, zero), ten);  // 0..10 (>=10: already integral, inf, nan)
+    HVX_Vector fm = Q6_Vh_vasr_VhVh(mant, ec);                         // fraction bits mask
+
+    HVX_Vector add = Q6_V_vmux_QVV(q_neg, zero, fm);
+    HVX_Vector r   = Q6_V_vand_VV(Q6_Vh_vadd_VhVh(in_vec, add), Q6_V_vnot_V(fm));
+
+    HVX_Vector small_r = Q6_V_vmux_QVV(q_neg, Q6_Vh_vsplat_R(0x8000), Q6_Vh_vsplat_R(0x3c00));
+    r = Q6_V_vmux_QVV(q_small, small_r, r);
+
+    HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(in_vec, Q6_Vh_vsplat_R(0x7fff)), zero);
+    return Q6_V_vmux_QVV(q_zero, in_vec, r);
+}
+
 #endif /* HVX_FLOOR_H */
