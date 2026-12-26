@@ -1488,6 +1488,11 @@ static void llama_sampler_top_k_backend_apply(
         struct llama_sampler_data * data) {
     auto * sctx = (llama_sampler_top_k *) smpl->ctx;
 
+    // ggml_top_k needs k <= number of candidates, a larger k keeps all of them
+    if (sctx->k > ggml_nelements(data->logits)) {
+        return;
+    }
+
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
     struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
