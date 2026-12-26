@@ -12,6 +12,8 @@
 #include "server-common.h"
 #include "mtmd-helper.h"
 
+struct mongrelkv_stored_page;
+
 
 enum server_task_type {
     SERVER_TASK_TYPE_COMPLETION,
@@ -263,6 +265,14 @@ struct server_task {
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
 
+    // optional sparse-layer MongrelKV page injected before prompt tokens
+    std::shared_ptr<const mongrelkv_stored_page> mkkv_page;
+    int32_t mkkv_pos_offset = 0;
+
+    bool has_mongrel_kv() const {
+        return mkkv_page != nullptr;
+    }
+
     server_task() = default;
 
     server_task(server_task_type type) : type(type) {}
@@ -358,9 +368,9 @@ struct server_task {
         return id_parent != -1;
     }
 
-    // embedding and rerank tasks always process their whole prompt, their state is never reused
+    // embedding, rerank, and MongrelKV-injected tasks never reuse or retain slot KV state
     bool is_stateless() const {
-        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK;
+        return type == SERVER_TASK_TYPE_EMBEDDING || type == SERVER_TASK_TYPE_RERANK || has_mongrel_kv();
     }
 };
 
@@ -460,6 +470,12 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
+
+    // optional MongrelKV injection telemetry (omitted from JSON unless mkkv_injected == true)
+    bool     mkkv_injected   = false;
+    uint32_t mkkv_n_tokens   = 0;
+    double   mkkv_dequant_ms = 0.0;
+    double   mkkv_inject_ms  = 0.0;
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop

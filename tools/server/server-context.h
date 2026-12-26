@@ -28,6 +28,7 @@ struct server_context_meta {
     bool has_cap_chat;
     bool has_cap_tts;
     bool has_audio_stream; // realtime transcription, see mtmd_support_audio_stream()
+    bool supports_mongrel_kv;
     std::vector<std::string> tts_voices; // predefined voices of the audio generation model
     json json_ui_settings;
     int slot_n_ctx;
@@ -144,6 +145,8 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t post_mongrelkv_pages;
+    server_http_context::handler_t delete_mongrelkv_page;
 
     // to be used in router mode
     json get_model_info() const;

@@ -1190,8 +1190,8 @@ int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info>
             continue;
         }
 
-        // tokens of this slot with cells in the cache
-        const int32_t n_cached = slot.prompt->n_tokens() - n_undecoded[i];
+        // tokens of this slot with cells in the cache (including externally injected KV cells)
+        const int32_t n_cached = slot.kv_pos_offset + slot.prompt->n_tokens() - n_undecoded[i];
         GGML_ASSERT(n_cached >= 0);
 
         // a request with nothing in the cache frees nothing
@@ -1249,7 +1249,7 @@ bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, 
 
     for (const auto & other : slots) {
         if (other.id != slot->id && can_release_cells(other)) {
-            n_others += (other.is_paused ? other.n_preempt_tokens : other.prompt->n_tokens()) + 1;
+            n_others += (other.is_paused ? other.n_preempt_tokens : (other.kv_pos_offset + other.prompt->n_tokens())) + 1;
         }
     }
 

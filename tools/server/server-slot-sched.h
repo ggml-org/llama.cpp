@@ -239,6 +239,7 @@ struct server_slot_info {
     bool audio_wait = false;
     uint64_t preempt_epoch = 0; // number of released requests when it was paused
     int32_t n_preempt_tokens = 0; // tokens that a paused request has to recompute
+    int32_t kv_pos_offset = 0; // externally injected KV cells owned by this slot (e.g. MongrelKV)
 };
 
 struct server_slot_plan {
