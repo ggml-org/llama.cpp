@@ -136,6 +136,58 @@ struct test_pool1d : public test_case {
     }
 };
 
+
+struct test_pool1d_offset_view : public test_case {
+    const ggml_op_pool pool_type;
+
+    explicit test_pool1d_offset_view(ggml_op_pool pool_type) : pool_type(pool_type) {}
+
+    std::string vars() override {
+        return VARS_TO_STR1(pool_type) + ",type_input=f32,ne_input=[12,2,2,2],offset_view=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 12, 2, 2, 3);
+        ggml_tensor * input = ggml_view_4d(ctx, storage, 12, 2, 2, 2,
+                storage->nb[1], storage->nb[2], storage->nb[3], storage->nb[3]);
+        ggml_set_name(input, "input");
+
+        if (pool_type == GGML_OP_POOL_MAX) {
+            return ggml_pool_1d(ctx, input, pool_type, 4, 4, 0);
+        }
+        return ggml_pool_1d(ctx, input, pool_type, 3, 2, 5);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (pool_type == GGML_OP_POOL_AVG) {
+            return test_case::err(a, b, n);
+        }
+        const float masked = -std::numeric_limits<float>::max();
+        for (size_t i = 0; i < n; ++i) {
+            if (a[i] != b[i] && !(a[i] <= masked && b[i] <= masked)) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * input = ggml_get_tensor(ctx, "input");
+        const std::vector<float> prefix(input->view_offs / sizeof(float), 42.0f);
+        ggml_backend_tensor_set(input->view_src, prefix.data(), 0, prefix.size()*sizeof(float));
+        std::vector<float> values(ggml_nelements(input));
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (pool_type == GGML_OP_POOL_MAX && i % 12 < 4) {
+                values[i] = -std::numeric_limits<float>::infinity();
+            } else {
+                values[i] = -1.0f - float(i);
+            }
+        }
+        ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
+    }
+};
+
 // GGML_OP_CONV_TRANSPOSE_1D
 struct test_conv_transpose_1d : public test_case {
     const std::array<int64_t, 4> ne_input;
@@ -636,6 +688,14 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 3, 2, 1}, 3, 2, 1));
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_MAX, GGML_TYPE_F16, {10, 3, 2, 1}, 3, 2, 1));
+    test_cases.emplace_back(new test_pool1d_offset_view(GGML_OP_POOL_MAX));
+    test_cases.emplace_back(new test_pool1d_offset_view(GGML_OP_POOL_AVG));
+    // Wide MAX windows with partial and completely padded output positions.
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {263, 3, 2, 1}, 255, 128, 256));
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {263, 3, 2, 1}, 257, 129, 269));
 
 #if 0
     // >4GB im2col destination. Too slow to run by default.

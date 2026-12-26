@@ -704,6 +704,8 @@ struct ggml_backend_opencl_context {
     ggml_opencl_im2col_kernels im2col = {};
     ggml_opencl_im2col_3d_kernels im2col_3d = {};
     ggml_opencl_col2im_1d_kernels col2im_1d = {};
+    cl_kernel kernel_pool_1d_f32 = nullptr;
+    cl_kernel kernel_pool_1d_max_f32 = nullptr;
     cl_kernel kernel_pool_2d_f32 = nullptr;
     cl_kernel kernel_pool_2d_max_128_f32 = nullptr;
     ggml_opencl_argmax_kernels argmax = {};
@@ -828,6 +830,8 @@ struct ggml_backend_opencl_context {
                 relu.kernel_leaky_relu,
                 col2im_1d.kernel_f32,
                 col2im_1d.kernel_f16,
+                kernel_pool_1d_f32,
+                kernel_pool_1d_max_f32,
                 kernel_pool_2d_f32,
                 kernel_pool_2d_max_128_f32,
                 fa.kernel_mul_mm_f16_f32_kq_p8,
