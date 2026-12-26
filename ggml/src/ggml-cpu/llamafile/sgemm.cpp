@@ -59,8 +59,10 @@
 
 #ifdef _MSC_VER
 #define NOINLINE __declspec(noinline)
+#define ALWAYS_INLINE __forceinline
 #else
 #define NOINLINE __attribute__((__noinline__))
+#define ALWAYS_INLINE inline __attribute__((__always_inline__))
 #endif
 
 #if defined(__ARM_NEON) || defined(__AVX512F__) || defined(__VXE__) || defined(__VXE2__)
@@ -1924,10 +1926,11 @@ class tinyBLAS_Q0_AVX {
 #if VECTOR_REGISTERS == 32
         case 0x44:
             mc = 4;
-            nc = 4;
 #if defined(__AVX2__) && defined(__F16C__)
+            nc = n - n0; // gemm4xN does all columns
             gemm4xN<4>(m0, m, n0, n);
 #else
+            nc = 4;
             gemm<4, 4>(m0, m, n0, n);
 #endif
             break;
@@ -1977,10 +1980,11 @@ class tinyBLAS_Q0_AVX {
         case 0x43:
         case 0x42:
             mc = 4;
-            nc = 2;
 #if defined(__AVX2__) && defined(__F16C__)
+            nc = n - n0; // gemm4xN does all columns
             gemm4xN<2>(m0, m, n0, n);
 #else
+            nc = 2;
             gemm<4, 2>(m0, m, n0, n);
 #endif
             break;
@@ -2066,9 +2070,20 @@ class tinyBLAS_Q0_AVX {
 #if defined(__AVX2__) && defined(__F16C__)
 // Templated functions for gemm of dimensions 4xN
     template <int RN>
-    NOINLINE void gemm4xN(int64_t m0, int64_t m, int64_t n0, int64_t n) {
+    void gemm4xN(int64_t m0, int64_t m, int64_t n0, int64_t n) {
+        // use a loop without the tail branch when there is no tail: with the branch, Clang spills more registers in the bloc
+        if ((n - n0) % RN == 0) {
+            gemm4xN_loop<RN, false>(m0, m, n0, n);
+        } else {
+            gemm4xN_loop<RN, true>(m0, m, n0, n);
+        }
+    }
+
+    template <int RN, bool TAIL>
+    NOINLINE void gemm4xN_loop(int64_t m0, int64_t m, int64_t n0, int64_t n) {
         int64_t ytiles = (m - m0) / 4;
-        int64_t xtiles = (n - n0) / RN;
+        // the last column tile can be narrower than RN; it runs right after the other tiles of the same rows, so A is still in cache
+        int64_t xtiles = (n - n0 + RN - 1) / RN;
         int64_t tiles = xtiles * ytiles;
         int64_t duty = (tiles + nth - 1) / nth;
         int64_t start = duty * ith;
@@ -2078,44 +2093,62 @@ class tinyBLAS_Q0_AVX {
         for (int64_t job = start; job < end; ++job) {
             int64_t ii = m0 + job / xtiles * 4;
             int64_t jj = n0 + job % xtiles * RN;
-            __m256 Cv[RN][4] = {};
-            for (int64_t l = 0; l < k; ++l) {
-                uint64_t a_delta = ((uint64_t)A[lda * (ii + 3) + l].d << 48) | ((uint64_t)A[lda * (ii + 2) + l].d << 32) | ((uint64_t)A[lda * (ii + 1) + l].d << 16) | (A[lda * (ii + 0) + l].d);
-                // Convert delta values for four blocks to float values
-                __m128 da = _mm_cvtph_ps(_mm_set_epi64x(0, a_delta));
-                __m256i avec0 = load(A + lda * (ii + 0) + l);
-                __m256i avec1 = load(A + lda * (ii + 1) + l);
-                __m256i avec2 = load(A + lda * (ii + 2) + l);
-                __m256i avec3 = load(A + lda * (ii + 3) + l);
-                for (int64_t j = 0; j < RN; ++j) {
-                        __m128 db = _mm_set1_ps(unhalf(B[ldb * (jj + j) + l].d));
-                        // Computation of product of delta values for four blocks and replicate it across 256 bit lane
-                        __m256 dvec =  _mm256_castps128_ps256(_mm_mul_ps(da, db));
-                        dvec = _mm256_permute2f128_ps(dvec ,dvec, 0);
-                        // Computation of dot product and multiplication with appropriate delta value products
-                        Cv[j][0] = madd(_mm256_shuffle_ps(dvec, dvec, 0),
-                                    updot(_mm256_sign_epi8(avec0, avec0),
-                                          _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec0)),
-                                    Cv[j][0]);
-                        Cv[j][1] = madd(_mm256_shuffle_ps(dvec, dvec, 85),
-                                    updot(_mm256_sign_epi8(avec1, avec1),
-                                            _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec1)),
-                                    Cv[j][1]);
-                        Cv[j][2] = madd(_mm256_shuffle_ps(dvec, dvec, 170),
-                                    updot(_mm256_sign_epi8(avec2, avec2),
-                                            _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec2)),
-                                    Cv[j][2]);
-                        Cv[j][3] = madd(_mm256_shuffle_ps(dvec, dvec, 255),
-                                    updot(_mm256_sign_epi8(avec3, avec3),
-                                            _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec3)),
-                                    Cv[j][3]);
-                }
+            if (TAIL && n - jj < RN) {
+                gemm4xN_tail(ii, jj, n - jj);
+            } else {
+                gemm4xN_bloc<RN>(ii, jj);
             }
-
-            for (int64_t j = 0; j < RN; ++j)
-                for (int64_t i = 0; i < 4; ++i)
-                    C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
         }
+    }
+
+    NOINLINE void gemm4xN_tail(int64_t ii, int64_t jj, int64_t nn) {
+        switch (nn) {
+        case 3: gemm4xN_bloc<3>(ii, jj); break;
+        case 2: gemm4xN_bloc<2>(ii, jj); break;
+        case 1: gemm4xN_bloc<1>(ii, jj); break;
+        }
+    }
+
+    // GCC does not inline the 4-wide bloc by itself, and the call makes n = 4 and n = 8 slower
+    template <int RN>
+    ALWAYS_INLINE void gemm4xN_bloc(int64_t ii, int64_t jj) {
+        __m256 Cv[RN][4] = {};
+        for (int64_t l = 0; l < k; ++l) {
+            uint64_t a_delta = ((uint64_t)A[lda * (ii + 3) + l].d << 48) | ((uint64_t)A[lda * (ii + 2) + l].d << 32) | ((uint64_t)A[lda * (ii + 1) + l].d << 16) | (A[lda * (ii + 0) + l].d);
+            // Convert delta values for four blocks to float values
+            __m128 da = _mm_cvtph_ps(_mm_set_epi64x(0, a_delta));
+            __m256i avec0 = load(A + lda * (ii + 0) + l);
+            __m256i avec1 = load(A + lda * (ii + 1) + l);
+            __m256i avec2 = load(A + lda * (ii + 2) + l);
+            __m256i avec3 = load(A + lda * (ii + 3) + l);
+            for (int64_t j = 0; j < RN; ++j) {
+                    __m128 db = _mm_set1_ps(unhalf(B[ldb * (jj + j) + l].d));
+                    // Computation of product of delta values for four blocks and replicate it across 256 bit lane
+                    __m256 dvec =  _mm256_castps128_ps256(_mm_mul_ps(da, db));
+                    dvec = _mm256_permute2f128_ps(dvec ,dvec, 0);
+                    // Computation of dot product and multiplication with appropriate delta value products
+                    Cv[j][0] = madd(_mm256_shuffle_ps(dvec, dvec, 0),
+                                updot(_mm256_sign_epi8(avec0, avec0),
+                                      _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec0)),
+                                Cv[j][0]);
+                    Cv[j][1] = madd(_mm256_shuffle_ps(dvec, dvec, 85),
+                                updot(_mm256_sign_epi8(avec1, avec1),
+                                        _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec1)),
+                                Cv[j][1]);
+                    Cv[j][2] = madd(_mm256_shuffle_ps(dvec, dvec, 170),
+                                updot(_mm256_sign_epi8(avec2, avec2),
+                                        _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec2)),
+                                Cv[j][2]);
+                    Cv[j][3] = madd(_mm256_shuffle_ps(dvec, dvec, 255),
+                                updot(_mm256_sign_epi8(avec3, avec3),
+                                        _mm256_sign_epi8(load(B + ldb * (jj + j) + l), avec3)),
+                                Cv[j][3]);
+            }
+        }
+
+        for (int64_t j = 0; j < RN; ++j)
+            for (int64_t i = 0; i < 4; ++i)
+                C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
     }
 
     // Templated functions for gemm of dimensions Mx4
