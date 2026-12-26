@@ -1663,6 +1663,7 @@ struct ggml_backend_vk_buffer_context {
 struct vk_host_allocation {
     void *    base = nullptr;
     size_t    size = 0;
+    bool      importable = false;          // true = portable_aligned_malloc for multi-device import
     vk_buffer views[GGML_VK_MAX_DEVICES];  // indexed by device->idx; null = not (yet) mapped here
 };
 
@@ -1686,6 +1687,7 @@ struct vk_instance_t {
     std::shared_mutex               host_allocations_mutex;
 
     size_t host_import_alignment = 0;
+    size_t host_import_max_size  = 0;
     uint32_t host_import_failed = 0;  // bitmask by device->idx, guarded by host_allocations_mutex
 
     bool multi_device = false;

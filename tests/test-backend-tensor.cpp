@@ -858,6 +858,147 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+static bool test_host_transfer(ggml_backend_t cpu, ggml_backend_buffer_type_t host_buft, const std::vector<ggml_backend_t> & targets, bool require_cpy_async, int n_cycles) {
+    // 256 KiB exceeds Vulkan's 128 KiB CPU copy shortcut so cpy_tensor_async uses pinned transfers
+    const size_t n_el       = 64 * 1024;
+    const size_t n_bytes    = n_el * sizeof(float);
+    const size_t host_align = ggml_backend_buft_get_alignment(host_buft);
+    const ggml_init_params params = { ggml_tensor_overhead() * 4 + 512, nullptr, true };
+
+    for (int cycle = 0; cycle < n_cycles; cycle++) {
+        ggml_context_ptr ctx(ggml_init(params));
+        std::vector<ggml_tensor *> host_t;
+        ggml_backend_buffer_ptr host_buf = ctx ? alloc_tensors(ctx.get(), host_buft, { n_el, n_el }, host_t) : nullptr;
+        if (!host_buf || (host_align > 0 && ((uintptr_t) ggml_backend_buffer_get_base(host_buf.get()) % host_align) != 0)) {
+            return false;
+        }
+
+        uint8_t * in_data  = (uint8_t *) host_t[0]->data;
+        uint8_t * out_data = (uint8_t *) host_t[1]->data;
+
+        for (size_t k = 0; k < targets.size(); k++) {
+            ggml_backend_t dev_be = targets[k];
+            ggml_context_ptr dev_ctx(ggml_init(params));
+            std::vector<ggml_tensor *> dev_t;
+            ggml_backend_buffer_ptr dev_buf = dev_ctx ? alloc_tensors(dev_ctx.get(), ggml_backend_get_default_buffer_type(dev_be), { n_el }, dev_t) : nullptr;
+            if (!dev_buf) {
+                return false;
+            }
+
+            const uint8_t seed = (uint8_t) (cycle * 17 + k * 53 + 7);
+            for (size_t i = 0; i < n_bytes; i++) {
+                in_data[i] = (uint8_t) ((i * 31 + seed) & 0xFF);
+            }
+            memset(out_data, 0, n_bytes);
+
+            const bool cpy_ok = dev_be->iface.cpy_tensor_async != nullptr &&
+                                dev_be->iface.cpy_tensor_async(cpu, dev_be, host_t[0], dev_t[0]);
+            if (require_cpy_async && !cpy_ok) {
+                return false;
+            }
+            if (cpy_ok) {
+                ggml_backend_synchronize(dev_be);
+                ggml_backend_tensor_get_async(dev_be, dev_t[0], out_data, 0, n_bytes);
+                ggml_backend_synchronize(dev_be);
+                if (memcmp(out_data, in_data, n_bytes) != 0) {
+                    return false;
+                }
+            }
+
+            for (size_t i = 0; i < n_bytes; i++) {
+                in_data[i] ^= 0x5A;
+            }
+            memset(out_data, 0, n_bytes);
+            ggml_backend_tensor_set_async(dev_be, dev_t[0], in_data, 0, n_bytes);
+            ggml_backend_synchronize(dev_be);
+            ggml_backend_tensor_get_async(dev_be, dev_t[0], out_data, 0, n_bytes);
+            ggml_backend_synchronize(dev_be);
+            if (memcmp(out_data, in_data, n_bytes) != 0) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool test_host_bufts() {
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    if (!cpu) {
+        return false;
+    }
+
+    struct entry {
+        ggml_backend_dev_t         dev;
+        ggml_backend_reg_t         reg;
+        ggml_backend_buffer_type_t host_buft;
+        ggml_backend_ptr           backend;
+        bool                       is_vk;
+    };
+
+    std::vector<entry> entries;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (host_buft == nullptr) {
+            continue;
+        }
+
+        if (!ggml_backend_buft_is_host(host_buft) ||
+            ggml_backend_buft_get_alignment(host_buft) == 0 ||
+            ggml_backend_buft_get_max_size(host_buft) == 0) {
+            return false;
+        }
+
+        // mmap relies on buft->device mapping back to the same host buffer type
+        if (host_buft != ggml_backend_cpu_buffer_type()) {
+            ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(host_buft);
+            if (buft_dev == nullptr || ggml_backend_dev_host_buffer_type(buft_dev) != host_buft) {
+                return false;
+            }
+        }
+
+        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const bool is_vk = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+        if (!backend || !test_host_transfer(cpu.get(), host_buft, { backend.get() }, is_vk, 2)) {
+            return false;
+        }
+
+        entries.push_back({ dev, reg, host_buft, std::move(backend), is_vk });
+    }
+
+    for (size_t i = 0; i < entries.size(); i++) {
+        bool shared = false;
+        for (size_t j = 0; j < entries.size(); j++) {
+            shared = shared || (i != j && entries[i].host_buft == entries[j].host_buft);
+        }
+        if (!shared && entries[i].host_buft != ggml_backend_cpu_buffer_type() &&
+            ggml_backend_buft_get_device(entries[i].host_buft) != entries[i].dev) {
+            return false;
+        }
+
+        for (size_t j = i + 1; j < entries.size(); j++) {
+            if (entries[i].reg != entries[j].reg) {
+                continue;
+            }
+            ggml_backend_dev_t pair[2] = { entries[i].dev, entries[j].dev };
+            ggml_backend_dev_t meta_dev = ggml_backend_meta_device(pair, 2,
+                [](const ggml_tensor *, void *) { ggml_backend_meta_split_state s = {}; s.axis = GGML_BACKEND_SPLIT_AXIS_NONE; return s; }, nullptr);
+            const bool same_buft = entries[i].host_buft == entries[j].host_buft;
+            if (ggml_backend_dev_host_buffer_type(meta_dev) != (same_buft ? entries[i].host_buft : nullptr)) {
+                return false;
+            }
+            if (same_buft && !test_host_transfer(cpu.get(), entries[i].host_buft,
+                    { entries[i].backend.get(), entries[j].backend.get() }, entries[i].is_vk, 1)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 static bool test_async_copy(ggml_backend_dev_t dev) {
     ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
     if (!backend) {
@@ -939,10 +1080,13 @@ int main() {
 
     printf("%zu/%zu backends passed\n", n_ok, n_devs);
 
+    const bool host_ok = test_host_bufts();
+    printf("HOST_BUFTS %s\n", host_ok ? "PASSED" : "FAILED");
+
     // run the unified test set and the dispatch tests on the mock buffer type
     mock_config_reset(true, true, true, true);
     const bool mock_ok = test_buft(mock_buft()) && test_mock();
     printf("MOCK %s\n", mock_ok ? "PASSED" : "FAILED");
 
-    return n_ok == n_devs && mock_ok ? 0 : 1;
+    return n_ok == n_devs && host_ok && mock_ok ? 0 : 1;
 }
