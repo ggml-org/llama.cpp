@@ -14,6 +14,16 @@
 #include <cstring>
 #include <vector>
 
+#ifndef _WIN32
+#include <errno.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
 #endif
@@ -560,6 +570,163 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+static int test_quantize_chunk_validation(bool verbose) {
+    int num_failed = 0;
+
+    struct valid_case {
+        ggml_type type;
+        int64_t   n_per_row;
+        int64_t   nrows;
+        int64_t   start;
+    };
+    const valid_case valid_cases[] = {
+        { GGML_TYPE_Q4_0,  32, 1,  0 },
+        { GGML_TYPE_Q8_0,  64, 1,  0 },
+        { GGML_TYPE_Q4_K, 256, 1,  0 },
+        { GGML_TYPE_F32,   33, 1,  0 },
+        { GGML_TYPE_Q4_0,  32, 0,  0 },
+        { GGML_TYPE_Q4_0,  32, 2, 32 },
+    };
+
+    std::vector<float> src(1024, 0.0f);
+    std::vector<uint8_t> dst(4096, 0);
+
+    for (const auto & tc : valid_cases) {
+        const size_t expected = (size_t) tc.nrows * ggml_row_size(tc.type, tc.n_per_row);
+        const size_t actual = ggml_quantize_chunk(tc.type, src.data(), dst.data(), tc.start, tc.nrows, tc.n_per_row, nullptr);
+        const bool failed = actual != expected;
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("quantize_chunk valid %s n_per_row=%lld nrows=%lld start=%lld: %s (expected=%zu actual=%zu)\n",
+                   ggml_type_name(tc.type), (long long) tc.n_per_row, (long long) tc.nrows, (long long) tc.start,
+                   RESULT_STR[failed], expected, actual);
+        }
+    }
+
+    struct invalid_case {
+        ggml_type    type;
+        int64_t      n_per_row;
+        const char * expected_assert;
+    };
+    const invalid_case invalid_cases[] = {
+        { GGML_TYPE_Q4_0,   0, "GGML_ASSERT(n_per_row > 0) failed" },
+        { GGML_TYPE_Q4_0,  31, "GGML_ASSERT(n_per_row % ggml_blck_size(type) == 0) failed" },
+        { GGML_TYPE_Q4_0,  33, "GGML_ASSERT(n_per_row % ggml_blck_size(type) == 0) failed" },
+        { GGML_TYPE_Q4_K,  33, "GGML_ASSERT(n_per_row % ggml_blck_size(type) == 0) failed" },
+        { GGML_TYPE_F32,    0, "GGML_ASSERT(n_per_row > 0) failed" },
+        { GGML_TYPE_Q8_0, -32, "GGML_ASSERT(n_per_row > 0) failed" },
+    };
+
+#ifndef _WIN32
+    // Invalid cases require fork() to observe SIGABRT, so they are skipped on Windows.
+    for (const auto & tc : invalid_cases) {
+        bool failed = false;
+        char detail[256] = "";
+        std::string captured_stderr;
+        int pipe_fds[2] = { -1, -1 };
+
+        if (pipe(pipe_fds) != 0) {
+            failed = true;
+            snprintf(detail, sizeof(detail), "pipe failed: %s", std::strerror(errno));
+        } else {
+            fflush(stdout);
+            fflush(stderr);
+            const pid_t pid = fork();
+            if (pid < 0) {
+                failed = true;
+                snprintf(detail, sizeof(detail), "fork failed: %s", std::strerror(errno));
+                close(pipe_fds[0]);
+                close(pipe_fds[1]);
+            } else if (pid == 0) {
+                close(pipe_fds[0]);
+                if (dup2(pipe_fds[1], STDERR_FILENO) < 0) {
+                    _exit(125);
+                }
+                close(pipe_fds[1]);
+                (void) setenv("GGML_NO_BACKTRACE", "1", 1);
+                struct rlimit core = {0, 0};
+                (void) setrlimit(RLIMIT_CORE, &core);
+                ggml_quantize_chunk(tc.type, src.data(), dst.data(), 0, 1, tc.n_per_row, nullptr);
+                _exit(0);
+            } else {
+                close(pipe_fds[1]);
+                pipe_fds[1] = -1;
+
+                int read_errno = 0;
+                char buf[256];
+                for (;;) {
+                    const ssize_t nread = read(pipe_fds[0], buf, sizeof(buf));
+                    if (nread > 0) {
+                        captured_stderr.append(buf, (size_t) nread);
+                    } else if (nread == 0) {
+                        break;
+                    } else if (errno != EINTR) {
+                        read_errno = errno;
+                        break;
+                    }
+                }
+                close(pipe_fds[0]);
+                pipe_fds[0] = -1;
+
+                int status = 0;
+                pid_t waited = -1;
+                do {
+                    waited = waitpid(pid, &status, 0);
+                } while (waited < 0 && errno == EINTR);
+
+                const bool has_expected = captured_stderr.find(tc.expected_assert) != std::string::npos;
+
+                if (read_errno != 0) {
+                    failed = true;
+                    snprintf(detail, sizeof(detail), "read child stderr failed: %s", std::strerror(read_errno));
+                } else if (waited < 0) {
+                    failed = true;
+                    snprintf(detail, sizeof(detail), "waitpid failed: %s", std::strerror(errno));
+                } else if (waited != pid) {
+                    failed = true;
+                    snprintf(detail, sizeof(detail), "waitpid returned unexpected pid %lld", (long long) waited);
+                } else if (WIFSIGNALED(status)) {
+                    const int sig = WTERMSIG(status);
+                    failed = sig != SIGABRT || !has_expected;
+                    if (sig != SIGABRT) {
+                        snprintf(detail, sizeof(detail), "terminated by signal %d", sig);
+                    } else if (!has_expected) {
+                        snprintf(detail, sizeof(detail), "SIGABRT without expected assertion: %s", tc.expected_assert);
+                    } else {
+                        snprintf(detail, sizeof(detail), "terminated by signal %d (SIGABRT), assertion matched", sig);
+                    }
+                } else if (WIFEXITED(status)) {
+                    failed = true;
+                    snprintf(detail, sizeof(detail), "exited normally with code %d", WEXITSTATUS(status));
+                } else {
+                    failed = true;
+                    snprintf(detail, sizeof(detail), "unknown wait status 0x%x", (unsigned) status);
+                }
+            }
+        }
+
+        num_failed += failed;
+        if (failed || verbose) {
+            printf("quantize_chunk invalid %s n_per_row=%lld: %s (%s)\n",
+                   ggml_type_name(tc.type), (long long) tc.n_per_row, RESULT_STR[failed], detail);
+            if (!captured_stderr.empty()) {
+                printf("  child stderr: %s", captured_stderr.c_str());
+                if (captured_stderr.back() != '\n') {
+                    printf("\n");
+                }
+            }
+        }
+    }
+#else
+    (void) invalid_cases;
+    if (verbose) {
+        printf("quantize_chunk invalid cases: skipped on Windows\n");
+    }
+#endif
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -585,6 +752,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_quantize_chunk_validation(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
