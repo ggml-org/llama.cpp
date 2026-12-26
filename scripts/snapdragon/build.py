@@ -111,7 +111,7 @@ def main():
     backend_options = parser.add_mutually_exclusive_group()
     backend_options.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
     backend_options.add_argument("--opencl-only", action="store_true", help="Build applications with OpenCL enabled and Hexagon disabled")
-    parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
+    parser.add_argument("--hex-arch", choices=["v69", "v73", "v75", "v79", "v81", "v85", "69", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
 
     # Push options
     parser.add_argument("--push", action="store_true", help="Push built package to the target device via ADB or SSH/SCP")
@@ -204,7 +204,7 @@ def main():
         elif hex_arch:
             hex_targets = ["ggml-hexagon", f"htp-{hex_arch}"]
         else:
-            hex_targets = ["ggml-hexagon", "htp-v73", "htp-v75", "htp-v79", "htp-v81", "htp-v85"]
+            hex_targets = ["ggml-hexagon", "htp-v69", "htp-v73", "htp-v75", "htp-v79", "htp-v81", "htp-v85"]
 
     hex_debug_arg = f"-DGGML_HEXAGON_HTP_DEBUG={'ON' if args.hex_debug else 'OFF'}"
     hex_stub_arg = f"-DGGML_HEXAGON_STUB={'ON' if args.stub else 'OFF'}"
