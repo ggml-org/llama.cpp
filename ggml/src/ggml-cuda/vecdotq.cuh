@@ -845,13 +845,22 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     v[1] = q4[4];
 
     // branchless so nvcc can hoist this out of the ncols_dst loop
-    const uint16_t * scales = (const uint16_t *)bq4_K->scales;
     const int j  = bq8_offset/2;
     const int jm = j & 1;
-
+#if __CUDA_ARCH__ == 610
+    const uint4 hdr = *((const uint4 *) bq4_K);
+    half2 dm4;
+    memcpy(&dm4, &hdr.x, sizeof(dm4));
+    const uint32_t s0 = jm ? (hdr.y >> 16) : (hdr.y & 0xffffu);
+    const uint32_t s2 = jm ? (hdr.z >> 16) : (hdr.z & 0xffffu);
+    const uint32_t s4 = jm ? (hdr.w >> 16) : (hdr.w & 0xffffu);
+#else
+    const uint16_t * scales = (const uint16_t *)bq4_K->scales;
+    const half2 dm4 = bq4_K->dm;
     const uint32_t s0 = scales[jm + 0];
     const uint32_t s2 = scales[jm + 2];
     const uint32_t s4 = scales[jm + 4];
+#endif
 
     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
 
@@ -870,7 +879,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, dm4, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
@@ -894,13 +903,22 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     vh[1] = qh[4] >> bq8_offset;
 
     // same as q4_K
-    const uint16_t * scales = (const uint16_t *)bq5_K->scales;
     const int j  = bq8_offset/2;
     const int jm = j & 1;
-
+#if __CUDA_ARCH__ == 610
+    const uint4 hdr = *((const uint4 *) bq5_K);
+    half2 dm5;
+    memcpy(&dm5, &hdr.x, sizeof(dm5));
+    const uint32_t s0 = jm ? (hdr.y >> 16) : (hdr.y & 0xffffu);
+    const uint32_t s2 = jm ? (hdr.z >> 16) : (hdr.z & 0xffffu);
+    const uint32_t s4 = jm ? (hdr.w >> 16) : (hdr.w & 0xffffu);
+#else
+    const uint16_t * scales = (const uint16_t *)bq5_K->scales;
+    const half2 dm5 = bq5_K->dm;
     const uint32_t s0 = scales[jm + 0];
     const uint32_t s2 = scales[jm + 2];
     const uint32_t s4 = scales[jm + 4];
+#endif
 
     const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
 
@@ -921,7 +939,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
+    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, dm5, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
