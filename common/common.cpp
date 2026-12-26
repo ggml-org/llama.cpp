@@ -1267,7 +1267,11 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     }
 
     // same key as llama_model_chat_template(model, nullptr)
-    info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
+    const int64_t tmpl_id = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template");
+    info.has_chat_tmpl = tmpl_id >= 0;
+    if (info.has_chat_tmpl && gguf_get_kv_type(gguf_ctx.get(), tmpl_id) == GGUF_TYPE_STRING) {
+        info.chat_template = gguf_get_val_str(gguf_ctx.get(), tmpl_id);
+    }
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 

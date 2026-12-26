@@ -469,10 +469,20 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, std::str
     }
 }
 
+// derive the chat template capabilities
+static json server_model_chat_caps(const common_gguf_info & info, const std::string & param_tmpl) {
+    // prefer using template provided as arg
+    const std::string & tmpl = param_tmpl.empty() ? info.chat_template : param_tmpl;
+    // if even metadata has no template, fallback to chatml
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl.empty() ? std::string("chatml") : tmpl);
+    return common_chat_templates_get_caps(tmpls.get());
+}
+
 void server_model_meta::update_caps(const common_params & base) {
     // reset to the default so a failed refresh cannot keep old values
     architecture = server_model_architecture_json(false, false, false, {"text"});
     n_ctx_train  = 0;
+    chat_caps    = json();
 
     // resolve the model file offline; do not download
     common_params params;
@@ -488,6 +498,8 @@ void server_model_meta::update_caps(const common_params & base) {
             "LLAMA_ARG_MMPROJ_AUTO",
             "LLAMA_ARG_HF_REPO",
             "LLAMA_ARG_HF_FILE",
+            "LLAMA_ARG_CHAT_TEMPLATE",
+            "LLAMA_ARG_CHAT_TEMPLATE_FILE",
         });
         params.offline = true;
         common_models_handler handler = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
@@ -520,6 +532,7 @@ void server_model_meta::update_caps(const common_params & base) {
         const bool can_chat = !gen_audio || info.has_chat_tmpl;
         output_modalities = server_model_output_modalities(info.decision_type, can_chat, gen_audio);
         n_ctx_train       = info.n_ctx_train;
+        chat_caps         = server_model_chat_caps(info, params.chat_template);
     }
 
     // offline discovery cannot see video; a loaded model reports it
@@ -2733,6 +2746,9 @@ void server_models_routes::init_routes() {
             }
             if (context_length > 0) {
                 model_info["context_length"] = context_length;
+            }
+            if (meta.chat_caps.is_object()) {
+                model_info["chat_caps"] = meta.chat_caps;
             }
 
             if (models.sched->memory_enabled()) {
