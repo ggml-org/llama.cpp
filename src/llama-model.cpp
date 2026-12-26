@@ -3405,6 +3405,73 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
     return model->hparams.n_head_kv();
 }
 
+float llama_model_rope_freq_base(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0.0f;
+    }
+    return model->hparams.is_swa((uint32_t) il)
+        ? model->hparams.rope_freq_base_train_swa
+        : model->hparams.rope_freq_base_train;
+}
+
+int32_t llama_model_rope_freq_factors(
+        const struct llama_model * model,
+        int32_t il,
+        float * out_factors,
+        uint32_t max_factors) {
+    if (!model || il < 0 || (uint32_t) il >= model->layers.size()) {
+        return -1;
+    }
+    ggml_tensor * rope_freqs = model->layers[il].rope_freqs;
+    if (!rope_freqs) {
+        return 0;
+    }
+    if (rope_freqs->type != GGML_TYPE_F32 || rope_freqs->ne[0] <= 0) {
+        return -1;
+    }
+    const uint32_t n = (uint32_t) rope_freqs->ne[0];
+    if (!out_factors || max_factors < n) {
+        return -1;
+    }
+    ggml_backend_tensor_get(rope_freqs, out_factors, 0, (size_t) n * sizeof(float));
+    return (int32_t) n;
+}
+
+uint32_t llama_model_n_rot_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0;
+    }
+    return model->hparams.n_rot((uint32_t) il);
+}
+
+uint32_t llama_model_n_head_kv_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0;
+    }
+    return model->hparams.n_head_kv((uint32_t) il);
+}
+
+uint32_t llama_model_n_embd_head_k_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return 0;
+    }
+    return model->hparams.n_embd_head_k((uint32_t) il);
+}
+
+bool llama_model_is_swa_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return false;
+    }
+    return model->hparams.is_swa((uint32_t) il);
+}
+
+bool llama_model_has_kv_layer(const struct llama_model * model, int32_t il) {
+    if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
+        return false;
+    }
+    return model->hparams.has_kv((uint32_t) il);
+}
+
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here

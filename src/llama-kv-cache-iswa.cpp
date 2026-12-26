@@ -140,12 +140,15 @@ void llama_kv_cache_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p
 }
 
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
-    // the base cache is a superset of the SWA cache, so we can just check the SWA cache
-    return kv_swa->seq_pos_min(seq_id);
+    // normally the base cache is a superset of the SWA cache; fall back to base when
+    // sparse global-only KV injection leaves kv_swa empty for seq_id
+    const llama_pos p_swa = kv_swa->seq_pos_min(seq_id);
+    return p_swa >= 0 ? p_swa : kv_base->seq_pos_min(seq_id);
 }
 
 llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
-    return kv_swa->seq_pos_max(seq_id);
+    const llama_pos p_swa = kv_swa->seq_pos_max(seq_id);
+    return p_swa >= 0 ? p_swa : kv_base->seq_pos_max(seq_id);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
@@ -262,6 +265,123 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     kv_base->state_read(io, seq_id, flags);
     kv_swa ->state_read(io, seq_id, flags);
+}
+
+bool llama_kv_cache_iswa::supports_sparse_kv() const {
+    return kv_base->supports_sparse_kv() && kv_swa->supports_sparse_kv();
+}
+
+int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * layers,
+        uint32_t n_layers) {
+    if (!supports_sparse_kv() || !layers || n_layers == 0 || n_tokens == 0 || pos_offset < 0) {
+        return -1;
+    }
+
+    std::vector<llama_kv_layer_view> base_layers;
+    std::vector<llama_kv_layer_view> swa_layers;
+    base_layers.reserve(n_layers);
+    swa_layers.reserve(n_layers);
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const uint32_t il = layers[i].layer_idx;
+        if (kv_base->has_layer(il)) {
+            base_layers.push_back(layers[i]);
+        } else if (kv_swa->has_layer(il)) {
+            swa_layers.push_back(layers[i]);
+        } else {
+            LLAMA_LOG_ERROR("%s: layer %u not owned by base or SWA KV cache\n", __func__, il);
+            return -1;
+        }
+    }
+
+    if (base_layers.empty() && swa_layers.empty()) {
+        return -1;
+    }
+    if (!base_layers.empty() && base_layers.size() != kv_base->get_n_layers()) {
+        LLAMA_LOG_ERROR("%s: base KV cache requires all %u layers or 0 (got %zu)\n",
+                __func__, kv_base->get_n_layers(), base_layers.size());
+        return -1;
+    }
+    if (!swa_layers.empty() && swa_layers.size() != kv_swa->get_n_layers()) {
+        LLAMA_LOG_ERROR("%s: SWA KV cache requires all %u layers or 0 (got %zu)\n",
+                __func__, kv_swa->get_n_layers(), swa_layers.size());
+        return -1;
+    }
+
+    // Always clear both sub-caches for seq_id so an omitted sub-cache stays strictly empty
+    kv_base->seq_rm(seq_id, -1, -1);
+    kv_swa ->seq_rm(seq_id, -1, -1);
+
+    if (!base_layers.empty()) {
+        const int32_t rc = kv_base->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens,
+                base_layers.data(), (uint32_t) base_layers.size());
+        if (rc != 0) {
+            kv_base->seq_rm(seq_id, -1, -1);
+            kv_swa ->seq_rm(seq_id, -1, -1);
+            return rc;
+        }
+    }
+
+    if (!swa_layers.empty()) {
+        const int32_t rc = kv_swa->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size());
+        if (rc != 0) {
+            kv_base->seq_rm(seq_id, -1, -1);
+            kv_swa ->seq_rm(seq_id, -1, -1);
+            return rc;
+        }
+    }
+
+    return 0;
+}
+
+int32_t llama_kv_cache_iswa::seq_extract_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * layers,
+        uint32_t n_layers) const {
+    if (!supports_sparse_kv() || !layers || n_layers == 0 || n_tokens == 0 || pos_start < 0) {
+        return -1;
+    }
+
+    std::vector<llama_kv_layer_mut_view> base_layers;
+    std::vector<llama_kv_layer_mut_view> swa_layers;
+    base_layers.reserve(n_layers);
+    swa_layers.reserve(n_layers);
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const uint32_t il = layers[i].layer_idx;
+        if (kv_base->has_layer(il)) {
+            base_layers.push_back(layers[i]);
+        } else if (kv_swa->has_layer(il)) {
+            swa_layers.push_back(layers[i]);
+        } else {
+            return -1;
+        }
+    }
+
+    if (!base_layers.empty()) {
+        const int32_t rc = kv_base->seq_extract_sparse_kv(seq_id, pos_start, n_tokens,
+                base_layers.data(), (uint32_t) base_layers.size());
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    if (!swa_layers.empty()) {
+        const int32_t rc = kv_swa->seq_extract_sparse_kv(seq_id, pos_start, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size());
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    return 0;
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {

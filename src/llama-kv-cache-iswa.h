@@ -83,6 +83,22 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    bool supports_sparse_kv() const override;
+
+    int32_t seq_inject_sparse_kv(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * layers,
+            uint32_t n_layers) override;
+
+    int32_t seq_extract_sparse_kv(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * layers,
+            uint32_t n_layers) const override;
+
     //
     // llama_kv_cache_iswa specific API
     //

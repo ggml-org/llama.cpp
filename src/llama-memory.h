@@ -159,6 +159,40 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    //
+    // external sparse-layer KV injection / extraction
+    //
+
+    virtual bool supports_sparse_kv() const { return false; }
+
+    virtual int32_t seq_inject_sparse_kv(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * layers,
+            uint32_t n_layers) {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(pos_offset);
+        GGML_UNUSED(n_tokens);
+        GGML_UNUSED(layers);
+        GGML_UNUSED(n_layers);
+        return -1;
+    }
+
+    virtual int32_t seq_extract_sparse_kv(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * layers,
+            uint32_t n_layers) const {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(pos_start);
+        GGML_UNUSED(n_tokens);
+        GGML_UNUSED(layers);
+        GGML_UNUSED(n_layers);
+        return -1;
+    }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

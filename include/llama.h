@@ -624,6 +624,17 @@ extern "C" {
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
 
+    // Per-layer attention / RoPE geometry helpers (returns 0 / false / -1 when layer is out of range)
+    LLAMA_API float    llama_model_rope_freq_base     (const struct llama_model * model, int32_t il);
+    // Copies layer's per-pair RoPE frequency factors (if present) into out_factors.
+    // Returns number of factors written (>0), 0 if layer uses uniform 1.0 factors, or -1 on error.
+    LLAMA_API int32_t  llama_model_rope_freq_factors  (const struct llama_model * model, int32_t il, float * out_factors, uint32_t max_factors);
+    LLAMA_API uint32_t llama_model_n_rot_layer        (const struct llama_model * model, int32_t il);
+    LLAMA_API uint32_t llama_model_n_head_kv_layer    (const struct llama_model * model, int32_t il);
+    LLAMA_API uint32_t llama_model_n_embd_head_k_layer(const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_swa_layer       (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_has_kv_layer       (const struct llama_model * model, int32_t il);
+
     // Returns the number of classifier outputs (only valid for classifier models)
     // Undefined behavior for non-classifier models
     LLAMA_API uint32_t llama_model_n_cls_out(const struct llama_model * model);
@@ -861,6 +872,50 @@ extern "C" {
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+
+    // External sparse-layer KV state injection / extraction
+    struct llama_kv_layer_view {
+        uint32_t      layer_idx;
+        uint32_t      n_kv_heads;
+        uint32_t      head_dim;
+        const float * k_f32; // [n_tokens * n_kv_heads * head_dim] row-major, post-RoPE
+        const float * v_f32; // [n_tokens * n_kv_heads * head_dim] row-major
+    };
+
+    struct llama_kv_layer_mut_view {
+        uint32_t layer_idx;
+        uint32_t n_kv_heads;
+        uint32_t head_dim;
+        float  * k_f32; // [n_tokens * n_kv_heads * head_dim] row-major, post-RoPE
+        float  * v_f32; // [n_tokens * n_kv_heads * head_dim] row-major
+    };
+
+    // Check if the memory supports sparse-layer external KV injection/extraction
+    LLAMA_API bool llama_memory_supports_sparse_kv(llama_memory_t mem);
+
+    // Inject post-RoPE K/V tensors for a set of layers into seq_id at positions
+    // [pos_offset, pos_offset + n_tokens). Clears any existing state of seq_id first.
+    // For hybrid iSWA memories, each sub-cache (base / SWA) must receive either all
+    // or none of its layers; an omitted sub-cache stays empty for seq_id.
+    // Returns 0 on success, negative on error (leaving seq_id cleared on failure).
+    LLAMA_API int32_t llama_memory_seq_inject_sparse_kv(
+            llama_memory_t                     mem,
+            llama_seq_id                       seq_id,
+            llama_pos                          pos_offset,
+            uint32_t                           n_tokens,
+            const struct llama_kv_layer_view * layers,
+            uint32_t                           n_layers);
+
+    // Extract stored K/V tensors for requested layers of seq_id at positions
+    // [pos_start, pos_start + n_tokens) into caller-owned f32 buffers.
+    // Returns 0 on success, negative on error.
+    LLAMA_API int32_t llama_memory_seq_extract_sparse_kv(
+            llama_memory_t                         mem,
+            llama_seq_id                           seq_id,
+            llama_pos                              pos_start,
+            uint32_t                               n_tokens,
+            const struct llama_kv_layer_mut_view * layers,
+            uint32_t                               n_layers);
 
     //
     // State / sessions

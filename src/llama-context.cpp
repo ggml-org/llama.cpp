@@ -5494,6 +5494,42 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+bool llama_memory_supports_sparse_kv(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->supports_sparse_kv();
+}
+
+int32_t llama_memory_seq_inject_sparse_kv(
+        llama_memory_t                     mem,
+        llama_seq_id                       seq_id,
+        llama_pos                          pos_offset,
+        uint32_t                           n_tokens,
+        const struct llama_kv_layer_view * layers,
+        uint32_t                           n_layers) {
+    if (!mem) {
+        return -1;
+    }
+
+    return mem->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens, layers, n_layers);
+}
+
+int32_t llama_memory_seq_extract_sparse_kv(
+        llama_memory_t                         mem,
+        llama_seq_id                           seq_id,
+        llama_pos                              pos_start,
+        uint32_t                               n_tokens,
+        const struct llama_kv_layer_mut_view * layers,
+        uint32_t                               n_layers) {
+    if (!mem) {
+        return -1;
+    }
+
+    return mem->seq_extract_sparse_kv(seq_id, pos_start, n_tokens, layers, n_layers);
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.

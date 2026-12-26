@@ -13,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -2601,6 +2602,456 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
+}
+
+static bool kv_convert_from_f32(ggml_type dst_type, const float * src, uint8_t * dst, int64_t n_cols, int64_t n_rows) {
+    if (n_cols <= 0 || n_rows <= 0) {
+        return false;
+    }
+
+    const int64_t total = n_cols * n_rows;
+    for (int64_t i = 0; i < total; ++i) {
+        if (!std::isfinite(src[i])) {
+            return false;
+        }
+    }
+
+    if (dst_type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) total * sizeof(float));
+        return true;
+    }
+
+    if (dst_type == GGML_TYPE_F16) {
+        auto * dst_f16 = reinterpret_cast<ggml_fp16_t *>(dst);
+        ggml_fp32_to_fp16_row(src, dst_f16, total);
+        for (int64_t i = 0; i < total; ++i) {
+            if ((dst_f16[i] & 0x7C00u) == 0x7C00u) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (dst_type == GGML_TYPE_BF16) {
+        auto * dst_bf16 = reinterpret_cast<ggml_bf16_t *>(dst);
+        ggml_fp32_to_bf16_row(src, dst_bf16, total);
+        return true;
+    }
+
+    const auto * traits = ggml_get_type_traits(dst_type);
+    if (!traits || !traits->from_float_ref || traits->blck_size <= 0 || (n_cols % traits->blck_size) != 0) {
+        return false;
+    }
+
+    const size_t row_bytes = ggml_row_size(dst_type, n_cols);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        traits->from_float_ref(src + (size_t) r * (size_t) n_cols, dst + (size_t) r * row_bytes, n_cols);
+    }
+    return true;
+}
+
+static bool kv_convert_to_f32(ggml_type src_type, const uint8_t * src, float * dst, int64_t n_cols, int64_t n_rows) {
+    if (n_cols <= 0 || n_rows <= 0) {
+        return false;
+    }
+
+    const int64_t total = n_cols * n_rows;
+    if (src_type == GGML_TYPE_F32) {
+        std::memcpy(dst, src, (size_t) total * sizeof(float));
+        return true;
+    }
+
+    if (src_type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src), dst, total);
+        return true;
+    }
+
+    if (src_type == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src), dst, total);
+        return true;
+    }
+
+    const auto * traits = ggml_get_type_traits(src_type);
+    if (!traits || !traits->to_float || traits->blck_size <= 0 || (n_cols % traits->blck_size) != 0) {
+        return false;
+    }
+
+    const size_t row_bytes = ggml_row_size(src_type, n_cols);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        traits->to_float(src + (size_t) r * row_bytes, dst + (size_t) r * (size_t) n_cols, n_cols);
+    }
+    return true;
+}
+
+static bool kv_type_supports_sparse_f32_roundtrip(ggml_type type, uint32_t n_cols) {
+    if (n_cols == 0) {
+        return false;
+    }
+    if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(type);
+    return traits != nullptr
+        && traits->from_float_ref != nullptr
+        && traits->to_float != nullptr
+        && traits->blck_size > 0
+        && (n_cols % (uint32_t) traits->blck_size) == 0;
+}
+
+bool llama_kv_cache::supports_sparse_kv() const {
+    if (other != nullptr || layers.empty() || kv_file != nullptr) {
+        return false;
+    }
+    if (n_rot_k != 0 || n_rot_v != 0) {
+        return false;
+    }
+    if (hparams.n_pos_per_embd() != 1) {
+        return false;
+    }
+    if (v_trans && ggml_is_quantized(type_v())) {
+        return false;
+    }
+    if (ggml_needs_scale(type_k()) || ggml_needs_scale(type_v())) {
+        return false;
+    }
+    for (const auto & kv_l : layers) {
+        const uint32_t il = kv_l.il;
+        const uint32_t n_head_kv = hparams.n_head_kv(il);
+        const uint32_t head_dim_k = hparams.n_embd_head_k(il);
+        const uint32_t head_dim_v = hparams.n_embd_head_v(il);
+        if (n_head_kv == 0 || head_dim_k == 0 || head_dim_k != head_dim_v) {
+            return false;
+        }
+        const uint32_t n_embd_gqa = n_head_kv * head_dim_k;
+        if (kv_l.k_stream.empty() || kv_l.v_stream.empty() || !kv_l.k_stream[0] || !kv_l.v_stream[0]) {
+            return false;
+        }
+        if (!kv_type_supports_sparse_f32_roundtrip(kv_l.k_stream[0]->type, n_embd_gqa) ||
+            !kv_type_supports_sparse_f32_roundtrip(kv_l.v_stream[0]->type, n_embd_gqa)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t llama_kv_cache::seq_inject_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * req_layers,
+        uint32_t n_layers) {
+    if (!supports_sparse_kv()) {
+        LLAMA_LOG_ERROR("%s: KV cache configuration does not support sparse KV injection\n", __func__);
+        return -1;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+        return -1;
+    }
+    if (pos_offset < 0 || n_tokens == 0 || !req_layers) {
+        LLAMA_LOG_ERROR("%s: invalid arguments (pos_offset=%d, n_tokens=%u)\n", __func__, pos_offset, n_tokens);
+        return -1;
+    }
+    if ((int64_t) pos_offset + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
+        LLAMA_LOG_ERROR("%s: position range overflow\n", __func__);
+        return -1;
+    }
+    if (n_layers != layers.size()) {
+        LLAMA_LOG_ERROR("%s: layer count mismatch (%u != %zu); sub-cache requires full layer coverage\n",
+                __func__, n_layers, layers.size());
+        return -1;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+    if (n_tokens > cells.size()) {
+        LLAMA_LOG_ERROR("%s: not enough KV cells (%u > %u)\n", __func__, n_tokens, cells.size());
+        return -1;
+    }
+
+    // Validate all requested layers before mutating any cache state
+    std::unordered_set<uint32_t> seen_layers;
+    seen_layers.reserve(n_layers);
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        if (!lv.k_f32 || !lv.v_f32) {
+            LLAMA_LOG_ERROR("%s: null K/V buffer for layer %u\n", __func__, lv.layer_idx);
+            return -1;
+        }
+        auto it = map_layer_ids.find((int32_t) lv.layer_idx);
+        if (it == map_layer_ids.end()) {
+            LLAMA_LOG_ERROR("%s: layer %u not owned by this KV cache\n", __func__, lv.layer_idx);
+            return -1;
+        }
+        if (!seen_layers.insert(lv.layer_idx).second) {
+            LLAMA_LOG_ERROR("%s: duplicate layer %u\n", __func__, lv.layer_idx);
+            return -1;
+        }
+        const uint32_t il = lv.layer_idx;
+        const uint32_t exp_n_head_kv = hparams.n_head_kv(il);
+        const uint32_t exp_head_dim_k = hparams.n_embd_head_k(il);
+        const uint32_t exp_head_dim_v = hparams.n_embd_head_v(il);
+        if (lv.n_kv_heads != exp_n_head_kv || lv.head_dim != exp_head_dim_k || exp_head_dim_k != exp_head_dim_v) {
+            LLAMA_LOG_ERROR("%s: layer %u geometry mismatch (got heads=%u dim=%u, expected heads=%u dim=%u/%u)\n",
+                    __func__, il, lv.n_kv_heads, lv.head_dim, exp_n_head_kv, exp_head_dim_k, exp_head_dim_v);
+            return -1;
+        }
+        const auto & kv_l = layers[it->second];
+        if (!kv_l.k_stream[strm] || !kv_l.v_stream[strm]) {
+            LLAMA_LOG_ERROR("%s: layer %u missing K/V stream tensor\n", __func__, il);
+            return -1;
+        }
+        if (v_trans && ggml_is_quantized(kv_l.v_stream[strm]->type)) {
+            LLAMA_LOG_ERROR("%s: transposed quantized V cache unsupported\n", __func__);
+            return -1;
+        }
+    }
+
+    // Clear existing sequence state and allocate cells via find_slot() + apply_ubatch()
+    seq_rm(seq_id, -1, -1);
+
+    llama_batch_allocr balloc(hparams.n_pos_per_embd());
+    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens, 1);
+    ubatch.seq_id_unq[0] = seq_id;
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        ubatch.pos[i]      = pos_offset + (llama_pos) i;
+        ubatch.n_seq_id[i] = 1;
+        ubatch.seq_id[i]   = &seq_id;
+    }
+
+    slot_info sinfo = find_slot(ubatch, false);
+    if (sinfo.empty() || sinfo.n_stream() != 1 || sinfo.idxs[0].size() != n_tokens) {
+        LLAMA_LOG_ERROR("%s: failed to allocate %u KV cells for seq_id=%d\n", __func__, n_tokens, seq_id);
+        return -2;
+    }
+
+    apply_ubatch(sinfo, ubatch);
+
+    struct cell_run {
+        uint32_t cell_from;
+        uint32_t cell_to;
+        uint32_t tok_off;
+    };
+    std::vector<cell_run> runs;
+    {
+        const auto & idxs = sinfo.idxs[0];
+        uint32_t i0 = 0;
+        while (i0 < n_tokens) {
+            uint32_t i1 = i0 + 1;
+            while (i1 < n_tokens && idxs[i1] == idxs[i1 - 1] + 1) {
+                ++i1;
+            }
+            runs.push_back({idxs[i0], idxs[i1 - 1] + 1, i0});
+            i0 = i1;
+        }
+    }
+
+    const uint32_t kv_size = cells.size();
+    std::vector<uint8_t> staging;
+    std::vector<float>   v_trans_f32;
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        const uint32_t il = lv.layer_idx;
+        const auto & kv_l = layers[map_layer_ids.at((int32_t) il)];
+        const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
+
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+        ggml_tensor * v_tensor = kv_l.v_stream[strm];
+
+        const size_t k_row_bytes = ggml_row_size(k_tensor->type, n_embd_gqa);
+        for (const auto & r : runs) {
+            const uint32_t rlen = r.cell_to - r.cell_from;
+            staging.resize((size_t) rlen * k_row_bytes);
+            if (!kv_convert_from_f32(k_tensor->type, lv.k_f32 + (size_t) r.tok_off * n_embd_gqa,
+                                     staging.data(), n_embd_gqa, rlen)) {
+                LLAMA_LOG_ERROR("%s: failed to convert/validate K values for layer %u\n", __func__, il);
+                state_clear(seq_id, strm, sinfo);
+                return -1;
+            }
+            ggml_backend_tensor_set(k_tensor, staging.data(), (size_t) r.cell_from * k_row_bytes, staging.size());
+        }
+
+        if (!v_trans) {
+            const size_t v_row_bytes = ggml_row_size(v_tensor->type, n_embd_gqa);
+            for (const auto & r : runs) {
+                const uint32_t rlen = r.cell_to - r.cell_from;
+                staging.resize((size_t) rlen * v_row_bytes);
+                if (!kv_convert_from_f32(v_tensor->type, lv.v_f32 + (size_t) r.tok_off * n_embd_gqa,
+                                         staging.data(), n_embd_gqa, rlen)) {
+                    LLAMA_LOG_ERROR("%s: failed to convert/validate V values for layer %u\n", __func__, il);
+                    state_clear(seq_id, strm, sinfo);
+                    return -1;
+                }
+                ggml_backend_tensor_set(v_tensor, staging.data(), (size_t) r.cell_from * v_row_bytes, staging.size());
+            }
+        } else {
+            const size_t v_el_bytes = ggml_type_size(v_tensor->type);
+            for (const auto & r : runs) {
+                const uint32_t rlen = r.cell_to - r.cell_from;
+                v_trans_f32.resize(rlen);
+                staging.resize((size_t) rlen * v_el_bytes);
+                for (uint32_t j = 0; j < n_embd_gqa; ++j) {
+                    for (uint32_t t = 0; t < rlen; ++t) {
+                        v_trans_f32[t] = lv.v_f32[(size_t) (r.tok_off + t) * n_embd_gqa + j];
+                    }
+                    if (!kv_convert_from_f32(v_tensor->type, v_trans_f32.data(), staging.data(), rlen, 1)) {
+                        LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
+                        state_clear(seq_id, strm, sinfo);
+                        return -1;
+                    }
+                    const size_t dst_off = ((size_t) r.cell_from + (size_t) j * kv_size) * v_el_bytes;
+                    ggml_backend_tensor_set(v_tensor, staging.data(), dst_off, staging.size());
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+int32_t llama_kv_cache::seq_extract_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * req_layers,
+        uint32_t n_layers) const {
+    if (!supports_sparse_kv()) {
+        LLAMA_LOG_ERROR("%s: KV cache configuration does not support sparse KV extraction\n", __func__);
+        return -1;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+        return -1;
+    }
+    if (pos_start < 0 || n_tokens == 0 || !req_layers || n_layers == 0) {
+        LLAMA_LOG_ERROR("%s: invalid arguments\n", __func__);
+        return -1;
+    }
+    if ((int64_t) pos_start + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
+        LLAMA_LOG_ERROR("%s: position range overflow\n", __func__);
+        return -1;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+
+    // Map each position in [pos_start, pos_start + n_tokens) to its cell index
+    std::vector<uint32_t> pos_cells(n_tokens, UINT32_MAX);
+    uint32_t found = 0;
+    for (uint32_t c = 0; c < cells.size(); ++c) {
+        if (cells.is_empty(c) || !cells.seq_has(c, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(c);
+        if (p >= pos_start && p < pos_start + (llama_pos) n_tokens) {
+            const uint32_t rel = (uint32_t) (p - pos_start);
+            if (pos_cells[rel] != UINT32_MAX) {
+                LLAMA_LOG_ERROR("%s: duplicate cell for seq_id=%d pos=%d\n", __func__, seq_id, p);
+                return -1;
+            }
+            pos_cells[rel] = c;
+            ++found;
+        }
+    }
+    if (found != n_tokens) {
+        LLAMA_LOG_ERROR("%s: missing KV positions for seq_id=%d (found %u of %u in [%d, %d))\n",
+                __func__, seq_id, found, n_tokens, pos_start, pos_start + (llama_pos) n_tokens);
+        return -1;
+    }
+
+    struct cell_run {
+        uint32_t cell_from;
+        uint32_t cell_to;
+        uint32_t tok_off;
+    };
+    std::vector<cell_run> runs;
+    {
+        uint32_t i0 = 0;
+        while (i0 < n_tokens) {
+            uint32_t i1 = i0 + 1;
+            while (i1 < n_tokens && pos_cells[i1] == pos_cells[i1 - 1] + 1) {
+                ++i1;
+            }
+            runs.push_back({pos_cells[i0], pos_cells[i1 - 1] + 1, i0});
+            i0 = i1;
+        }
+    }
+
+    const uint32_t kv_size = cells.size();
+    std::vector<uint8_t> staging;
+    std::vector<float>   v_trans_f32;
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        if (!lv.k_f32 || !lv.v_f32) {
+            return -1;
+        }
+        auto it = map_layer_ids.find((int32_t) lv.layer_idx);
+        if (it == map_layer_ids.end()) {
+            return -1;
+        }
+        const uint32_t il = lv.layer_idx;
+        if (lv.n_kv_heads != hparams.n_head_kv(il) ||
+            lv.head_dim != hparams.n_embd_head_k(il) ||
+            lv.head_dim != hparams.n_embd_head_v(il)) {
+            return -1;
+        }
+
+        const auto & kv_l = layers[it->second];
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+        ggml_tensor * v_tensor = kv_l.v_stream[strm];
+        if (!k_tensor || !v_tensor) {
+            return -1;
+        }
+        if (v_trans && ggml_is_quantized(v_tensor->type)) {
+            return -1;
+        }
+
+        const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
+        const size_t k_row_bytes = ggml_row_size(k_tensor->type, n_embd_gqa);
+        for (const auto & r : runs) {
+            const uint32_t rlen = r.cell_to - r.cell_from;
+            staging.resize((size_t) rlen * k_row_bytes);
+            ggml_backend_tensor_get(k_tensor, staging.data(), (size_t) r.cell_from * k_row_bytes, staging.size());
+            if (!kv_convert_to_f32(k_tensor->type, staging.data(),
+                                   lv.k_f32 + (size_t) r.tok_off * n_embd_gqa, n_embd_gqa, rlen)) {
+                return -1;
+            }
+        }
+
+        if (!v_trans) {
+            const size_t v_row_bytes = ggml_row_size(v_tensor->type, n_embd_gqa);
+            for (const auto & r : runs) {
+                const uint32_t rlen = r.cell_to - r.cell_from;
+                staging.resize((size_t) rlen * v_row_bytes);
+                ggml_backend_tensor_get(v_tensor, staging.data(), (size_t) r.cell_from * v_row_bytes, staging.size());
+                if (!kv_convert_to_f32(v_tensor->type, staging.data(),
+                                       lv.v_f32 + (size_t) r.tok_off * n_embd_gqa, n_embd_gqa, rlen)) {
+                    return -1;
+                }
+            }
+        } else {
+            const size_t v_el_bytes = ggml_type_size(v_tensor->type);
+            for (const auto & r : runs) {
+                const uint32_t rlen = r.cell_to - r.cell_from;
+                staging.resize((size_t) rlen * v_el_bytes);
+                v_trans_f32.resize(rlen);
+                for (uint32_t j = 0; j < n_embd_gqa; ++j) {
+                    const size_t src_off = ((size_t) r.cell_from + (size_t) j * kv_size) * v_el_bytes;
+                    ggml_backend_tensor_get(v_tensor, staging.data(), src_off, staging.size());
+                    if (!kv_convert_to_f32(v_tensor->type, staging.data(), v_trans_f32.data(), rlen, 1)) {
+                        return -1;
+                    }
+                    for (uint32_t t = 0; t < rlen; ++t) {
+                        lv.v_f32[(size_t) (r.tok_off + t) * n_embd_gqa + j] = v_trans_f32[t];
+                    }
+                }
+            }
+        }
+    }
+
+    return 0;
 }
 
 void llama_kv_cache::state_read_sinfo(
