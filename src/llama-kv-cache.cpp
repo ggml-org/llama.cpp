@@ -83,7 +83,6 @@ llama_kv_cache::llama_kv_cache(
            llama_swa_type   swa_type,
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
@@ -176,13 +175,19 @@ llama_kv_cache::llama_kv_cache(
     ggml_context_ptr ctx_file;
 
     for (uint32_t il = 0; il < n_layer; il++) {
-        if (!hparams.has_kv(il)) {
-            LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
+        if (filter && !filter(il)) {
+            LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
             continue;
         }
 
-        if (filter && !filter(il)) {
-            LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
+        if (!hparams.has_kv(il)) {
+            const uint32_t il_reuse = hparams.kv_source(il);
+
+            GGML_ASSERT(map_layer_ids.find(il_reuse) != map_layer_ids.end());
+
+            map_layer_ids[il] = map_layer_ids[il_reuse];
+
+            LLAMA_LOG_DEBUG("%s: layer %3d: reuse layer %u, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
             continue;
         }
 
@@ -277,30 +282,6 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
-    }
-
-    if (reuse) {
-        LLAMA_LOG_DEBUG("%s: reusing layers:\n", __func__);
-
-        for (uint32_t il = 0; il < n_layer; il++) {
-            const int32_t il_reuse = reuse(il);
-
-            if (il_reuse < 0) {
-                LLAMA_LOG_DEBUG("%s: - layer %3d: no reuse\n", __func__, il);
-                continue;
-            }
-
-            if (filter && !filter(il)) {
-                LLAMA_LOG_DEBUG("%s: - layer %3d: filtered\n", __func__, il);
-                continue;
-            }
-
-            GGML_ASSERT(map_layer_ids.find(il_reuse) != map_layer_ids.end());
-
-            map_layer_ids[il] = map_layer_ids[il_reuse];
-
-            LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
-        }
     }
 
     if (ctx_file && no_alloc) {

@@ -169,7 +169,6 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
                 cparams.n_ubatch,
                 nullptr,
                 nullptr,
-                nullptr,
                 nullptr);
     }
 

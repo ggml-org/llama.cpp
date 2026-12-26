@@ -114,8 +114,7 @@ llama_memory_i * llama_model_minimax_m3::create_memory(const llama_memory_params
             hparams.n_swa,
             hparams.swa_type,
             nullptr,
-            filter_idx,
-            nullptr);
+            filter_idx);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_minimax_m3::build_arch_graph(const llm_graph_params & params) const {

@@ -3239,7 +3239,6 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 cparams.n_ubatch,
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
                 filter,
-                layers.reuse,
                 layers.share);
     }
 
@@ -3260,7 +3259,6 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             hparams.swa_type,
             nullptr,
             filter,
-            nullptr,
             nullptr);
 }
 

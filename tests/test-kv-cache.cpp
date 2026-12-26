@@ -98,36 +98,40 @@ int main() {
         std::unique_ptr<llama_model> target(llama_model_create(LLM_ARCH_GEMMA4, llama_model_default_params()));
         std::unique_ptr<llama_model> assistant(llama_model_create(LLM_ARCH_GEMMA4_ASSISTANT, llama_model_default_params()));
         init_model(*target, 3);
+        target->hparams.kv_source_impl[2] = 0;
         init_model(*assistant, 2);
 
         ggml_context_ptr ctx(ggml_init({ 4096, nullptr, false }));
-        target->layers[2].k_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
-        target->layers[2].v_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        target->layers[0].k_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+        target->layers[0].v_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
         assistant->layers[0].k_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
         assistant->layers[0].v_cache_s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
         assistant->layers[1].k_cache_s = assistant->layers[0].k_cache_s;
         assistant->layers[1].v_cache_s = assistant->layers[0].v_cache_s;
-        *static_cast<float *>(target->layers[2].k_cache_s->data) = 0.5f;
-        *static_cast<float *>(target->layers[2].v_cache_s->data) = 0.25f;
+        *static_cast<float *>(target->layers[0].k_cache_s->data) = 0.5f;
+        *static_cast<float *>(target->layers[0].v_cache_s->data) = 0.25f;
         *static_cast<float *>(assistant->layers[0].k_cache_s->data) = 2.0f;
         *static_cast<float *>(assistant->layers[0].v_cache_s->data) = 4.0f;
 
         for (ggml_type type_k : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
             for (ggml_type type_v : { GGML_TYPE_F16, GGML_TYPE_F8_E4M3 }) {
                 llama_kv_cache source(*target, false, target->hparams, type_k, type_v,
-                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr,
-                        [](uint32_t il) { return il == 0 ? 2 : -1; }, nullptr);
+                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr);
+
+                GGML_ASSERT(source.get_k_scale(0) == (type_k == GGML_TYPE_F8_E4M3 ? target->layers[0].k_cache_s : nullptr));
+                GGML_ASSERT(source.get_v_scale(0) == (type_v == GGML_TYPE_F8_E4M3 ? target->layers[0].v_cache_s : nullptr));
+                GGML_ASSERT(source.get_k_storage(2) == source.get_k_storage(0));
+                GGML_ASSERT(source.get_k_scale(2) == source.get_k_scale(0));
+                GGML_ASSERT(source.get_v_scale(2) == source.get_v_scale(0));
+
                 llama_kv_cache shared(*assistant, false, assistant->hparams, type_k, type_v,
-                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, &source, nullptr, nullptr,
+                        false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, &source, nullptr,
                         [](int32_t il) { return il == 0 ? 2 : 1; });
 
-                GGML_ASSERT(source.get_k_scale(2) == (type_k == GGML_TYPE_F8_E4M3 ? target->layers[2].k_cache_s : nullptr));
-                GGML_ASSERT(source.get_v_scale(2) == (type_v == GGML_TYPE_F8_E4M3 ? target->layers[2].v_cache_s : nullptr));
-                GGML_ASSERT(source.get_k_scale(0) == source.get_k_scale(2));
-                GGML_ASSERT(source.get_v_scale(0) == source.get_v_scale(2));
                 GGML_ASSERT(shared.get_k_storage(0) == source.get_k_storage(2));
                 GGML_ASSERT(shared.get_k_scale(0) == source.get_k_scale(2));
                 GGML_ASSERT(shared.get_v_scale(0) == source.get_v_scale(2));
+                GGML_ASSERT(shared.get_k_storage(1) == source.get_k_storage(1));
                 GGML_ASSERT(shared.get_k_scale(1) == nullptr);
                 GGML_ASSERT(shared.get_v_scale(1) == nullptr);
             }
@@ -140,7 +144,7 @@ int main() {
         init_model(*model, 1);
 
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
-                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr);
 
         // returns the first cell that takes the tokens
         auto add = [&](llama_seq_id seq_id, llama_pos p0, uint32_t n) {
@@ -214,7 +218,7 @@ int main() {
         const uint32_t n_swa   = 4;
 
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
-                false, false, true, kv_size, 2, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+                false, false, true, kv_size, 2, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr);
         GGML_ASSERT(kv.get_size() == kv_size);
 
         auto add = [&](llama_seq_id seq_id, llama_pos pos) {

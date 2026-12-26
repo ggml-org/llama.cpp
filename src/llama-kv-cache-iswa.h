@@ -27,7 +27,6 @@ public:
                      uint32_t   n_ubatch,
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse,
         const  layer_share_cb & share);
 
     llama_kv_cache_iswa(
@@ -45,7 +44,6 @@ public:
                      uint32_t   n_ubatch,
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
-        const  layer_reuse_cb & reuse,
         const  layer_share_cb & share);
 
     ~llama_kv_cache_iswa() = default;
