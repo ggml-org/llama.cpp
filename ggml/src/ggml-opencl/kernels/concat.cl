@@ -126,3 +126,58 @@ kernel void kernel_concat_b4_pack(
         *y = *x;
     }
 }
+
+// dim 0 concat whose second source is transposed (contiguous along dim 1), as in the
+// gated-delta-net conv input. A (64, 4) workgroup moves a 64 x 64 tile of src1 through local
+// memory: reads along dim 1, writes along dim 0. The first tile in dim 0 also copies src0.
+kernel void kernel_concat_b4_t(
+    global  const char * src0,
+    ulong                offset0,
+    global  const char * src1,
+    ulong                offset1,
+    global        char * dst,
+    ulong                offsetd,
+    int             ne00,
+    int             ne1,
+    int             ne10,
+    ulong           nb00,
+    ulong           nb01,
+    ulong           nb02,
+    ulong           nb10,
+    ulong           nb12,
+    ulong           nb0,
+    ulong           nb1,
+    ulong           nb2
+) {
+    local int t[64][65];
+
+    src0 = src0 + offset0;
+    src1 = src1 + offset1;
+    dst  = dst  + offsetd;
+
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+    const int a0 = get_group_id(0) * 64;   // i1 (row) tile
+    const int j0 = get_group_id(1) * 64;   // i0 tile of src1
+    const int i2 = get_group_id(2);
+
+    for (int r = ly; r < 64; r += 4) {
+        const int j  = j0 + r;
+        const int i1 = a0 + lx;
+        if (j < ne10 && i1 < ne1) {
+            t[r][lx] = *(global const int *)(src1 + i2*nb12 + (ulong)j*nb10 + (ulong)i1*4);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int c = ly; c < 64; c += 4) {
+        const int i1 = a0 + c;
+        const int j  = j0 + lx;
+        if (i1 < ne1 && j < ne10) {
+            *(global int *)(dst + i2*nb2 + (ulong)i1*nb1 + (ulong)(ne00 + j)*nb0) = t[lx][c];
+        }
+        if (get_group_id(1) == 0 && i1 < ne1 && lx < ne00) {
+            *(global int *)(dst + i2*nb2 + (ulong)i1*nb1 + (ulong)lx*nb0) =
+                *(global const int *)(src0 + i2*nb02 + (ulong)i1*nb01 + (ulong)lx*nb00);
+        }
+    }
+}

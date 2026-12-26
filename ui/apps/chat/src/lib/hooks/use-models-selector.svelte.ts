@@ -83,9 +83,14 @@ export function useModelsSelector(opts: UseModelsSelectorOptions): UseModelsSele
 
 		return options.some((option) => option.model === currentModel);
 	});
-	// the search, the rows and the sections all read the visible set; only the current
-	// model resolves against `options`, since it can be hidden and still selected
-	const visibleOptions = $derived(options.filter((option) => !modelsStore.isHidden(option.id)));
+	// The trigger still resolves hidden models and downloads. The desktop menu gives downloads their own rows.
+	const visibleOptions = $derived(
+		options.filter(
+			(option) =>
+				!modelsStore.isHidden(option.id) &&
+				(deviceStore.isMobile || !modelsStore.status.isDownloadInProgress(option.model))
+		)
+	);
 	// one filter pass feeds the favorites, the loaded rows and the sections alike
 	const filteredOptions = $derived(filterModelOptions(visibleOptions, searchTerm));
 	// a section takes a model with all the quants it has: one of them loaded, or a heart on any of

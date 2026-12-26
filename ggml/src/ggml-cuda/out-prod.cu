@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "out-prod.cuh"
 
+#include <algorithm>
 #include <cstdint>
 
 static __global__ void k_compute_out_prod_ptrs(
@@ -60,8 +61,12 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const bool src1_T = ggml_is_transposed(src1);
     const cublasOperation_t src1_cublas_op =  src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
-    const int64_t           ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
+    int64_t                 ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
     GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
+    // with one column or one row the strides of src1 do not show whether it is transposed, but cuBLAS still checks ldb
+    if ((src1_T ? ne10 : ne11) == 1) {
+        ldb = std::max(ldb, src1_T ? ne11 : ne10);
+    }
 
     // data strides in dimensions 2/3
     const size_t s02 = nb02 / sizeof(float);
@@ -74,6 +79,12 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // dps == dst per src0, used for group query attention
     const int64_t dps2 = ne2 / ne02;
     const int64_t dps3 = ne3 / ne03;
+
+    // cublasSgemmBatched requires 16-byte aligned matrices and can not check the pointers, they are in device memory
+    const bool batch_aligned =
+        (uintptr_t) src0_d % 16 == 0 && (ne02 == 1 || nb02 % 16 == 0) && (ne03 == 1 || nb03 % 16 == 0) &&
+        (uintptr_t) src1_d % 16 == 0 && (ne12 == 1 || nb12 % 16 == 0) && (ne13 == 1 || nb13 % 16 == 0) &&
+        (uintptr_t)  dst_d % 16 == 0 && (ne2  == 1 || nb2  % 16 == 0) && (ne3  == 1 || nb3  % 16 == 0);
 
     if (dps2 == 1 && ne2 > 1) {
         // src0 has uniform stride s02 along dim 2; batch the inner loop with a strided GEMM
@@ -88,7 +99,7 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                         &beta,  dst_d  +  i3     *s3,  ldc, s2,
                         batch_count));
         }
-    } else if (ne2 > 1 || ne3 > 1) {
+    } else if ((ne2 > 1 || ne3 > 1) && batch_aligned) {
         // dps2 > 1 (src0 broadcast along dim 2 with non-uniform stride) or multiple GEMMs
         // along dim 3: compute per-GEMM pointers on the device and use a single batched GEMM.
         GGML_ASSERT(ne3 > 0);
@@ -115,12 +126,15 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                     &beta,  ptrs_c.get(), ldc,
                     batch_count));
     } else {
-        // ne2 == 1 && ne3 == 1: single GEMM
-        CUBLAS_CHECK(
-            cublasSgemm(handle, CUBLAS_OP_N, src1_cublas_op,
-                    ne0, ne1, ne01,
-                    &alpha, src0_d, lda,
-                            src1_d, ldb,
-                    &beta,  dst_d,  ldc));
+        for (int64_t i3 = 0; i3 < ne3; ++i3) {
+            for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                CUBLAS_CHECK(
+                    cublasSgemm(handle, CUBLAS_OP_N, src1_cublas_op,
+                            ne0, ne1, ne01,
+                            &alpha, src0_d + (i3/dps3)*s03 + (i2/dps2)*s02, lda,
+                                    src1_d +  i3      *s13 +  i2      *s12, ldb,
+                            &beta,  dst_d  +  i3      *s3  +  i2      *s2,  ldc));
+            }
+        }
     }
 }
