@@ -248,6 +248,13 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
 vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * dst, ggml_op op);
 vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+// internal ops, see ggml_internal_op_id
+bool ggml_vk_internal_op_supported(const vk_device & device, const ggml_tensor * op);
+void ggml_vk_op_internal(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst);
+// bit i is set if the op updates source i in place, not for the rows of ggml_internal_cache_fill
+uint32_t ggml_vk_internal_op_src_write_mask(const ggml_tensor * node);
+bool ggml_vk_internal_op_is_cache_fill(const ggml_tensor * node);
+
 // graph
 void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx);
 bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit);
