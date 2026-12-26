@@ -2518,6 +2518,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_ZONOS3_SPKENC:
         case PROJECTOR_TYPE_FISH_S2_SPKENC:
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
+        case PROJECTOR_TYPE_WEMM_AUDIO:
         case PROJECTOR_TYPE_REVERB_SPKENC:
             {
                 // do nothing
