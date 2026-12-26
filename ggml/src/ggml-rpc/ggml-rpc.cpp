@@ -398,6 +398,7 @@ static uint64_t op_layout_key(const ggml_tensor * op) {
         int32_t  op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
         int64_t  ne[GGML_MAX_DIMS];
         uint64_t nb[GGML_MAX_DIMS];
+        uint64_t buft;
     };
     op_layout_key_tensor key[1 + GGML_MAX_SRC];
     memset(key, 0, sizeof(key));
@@ -408,6 +409,7 @@ static uint64_t op_layout_key(const ggml_tensor * op) {
             continue;
         }
         key[i].type = t->type;
+        key[i].buft = (uint64_t) (uintptr_t) (t->buffer ? t->buffer->buft : nullptr);
         if (i == 0) {
             key[i].op = t->op;
             memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
