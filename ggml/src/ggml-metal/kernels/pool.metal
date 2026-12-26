@@ -1,83 +1,79 @@
 #include "common.h"
 
-kernel void kernel_pool_2d_max_f32(
-        constant    ggml_metal_kargs_pool_2d & args,
-        device  const float * src0,
-        device        float * dst,
-        uint        gid[[thread_position_in_grid]]) {
+template <typename T, bool is_avg>
+kernel void kernel_pool_2d(
+        constant ggml_metal_kargs_pool_2d & args,
+        device const T     * src0,
+        device       float * dst,
+        uint gid [[thread_position_in_grid]]) {
 
     if (gid >= args.np) {
         return;
     }
 
-    const int idx = gid;
-    const int I_HW = args.IH * args.IW;
-    const int O_HW = args.OH * args.OW;
-    const int nc = idx / O_HW;
-    const int cur_oh = idx % O_HW / args.OW;
-    const int cur_ow = idx % O_HW % args.OW;
+    const int idx          = gid;
+    const int I_HW         = args.IH * args.IW;
+    const int O_HW         = args.OH * args.OW;
+    const int nc           = idx / O_HW;
+    const int idx_in_plane = idx % O_HW;
+    const int cur_oh       = idx_in_plane / args.OW;
+    const int cur_ow       = idx_in_plane % args.OW;
 
-    device const float * i_ptr = src0 + nc * I_HW;
+    device const T     * i_ptr = src0 + nc * I_HW;
     device       float * o_ptr = dst  + nc * O_HW;
 
     const int start_h = cur_oh * args.s1 - args.p1;
-    const int bh = MAX(0,  start_h);
-    const int eh = MIN(args.IH, start_h + args.k1);
-    const int start_w = cur_ow * args.s0 - args.p0;
-    const int bw = MAX(0,  start_w);
-    const int ew = MIN(args.IW, start_w + args.k0);
+    const int bh      = MAX(0,  start_h);
+    const int eh      = MIN(args.IH, start_h + args.k1);
 
-    float res = -INFINITY;
+    const int start_w = cur_ow * args.s0 - args.p0;
+    const int bw      = MAX(0,  start_w);
+    const int ew      = MIN(args.IW, start_w + args.k0);
+
+    const float scale = is_avg ? 1.0f / (args.k0 * args.k1) : 1.0f;
+    float res = is_avg ? 0.0f : -INFINITY;
 
     for (int i = bh; i < eh; i += 1) {
         for (int j = bw; j < ew; j += 1) {
-            res = MAX(res, i_ptr[i * args.IW + j]);
+            const float value = static_cast<float>(i_ptr[i * args.IW + j]);
+            if (is_avg) {
+                res += value * scale;
+            } else {
+                res = MAX(res, value);
+            }
         }
     }
 
     o_ptr[cur_oh * args.OW + cur_ow] = res;
 }
 
-kernel void kernel_pool_2d_avg_f32(
-        constant    ggml_metal_kargs_pool_2d & args,
-        device  const float * src0,
-        device        float * dst,
-        uint        gid[[thread_position_in_grid]]) {
+template [[host_name("kernel_pool_2d_max_f32")]]
+kernel void kernel_pool_2d<float, false>(
+        constant ggml_metal_kargs_pool_2d &,
+        device const float *,
+        device float *,
+        uint);
 
-    if (gid >= args.np) {
-        return;
-    }
+template [[host_name("kernel_pool_2d_max_f16")]]
+kernel void kernel_pool_2d<half, false>(
+        constant ggml_metal_kargs_pool_2d &,
+        device const half *,
+        device float *,
+        uint);
 
-    const int idx = gid;
-    const int I_HW = args.IH * args.IW;
-    const int O_HW = args.OH * args.OW;
-    const int nc = idx / O_HW;
-    const int cur_oh = idx % O_HW / args.OW;
-    const int cur_ow = idx % O_HW % args.OW;
+template [[host_name("kernel_pool_2d_avg_f32")]]
+kernel void kernel_pool_2d<float, true>(
+        constant ggml_metal_kargs_pool_2d &,
+        device const float *,
+        device float *,
+        uint);
 
-    device const float * i_ptr = src0 + nc * I_HW;
-    device       float * o_ptr = dst  + nc * O_HW;
-
-    const int start_h = cur_oh * args.s1 - args.p1;
-    const int bh = MAX(0,  start_h);
-    const int eh = MIN(args.IH, start_h + args.k1);
-    const int start_w = cur_ow * args.s0 - args.p0;
-    const int bw = MAX(0,  start_w);
-    const int ew = MIN(args.IW, start_w + args.k0);
-    // const float scale = 1. / ((eh - bh) * (ew - bw));
-    const float scale = 1. / (args.k0 * args.k1);
-
-    float res = 0;
-
-    for (int i = bh; i < eh; i += 1) {
-        for (int j = bw; j < ew; j += 1) {
-            float cur = i_ptr[i * args.IW + j];
-            res += cur * scale;
-        }
-    }
-
-    o_ptr[cur_oh * args.OW + cur_ow] = res;
-}
+template [[host_name("kernel_pool_2d_avg_f16")]]
+kernel void kernel_pool_2d<half, true>(
+        constant ggml_metal_kargs_pool_2d &,
+        device const half *,
+        device float *,
+        uint);
 
 
 kernel void kernel_pool_1d_max_f32(
