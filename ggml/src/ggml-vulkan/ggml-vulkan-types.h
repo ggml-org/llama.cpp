@@ -852,6 +852,7 @@ struct vk_device_struct {
     bool single_queue;
     bool support_async;
     bool async_use_transfer_queue;
+    bool async_read_transfer_queue;
     bool has_internally_synchronized_queues = false;
     uint32_t subgroup_size;
     uint32_t subgroup_size_log2;
@@ -1588,7 +1589,7 @@ struct ggml_backend_vk_context {
     vk_context_ref compute_ctx;
 
     vk_context_ref transfer_ctx;
-    vk_semaphore transfer_semaphore;
+    vk_semaphore transfer_semaphore{};
     uint64_t transfer_semaphore_last_submitted {};
 
     std::vector<vk_context_ref> tensor_ctxs;
