@@ -497,6 +497,95 @@ static int run_remote_tests(const std::string & snapshot_dir, const char * argv0
     return total_fail > 0 ? 1 : 0;
 }
 
+static int run_dflash_unit_tests() {
+    llama_quant_model_desc desc = {};
+    desc.architecture           = "dflash";
+    desc.n_embd                 = 6656;
+    desc.n_ff                   = 19968;
+    desc.n_layer                = 5;
+    desc.n_head                 = 32;
+    desc.n_head_kv              = 8;
+    desc.n_expert               = 0;
+    desc.n_embd_head_k          = 128;
+    desc.n_embd_head_v          = 128;
+
+    llama_model * model = llama_quant_model_from_metadata(&desc);
+
+    struct tensor_spec {
+        const char * name;
+        int64_t      ne0;
+        int64_t      ne1;
+        bool         keep_source;
+    };
+
+    const tensor_spec specs[] = {
+        { "selector_hidden.weight",      6656,   256, true  },
+        { "selector_predecessor.weight",  256, 65536, true  },
+        { "selector_successor.weight",    256, 65536, true  },
+        { "blk.0.attn_conv_proj.weight", 6656,  1664, true  },
+        { "blk.0.ffn_conv_proj.weight",  6656,  1664, true  },
+        { "blk.0.attn_q.weight",         6656,  4096, false },
+        { "blk.0.ffn_gate.weight",       6656, 19968, false },
+    };
+
+    const size_t     n_tensors = sizeof(specs) / sizeof(specs[0]);
+    const size_t     ctx_size  = n_tensors * ggml_tensor_overhead();
+    ggml_init_params init_p    = { ctx_size, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(init_p));
+
+    std::vector<ggml_tensor *> tensors;
+    tensors.reserve(n_tensors);
+    for (const auto & s : specs) {
+        ggml_tensor * gt = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, s.ne0, s.ne1);
+        ggml_set_name(gt, s.name);
+        tensors.push_back(gt);
+    }
+
+    bool ok = true;
+
+    const llama_ftype ftypes[] = { LLAMA_FTYPE_MOSTLY_Q4_K_M, LLAMA_FTYPE_MOSTLY_Q8_0 };
+    for (llama_ftype ft : ftypes) {
+        llama_model_quantize_params qparams = llama_model_quantize_default_params();
+        quantize_state_impl *       qs      = llama_quant_init(model, &qparams);
+
+        std::vector<ggml_type> got(n_tensors);
+        llama_quant_compute_types(qs, ft, tensors.data(), got.data(), n_tensors);
+
+        const ggml_type def_type = llama_ftype_get_default_type(ft);
+        for (size_t i = 0; i < n_tensors; i++) {
+            const ggml_type expected = specs[i].keep_source ? GGML_TYPE_BF16 : def_type;
+            if (got[i] != expected) {
+                printf("  FAIL  dflash %-30s %-8s expected %s, got %s\n", specs[i].name, llama_ftype_to_name(ft),
+                       ggml_type_name(expected), ggml_type_name(got[i]));
+                ok = false;
+            }
+        }
+        llama_quant_free(qs);
+    }
+
+    // --pure bypasses the arch-specific guard
+    {
+        llama_model_quantize_params qparams = llama_model_quantize_default_params();
+        qparams.pure                        = true;
+        quantize_state_impl * qs            = llama_quant_init(model, &qparams);
+
+        std::vector<ggml_type> got(n_tensors);
+        llama_quant_compute_types(qs, LLAMA_FTYPE_MOSTLY_Q4_K_M, tensors.data(), got.data(), n_tensors);
+
+        for (size_t i = 0; i < n_tensors; i++) {
+            if (got[i] != GGML_TYPE_Q4_K) {
+                printf("  FAIL  dflash --pure %-24s expected Q4_K, got %s\n", specs[i].name, ggml_type_name(got[i]));
+                ok = false;
+            }
+        }
+        llama_quant_free(qs);
+    }
+
+    llama_model_free(model);
+    printf("=== DFlash-2 unit tests ===\n  %s\n\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     std::string snapshot_dir = SNAPSHOT_DIR;
     bool        generate     = false;
@@ -515,6 +604,10 @@ int main(int argc, char ** argv) {
 
     // suppress llama log warnings during test (e.g. tensor type fallback messages)
     llama_log_set([](enum ggml_log_level, const char *, void *) {}, nullptr);
+
+    if (run_dflash_unit_tests() != 0) {
+        return 1;
+    }
 
     return run_remote_tests(snapshot_dir, argv[0]);
 }
