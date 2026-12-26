@@ -15,6 +15,7 @@
 #include "llama.h"
 #include "common.h"
 
+#include <unordered_map>
 #include <vector>
 
 // n-gram simple
@@ -113,3 +114,71 @@ void common_ngram_map_draft(
 
 // Update the statistics of a value after a draft was processed.
 void common_ngram_map_accept(common_ngram_map & map, uint16_t n_accepted);
+
+// Online suffix automaton over the prompt and generated tokens.
+struct common_suffix_automaton {
+    struct state {
+        int len  = 0;         // length of the longest substring in this state
+        int link = -1;        // suffix link
+        int last_pos = -1;    // most recent end position of this state's substrings
+        int prev_pos = -1;    // fallback when last_pos is the live tail
+        std::unordered_map<llama_token, int> next; // transitions
+    };
+
+    std::vector<state> states;
+    int    last    = 0;  // state of the whole current string
+    size_t n_built = 0;  // tokens ingested so far
+
+    common_suffix_automaton() {
+        reset();
+    }
+
+    void reset() {
+        states.clear();
+        states.resize(1);
+        last    = 0;
+        n_built = 0;
+    }
+
+    // A shorter history resets the index.
+    void ingest(const llama_tokens & tokens, size_t upto) {
+        if (upto > tokens.size()) {
+            upto = tokens.size();
+        }
+        if (upto < n_built) {
+            reset();
+        }
+        for (size_t p = n_built; p < upto; ++p) {
+            extend(tokens[p], (int) p);
+        }
+        n_built = upto;
+    }
+
+    void extend(llama_token c, int p);
+};
+
+// Draft from the closest occurrence of the longest matching suffix with a successor.
+llama_tokens common_ngram_suffix_draft(
+        const common_params_speculative_ngram_suffix & config,
+        common_suffix_automaton & sam,
+        const llama_tokens & tokens, llama_token sampled);
+
+// Keep the last two positions of x for each one-gap pair (x, y).
+struct common_skipgram_map {
+    std::unordered_map<uint64_t, int> pair_last; // (x, y) -> most recent position of x
+    std::unordered_map<uint64_t, int> pair_prev; // (x, y) -> second most recent position of x
+    size_t n_built = 0;                          // tokens ingested so far
+
+    void reset() {
+        pair_last.clear();
+        pair_prev.clear();
+        n_built = 0;
+    }
+
+    void ingest(const llama_tokens & tokens, size_t upto);
+};
+
+// Draft the successor of the closest one-gap pair matching (last history token, sampled).
+llama_tokens common_ngram_skipgram_draft(
+        common_skipgram_map & map,
+        const llama_tokens & tokens, llama_token sampled);

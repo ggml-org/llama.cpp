@@ -4576,6 +4576,61 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.ngram_simple.min_hits = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-tree-depth"}, "N",
+        string_format("per-branch draft depth for ngram-tree speculative decoding (default: %d)", params.speculative.ngram_tree.depth),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 3) {
+                throw std::invalid_argument("ngram-tree depth must be between 1 and 3 inclusive");
+            }
+            params.speculative.ngram_tree.depth = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-tree-chain"},
+        string_format("force linear m2 chains for ngram-tree speculative decoding (default: %s)", params.speculative.ngram_tree.chain_only ? "true" : "false"),
+        [](common_params & params) {
+            params.speculative.ngram_tree.chain_only = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-tree-adaptive"},
+        string_format("streak-adaptive shapes for ngram-tree speculative decoding (default: %s)", params.speculative.ngram_tree.adaptive ? "true" : "false"),
+        [](common_params & params) {
+            params.speculative.ngram_tree.adaptive = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
+        {"--spec-ngram-suffix-size-n"}, "N",
+        string_format("maximum lookup length for ngram-suffix speculative decoding, longest-match fallback chain size N to 1 (default: %d)", params.speculative.ngram_suffix.size_n),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram suffix size N must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_suffix.size_n = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-suffix-size-m"}, "N",
+        string_format("number of draft tokens following the matched occurrence for ngram-suffix speculative decoding (default: %d)", params.speculative.ngram_suffix.size_m),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram suffix size M must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_suffix.size_m = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-ngram-suffix-min-len"}, "N",
+        string_format("minimum exact match length for ngram-suffix speculative decoding to draft (default: %d)", params.speculative.ngram_suffix.min_len),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram suffix min length must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_suffix.min_len = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
         {"--spec-ngram-map-k-size-n"}, "N",

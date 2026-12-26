@@ -372,6 +372,8 @@ struct server_slot {
 
     llama_tokens spec_draft;
 
+    llama_tokens spec_hedge;
+
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
@@ -544,6 +546,7 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_hedge.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -760,7 +763,7 @@ struct server_slot {
 
             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
                     sampled, n_ctx, prompt.n_tokens(), truncated);
-        } else {
+        } else if (spec_hedge.empty()) {
             SLT_DBG(*this, "generate_draft: id=%d, #tokens=%zu, #draft=%zu, pos_next=%d\n",
                     sampled, prompt.tokens.size(), spec_draft.size(), prompt.tokens.pos_next());
 
@@ -776,6 +779,36 @@ struct server_slot {
             add_ok &= batch.add(id, sampled, pos0++, true, false);
             for (auto token : spec_draft) {
                 add_ok &= batch.add(this->id, token, pos0++, true, false);
+            }
+        } else {
+            // Duplicate the frontier so both branches can be verified in the same batch.
+            SLT_DBG(*this, "generate_draft_fork: id=%d, #tokens=%zu, #draft=%zu, #hedge=%zu, pos_next=%d\n",
+                    sampled, prompt.tokens.size(), spec_draft.size(), spec_hedge.size(), prompt.tokens.pos_next());
+
+            GGML_ASSERT(spec_i_batch.empty());
+
+            const llama_seq_id s0 = this->id;
+            const llama_seq_id s1 = this->id + 1;
+            const llama_pos    p0 = prompt.tokens.pos_next();
+
+            // Cross-stream copies require the entire prefix when the KV cache is split.
+            mem.seq_cp(s0, s1, 0, -1);
+
+            // branch 1 rows (the slot sequence)
+            spec_i_batch.push_back(batch.size());
+            add_ok &= batch.add(s0, sampled, p0, true, false);
+            llama_pos pos = p0 + 1;
+            for (auto token : spec_draft) {
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(s0, token, pos++, true, false);
+            }
+
+            // branch 2 rows (the sibling sequence); the frontier duplicate needs no logits
+            add_ok &= batch.add(s1, sampled, p0, false, false);
+            pos = p0 + 1;
+            for (auto token : spec_hedge) {
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add(s1, token, pos++, true, false);
             }
         }
 
@@ -4248,6 +4281,10 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        // With multiple slots, the sibling ID can belong to another request.
+                        const bool can_fork = params_base.n_parallel == 1 && !ctx_dft && !use_ckpt_tgt &&
+                                !params_base.speculative.has_synth() && slot.task->params.sampling.n_probs == 0 &&
+                                n_draft_max >= 2 && llama_n_batch(ctx_tgt) >= 6 && llama_n_ubatch(ctx_tgt) >= 6;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -4257,6 +4294,7 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .result_hedge = */ can_fork ? &slot.spec_hedge : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
@@ -5388,8 +5426,43 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
-            // verify and try to accept the draft
-            {
+            if (!slot.spec_hedge.empty()) {
+                const size_t n_chain = slot.spec_draft.size();
+                const size_t n_hedge = slot.spec_hedge.size();
+                GGML_ASSERT(spec_i_batch.size() == 1 + n_chain + n_hedge);
+
+                llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0]);
+                // The first tokens are distinct, so the frontier sample selects at most one branch.
+                const bool use_hedge = id == slot.spec_hedge.front();
+                const auto & branch = use_hedge ? slot.spec_hedge : slot.spec_draft;
+                const size_t offset = use_hedge ? 1 + n_chain : 1;
+                size_t n_accepted = 0;
+                while (n_accepted < branch.size() && id == branch[n_accepted]) {
+                    common_sampler_accept(slot.smpl.get(), id, true);
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[offset + n_accepted]);
+                    ++n_accepted;
+                }
+
+                common_sampler_accept(slot.smpl.get(), id, true);
+
+                const llama_seq_id s0 = slot.id;
+                const llama_seq_id s1 = slot.id + 1;
+                const llama_pos    p0 = slot.prompt.tokens.pos_next() - (llama_pos) n_chain - 1;
+
+                if (use_hedge) {
+                    // Roll back rejected tokens before copying the winning sequence.
+                    if (n_accepted < n_hedge) {
+                        slot.mem.seq_rm(s1, p0 + 1 + n_accepted, -1);
+                    }
+                    slot.mem.seq_cp(s1, s0, 0, -1);
+                    slot.spec_draft = std::move(slot.spec_hedge);
+                }
+                slot.mem.seq_rm(s1, 0, -1);
+                slot.spec_hedge.clear();
+                common_speculative_accept(spec.get(), slot.id, n_accepted);
+                slot.spec_draft.resize(n_accepted);
+                slot.spec_draft.push_back(id);
+            } else {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
@@ -5489,6 +5562,7 @@ private:
 
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
