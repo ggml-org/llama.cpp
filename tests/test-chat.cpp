@@ -3845,6 +3845,41 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
     {
+        // EXAONE 4.0 (reasoning toggled by enable_thinking)
+        auto tst = peg_tester("models/templates/LGAI-EXAONE-EXAONE-4.0-32B.jinja", detailed_debug);
+
+        tst.test("I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        tst.test(
+               "I'm\nthinking\n</think>\n\n"
+               "<tool_call>{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}</tool_call>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+    }
+    {
+        // EXAONE Deep (thinking always forced open with <thought>)
+        auto tst = peg_tester("models/templates/LGAI-EXAONE-EXAONE-Deep-32B.jinja", detailed_debug);
+
+        tst.test("I'm\nthinking\n</thought>\n\nHello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+    }
+    {
         // NousResearch-Hermes-2-Pro and Hermes-3 (tool calling models)
         auto tst = peg_tester("models/templates/NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use.jinja", detailed_debug);
 
