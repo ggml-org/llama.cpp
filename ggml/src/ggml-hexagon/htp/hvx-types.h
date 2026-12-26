@@ -40,6 +40,38 @@ static inline HVX_Vector ggml_htp_v69_vsf_equals_vw(HVX_Vector v_i32) {
     return Q6_V_vmux_QVV(q_zero, zero, res);
 }
 
+static inline HVX_Vector ggml_htp_v69_vsf_equals_vw_s24(HVX_Vector v_i32) {
+    // Fast bit-exact int32 -> float32 for |v_i32| <= 16,777,216 (no rounding bits needed).
+    const HVX_Vector zero     = Q6_V_vzero();
+    const HVX_Vector v157_s23 = Q6_V_vsplat_R(157 << 23);
+    const HVX_Vector sign_b   = Q6_V_vsplat_R(0x80000000);
+
+    HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VwVw(v_i32, zero);
+    HVX_Vector     base   = Q6_V_vor_VV(v157_s23, Q6_V_vand_VV(v_i32, sign_b));
+    HVX_Vector     abs_v  = Q6_Vw_vabs_Vw(v_i32);
+    HVX_Vector     lz     = Q6_Vuw_vcl0_Vuw(abs_v);
+    HVX_Vector     mant24 = Q6_Vuw_vlsr_VuwR(Q6_Vw_vasl_VwVw(abs_v, lz), 8);
+    HVX_Vector     exp_s  = Q6_Vw_vsub_VwVw(base, Q6_Vw_vasl_VwR(lz, 23));
+    HVX_Vector     res    = Q6_Vw_vadd_VwVw(exp_s, mant24);
+    return Q6_V_vmux_QVV(q_zero, zero, res);
+}
+
+static inline HVX_Vector ggml_htp_v69_vhf_equals_vh_s11(HVX_Vector v_i16) {
+    // Fast 64-lane bit-exact int16 -> float16 for |v_i16| <= 2048 (no rounding bits needed).
+    const HVX_Vector zero    = Q6_V_vzero();
+    const HVX_Vector v29_s10 = Q6_Vh_vsplat_R(29 << 10);
+    const HVX_Vector sign_b  = Q6_Vh_vsplat_R((int16_t) 0x8000);
+
+    HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VhVh(v_i16, zero);
+    HVX_Vector     base   = Q6_V_vor_VV(v29_s10, Q6_V_vand_VV(v_i16, sign_b));
+    HVX_Vector     abs_v  = Q6_Vh_vabs_Vh(v_i16);
+    HVX_Vector     lz     = Q6_Vuh_vcl0_Vuh(abs_v);
+    HVX_Vector     mant11 = Q6_Vuh_vlsr_VuhR(Q6_Vh_vasl_VhVh(abs_v, lz), 5);
+    HVX_Vector     exp_s  = Q6_Vh_vsub_VhVh(base, Q6_Vh_vasl_VhR(lz, 10));
+    HVX_Vector     res    = Q6_Vh_vadd_VhVh(exp_s, mant11);
+    return Q6_V_vmux_QVV(q_zero, zero, res);
+}
+
 static inline HVX_Vector ggml_htp_v69_vw_equals_vsf(HVX_Vector v_f32) {
     // Bit-exact float32 -> int32 (truncate toward zero, saturating).
     const HVX_Vector zero     = Q6_V_vzero();
@@ -138,10 +170,15 @@ static inline HVX_Vector ggml_htp_v69_vh_equals_vhf(HVX_Vector v_f16) {
     return Q6_V_vmux_QVV(q_ovf, sat, res);
 }
 
-#define Q6_Vsf_equals_Vw(v) ggml_htp_v69_vsf_equals_vw(v)
-#define Q6_Vw_equals_Vsf(v) ggml_htp_v69_vw_equals_vsf(v)
-#define Q6_Vhf_equals_Vh(v) ggml_htp_v69_vhf_equals_vh(v)
-#define Q6_Vh_equals_Vhf(v) ggml_htp_v69_vh_equals_vhf(v)
+#define Q6_Vsf_equals_Vw(v)       ggml_htp_v69_vsf_equals_vw(v)
+#define Q6_Vw_equals_Vsf(v)       ggml_htp_v69_vw_equals_vsf(v)
+#define Q6_Vhf_equals_Vh(v)       ggml_htp_v69_vhf_equals_vh(v)
+#define Q6_Vh_equals_Vhf(v)       ggml_htp_v69_vh_equals_vhf(v)
+#define hvx_vec_i32_to_f32_s24(v) ggml_htp_v69_vsf_equals_vw_s24(v)
+#define hvx_vec_i16_to_f16_s11(v) ggml_htp_v69_vhf_equals_vh_s11(v)
+#else
+#define hvx_vec_i32_to_f32_s24(v) Q6_Vsf_equals_Vw(v)
+#define hvx_vec_i16_to_f16_s11(v) Q6_Vhf_equals_Vh(v)
 #endif
 
 #define SIZEOF_FP32 (4)
