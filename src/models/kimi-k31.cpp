@@ -1,6 +1,7 @@
 #include "models.h"
 
 #include <algorithm>
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
 #include "llama-memory-hybrid-idx.h"
 
