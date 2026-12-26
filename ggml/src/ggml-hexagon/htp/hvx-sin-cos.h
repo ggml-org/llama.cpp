@@ -61,18 +61,117 @@ static inline void hvx_vec_sincos_f32(HVX_Vector x, HVX_Vector * vcos, HVX_Vecto
     *vsin = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sin_y, sign));
 }
 
-static inline HVX_Vector hvx_vec_cos_f32(HVX_Vector x) {
+static __attribute__((noinline)) HVX_Vector hvx_vec_cos_f32(HVX_Vector x) {
     HVX_Vector vcos;
     HVX_Vector vsin;
     hvx_vec_sincos_f32(x, &vcos, &vsin);
     return vcos;
 }
 
-static inline HVX_Vector hvx_vec_sin_f32(HVX_Vector x) {
+static __attribute__((noinline)) HVX_Vector hvx_vec_sin_f32(HVX_Vector x) {
     HVX_Vector vcos;
     HVX_Vector vsin;
     hvx_vec_sincos_f32(x, &vcos, &vsin);
     return vsin;
+}
+
+// use the inline sincos here, calls in the loop spill the live vectors
+static inline HVX_Vector hvx_vec_sin_f16(HVX_Vector x) {
+    HVX_VectorPair p = hvx_vec_f16_to_f32(x);
+    HVX_Vector vcos;
+    HVX_Vector vsin_lo;
+    HVX_Vector vsin_hi;
+    hvx_vec_sincos_f32(Q6_V_lo_W(p), &vcos, &vsin_lo);
+    hvx_vec_sincos_f32(Q6_V_hi_W(p), &vcos, &vsin_hi);
+    return hvx_vec_f32_to_f16(vsin_lo, vsin_hi);
+}
+
+static inline HVX_Vector hvx_vec_cos_f16(HVX_Vector x) {
+    HVX_VectorPair p = hvx_vec_f16_to_f32(x);
+    HVX_Vector vsin;
+    HVX_Vector vcos_lo;
+    HVX_Vector vcos_hi;
+    hvx_vec_sincos_f32(Q6_V_lo_W(p), &vcos_lo, &vsin);
+    hvx_vec_sincos_f32(Q6_V_hi_W(p), &vcos_hi, &vsin);
+    return hvx_vec_f32_to_f16(vcos_lo, vcos_hi);
+}
+
+static inline void hvx_sin_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst = (HVX_Vector *) dst;
+    HVX_Vector * restrict vsrc = (HVX_Vector *) src;
+
+    const uint32_t epv  = 128 / sizeof(float);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+
+    uint32_t i = 0;
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_sin_f32(vsrc[i]);
+    }
+    if (nloe) {
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), hvx_vec_sin_f32(vsrc[i]));
+    }
+}
+
+static inline void hvx_cos_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst = (HVX_Vector *) dst;
+    HVX_Vector * restrict vsrc = (HVX_Vector *) src;
+
+    const uint32_t epv  = 128 / sizeof(float);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+
+    uint32_t i = 0;
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_cos_f32(vsrc[i]);
+    }
+    if (nloe) {
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), hvx_vec_cos_f32(vsrc[i]));
+    }
+}
+
+static inline void hvx_sin_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst = (HVX_Vector *) dst;
+    HVX_Vector * restrict vsrc = (HVX_Vector *) src;
+
+    const uint32_t nvec = n / VLEN_FP16;
+    const uint32_t nloe = n % VLEN_FP16;
+
+    uint32_t i = 0;
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_sin_f16(vsrc[i]);
+    }
+    if (nloe) {
+        hvx_vec_store_a((void *) &vdst[i], nloe * SIZEOF_FP16, hvx_vec_sin_f16(vsrc[i]));
+    }
+}
+
+static inline void hvx_cos_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src, uint32_t n) {
+    assert((unsigned long) dst % 128 == 0);
+    assert((unsigned long) src % 128 == 0);
+
+    HVX_Vector * restrict vdst = (HVX_Vector *) dst;
+    HVX_Vector * restrict vsrc = (HVX_Vector *) src;
+
+    const uint32_t nvec = n / VLEN_FP16;
+    const uint32_t nloe = n % VLEN_FP16;
+
+    uint32_t i = 0;
+    for (; i < nvec; i++) {
+        vdst[i] = hvx_vec_cos_f16(vsrc[i]);
+    }
+    if (nloe) {
+        hvx_vec_store_a((void *) &vdst[i], nloe * SIZEOF_FP16, hvx_vec_cos_f16(vsrc[i]));
+    }
 }
 
 #endif /* HVX_SIN_COS_H */
