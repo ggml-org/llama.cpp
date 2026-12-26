@@ -1,6 +1,7 @@
 #include "json-schema.h"
 #include "common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <stdexcept>
@@ -225,13 +226,15 @@ class common_chat_schema_builder {
         auto node = std::make_unique<common_chat_schema_integer>();
         if (schema.contains("minimum")) {
             node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
-        } else if (schema.contains("exclusiveMinimum")) {
-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
+        }
+        if (schema.contains("exclusiveMinimum")) {
+            node->minimum = std::max(node->minimum, get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1);
         }
         if (schema.contains("maximum")) {
             node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
-        } else if (schema.contains("exclusiveMaximum")) {
-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
+        }
+        if (schema.contains("exclusiveMaximum")) {
+            node->maximum = std::min(node->maximum, get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1);
         }
         return node;
     }
