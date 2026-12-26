@@ -383,8 +383,9 @@ struct mtmd_model_loader {
                 case PROJECTOR_TYPE_PARAKEET:
                     {
                         get_u32(KEY_AUDIO_SUBSMPL_FACTOR, hparams.subsampling_factor);
-                        GGML_ASSERT(hparams.subsampling_factor == 8 &&
-                            "subsampling_factor must match the conv strides in mtmd_graph_parakeet::build()");
+                        if (hparams.subsampling_factor != 8) {
+                            throw std::runtime_error(mtmd_format("%s: unsupported subsampling factor %d\n", __func__, hparams.subsampling_factor));
+                        }
                         get_u32(KEY_A_CONV_KERNEL_SIZE,       hparams.audio_conv_kernel_size);
                         GGML_ASSERT(hparams.audio_conv_kernel_size > 0 && hparams.audio_conv_kernel_size % 2 == 1 &&
                             "audio_conv_kernel_size must be a positive odd integer");
