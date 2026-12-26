@@ -376,6 +376,99 @@ struct test_softcap : public test_case {
     }
 };
 
+// GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE + GGML_UNARY_OP_RELU + GGML_OP_SQR
+struct test_softcap_relu_sqr : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const float scale;
+    const float softcap;
+    const float bias1;
+    const float bias2;
+    const std::string mode;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SOFTCAP_RELU_SQR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        if (type == GGML_TYPE_F16) {
+            return 5e-5;
+        }
+        return test_case::max_nmse_err();
+    }
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR4(type, ne, scale, softcap);
+        if (bias1 != 0.0f) {
+            s += "," + VAR_TO_STR(bias1);
+        }
+        if (bias2 != 0.0f) {
+            s += "," + VAR_TO_STR(bias2);
+        }
+        if (mode != "cont") {
+            s += "," + VAR_TO_STR(mode);
+        }
+        return s;
+    }
+
+    test_softcap_relu_sqr(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {128, 2, 2, 2},
+            float scale = 1.0f / 16.0f,
+            float softcap = 16.0f,
+            float bias1 = 0.0f,
+            float bias2 = 0.0f,
+            std::string mode = "cont")
+        : type(type), ne(ne), scale(scale), softcap(softcap), bias1(bias1), bias2(bias2), mode(std::move(mode)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = nullptr;
+        if (mode == "non_cont") {
+            std::array<int64_t, 4> ne_parent = { ne[0] * 2, ne[1], ne[2], ne[3] };
+            ggml_tensor * base = ggml_new_tensor(ctx, type, 4, ne_parent.data());
+            ggml_set_name(base, "a_parent");
+            a = ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3], 0);
+        } else {
+            a = ggml_new_tensor(ctx, type, 4, ne.data());
+        }
+        ggml_set_name(a, "a");
+
+        ggml_tensor * x = a;
+        if (mode == "reused_buf") {
+            x = ggml_add(ctx, a, a);
+        }
+
+        ggml_tensor * s1 = bias1 != 0.0f ? ggml_scale_bias(ctx, x, scale, bias1) : ggml_scale(ctx, x, scale);
+        ggml_tensor * t  = ggml_tanh(ctx, s1);
+        ggml_tensor * s2 = bias2 != 0.0f ? ggml_scale_bias(ctx, t, softcap, bias2) : ggml_scale(ctx, t, softcap);
+        ggml_tensor * r  = ggml_relu(ctx, s2);
+        ggml_tensor * out = ggml_sqr(ctx, r);
+
+        if (mode == "consumer") {
+            out = ggml_add(ctx, out, out);
+        } else if (mode == "reuse_softcap") {
+            out = ggml_add(ctx, out, s2);
+        } else if (mode == "reuse_relu") {
+            out = ggml_add(ctx, out, r);
+        } else if (mode != "cont" && mode != "non_cont" && mode != "reused_buf") {
+            GGML_ABORT("unknown mode %s", mode.c_str());
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (!ggml_is_view_op(t->op)) {
+                init_tensor_uniform(t, -50.0f, 50.0f);
+            }
+        }
+    }
+};
+
 // GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD
 struct test_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4468,6 +4561,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     } // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+
+    // fused softcap + relu_sqr
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {5, 7, 11, 13}, 1.0f / 16.0f, 16.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {2048, 10, 16, 1}, 1.0f / 16.0f, 16.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 0.25f, 8.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, -1.0f / 16.0f, 16.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, -16.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f, 0.0f, 0.0f, "consumer"));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f, 0.0f, 0.0f, "reused_buf"));
+    // must not fuse into softcap_relu_sqr (fallback paths)
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f, 0.0f, 0.0f, "reuse_softcap"));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f, 0.0f, 0.0f, "reuse_relu"));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f, 0.0f, 0.0f, "non_cont"));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f, 0.5f, 0.0f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F32, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f, 0.0f, -0.5f));
+    test_cases.emplace_back(new test_softcap_relu_sqr(GGML_TYPE_F16, {128, 2, 2, 2}, 1.0f / 16.0f, 16.0f));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {

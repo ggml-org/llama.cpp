@@ -1418,23 +1418,38 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return true;
     }
 
-    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_SCALE && ops.begin()[1] == GGML_OP_UNARY && ops.begin()[2] == GGML_OP_SCALE
-     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_TANH) {
-        const ggml_tensor *scale  = cgraph->nodes[node_idx];
-        const ggml_tensor *tanh   = cgraph->nodes[node_idx+1];
-        const ggml_tensor *scale2 = cgraph->nodes[node_idx+2];
+    const bool is_softcap = ops.size() == 3
+        && ops.begin()[0] == GGML_OP_SCALE && ops.begin()[1] == GGML_OP_UNARY && ops.begin()[2] == GGML_OP_SCALE
+        && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_TANH;
+    const bool is_softcap_relu_sqr = ops.size() == 5
+        && ops.begin()[0] == GGML_OP_SCALE && ops.begin()[1] == GGML_OP_UNARY && ops.begin()[2] == GGML_OP_SCALE
+        && ops.begin()[3] == GGML_OP_UNARY && ops.begin()[4] == GGML_OP_SQR
+        && unary_ops.size() == 2 && unary_ops.begin()[0] == GGML_UNARY_OP_TANH && unary_ops.begin()[1] == GGML_UNARY_OP_RELU;
+
+    if (is_softcap || is_softcap_relu_sqr) {
+        const ggml_tensor * scale  = cgraph->nodes[node_idx];
+        const ggml_tensor * tanh   = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * scale2 = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * dst    = cgraph->nodes[node_idx + ops.size() - 1];
 
         // the fused softcap kernel is F32 only
-        if (scale->src[0]->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
+        if (scale->src[0]->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+            tanh->type != GGML_TYPE_F32 || scale2->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (is_softcap_relu_sqr && cgraph->nodes[node_idx + 3]->type != GGML_TYPE_F32) {
             return false;
         }
 
         // TODO: make the fused softcap kernel stride aware, it reads src and writes dst as dense
-        if (!ggml_is_contiguous(scale->src[0]) || !ggml_is_contiguous(scale2)) {
+        if (!ggml_is_contiguous(scale->src[0]) || !ggml_is_contiguous(dst)) {
             return false;
         }
 
         if (ggml_get_unary_op(tanh) != GGML_UNARY_OP_TANH) {
+            return false;
+        }
+        if (is_softcap_relu_sqr && ggml_get_unary_op(cgraph->nodes[node_idx + 3]) != GGML_UNARY_OP_RELU) {
             return false;
         }
 
@@ -1443,7 +1458,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
-        return true;
+        // Each thread reads x[i] and writes dst[i], so exact in-place is safe, partial overlap is not
+        const ggml_tensor * x = scale->src[0];
+        const bool x_in_place = x->data == dst->data;
+        int out_nodes[] = { node_idx + (int) ops.size() - 1 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int) ops.size(), out_nodes, 1, x_in_place ? x : nullptr, true);
     }
 
     return false;
@@ -2753,6 +2772,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_TANH, GGML_UNARY_OP_RELU })) {
+        ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, cgraph->nodes[i + 4], node, cgraph->nodes[i + 2]);
+        return 4;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
