@@ -839,8 +839,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
     // Sampling determines the last accepted row after the target graph has run.
-    if (cparams.n_dfly > 0 && n_outputs > 0 && tail && n_kv > hparams.indexer_top_k &&
-            std::binary_search(std::begin(llama_dfly_inputs::layers), std::end(llama_dfly_inputs::layers), il)) {
+    if (n_outputs > 0 && tail && n_kv > hparams.indexer_top_k &&
+            std::binary_search(cparams.dfly_layers.begin(), cparams.dfly_layers.end(), il)) {
         auto * picks = ggml_get_rows(ctx0, top_k, inp_out_ids);
         auto * selected = ggml_get_rows(ctx0, inp_pool->pool_idxs, ggml_reshape_1d(ctx0, picks, n_top_pool*n_outputs));
         selected = ggml_reshape_2d(ctx0, selected, kpool*n_top_pool, n_outputs);

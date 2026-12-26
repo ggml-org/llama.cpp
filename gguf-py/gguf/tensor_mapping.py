@@ -11,17 +11,6 @@ class TensorNameMap:
         MODEL_TENSOR.LOOP_GATE_1: ("loop_region_gate_1_1",),
         MODEL_TENSOR.HC_HEAD_READ: ("wide_residual_readout.read_logit",),
 
-        MODEL_TENSOR.DFLY_FUSION_ENORM:     ("model.dfly_layers.mtp_fusion.enorm",),
-        MODEL_TENSOR.DFLY_FUSION_HNORM:     ("model.dfly_layers.mtp_fusion.hnorm",),
-        MODEL_TENSOR.DFLY_FUSION_EH:        ("model.dfly_layers.mtp_fusion.eh_proj",),
-        MODEL_TENSOR.DFLY_FUSION_GATE:      ("model.dfly_layers.mtp_fusion.gate",),
-        MODEL_TENSOR.DFLY_CORRECTION_ENORM: ("model.dfly_layers.hidden_correction.embed_norm",),
-        MODEL_TENSOR.DFLY_CORRECTION_HNORM: ("model.dfly_layers.hidden_correction.hidden_norm",),
-        MODEL_TENSOR.DFLY_CORRECTION_GATE:  ("model.dfly_layers.hidden_correction.gate_proj",),
-        MODEL_TENSOR.DFLY_CORRECTION_UP:    ("model.dfly_layers.hidden_correction.up_proj",),
-        MODEL_TENSOR.DFLY_CORRECTION_DOWN:  ("model.dfly_layers.hidden_correction.down_proj",),
-        MODEL_TENSOR.DFLY_CONFIDENCE:       ("model.dfly_layers.confidence_head.proj",),
-
         # Token embeddings
         MODEL_TENSOR.TOKEN_EMBD: (
             "gpt_neox.embed_in",                         # gptneox
@@ -119,7 +108,6 @@ class TensorNameMap:
         ),
         # Output norm
         MODEL_TENSOR.OUTPUT_NORM: (
-            "model.dfly_layers.final_norm",            # hy_v4_next_dfly
             "gpt_neox.final_layer_norm",               # gptneox
             "transformer.ln_f",                        # gpt2 gpt-j falcon jais exaone
             "model.norm",                              # llama-hf baichuan internlm2 olmoe olmo2 phimoe plamo2
@@ -3528,24 +3516,6 @@ class TensorNameMap:
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
-        MODEL_ARCH.HY_V4_NEXT_DFLY: {
-            MODEL_TENSOR.ATTN_NORM:       ("model.dfly_layers.{bid}.input_layernorm",),
-            MODEL_TENSOR.ATTN_SINKS:      ("model.dfly_layers.{bid}.self_attn.learnable_sink_param",),
-            MODEL_TENSOR.ATTN_Q_A:        ("model.dfly_layers.{bid}.self_attn.q_a_proj",),
-            MODEL_TENSOR.ATTN_Q_A_NORM:   ("model.dfly_layers.{bid}.self_attn.q_a_layernorm",),
-            MODEL_TENSOR.ATTN_Q_B:        ("model.dfly_layers.{bid}.self_attn.q_b_proj",),
-            MODEL_TENSOR.ATTN_KV_A_MQA:   ("model.dfly_layers.{bid}.self_attn.kv_a_proj_with_mqa",),
-            MODEL_TENSOR.ATTN_KV_A_NORM:  ("model.dfly_layers.{bid}.self_attn.kv_a_layernorm",),
-            MODEL_TENSOR.ATTN_K_B:        ("model.dfly_layers.{bid}.self_attn.k_b_proj",),
-            MODEL_TENSOR.ATTN_V_B:        ("model.dfly_layers.{bid}.self_attn.v_b_proj",),
-            MODEL_TENSOR.ATTN_OUT:        ("model.dfly_layers.{bid}.self_attn.o_proj",),
-            MODEL_TENSOR.ATTN_GATE:       ("model.dfly_layers.{bid}.self_attn.linear_gate",),
-            MODEL_TENSOR.ATTN_POST_NORM:  ("model.dfly_layers.{bid}.self_attn.post_proj_norm",),
-            MODEL_TENSOR.FFN_NORM:        ("model.dfly_layers.{bid}.post_attention_layernorm",),
-            MODEL_TENSOR.FFN_GATE:        ("model.dfly_layers.{bid}.mlp.gate_proj",),
-            MODEL_TENSOR.FFN_DOWN:        ("model.dfly_layers.{bid}.mlp.down_proj",),
-            MODEL_TENSOR.FFN_UP:          ("model.dfly_layers.{bid}.mlp.up_proj",),
-        },
         MODEL_ARCH.NEMOCHONK: {
             MODEL_TENSOR.HC_ATTN_READ:     ("layers.{bid}.attention_connection.reader.read_logit",),
             MODEL_TENSOR.HC_ATTN_WRITE:    ("layers.{bid}.attention_connection.writer.write_logit",),

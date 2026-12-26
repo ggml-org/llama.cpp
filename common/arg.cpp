@@ -746,7 +746,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             throw std::invalid_argument("draft-dfly requires a text-only target and -md");
         }
         auto & draft = params.speculative.draft;
-        if (!draft.n_max_set) {
+        if (!draft.n_max_explicit) {
             draft.n_max = 5;
         }
         if (draft.n_min < 0 || draft.n_min > draft.n_max) {
@@ -4398,7 +4398,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
-            params.speculative.draft.n_max_set = true;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(

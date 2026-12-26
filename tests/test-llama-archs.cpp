@@ -391,6 +391,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_MISTRAL_LARGE4
             || arch == LLM_ARCH_HY_V4
             || arch == LLM_ARCH_HY_V4_FLASH
+            || arch == LLM_ARCH_HY_V4_NEXT_DFLY
             || arch == LLM_ARCH_XING4_0) {
         n_embd = 128;
         n_head = 1;
@@ -546,6 +547,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM5_NEXT
             || arch == LLM_ARCH_HY_V4
             || arch == LLM_ARCH_HY_V4_FLASH
+            || arch == LLM_ARCH_HY_V4_NEXT_DFLY
             || arch == LLM_ARCH_MISTRAL4
             || arch == LLM_ARCH_MISTRAL_LARGE4
             || arch == LLM_ARCH_XING4_0) {
@@ -797,6 +799,26 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             }
             ms.add_kv(LLM_KV_ENGRAM_TOKEN_MAP,            token_map);
         }
+    }
+
+    if (arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
+        // a draft layer for each sparse layer of the hy_v4_flash fixture, it attends to the MLA rows of that layer
+        const std::vector<uint32_t> target_layers = {0, 2};
+        GGML_ASSERT(n_layer == target_layers.size());
+        ms.add_kv(LLM_KV_DFLY_SCHEMA_VERSION,           uint32_t(1));
+        ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE,             uint32_t(8));
+        ms.add_kv(LLM_KV_DFLY_TARGET_KV_LAYERS,         target_layers);
+        ms.add_kv(LLM_KV_DFLY_TARGET_INDEX_LAYERS,      target_layers);
+        ms.add_kv(LLM_KV_DFLY_TARGET_INDEX_TOP_K,       uint32_t(131072)); // the top-k of the target fixture
+        ms.add_kv(LLM_KV_DFLY_HIDDEN_CORRECTION_LENGTH, n_embd);
+        ms.add_kv(LLM_KV_DFLY_HAS_CONFIDENCE_HEAD,      true);
+        ms.add_kv(LLM_KV_DFLY_MTP_FUSION,               "slot0");
+        ms.add_kv(LLM_KV_DFLY_ROPE_LAYOUT,              "norm_adjacent");
+        ms.add_kv(LLM_KV_DFLY_SOURCE_MROPE_SECTIONS,    std::vector<uint32_t>({12, 10, 10}));
+        ms.add_kv(LLM_KV_ATTENTION_CAUSAL,              true);
+        // several query heads over the one latent KV head
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,          uint32_t(2));
+        ms.add_kv(LLM_KV_TOKENIZER_MASK_ID,             n_vocab - 1);
     }
 
     if (arch == LLM_ARCH_LLAMA4) {
@@ -2274,6 +2296,207 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// hy_v4_next_dfly has no KV cache: its block attends to the MLA rows of an hy_v4_flash target and starts from the
+// hidden state of the last accepted token. Two sequences hold the same tokens, sequence 0 also decodes tokens that
+// it then rejects. While the whole sequence is visible their proposals must match, and must not depend on the batch
+// that decoded the last token. Above the top-k of the indexer the pool scores of the fixture tie and each selection
+// breaks the tie in its own way: the rows that the target exports have to belong to the sequence, the proposals
+// can differ. With h_all the target keeps the hidden state of every token, not only of its outputs.
+static int test_hy_v4_flash_dfly(
+        const size_t seed, const float stdev, const int verbosity, const char * target_backend, const bool h_all) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const uint32_t n_vocab  = 128;
+    const uint32_t top_k    = 16;
+    const int32_t  n_draft  = 5;
+    const int32_t  n_accept = 2;
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+
+    // with a small top-k the indexer selects the rows of the block after a few tokens
+    gguf_context_ptr gguf_tgt = get_gguf_ctx(LLM_ARCH_HY_V4_FLASH, true);
+    gguf_context_ptr gguf_dft = get_gguf_ctx(LLM_ARCH_HY_V4_NEXT_DFLY, false);
+    gguf_set_val_u32(gguf_tgt.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_FLASH,     LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), top_k);
+    gguf_set_val_u32(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_TARGET_INDEX_TOP_K).c_str(), top_k);
+
+    llama_model_ptr model_tgt = get_model(gguf_tgt.get(), nullptr, seed, stdev, devs);
+    llama_model_ptr model_dft = get_model(gguf_dft.get(), nullptr, seed, stdev, devs);
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_seq_max       = 2;
+    ctx_params.kv_unified      = true;
+
+    // the draft is freed first, it detaches from its target
+    llama_context_ptr ctx_ref(llama_init_from_model(model_tgt.get(), ctx_params));
+    llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), ctx_params));
+    ctx_params.ctx_other = ctx_tgt.get();
+    llama_context_ptr ctx_dft(ctx_tgt ? llama_init_from_model(model_dft.get(), ctx_params) : nullptr);
+    if (!ctx_ref || !ctx_tgt || !ctx_dft) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    if (h_all) {
+        llama_set_embeddings_nextn(ctx_ref.get(), true, /*masked*/ false);
+        llama_set_embeddings_nextn(ctx_tgt.get(), true, /*masked*/ false);
+    }
+
+    const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+
+    // the sequences hold the same n_past tokens
+    llama_pos n_past = 0;
+
+    size_t n_failed = 0;
+    auto check = [&](bool ok, const char * what) {
+        if (!ok) {
+            LOG("FAIL: %s, %d tokens in the sequences\n", what, n_past);
+            n_failed++;
+        }
+    };
+
+    // the next n0 tokens go to sequence 0, the next n1 to sequence 1
+    // a prompt outputs its first and last token, a block that the target verifies outputs every token
+    auto decode = [&](llama_context * lctx, int32_t n0, int32_t n1, bool verify = false) {
+        common_batch batch(lctx);
+        for (llama_seq_id seq_id = 0; seq_id < 2; seq_id++) {
+            const int32_t n = seq_id == 0 ? n0 : n1;
+            for (int32_t i = 0; i < n; i++) {
+                batch.add(tokens[n_past + i], n_past + i, seq_id, verify || i == 0 || i == n - 1);
+            }
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+    };
+
+    // drops the tokens of the sequence from n_past on
+    auto rollback = [&](llama_seq_id seq_id) {
+        if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), seq_id, n_past, -1)) {
+            throw std::runtime_error("failed to remove tokens");
+        }
+    };
+
+    // a block for each sequence, shift moves its start off the end of the sequence
+    std::vector<llama_dfly_request> requests;
+    auto draft = [&](llama_pos shift = 0) {
+        requests = {
+            { 0, tokens[n_past], n_past + shift, {}, {} },
+            { 1, tokens[n_past], n_past + shift, {}, {} },
+        };
+        return llama_dfly_draft(ctx_dft.get(), requests, n_draft);
+    };
+
+    // a constant token can win every position of the fixture, the confidence follows the state of the block
+    // on a device the last bits of a result depend on where the rows of its sequence are in the batch
+    const float conf_eps = target_backend == nullptr ? 5e-6f : 2e-4f;
+    auto same = [&](const llama_dfly_request & a, const llama_dfly_request & b) {
+        if (a.tokens != b.tokens) {
+            return false;
+        }
+        for (size_t i = 0; i < a.confidence.size(); i++) {
+            if (std::fabs(a.confidence[i] - b.confidence[i]) > conf_eps) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto proposed = [&]() {
+        for (const auto & r : requests) {
+            if (r.tokens.size() != (size_t) n_draft || r.confidence.size() != (size_t) n_draft) {
+                return false;
+            }
+            for (int32_t i = 0; i < n_draft; i++) {
+                if (r.tokens[i] < 0 || r.tokens[i] >= (llama_token) n_vocab || !(r.confidence[i] >= 0.0f && r.confidence[i] <= 1.0f)) {
+                    return false;
+                }
+            }
+        }
+        // see above
+        return n_past > (llama_pos) top_k || same(requests[0], requests[1]);
+    };
+    auto proposed_none = [&]() {
+        return requests[0].tokens.empty() && requests[1].tokens.empty();
+    };
+
+    // sequences of 13 and 16 tokens are visible in full, from 17 on the indexer selects
+    for (const int32_t n_prompt : { 13, 1, 21 }) {
+        if (n_past == 0) {
+            // the rows that the target exports for the draft do not change its logits
+            decode(ctx_ref.get(), n_prompt, n_prompt);
+            decode(ctx_tgt.get(), n_prompt, n_prompt);
+            const float * l_ref = llama_get_logits_ith(ctx_ref.get(), n_prompt - 1);
+            const float * l_tgt = llama_get_logits_ith(ctx_tgt.get(), n_prompt - 1);
+            const double err = nmse(std::vector<float>(l_ref, l_ref + n_vocab), std::vector<float>(l_tgt, l_tgt + n_vocab));
+            check(err < 1e-10, "the target logits change with a draft attached");
+        } else {
+            decode(ctx_tgt.get(), n_prompt, n_prompt);
+        }
+        n_past += n_prompt;
+
+        check(draft() && proposed(),      "no or different proposals after the prompt");
+        const llama_dfly_request expected = requests[0];
+        check(draft() && proposed_none(), "proposals without new target rows");
+
+        // the last token again, in a batch of its own: the same state comes from other rows
+        n_past -= 1;
+        rollback(0);
+        rollback(1);
+        decode(ctx_tgt.get(), 1, 1);
+        n_past += 1;
+        check(draft() && proposed() && (n_past > (llama_pos) top_k || same(requests[0], expected)),
+              "the proposals depend on the batch of the last token");
+
+        // sequence 0 verifies a whole block and keeps a part of it, sequence 1 decodes only that part
+        decode(ctx_tgt.get(), 1 + n_draft, 1 + n_accept, true);
+        n_past += 1 + n_accept;
+        rollback(0);
+
+        check(draft() && proposed(), "no or different proposals after the rollback");
+    }
+
+    // a block has to start right after the last token of its sequence
+    decode(ctx_tgt.get(), 1, 1);
+    n_past += 1;
+    check(draft(1) && proposed_none(), "proposals for a block that does not follow its sequence");
+
+    // one position of the block belongs to the token that it starts from
+    decode(ctx_tgt.get(), 1, 1);
+    n_past += 1;
+    requests = { { 0, tokens[n_past], n_past, {}, {} } };
+    check(!llama_dfly_draft(ctx_dft.get(), requests, 8), "more proposals than the block holds");
+
+    LOG("Summary: hy_v4_next_dfly test %s (hidden state of %s)\n", n_failed == 0 ? "passed" : "failed", h_all ? "all tokens" : "the outputs");
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2413,9 +2636,14 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
-            return test_llama4_rope_pattern(seed, stdev, verbosity);
+            ret = test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        for (const bool h_all : { false, true }) {
+            if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_HY_V4_NEXT_DFLY)) {
+                ret = test_hy_v4_flash_dfly(seed, stdev, verbosity, target_backend, h_all);
+            }
         }
         return ret;
     } catch (const std::exception & err) {

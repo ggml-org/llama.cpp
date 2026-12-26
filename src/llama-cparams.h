@@ -8,16 +8,18 @@
 
 #define LLAMA_MAX_SEQ 256
 
-// Only the active sequences are packed into the draft graph.
-struct llama_dfly_inputs {
-    static constexpr int n_layer = 5;
-    static constexpr int top_k   = 2048;
-    static constexpr int layers[n_layer] = {25, 29, 33, 37, 41};
+struct llama_cparams;
 
+// State of a DFly2 draft context. Only the active sequences are packed into the draft graph.
+struct llama_dfly_inputs {
     struct row {
-        std::vector<float> hidden;
-        std::vector<int32_t> cells[n_layer];
+        std::vector<float> hidden;               // normalized target hidden state of the last accepted token
+        std::vector<std::vector<int32_t>> cells; // per draft layer, the target KV cells that the block attends to
     };
+
+    // set once, when the draft attaches to its target
+    const llama_cparams * cparams_tgt = nullptr; // rotation settings of the target layers
+    std::vector<ggml_tensor *> keys;             // per draft layer, the MLA K rows of its target layer
 
     int32_t width = 0; // anchor plus mask tokens
     std::vector<row> rows;
@@ -95,8 +97,8 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
-    uint32_t n_dfly = 0; // attached DFly2 draft contexts
-    llama_dfly_inputs * dfly = nullptr; // owned by the draft context
+    std::vector<int32_t> dfly_layers;   // sorted layers whose selected KV cells an attached DFly2 draft reads
+    llama_dfly_inputs * dfly = nullptr; // owned by the DFly2 draft context
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;

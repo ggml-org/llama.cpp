@@ -62,7 +62,7 @@ Each active sequence gets one anchor and a configurable number of causal mask sl
 llama-server -m models/Hy4-flash/Hy4-flash-220B-A12B-v1.0-Q3_K_L.gguf \
     -md models/Hy4-flash/hy4-flash_dfly_Q8_0.gguf \
     --spec-type draft-dfly --spec-draft-n-max 7 -np 4 -c 16384 -b 512 -ub 512 \
-    -ngl 99 -ot per_layer_token_embd=CPU -fa on -fit off --jinja
+    -ngl 99 -ot per_layer_token_embd=CPU -fa on --jinja
 ```
 
 The example puts the large Engram table on the CPU. Adjust placement for your hardware.

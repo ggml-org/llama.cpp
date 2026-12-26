@@ -94,6 +94,7 @@ struct llama_context {
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
+    // see llama_dfly_draft()
     bool dfly_draft(std::vector<llama_dfly_request> & requests, int32_t n_draft);
 
     float * get_embeddings_layer_inp(uint32_t lid);
@@ -493,11 +494,38 @@ private:
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
-    void validate_dfly_target(llama_context * target) const;
-    std::unique_ptr<llama_dfly_inputs> dfly_inputs;
-    void dfly_capture(const llama_ubatch & ubatch, const llm_graph_result & res);
-    std::map<llama_seq_id, std::map<llama_pos, llama_dfly_inputs::row>> dfly_outputs;
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // DFly2 draft context: the target state that its graph reads and the inputs of the next block
+    std::unique_ptr<llama_dfly_inputs> dfly_inputs;
+
+    // checks that the context can be the target of this draft and fills dfly_inputs, throws otherwise
+    void dfly_init(llama_context * target);
+
+    // DFly2 target context: the number of attached drafts and the output rows that a block can start from
+    uint32_t n_dfly = 0;
+
+    // host copy of the output rows of one ubatch
+    struct dfly_rows {
+        std::vector<float> hidden;               // [n_embd, n_outputs]
+        std::vector<std::vector<int32_t>> cells; // per cparams.dfly_layers [top_k, n_outputs], empty below top_k
+    };
+
+    struct dfly_output {
+        std::shared_ptr<dfly_rows> rows;
+        int64_t i;     // row of this output
+        bool selected; // false if the output saw all the cells of its sequence
+    };
+
+    // The verifier can reject a different suffix for each sequence.
+    // Keep the output rows by position until the next draft sees the rolled-back cache.
+    std::map<llama_seq_id, std::map<llama_pos, dfly_output>> dfly_outputs;
+
+    void dfly_capture(const llama_ubatch & ubatch, const llm_graph_result & res);
+
+    // Fills row with the state that a block at pos of the sequence starts from and drops the other rows
+    // of the sequence. Returns false if the cache of the sequence moved on from the captured rows.
+    bool dfly_take(llama_seq_id seq_id, llama_pos pos, llama_dfly_inputs::row & row);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

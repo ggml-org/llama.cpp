@@ -1003,7 +1003,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
-            cparams.n_dfly                  == other.cparams.n_dfly                  &&
+            cparams.dfly_layers             == other.cparams.dfly_layers             &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
@@ -1078,7 +1078,8 @@ public:
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
-    // DFly2 target selections for the last verification block and draft outputs.
+    // DFly2: on the target, the KV cells selected by each output row [top_k, n_outputs], per exported layer
+    //        on the draft, the proposed tokens and their confidence [n_seq*n_draft]
     std::map<int, ggml_tensor *> t_dfly_cells;
     ggml_tensor * t_dfly_tokens = nullptr;
     ggml_tensor * t_dfly_conf   = nullptr;
