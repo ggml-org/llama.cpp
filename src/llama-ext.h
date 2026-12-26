@@ -218,6 +218,7 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
+// with memory: non-causal models with "<arch>.attention.isolated_prefix" only, one scope k > 0 per sequence, it is hidden from scope 0
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one

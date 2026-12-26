@@ -45,13 +45,18 @@ class VllmD3Model(PplxDeciderModel):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         decision = self.hparams["decision"]
-        if decision.get("prompt") != "d3" or decision.get("attention_mode") != "noncausal_full_attention" or decision.get("pooling") != "last":
+        if decision.get("prompt") != "d3" or decision.get("attention_mode") not in ("noncausal_full_attention", "prefix_bidir") or decision.get("pooling") != "last":
             raise ValueError("unsupported Decision 3.0 configuration")
+        if "prompt_layout" in decision or "temperature_by_questions" in decision:
+            raise ValueError("unsupported Decision 3.0 prompt layout or temperature")
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         # the full attention layers see the whole prompt
         self.gguf_writer.add_causal_attention(False)
+        if self.hparams["decision"]["attention_mode"] == "prefix_bidir":
+            # but the state does not see the question
+            self.gguf_writer.add_isolated_prefix(True)
 
 
 @ModelBase.register("VllmD3Model")

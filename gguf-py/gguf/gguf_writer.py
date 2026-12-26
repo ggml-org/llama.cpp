@@ -1070,6 +1070,9 @@ class GGUFWriter:
     def add_group_norm_groups(self, value: int) -> None:
         self.add_uint32(Keys.Attention.GROUPNORM_GROUPS.format(arch=self.arch), value)
 
+    def add_isolated_prefix(self, value: bool) -> None:
+        self.add_bool(Keys.Attention.ISOLATED_PREFIX.format(arch=self.arch), value)
+
     def add_causal_attention(self, value: bool) -> None:
         self.add_bool(Keys.Attention.CAUSAL.format(arch=self.arch), value)
 

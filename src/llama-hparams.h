@@ -286,10 +286,11 @@ struct llama_hparams {
 
     float    f_attn_value_scale = 0.0f;
 
-    bool causal_attn   = true;
-    bool use_alibi     = false;
-    bool attn_soft_cap = false;
-    bool use_kq_norm   = false;
+    bool causal_attn     = true;
+    bool isolated_prefix = false; // non-causal only: attn_scope 0 does not see the other scopes
+    bool use_alibi       = false;
+    bool attn_soft_cap   = false;
+    bool use_kq_norm     = false;
 
     // for Classifiers
     uint32_t n_cls_out = 1;

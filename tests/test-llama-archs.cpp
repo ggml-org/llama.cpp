@@ -2299,6 +2299,107 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// logits of one prompt per sequence: n_prefix tokens with scope 0, the rest with scope 1
+static std::vector<std::vector<float>> get_logits_scoped(
+        llama_model * model, llama_context * lctx, const std::vector<std::vector<llama_token>> & seqs, uint32_t n_prefix) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    llama_memory_clear(llama_get_memory(lctx), true);
+    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
+    for (size_t s = 0; s < seqs.size(); s++) {
+        for (uint32_t i = 0; i < seqs[s].size(); i++) {
+            const int32_t idx = llama_batch_ext_add_token(batch.get(), s, seqs[s][i]);
+            GGML_ASSERT(idx >= 0);
+            const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+            llama_batch_ext_set_pos(batch.get(), idx, pos);
+            llama_batch_ext_set_output_logits(batch.get(), idx, true);
+            if (i >= n_prefix) {
+                llama_batch_ext_set_attn_scope(batch.get(), idx, 1);
+            }
+        }
+    }
+    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode scoped batch");
+    }
+    std::vector<std::vector<float>> ret;
+    int32_t i_out = 0;
+    for (const auto & seq : seqs) {
+        std::vector<float> logits;
+        for (size_t i = 0; i < seq.size(); i++) {
+            const float * row = llama_get_logits_ith(lctx, i_out++);
+            logits.insert(logits.end(), row, row + n_vocab);
+        }
+        ret.push_back(std::move(logits));
+    }
+    return ret;
+}
+
+// "<arch>.attention.isolated_prefix": in a non-causal context, the tokens with scope 0 do not see the other scopes
+static int test_isolated_prefix(const size_t seed, const float stdev) {
+    const uint32_t n_prefix = 12;
+    const uint32_t n_tokens = 24;
+    bool ok = true;
+
+    // qwen3 has no recurrent layers: only the mask lets the question see the state
+    for (const llm_arch arch : { LLM_ARCH_QWEN3, LLM_ARCH_QWEN35 }) {
+        for (const bool isolated : { false, true }) {
+            auto check = [&](bool cond, const char * what) {
+                if (!cond) {
+                    LOG_ERR("test_isolated_prefix: %s, isolated=%d: %s\n", llama_arch_name(arch), isolated, what);
+                    ok = false;
+                }
+            };
+
+            const std::string prefix = llama_arch_name(arch);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, false);
+            gguf_set_val_bool(gguf_ctx.get(), (prefix + ".attention.causal").c_str(), false);
+            gguf_set_val_bool(gguf_ctx.get(), (prefix + ".attention.isolated_prefix").c_str(), isolated);
+            llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr);
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx     = 256;
+            cparams.n_seq_max = 2;
+            cparams.n_ubatch  = 64;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+            GGML_ASSERT(lctx);
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+            std::vector<llama_token> a;
+            for (uint32_t i = 0; i < n_tokens; i++) {
+                a.push_back((i + 1) % n_vocab);
+            }
+            std::vector<llama_token> other_question = a;
+            other_question.back() = (a.back() + 7) % n_vocab;
+            std::vector<llama_token> other_state = a;
+            other_state.front() = (a.front() + 7) % n_vocab;
+
+            const auto la = get_logits_scoped(model.get(), lctx.get(), { a },              n_prefix)[0];
+            const auto lq = get_logits_scoped(model.get(), lctx.get(), { other_question }, n_prefix)[0];
+            const auto ls = get_logits_scoped(model.get(), lctx.get(), { other_state },    n_prefix)[0];
+
+            auto row_nmse = [&](const std::vector<float> & x, const std::vector<float> & y, uint32_t begin, uint32_t end) {
+                return nmse({ x.begin() + begin*n_vocab, x.begin() + end*n_vocab }, { y.begin() + begin*n_vocab, y.begin() + end*n_vocab });
+            };
+
+            const double state_vs_question = row_nmse(la, lq, 0, n_prefix);
+            if (isolated) {
+                check(state_vs_question < 1e-10, "a state token changed with the question");
+            } else {
+                check(state_vs_question > 1e-8, "a state token did not see the question");
+            }
+            check(row_nmse(la, lq, n_prefix, n_prefix + 1) > 1e-8, "the question block is not bidirectional");
+            check(row_nmse(la, ls, n_prefix, n_tokens)     > 1e-8, "the question did not see the state");
+
+            // two sequences of one batch match each of them alone
+            const std::vector<llama_token> shorter(other_state.begin(), other_state.end() - 5);
+            const auto lshort = get_logits_scoped(model.get(), lctx.get(), { shorter }, n_prefix)[0];
+            const auto both   = get_logits_scoped(model.get(), lctx.get(), { a, shorter }, n_prefix);
+            check(nmse(la, both[0]) < 1e-8 && nmse(lshort, both[1]) < 1e-8, "batched sequences differ from single ones");
+        }
+    }
+
+    LOG("test_isolated_prefix: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2413,7 +2514,10 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_QWEN35) && target_backend == nullptr) {
+            ret = test_isolated_prefix(seed, stdev);
+        }
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
         }
