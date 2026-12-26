@@ -4722,7 +4722,7 @@ static std::vector<test_input> make_inputs(const test_model & tm) {
         if (sizes.empty()) {
             sizes = {{32, 32}, {4000, 4000}, {4000, 300}, {300, 4000}, {1999, 1501}};
             // thin strips: the short edge rounds up, so they can need more tokens than a square
-            sizes.insert(sizes.end(), {{12557, 279}, {279, 12557}, {16000, 8}, {8, 16000}});
+            sizes.insert(sizes.end(), {{12557, 279}, {279, 12557}, {16000, 8}, {8, 16000}, {10000, 17}, {17, 10000}});
         }
         for (const auto & [nx, ny] : sizes) {
             add_image(nx, ny);
