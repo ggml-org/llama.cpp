@@ -88,7 +88,7 @@ bool is_k_quant(const std::string& type_name) {
 }
 
 bool has_mmvq_shader(const std::string& type_name) {
-    return is_legacy_quant(type_name) || is_k_quant(type_name) || type_name == "mxfp4" ||
+    return is_legacy_quant(type_name) || is_k_quant(type_name) || type_name == "mxfp4" || type_name == "nvfp4" ||
            type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq4_xs";
 }
 
@@ -527,7 +527,7 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "nvfp4" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         // The MoE kernels, for every type with a dequantize4, which leaves out the ternary types.
         if (tname != "tq1_0" && tname != "tq2_0") {
@@ -784,6 +784,12 @@ void process_shaders() {
     string_to_spv("quantize_q8_1_bf16_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}, {"DATA_A_BF16", "1"}});
     string_to_spv("quantize_q8_1_bf16_x4_native", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"DATA_A_BF16", "1"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("quantize_q8_1_bf16_x4_native_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}, {"DATA_A_BF16", "1"}, {"USE_NATIVE_BF16", "1"}});
+
+    string_to_spv("quantize_mmq_small_n", "quantize_mmq_small_n.comp", {});
+    for (std::string t : {"q3_k", "q4_k", "q5_k", "q6_k", "q4_0", "q8_0", "iq2_xxs", "iq3_s", "iq4_xs", "iq4_nl", "nvfp4", "mxfp4",
+                          "q2_0", "q4_1", "q5_0", "q5_1", "iq1_s", "iq1_m", "iq2_xs", "iq2_s", "iq3_xxs"}) {
+        string_to_spv("mul_mmq_small_n_" + t, "mul_mmq_small_n_cm2.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}}, true, false, true);
+    }
 
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);

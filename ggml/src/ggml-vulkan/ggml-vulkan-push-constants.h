@@ -253,6 +253,18 @@ struct vk_op_sleep_push_constants {
     uint32_t ticks;
 };
 
+struct vk_mul_mmq_small_n_push_constants {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t weight_scale; // 0 none, 1 one value, 2 one per row
+};
+
+struct vk_quantize_mmq_small_n_push_constants {
+    uint32_t N;
+    uint32_t K;
+};
+
 struct vk_op_mul_mat_small_k_push_constants {
     uint32_t M, K, ne11, ne12, ne13;
     uint32_t nb00, nb01, nb02, nb03;

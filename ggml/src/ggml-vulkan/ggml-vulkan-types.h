@@ -620,6 +620,11 @@ static constexpr uint32_t num_topk_pipelines = 11;
 static constexpr uint32_t vk_top_k_rows_wg      = 256;
 static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 
+// int8 matmul for a few columns (mul_mmq_small_n_cm2.comp): the rows of a tile, and the columns it is used for
+static constexpr int64_t mul_mmq_small_n_rows     = 16;
+static constexpr int64_t mul_mmq_small_n_min_cols = 4;
+static constexpr int64_t mul_mmq_small_n_max_cols = 16;
+
 // small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
 static constexpr int64_t mul_mat_small_k_max_k = 8;
 static constexpr int64_t mul_mat_small_k_max_m = 16;
@@ -935,6 +940,7 @@ struct vk_device_struct {
     bool coopmat2_gdn_support {};
     bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
+    bool mul_mmq_small_n_support {}; // the int8 and fp16 subgroup matrices of mul_mmq_small_n_cm2.comp
     uint32_t coopmat2_reserved_shmem {};
 
     bool dot2_f16 {};
@@ -1129,6 +1135,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mul_mmq_small_n[GGML_TYPE_COUNT][2]; // tiles of 8 and 16 columns
+    vk_pipeline pipeline_quantize_mmq_small_n[2][3]; // [tile width][pair bit]
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
