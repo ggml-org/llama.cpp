@@ -73,6 +73,8 @@ The summary prints one row per category plus an `overall` row:
 - `avg_latency` - average end-to-end request latency seen by the client.
 - `accept_rate` - `accepted / draft_n` over the category, or `n/a` if nothing was drafted (`draft_n == 0`).
 
+For multi-turn samples, each phase's rate is weighted by duration across turns with a valid rate and positive duration.
+
 ## Baseline vs speculative decoding
 
 Save a run from each server with `--output`, then diff the two JSON files with `speed_bench_compare.py`.
