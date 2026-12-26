@@ -4147,6 +4147,91 @@ static int iq3_find_best_neighbour(const uint16_t * GGML_RESTRICT neighbours, co
     return grid_index;
 }
 
+static void iq3_apply_wiener_vp_row(void * vy, int64_t nbl, const float * GGML_RESTRICT x, const float * GGML_RESTRICT qw, bool is_iq3_s) {
+    GGML_ASSERT(qw != NULL);
+    if (nbl <= 0) {
+        return;
+    }
+
+    float xhat[QK_K];
+    double alphas_buf[256];
+    double * alphas = alphas_buf;
+    if (nbl > 256) {
+        GGML_ASSERT((uint64_t)nbl <= SIZE_MAX / sizeof(double));
+        alphas = (double *)malloc((size_t)nbl * sizeof(double));
+        GGML_ASSERT(alphas != NULL);
+    }
+
+    double tot_sx2 = 0.0;
+    double tot_sh2 = 0.0;
+
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        alphas[ibl] = 0.0; // 0.0 leaves block scale untouched
+        ggml_fp16_t * dh = is_iq3_s ? &((block_iq3_s *)vy)[ibl].d : &((block_iq3_xxs *)vy)[ibl].d;
+        const float d = GGML_FP16_TO_FP32(*dh);
+        if (d == 0.0f || !isfinite(d)) {
+            continue;
+        }
+        if (is_iq3_s) {
+            dequantize_row_iq3_s(&((const block_iq3_s *)vy)[ibl], xhat, QK_K);
+        } else {
+            dequantize_row_iq3_xxs(&((const block_iq3_xxs *)vy)[ibl], xhat, QK_K);
+        }
+
+        const float * xb  = x  + ibl * QK_K;
+        const float * qwb = qw + ibl * QK_K;
+        double sx2 = 0.0, sh2 = 0.0, sxh = 0.0;
+        bool ok = true;
+        for (int j = 0; j < QK_K; ++j) {
+            const double xj = (double)xb[j];
+            const double hj = (double)xhat[j];
+            if (!isfinite(xj) || !isfinite(hj)) {
+                ok = false;
+                break;
+            }
+            const double q  = (double)qwb[j];
+            const double wj = (isfinite(q) && q > 0.0) ? q : 0.0;
+            sx2 += wj * xj * xj;
+            sh2 += wj * hj * hj;
+            sxh += wj * xj * hj;
+        }
+
+        // skip nearly orthogonal blocks (cos^2 <= 0.01)
+        if (ok && sx2 > 0.0 && sh2 > 0.0 && sxh > 0.0 &&
+            isfinite(sx2) && isfinite(sh2) && isfinite(sxh) &&
+            (sxh / sx2) * (sxh / sh2) > 0.01) {
+            const double alpha = sxh / sh2;
+            if (isfinite(alpha) && alpha > 0.0) {
+                tot_sx2    += sx2;
+                tot_sh2    += alpha * sxh;
+                alphas[ibl] = alpha;
+            }
+        }
+    }
+
+    double c_vp = 1.0;
+    if (tot_sx2 > 0.0 && tot_sh2 > 0.0 && isfinite(tot_sx2) && isfinite(tot_sh2)) {
+        const double c = sqrt(tot_sx2 / tot_sh2);
+        if (isfinite(c) && c > 0.0) {
+            c_vp = fmin(2.0, fmax(1.0, c)); // cap at MSE break-even (c^2 - 2c = 0); typical 3-bit is ~1.01..1.10
+        }
+    }
+
+    for (int64_t ibl = 0; ibl < nbl; ++ibl) {
+        if (alphas[ibl] > 0.0) {
+            ggml_fp16_t * dh = is_iq3_s ? &((block_iq3_s *)vy)[ibl].d : &((block_iq3_xxs *)vy)[ibl].d;
+            const double v = (double)GGML_FP16_TO_FP32(*dh) * (alphas[ibl] * c_vp);
+            if (isfinite(v)) {
+                *dh = GGML_FP32_TO_FP16((float)fmax(-65504.0, fmin(65504.0, v)));
+            }
+        }
+    }
+
+    if (alphas != alphas_buf) {
+        free(alphas);
+    }
+}
+
 static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t n,
         const float * GGML_RESTRICT quant_weights) {
 
@@ -4346,7 +4431,7 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
         }
 
         float d = max_scale/31;
-        dh[0] = GGML_FP32_TO_FP16(d * 1.0125f);  // small improvement via this fudge factor
+        dh[0] = GGML_FP32_TO_FP16((grid_size == 256 && quant_weights) ? d : d * 1.0125f);
         float id = 1/d;
         for (int ib = 0; ib < QK_K/32; ++ib) {
             int l = nearest_int(0.5f*(id*scales[ib]-1));
@@ -4358,6 +4443,9 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
         dh += block_size/sizeof(ggml_fp16_t);
         qs += block_size;
 
+    }
+    if (grid_size == 256 && quant_weights) {
+        iq3_apply_wiener_vp_row(vy, nbl, x, quant_weights, false);
     }
 }
 
@@ -4548,7 +4636,7 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
         }
 
         float d = max_scale/31;
-        y[ibl].d = GGML_FP32_TO_FP16(d * 1.033f);
+        y[ibl].d = GGML_FP32_TO_FP16(quant_weights ? d : d * 1.033f);
         float id = 1/d;
         for (int ib = 0; ib < QK_K/block_size; ib += 2) {
             int l1 = nearest_int(0.5f*(id*scales[ib+0]-1));
@@ -4558,6 +4646,9 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
             y[ibl].scales[ib/2] = l1 | (l2 << 4);
         }
 
+    }
+    if (quant_weights) {
+        iq3_apply_wiener_vp_row(y, nbl, x, quant_weights, true);
     }
 }
 
