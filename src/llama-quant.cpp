@@ -589,6 +589,17 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         return tensor->type;
     }
 
+    // dflash: keep DFlash-2 candidate selector and dynamic conv kernel projections at source precision
+    // matches the unquantized exclude_modules in Meta's quantized DFlash-2 checkpoints; --pure and --tensor-type bypass this
+    if (arch == LLM_ARCH_DFLASH && (
+        name == "selector_hidden.weight"                         ||
+        name == "selector_predecessor.weight"                    ||
+        name == "selector_successor.weight"                      ||
+        name.find(".attn_conv_proj.weight") != std::string::npos ||
+        name.find(".ffn_conv_proj.weight")  != std::string::npos)) {
+        return tensor->type;
+    }
+
     // bumping to q8_0 is preferred since these tensors are not really big
     // TODO: nemotron 3 super shares ffn_latent and afmoe, bailingmoe3, dots3note, hy-v4, kimi-k3 and laguna share attn_gate.
     //       Widening the guard is likely a win there too, but it changes their files, so it wants a perplexity comparison per architecture first.
