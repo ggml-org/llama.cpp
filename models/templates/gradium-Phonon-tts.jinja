@@ -1,0 +1,22 @@
+{#- Phonon "tts" template: the text to speak (first message) -#}
+{#- Japanese checkpoints are trained on text with one space between characters, with runs of ASCII letters and digits kept whole, and a spaced full stop at the end -#}
+{#- the converter sets default_language to the language of a single-language checkpoint, so that it applies without --tts-lang -#}
+{%- set template_name = "phonon" -%}
+{%- set default_language = "" -%}
+{%- set text = messages[0].content -%}
+{%- set lang = (language if language else default_language)|lower -%}
+{%- if lang == "ja" -%}
+{%- set ns = namespace(parts=[], last="", end="") -%}
+{%- for s in tts_norm_scan(text, [["space", "%s+"], ["run", "[A-Za-z0-9](?:[A-Za-z0-9]|(?<=%d)[.,](?=%d))*"], ["char", "."]]) -%}
+{%- if s.rule != "space" -%}
+{%- set ns.parts = ns.parts + [s.text] -%}
+{%- set ns.last = s.text -%}
+{%- endif -%}
+{%- endfor -%}
+{%- for s in tts_norm_scan(ns.last, [["word", "%w$"]]) -%}
+{%- if s.rule == "word" -%}{%- set ns.end = " 。" -%}{%- endif -%}
+{%- endfor -%}
+{{- ns.parts|join(" ") ~ ns.end -}}
+{%- else -%}
+{{- text -}}
+{%- endif -%}

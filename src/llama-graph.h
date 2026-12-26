@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -55,6 +56,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_OUT_PROD,
 };
 
 enum llm_ffn_op_type : int {
@@ -283,9 +285,6 @@ public:
 
     const int64_t n_expert;
 };
-
-// max number of spans pooled in one ubatch
-#define LLAMA_MAX_POOL_SPANS 64
 
 // max number of spans (questions and options) read by a decision head in one ubatch
 // the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
@@ -1393,6 +1392,8 @@ struct llm_graph_context {
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
 
+    void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(
@@ -1422,7 +1423,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask  = nullptr,
+            ggml_tensor * top_k = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

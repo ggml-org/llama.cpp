@@ -124,11 +124,6 @@ int entry_point(struct ggml_et_rms_norm_params * params, void * env) {
                     // Step 2: scale = rsqrt(mean + eps)
                     const float scale = et_powf(sum * inv_ne0 + eps, -0.5f);
 
-                    if (!(scale > 0.0f)) {
-                        __asm__ volatile("mova.m.x %0" ::"r"(saved_mask));
-                        return -1;
-                    }
-
                     // Step 3: Apply scaling: broadcast scale once, reuse across loop
                     uint32_t scale_bits;
                     __asm__ volatile("fmv.x.s %0, %1" : "=r"(scale_bits) : "f"(scale));
@@ -241,10 +236,6 @@ int entry_point(struct ggml_et_rms_norm_params * params, void * env) {
         }
 
         const float scale = et_powf(total_sum * inv_ne0 + eps, -0.5f);
-        if (!(scale > 0.0f)) {
-            __asm__ volatile("mova.m.x %0" ::"r"(saved_mask));
-            return -1;
-        }
 
         // Each thread applies scale to its own chunk only
         if (my_start < my_end) {

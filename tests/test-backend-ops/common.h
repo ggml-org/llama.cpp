@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "../backend-feature.h"
 
 #include <array>
 #include <cstddef>
@@ -100,8 +101,6 @@ static inline std::string var_to_str(const std::array<T, N> & x) {
 #define VARS_TO_STR20(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t) VAR_TO_STR(a) + "," + VARS_TO_STR19(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
 
 bool ggml_is_view_op(enum ggml_op op);
-
-bool backend_has_feature(ggml_backend_t backend, const char * feature_name);
 
 enum test_mode {
     MODE_TEST,

@@ -55,41 +55,61 @@ static void sparse_fa_compact_mask(sycl::queue * stream,
         });
 }
 
-// Rows along ne[0] are contiguous for every type used as a KV cache, so this is
-// a plain byte copy and needs no per-type code. Padding slots are zeroed.
-static void sparse_fa_gather_rows(sycl::queue * stream,
-                                  const uint8_t * __restrict__ src,
-                                  uint8_t * __restrict__ dst,
-                                  const int32_t * __restrict__ indices,
-                                  const int32_t * __restrict__ count,
-                                  const size_t row_size,
-                                  const size_t src_nb1,
-                                  const size_t src_nb2,
-                                  const int64_t n_kv_g,
-                                  const int64_t n_head) {
-    GGML_ASSERT(row_size % sizeof(uint32_t) == 0);
-    const size_t words = row_size / sizeof(uint32_t);
+bool ggml_sycl_fattn_can_gather_kv(const ggml_tensor * K, const ggml_tensor * V) {
+    // nb[1] may stride over heads (interleaved cache); only ne[0] must be contiguous
+    for (const ggml_tensor * t : { K, V }) {
+        if (t->nb[0] != ggml_type_size(t->type) || ggml_row_size(t->type, t->ne[0]) % sizeof(uint32_t) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
 
+// Rows along ne[0] are contiguous for every type used as a KV cache, so this is
+// a plain byte copy and needs no per-type code.
+void ggml_sycl_fattn_gather_rows(dpct::queue_ptr stream, const ggml_tensor * src, uint8_t * dst,
+                                 const int32_t * rows, const int32_t * count, const int64_t n_rows, const int64_t n_slices) {
+    const size_t row_size = ggml_row_size(src->type, src->ne[0]);
+    GGML_ASSERT(row_size % sizeof(uint32_t) == 0);
+
+    const size_t    words  = row_size / sizeof(uint32_t);
+    const int64_t   n_head = src->ne[2];
+    const size_t    nb1    = src->nb[1];
+    const size_t    nb2    = src->nb[2];
+    const uint8_t * data   = (const uint8_t *) src->data;
+
+    // slices are looped over: taking slice and head from one flat index needs a 64-bit division per item
     stream->parallel_for(
-        sycl::range<3>((size_t) n_head, (size_t) n_kv_g, words),
+        sycl::range<3>((size_t) n_head, (size_t) n_rows, words),
         [=](sycl::id<3> id) {
             const int64_t h    = (int64_t) id[0];
             const int64_t slot = (int64_t) id[1];
             const size_t  w    = id[2];
+            const bool    pad  = count && slot >= (int64_t) *count;
 
-            uint32_t * dst_row =
-                (uint32_t *) (dst + ((size_t) (h * n_kv_g + slot)) * row_size);
+            for (int64_t s = 0; s < n_slices; ++s) {
+                uint32_t *    dst_row = (uint32_t *) (dst + ((size_t) ((s * n_head + h) * n_rows + slot)) * row_size);
+                const int32_t r       = pad ? -1 : rows[s * n_rows + slot];
 
-            if (slot >= (int64_t) *count) {
-                dst_row[w] = 0;
-                return;
+                dst_row[w] = r < 0 ? 0 : ((const uint32_t *) (data + (size_t) r * nb1 + (size_t) h * nb2))[w];
             }
-
-            const uint32_t * src_row =
-                (const uint32_t *) (src + (size_t) indices[slot] * src_nb1 +
-                                    (size_t) h * src_nb2);
-            dst_row[w] = src_row[w];
         });
+}
+
+ggml_tensor ggml_sycl_fattn_gathered_view(const ggml_tensor * t, void * data, const int64_t n_rows, const int64_t n_slices) {
+    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+
+    ggml_tensor res = *t;
+    res.data      = data;
+    res.ne[1]     = n_rows;
+    res.ne[3]     = n_slices;
+    res.nb[0]     = ggml_type_size(t->type);
+    res.nb[1]     = row_size;
+    res.nb[2]     = (size_t) n_rows * row_size;
+    res.nb[3]     = (size_t) t->ne[2] * n_rows * row_size;
+    res.view_src  = nullptr;
+    res.view_offs = 0;
+    return res;
 }
 
 static void sparse_fa_gather_mask(sycl::queue * stream,
@@ -120,7 +140,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
-    if (!Q || !K || !V || !mask || ggml_flash_attn_ext_has_bias(dst)) {
+    if (!Q || !K || !V || !mask || dst->src[5] != nullptr || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
 
@@ -151,14 +171,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
         return false;
     }
 
-    // nb[1] may stride over heads (interleaved cache); only ne[0] must be contiguous
-    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
-        return false;
-    }
-
-    const size_t k_row = ggml_row_size(K->type, K->ne[0]);
-    const size_t v_row = ggml_row_size(V->type, V->ne[0]);
-    if (k_row % sizeof(uint32_t) || v_row % sizeof(uint32_t)) {
+    if (!ggml_sycl_fattn_can_gather_kv(K, V)) {
         return false;
     }
 
@@ -208,11 +221,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     sparse_fa_compact_mask(stream, (const sycl::half *) mask->data,
                            d_idx, d_cnt, n_kv, n_kv_g);
 
-    sparse_fa_gather_rows(stream, (const uint8_t *) K->data, d_K, d_idx, d_cnt,
-                          k_row, K->nb[1], K->nb[2], n_kv_g, n_head_k);
-
-    sparse_fa_gather_rows(stream, (const uint8_t *) V->data, d_V, d_idx, d_cnt,
-                          v_row, V->nb[1], V->nb[2], n_kv_g, n_head_k);
+    ggml_sycl_fattn_gather_rows(stream, K, d_K, d_idx, d_cnt, n_kv_g, 1);
+    ggml_sycl_fattn_gather_rows(stream, V, d_V, d_idx, d_cnt, n_kv_g, 1);
 
     sparse_fa_gather_mask(stream, (const sycl::half *) mask->data, d_mask,
                           d_idx, d_cnt, n_kv_g, n_rows_m,
@@ -229,23 +239,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     }
 
     // shallow copies retargeted at the gathered buffers; kernels are unchanged
-    ggml_tensor K_g = *K;
-    K_g.data      = d_K;
-    K_g.ne[1]     = n_kv_g;
-    K_g.nb[1]     = k_row;
-    K_g.nb[2]     = (size_t) n_kv_g * k_row;
-    K_g.nb[3]     = (size_t) n_head_k * n_kv_g * k_row;
-    K_g.view_src  = nullptr;
-    K_g.view_offs = 0;
-
-    ggml_tensor V_g = *V;
-    V_g.data      = d_V;
-    V_g.ne[1]     = n_kv_g;
-    V_g.nb[1]     = v_row;
-    V_g.nb[2]     = (size_t) n_kv_g * v_row;
-    V_g.nb[3]     = (size_t) V->ne[2] * n_kv_g * v_row;
-    V_g.view_src  = nullptr;
-    V_g.view_offs = 0;
+    ggml_tensor K_g = ggml_sycl_fattn_gathered_view(K, d_K, n_kv_g, 1);
+    ggml_tensor V_g = ggml_sycl_fattn_gathered_view(V, d_V, n_kv_g, 1);
 
     ggml_tensor M_g = *mask;
     M_g.data      = d_mask;
