@@ -3,10 +3,14 @@
 #include "ggml.h"
 #include "ggml-cpu.h"
 
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
+
 #undef NDEBUG
 #include <assert.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <math.h>
 #include <stdio.h>
@@ -560,6 +564,82 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+static bool same_q4_k_scale_min(const block_q4_K & a, const block_q4_K & b, int j) {
+    const uint8_t * x = a.scales;
+    const uint8_t * y = b.scales;
+    if (j < 4) {
+        return ((x[j] ^ y[j]) & 0x3f) == 0 && ((x[j + 4] ^ y[j + 4]) & 0x3f) == 0;
+    }
+    return x[j + 4] == y[j + 4] && ((x[j - 4] ^ y[j - 4]) & 0xc0) == 0 && ((x[j] ^ y[j]) & 0xc0) == 0;
+}
+
+static int test_quantize_imatrix_zero_weight_groups(bool verbose) {
+    const int64_t n = QK_K;
+    int num_failed = 0;
+
+    for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        const int group = type == GGML_TYPE_Q2_K ? 16 : 32;
+        const int n_groups = n / group;
+        // Q2_K had 1.63 relative RMSE before the shared-scale fix with group 0 set to 100.
+        const double max_error = type == GGML_TYPE_Q2_K ? 0.30 : type == GGML_TYPE_Q4_K ? 0.10 : 0.01;
+        ggml_quantize_init(type);
+
+        std::vector<float> x(n);
+        std::vector<float> imatrix(n);
+        std::vector<float> out(n);
+        std::vector<uint8_t> q(ggml_row_size(type, n));
+        for (unsigned ignored_groups : {1u, 1u << (n_groups/2), 1u | (1u << (n_groups - 1))}) {
+            block_q4_K reference{};
+            for (float ignored_value : {0.0f, -100.0f, 100.0f, 10000.0f}) {
+                for (int64_t i = 0; i < n; ++i) {
+                    const bool ignored = ignored_groups & (1u << (i / group));
+                    // Leave room for stray high bits to change the upper groups' packed codes.
+                    const float step = type == GGML_TYPE_Q4_K && i / group >= 4 ? 0.005f : 0.02f;
+                    x[i] = ignored ? ignored_value : step * (i % group - group/2);
+                    imatrix[i] = ignored ? 0.0f : 1.0f;
+                }
+
+                ggml_quantize_chunk(type, x.data(), q.data(), 0, 1, n, imatrix.data());
+                ggml_get_type_traits(type)->to_float(q.data(), out.data(), n);
+
+                bool same_codes = true;
+                if (type == GGML_TYPE_Q4_K) {
+                    block_q4_K block;
+                    std::memcpy(&block, q.data(), sizeof(block));
+                    if (ignored_value == 0.0f) {
+                        reference = block;
+                    } else {
+                        for (int j = 0; j < n_groups; ++j) {
+                            if (!(ignored_groups & (1u << j))) {
+                                same_codes &= same_q4_k_scale_min(reference, block, j);
+                            }
+                        }
+                    }
+                }
+
+                double error = 0.0;
+                double norm = 0.0;
+                for (int64_t i = 0; i < n; ++i) {
+                    if (imatrix[i] > 0) {
+                        const double diff = (double) out[i] - x[i];
+                        error += diff * diff;
+                        norm += (double) x[i] * x[i];
+                    }
+                }
+                const double relative_rmse = std::sqrt(error / norm);
+                const bool failed = !(relative_rmse < max_error) || !same_codes;
+                num_failed += failed;
+                if (failed || verbose) {
+                    printf("%5s imatrix zero-weight groups 0x%x, value %g: %s (relative RMSE=%f, live codes match=%s)\n",
+                            ggml_type_name(type), ignored_groups, ignored_value, RESULT_STR[failed], relative_rmse, same_codes ? "yes" : "no");
+                }
+            }
+        }
+    }
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -585,6 +665,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_quantize_imatrix_zero_weight_groups(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
