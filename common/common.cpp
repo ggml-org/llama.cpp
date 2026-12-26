@@ -1673,10 +1673,12 @@ void common_moe_cache_fit(common_params & params) {
         int64_t size = size_first;
         bool    ok   = false;
         bool    used_cache = true;
+        bool    measure_failed = false;
         for (int i = 0; i < 4 && size > 0 && !ok; i++) {
             params.moe_cache_size = (size_t) size;
             measurement mc;
             if (!measure(mc)) {
+                measure_failed = true;
                 break;
             }
             m_cache = mc;
@@ -1700,6 +1702,7 @@ void common_moe_cache_fit(common_params & params) {
         if (!ok) {
             restore();
             LOG_WRN("%s: %s, nothing is changed\n", __func__,
+                measure_failed ? "the MoE cache could not be created (see the error above)" :
                 used_cache ? "the devices have no room for a MoE cache" : "no layer keeps all of its experts in the CPU");
             return;
         }

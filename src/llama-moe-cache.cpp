@@ -1320,8 +1320,7 @@ struct llama_moe_cache::impl {
             }
         }
         if (groups.empty()) {
-            LLAMA_LOG_WARN("%s: no layer has all of its experts in CPU memory, MoE cache is disabled\n", __func__);
-            return;
+            throw std::runtime_error("MoE cache requires at least one offloaded layer with all of its experts in CPU memory");
         }
 
         // the CPU share reads the data of the host experts, n_zero is the same for all groups
