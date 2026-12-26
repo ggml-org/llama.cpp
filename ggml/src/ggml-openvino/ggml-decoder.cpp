@@ -164,17 +164,14 @@ bool is_descending_snapshot_order(const ggml_tensor * order, int64_t capacity, i
     if (!order || order->op != GGML_OP_VIEW || capacity < 1 || windows < 1 || windows > capacity) {
         return false;
     }
-    const auto cast = order->src[0];
-    if (!cast || cast->op != GGML_OP_CPY || cast->type != GGML_TYPE_I32 || !cast->src[0] ||
-        cast->src[0]->op != GGML_OP_SCALE || !cast->src[0]->src[0] ||
-        cast->src[0]->src[0]->op != GGML_OP_ARANGE) {
+    const auto sort = order->src[0];
+    if (!sort || sort->op != GGML_OP_ARGSORT || ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC ||
+        !sort->src[0] || sort->src[0]->op != GGML_OP_ARANGE) {
         return false;
     }
-    float scale[2], range[3];
-    memcpy(scale, cast->src[0]->op_params, sizeof(scale));
-    memcpy(range, cast->src[0]->src[0]->op_params, sizeof(range));
-    return cast->ne[0] == capacity && scale[0] == -1 && scale[1] == capacity - 1 &&
-           range[0] == 0 && range[1] == capacity && range[2] == 1 &&
+    float range[3];
+    memcpy(range, sort->src[0]->op_params, sizeof(range));
+    return sort->ne[0] == capacity && range[0] == 0 && range[1] == capacity && range[2] == 1 &&
            order->ne[0] == windows && ggml_is_contiguous(order) &&
            order->view_offs == size_t(capacity - windows) * sizeof(int32_t);
 }
