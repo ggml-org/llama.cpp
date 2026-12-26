@@ -8683,6 +8683,21 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     queue_ptr q0 = ctx0->stream();
     queue_ptr q1 = ctx1->stream();
 
+    // Zero tensors skipped due to a zero-sized slice before reducing (matches CUDA/fallback behavior).
+    const bool compute0 = (tensors[0]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    const bool compute1 = (tensors[1]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    if (!compute0 && !compute1) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+        q1->memset(tensors[1]->data, 0, nbytes);
+        return true;
+    }
+    if (!compute0) {
+        q0->memset(tensors[0]->data, 0, nbytes);
+    }
+    if (!compute1) {
+        q1->memset(tensors[1]->data, 0, nbytes);
+    }
+
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {
         comm_ctx->buf0->realloc(nelem * 4);
