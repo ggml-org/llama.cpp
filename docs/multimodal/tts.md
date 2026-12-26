@@ -6,6 +6,7 @@ llama.cpp supports audio generation via `libmtmd`. The following tools can be us
 
 Supported models:
 - [Qwen3-TTS](#qwen3-tts)
+- [NeuTTS Mini 1](#neutts-mini-1)
 - [Pocket TTS](#pocket-tts)
 - [Phonon](#phonon)
 - [Soprano](#soprano)
@@ -50,6 +51,50 @@ llama-tts -hf ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF \
     --tts-speaker-text "The words spoken in speaker.wav." \
     --output out.wav
 ```
+
+## NeuTTS Mini 1
+
+[NeuTTS Mini 1](https://huggingface.co/neuphonic/neutts-mini-1) produces 24 kHz mono audio. It supports streaming, 22 predefined voices and a speaker recording with a transcript. Use a sentence or a short paragraph per request (30 s of audio at most).
+
+Accept the model terms on Hugging Face and run `hf auth login`. The published GGUFs use Neuphonic's tensor names and metadata. Repack them once from the llama.cpp root:
+
+```sh
+python3 -m pip install numpy pypinyin
+hf download neuphonic/neutts-mini-1 --include '*.gguf' --include 'japanese/sys.dic' --include 'japanese/COPYING' --local-dir tmp/neutts-src
+git clone --depth 1 https://github.com/neuphonic/neutts tmp/neutts
+PYTHONPATH=gguf-py python3 conversion/neutts.py tmp/neutts-src tmp/neutts/neutts/voices tmp/neu
+```
+
+The converter puts the tokenizer and the unrolled transformer in `neutts.gguf`. It puts the voices, flow head, waveform decoder and optional voice encoder in `mmproj-neutts.gguf`. Omit `neutts-voice-encoder-q8_0.gguf` from the source directory to use only predefined voices. The Japanese dictionary is needed for kanji readings.
+
+```sh
+llama-tts -m tmp/neu/neutts.gguf -mm tmp/neu/mmproj-neutts.gguf \
+    --tts-voice amelia -p "I bought 12 apples for \$5.50 at the market yesterday." -o speech.wav
+```
+
+`--tts-lang` defaults to the language of the voice. Choose a matching `--tts-voice` for best results:
+
+| Language | Voices |
+|---|---|
+| en | amelia (default), oscar |
+| fr | camille, chloe, louis |
+| de | jonas, lena, felix |
+| es | lucia, carmen, diego |
+| pt | rafael, beatriz |
+| it | giulia, marco |
+| ko | minji, junho |
+| zh | wei, mei, hao |
+| ja | haruka, kenji |
+
+For a new voice, use a short clean recording with the speaker's permission. Supply the words as spoken. The helper estimates word durations from the transcript length. For Chinese and Japanese reference transcripts, use space-separated pinyin with tone numbers and hiragana respectively.
+
+```sh
+llama-tts -m tmp/neu/neutts.gguf -mm tmp/neu/mmproj-neutts.gguf \
+    --tts-lang en --tts-speaker-file speaker.wav --tts-speaker-text "The exact words in the recording." \
+    -p "This is a new sentence." -o speech.wav
+```
+
+The text template uses the ZONOS3 number rules, pypinyin readings, a longest-match Open JTalk dictionary lookup and the model's Hangul mapping. It can differ from Neuphonic's text frontend. The model weights use the [NeuTTS Open License 1.1](https://huggingface.co/neuphonic/neutts-mini-1/blob/main/LICENSE). See the [voice credits](https://github.com/neuphonic/neutts/blob/main/neutts/voices/VOICES.md) and `japanese/COPYING` for the other assets.
 
 ## Pocket TTS
 

@@ -1,0 +1,34 @@
+{%- set language = language or tts_dict("langs", voice | lower) or "en" -%}
+{%- macro normalized(language) -%}
+{# numbers #}
+{%- endmacro -%}
+{%- set s = normalized(language).replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"') -%}
+{%- if language == "zh" -%}
+    {%- set s = s.replace("，", ",").replace("。", ".").replace("？", "?").replace("！", "!").replace("：", ":") -%}
+{%- endif -%}
+{%- if language in ["zh", "ja", "ko"] -%}
+    {%- set chars = tts_norm_scan(s, ".") | map(attribute="text") | list -%}
+    {%- set ns = namespace(pos=0, out="") -%}
+    {%- set width = 6 if language == "ja" else 4 if language == "zh" else 1 -%}
+    {%- for c in chars -%}
+        {%- set i = loop.index0 -%}
+        {%- if i == ns.pos -%}
+            {%- for n in range(width, 0, -1) -%}
+                {%- if ns.pos == i and i + n <= chars | length -%}
+                    {%- set word = tts_dict(language, chars[i:i+n] | join("")) -%}
+                    {%- if word -%}
+                        {%- set ns.out = ns.out ~ ("" if language == "ko" else " ") ~ word -%}
+                        {%- set ns.pos = i + n -%}
+                    {%- endif -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if ns.pos == i -%}
+                {%- set ns.out = ns.out ~ c -%}
+                {%- set ns.pos = i + 1 -%}
+            {%- endif -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {{- ns.out | trim -}}
+{%- else -%}
+    {{- s -}}
+{%- endif -%}

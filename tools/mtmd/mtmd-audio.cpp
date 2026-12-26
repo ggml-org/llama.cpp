@@ -2421,7 +2421,10 @@ bool mtmd_audio_preprocessor_pockettts::process(const float *                 sa
                                                 std::vector<mtmd_audio_mel> & output,
                                                 bool /*shape_only*/) const {
     // the encoder needs whole frames, see pad_for_conv1d() in the reference
-    const int64_t frame_size = (int64_t) hparams.mimi_downsample * 120;
+    int64_t frame_size = hparams.mimi_downsample;
+    for (int ratio : hparams.seanet_ratios) {
+        frame_size *= ratio;
+    }
     if (n_samples == 0 || frame_size <= 0) {
         return false;
     }

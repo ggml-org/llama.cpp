@@ -216,7 +216,8 @@ ggml_tensor * mtmd_graph_pockettts_seanet::transformer(ggml_tensor * cur, const 
         const auto & layer = layers[il];
         ggml_tensor * inp = cur;
 
-        cur = build_norm(cur, layer.ln_1_w, layer.ln_1_b, NORM_TYPE_NORMAL, eps, il);
+        const auto norm = layer.ff_gate_w ? NORM_TYPE_RMS : NORM_TYPE_NORMAL;
+        cur = build_norm(cur, layer.ln_1_w, layer.ln_1_b, norm, eps, il);
 
         ggml_tensor * Qcur = build_mm(layer.q_w, cur);
         ggml_tensor * Kcur = build_mm(layer.k_w, cur);
@@ -250,8 +251,9 @@ ggml_tensor * mtmd_graph_pockettts_seanet::transformer(ggml_tensor * cur, const 
         cur = ggml_add(ctx0, cur, inp);
 
         inp = cur;
-        cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, NORM_TYPE_NORMAL, eps, il);
-        cur = build_ffn(cur, layer.ff_up_w, nullptr, nullptr, nullptr, layer.ff_down_w, nullptr, FFN_GELU, il);
+        cur = build_norm(cur, layer.ln_2_w, layer.ln_2_b, norm, eps, il);
+        cur = build_ffn(cur, layer.ff_up_w, nullptr, layer.ff_gate_w, nullptr, layer.ff_down_w, nullptr,
+                        layer.ff_gate_w ? FFN_SILU : FFN_GELU, il);
         cur = ggml_mul(ctx0, cur, layer.ls_2_w);
         cur = ggml_add(ctx0, cur, inp);
     }

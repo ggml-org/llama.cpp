@@ -371,6 +371,7 @@ void mtmd_subcontext::warmup_steps() {
                     reserve_step(imgs, p);
                 }
             } break;
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
                 // one gen-audio step, the input of every gen step
@@ -882,6 +883,7 @@ static std::vector<c2w_state_slot> list_gen_state_slots(const mtmd_hparams & hpa
         case PROJECTOR_TYPE_QWEN3TTS_GEN:  return list_c2w_state_slots(hparams, model);
         case PROJECTOR_TYPE_FISH_S2_GEN:   return list_c2w_state_slots(hparams, model);
         case PROJECTOR_TYPE_DRAMA3_GEN:    return list_drama3_state_slots(hparams, model);
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN: return list_pockettts_state_slots(hparams, model);
         case PROJECTOR_TYPE_MOSHI_GEN:     return list_pockettts_state_slots(hparams, model);
         case PROJECTOR_TYPE_LFM3A_GEN:     return list_lfm3a_gen_state_slots(hparams, model);
@@ -1166,6 +1168,7 @@ bool mtmd_subcontext::encode_kokoro(mtmd_subctx_encode_params * params) {
 // max number of input values (codes or feats) of one GEN_WAV graph, 0 = no bound
 static size_t gen_wav_piece_size(const mtmd_model & model) {
     switch (model.proj_type) {
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN: return (size_t) mtmd_graph_pockettts_gen::n_frames_max * model.gen_input_lin_w->ne[0];
         case PROJECTOR_TYPE_MOSHI_GEN:     return (size_t) mtmd_graph_moshi_gen::n_frames_max  * model.gen_code_head_w->ne[2];
         case PROJECTOR_TYPE_LFM3A_GEN:     return (size_t) mtmd_graph_lfm3a_gen::n_frames_max  * model.gen_code_embd_w->ne[2];
@@ -2202,10 +2205,12 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
                 set_input_i32("patches", patches);
             } break;
+        case PROJECTOR_TYPE_NEUTTS_SPKENC:
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:
             {
                 set_mimi_tfm_inputs((int64_t) mtmd_hparams::pockettts_max_spk_seconds * hparams.audio_sample_rate);
             } break;
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
                 if (params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV) {
