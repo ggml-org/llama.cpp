@@ -1647,7 +1647,7 @@ static constexpr uint32_t FA_FLAG_FP8 = 4096;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
-                                                  uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8) {
+                                                  uint32_t bias_bins, uint32_t gqa_tok, uint32_t gqa_ratio, bool use_fp8) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
@@ -1665,7 +1665,7 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
-    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok};
+    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok, gqa_ratio};
 }
 
 static uint32_t fa_block_bytes(ggml_type t) {
@@ -1700,6 +1700,7 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_device& device, cons
         /*16 BiasBins        */ state.bias_bins,
         /*17 GQA_TOK         */ state.gqa_tok,
         /*18 FP8_K           */ (state.flags & FA_FLAG_FP8) ? device->coopmat_fp8_k : 16u,
+        /*19 GQA_RATIO       */ state.gqa_ratio,
     };
 }
 
@@ -11745,7 +11746,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
-                                                                   bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
+                                                                   bias_bins, gqa_tok, gqa_tok > 1 ? gqa_ratio : 1, fp8.mode != FA_FP8_NONE);
     // GQA rows share one index row, the per-element bias is cheaper there
     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 && fp8.mode != FA_FP8_CM2 &&
         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
