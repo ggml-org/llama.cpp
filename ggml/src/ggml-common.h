@@ -119,6 +119,16 @@ typedef sycl::half2 ggml_half2;
 #define QI_PTQ1_0 (QK_PTQ1_0 / 32)
 #define QR_PTQ1_0 1
 
+#define QI_Q3_8 (QK_Q3_8 / 32)
+#define QR_Q3_8 1
+
+#define QI_Q2_8 (QK_Q2_8 / 32)
+#define QR_Q2_8 1
+#define QI_Q2_16 (QK_Q2_16 / 32)
+#define QR_Q2_16 1
+#define QI_Q3_16 (QK_Q3_16 / 32)
+#define QR_Q3_16 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -210,6 +220,80 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+// Q3_8: 3-bit 8w micro-block asymmetric quant (2x SoA: 114 bytes / 256 weights = 3.5625 bpw, 2-byte aligned)
+// - ue4m4[2]: 2x UE4M4 (bias=13) positive super-block scales (half 0 = w[0..127], half 1 = w[128..255])
+// - scales[16]: 32 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = INT4 k in 0..7)
+// - qs[96]: 32 micro-blocks x 3 bytes (24b LSB-first = 8 x 3-bit codes)
+#define QK_Q3_8 256
+typedef struct {
+    uint8_t ue4m4[2];
+    uint8_t scales[QK_Q3_8 / 16];
+    uint8_t qs[(QK_Q3_8 * 3) / 8];
+} block_q3_8;
+static_assert(sizeof(block_q3_8) == 114, "wrong q3_8 block size/padding");
+
+// Q2_8: 2-bit 8w micro-block asymmetric quant (2x SoA: 82 bytes / 256 weights = 2.5625 bpw, 2-byte aligned)
+// - ue4m4[2]: 2x UE4M4 (bias=13) positive super-block scales (half 0 = w[0..127], half 1 = w[128..255])
+// - scales[16]: 32 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = E2M1 idx in 0..7)
+// - qs[64]: 32 micro-blocks x 2 bytes (4 x 2-bit codes per byte, LSB-first)
+#define QK_Q2_8 256
+typedef struct {
+    uint8_t ue4m4[2];
+    uint8_t scales[QK_Q2_8 / 16];
+    uint8_t qs[QK_Q2_8 / 4];
+} block_q2_8;
+static_assert(sizeof(block_q2_8) == 82, "wrong q2_8 block size/padding");
+
+// Q2_16: 2-bit 16w micro-block asymmetric quant (2x SoA: 74 bytes / 256 weights = 2.3125 bpw, 2-byte aligned)
+// - ue4m4[2]: 2x UE4M4 (bias=13) positive super-block scales (half 0 = w[0..127], half 1 = w[128..255])
+// - scales[8]: 16 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = E2M1 idx in 0..7), 1 per 16w
+// - qs[64]: 16 micro-blocks x 4 bytes (4 x 2-bit codes per byte, LSB-first)
+#define QK_Q2_16 256
+typedef struct {
+    uint8_t ue4m4[2];
+    uint8_t scales[QK_Q2_16 / 32];
+    uint8_t qs[QK_Q2_16 / 4];
+} block_q2_16;
+static_assert(sizeof(block_q2_16) == 74, "wrong q2_16 block size/padding");
+
+// Q3_16: 3-bit 16w micro-block asymmetric quant (2x SoA: 106 bytes / 256 weights = 3.3125 bpw, 2-byte aligned)
+// - ue4m4[2]: 2x UE4M4 (bias=13) positive super-block scales (half 0 = w[0..127], half 1 = w[128..255])
+// - scales[8]: 16 nibbles (bit3 = mirror flag 0=cb0 / 1=cb1, bits2..0 = INT3 k in 0..7), 1 per 16w
+// - qs[96]: 16 micro-blocks x 6 bytes (two 24-bit chunks of 8 x 3-bit codes per 16w, LSB-first)
+#define QK_Q3_16 256
+typedef struct {
+    uint8_t ue4m4[2];
+    uint8_t scales[QK_Q3_16 / 32];
+    uint8_t qs[(QK_Q3_16 * 3) / 8];
+} block_q3_16;
+static_assert(sizeof(block_q3_16) == 106, "wrong q3_16 block size/padding");
+
+static const int8_t kvalues_q3_8_cb[16] = {
+    -86, -53, -24,   0,  23,  48,  81, 127,
+   -127, -81, -48, -23,   0,  24,  53,  86
+};
+static const int8_t kvalues_q2_8_cb[8] = {
+    -64,   0,  44, 127,
+   -127, -44,   0,  64
+};
+static const int8_t kvalues_q2_16_cb[8] = {
+    -79,   0,  53, 127,
+   -127, -53,   0,  79
+};
+static const uint8_t kscales_q2_8_x2[8] = { 0, 1, 2, 3, 4, 6, 8, 12 };
+
+static inline float ggml_ue4m4_to_fp32(uint8_t b) {
+    const uint32_t e4 = b >> 4;
+    const uint32_t m4 = b & 0x0Fu;
+    if (e4 == 0u) {
+        return (float) m4 * (1.0f / 65536.0f);
+    }
+    const uint32_t bits = ((e4 + 114u) << 23) | (m4 << 19);
+    union { uint32_t u; float f; } v;
+    v.u = bits;
+    return v.f;
+}
 
 #define QK4_0 32
 typedef struct {

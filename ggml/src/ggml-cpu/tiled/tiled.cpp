@@ -11,13 +11,531 @@
 
 #include <cassert>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 
 #include <mutex>
+#include <type_traits>
 
 #define UNUSED GGML_UNUSED
 
 // unpack routines for various quant types src0
+// q3_8/q3_16/q2_8/q2_16 tiled unpack (BIAS = 128, ACTBIAS = false): normalize dual ue4m4[2] super-scales to d_max via hm[h] = round(d[h] / d_max * 128) in [0..128] so scales_row[s] <= 1536 fits in int32
+
+static const uint8_t k_q3_8_tiled_cb_u8[16] = {
+    42, 75, 104, 128, 151, 176, 209, 255, 1, 47, 80, 105, 128, 152, 181, 214
+};
+
+static const uint8_t k_q2_16_tiled_cb_u8[8] = {
+    49, 128, 181, 255, 1, 75, 128, 207
+};
+
+// [flip (0..1) * 64 + k_max (0..7) * 8 + kv (0..7)][code (0..7)] = round(cb * kv / k_max) + 128
+static const uint8_t k_q3_8_tiled_merged_lut[128 * 8] = {
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+         42,  75, 104, 128, 151, 176, 209, 255,
+          1,  22,  80, 128, 174, 224, 255, 255,
+          1,   1,  56, 128, 197, 255, 255, 255,
+          1,   1,  32, 128, 220, 255, 255, 255,
+          1,   1,   8, 128, 243, 255, 255, 255,
+          1,   1,   1, 128, 255, 255, 255, 255,
+          1,   1,   1, 128, 255, 255, 255, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+         85, 102, 116, 128, 140, 152, 168, 192,
+         42,  75, 104, 128, 151, 176, 209, 255,
+          1,  48,  92, 128, 162, 200, 250, 255,
+          1,  22,  80, 128, 174, 224, 255, 255,
+          1,   1,  68, 128, 186, 248, 255, 255,
+          1,   1,  56, 128, 197, 255, 255, 255,
+          1,   1,  44, 128, 208, 255, 255, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+         99, 110, 120, 128, 136, 144, 155, 170,
+         71,  93, 112, 128, 143, 160, 182, 213,
+         42,  75, 104, 128, 151, 176, 209, 255,
+         13,  57,  96, 128, 159, 192, 236, 255,
+          1,  40,  88, 128, 166, 208, 255, 255,
+          1,  22,  80, 128, 174, 224, 255, 255,
+          1,   4,  72, 128, 182, 240, 255, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        106, 115, 122, 128, 134, 140, 148, 160,
+         85, 102, 116, 128, 140, 152, 168, 192,
+         64,  88, 110, 128, 145, 164, 189, 223,
+         42,  75, 104, 128, 151, 176, 209, 255,
+         20,  62,  98, 128, 157, 188, 229, 255,
+          1,  48,  92, 128, 162, 200, 250, 255,
+          1,  35,  86, 128, 168, 212, 255, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        111, 117, 123, 128, 133, 138, 144, 153,
+         94, 107, 118, 128, 137, 147, 160, 179,
+         76,  96, 114, 128, 142, 157, 177, 204,
+         59,  86, 109, 128, 146, 166, 193, 230,
+         42,  75, 104, 128, 151, 176, 209, 255,
+         25,  64,  99, 128, 156, 186, 225, 255,
+          8,  54,  94, 128, 160, 195, 241, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        114, 119, 124, 128, 132, 136, 142, 149,
+         99, 110, 120, 128, 136, 144, 155, 170,
+         85, 102, 116, 128, 140, 152, 168, 192,
+         71,  93, 112, 128, 143, 160, 182, 213,
+         56,  84, 108, 128, 147, 168, 196, 234,
+         42,  75, 104, 128, 151, 176, 209, 255,
+         28,  66, 100, 128, 155, 184, 222, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        116, 120, 125, 128, 131, 135, 140, 146,
+        103, 113, 121, 128, 135, 142, 151, 164,
+         91, 105, 118, 128, 138, 149, 163, 182,
+         79,  98, 114, 128, 141, 155, 174, 201,
+         67,  90, 111, 128, 144, 162, 186, 219,
+         54,  83, 107, 128, 148, 169, 197, 237,
+         42,  75, 104, 128, 151, 176, 209, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128,
+          1,  47,  80, 105, 128, 152, 181, 214,
+          1,   1,  32,  82, 128, 176, 234, 255,
+          1,   1,   1,  59, 128, 200, 255, 255,
+          1,   1,   1,  36, 128, 224, 255, 255,
+          1,   1,   1,  13, 128, 248, 255, 255,
+          1,   1,   1,   1, 128, 255, 255, 255,
+          1,   1,   1,   1, 128, 255, 255, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+         64,  88, 104, 116, 128, 140, 154, 171,
+          1,  47,  80, 105, 128, 152, 181, 214,
+          1,   6,  56,  94, 128, 164, 208, 255,
+          1,   1,  32,  82, 128, 176, 234, 255,
+          1,   1,   8,  70, 128, 188, 255, 255,
+          1,   1,   1,  59, 128, 200, 255, 255,
+          1,   1,   1,  48, 128, 212, 255, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+         86, 101, 112, 120, 128, 136, 146, 157,
+         43,  74,  96, 113, 128, 144, 163, 185,
+          1,  47,  80, 105, 128, 152, 181, 214,
+          1,  20,  64,  97, 128, 160, 199, 243,
+          1,   1,  48,  90, 128, 168, 216, 255,
+          1,   1,  32,  82, 128, 176, 234, 255,
+          1,   1,  16,  74, 128, 184, 252, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+         96, 108, 116, 122, 128, 134, 141, 150,
+         64,  88, 104, 116, 128, 140, 154, 171,
+         33,  67,  92, 111, 128, 146, 168, 192,
+          1,  47,  80, 105, 128, 152, 181, 214,
+          1,  27,  68,  99, 128, 158, 194, 236,
+          1,   6,  56,  94, 128, 164, 208, 255,
+          1,   1,  44,  88, 128, 170, 221, 255,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        103, 112, 118, 123, 128, 133, 139, 145,
+         77,  96, 109, 119, 128, 138, 149, 162,
+         52,  79,  99, 114, 128, 142, 160, 180,
+         26,  63,  90, 110, 128, 147, 170, 197,
+          1,  47,  80, 105, 128, 152, 181, 214,
+          1,  31,  70, 100, 128, 157, 192, 231,
+          1,  15,  61,  96, 128, 162, 202, 248,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        107, 114, 120, 124, 128, 132, 137, 142,
+         86, 101, 112, 120, 128, 136, 146, 157,
+         64,  88, 104, 116, 128, 140, 154, 171,
+         43,  74,  96, 113, 128, 144, 163, 185,
+         22,  60,  88, 109, 128, 148, 172, 200,
+          1,  47,  80, 105, 128, 152, 181, 214,
+          1,  34,  72, 101, 128, 156, 190, 228,
+        128, 128, 128, 128, 128, 128, 128, 128,
+        110, 116, 121, 125, 128, 131, 136, 140,
+         92, 105, 114, 121, 128, 135, 143, 153,
+         74,  93, 107, 118, 128, 138, 151, 165,
+         55,  82, 101, 115, 128, 142, 158, 177,
+         37,  70,  94, 112, 128, 145, 166, 189,
+         19,  59,  87, 108, 128, 149, 173, 202,
+          1,  47,  80, 105, 128, 152, 181, 214,
+};
+
+// [flip (0..1) * 64 + smax (0..7) * 8 + s (0..7)][code (0..3)] = round(cb * k2[s] / k2[smax]) + 128
+static const uint8_t k_q2_8_tiled_merged_lut[128 * 4] = {
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+         64, 128, 172, 255,
+          1, 128, 216, 255,
+          1, 128, 255, 255,
+          1, 128, 255, 255,
+          1, 128, 255, 255,
+          1, 128, 255, 255,
+          1, 128, 255, 255,
+        128, 128, 128, 128,
+         96, 128, 150, 192,
+         64, 128, 172, 255,
+         32, 128, 194, 255,
+          1, 128, 216, 255,
+          1, 128, 255, 255,
+          1, 128, 255, 255,
+          1, 128, 255, 255,
+        128, 128, 128, 128,
+        107, 128, 143, 170,
+         85, 128, 157, 213,
+         64, 128, 172, 255,
+         43, 128, 187, 255,
+          1, 128, 216, 255,
+          1, 128, 245, 255,
+          1, 128, 255, 255,
+        128, 128, 128, 128,
+        112, 128, 139, 160,
+         96, 128, 150, 192,
+         80, 128, 161, 223,
+         64, 128, 172, 255,
+         32, 128, 194, 255,
+          1, 128, 216, 255,
+          1, 128, 255, 255,
+        128, 128, 128, 128,
+        117, 128, 135, 149,
+        107, 128, 143, 170,
+         96, 128, 150, 192,
+         85, 128, 157, 213,
+         64, 128, 172, 255,
+         43, 128, 187, 255,
+          1, 128, 216, 255,
+        128, 128, 128, 128,
+        120, 128, 134, 144,
+        112, 128, 139, 160,
+        104, 128, 144, 176,
+         96, 128, 150, 192,
+         80, 128, 161, 223,
+         64, 128, 172, 255,
+         32, 128, 194, 255,
+        128, 128, 128, 128,
+        123, 128, 132, 139,
+        117, 128, 135, 149,
+        112, 128, 139, 160,
+        107, 128, 143, 170,
+         96, 128, 150, 192,
+         85, 128, 157, 213,
+         64, 128, 172, 255,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+        128, 128, 128, 128,
+          1,  84, 128, 192,
+          1,  40, 128, 255,
+          1,   1, 128, 255,
+          1,   1, 128, 255,
+          1,   1, 128, 255,
+          1,   1, 128, 255,
+          1,   1, 128, 255,
+        128, 128, 128, 128,
+         64, 106, 128, 160,
+          1,  84, 128, 192,
+          1,  62, 128, 224,
+          1,  40, 128, 255,
+          1,   1, 128, 255,
+          1,   1, 128, 255,
+          1,   1, 128, 255,
+        128, 128, 128, 128,
+         86, 113, 128, 149,
+         43,  99, 128, 171,
+          1,  84, 128, 192,
+          1,  69, 128, 213,
+          1,  40, 128, 255,
+          1,  11, 128, 255,
+          1,   1, 128, 255,
+        128, 128, 128, 128,
+         96, 117, 128, 144,
+         64, 106, 128, 160,
+         33,  95, 128, 176,
+          1,  84, 128, 192,
+          1,  62, 128, 224,
+          1,  40, 128, 255,
+          1,   1, 128, 255,
+        128, 128, 128, 128,
+        107, 121, 128, 139,
+         86, 113, 128, 149,
+         64, 106, 128, 160,
+         43,  99, 128, 171,
+          1,  84, 128, 192,
+          1,  69, 128, 213,
+          1,  40, 128, 255,
+        128, 128, 128, 128,
+        112, 122, 128, 136,
+         96, 117, 128, 144,
+         80, 112, 128, 152,
+         64, 106, 128, 160,
+         33,  95, 128, 176,
+          1,  84, 128, 192,
+          1,  62, 128, 224,
+        128, 128, 128, 128,
+        117, 124, 128, 133,
+        107, 121, 128, 139,
+         96, 117, 128, 144,
+         86, 113, 128, 149,
+         64, 106, 128, 160,
+         43,  99, 128, 171,
+          1,  84, 128, 192,
+};
+
+static void tiled_unpack_src0(const block_q3_16 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
+    GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+    constexpr int NB = 16; // 16-wide subblocks (exact 1:1 with Q3_16 micro-blocks)
+
+    const int qk_stride = num_k * TILED_TILE_K;
+    const int nb_stride = NB * num_k;
+    for (int slab = 0; slab < num_k; slab++) {
+        for (int r = 0; r < n_rows; r++) {
+            const int d_off = slab * TILED_MICRO + r;
+            const int q_off = r * qk_stride + slab * TILED_TILE_K;
+            const int s_off = r * nb_stride + slab * NB;
+            const block_q3_16 & x = rows[r * row_stride + slab];
+
+            const float d0 = ggml_ue4m4_to_fp32(x.ue4m4[0]);
+            const float d1 = ggml_ue4m4_to_fp32(x.ue4m4[1]);
+            const float d_max = d0 > d1 ? d0 : d1;
+            uint8_t * q = &tile->q[q_off];
+
+            if (d_max == 0.0f) {
+                tile->d[d_off] = 0.0f;
+                memset(&tile->scales[s_off], 0, NB * sizeof(int32_t));
+                memset(q, 128, TILED_TILE_K);
+                continue;
+            }
+
+            const int hm[2] = {
+                (int) lroundf((d0 / d_max) * 128.0f),
+                (int) lroundf((d1 / d_max) * 128.0f),
+            };
+            tile->d[d_off] = d_max * (1.0f / (127.0f * 128.0f));
+
+            for (int m = 0; m < NB; m++) {
+                const uint8_t sc = (x.scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
+                const int kv = (int) (sc & 7u);
+                tile->scales[s_off + m] = (int32_t) (hm[m >> 3] * kv);
+                const uint8_t * lut = k_q3_8_tiled_cb_u8 + ((sc & 8u) ? 8 : 0);
+                uint8_t * qm = q + m * 16;
+                for (int sub = 0; sub < 2; sub++) {
+                    const uint8_t * qp = x.qs + (2 * m + sub) * 3;
+                    const uint32_t u = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16);
+                    uint8_t * qs = qm + sub * 8;
+                    qs[0] = lut[(u >>  0) & 7u];
+                    qs[1] = lut[(u >>  3) & 7u];
+                    qs[2] = lut[(u >>  6) & 7u];
+                    qs[3] = lut[(u >>  9) & 7u];
+                    qs[4] = lut[(u >> 12) & 7u];
+                    qs[5] = lut[(u >> 15) & 7u];
+                    qs[6] = lut[(u >> 18) & 7u];
+                    qs[7] = lut[(u >> 21) & 7u];
+                }
+            }
+        }
+    }
+}
+
+static void tiled_unpack_src0(const block_q3_8 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
+    GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+    constexpr int NB = 16; // merge 2 x 8w micro-blocks into 16w subblocks
+
+    const int qk_stride = num_k * TILED_TILE_K;
+    const int nb_stride = NB * num_k;
+    for (int slab = 0; slab < num_k; slab++) {
+        for (int r = 0; r < n_rows; r++) {
+            const int d_off = slab * TILED_MICRO + r;
+            const int q_off = r * qk_stride + slab * TILED_TILE_K;
+            const int s_off = r * nb_stride + slab * NB;
+            const block_q3_8 & x = rows[r * row_stride + slab];
+
+            const float d0 = ggml_ue4m4_to_fp32(x.ue4m4[0]);
+            const float d1 = ggml_ue4m4_to_fp32(x.ue4m4[1]);
+            const float d_max = d0 > d1 ? d0 : d1;
+            uint8_t * q = &tile->q[q_off];
+
+            if (d_max == 0.0f) {
+                tile->d[d_off] = 0.0f;
+                memset(&tile->scales[s_off], 0, NB * sizeof(int32_t));
+                memset(q, 128, TILED_TILE_K);
+                continue;
+            }
+
+            const int hm[2] = {
+                (int) lroundf((d0 / d_max) * 128.0f),
+                (int) lroundf((d1 / d_max) * 128.0f),
+            };
+            tile->d[d_off] = d_max * (1.0f / (127.0f * 128.0f));
+
+            for (int m = 0; m < NB; m++) {
+                const uint8_t sc_byte = x.scales[m];
+                const int k0 = (int) (sc_byte & 7u);
+                const int k1 = (int) ((sc_byte >> 4) & 7u);
+                const int k_max = k0 > k1 ? k0 : k1;
+                tile->scales[s_off + m] = (int32_t) (hm[m >> 3] * k_max);
+
+                const int f0 = (sc_byte & 0x08u) ? 64 : 0;
+                const int f1 = (sc_byte & 0x80u) ? 64 : 0;
+                const uint8_t * lut0 = k_q3_8_tiled_merged_lut + (f0 + k_max * 8 + k0) * 8;
+                const uint8_t * lut1 = k_q3_8_tiled_merged_lut + (f1 + k_max * 8 + k1) * 8;
+
+                uint8_t * qm = q + m * 16;
+                const uint8_t * qp0 = x.qs + (2 * m + 0) * 3;
+                const uint32_t u0 = (uint32_t) qp0[0] | ((uint32_t) qp0[1] << 8) | ((uint32_t) qp0[2] << 16);
+                qm[0] = lut0[(u0 >>  0) & 7u];
+                qm[1] = lut0[(u0 >>  3) & 7u];
+                qm[2] = lut0[(u0 >>  6) & 7u];
+                qm[3] = lut0[(u0 >>  9) & 7u];
+                qm[4] = lut0[(u0 >> 12) & 7u];
+                qm[5] = lut0[(u0 >> 15) & 7u];
+                qm[6] = lut0[(u0 >> 18) & 7u];
+                qm[7] = lut0[(u0 >> 21) & 7u];
+
+                const uint8_t * qp1 = x.qs + (2 * m + 1) * 3;
+                const uint32_t u1 = (uint32_t) qp1[0] | ((uint32_t) qp1[1] << 8) | ((uint32_t) qp1[2] << 16);
+                qm[ 8] = lut1[(u1 >>  0) & 7u];
+                qm[ 9] = lut1[(u1 >>  3) & 7u];
+                qm[10] = lut1[(u1 >>  6) & 7u];
+                qm[11] = lut1[(u1 >>  9) & 7u];
+                qm[12] = lut1[(u1 >> 12) & 7u];
+                qm[13] = lut1[(u1 >> 15) & 7u];
+                qm[14] = lut1[(u1 >> 18) & 7u];
+                qm[15] = lut1[(u1 >> 21) & 7u];
+            }
+        }
+    }
+}
+
+static void tiled_unpack_src0(const block_q2_16 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
+    GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+    constexpr int NB = 16; // 16-wide subblocks (exact 1:1 with Q2_16 micro-blocks)
+
+    const int qk_stride = num_k * TILED_TILE_K;
+    const int nb_stride = NB * num_k;
+    for (int slab = 0; slab < num_k; slab++) {
+        for (int r = 0; r < n_rows; r++) {
+            const int d_off = slab * TILED_MICRO + r;
+            const int q_off = r * qk_stride + slab * TILED_TILE_K;
+            const int s_off = r * nb_stride + slab * NB;
+            const block_q2_16 & x = rows[r * row_stride + slab];
+
+            const float d0 = ggml_ue4m4_to_fp32(x.ue4m4[0]);
+            const float d1 = ggml_ue4m4_to_fp32(x.ue4m4[1]);
+            const float d_max = d0 > d1 ? d0 : d1;
+            uint8_t * q = &tile->q[q_off];
+
+            if (d_max == 0.0f) {
+                tile->d[d_off] = 0.0f;
+                memset(&tile->scales[s_off], 0, NB * sizeof(int32_t));
+                memset(q, 128, TILED_TILE_K);
+                continue;
+            }
+
+            const int hm[2] = {
+                (int) lroundf((d0 / d_max) * 128.0f),
+                (int) lroundf((d1 / d_max) * 128.0f),
+            };
+            tile->d[d_off] = d_max * (1.0f / (254.0f * 128.0f));
+
+            for (int m = 0; m < NB; m++) {
+                const uint8_t sc = (x.scales[m >> 1] >> ((m & 1) << 2)) & 0x0Fu;
+                const int k2 = (int) kscales_q2_8_x2[sc & 7u];
+                tile->scales[s_off + m] = (int32_t) (hm[m >> 3] * k2);
+                const uint8_t * lut = k_q2_16_tiled_cb_u8 + ((sc & 8u) ? 4 : 0);
+                uint8_t * qm = q + m * 16;
+                const uint8_t * qp = x.qs + m * 4;
+                for (int b = 0; b < 4; b++) {
+                    const uint8_t qb = qp[b];
+                    qm[b * 4 + 0] = lut[(qb >> 0) & 3u];
+                    qm[b * 4 + 1] = lut[(qb >> 2) & 3u];
+                    qm[b * 4 + 2] = lut[(qb >> 4) & 3u];
+                    qm[b * 4 + 3] = lut[(qb >> 6) & 3u];
+                }
+            }
+        }
+    }
+}
+
+static void tiled_unpack_src0(const block_q2_8 * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
+    GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+    constexpr int NB = 16; // merge 2 x 8w micro-blocks into 16w subblocks
+
+    const int qk_stride = num_k * TILED_TILE_K;
+    const int nb_stride = NB * num_k;
+    for (int slab = 0; slab < num_k; slab++) {
+        for (int r = 0; r < n_rows; r++) {
+            const int d_off = slab * TILED_MICRO + r;
+            const int q_off = r * qk_stride + slab * TILED_TILE_K;
+            const int s_off = r * nb_stride + slab * NB;
+            const block_q2_8 & x = rows[r * row_stride + slab];
+
+            const float d0 = ggml_ue4m4_to_fp32(x.ue4m4[0]);
+            const float d1 = ggml_ue4m4_to_fp32(x.ue4m4[1]);
+            const float d_max = d0 > d1 ? d0 : d1;
+            uint8_t * q = &tile->q[q_off];
+
+            if (d_max == 0.0f) {
+                tile->d[d_off] = 0.0f;
+                memset(&tile->scales[s_off], 0, NB * sizeof(int32_t));
+                memset(q, 128, TILED_TILE_K);
+                continue;
+            }
+
+            const int hm[2] = {
+                (int) lroundf((d0 / d_max) * 128.0f),
+                (int) lroundf((d1 / d_max) * 128.0f),
+            };
+            tile->d[d_off] = d_max * (1.0f / (254.0f * 128.0f));
+
+            for (int m = 0; m < NB; m++) {
+                const uint8_t sc_byte = x.scales[m];
+                const int s0 = (int) (sc_byte & 7u);
+                const int s1 = (int) ((sc_byte >> 4) & 7u);
+                const int smax = s0 > s1 ? s0 : s1;
+                tile->scales[s_off + m] = (int32_t) (hm[m >> 3] * (int) kscales_q2_8_x2[smax]);
+
+                const int f0 = (sc_byte & 0x08u) ? 64 : 0;
+                const int f1 = (sc_byte & 0x80u) ? 64 : 0;
+                const uint8_t * lut0 = k_q2_8_tiled_merged_lut + (f0 + smax * 8 + s0) * 4;
+                const uint8_t * lut1 = k_q2_8_tiled_merged_lut + (f1 + smax * 8 + s1) * 4;
+
+                uint8_t * qm = q + m * 16;
+                const uint8_t * qp = x.qs + m * 4;
+                const uint8_t b0 = qp[0], b1 = qp[1], b2 = qp[2], b3 = qp[3];
+                qm[ 0] = lut0[(b0 >> 0) & 3u];
+                qm[ 1] = lut0[(b0 >> 2) & 3u];
+                qm[ 2] = lut0[(b0 >> 4) & 3u];
+                qm[ 3] = lut0[(b0 >> 6) & 3u];
+                qm[ 4] = lut0[(b1 >> 0) & 3u];
+                qm[ 5] = lut0[(b1 >> 2) & 3u];
+                qm[ 6] = lut0[(b1 >> 4) & 3u];
+                qm[ 7] = lut0[(b1 >> 6) & 3u];
+                qm[ 8] = lut1[(b2 >> 0) & 3u];
+                qm[ 9] = lut1[(b2 >> 2) & 3u];
+                qm[10] = lut1[(b2 >> 4) & 3u];
+                qm[11] = lut1[(b2 >> 6) & 3u];
+                qm[12] = lut1[(b3 >> 0) & 3u];
+                qm[13] = lut1[(b3 >> 2) & 3u];
+                qm[14] = lut1[(b3 >> 4) & 3u];
+                qm[15] = lut1[(b3 >> 6) & 3u];
+            }
+        }
+    }
+}
+
 static void tiled_unpack_src0(const block_q4_K * rows, int64_t row_stride, int n_rows, tiled_tile_src0 * tile, int num_k) {
     GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
     constexpr int NB = 8; // 32-wide subblocks
@@ -569,6 +1087,66 @@ static void tiled_unpack_src1_q8_K(const block_q8_K * const * rows, int n_rows, 
     }
 }
 
+
+// unpack src1 tile from q8_0 rows (8 block_q8_0 per 256-element K-slab) for quant types whose vec_dot_type == Q8_0
+// (q3_8, q3_16, q2_8, q2_16). All 4 use HAS_MIN = false, ACTBIAS = false, so bsums are not needed.
+static void tiled_unpack_src1_q8_0(const void * const * rows, int n_rows, tiled_tile_src1 * tile,
+                                   int kblk, int num_k) {
+    GGML_ASSERT(n_rows <= TILED_TILE_ROWS);
+    const int n_padded = (n_rows + TILED_MICRO - 1) & ~(TILED_MICRO - 1);
+    const int qk_stride = num_k * TILED_TILE_K;
+
+    for (int slab = 0; slab < num_k; slab++) {
+        const int q_off = slab * TILED_TILE_K;
+        for (int r = 0; r < n_padded; r++) {
+            int8_t * dst_q = &tile->q[r * qk_stride + q_off];
+            if (r < n_rows) {
+                const block_q8_0 * b = (const block_q8_0 *) rows[r] + (kblk + slab) * 8;
+                float d[8];
+                float d_max = 0.0f;
+                for (int g = 0; g < 8; g++) {
+                    d[g] = ggml_fp16_to_fp32(b[g].d);
+                    const float ad = fabsf(d[g]);
+                    if (ad > d_max) {
+                        d_max = ad;
+                    }
+                }
+                tile->d[slab * TILED_MICRO + r] = d_max;
+                if (d_max == 0.0f) {
+                    memset(dst_q, 0, TILED_TILE_K);
+                } else {
+                    const float inv_d = 1.0f / d_max;
+                    for (int g = 0; g < 8; g++) {
+                        const int32_t sc15 = (int32_t) lroundf((d[g] * inv_d) * 32768.0f);
+                        const int8_t * qs = b[g].qs;
+                        int8_t * dq = dst_q + g * 32;
+                        for (int j = 0; j < 32; j++) {
+                            int32_t v = ((int32_t) qs[j] * sc15 + 16384) >> 15;
+                            if (v >  127) v =  127;
+                            if (v < -127) v = -127;
+                            dq[j] = (int8_t) v;
+                        }
+                    }
+                }
+            } else {
+                memset(dst_q, 0, TILED_TILE_K);
+                tile->d[slab * TILED_MICRO + r] = 0.0f;
+            }
+        }
+    }
+}
+
+template <typename B>
+static inline void tiled_unpack_src1(const void * const * rows, int n_rows, tiled_tile_src1 * tile,
+                                     int kblk, int num_k) {
+    if constexpr (std::is_same_v<B, block_q3_8> || std::is_same_v<B, block_q3_16> ||
+                  std::is_same_v<B, block_q2_8> || std::is_same_v<B, block_q2_16>) {
+        tiled_unpack_src1_q8_0(rows, n_rows, tile, kblk, num_k);
+    } else {
+        tiled_unpack_src1_q8_K((const block_q8_K * const *) rows, n_rows, tile, kblk, num_k);
+    }
+}
+
 // GGML_CPU_TILED_MM: master switch, on by default. If off, we fast return false and normal vec_dot mul_mat resumes
 static bool ggml_tiled_matmul_enabled(void) {
     static bool enabled = true;
@@ -631,11 +1209,20 @@ static bool ggml_tiled_supported(const ggml_tensor * dst) {
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_Q3_8:
+        case GGML_TYPE_Q3_16:
+        case GGML_TYPE_Q2_8:
+        case GGML_TYPE_Q2_16:
             break;
         default:
             return false;
     }
     if (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_Q8_K) {
+        return false;
+    }
+    if ((src0->type == GGML_TYPE_Q3_8 || src0->type == GGML_TYPE_Q3_16 ||
+         src0->type == GGML_TYPE_Q2_8 || src0->type == GGML_TYPE_Q2_16) &&
+        (src1->type != GGML_TYPE_F32 || src0->ne[1] < TILED_MICRO)) {
         return false;
     }
 
@@ -764,7 +1351,7 @@ template <typename B, int SUBBLK, bool HAS_MIN, int BIAS, bool ACTBIAS>
 static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_tensor * src0,
                                    const char * src0_cur, int64_t r, int64_t k, int64_t nrows,
                                    const int32_t * expert_rows,
-                                   const block_q8_K * const * rows,
+                                   const void * const * rows,
                                    tiled_ws * ws) {
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
@@ -796,7 +1383,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             const int kstart = (int) (k0 / TILED_TILE_K);
             // activation: one 16-row band (nrows <= 16). Unpack the whole k_extent chunk (all
             // slabs) so each activation row is a long stream, then repack each slab in place
-            tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kstart, num_k);
+            tiled_unpack_src1<B>(rows, nrows, &ws->src1, kstart, num_k);
             // repack the whole k_extent chunk in place: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
             tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
             // weight groups (16 at a time): unpack the k_extent chunk of the group (the long per-row
@@ -818,7 +1405,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
             const int kblk = (int) (ib / TILED_TILE_K);
             tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1);
             tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
-            tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
+            tiled_unpack_src1<B>(rows, nrows, &ws->src1, kblk, 1);
             // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
             // (j0-outer) so only the bands actually used are repacked and each is L1-hot
             for (int64_t ir1 = 0; ir1 < nrows; ir1 += TILED_MICRO) {
@@ -881,11 +1468,11 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
     for (int64_t k = 0; k < cne1; k += TILED_TILE_K) {
         const int64_t nrows = MIN(TILED_TILE_K, cne1 - k);
 
-        const block_q8_K * rows[TILED_TILE_ROWS];
+        const void * rows[TILED_TILE_ROWS];
         for (int64_t i = 0; i < nrows; i++) {
             const int64_t i11 = expert_rows[2 * (k + i) + 0] % ne11;
             const int64_t i12 = expert_rows[2 * (k + i) + 1];
-            rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
+            rows[i] = (const char *) wdata + (i11 + i12 * ne11) * nbw1;
         }
 
         for (int64_t g = g0; g < g1; g++) {
@@ -964,9 +1551,9 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
         char * dst_col = (char *) dst->data + i12 * nb2 + i13 * nb3;
 
         // rows[r] is the window's row r base block; the k-slab offset is applied in the unpack
-        const block_q8_K * rows[TILED_TILE_ROWS];
+        const void * rows[TILED_TILE_ROWS];
         for (int r = 0; r < n_src1; r++) {
-            rows[r] = (const block_q8_K *) ((const char *) wdata + (iir1 + r) * src1_stride * src1_bs);
+            rows[r] = (const char *) wdata + (iir1 + r) * src1_stride * src1_bs;
         }
 
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += TILE) {
@@ -985,7 +1572,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                     const int kstart = (int) (k0 / TILED_TILE_K);
                     // activation: one 16-row band (n_src1 <= 16). Unpack the whole k_extent chunk
                     // (all slabs) so each activation row is a long stream, then repack each slab in place
-                    tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kstart, num_k);
+                    tiled_unpack_src1<B>(rows, n_src1, &ws->src1, kstart, num_k);
                     // repack the whole k_extent chunk in place, if kernel wants to: num_k slabs x 4 tiles, 16 rows, row stride num_k*256
                     tiled_repack_src1(&ws->src1, 0, num_k, ACTBIAS);
                     // weight groups: unpack the k_extent chunk of each 16-row group (the long per-row
@@ -1007,7 +1594,7 @@ static void ggml_compute_forward_mul_mat_tiled_one_chunk(
                     const int kblk = (int) (ib / TILE);
                     tiled_unpack_src0((const B *) (src0_row + iir0 * nb01 + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1);
                     tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
-                    tiled_unpack_src1_q8_K(rows, n_src1, &ws->src1, kblk, 1);
+                    tiled_unpack_src1<B>(rows, n_src1, &ws->src1, kblk, 1);
 
                     // 16x16 microtiles sweeping the window; repack each src1 band before first use
                     for (int64_t ir1 = iir1; ir1 < iir1_end; ir1 += MICRO) {
@@ -1198,6 +1785,14 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
             return tiled_matmul_dispatch<block_iq1_s, 32, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
         case GGML_TYPE_IQ1_M:
             return tiled_matmul_dispatch<block_iq1_m, 16, false, 128, true>(params, dst, expert_rows, cur_a, cne1, scratch);
+        case GGML_TYPE_Q3_8:
+            return tiled_matmul_dispatch<block_q3_8,  16, false, 128, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+        case GGML_TYPE_Q3_16:
+            return tiled_matmul_dispatch<block_q3_16, 16, false, 128, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+        case GGML_TYPE_Q2_8:
+            return tiled_matmul_dispatch<block_q2_8,  16, false, 128, false>(params, dst, expert_rows, cur_a, cne1, scratch);
+        case GGML_TYPE_Q2_16:
+            return tiled_matmul_dispatch<block_q2_16, 16, false, 128, false>(params, dst, expert_rows, cur_a, cne1, scratch);
         default:
             return false;
     }

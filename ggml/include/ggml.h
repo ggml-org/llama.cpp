@@ -260,6 +260,10 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_Q3_8    = 44, // 3-bit 8w micro-block asymmetric (114B / 256w = 3.5625 bpw)
+        GGML_TYPE_Q2_8    = 45, // 2-bit 8w micro-block asymmetric (82B / 256w = 2.5625 bpw)
+        GGML_TYPE_Q2_16   = 46, // 2-bit 16w micro-block asymmetric (74B / 256w = 2.3125 bpw)
+        GGML_TYPE_Q3_16   = 47, // 3-bit 16w micro-block asymmetric (106B / 256w = 3.3125 bpw)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -318,6 +322,10 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q3_8    = 30, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q2_8    = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q2_16   = 32, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q3_16   = 33, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
