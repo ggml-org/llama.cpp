@@ -427,6 +427,35 @@ struct test_norm_mul_add : public test_case {
         return out;
     }
 };
+
+// GGML_OP_ADD + GGML_OP_SCALE
+struct test_add_scale : public test_case {
+    const int64_t n;
+    const int64_t rows;
+    const float bias;
+    const bool broadcast;
+
+    test_add_scale(int64_t n, int64_t rows, float bias = 0.0f, bool broadcast = false)
+        : n(n), rows(rows), bias(bias), broadcast(broadcast) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(n, rows, bias, broadcast);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_SCALE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, rows);
+        ggml_tensor * y = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, broadcast ? 1 : rows);
+        return ggml_scale_bias(ctx, ggml_add(ctx, x, y), 1.0f / 3.0f, bias);
+    }
+};
+
 // GGML_OP_NORM/RMS_NORM + GGML_OP_SCALE
 struct test_norm_scale : public test_case {
     const ggml_type type;
@@ -4261,6 +4290,11 @@ struct test_l2_norm_batch : public test_case {
 #endif
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    test_cases.emplace_back(new test_add_scale(257, 3));
+    test_cases.emplace_back(new test_add_scale(2304, 1));
+    test_cases.emplace_back(new test_add_scale(2304, 3, 0.5f));
+    test_cases.emplace_back(new test_add_scale(2304, 3, 0.0f, true));
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

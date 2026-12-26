@@ -115,6 +115,41 @@ static bool ggml_metal_fusion_overlap(const ggml_tensor * a, const ggml_tensor *
 
 // ---- pattern checks ------------------------------------------------------
 
+static bool ggml_metal_fusion_check_f32_pair(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * a = nodes[0];
+    const ggml_tensor * b = nodes[1];
+    if (ggml_node_get_use_count(gf, node_idxs[idx]) != 1 || ggml_nelements(b) > INT32_MAX) {
+        return false;
+    }
+
+    const bool sigmoid_mul = fusion->id == GGML_METAL_FUSION_SIGMOID_MUL;
+    if (sigmoid_mul) {
+        if (ggml_get_unary_op(a) != GGML_UNARY_OP_SIGMOID || b->src[1] != a) {
+            return false;
+        }
+    } else if (b->src[0] != a || b->src[1] || ggml_get_op_params_f32(b, 1) != 0.0f) {
+        return false;
+    }
+
+    const ggml_tensor * x = a->src[0];
+    const ggml_tensor * y = sigmoid_mul ? b->src[0] : a->src[1];
+    for (const ggml_tensor * t : { a, b, x, y }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(b, t)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // NORM/RMS_NORM + MUL + ADD: the weight/bias of each fused step must match the norm input
 // width and be contiguous rows; the fused nodes stay F32 or, for RMS_NORM, BF16 with an F32
 // mul weight and an F32 or BF16 add operand
@@ -894,6 +929,9 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
+static const std::vector<ggml_op> ops_add_scale   = { GGML_OP_ADD,   GGML_OP_SCALE };
+static const std::vector<ggml_op> ops_sigmoid_mul = { GGML_OP_UNARY, GGML_OP_MUL };
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -901,6 +939,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_rms_norm_mul,     {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_rms_norm_mul_add, {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_SCALE,   ops_rms_norm_scale,   {}, false, ggml_metal_fusion_check_norm },
+
+    { GGML_METAL_FUSION_ADD_SCALE,   ops_add_scale,   {}, false, ggml_metal_fusion_check_f32_pair },
+    { GGML_METAL_FUSION_SIGMOID_MUL, ops_sigmoid_mul, {}, false, ggml_metal_fusion_check_f32_pair },
 
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_2, {}, false, ggml_metal_fusion_check_add_chain },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_3, {}, false, ggml_metal_fusion_check_add_chain },

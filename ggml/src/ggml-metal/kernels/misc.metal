@@ -1008,3 +1008,27 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+kernel void kernel_add_scale_f32(
+        constant uint & count,
+        device const float * x,
+        device const float * y,
+        device float * out,
+        constant float & scale,
+        uint i [[thread_position_in_grid]]) {
+    if (i < count) {
+        out[i] = (x[i] + y[i]) * scale;
+    }
+}
+
+kernel void kernel_sigmoid_mul_f32(
+        constant uint & count,
+        device const float * x,
+        device const float * y,
+        device float * out,
+        uint i [[thread_position_in_grid]]) {
+    if (i < count) {
+        float gate = 1.0f / (1.0f + exp(-x[i]));
+        out[i] = y[i] * gate;
+    }
+}
