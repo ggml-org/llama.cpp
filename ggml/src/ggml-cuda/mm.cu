@@ -311,6 +311,23 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                     ne23,
                     cu_compute_type,
                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2) {
+            // src0 is broadcast across dim 3 only and src0, src1 are contiguous across dim 2
+            // use one cublasGemmStridedBatchedEx per dim 3 index
+            const int64_t stride_c = nbd2 / ggml_type_size(dst->type);
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                const char * b_i = (const char *) src1_ptr + i13*nb13_eff;
+                      char * c_i = (      char *)  dst_ptr + i13*nbd3;
+                CUBLAS_CHECK(
+                cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        alpha, src0_ptr, cu_data_type_a, s01, s02,      // strideA
+                               b_i,      cu_data_type_b, s11, s12,      // strideB
+                        beta,  c_i,      cu_data_type,   ldc, stride_c, // strideC
+                        ne12,
+                        cu_compute_type,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            }
         } else {
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
                 const int64_t i03 = i13 / r3;
