@@ -470,6 +470,14 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
                 deepseek3,
             };
             break;
+        case LLAMA_VOCAB_PRE_TYPE_ERNIE5:
+            // DeepSeek-V3 split, but numbers in right-aligned groups of 3 digits
+            res.regexes = {
+                num3_right,
+                cjk_run,
+                deepseek3,
+            };
+            break;
         case LLAMA_VOCAB_PRE_TYPE_SPARK2_5:
             res.regexes = {
                 num3,
@@ -3061,6 +3069,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             } else if (
                 tokenizer_pre == "hy_v4") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_HY_V4;
+                clean_spaces = false;
+            } else if (
+                tokenizer_pre == "ernie5") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_ERNIE5;
                 clean_spaces = false;
             } else if (
                 tokenizer_pre == "joyai-llm") {

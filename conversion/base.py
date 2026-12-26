@@ -2168,14 +2168,14 @@ class TextModel(ModelBase):
         return seems_special
 
     # used for GPT-2 BPE and WordPiece vocabs
-    def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+    def get_vocab_base(self, trust_remote_code: bool = False) -> tuple[list[str], list[int], str]:
         tokens: list[str] = []
         toktypes: list[int] = []
 
         from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
         try:
-            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+            tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=trust_remote_code)
         except ValueError as exc:
             if "Tokenizer class TokenizersBackend does not exist" not in str(exc):
                 raise
