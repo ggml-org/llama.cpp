@@ -1191,6 +1191,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // The mma kernel also beats the tile kernel for masked attention without GQA once the batch is large enough.
+    // Thresholds measured on RDNA3 (gfx1100) and RDNA4 (gfx1200):
+    if ((GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && mask && gqa_ratio == 1 && Q->ne[0] <= 256 &&
+            Q->ne[0] != 40 && Q->ne[0] != 72) {
+        const int min_batch = GGML_CUDA_CC_IS_RDNA3_0(cc) && Q->ne[0] > 128 ? 192 : 48;
+        if (Q->ne[1] >= min_batch) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+    }
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
