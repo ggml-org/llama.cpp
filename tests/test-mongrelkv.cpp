@@ -661,7 +661,13 @@ static int capture_from_model(
         mviews[i] = {lids[i], n_kv_heads, head_dim, k_bufs[i].data(), v_bufs[i].data()};
     }
 
-    llama_context_memory_update(ctx, false);
+    if (llama_context_memory_update(ctx, false) < 0) {
+        std::fprintf(stderr, "llama_context_memory_update failed\n");
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return 1;
+    }
     llama_synchronize(ctx);
     if (llama_memory_seq_extract_sparse_kv(llama_get_memory(ctx), 0, 0, n_tokens, mviews.data(), 4) != 0) {
         std::fprintf(stderr, "llama_memory_seq_extract_sparse_kv failed\n");
@@ -712,7 +718,116 @@ static int capture_from_model(
 
 static void test_model_compat_and_slot_sched_offset() {
     CHECK(!mongrelkv_model_is_compatible(nullptr), "null model must not be compatible");
-    CHECK(!llama_context_memory_update(nullptr, false), "null context memory_update must return false");
+    CHECK(llama_context_memory_update(nullptr, false) < 0, "null context memory_update must return < 0");
+
+    // Strict LLAMA_MONGRELKV_CACHE_BYTES parsing (must reject negative/wrap, suffixes, zero, empty)
+    CHECK(mongrelkv_parse_cache_bytes_env(nullptr, 12345u) == 12345u, "null env fallback");
+    CHECK(mongrelkv_parse_cache_bytes_env("", 12345u) == 12345u, "empty env fallback");
+    CHECK(mongrelkv_parse_cache_bytes_env("-1", 12345u) == 12345u, "negative -1 must NOT wrap to SIZE_MAX");
+    CHECK(mongrelkv_parse_cache_bytes_env("+1024", 12345u) == 12345u, "leading plus rejected");
+    CHECK(mongrelkv_parse_cache_bytes_env("100MB", 12345u) == 12345u, "suffix rejected");
+    CHECK(mongrelkv_parse_cache_bytes_env(" 1024", 12345u) == 12345u, "leading space rejected");
+    CHECK(mongrelkv_parse_cache_bytes_env("0", 12345u) == 12345u, "zero rejected");
+    CHECK(mongrelkv_parse_cache_bytes_env("1048576", 12345u) == 1048576u, "valid positive integer accepted");
+    CHECK(mongrelkv_parse_cache_bytes_env("999999999999999", 12345u) == MONGRELKV_MAX_CACHE_BYTES, "huge value clamped to MONGRELKV_MAX_CACHE_BYTES");
+
+    // Global in-flight inline byte budget RAII check
+    {
+        mongrelkv_inline_budget budget(1000u);
+        std::shared_ptr<void> l1, l2, l3;
+        CHECK(budget.try_acquire(600u, l1) && budget.cur_bytes() == 600u, "acquire 600");
+        CHECK(!budget.try_acquire(500u, l2) && budget.cur_bytes() == 600u, "over-budget rejected");
+        CHECK(budget.try_acquire(400u, l2) && budget.cur_bytes() == 1000u, "exact cap accepted");
+        l1.reset();
+        CHECK(budget.cur_bytes() == 400u, "RAII lease release restores bytes");
+        CHECK(budget.try_acquire(500u, l3) && budget.cur_bytes() == 900u, "re-acquire after release");
+        l2.reset();
+        l3.reset();
+        CHECK(budget.cur_bytes() == 0u, "all leases released -> 0 bytes");
+    }
+
+    // mongrelkv_encode_v2 upfront > 256 MiB rejection without encoding + clears out_blob on error
+    {
+        float dummy = 0.0f;
+        // 4 layers * 2 * (n_tokens=400000 * 1 * 512 * 2 B BF16) >> 256 MiB
+        std::vector<mongrelkv_layer_encode_input> huge = {
+            {5,  512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
+            {11, 512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
+            {17, 512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
+            {23, 512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
+        };
+        std::vector<uint8_t> out = { 1, 2, 3 };
+        std::string err;
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1, 400000u, huge, out, err), "oversized encode must fail upfront");
+        CHECK(out.empty(), "out_blob must be cleared on encode error");
+    }
+
+    // mongrelkv_page_store::put() enforces MONGRELKV_MAX_DECODED_BYTES (400) directly
+    // AND fast-rejects 507 on full store while preserving idempotent 200 retry!
+    {
+        // Build a synthetic valid int4_g32 blob whose decoded F32 > 512 MiB (e.g., 4 layers * 2 * 40000 * 1 * 512 * 4B = 655 MiB)
+        // Wait: 40000 * 512 / 2 = 10.24 MB per tensor * 8 = ~82 MB wire (< 256 MiB) -> decoded F32 = 655 MiB (> 512 MiB)!
+        // Use 20000 * 2 heads * 512 -> same 82 MB wire, 655 MiB decoded.
+        const uint32_t nt = 34000u;
+        const uint16_t nh = 1u;
+        const uint16_t hd = 512u;
+        const size_t data_len   = (size_t) nt * nh * hd / 2u;   // 8,704,000 B
+        const size_t scales_len = ((size_t) nt * nh * hd / 32u) * 2u; // 1,088,000 B
+        const size_t layer_len  = MONGRELKV_V2_DESC_BYTES + 2u * data_len + 2u * scales_len;
+        std::vector<uint8_t> dec_ovf;
+        dec_ovf.reserve(MONGRELKV_HEADER_BYTES + 4u * layer_len);
+        const uint8_t hdr[20] = {
+            'M','K','K','V', 2,0, MONGRELKV_SCOPE_FA_5_11_17_23, 0xFF, 0,0,
+            1,0, (uint8_t)(nt & 0xFF), (uint8_t)((nt >> 8) & 0xFF), (uint8_t)((nt >> 16) & 0xFF), (uint8_t)((nt >> 24) & 0xFF),
+            4,0, 0,0
+        };
+        dec_ovf.insert(dec_ovf.end(), hdr, hdr + 20);
+        const uint16_t lids[4] = {5, 11, 17, 23};
+        auto push_u16 = [&](uint16_t v) { dec_ovf.push_back((uint8_t)(v & 0xFF)); dec_ovf.push_back((uint8_t)(v >> 8)); };
+        auto push_u32 = [&](uint32_t v) {
+            dec_ovf.push_back((uint8_t)(v & 0xFF)); dec_ovf.push_back((uint8_t)((v >> 8) & 0xFF));
+            dec_ovf.push_back((uint8_t)((v >> 16) & 0xFF)); dec_ovf.push_back((uint8_t)((v >> 24) & 0xFF));
+        };
+        for (int i = 0; i < 4; ++i) {
+            push_u16(lids[i]);
+            push_u16(hd);
+            dec_ovf.push_back(MONGRELKV_QUANT_INT4_G32);
+            dec_ovf.push_back(32u);
+            dec_ovf.push_back(0u);
+            dec_ovf.push_back(0u);
+            push_u32((uint32_t) data_len);
+            push_u32((uint32_t) data_len);
+            push_u32((uint32_t) scales_len);
+            push_u32((uint32_t) scales_len);
+            dec_ovf.insert(dec_ovf.end(), 2u * data_len + 2u * scales_len, 0u);
+        }
+        mongrelkv_page_store store(MONGRELKV_DEFAULT_CACHE_BYTES, 4u);
+        std::shared_ptr<const mongrelkv_stored_page> out_p;
+        std::string err;
+        const int rc = store.put("t1", "ovf_dec", std::move(dec_ovf), out_p, err);
+        CHECK(rc == 400, "put() must reject decoded_bytes > MONGRELKV_MAX_DECODED_BYTES with 400");
+        CHECK(store.entry_count() == 0u, "rejected decoded-oversize blob must not enter store");
+    }
+    {
+        // Full-store 507 fast-reject + idempotent 200 retry preservation
+        std::vector<float> kv_small(64, 0.5f);
+        std::vector<mongrelkv_layer_encode_input> layers = {
+            {5,  64, MONGRELKV_QUANT_INT8_G32, kv_small.data(), kv_small.data()},
+            {11, 64, MONGRELKV_QUANT_INT8_G32, kv_small.data(), kv_small.data()},
+            {17, 64, MONGRELKV_QUANT_INT8_G32, kv_small.data(), kv_small.data()},
+            {23, 64, MONGRELKV_QUANT_INT8_G32, kv_small.data(), kv_small.data()},
+        };
+        std::vector<uint8_t> blob1;
+        std::string err;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1, 1, layers, blob1, err), "encode small blob1");
+
+        mongrelkv_page_store tiny_store(blob1.size(), 1u);
+        std::shared_ptr<const mongrelkv_stored_page> p1, p1_dup, p2;
+        CHECK(tiny_store.put("t1", "", std::vector<uint8_t>(blob1), p1, err) == 200, "first put succeeds");
+        CHECK(tiny_store.put("t1", "", std::vector<uint8_t>(blob1), p1_dup, err) == 200, "idempotent auto-handle retry on full store still returns 200");
+        CHECK(p1_dup && p1_dup->handle == p1->handle, "idempotent retry returns same handle");
+        CHECK(tiny_store.put("t1", "brand_new_handle", std::vector<uint8_t>(blob1), p2, err) == 507, "new explicit handle on full store fast-rejects with 507");
+    }
 
     server_slot_sched sched;
     server_task task0(SERVER_TASK_TYPE_COMPLETION);

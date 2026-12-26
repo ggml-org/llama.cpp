@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -22,6 +23,9 @@ constexpr size_t   MONGRELKV_MAX_HANDLE_LEN    = 128u;
 constexpr size_t   MONGRELKV_MAX_TENANT_LEN    = 128u;
 constexpr size_t   MONGRELKV_DEFAULT_CACHE_BYTES   = 512u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_DEFAULT_CACHE_ENTRIES = 128u;
+constexpr size_t   MONGRELKV_MAX_CACHE_BYTES       =
+        sizeof(size_t) >= 8 ? (size_t) (16ULL * 1024ULL * 1024ULL * 1024ULL)
+                            : (size_t) (1024ULL * 1024ULL * 1024ULL);
 
 enum mongrelkv_scope : uint8_t {
     MONGRELKV_SCOPE_FULL_0_23     = 0,
@@ -81,6 +85,7 @@ struct mongrelkv_stored_page {
     std::string          handle;
     std::string          sha256;
     std::vector<uint8_t> blob;
+    std::shared_ptr<void> inline_lease; // optional RAII in-flight byte lease for inline mongrel_kv_v2_b64 pages
     uint8_t              scope_id    = 0;
     uint16_t             n_kv_heads  = 0;
     uint32_t             n_tokens    = 0;
@@ -101,6 +106,11 @@ bool   mongrelkv_validate_handle(const std::string & handle);
 bool   mongrelkv_validate_tenant(const std::string & tenant);
 bool   mongrelkv_model_is_compatible(const struct llama_model * model);
 size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed);
+
+// Strictly parse a non-negative base-10 byte-budget env var (e.g. LLAMA_MONGRELKV_CACHE_BYTES).
+// Rejects leading signs ('-','+'), whitespace, trailing suffixes ("100MB"), zero, or overflow
+// by falling back to default_bytes, and clamps huge values to MONGRELKV_MAX_CACHE_BYTES.
+size_t mongrelkv_parse_cache_bytes_env(const char * env, size_t default_bytes);
 
 // IEEE-754 exact conversions used by the wire format
 float    mongrelkv_bf16_to_f32(uint16_t bits);
@@ -149,6 +159,10 @@ bool mongrelkv_rebase_rope_f32(
         double freq_scale = 1.0);
 
 // Encode f32 K/V layers into a canonical MongrelKV v2 binary blob.
+// Wire-format invariant (pos_base == 0): encoded keys MUST be position-0-normalized (RoPE'd at
+// positions [0, n_tokens)). Any extractor sourcing tokens from pos_start > 0 must rebase keys by
+// -pos_start prior to encoding so downstream injection with mongrel_kv_pos_offset rotates cleanly
+// by delta_pos = pos_offset.
 bool mongrelkv_encode_v2(
         uint8_t scope_id,
         uint16_t n_kv_heads,
@@ -157,8 +171,9 @@ bool mongrelkv_encode_v2(
         std::vector<uint8_t> & out_blob,
         std::string & err);
 
-// Decode, rebase (when pos_offset > 0), and inject a MongrelKV v1/v2 blob into a
-// llama_context's memory for seq_id at positions [pos_offset, pos_offset + n_tokens).
+// Decode, rebase (when pos_offset > 0), and inject a position-0-normalized (pos_base == 0)
+// MongrelKV v1/v2 blob into a llama_context's memory for seq_id at positions
+// [pos_offset, pos_offset + n_tokens).
 // Sets *out_kv_full = true (when provided) if injection failed transiently due to KV cache pressure.
 bool mongrelkv_inject_into_context(
         const struct llama_model * model,
@@ -206,6 +221,7 @@ public:
 
     size_t total_bytes() const;
     size_t entry_count() const;
+    size_t max_bytes() const { return max_bytes_; }
 
 private:
     size_t max_bytes_;
@@ -214,4 +230,21 @@ private:
     mutable std::mutex mutex_;
     size_t cur_bytes_ = 0;
     std::map<std::pair<std::string, std::string>, std::shared_ptr<const mongrelkv_stored_page>> entries_;
+};
+
+// Thread-safe RAII global in-flight byte cap for queued inline mongrel_kv_v2_b64 requests.
+class mongrelkv_inline_budget {
+public:
+    explicit mongrelkv_inline_budget(size_t max_bytes = MONGRELKV_DEFAULT_CACHE_BYTES)
+        : max_bytes_(max_bytes),
+          cur_bytes_(std::make_shared<std::atomic<size_t>>(0)) {}
+
+    bool try_acquire(size_t bytes, std::shared_ptr<void> & out_lease);
+
+    size_t cur_bytes() const { return cur_bytes_->load(std::memory_order_relaxed); }
+    size_t max_bytes() const { return max_bytes_; }
+
+private:
+    size_t max_bytes_;
+    std::shared_ptr<std::atomic<size_t>> cur_bytes_;
 };

@@ -1178,7 +1178,8 @@ public:
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
-    mongrelkv_page_store mkkv_store;
+    mongrelkv_page_store    mkkv_store;
+    mongrelkv_inline_budget mkkv_inline_budget;
 
     bool validate_mongrelkv_for_model(const mongrelkv_parsed & parsed, std::string & err) const {
         if (!model_tgt) {
@@ -1253,20 +1254,14 @@ public:
     }
 
     static size_t resolve_mkkv_cache_bytes() {
-        const char * env = std::getenv("LLAMA_MONGRELKV_CACHE_BYTES");
-        if (env && env[0] != '\0') {
-            try {
-                const unsigned long long v = std::stoull(env);
-                if (v > 0) {
-                    return static_cast<size_t>(v);
-                }
-            } catch (...) {
-            }
-        }
-        return MONGRELKV_DEFAULT_CACHE_BYTES;
+        return mongrelkv_parse_cache_bytes_env(
+                std::getenv("LLAMA_MONGRELKV_CACHE_BYTES"),
+                MONGRELKV_DEFAULT_CACHE_BYTES);
     }
 
-    server_context_impl() : mkkv_store(resolve_mkkv_cache_bytes(), MONGRELKV_DEFAULT_CACHE_ENTRIES) {
+    server_context_impl()
+        : mkkv_store(resolve_mkkv_cache_bytes(), MONGRELKV_DEFAULT_CACHE_ENTRIES),
+          mkkv_inline_budget(std::max(mkkv_store.max_bytes(), MONGRELKV_MAX_BLOB_BYTES)) {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
 
@@ -6140,11 +6135,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     return res;
                 }
                 std::vector<uint8_t> blob(decoded.begin(), decoded.end());
+                std::string().swap(decoded);
+                std::shared_ptr<void> inline_lease;
+                if (!ctx_server.mkkv_inline_budget.try_acquire(blob.size(), inline_lease)) {
+                    res->error(format_error_response("in-flight inline MongrelKV memory budget exceeded; retry later or pre-stage via /v1/mongrelkv/pages", ERROR_TYPE_UNAVAILABLE));
+                    return res;
+                }
                 mongrelkv_parsed parsed;
                 std::string merr;
                 if (!mongrelkv_parse(blob.data(), blob.size(), parsed, merr) ||
-                    !mongrelkv_validate_numeric(parsed, merr) ||
-                    !ctx_server.validate_mongrelkv_for_model(parsed, merr)) {
+                    !ctx_server.validate_mongrelkv_for_model(parsed, merr) ||
+                    !mongrelkv_validate_numeric(parsed, merr)) {
                     res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
@@ -6153,15 +6154,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     return res;
                 }
                 auto page = std::make_shared<mongrelkv_stored_page>();
-                page->tenant_id  = eff_tenant;
-                page->sha256     = hash_sha256_hex(blob.data(), blob.size());
-                page->scope_id   = parsed.scope_id;
-                page->n_kv_heads = parsed.n_kv_heads;
-                page->n_tokens   = parsed.n_tokens;
-                page->n_layers   = parsed.n_layers;
-                page->has_local  = mongrelkv_scope_has_local(parsed.scope_id);
-                page->blob       = std::move(blob);
-                req_mkkv_page    = std::move(page);
+                page->tenant_id    = eff_tenant;
+                page->sha256       = hash_sha256_hex(blob.data(), blob.size());
+                page->scope_id     = parsed.scope_id;
+                page->n_kv_heads   = parsed.n_kv_heads;
+                page->n_tokens     = parsed.n_tokens;
+                page->n_layers     = parsed.n_layers;
+                page->has_local    = mongrelkv_scope_has_local(parsed.scope_id);
+                page->blob         = std::move(blob);
+                page->inline_lease = std::move(inline_lease);
+                req_mkkv_page      = std::move(page);
             }
         }
     }
@@ -6627,6 +6629,27 @@ static json parse_tts_body(const server_http_req & req) {
     return body;
 }
 
+static bool has_disallowed_mongrelkv_fields(const json & raw) {
+    auto check_obj = [](const json & obj) -> bool {
+        if (!obj.is_object()) {
+            return false;
+        }
+        for (const char * key : { "mongrel_kv_page_handle", "mongrelkv_page_handle", "mongrel_kv_v2_b64", "mongrelkv_v2_b64", "mongrel_kv_pos_offset" }) {
+            if (obj.contains(key) && !obj.at(key).is_null()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (check_obj(raw)) {
+        return true;
+    }
+    if (raw.is_object() && raw.contains("extra_params") && check_obj(raw.at("extra_params"))) {
+        return true;
+    }
+    return false;
+}
+
 void server_routes::init_routes() {
     // IMPORTANT: all lambda functions must start with create_response()
     // this is to ensure that the server_res_generator can handle sleeping case correctly
@@ -6753,6 +6776,7 @@ void server_routes::init_routes() {
                 return res;
             }
             blob.assign(decoded.begin(), decoded.end());
+            std::string().swap(decoded);
         }
 
         // Validate wire & model geometry before admitting into store (put() runs numeric validation once)
@@ -7158,28 +7182,7 @@ void server_routes::init_routes() {
         return res;
     };
 
-    auto has_disallowed_mongrelkv_fields = [](const json & raw) -> bool {
-        auto check_obj = [](const json & obj) -> bool {
-            if (!obj.is_object()) {
-                return false;
-            }
-            for (const char * key : { "mongrel_kv_page_handle", "mongrelkv_page_handle", "mongrel_kv_v2_b64", "mongrel_kv_pos_offset" }) {
-                if (obj.contains(key) && !obj.at(key).is_null()) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        if (check_obj(raw)) {
-            return true;
-        }
-        if (raw.is_object() && raw.contains("extra_params") && check_obj(raw.at("extra_params"))) {
-            return true;
-        }
-        return false;
-    };
-
-    this->post_responses_oai = [this, has_disallowed_mongrelkv_fields](const server_http_req & req) {
+    this->post_responses_oai = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
         const json raw_body = json::parse(req.body);
@@ -7485,7 +7488,7 @@ void server_routes::init_routes() {
         reader.join();
     };
 
-    this->post_anthropic_messages = [this, has_disallowed_mongrelkv_fields](const server_http_req & req) {
+    this->post_anthropic_messages = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
         const json raw_body = json::parse(req.body);
@@ -7547,6 +7550,10 @@ void server_routes::init_routes() {
     this->post_tokenize = [this](const server_http_req & req) {
         auto res = create_response();
         const json body = json::parse(req.body);
+        if (has_disallowed_mongrelkv_fields(body)) {
+            res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
         json tokens_response = json::array();
         if (body.count("content") != 0) {
             const bool add_special = json_value(body, "add_special", false);
@@ -7917,6 +7924,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
     }
 
     const json body = json::parse(req.body);
+    if (has_disallowed_mongrelkv_fields(body)) {
+        res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
 
     // for the shape of input/content, see tokenize_input_prompts()
     json prompt;
@@ -8071,6 +8082,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
     }
 
     const json body = json::parse(req.body);
+    if (has_disallowed_mongrelkv_fields(body)) {
+        res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
 
     // if true, use TEI API format, otherwise use Jina API format
     // Jina: https://jina.ai/reranker/

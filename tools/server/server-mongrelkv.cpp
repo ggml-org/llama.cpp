@@ -860,6 +860,56 @@ bool mongrelkv_rebase_rope_f32(
     return true;
 }
 
+size_t mongrelkv_parse_cache_bytes_env(const char * env, size_t default_bytes) {
+    if (!env || env[0] == '\0') {
+        return default_bytes;
+    }
+    uint64_t val = 0;
+    for (const char * p = env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return default_bytes;
+        }
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) {
+            return default_bytes;
+        }
+        val = val * 10ULL + d;
+    }
+    if (val == 0) {
+        return default_bytes;
+    }
+    if (val > static_cast<uint64_t>(MONGRELKV_MAX_CACHE_BYTES)) {
+        return MONGRELKV_MAX_CACHE_BYTES;
+    }
+    return static_cast<size_t>(val);
+}
+
+bool mongrelkv_inline_budget::try_acquire(size_t bytes, std::shared_ptr<void> & out_lease) {
+    out_lease.reset();
+    if (bytes == 0) {
+        return true;
+    }
+    if (bytes > max_bytes_) {
+        return false;
+    }
+    size_t cur = cur_bytes_->load(std::memory_order_relaxed);
+    while (true) {
+        if (cur > max_bytes_ - bytes) {
+            return false;
+        }
+        if (cur_bytes_->compare_exchange_weak(cur, cur + bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+    auto counter = cur_bytes_;
+    out_lease = std::shared_ptr<void>(
+            static_cast<void *>(nullptr),
+            [counter, bytes](void *) {
+                counter->fetch_sub(bytes, std::memory_order_release);
+            });
+    return true;
+}
+
 size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed) {
     size_t total = 0;
     for (const auto & lv : parsed.layers) {
@@ -883,6 +933,17 @@ bool mongrelkv_encode_v2(
         std::vector<uint8_t> & out_blob,
         std::string & err) {
     out_blob.clear();
+    bool ok = false;
+    struct clear_on_error_guard {
+        std::vector<uint8_t> & buf;
+        bool & ok;
+        ~clear_on_error_guard() {
+            if (!ok) {
+                buf.clear();
+            }
+        }
+    } guard { out_blob, ok };
+
     const uint16_t * exp_ids = nullptr;
     size_t exp_n_layers = 0;
     if (!scope_layers(scope_id, exp_ids, exp_n_layers)) {
@@ -894,7 +955,44 @@ bool mongrelkv_encode_v2(
         return false;
     }
 
-    out_blob.reserve(MONGRELKV_HEADER_BYTES);
+    // Pre-validate all layers and pre-sum total wire size before allocating or encoding any layer.
+    size_t total_wire_bytes = MONGRELKV_HEADER_BYTES;
+    std::vector<size_t> exp_data_lens(exp_n_layers, 0);
+    std::vector<size_t> exp_scales_lens(exp_n_layers, 0);
+    for (size_t i = 0; i < exp_n_layers; ++i) {
+        const auto & inp = layers[i];
+        if (inp.layer_id != exp_ids[i] || !inp.k_f32 || !inp.v_f32) {
+            err = "MongrelKV v2 encode layer mismatch or null pointer";
+            return false;
+        }
+        size_t exp_data_len = 0, exp_scales_len = 0;
+        if (!expected_layer_lengths(inp.quant, n_tokens, n_kv_heads, inp.head_dim, exp_data_len, exp_scales_len)) {
+            err = "MongrelKV v2 encode invalid per-head geometry for quantization format";
+            return false;
+        }
+        if (exp_data_len > std::numeric_limits<uint32_t>::max() ||
+            exp_scales_len > std::numeric_limits<uint32_t>::max()) {
+            err = "MongrelKV v2 layer exceeds 4 GiB descriptor limit";
+            return false;
+        }
+        size_t kv_data_bytes = 0, kv_scale_bytes = 0, layer_wire_bytes = 0;
+        if (mul_overflow(exp_data_len, 2u, kv_data_bytes) ||
+            mul_overflow(exp_scales_len, 2u, kv_scale_bytes) ||
+            add_overflow(MONGRELKV_V2_DESC_BYTES, kv_data_bytes, layer_wire_bytes) ||
+            add_overflow(layer_wire_bytes, kv_scale_bytes, layer_wire_bytes) ||
+            add_overflow(total_wire_bytes, layer_wire_bytes, total_wire_bytes)) {
+            err = "MongrelKV v2 encoded blob size overflow";
+            return false;
+        }
+        if (total_wire_bytes > MONGRELKV_MAX_BLOB_BYTES) {
+            err = "MongrelKV v2 encoded blob exceeds 256 MiB limit";
+            return false;
+        }
+        exp_data_lens[i]   = exp_data_len;
+        exp_scales_lens[i] = exp_scales_len;
+    }
+
+    out_blob.reserve(total_wire_bytes);
     out_blob.insert(out_blob.end(), MONGRELKV_MAGIC, MONGRELKV_MAGIC + 4);
     write_u16_le(out_blob, MONGRELKV_VERSION_V2);
     out_blob.push_back(scope_id);
@@ -909,15 +1007,6 @@ bool mongrelkv_encode_v2(
 
     for (size_t i = 0; i < exp_n_layers; ++i) {
         const auto & inp = layers[i];
-        if (inp.layer_id != exp_ids[i] || !inp.k_f32 || !inp.v_f32) {
-            err = "MongrelKV v2 encode layer mismatch or null pointer";
-            return false;
-        }
-        size_t exp_data_len = 0, exp_scales_len = 0;
-        if (!expected_layer_lengths(inp.quant, n_tokens, n_kv_heads, inp.head_dim, exp_data_len, exp_scales_len)) {
-            err = "MongrelKV v2 encode invalid per-head geometry for quantization format";
-            return false;
-        }
         size_t th = 0, elems = 0;
         if (mul_overflow(n_tokens, n_kv_heads, th) || mul_overflow(th, inp.head_dim, elems)) {
             err = "MongrelKV v2 encode element overflow";
@@ -927,16 +1016,9 @@ bool mongrelkv_encode_v2(
             !encode_tensor_from_f32(inp.v_f32, elems, inp.quant, v_data, v_scales, err)) {
             return false;
         }
-        if (k_data.size() != exp_data_len || v_data.size() != exp_data_len ||
-            k_scales.size() != exp_scales_len || v_scales.size() != exp_scales_len) {
+        if (k_data.size() != exp_data_lens[i] || v_data.size() != exp_data_lens[i] ||
+            k_scales.size() != exp_scales_lens[i] || v_scales.size() != exp_scales_lens[i]) {
             err = "MongrelKV v2 encoded byte lengths mismatch canonical wire geometry";
-            return false;
-        }
-        if (k_data.size() > std::numeric_limits<uint32_t>::max() ||
-            v_data.size() > std::numeric_limits<uint32_t>::max() ||
-            k_scales.size() > std::numeric_limits<uint32_t>::max() ||
-            v_scales.size() > std::numeric_limits<uint32_t>::max()) {
-            err = "MongrelKV v2 layer exceeds 4 GiB descriptor limit";
             return false;
         }
 
@@ -962,6 +1044,7 @@ bool mongrelkv_encode_v2(
         }
     }
 
+    ok = true;
     return true;
 }
 
@@ -1122,13 +1205,19 @@ bool mongrelkv_inject_into_context(
             int32_t  n_offs     = 0;
             int32_t  rope_type  = 0;
             float    ext_factor = 0.0f;
+            bool     has_k_norm_after_rope = false;
             uint32_t n_factors  = 0;
             rope_factors.assign(lv.head_dim / 2u, 1.0f);
             if (!llama_context_get_rope_params_layer(
                     ctx, il,
                     &freq_base, &freq_scale, &n_rot, &n_offs, &rope_type, &ext_factor,
+                    &has_k_norm_after_rope,
                     rope_factors.data(), static_cast<uint32_t>(rope_factors.size()), &n_factors)) {
                 err = "failed to query effective runtime RoPE parameters for layer " + std::to_string(il);
+                return false;
+            }
+            if (has_k_norm_after_rope) {
+                err = "non-zero mongrel_kv_pos_offset is unsupported when post-RoPE K-norm is active on layer " + std::to_string(il);
                 return false;
             }
             if (n_offs != 0) {
@@ -1139,25 +1228,30 @@ bool mongrelkv_inject_into_context(
                 err = "non-zero mongrel_kv_pos_offset is unsupported when YaRN ext_factor is active";
                 return false;
             }
-            if (rope_type != LLAMA_ROPE_TYPE_NEOX && rope_type != LLAMA_ROPE_TYPE_NORM) {
-                err = "non-zero mongrel_kv_pos_offset is unsupported for this RoPE layout type";
-                return false;
-            }
-            if (n_rot == 0 || n_rot > lv.head_dim || (n_rot % 2u) != 0) {
-                err = "invalid effective n_rot for RoPE rebase on layer " + std::to_string(il);
-                return false;
-            }
-            if (!mongrelkv_rebase_rope_f32(
-                    k_bufs[i].data(), n_vecs, lv.head_dim,
-                    n_rot,
-                    static_cast<double>(freq_base),
-                    n_factors > 0 ? rope_factors.data() : nullptr,
-                    n_factors,
-                    static_cast<int64_t>(pos_offset),
-                    err,
-                    rope_type,
-                    static_cast<double>(freq_scale))) {
-                return false;
+            // Valid pure-NoPE layers (n_rot == 0, LLAMA_ROPE_TYPE_NONE) are position-invariant: zero-op pass-through!
+            if (n_rot == 0 && rope_type == LLAMA_ROPE_TYPE_NONE) {
+                // No rotation required for pure-NoPE layer.
+            } else {
+                if (rope_type != LLAMA_ROPE_TYPE_NEOX && rope_type != LLAMA_ROPE_TYPE_NORM) {
+                    err = "non-zero mongrel_kv_pos_offset is unsupported for this RoPE layout type";
+                    return false;
+                }
+                if (n_rot == 0 || n_rot > lv.head_dim || (n_rot % 2u) != 0) {
+                    err = "invalid effective n_rot for RoPE rebase on layer " + std::to_string(il);
+                    return false;
+                }
+                if (!mongrelkv_rebase_rope_f32(
+                        k_bufs[i].data(), n_vecs, lv.head_dim,
+                        n_rot,
+                        static_cast<double>(freq_base),
+                        n_factors > 0 ? rope_factors.data() : nullptr,
+                        n_factors,
+                        static_cast<int64_t>(pos_offset),
+                        err,
+                        rope_type,
+                        static_cast<double>(freq_scale))) {
+                    return false;
+                }
             }
         }
         const auto t_dq1 = std::chrono::steady_clock::now();
@@ -1173,7 +1267,10 @@ bool mongrelkv_inject_into_context(
     const auto t_inj0 = std::chrono::steady_clock::now();
     // Flush any deferred KV updates (e.g. concurrent slot --ctx-shift / --cache-reuse / seq_cp)
     // before synchronizing and performing direct sparse KV writes.
-    llama_context_memory_update(ctx, false);
+    if (llama_context_memory_update(ctx, false) < 0) {
+        err = "failed to flush pending memory updates before sparse KV injection";
+        return false;
+    }
     llama_synchronize(ctx);
     const int32_t inj_rc = llama_memory_seq_inject_sparse_kv(
             mem, seq_id, pos_offset, parsed.n_tokens,
@@ -1214,14 +1311,52 @@ int mongrelkv_page_store::put(
         err = "invalid tenant_id";
         return 400;
     }
+    if (!requested_handle.empty() && !mongrelkv_validate_handle(requested_handle)) {
+        err = "invalid page_handle";
+        return 400;
+    }
     if (blob.empty() || blob.size() > MONGRELKV_MAX_BLOB_BYTES) {
         err = "MongrelKV blob empty or exceeds 256 MiB limit";
         return 400;
     }
 
     mongrelkv_parsed parsed;
-    if (!mongrelkv_parse(blob.data(), blob.size(), parsed, err) ||
-        !mongrelkv_validate_numeric(parsed, err)) {
+    if (!mongrelkv_parse(blob.data(), blob.size(), parsed, err)) {
+        return 400;
+    }
+    if (mongrelkv_decoded_bytes(parsed) > MONGRELKV_MAX_DECODED_BYTES) {
+        err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+        return 400;
+    }
+
+    // Fast-reject 507 on a full store BEFORE expensive full-blob numeric scan + SHA-256
+    // whenever the request cannot match an existing entry (preserving idempotent 200 & 409).
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool store_full =
+                entries_.size() >= max_entries_ ||
+                blob.size() > max_bytes_ ||
+                cur_bytes_ > max_bytes_ - blob.size();
+        if (store_full) {
+            bool could_match_existing = false;
+            if (!requested_handle.empty()) {
+                could_match_existing = entries_.find(std::make_pair(tenant_id, requested_handle)) != entries_.end();
+            } else {
+                for (const auto & kv : entries_) {
+                    if (kv.first.first == tenant_id && kv.second->blob.size() == blob.size()) {
+                        could_match_existing = true;
+                        break;
+                    }
+                }
+            }
+            if (!could_match_existing) {
+                err = "MongrelKV page cache capacity exceeded";
+                return 507;
+            }
+        }
+    }
+
+    if (!mongrelkv_validate_numeric(parsed, err)) {
         return 400;
     }
 
@@ -1229,9 +1364,6 @@ int mongrelkv_page_store::put(
     std::string handle = requested_handle;
     if (handle.empty()) {
         handle = "mkkv_" + sha256.substr(0, 32);
-    } else if (!mongrelkv_validate_handle(handle)) {
-        err = "invalid page_handle";
-        return 400;
     }
 
     const auto key = std::make_pair(tenant_id, handle);
