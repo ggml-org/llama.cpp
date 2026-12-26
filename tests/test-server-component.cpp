@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -705,8 +706,23 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_prefill(testing & t) {
+    const int32_t n_batch = 2048;
+    const int32_t n_prefill = 128;
+
+    t.assert_equal("disabled limit", n_batch, server_slot_sched::get_prompt_batch_limit(n_batch, 4, 0));
+    t.assert_equal("prompt only", n_batch, server_slot_sched::get_prompt_batch_limit(n_batch, 0, n_prefill));
+    t.assert_equal("mixed batch", 132, server_slot_sched::get_prompt_batch_limit(n_batch, 4, n_prefill));
+    t.assert_equal("single prompt token", 5, server_slot_sched::get_prompt_batch_limit(n_batch, 4, 1));
+    t.assert_equal("remaining capacity", n_batch, server_slot_sched::get_prompt_batch_limit(n_batch, 2000, n_prefill));
+    t.assert_equal("full batch", n_batch, server_slot_sched::get_prompt_batch_limit(n_batch, n_batch, n_prefill));
+    t.assert_equal("decode exceeds logical batch", n_batch, server_slot_sched::get_prompt_batch_limit(n_batch, 4096, n_prefill));
+    t.assert_equal("large limit", n_batch, server_slot_sched::get_prompt_batch_limit(n_batch, 4, INT32_MAX));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("prefill", test_server_slot_sched_prefill);
 }
 
 //

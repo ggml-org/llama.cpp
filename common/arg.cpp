@@ -2659,6 +2659,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
     add_opt(common_arg(
+        {"--prefill-batch-size"}, "N",
+        string_format("maximum prompt tokens added to a batch containing decode tokens (default: %d, 0 = no limit). "
+                      "Lower values may reduce inter-token latency at the cost of prompt throughput", params.n_batch_prefill),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("prefill-batch-size must be non-negative");
+            }
+            params.n_batch_prefill = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BATCH"));
+    add_opt(common_arg(
         {"-mm", "--mmproj"}, "FILE",
         "path to a multimodal projector file. see tools/mtmd/README.md\n"
         "note: if -hf is used, this argument can be omitted",
