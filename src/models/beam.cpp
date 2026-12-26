@@ -136,6 +136,8 @@ llama_model_beam::graph::graph(const llm_graph_params & params) : llm_graph_cont
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
+
         const auto & layer = model.layers[il];
 
         const bool is_swa = hparams.is_swa(il);
