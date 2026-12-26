@@ -146,3 +146,5 @@ class VoxtralRealtimeModel(LlamaModel):
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self.gguf_writer.add_realtime_delay_tokens(self.hparams["default_num_delay_tokens"])
+        if sliding_window := self.hparams.get("sliding_window"):
+            self.gguf_writer.add_sliding_window(sliding_window)

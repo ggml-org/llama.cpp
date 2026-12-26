@@ -3484,6 +3484,7 @@ struct llama_model_mistral3 : public llama_model_base {
 
     class input_t_cond; // voxtral realtime: time conditioning of the ada rms norm
 
+    template <bool iswa>
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
     };
