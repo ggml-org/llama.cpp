@@ -11293,10 +11293,12 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
-#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+#if defined(GGML_SIMD) && !defined(__riscv_v)
 #define GGML_GDN_USE_SIMD 1
 static inline float ggml_gdn_hsum_f32(GGML_F32_VEC v) {
-#if defined(__AVX512F__)
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_FMA)
+    return svaddv_f32(svptrue_b32(), v);
+#elif defined(__AVX512F__)
     return _mm512_reduce_add_ps(v);
 #elif defined(__AVX__)
     __m128 lo = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
@@ -11322,6 +11324,11 @@ static void ggml_gdn_run_chunk(
         const float * g_vals, const float * g_exp_buf, const float * beta_vals, float scale,
         float * attn_chunk, int64_t attn_stride, float * keep_dst,
         int64_t snap_slot0, int64_t K, float * snap_base, int64_t snap_stride) {
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_FEATURE_FMA)
+    const int64_t epr = static_cast<int64_t>(svcntw());
+#else
+    constexpr int64_t epr = GGML_F32_EPR;
+#endif
     for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
         float * row_out = s_out + j0 * S_v;
         float * d0 = row_out, * d1 = row_out + S_v, * d2 = row_out + 2 * S_v, * d3 = row_out + 3 * S_v;
@@ -11335,16 +11342,16 @@ static void ggml_gdn_run_chunk(
             float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
             int64_t i = 0;
             GGML_F32_VEC a0 = GGML_F32_VEC_SET1(0.0f), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
-            for (; i + 2 * GGML_F32_EPR <= S_v; i += 2 * GGML_F32_EPR) {
-                GGML_F32_VEC vk0 = GGML_F32_VEC_LOAD(k_d + i), vk1 = GGML_F32_VEC_LOAD(k_d + i + GGML_F32_EPR);
+            for (; i + 2 * epr <= S_v; i += 2 * epr) {
+                GGML_F32_VEC vk0 = GGML_F32_VEC_LOAD(k_d + i), vk1 = GGML_F32_VEC_LOAD(k_d + i + epr);
                 if constexpr (KDA) {
                     vk0 = GGML_F32_VEC_MUL(vk0, GGML_F32_VEC_LOAD(g_e + i));
-                    vk1 = GGML_F32_VEC_MUL(vk1, GGML_F32_VEC_LOAD(g_e + i + GGML_F32_EPR));
+                    vk1 = GGML_F32_VEC_MUL(vk1, GGML_F32_VEC_LOAD(g_e + i + epr));
                 }
-                a0 = GGML_F32_VEC_FMA(a0, GGML_F32_VEC_LOAD(s0 + i), vk0); b0 = GGML_F32_VEC_FMA(b0, GGML_F32_VEC_LOAD(s0 + i + GGML_F32_EPR), vk1);
-                a1 = GGML_F32_VEC_FMA(a1, GGML_F32_VEC_LOAD(s1 + i), vk0); b1 = GGML_F32_VEC_FMA(b1, GGML_F32_VEC_LOAD(s1 + i + GGML_F32_EPR), vk1);
-                a2 = GGML_F32_VEC_FMA(a2, GGML_F32_VEC_LOAD(s2 + i), vk0); b2 = GGML_F32_VEC_FMA(b2, GGML_F32_VEC_LOAD(s2 + i + GGML_F32_EPR), vk1);
-                a3 = GGML_F32_VEC_FMA(a3, GGML_F32_VEC_LOAD(s3 + i), vk0); b3 = GGML_F32_VEC_FMA(b3, GGML_F32_VEC_LOAD(s3 + i + GGML_F32_EPR), vk1);
+                a0 = GGML_F32_VEC_FMA(a0, GGML_F32_VEC_LOAD(s0 + i), vk0); b0 = GGML_F32_VEC_FMA(b0, GGML_F32_VEC_LOAD(s0 + i + epr), vk1);
+                a1 = GGML_F32_VEC_FMA(a1, GGML_F32_VEC_LOAD(s1 + i), vk0); b1 = GGML_F32_VEC_FMA(b1, GGML_F32_VEC_LOAD(s1 + i + epr), vk1);
+                a2 = GGML_F32_VEC_FMA(a2, GGML_F32_VEC_LOAD(s2 + i), vk0); b2 = GGML_F32_VEC_FMA(b2, GGML_F32_VEC_LOAD(s2 + i + epr), vk1);
+                a3 = GGML_F32_VEC_FMA(a3, GGML_F32_VEC_LOAD(s3 + i), vk0); b3 = GGML_F32_VEC_FMA(b3, GGML_F32_VEC_LOAD(s3 + i + epr), vk1);
             }
             kv0 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a0, b0)); kv1 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a1, b1));
             kv2 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a2, b2)); kv3 = ggml_gdn_hsum_f32(GGML_F32_VEC_ADD(a3, b3));
@@ -11361,7 +11368,7 @@ static void ggml_gdn_run_chunk(
             const GGML_F32_VEC vd0 = GGML_F32_VEC_SET1(del0), vd1 = GGML_F32_VEC_SET1(del1), vd2 = GGML_F32_VEC_SET1(del2), vd3 = GGML_F32_VEC_SET1(del3);
             const GGML_F32_VEC vg_scal = GGML_F32_VEC_SET1(g_val);
             GGML_F32_VEC sq0 = GGML_F32_VEC_SET1(0.0f), sq1 = sq0, sq2 = sq0, sq3 = sq0;
-            for (; i + GGML_F32_EPR <= S_v; i += GGML_F32_EPR) {
+            for (; i + epr <= S_v; i += epr) {
                 const GGML_F32_VEC vk = GGML_F32_VEC_LOAD(k_d + i);
                 GGML_F32_VEC vg = vg_scal, vq, vs;
                 if constexpr (KDA) { vg = GGML_F32_VEC_LOAD(g_e + i); }
