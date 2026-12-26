@@ -80,6 +80,29 @@ struct test_soft_max : public test_case {
     }
 };
 
+// each row keeps only the first column of one block, so the result is wrong if the max of that block is lost
+struct test_soft_max_sparse_mask : public test_soft_max {
+    const int64_t block_size;
+
+    std::string vars() override {
+        return test_soft_max::vars() + "," + VAR_TO_STR(block_size);
+    }
+
+    test_soft_max_sparse_mask(int64_t n_blocks, int64_t block_size, bool sinks)
+        : test_soft_max(GGML_TYPE_F32, {n_blocks*block_size, n_blocks, 1, 1}, true, sinks), block_size(block_size) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_soft_max::initialize_tensors(ctx);
+
+        ggml_tensor * mask = ggml_get_tensor(ctx, "mask");
+        std::vector<float> data(ggml_nelements(mask), -INFINITY);
+        for (int64_t row = 0; row < ne[1]; row++) {
+            data[row*(ne[0] + block_size)] = 0.0f;
+        }
+        ggml_backend_tensor_set(mask, data.data(), 0, ggml_nbytes(mask));
+    }
+};
+
 // GGML_OP_SOFT_MAX_BACK
 struct test_soft_max_back : public test_case {
     const ggml_type type;
@@ -1394,6 +1417,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,      1, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4,   1023, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {643251, 3, 1, 1}, false,  false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+    test_cases.emplace_back(new test_soft_max_sparse_mask(40, 512, false));
+    test_cases.emplace_back(new test_soft_max_sparse_mask(40, 512, true));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
 
 
