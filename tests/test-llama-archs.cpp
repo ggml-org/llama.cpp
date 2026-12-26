@@ -191,6 +191,7 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
+    LOG("  --longrope-kv-shift      Check LongRoPE cache shifts (CPU only)\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -2198,6 +2199,86 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+static int test_longrope_kv_shift(size_t seed, float stdev) {
+    const llm_arch arch = LLM_ARCH_PHI3;
+    const std::vector<llama_token> tokens = get_tokens(28, 128, seed);
+    const std::vector<llama_token> prefix(tokens.begin(), tokens.begin() + 20);
+    const std::vector<llama_token> probe(tokens.begin() + 20, tokens.end());
+
+    const std::vector<std::vector<kv_shift_move>> shift = {
+        { { 64, 84, -64 } },
+    };
+    const std::vector<std::vector<kv_shift_move>> shift_twice = {
+        { { 64, 84, -32 } },
+        { { 32, 52, -32 } },
+    };
+    // Return only the suffix to its original positions. The prefix has zero delta in every update.
+    const std::vector<std::vector<kv_shift_move>> shift_suffix_roundtrip = {
+        { { 10, 20, 16 } },
+        { { 26, 36, 16 } },
+        { { 42, 52, -16 } },
+        { { 26, 36, -16 } },
+    };
+
+    bool ok = true;
+    for (bool explicit_type : {false, true}) {
+        for (bool long_factors : {false, true}) {
+            gguf_context_ptr meta = get_gguf_ctx(arch, false);
+            if (explicit_type) {
+                gguf_set_val_str(meta.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_SCALING_TYPE).c_str(), "longrope");
+            }
+            gguf_set_val_f32(meta.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_SCALING_ATTN_FACTOR).c_str(), 1.190238f);
+            gguf_set_val_u32(meta.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_SCALING_ORIG_CTX_LEN).c_str(), long_factors ? 32 : 256);
+            llama_model_ptr model = get_model(meta.get(), nullptr, seed, stdev, {});
+            for (ggml_type type_k : {GGML_TYPE_F32, GGML_TYPE_Q8_0}) {
+                kq_capture cap;
+                llama_context_params params = llama_context_default_params();
+                params.n_ctx           = 256;
+                params.n_threads       = 4;
+                params.n_threads_batch = 4;
+                params.n_seq_max       = 2;
+                params.kv_unified      = true;
+                params.type_k          = type_k;
+                params.type_v          = GGML_TYPE_F32;
+                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                params.offload_kqv     = false;
+                params.cb_eval           = kq_capture_cb;
+                params.cb_eval_user_data = &cap;
+
+                llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+                if (!ctx || !llama_memory_can_shift(llama_get_memory(ctx.get()))) {
+                    throw std::runtime_error("LongRoPE fixture cannot shift its KV cache");
+                }
+
+                const auto logits_ref = get_logits_kv_shift(model.get(), ctx.get(), cap, prefix, probe, 0, {}, 20);
+                const auto kq_ref = cap.data;
+                if (kq_ref.empty()) {
+                    throw std::runtime_error("LongRoPE fixture captured no attention scores");
+                }
+
+                // Q8_0 keys are requantized during each shift.
+                const double thold = type_k == GGML_TYPE_F32 ? 1e-6 : 1e-3;
+                const auto check = [&](llama_pos pos, const std::vector<std::vector<kv_shift_move>> & moves) {
+                    const auto logits = get_logits_kv_shift(model.get(), ctx.get(), cap, prefix, probe, pos, moves, 20);
+                    const auto diff = compare_kq(kq_ref, cap.data, thold);
+                    const double logits_error = nmse(logits_ref, logits);
+                    return std::isfinite(logits_error) ? std::max(diff.worst, logits_error) : INFINITY;
+                };
+
+                const double once = check(64, shift);
+                const double twice = check(64, shift_twice);
+                const double roundtrip = check(0, shift_suffix_roundtrip);
+                const bool pass = once <= thold && twice <= thold && roundtrip <= thold;
+                LOG("LongRoPE %-8s %-5s %-4s  once %.2e  twice %.2e  suffix roundtrip %.2e  %s\n",
+                    explicit_type ? "explicit" : "legacy", long_factors ? "long" : "short", ggml_type_name(type_k),
+                    once, twice, roundtrip, pass ? "PASS" : "FAIL");
+                ok &= pass;
+            }
+        }
+    }
+    return ok ? 0 : 1;
+}
+
 // LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
 // scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
 static int test_llama4_rope_pattern(const size_t seed, const float stdev, const int verbosity) {
@@ -2313,6 +2394,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool longrope_kv_shift = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2390,6 +2472,8 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--longrope-kv-shift") == 0) {
+            longrope_kv_shift = true;
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
         } else {
@@ -2409,6 +2493,10 @@ int main(int argc, char ** argv) {
     try {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
+        }
+        if (longrope_kv_shift) {
+            common_log_set_verbosity_thold(verbosity);
+            return test_longrope_kv_shift(seed, stdev);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
