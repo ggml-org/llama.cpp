@@ -2413,6 +2413,13 @@ struct llama_moe_cache::impl {
         }
         const binding & b = *pb;
         const group & g = groups[layers[b.il].ig];
+        static const bool skip_prefill_copy = []() {
+            const char * env = std::getenv("LLAMA_MOE_CACHE_SKIP_PREFILL_COPY");
+            return env != nullptr && std::atoi(env) != 0;
+        }();
+        if (skip_prefill_copy) {
+            return 0;
+        }
         // the large ubatches overwrite the borrowed banks
         if (is_borrowed(layers[b.il].ig)) {
             return 0;
