@@ -28,6 +28,15 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
     return ((const int *) x)[i32]; // assume at least 4 byte alignment
 }
 
+static __device__ __forceinline__ int get_int_from_table_u8_ph(const int & q, const int8_t * table, const int & ph) {
+    return  ((table[(q >>  0) & 0xFF] + ph) & 0xFF)        | (((table[(q >>  8) & 0xFF] + ph) & 0xFF) <<  8) |
+           (((table[(q >> 16) & 0xFF] + ph) & 0xFF) << 16) | (((table[(q >> 24) & 0xFF] + ph) & 0xFF) << 24);
+}
+
+static __device__ __forceinline__ int get_int_from_table_u8(const int & q, const int8_t * table) {
+    return get_int_from_table_u8_ph(q, table, 0);
+}
+
 // q4 contains 8 indices with 4 bit each.
 // This function selects those bytes from table that are at those indices and returns them as int2.
 // The first int contains the bytes with even indices in q4, the second int contains the bytes with odd indices in q4.
