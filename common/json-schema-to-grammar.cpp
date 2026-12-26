@@ -663,7 +663,7 @@ private:
         not_strings({"a"})
             -> ["] ( [a] char+ | [^"a] char* )? ["]
         not_strings({"and", "also"})
-            -> ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*) | [^"s] char*) | [n] ([d] char+ | [^"d] char*) | [^"ln] char*) | [^"a] char* )? ["]
+            -> ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*)? | [^"s] char*)? | [n] ([d] char+ | [^"d] char*)? | [^"ln] char*)? | [^"a] char* )? ["]
     */
     std::string _not_strings(const std::vector<std::string> & strings) {
         common_trie trie(strings);
@@ -692,6 +692,9 @@ private:
                     out << " (";
                     visit(child, depth + 1);
                     out << ")";
+                    if (trie.nodes[child].pattern < 0) {
+                        out << "?";
+                    }
                 } else {
                     out << " " << char_rule << "+";
                 }

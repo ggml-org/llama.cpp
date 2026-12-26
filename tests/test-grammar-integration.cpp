@@ -1545,6 +1545,87 @@ static void test_json_schema() {
         }
     );
 
+    test_schema(
+        "additionalProperties key is a proper prefix of a declared property",
+        // Schema
+        R"""({
+            "type": "object",
+            "properties": {
+                "tags": { "type": "string" }
+            },
+            "additionalProperties": { "type": "integer" }
+        })""",
+        // Passing strings
+        {
+            R"""({"t":1})""",
+            R"""({"ta":1})""",
+            R"""({"tag":1})""",
+            R"""({"x":1})""",
+            R"""({"tagx":1})""",
+            R"""({"":1})""",
+            R"""({"tags":"ok","tag":1,"t":2})""",
+        },
+        // Failing strings
+        {
+            R"""({"tags":1})""",
+        }
+    );
+
+    test_schema(
+        "additionalProperties key with shared prefixes of declared properties",
+        // Schema
+        R"""({
+            "type": "object",
+            "properties": {
+                "ab": { "type": "string" },
+                "ac": { "type": "string" }
+            },
+            "additionalProperties": { "type": "integer" }
+        })""",
+        // Passing strings
+        {
+            R"""({"a":1})""",
+            R"""({"ax":1})""",
+            R"""({"abx":1})""",
+            R"""({"acx":1})""",
+            R"""({"x":1})""",
+            R"""({"":1})""",
+            R"""({"ab":"ok","a":1})""",
+        },
+        // Failing strings
+        {
+            R"""({"ab":1})""",
+            R"""({"ac":1})""",
+        }
+    );
+
+    test_schema(
+        "additionalProperties key between nested declared properties",
+        // Schema
+        R"""({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" },
+                "abc": { "type": "string" }
+            },
+            "additionalProperties": { "type": "integer" }
+        })""",
+        // Passing strings
+        {
+            R"""({"ab":1})""",
+            R"""({"ax":1})""",
+            R"""({"abx":1})""",
+            R"""({"abcx":1})""",
+            R"""({"":1})""",
+            R"""({"a":"ok","ab":1})""",
+        },
+        // Failing strings
+        {
+            R"""({"a":1})""",
+            R"""({"abc":1})""",
+        }
+    );
+
     // Additional properties: false
     test_schema(
         "required + optional props each in original order",
