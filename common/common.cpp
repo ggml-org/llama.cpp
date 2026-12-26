@@ -1790,10 +1790,42 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+static void common_warn_spec_mtp_cpu_bus(const common_params & params) {
+    if (!params.speculative.has_dft()) {
+        return;
+    }
+    const auto & types = params.speculative.types;
+    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == types.end()) {
+        return;
+    }
+    const int32_t ngl_dft = params.speculative.draft.n_gpu_layers;
+    if (ngl_dft != -1 && ngl_dft != 0) {
+        // explicit GPU placement (-2 / N) is an intentional opt-in
+        return;
+    }
+    int n_moe_layers = 0;
+    bool all_layers = false;
+    for (const auto & o : params.tensor_buft_overrides) {
+        if (o.pattern && o.buft == ggml_backend_cpu_buffer_type()
+                && strstr(o.pattern, "ffn_") && strstr(o.pattern, "exps")) {
+            all_layers = all_layers || strcmp(o.pattern, LLM_FFN_EXPS_REGEX) == 0;
+            n_moe_layers++;
+        }
+    }
+    if (n_moe_layers == 0) {
+        return;
+    }
+    LOG_WRN("%s: MTP drafter placement is %s while MoE experts %s are pinned to the CPU. On low-core / low-bandwidth hosts the drafter then competes for the same memory bus as the pinned experts: measured decode throughput dropped by 20-50%% (see ggml-org/llama.cpp#34485). Consider --spec-draft-ngl to keep the drafter in VRAM, --spec-draft-device to pin it to a device with free VRAM, a quantized drafter (Q4_K_M), and --spec-draft-p-min 0.5\n",
+        __func__,
+        ngl_dft == 0 ? "pinned to the CPU" : "left to automatic placement",
+        all_layers ? "in all layers" : string_format("of %d layer(s)", n_moe_layers).c_str());
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     common_moe_cache_fit(params);
 
+    common_warn_spec_mtp_cpu_bus(params);
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
