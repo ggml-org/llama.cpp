@@ -1641,6 +1641,24 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
 
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q4_1_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q4_1_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q4_1_moe_dp4a_bin_env || atoi(q4_1_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_bin,
+                                    { extra0_q4_1->q_img, extra0_q4_1->d, extra0_q4_1->m }, true,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
                         static const char * q4_1_moe_malu_env = getenv("GGML_OPENCL_Q4_1_MOE_DP4A");
@@ -1948,6 +1966,24 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
 
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_0_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_0_moe_dp4a_bin_env || atoi(q5_0_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_q8_1_dp4a_bin,
+                                    { extra0_q5_0->qs_img, extra0_q5_0->qh, extra0_q5_0->d }, false,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // Generic dp4a MoE GEMM
                     {
                         static const char * q5mdp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
@@ -2239,6 +2275,24 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     region.size = ne10 * ne11 * ne12 * sizeof(float);
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
+
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_1_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q5_1_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_1_moe_dp4a_bin_env || atoi(q5_1_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_q8_1_dp4a_bin,
+                                    { extra0_q5_1->qs_img, extra0_q5_1->qh, extra0_q5_1->d, extra0_q5_1->m }, true,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
 
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
@@ -3196,6 +3250,24 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     region.size = ne10 * ne11 * ne12 * sizeof(float);
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
+
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_k_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_k_moe_dp4a_bin_env || atoi(q5_k_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_q8_1_dp4a_bin,
+                                    { extra0_q5_K->q_img, extra0_q5_K->qh, extra0_q5_K->s, extra0_q5_K->d, extra0_q5_K->dm }, true,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
 
                     // Generic dp4a MoE GEMM
                     {

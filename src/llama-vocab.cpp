@@ -456,8 +456,8 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
                 plus(space) + eol(),
                 // [<cjk and other scripts>]+
                 plus(ranges("一-龥ࠀ-一가-퟿")),
-                // \p{N}+
-                num_run,
+                // \p{N}
+                num1,
             };
             break;
         case LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM:
@@ -492,8 +492,8 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
         case LLAMA_VOCAB_PRE_TYPE_YOUTU:
             res.regexes = {
                 llama_vocab_regex(
-                    // [<hangul>]+
-                    plus(ranges("가-힣ㄱ-ㆎ"))
+                    // \p{Hangul}+
+                    plus(ranges("ᄀ-ᇿ\u302E-\u302Fㄱ-ㆎ㈀-㈞㉠-㉾ꥠ-ꥼ가-힣ힰ-ퟆퟋ-ퟻﾠ-ﾾￂ-ￇￊ-ￏￒ-ￗￚ-ￜ"))
                         // [<punctuation>]+
                         | plus(ranges("！…“”‘’—：；，、-〿︰-﹏"))
                         // [<bopomofo>]+
@@ -693,7 +693,7 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
         case LLAMA_VOCAB_PRE_TYPE_TINY_AYA:
             res.regexes = {
                 // \d{1,3}(?=(?:\d{3})*\b)
-                llama_vocab_regex(rep(digit, 1, 3) + ahead(star(rep(digit, 3, 3)) + word_b()), unicode_split_afmoe),
+                rep(digit, 1, 3) + ahead(star(rep(digit, 3, 3)) + word_b()),
                 // <o200k words>
                 o200k_words
                     // \p{N}{1,3}
@@ -785,16 +785,28 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
             break;
         case LLAMA_VOCAB_PRE_TYPE_AFMOE:
             res.regexes = {
-                // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
-                llama_vocab_regex(num3_right, unicode_split_afmoe),
-                // [<cjk and other asian scripts>]+
-                plus(ranges("一-鿿㐀-䶿豈-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟เ-๿຀-໿ក-៿က-႟ꩠ-ꩿꧠ-꧿가-힯ᄀ-ᇿ")),
+                num_run,
+                // \p{Nd}{1,3}(?=(?:\p{Nd}{3})*(?!\p{Nd}))
+                rep(digit, 1, 3) + ahead(star(rep(digit, 3, 3)) + not_ahead(digit)),
+                // [<cjk>]+
+                plus(ranges("一-鿿㐀-䶿\uF900-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟"))
+                    // [<thai>]+
+                    | plus(ranges("\u0E00-๿"))
+                    // [<lao>]+
+                    | plus(ranges("຀-໿"))
+                    // [<khmer>]+
+                    | plus(ranges("ក-៿"))
+                    // [<myanmar>]+
+                    | plus(ranges("က-႟ꩠ-ꩿꧠ-꧿"))
+                    // [<hangul>]+
+                    | plus(ranges("가-힯ᄀ-ᇿ")),
                 deepseek3,
             };
             break;
         case LLAMA_VOCAB_PRE_TYPE_LAGUNA:
             res.regexes = {
-                newlines,
+                // (?:\r?\n)+(?!\r?\n) with MergedWithNext, a lone \r stays in the text
+                plus(opt('\r') + '\n') + star(~crlf | (lit("\r") + not_ahead(lit("\n")))),
                 qwen2,
             };
             break;
