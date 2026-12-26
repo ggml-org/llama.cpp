@@ -519,7 +519,9 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("gemm_noshuffle_q4_k_f32_coopmat.cl");
 #endif
-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts, false);
+        // q4_K is faster built as a ray-tracing kernel, like the MoE GEMMs
+        const std::string opts_q4k = opts + " -qcom-ray-tracing-kernel";
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_q4k, false);
         if (prog) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat = clCreateKernel(prog, "kernel_gemm_noshuffle_q4_k_f32_coopmat", &err), err));
             CL_CHECK(clReleaseProgram(prog));
@@ -527,10 +529,23 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
         }
         // the same kernel reading the 16-bit transposed quants of the plain Q4_K layout, so that loading
         // coopmat does not move Q4_K weights to the binary layout (decode keeps its GEMV and fused GLU kernels)
-        cl_program prog16 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts + " -DQ4K_Q16", false);
+        cl_program prog16 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_q4k + " -DQ4K_Q16", false);
         if (prog16) {
             CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16 = clCreateKernel(prog16, "kernel_gemm_noshuffle_q4_k_f32_coopmat_q16", &err), err));
             CL_CHECK(clReleaseProgram(prog16));
+            GGML_LOG_CONT(".");
+        }
+        // both layouts again with 128 of K per iteration, for short batches of narrow matrices
+        cl_program prog_k128 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_q4k + " -DQ4K_K128", false);
+        if (prog_k128) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_k128 = clCreateKernel(prog_k128, "kernel_gemm_noshuffle_q4_k_f32_coopmat_k128", &err), err));
+            CL_CHECK(clReleaseProgram(prog_k128));
+            GGML_LOG_CONT(".");
+        }
+        cl_program prog16_k128 = build_program_from_source(backend_ctx, kernel_src.c_str(), opts_q4k + " -DQ4K_Q16 -DQ4K_K128", false);
+        if (prog16_k128) {
+            CL_CHECK((backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128 = clCreateKernel(prog16_k128, "kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128", &err), err));
+            CL_CHECK(clReleaseProgram(prog16_k128));
             GGML_LOG_CONT(".");
         }
     }
@@ -8422,7 +8437,14 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
     const bool use_bin = use_q4_k_bin_kernels(backend_ctx, src0);
 
-    if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat,
+    // a single output tile (N <= 64) of a narrow matrix is faster with 128 of K per iteration;
+    // the 16-bit layout stops gaining at fewer rows
+    const bool coopmat_k128 = N <= 64 && M <= (use_bin ? 3072 : 2304);
+
+    if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_k128 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_k128
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_k128
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat,
             { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, src1, dst, K, M, N)) {
         return;
     }
@@ -8432,7 +8454,10 @@ void ggml_cl_mul_mat_q4_K_f32_adreno(ggml_backend_t backend, const ggml_tensor *
     // instead, the same weights the bin path excludes.
     if (!use_bin && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         !use_q4k_tiled(backend_ctx, src0) && !use_flat_gemv_for_large_m_q4_K(backend_ctx, src0) &&
-        ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16,
+        ggml_cl_mul_mat_coopmat(backend_ctx,
+            coopmat_k128 && backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128
+                ? backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16_k128
+                : backend_ctx->mul_mat.kernel_gemm_noshuffle_q4_k_f32_coopmat_q16,
             { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, src1, dst, K, M, N)) {
         return;
     }
