@@ -2,14 +2,16 @@
 // matters now (the conversation's model, the loaded ones, the favorites, then the rest), and rows
 // that wear the parameters and the quant, with the tags only on request.
 
+import ModelsSelectorHookHarness from './components/ModelsSelectorHookHarness.svelte';
 import ModelsSelectorListWrapper from './components/ModelsSelectorListWrapper.svelte';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
-import { ServerRole } from '#lib/enums/index.ts';
+import { ModelNameStyle, ServerRole } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { ModelOption } from '#lib/types/index.ts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
 const option = (name: string): ModelOption => ({
@@ -34,6 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	settingsStore.config = previousConfig;
 });
 
@@ -84,9 +87,45 @@ describe('model selector order', () => {
 
 		settingsStore.config = {
 			...settingsStore.config,
-			[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR]: true
+			[SETTINGS_KEYS.MODEL_NAME_STYLE]: ModelNameStyle.DETAILED
 		};
 
 		await expect.element(row).toHaveTextContent('chat');
 	});
+});
+
+it('shows the selected download first and other downloads before the remaining models', async () => {
+	await page.viewport(1280, 800);
+	const sibling = { ...CURRENT, id: 'org/Delta-8B:Q8_0', model: 'org/Delta-8B:Q8_0' };
+
+	modelsStore.models = [...modelsStore.models, sibling];
+	vi.spyOn(modelsStore.status, 'isDownloadInProgress').mockImplementation(
+		(id) => id === CURRENT.model || id === REST.model
+	);
+	vi.spyOn(modelsStore.status, 'getDownloadEntries').mockReturnValue(
+		[REST, CURRENT].map(({ model }) => ({ isPaused: false, progress: null, repoWithTag: model }))
+	);
+	const hook = render(ModelsSelectorHookHarness, { currentModel: () => CURRENT.model });
+
+	expect(hook.component.listedIds()).toEqual(
+		expect.arrayContaining([LOADED.id, FAVORITE.id, sibling.id])
+	);
+	expect(hook.component.listedIds()).toHaveLength(3);
+	expect(hook.component.shownModelId()).toBe(CURRENT.id);
+
+	const screen = render(ModelsSelectorListWrapper, {
+		currentModel: CURRENT.model,
+		favorites: [{ option: FAVORITE }],
+		groups: { available: [{ items: [{ option: option('Echo-8B') }], orgName: null }] },
+		loaded: [{ option: LOADED }]
+	});
+	const rows = () =>
+		Array.from(
+			screen.container.querySelectorAll('[role="option"], button[aria-label="Manage model"]'),
+			(row) => row.textContent?.match(/Alpha|Beta|Gamma|Delta|Echo/)?.[0]
+		).filter(Boolean);
+
+	await expect.poll(rows).toEqual(['Delta', 'Gamma', 'Alpha', 'Beta', 'Echo']);
+	expect(screen.container.textContent).not.toContain('Downloading');
+	expect(screen.getByRole('button', { name: 'Pause downloading' }).elements()).toHaveLength(2);
 });

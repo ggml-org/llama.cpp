@@ -105,6 +105,15 @@ void llama_model_falcon_h1::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_model::memory_layers llama_model_falcon_h1::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+
+    res.attn = [](uint32_t) { return true; };
+    res.recr = [](uint32_t) { return true; };
+
+    return res;
+}
+
 llama_rope_params llama_model_falcon_h1::get_rope_params(const llama_cparams & cparams, int il) const {
     auto res = llama_model::get_rope_params(cparams, il);
 

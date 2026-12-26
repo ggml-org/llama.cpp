@@ -1101,8 +1101,9 @@ static void conv2d_hmx_unpack(const struct htp_conv2d_hmx_context * hc, const ht
         return;
     }
 
-    uint32_t b        = 0;
-    uint32_t n_pushed = 0;
+    // Prologue: prime 2 dummy output slots for double-buffered ostage recycling
+    dma_queue_push(dmaq, dma_make_data(0, ostage[0]), 0, 0, 0, 0);
+    dma_queue_push(dmaq, dma_make_data(0, ostage[1]), 0, 0, 0, 0);
 
     for (uint32_t t = t0; t < t1;) {
         const uint32_t row = fastdiv(t, &kp->tiled.div_ow_tiles);
@@ -1118,12 +1119,9 @@ static void conv2d_hmx_unpack(const struct htp_conv2d_hmx_context * hc, const ht
             const uint32_t nco = MIN(32, Cout - co0);
             const HVX_Vector restore = conv2d_hmx_rt_restore(hc->scales, rt);
 
-            if (n_pushed >= 2) {
-                dma_queue_pop(dmaq);
-            }
+            float * ob = (float *) (uintptr_t) dma_queue_pop(dmaq).src;
 
             htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) t);
-            float * ob = ostage[b];
             for (uint32_t g = 0; g < G; g++) {
                 const HVX_Vector * tv = (const HVX_Vector *) (out + ((size_t) rt * nct + (t - cs + g)) * HMX_FP16_TILE_N_ELMS);
                 for (uint32_t r = 0; r < 16; r++) {
@@ -1139,19 +1137,11 @@ static void conv2d_hmx_unpack(const struct htp_conv2d_hmx_context * hc, const ht
 
             const dma_addr_t ddr = dst->data + (size_t) n * hc->g->y_nb_n + (size_t) oh * dst->nb[1] + (size_t) co0 * hc->g->y_nb_c + (size_t) ow0 * y_es;
             dma_queue_push(dmaq, dma_make_data(ddr, ob), hc->g->y_nb_c, (size_t) OS * sizeof(float), (size_t) nv * y_es, nco);
-            n_pushed++;
-            b ^= 1;
         }
         t += G;
     }
 
-    // Drain the pipeline
-    if (n_pushed >= 1) {
-        dma_queue_pop(dmaq);
-    }
-    if (n_pushed >= 2) {
-        dma_queue_pop(dmaq);
-    }
+    dma_queue_flush(dmaq);
 }
 
 static void conv2d_hmx_phase_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -2065,9 +2055,10 @@ static void conv2d_hmx_win_croutons_fold(const struct htp_conv2d_win_context * w
     for (uint32_t i = 0; i < nb; i++) {
         const uint32_t u0 = ua + 32 * i;
 
-        struct conv2d_hmx_win_fold_piece pc[4];
+        // 32 pixels span at most 32 rows, the first 4 pieces keep their predicates in registers
+        struct conv2d_hmx_win_fold_piece pc[32];
         uint32_t                     np = 0;
-        for (uint32_t vr = fastdiv(u0, &kp->window.div_sr); vr * SR < u0 + 32 && np < 4; vr++) {
+        for (uint32_t vr = fastdiv(u0, &kp->window.div_sr); vr * SR < u0 + 32; vr++) {
             const uint32_t n  = fastdiv(vr, &kp->window.div_ihs);
             const int32_t  ih = (int32_t) (vr - n * IHS) - p1;
             if (n >= N || ih < 0 || ih >= IH) {
@@ -2119,6 +2110,9 @@ static void conv2d_hmx_win_croutons_fold(const struct htp_conv2d_win_context * w
                 }
                 if (np > 3) {
                     x = Q6_V_vmux_QVV(q3, hvx_vmemu(r + f3), x);
+                }
+                for (uint32_t p = 4; p < np; p++) {
+                    x = Q6_V_vmux_QVV(conv2d_hmx_win_fold_q(&pc[p], sh, IW), hvx_vmemu(r + pc[p].off + sh), x);
                 }
                 if (!(ch & 1)) {
                     pa = x;

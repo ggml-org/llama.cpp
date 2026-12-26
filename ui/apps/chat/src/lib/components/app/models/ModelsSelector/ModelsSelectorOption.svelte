@@ -22,7 +22,7 @@
 		MODELS_SELECTOR_NAME_CLASS,
 		SETTINGS_KEYS
 	} from '#lib/constants/index.ts';
-	import { ServerModelStatus } from '#lib/enums/index.ts';
+	import { ModelNameStyle, ServerModelStatus } from '#lib/enums/index.ts';
 	import { ModelsService } from '#lib/services/models.service.ts';
 	import {
 		modelsStore,
@@ -92,7 +92,7 @@
 	);
 	// the parameters, the quant and the drafts by default; the tags and aliases on request
 	let showAllBadges = $derived(
-		settingsStore.config[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR] === true
+		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 	// the part this model plays in voice input, which its line above badges and this row's menu names
 	let voiceRole = $derived(voiceStore.roleOf(option.model));
@@ -183,8 +183,8 @@
 	<div
 		aria-selected={isSelected || isHighlighted}
 		class={[
-			// a menu item's corner, as the reasoning row under the list has: one rounding for the lot
-			'group relative flex w-full items-center gap-2 rounded-md px-2 text-left text-body-sm transition focus:outline-none',
+			// a menu item's corner, as the manage-models row under the list has: one rounding for the lot
+			'group relative flex w-full items-center gap-2 rounded-md px-2 text-left text-body-sm focus:outline-none',
 			// a file hanging under its model keeps a shorter line than a row standing on its own
 			standalone ? 'py-2' : 'py-1',
 			'cursor-pointer',

@@ -17,7 +17,12 @@ import {
 	type ServerCapabilities
 } from '@ggml-org/llama-mcp';
 import { MCPService } from '#lib/extensions/mcp/client.ts';
+import { isMcpAuthRejected } from '#lib/extensions/mcp/constants/index.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
+import {
+	dropRefusedHuggingFaceAccount,
+	refreshHuggingFaceAccount
+} from '#lib/extensions/mcp/hf-account.ts';
 import type {
 	HealthCheckParams,
 	HealthCheckState,
@@ -42,7 +47,7 @@ function createConnectionErrorLog(message: string): MCPConnectionLog {
 export interface McpHealthHost {
 	autoReconnect(serverName: string): Promise<void>;
 	buildServerConfig(
-		entry: Pick<HealthCheckParams, 'headers' | 'url' | 'useProxy'>
+		entry: Pick<HealthCheckParams, 'headers' | 'id' | 'url' | 'useProxy'>
 	): MCPServerConfig | undefined;
 	getExistingConnection(serverId: string): MCPConnection | undefined;
 	promoteHealthCheckToConnection(serverId: string, connection: MCPConnection): void;
@@ -107,6 +112,7 @@ export class MCPHealthCheckManager {
 					})),
 					transportType: existingConnection.transportType
 				});
+				void this.addOfferCounts(server.id, existingConnection);
 
 				return;
 			} catch (error) {
@@ -139,6 +145,9 @@ export class MCPHealthCheckManager {
 			phase: MCPConnectionPhase.TRANSPORT_CREATING,
 			status: HealthCheckStatus.CONNECTING
 		});
+
+		// the Hub's MCP server may take the Hugging Face account's token, renewed when due
+		await refreshHuggingFaceAccount(server);
 
 		// a config for every entry with a URL
 		const serverConfig = this.host.buildServerConfig({ ...server, url: trimmedUrl })!;
@@ -188,11 +197,22 @@ export class MCPHealthCheckManager {
 
 			if (promoteToActive && server.enabled) {
 				this.host.promoteHealthCheckToConnection(server.id, connection);
+				void this.addOfferCounts(server.id, connection);
 			} else {
+				// counted before the connection closes
+				await this.addOfferCounts(server.id, connection);
 				await MCPService.disconnect(connection);
 			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : 'Unknown error occurred';
+
+			// without the account's token the server may work, or ask for its own sign-in
+			if (
+				isMcpAuthRejected(message) &&
+				dropRefusedHuggingFaceAccount(server, serverConfig.headers)
+			) {
+				return this.run(server, promoteToActive);
+			}
 
 			if (logs.at(-1)?.phase !== MCPConnectionPhase.ERROR) {
 				logs.push(createConnectionErrorLog(message));
@@ -235,8 +255,19 @@ export class MCPHealthCheckManager {
 	}
 
 	/**
-	 * Builds capabilities info from server and client capabilities.
+	 * Adds the counts to a connected server's state once they are listed, so a long list does not
+	 * keep the server shown as connecting.
 	 */
+	private async addOfferCounts(serverId: string, connection: MCPConnection): Promise<void> {
+		const counts = await this.countOffers(connection);
+		const current = this._checks[serverId];
+
+		// a later check may have replaced the state
+		if (current?.status === HealthCheckStatus.SUCCESS) {
+			this.setState(serverId, { ...current, ...counts });
+		}
+	}
+
 	private buildCapabilitiesInfo(
 		serverCaps?: ServerCapabilities,
 		clientCaps?: ClientCapabilities
@@ -263,6 +294,31 @@ export class MCPHealthCheckManager {
 				tasks: !!serverCaps?.tasks,
 				tools: serverCaps?.tools ? { listChanged: serverCaps.tools.listChanged } : undefined
 			}
+		};
+	}
+
+	/**
+	 * How many prompts and resources a server offers, for its card. A list that fails leaves its
+	 * count out rather than failing the connection: the tools still work without it.
+	 */
+	private async countOffers(
+		connection: MCPConnection
+	): Promise<{ promptCount?: number; resourceCount?: number }> {
+		const [prompts, resources, templates] = await Promise.all([
+			connection.serverCapabilities?.prompts
+				? MCPService.listPrompts(connection).catch(() => undefined)
+				: undefined,
+			MCPService.supportsResources(connection)
+				? MCPService.listAllResources(connection).catch(() => undefined)
+				: undefined,
+			MCPService.supportsResources(connection)
+				? MCPService.listAllResourceTemplates(connection).catch(() => [])
+				: []
+		]);
+
+		return {
+			promptCount: prompts?.length,
+			resourceCount: resources && resources.length + templates.length
 		};
 	}
 

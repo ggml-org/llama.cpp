@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-context.cuh"
 #include "ggml.h"
 
 // Asynchronously copies data from src tensor to dst tensor using the provided context.

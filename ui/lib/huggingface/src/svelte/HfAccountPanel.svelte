@@ -1,12 +1,7 @@
 <script lang="ts">
 	import type { HfAccount } from './account.svelte.js';
 	import HfLogo from './HfLogo.svelte';
-	import {
-		HF_NEW_TOKEN_URL,
-		HF_OAUTH_POPUP_BLANK_URL,
-		HF_OAUTH_POPUP_FEATURES,
-		HF_OAUTH_POPUP_NAME
-	} from '../constants.js';
+	import { HF_NEW_TOKEN_URL } from '../constants.js';
 	import { errorMessage } from '../util.js';
 	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
@@ -18,9 +13,11 @@
 		account: HfAccount;
 		/** Locks the account while something uses it, e.g. a share on its way. */
 		disabled?: boolean;
+		/** The app's own way to sign out, when more than the account is signed out. */
+		onSignOut?: () => void;
 	}
 
-	let { account, disabled = false }: Props = $props();
+	let { account, disabled = false, onSignOut = () => account.signOut() }: Props = $props();
 
 	let token = $state('');
 	let tokenError = $state<string | null>(null);
@@ -32,14 +29,7 @@
 	function handleSignInWithHf() {
 		tokenError = null;
 
-		// opened in the click itself: a popup opened after an await is blocked
-		const popup = window.open(
-			HF_OAUTH_POPUP_BLANK_URL,
-			HF_OAUTH_POPUP_NAME,
-			HF_OAUTH_POPUP_FEATURES
-		);
-
-		void account.signInWithHuggingFace(popup);
+		account.signInWithHuggingFacePopup();
 	}
 
 	async function handleSignInWithToken(event: SubmitEvent) {
@@ -68,19 +58,19 @@
 				Signed in as <span class="font-medium">{user.name}</span>
 			</span>
 
-			<Button {disabled} onclick={() => account.signOut()} size="sm" variant="ghost">
-				Sign out
-			</Button>
+			<Button {disabled} onclick={onSignOut} size="sm" variant="ghost">Sign out</Button>
 		</div>
 
 		{#if account.isReadOnly}
 			<p class="text-caption text-destructive">
-				This token can only read. <a
-					class="underline"
-					href={HF_NEW_TOKEN_URL}
-					rel="noopener noreferrer"
-					target="_blank">Create one with write access</a
-				>, then sign out and in again.
+				{#if account.usesAccessToken}
+					This token can only read.
+				{:else}
+					Hugging Face did not grant this sign-in write access. Use an access token instead.
+				{/if}
+				<a class="underline" href={HF_NEW_TOKEN_URL} rel="noopener noreferrer" target="_blank"
+					>Create a token with write access</a
+				>.
 			</p>
 		{/if}
 	</div>

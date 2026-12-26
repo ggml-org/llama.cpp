@@ -149,13 +149,14 @@ constexpr env_var env_vars[] = {
     // One of a fixed set of values
     {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise|int8"},
     {"GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
-    {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_sym128|q4_sym128_all|q4_asym64|q4_asym64_all|native"},
+    {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_asym64|q4_asym64_all|native"},
     {"GGML_OPENVINO_ROPE_SINCOS", env_type::ENUM, "auto|host|device|device_f32"},
     // Numbers
     {"GGML_OPENVINO_PREFILL_CHUNK_SIZE", env_type::INT},
     {"GGML_OPENVINO_LAZY_HOST_THRESHOLD_MB", env_type::INT},
     {"GGML_OPENVINO_PROFILING", env_type::INT},
     {"GGML_OPENVINO_GDN_DECOMPOSE_CHUNK", env_type::INT},
+    {"GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK", env_type::INT},
     {"GGML_OPENVINO_GDN_Q_SCALE", env_type::FLOAT},
     // Switches
     {"GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY", env_type::BOOL},
@@ -172,18 +173,20 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_FORCE_STATIC", env_type::BOOL},
     {"GGML_OPENVINO_PRINT_CGRAPH_TENSOR_ADDRESS", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_CACHE", env_type::BOOL},
-    {"GGML_OPENVINO_DISABLE_FUSED_RECURRENCE", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_PAGED_GDN", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_KV_4D", env_type::BOOL},
+    {"GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL", env_type::BOOL},
     {"GGML_OPENVINO_ENABLE_FALLBACK", env_type::BOOL},
     {"GGML_OPENVINO_KV_SCATTER_ELEMENTS", env_type::BOOL},
     {"GGML_OPENVINO_MANUAL_GQA_ATTN", env_type::BOOL},
     {"GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN", env_type::BOOL},
     {"GGML_OPENVINO_MOE_OP", env_type::BOOL},
     {"GGML_OPENVINO_EXACT_ZERO_POINT", env_type::BOOL},
+    {"GGML_OPENVINO_ZP_CORRECTION", env_type::BOOL},
     {"GGML_OPENVINO_MEMORY_OPTIMIZE", env_type::BOOL},
     {"GGML_OPENVINO_RELEASE_WEIGHTS", env_type::BOOL},
     {"GGML_OPENVINO_REDUCE_COMPILE_MEM", env_type::BOOL},
+    {"GGML_OPENVINO_GPU_HOST_GET_ROWS", env_type::BOOL},
     {"GGML_OPENVINO_LOG_UNSUPPORTED_OPS", env_type::BOOL},
     {"GGML_OPENVINO_LOG_SUPPORTS_OP", env_type::INT},
     {"GGML_OPENVINO_DIAG_GRAPH_IO", env_type::BOOL},
@@ -199,6 +202,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_KV_SLICE", env_type::INT},
     {"GGML_OPENVINO_GPU_KV_ROUND_UP", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HFA_PREFILL", env_type::BOOL},
+    {"GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED", env_type::BOOL},
     {"GGML_OPENVINO_NPU_DECODE_UNFOLD", env_type::BOOL},
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
@@ -322,6 +326,170 @@ void warn_unknown_env_vars() {
 // Device Configuration Implementations
 // =====================================================
 
+namespace {
+
+constexpr const char * OPENVINO_GPU_PREFIX = "GPU";
+constexpr const char * OPENVINO_NPU_PREFIX = "NPU";
+
+// RAII guard for an OpenCL queue created during init: if any later step aborts, the queue is released unless ownership is explicitly transferred.
+struct ggml_openvino_cl_queue_guard {
+    cl_command_queue queue = nullptr;
+
+    ~ggml_openvino_cl_queue_guard() {
+        if (queue != nullptr) {
+            clReleaseCommandQueue(queue);
+        }
+    }
+
+    cl_command_queue release() {
+        cl_command_queue out = queue;
+        queue = nullptr;
+        return out;
+    }
+};
+
+static cl_context ggml_openvino_get_opencl_context(const std::string & device_name) {
+    try {
+        auto ov_ctx = ov_singleton_core().get_default_context(device_name).as<ov::intel_gpu::ocl::ClContext>();
+        return ov_ctx.get();
+    } catch (const std::exception & e) {
+        // The consumers of the remote context have no host fallback, and OpenVINO already reported the device as present.
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL context for %s: %s", device_name.c_str(), e.what());
+    }
+}
+
+static cl_device_id ggml_openvino_get_opencl_device(cl_context cl_ctx, const std::string & device_name) {
+    cl_device_id cl_device;
+    const cl_int err = clGetContextInfo(cl_ctx, CL_CONTEXT_DEVICES, sizeof(cl_device), &cl_device, nullptr);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL device for %s: %d", device_name.c_str(), err);
+    }
+    return cl_device;
+}
+
+static cl_platform_id ggml_openvino_get_opencl_platform(cl_device_id cl_device, const std::string & device_name) {
+    cl_platform_id cl_platform;
+    const cl_int err = clGetDeviceInfo(cl_device, CL_DEVICE_PLATFORM, sizeof(cl_platform), &cl_platform, nullptr);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to get the OpenCL platform for %s: %d", device_name.c_str(), err);
+    }
+    return cl_platform;
+}
+
+static void ggml_openvino_set_opencl_ext_functions(ggml_openvino_device_config & cfg, cl_platform_id cl_platform) {
+    cfg.cl_mem_fill_fn =
+        (clEnqueueMemFillINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform, "clEnqueueMemFillINTEL");
+    cfg.cl_mem_cpy_fn =
+        (clEnqueueMemcpyINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform, "clEnqueueMemcpyINTEL");
+}
+
+static size_t ggml_openvino_get_max_alloc_size(cl_device_id cl_device) {
+    cl_ulong device_max_alloc = 0;
+    const cl_int err =
+        clGetDeviceInfo(cl_device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(device_max_alloc), &device_max_alloc, nullptr);
+    if (err != CL_SUCCESS) {
+        // not fatal, ggml then allocates one buffer
+        GGML_LOG_WARN("Failed to get OpenCL max allocation size: %d\n", err);
+        return SIZE_MAX;
+    }
+    return static_cast<size_t>(device_max_alloc);
+}
+
+static cl_command_queue ggml_openvino_create_opencl_queue(cl_context cl_ctx,
+                                                          cl_device_id cl_device,
+                                                          const std::string & device_name,
+                                                          const bool profiling_enabled) {
+    const cl_queue_properties profiling_properties[] = {
+        CL_QUEUE_PROPERTIES,
+        CL_QUEUE_PROFILING_ENABLE,
+        0,
+    };
+    const cl_queue_properties * queue_properties = profiling_enabled ? profiling_properties : nullptr;
+
+    cl_int err;
+    ggml_openvino_cl_queue_guard queue_guard;
+    queue_guard.queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
+    if (err != CL_SUCCESS) {
+        GGML_ABORT("ggml-openvino: failed to create the OpenCL queue for %s: %d", device_name.c_str(), err);
+    }
+    return queue_guard.release();
+}
+
+static void ggml_openvino_init_gpu_device_context(ggml_openvino_device_config & cfg,
+                                                  const std::string & device_name,
+                                                  const bool profiling_enabled) {
+    auto & gpu = cfg.gpu_contexts[device_name];
+
+    // Use the OpenCL context OpenVINO created for this device, so GPU.N gets its own device.
+    cl_context cl_ctx = ggml_openvino_get_opencl_context(device_name);
+    cl_device_id cl_device = ggml_openvino_get_opencl_device(cl_ctx, device_name);
+    cl_platform_id cl_platform = ggml_openvino_get_opencl_platform(cl_device, device_name);
+
+    ggml_openvino_set_opencl_ext_functions(cfg, cl_platform);
+    gpu.max_alloc_size = ggml_openvino_get_max_alloc_size(cl_device);
+
+    gpu.cl_queue = ggml_openvino_create_opencl_queue(cl_ctx, cl_device, device_name, profiling_enabled);
+
+    // Create OpenVINO remote context with queue sharing.
+    gpu.remote_context = ov::intel_gpu::ocl::ClContext(ov_singleton_core(), gpu.cl_queue);
+}
+
+static void ggml_openvino_init_npu_device_context(const std::string & device_name) {
+    GGML_UNUSED(device_name);
+    // Remote tensor is not used for NPU yet.
+    // remote_context = ov_singleton_core().get_default_context(device_name);
+}
+
+static bool ggml_openvino_is_gpu_device(const std::string & device_name) {
+    return has_prefix(device_name, OPENVINO_GPU_PREFIX);
+}
+
+static bool ggml_openvino_is_npu_device(const std::string & device_name) {
+    return has_prefix(device_name, OPENVINO_NPU_PREFIX);
+}
+
+// Build compile properties for the selected primary device only.
+// Runtime contexts for all selected devices are initialized separately below.
+static void ggml_openvino_build_compile_config_for_device(ggml_openvino_device_config & cfg, const char * cache_dir) {
+    if (ggml_openvino_is_npu_device(cfg.device_name)) {
+        cfg.compile_config = ggml_openvino_npu_build_compile_config(cache_dir);
+        return;
+    }
+
+    if (cache_dir != nullptr && strlen(cache_dir) > 0) {
+        cfg.compile_config.insert(ov::cache_dir(cache_dir));
+        cfg.compile_config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+    }
+
+    // Plugin properties of the selected device, applied last.
+    const bool gpu = ggml_openvino_is_gpu_device(cfg.device_name);
+    ggml_openvino_apply_config_overrides(
+        cfg.compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
+        gpu ? "GPU" : "CPU");
+}
+
+static void ggml_openvino_init_runtime_context_for_device(ggml_openvino_device_config & cfg,
+                                                          const std::string & device_name,
+                                                          const bool profiling_enabled) {
+    if (ggml_openvino_is_gpu_device(device_name)) {
+        ggml_openvino_init_gpu_device_context(cfg, device_name, profiling_enabled);
+        return;
+    }
+
+    if (ggml_openvino_is_npu_device(device_name)) {
+        ggml_openvino_init_npu_device_context(device_name);
+    }
+}
+
+static void ggml_openvino_release_opencl_queue(cl_command_queue & queue) {
+    if (queue != nullptr) {
+        clReleaseCommandQueue(queue);
+        queue = nullptr;
+    }
+}
+
+}  // namespace
+
 void ggml_openvino_device_config::init() {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -372,99 +540,29 @@ void ggml_openvino_device_config::init() {
         selected_devices.push_back(resolve_openvino_device_name(available_devices, nullptr));
     }
     device_name = selected_devices.front();
-    is_npu = has_prefix(device_name, "NPU");
+    is_npu = ggml_openvino_is_npu_device(device_name);
 
     ggml_openvino_model_cache_init();
 
     const char * cache_dir = ggml_openvino_getenv_str("GGML_OPENVINO_CACHE_DIR");
-    if (has_prefix(device_name, "NPU")) {
-        compile_config = ggml_openvino_npu_build_compile_config(cache_dir);
-    } else {
-        if (cache_dir && strlen(cache_dir) > 0) {
-            compile_config.insert(ov::cache_dir(cache_dir));
-            compile_config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
-        }
-        // Plugin properties of the selected device, applied last
-        const bool gpu = has_prefix(device_name, "GPU");
-        ggml_openvino_apply_config_overrides(
-            compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
-            gpu ? "GPU" : "CPU");
-    }
+    ggml_openvino_build_compile_config_for_device(*this, cache_dir);
 
     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2) {
         compile_config.insert(ov::enable_profiling(true));
     }
 
+    // Read once, then thread through helper calls to keep init control flow explicit.
+    const bool profiling_enabled = ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2;
+
     for (const auto & name : selected_devices) {
-        // Initialize remote context with queue sharing for GPU
-        if (has_prefix(name, "GPU")) {
-            auto & gpu = gpu_contexts[name];
-            // Use the OpenCL context OpenVINO created for this device, so GPU.N gets its own device
-            cl_context cl_ctx;
-            try {
-                auto ov_ctx = ov_singleton_core().get_default_context(name).as<ov::intel_gpu::ocl::ClContext>();
-                cl_ctx = ov_ctx.get();
-            } catch (const std::exception & e) {
-                // The consumers of the remote context have no host fallback, and OpenVINO
-                // already reported the device as present.
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL context for %s: %s", name.c_str(), e.what());
-            }
-
-            cl_int err;
-            cl_device_id cl_device;
-            err = clGetContextInfo(cl_ctx, CL_CONTEXT_DEVICES, sizeof(cl_device), &cl_device, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL device for %s: %d", name.c_str(), err);
-            }
-
-            cl_platform_id cl_platform;
-            err = clGetDeviceInfo(cl_device, CL_DEVICE_PLATFORM, sizeof(cl_platform), &cl_platform, nullptr);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to get the OpenCL platform for %s: %d", name.c_str(), err);
-            }
-
-            cl_mem_fill_fn = (clEnqueueMemFillINTEL_fn) clGetExtensionFunctionAddressForPlatform(
-                cl_platform, "clEnqueueMemFillINTEL");
-            cl_mem_cpy_fn =
-                (clEnqueueMemcpyINTEL_fn) clGetExtensionFunctionAddressForPlatform(cl_platform, "clEnqueueMemcpyINTEL");
-
-            cl_ulong device_max_alloc = 0;
-            err = clGetDeviceInfo(cl_device, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(device_max_alloc), &device_max_alloc,
-                                  nullptr);
-            if (err == CL_SUCCESS) {
-                gpu.max_alloc_size = device_max_alloc;
-            } else {
-                // not fatal, ggml then allocates one buffer
-                GGML_LOG_WARN("Failed to get OpenCL max allocation size: %d\n", err);
-            }
-
-            const cl_queue_properties profiling_properties[] = {
-                CL_QUEUE_PROPERTIES,
-                CL_QUEUE_PROFILING_ENABLE,
-                0,
-            };
-            const cl_queue_properties * queue_properties =
-                ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2 ? profiling_properties : nullptr;
-            gpu.cl_queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
-            if (err != CL_SUCCESS) {
-                GGML_ABORT("ggml-openvino: failed to create the OpenCL queue for %s: %d", name.c_str(), err);
-            }
-
-            // Create OpenVINO remote context with queue sharing
-            gpu.remote_context = ov::intel_gpu::ocl::ClContext(ov_singleton_core(), gpu.cl_queue);
-        } else if (has_prefix(name, "NPU")) {
-            // remote tensor is not used for NPU yet
-            // remote_context = ov_singleton_core().get_default_context(name);
-        }
+        ggml_openvino_init_runtime_context_for_device(*this, name, profiling_enabled);
     }
 }
 
 ggml_openvino_device_config::~ggml_openvino_device_config() {
     for (auto & [name, gpu] : gpu_contexts) {
-        if (gpu.cl_queue != nullptr) {
-            clReleaseCommandQueue(gpu.cl_queue);
-            gpu.cl_queue = nullptr;
-        }
+        GGML_UNUSED(name);
+        ggml_openvino_release_opencl_queue(gpu.cl_queue);
     }
 }
 
@@ -591,7 +689,8 @@ bool ggml_openvino_npu_is_4000() {
 }
 
 bool ggml_openvino_gdn_decompose_enabled() {
-    return ggml_openvino_getenv_int("GGML_OPENVINO_GDN_DECOMPOSE", ggml_openvino_npu_is_4000() ? 1 : 0) > 0;
+    return ggml_openvino_is_npu() &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_GDN_DECOMPOSE", ggml_openvino_npu_is_4000() ? 1 : 0) > 0;
 }
 
 bool ggml_openvino_moe_tiled_enabled() {
@@ -604,6 +703,11 @@ int ggml_openvino_gdn_decompose_chunk() {
         return chunk;
     }
     return 16;
+}
+
+int ggml_openvino_npu_moe_token_chunk() {
+    const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK");
+    return chunk > 0 ? chunk : 64;
 }
 
 float ggml_openvino_gdn_q_scale() {
@@ -628,6 +732,21 @@ bool ggml_openvino_release_weights_enabled() {
     return ggml_openvino_is_gpu() &&
            ggml_openvino_getenv_int("GGML_OPENVINO_RELEASE_WEIGHTS",
                                     ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE", 1)) != 0;
+}
+
+bool ggml_openvino_gpu_host_get_rows_enabled() {
+    return ggml_openvino_is_gpu() &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_GPU_HOST_GET_ROWS",
+                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;
+}
+
+bool ggml_openvino_npu_release_weights_enabled() {
+    // The compiled NPU models hold their own copy of the weights. With the NPU model cache the buffer holds the raw
+    // GGUF bytes instead, and the imported models never read it. Off by default: each new prefill KV window writes the
+    // weights again from the model file before its compile.
+    return ggml_openvino_is_npu() && !ggml_openvino_npu_weightless_cache_enabled() &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_RELEASE_WEIGHTS",
+                                    ggml_openvino_getenv_int("GGML_OPENVINO_MEMORY_OPTIMIZE")) != 0;
 }
 
 // Check if running on NPU
@@ -662,6 +781,10 @@ bool ggml_openvino_npu_l0_host_tensors_enabled() {
 
 bool ggml_openvino_npu_hfa_prefill_enabled() {
     return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HFA_PREFILL") != 0;
+}
+
+bool ggml_openvino_npu_moe_device_routed_enabled() {
+    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED") != 0;
 }
 
 bool ggml_openvino_npu_decode_unfold_enabled() {
@@ -963,30 +1086,21 @@ bool ggml_openvino_shape_from_mask_enabled() {
 }
 
 bool ggml_openvino_kv_4d_enabled() {
-    // GGML_OPENVINO_ENABLE_KV_4D unset: on with OpenVINO 2026.5 or later. The GPU plugin updates the 4-D cache in
-    // place from that version (openvino#37569); 2026.4 and older run this layout much slower.
-    static const bool enabled = [] {
-        if (ggml_openvino_getenv_str("GGML_OPENVINO_ENABLE_KV_4D") != nullptr) {
-            return ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_KV_4D") > 0;
-        }
-        const char * build = ov::get_openvino_version().buildNumber;
-        int major = 0;
-        int minor = 0;
-        return build != nullptr && std::sscanf(build, "%d.%d", &major, &minor) == 2 &&
-               (major > 2026 || (major == 2026 && minor >= 5));
-    }();
+    // On unless GGML_OPENVINO_ENABLE_KV_4D=0. The GPU plugin updates the 4-D cache in place (openvino#37569).
+    static const bool enabled = ggml_openvino_getenv_str("GGML_OPENVINO_ENABLE_KV_4D") == nullptr ||
+                                ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_KV_4D") > 0;
     return enabled;
 }
 
+bool ggml_openvino_mxfp4_gather_matmul_enabled() {
+    // GPU only, off by default until an OpenVINO release runs GatherMatmulCompressed with f4e2m1 weights on the GPU (openvino#39555). The CPU plugin has no such kernel, so the CPU keeps the raw blocks.
+    static const bool enabled = ggml_openvino_getenv_int("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL") > 0;
+    return enabled && ggml_openvino_is_gpu();
+}
+
 bool ggml_openvino_gpu_u2_matmul_broken() {
-    // OpenVINO 2026.5 and older: the GPU plugin runs oneDNN's u2 matmul in multi-token graphs so that later kernels fault (CL_OUT_OF_RESOURCES). Fixed in 2027.0.
-    static const bool broken = [] {
-        const char * build = ov::get_openvino_version().buildNumber;
-        int major = 0;
-        int minor = 0;
-        return build == nullptr || std::sscanf(build, "%d.%d", &major, &minor) != 2 || major < 2027;
-    }();
-    return broken && ggml_openvino_is_gpu();
+    // The GPU plugin runs oneDNN's u2 matmul in multi-token graphs so that later kernels fault (CL_OUT_OF_RESOURCES). Fixed in OpenVINO 2027.0: remove once that release is pinned.
+    return ggml_openvino_is_gpu();
 }
 
 size_t ggml_openvino_max_alloc_size(const std::string & device) {
@@ -1027,6 +1141,18 @@ clEnqueueMemcpyINTEL_fn ggml_openvino_get_clEnqueueMemcpyINTEL() {
     return ggml_openvino_get_device_config().cl_mem_cpy_fn;
 }
 
+// MoE expert weights: 3D (ne[2] = n_expert) and named *_exps. MLA's 3D attn_k_b/attn_v_b are not experts.
+static bool is_moe_expert(const ggml_tensor * tensor) {
+    return tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr;
+}
+
+bool ggml_openvino_mxfp4_experts_as_i4(const ggml_tensor * tensor) {
+    // The GPU plugin's GatherMatmulCompressed and MOECompressed take no f4e2m1 weights, and the raw blocks need a
+    // temporary of all the selected expert weights
+    return tensor->type == GGML_TYPE_MXFP4 && is_moe_expert(tensor) && tensor->ne[3] == 1 && ggml_openvino_is_gpu() &&
+           !ggml_openvino_mxfp4_gather_matmul_enabled();
+}
+
 // Q5_0, Q5_1 and Q8_0 keep their weights as 8-bit values and follow the same rules.
 static bool is_8bit_layout(ggml_type type) {
     return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0;
@@ -1050,7 +1176,23 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     if (ggml_openvino_u2_group_size(tensor->type) != 0) {
         return std::nullopt;
     }
-    if (strncmp(tensor->name, "token_embd.weight", 17) == 0) {
+    const char * rq = ggml_openvino_getenv_str("GGML_OPENVINO_REQUANT_KQUANT");
+    auto is_opt = [rq](const char * name) {
+        return rq && strcmp(rq, name) == 0;
+    };
+    const bool asym64_all = is_opt("q4_asym64_all");
+    const bool expert = is_moe_expert(tensor);
+    if (asym64_all && tensor->type == GGML_TYPE_Q8_0 && !expert && !ggml_openvino_is_npu()) {
+        return ExtraQuantType::Q8_0_C;
+    }
+
+    const bool is_token_embd = strncmp(tensor->name, "token_embd.weight", 17) == 0;
+    const bool is_output = strncmp(tensor->name, "output.weight", 13) == 0;
+    // The GPU can use these layouts directly for embeddings and output.
+    if ((is_token_embd || is_output) && ggml_openvino_is_gpu() && is_8bit_layout(tensor->type)) {
+        return std::nullopt;
+    }
+    if (is_token_embd) {
         if (ggml_openvino_is_npu()) {
             if (auto npu_type = ggml_openvino_npu_token_embd_requant_type(tensor)) {
                 return npu_type;
@@ -1059,7 +1201,7 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
         return ExtraQuantType::Q8_0_C;
     }
 
-    if (strncmp(tensor->name, "output.weight", 13) == 0) {
+    if (is_output) {
         return ExtraQuantType::Q8_0_C;
     }
     if (ggml_openvino_is_npu()) {
@@ -1070,88 +1212,37 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
     // (an f16 scale plus an f16 zero point per 32 weights = 0.125 B/weight of metadata).
     // Decode of a large model is bandwidth-bound, so both cost throughput.
     //
-    // GGML_OPENVINO_REQUANT_KQUANT selects a 4-bit target instead. Names are
-    // q4_<sym|asym><group>[_all]: <sym|asym> says whether a per-group zero point is kept, <group>
-    // is the group size. The _all suffix includes Q4_K; q4_asym64_all also includes
-    // ordinary Q8_0/Q5_1/Q5_0 linear weights, matching the INT4_ASYM/group-64 primary precision
-    // used by NNCF with ratio=1.0. Embedding/output retain the channel-wise INT8 overrides above:
-    //   q4_sym128      Q6_K/Q5_K -> Q4_0_128 (u4, group 128, symmetric)
-    //   q4_sym128_all  and Q4_K too -- drops Q4_K's per-32 zero point, which costs some accuracy
+    // GGML_OPENVINO_REQUANT_KQUANT selects a 4-bit target instead.
     //   q4_asym64      Q6_K/Q5_K -> Q4_1_64 (u4, group 64, asymmetric)
-    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q8_0/Q5_1/Q5_0 -> Q4_1_64 (u4, group 64, asymmetric)
-    //   native         no requantization at all (keep Q6_K/Q5_K as they are)
-    //
-    // q4_asym64 leaves Q4_K at its native group 32. Use q4_asym64_all to keep the group size uniform.
-    const char * rq = ggml_openvino_getenv_str("GGML_OPENVINO_REQUANT_KQUANT");
-    auto is_opt = [rq](const char * name) {
-        return rq && strcmp(rq, name) == 0;
-    };
-    const bool sym128 = is_opt("q4_sym128");
-    const bool sym128_all = is_opt("q4_sym128_all");
-    const bool asym64_all = is_opt("q4_asym64_all");
+    //   q4_asym64_all  Q6_K/Q5_K/Q4_K/Q3_K/Q5_1/Q5_0 -> Q4_1_64
+    //   native         keep the original K-quant and IQ layouts outside the GPU expert path
     const bool asym64 = is_opt("q4_asym64");
     // A group of 64 must fit within each row; other widths keep channel-wise INT8.
-    auto group64 = [tensor](ExtraQuantType type) {
-        return tensor->ne[0] % 64 == 0 ? type : ExtraQuantType::Q8_0_C;
+    auto group64 = [tensor]() {
+        return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
     };
 
     // TODO: temporary workaround for slow GPU-plugin GatherMatmul prefill above 16 tokens.
     // Q4_1_64 experts let the plugin fuse the MoE into MOECompressed.
-    if (ggml_openvino_is_gpu() && tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr &&
+    // Q8_0 experts too: kept at 8 bits, Nemotron-3 30B-A3B fills a 32 GB card and runs ~30% slower.
+    if (ggml_openvino_is_gpu() && expert &&
         (tensor->type == GGML_TYPE_Q4_K || tensor->type == GGML_TYPE_Q5_K || tensor->type == GGML_TYPE_Q6_K ||
-         (tensor->type == GGML_TYPE_Q4_0 && tensor->ne[0] % 64 == 0))) {
+         ((tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q8_0) && tensor->ne[0] % 64 == 0))) {
         return ExtraQuantType::Q4_1_64;
     }
 
-    if (tensor->type == GGML_TYPE_Q4_K) {
-        if (sym128_all) {
-            return ExtraQuantType::Q4_0_128;
-        }
-        if (asym64_all) {
-            return ExtraQuantType::Q4_1_64;
-        }
+    if (asym64_all && tensor->type == GGML_TYPE_Q4_K) {
+        return ExtraQuantType::Q4_1_64;
     }
-    // Include dense Q8_0/Q5_1/Q5_0 in the explicit all-asymmetric policy. Keep the default GPU
-    // workaround below restricted to MoE experts: ordinary grouped INT8 MatMul is supported.
-    if (asym64_all && is_8bit_layout(tensor->type)) {
-        // A group must fit within each row. Use backup channel-wise INT8 for incompatible
-        // widths (Q8_0/Q5_1/Q5_0 allow rows of 32 weights); every affected Qwen3.6 row is divisible by 64.
-        return tensor->ne[0] % 64 == 0 ? ExtraQuantType::Q4_1_64 : ExtraQuantType::Q8_0_C;
+    if (asym64_all && (tensor->type == GGML_TYPE_Q5_0 || tensor->type == GGML_TYPE_Q5_1)) {
+        return group64();
     }
-    // MoE expert weights (3D, ne[2] = n_expert) stored as Q5_1/Q8_0/Q5_0 are the expert-side
-    // equivalent of Q6_K/Q5_K: kept at 8 bits by default while the rest of the model is at 4
-    // (gemma-4 26B-A4B keeps its down projection there). Send them to 4 bits under the same
-    // option, at group 64 rather than 128: the down expert has k=704, which 64 divides
-    // (704/64 = 11) and 128 does not.
-    if (tensor->ne[2] > 1 && is_8bit_layout(tensor->type)) {
-        if (sym128 || sym128_all) {
-            return group64(ExtraQuantType::Q4_0_64);
-        }
-        if (asym64 || asym64_all) {
-            return group64(ExtraQuantType::Q4_1_64);
-        }
-        // TODO: temporary workaround for a known OpenVINO GPU-plugin bug -- remove once the
-        // plugin computes grouped 8-bit GatherMatmulCompressed correctly. This costs accuracy
-        // (5/8-bit -> 4-bit) on any model it applies to, so it must not outlive the bug.
-        //
-        // On GPU these would otherwise stay in their native *grouped 8-bit* layout, which the GPU
-        // plugin's GatherMatmulCompressed computes incorrectly -- gemma-4 26B-A4B (whose down
-        // projection is Q5_1) produces garbage, while the same graph is correct on CPU. It is
-        // specific to grouped 8 bit: the gate/up experts are grouped u4 *with* a zero point and
-        // are fine, and Qwen3.5 / granite are fine because their Q5_K/Q6_K down projections
-        // already requantize to per-channel Q8_0_C (grouped=0). Sending these to grouped 4 bit
-        // avoids the broken layout and restores correct output.
-        // Opt out with GGML_OPENVINO_REQUANT_KQUANT=native.
-        if (ggml_openvino_is_gpu() && !is_opt("native")) {
-            return group64(ExtraQuantType::Q4_0_64);
-        }
+    if ((asym64 || asym64_all) && expert && is_8bit_layout(tensor->type)) {
+        return group64();
     }
     switch (tensor->type) {
     case GGML_TYPE_Q6_K:
     case GGML_TYPE_Q5_K:
-        if (sym128 || sym128_all) {
-            return ExtraQuantType::Q4_0_128;
-        }
         if (asym64 || asym64_all) {
             return ExtraQuantType::Q4_1_64;
         }
@@ -1159,6 +1250,21 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
             return std::nullopt;
         }
         return ExtraQuantType::Q8_0_C;
+    case GGML_TYPE_Q3_K:
+        if (asym64_all) {
+            return group64();
+        }
+        return std::nullopt;
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
+    case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
+        // Unpacked, these weights are exact but take 8 bits each (i8 + one scale per 32). Q4_1_64 keeps 4 bits:
+        // less memory and faster decoding, at a small accuracy cost. GGML_OPENVINO_REQUANT_KQUANT=native keeps i8.
+        if (!is_opt("native")) {
+            return group64();
+        }
+        return std::nullopt;
     default:
         return std::nullopt;
     }
@@ -1167,8 +1273,22 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
 bool ggml_openvino_use_exact_zero_point(const ggml_tensor * tensor) {
     // Other 3D weights, such as MLA's per-head attn_k_b / attn_v_b, feed a batched MatMul, where the GPU plugin fails
     // on u4 weights with an f16 zero point (CL_OUT_OF_RESOURCES), so the opt-in covers 2D weights only.
-    const bool is_moe_expert = tensor->ne[2] > 1 && strstr(tensor->name, "exps") != nullptr;
-    return is_moe_expert || (tensor->ne[2] == 1 && ggml_openvino_getenv_int("GGML_OPENVINO_EXACT_ZERO_POINT") > 0);
+    return is_moe_expert(tensor) ||
+           (tensor->ne[2] == 1 && ggml_openvino_getenv_int("GGML_OPENVINO_EXACT_ZERO_POINT") > 0);
+}
+
+bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor) {
+    switch (tensor->type) {
+    case GGML_TYPE_Q4_1:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q5_K:
+        break;
+    default:
+        return false;
+    }
+    return ggml_openvino_is_gpu() && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
+           !ggml_openvino_use_exact_zero_point(tensor) && ggml_openvino_getenv_int("GGML_OPENVINO_ZP_CORRECTION") > 0;
 }
 
 // =====================================================
@@ -1183,9 +1303,7 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
         return layout;
     }
 
-    // Most quantized weights use the existing 2D extraction path. 3D expert weights for
-    // MUL_MAT_ID (MoE) are also supported, either as MXFP4 (packed, dedicated branch below) or via the
-    // generic sizing math below, which is shape-agnostic (based on total element count). Only reject 4D.
+    // Most quantized weights use the existing 2D extraction path. 3D expert weights for MUL_MAT_ID (MoE) are also supported, either as MXFP4 (dedicated branch below) or via the generic sizing math below, which is shape-agnostic (based on total element count). Only reject 4D.
     if (tensor->ne[3] != 1) {
         return layout;
     }
@@ -1200,13 +1318,32 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
     if (tensor->type == GGML_TYPE_MXFP4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1)) {
         layout.weights_per_block = 32;
         layout.is_symmetric = true;
-        layout.weights_size = ggml_nbytes(tensor);
+        if (ggml_openvino_mxfp4_experts_as_i4(tensor)) {
+            layout.is_u4 = true;
+            layout.weights_size = n_elements / 2;
+            layout.scales_size = (n_elements / layout.weights_per_block) * sizeof(uint16_t);
+            layout.weights_offset = 0;
+            layout.scales_offset = GGML_PAD(layout.weights_size, alignment);
+            layout.total_size = layout.scales_offset + layout.scales_size;
+            return layout;
+        }
+        if (!ggml_openvino_mxfp4_gather_matmul_enabled()) {
+            // The raw 17-byte blocks, decoded in the MUL_MAT_ID graph
+            layout.weights_size = ggml_nbytes(tensor);
+            layout.weights_offset = 0;
+            layout.total_size = layout.weights_size;
+            return layout;
+        }
+        layout.is_u4 = true;
+        layout.weights_size = n_elements / 2;
+        layout.scales_size = (n_elements / layout.weights_per_block) * sizeof(float);
         layout.weights_offset = 0;
-        layout.total_size = layout.weights_size;
+        layout.scales_offset = GGML_PAD(layout.weights_size, alignment);
+        layout.total_size = layout.scales_offset + layout.scales_size;
         return layout;
     }
 
-    // Check if requantization is needed (NPU-specific)
+    // Check if requantization is needed
     auto requant_type = ggml_openvino_get_requant_type(tensor, use_bias);
     if (requant_type.has_value()) {
         layout.is_requant = true;
@@ -1233,19 +1370,9 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
             layout.weights_per_block = 64;
             layout.is_symmetric = false;
             break;
-        case ExtraQuantType::Q4_0_64:
-            layout.is_u4 = true;
-            layout.weights_per_block = 64;
-            layout.is_symmetric = true;
-            break;
         case ExtraQuantType::Q4_0_C:
             layout.is_u4 = true;
             layout.weights_per_block = tensor->ne[0];
-            layout.is_symmetric = true;
-            break;
-        case ExtraQuantType::Q8_0_32:
-            layout.is_u4 = false;
-            layout.weights_per_block = 32;
             layout.is_symmetric = true;
             break;
         case ExtraQuantType::Q8_0_C:
@@ -1253,97 +1380,89 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
             layout.weights_per_block = tensor->ne[0];
             layout.is_symmetric = true;
             break;
-        case ExtraQuantType::Q8_1_C:
-            layout.is_u4 = false;
-            layout.weights_per_block = tensor->ne[0];
-            break;
         default:
             GGML_ABORT("Code of re-quantizing to channel-wise is not updated");
         }
+    } else {
+        // Normal extraction (no requant) - determine format based on tensor type
+        layout.is_u4 = false;
+        layout.weights_per_block = 32;
+        layout.is_symmetric = false;
 
-        if (layout.is_requant) {
-            // Calculate sizes for requantized format
-            layout.weights_size = layout.is_u4 ? (n_elements / 2) : n_elements;
-            int64_t n_blocks = n_elements / layout.weights_per_block;
-            layout.scales_size = n_blocks * sizeof(uint16_t);
-            // For symmetric quantization, no zp needed (weights stored as signed)
-            if (layout.is_symmetric) {
-                layout.zp_size = 0;
-            } else {
-                layout.zp_size = layout.is_u4 ? ((n_blocks + 1) / 2) : n_blocks;
-            }
+        switch (tensor->type) {
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q4_0:
+            layout.is_u4 = true;
+            layout.is_symmetric = true;
+            break;
 
-            layout.weights_offset = 0;
-            layout.scales_offset = ((layout.weights_size + alignment - 1) / alignment) * alignment;
-            layout.zp_offset = layout.scales_offset + ((layout.scales_size + alignment - 1) / alignment) * alignment;
-            layout.total_size = layout.zp_offset + layout.zp_size;
-            layout.total_size = std::max(layout.total_size, ggml_nbytes(tensor));
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q4_K:
+            layout.is_u4 = true;
+            break;
+
+        case GGML_TYPE_Q8_0:
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q5_0:
+            // i8 weights (5-bit values minus 16), symmetric (scale only)
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q5_1:
+            // u8 weights (5-bit values), asymmetric (scale + zero point)
+            break;
+
+        case GGML_TYPE_Q6_K:
+            layout.weights_per_block = 16;
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q3_K:
+            // i4 weights in [-4, 3], one scale per 16
+            layout.is_u4 = true;
+            layout.weights_per_block = 16;
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            // i8 weights from the lookup tables, one scale per 32
+            layout.is_symmetric = true;
+            break;
+
+        case GGML_TYPE_Q5_K:
+            break;
+
+        case GGML_TYPE_Q2_0:
+            // Codes {0,1,2,3} dequantize as (code - 1) * scale. The zero point is the same for every block, so make_int2_weights emits it as a scalar and no zp array is stored (is_symmetric means "no per-block zp" here).
+            layout.is_u2 = true;
+            layout.weights_per_block = ggml_openvino_u2_group_size(tensor->type);
+            layout.is_symmetric = true;
+            break;
+
+        default:
+            // Unsupported quantization type
             return layout;
         }
-    }
-
-    // Normal extraction (no requant) - determine format based on tensor type
-    layout.is_u4 = false;
-    layout.weights_per_block = 32;
-    layout.is_symmetric = false;
-
-    switch (tensor->type) {
-    case GGML_TYPE_MXFP4:
-    case GGML_TYPE_Q4_0:
-        layout.is_u4 = true;
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q4_1:
-    case GGML_TYPE_Q4_K:
-        layout.is_u4 = true;
-        break;
-
-    case GGML_TYPE_Q8_0:
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q5_0:
-        // i8 weights (5-bit values minus 16), symmetric (scale only)
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q5_1:
-        // u8 weights (5-bit values), asymmetric (scale + zero point)
-        break;
-
-    case GGML_TYPE_Q6_K:
-        layout.weights_per_block = 16;
-        layout.is_symmetric = true;
-        break;
-
-    case GGML_TYPE_Q5_K:
-        break;
-
-    case GGML_TYPE_Q2_0:
-        // Codes {0,1,2,3} dequantize as (code - 1) * scale. The zero point is the same for every block, so make_int2_weights emits it as a scalar and no zp array is stored (is_symmetric means "no per-block zp" here).
-        layout.is_u2 = true;
-        layout.weights_per_block = ggml_openvino_u2_group_size(tensor->type);
-        layout.is_symmetric = true;
-        break;
-
-    default:
-        // Unsupported quantization type
-        return layout;
     }
 
     // Calculate sizes
     // Weights: U2 = n_elements/4 bytes, U4 = n_elements/2 bytes, U8 = n_elements bytes
     layout.weights_size = layout.is_u2 ? (n_elements / 4) : (layout.is_u4 ? (n_elements / 2) : n_elements);
 
-    // Scales: F16 per block, except MXFP4 which stores one E8M0 byte per block.
+    // Scales: F16 per block, except a native MXFP4 weight, which stores one E8M0 byte per block.
     int64_t n_blocks = n_elements / layout.weights_per_block;
-    layout.scales_size = n_blocks * (tensor->type == GGML_TYPE_MXFP4 ? sizeof(uint8_t) : sizeof(uint16_t));
+    const bool e8m0_scales = tensor->type == GGML_TYPE_MXFP4 && !layout.is_requant;
+    layout.scales_size = n_blocks * (e8m0_scales ? sizeof(uint8_t) : sizeof(uint16_t));
     // For symmetric quantization, no zp needed (weights stored as signed). An exact zero point
-    // needs one f16 per block instead of a packed u4/u8 integer zero point.
+    // needs one f16 per block instead of a packed u4/u8 integer zero point. A requantized weight keeps the integer one.
     if (layout.is_symmetric) {
         layout.zp_size = 0;
-    } else if (use_bias || exact_zp) {
+    } else if (!layout.is_requant && (use_bias || exact_zp)) {
         layout.zp_size = n_blocks * sizeof(uint16_t);
     } else {
         layout.zp_size = layout.is_u4 ? ((n_blocks + 1) / 2) : n_blocks;

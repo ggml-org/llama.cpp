@@ -1,10 +1,18 @@
 <script lang="ts">
 	import type { HfShareScope, HfTraceFile } from '@ggml-org/llama-huggingface';
-	import { HfShareDialog } from '@ggml-org/llama-huggingface/svelte';
+	import { HfLogo, HfShareDialog } from '@ggml-org/llama-huggingface/svelte';
+	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Loader2 } from '@lucide/svelte';
+	import { ChatMessages } from '#lib/components/app/chat/index.ts';
 	import { CONVERSATION_SHARE_TEXT as TEXT, HUGGING_FACE_ENABLED } from '#lib/constants/index.ts';
 	import { ConversationShareScope } from '#lib/enums/index.ts';
 	import { ConversationTransferService } from '#lib/services/conversation-transfer.service.ts';
-	import { conversationsStore, huggingFace, uiStore } from '#lib/stores/index.ts';
+	import {
+		conversationsStore,
+		huggingFace,
+		signOutOfHuggingFace,
+		uiStore
+	} from '#lib/stores/index.ts';
 	import {
 		buildConversationTrace,
 		buildTracePreview,
@@ -54,6 +62,13 @@
 		scopeOf(ConversationShareScope.ALL, TEXT.SCOPE_ALL, conversation?.currNode ?? '')
 	]);
 
+	/** The last message of a scope's branch: the picked one, or where the conversation is. */
+	function leafOf(scope: string): string {
+		return scope === ConversationShareScope.UP_TO_MESSAGE && options?.messageId
+			? options.messageId
+			: (conversation?.currNode ?? '');
+	}
+
 	async function buildTrace(scope: string, includeAttachments: boolean): Promise<HfTraceFile> {
 		const conversationId = options?.conversationId ?? '';
 		const [exported] = await conversationsStore.getConversationsForExport([conversationId]);
@@ -74,6 +89,41 @@
 	}
 </script>
 
+<!-- the shared messages as the chat shows them, as the drop-import preview does -->
+{#snippet sharedMessages(scope: string)}
+	<ChatMessages messages={[...filterByLeafNodeId(messages, leafOf(scope))]} />
+{/snippet}
+
+{#snippet signIn()}
+	<div class="flex flex-col gap-4">
+		<p class="text-body-sm text-muted-foreground">{TEXT.SIGN_IN_HINT}</p>
+
+		<Button
+			disabled={huggingFace.isSigningInWithHf}
+			onclick={() => huggingFace.signInWithHuggingFacePopup()}
+		>
+			{#if huggingFace.isSigningInWithHf}
+				<Loader2 class="animate-spin" />
+			{:else}
+				<HfLogo />
+			{/if}
+
+			{TEXT.SIGN_IN}
+		</Button>
+
+		{#if huggingFace.isSigningInWithHf}
+			<p class="text-caption text-muted-foreground">
+				{TEXT.SIGN_IN_PENDING}
+				<button class="underline" onclick={() => huggingFace.cancelSignInWithHf()} type="button">
+					{TEXT.SIGN_IN_CANCEL}
+				</button>
+			</p>
+		{:else if huggingFace.oauthError}
+			<p class="text-caption text-destructive">{huggingFace.oauthError}</p>
+		{/if}
+	</div>
+{/snippet}
+
 {#if HUGGING_FACE_ENABLED}
 	<HfShareDialog
 		bind:open={() => options !== null, (open) => !open && (uiStore.conversationShare = null)}
@@ -81,7 +131,10 @@
 		{buildTrace}
 		onCopyLink={(url) => void copyToClipboard(url, TEXT.LINK_COPIED)}
 		onShared={() => toast.success(TEXT.SHARED)}
+		onSignOut={() => void signOutOfHuggingFace()}
 		{scopes}
+		{sharedMessages}
+		{signIn}
 		subject={conversation ? TEXT.subject(conversation.name) : TEXT.SUBJECT_FALLBACK}
 	/>
 {/if}

@@ -31,6 +31,8 @@
 #   endif
 #elif defined(_AIX)
 #include <sys/limits.h>
+#elif defined(__HAIKU__)
+#include <limits.h>
 #else
 #include <sys/syslimits.h>
 #endif
@@ -595,6 +597,10 @@ static gguf_split_info get_gguf_split_info(const std::string & path) {
     }
 
     return {std::move(prefix), std::move(tag), index, count};
+}
+
+std::string common_download_get_tag(const std::string & path) {
+    return get_gguf_split_info(path).tag;
 }
 
 // Q4_0 -> 4, F16 -> 16, NVFP4 -> 4, Q8_K_M -> 8, etc

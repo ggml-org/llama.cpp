@@ -88,6 +88,15 @@ void llama_model_lfm3::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_memory_i * llama_model_lfm3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // the non-causal decision graph reads the whole prompt in one batch, nothing is kept
+    if (!hparams.causal_attn) {
+        return nullptr;
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_graph_params & params) const {
     if (!hparams.causal_attn) {
         return std::make_unique<graph<true>>(params);
