@@ -1231,8 +1231,7 @@ struct llama_moe_cache::impl {
 
     // returns true if one allocation of size bytes fits
     // sizes <= max_size are packed into shared buffers by ggml_backend_buft_alloc_buffer_n_default and never probed
-    // only Vulkan devices are probed; probed results are cached per buffer type as [max_ok, min_fail)
-    // when no_alloc is true, sizes below min_fail are assumed to fit without allocating
+    // only Vulkan devices are probed up to max_probe (or assumed to fit when no_alloc is true)
     // if probed_buf is non-null, a successful probe allocation is kept there for reuse
     // TODO: replace probe_fits with ggml_backend_buft_get_max_alloc_size needs ggml interface change
     //  see pullrequest https://github.com/ggml-org/llama.cpp/pull/31139
@@ -1242,40 +1241,21 @@ struct llama_moe_cache::impl {
             return true;
         }
 
-        static std::mutex mutex;
-        struct probe_state {
-            size_t max_ok;   // largest allocation known to succeed
-            size_t min_fail; // smallest allocation known to fail
-        };
-        static std::unordered_map<ggml_backend_buffer_type_t, probe_state> states;
+        // LLAMA_MOE_CACHE_PROBE_ALLOC=0 disables probing Vulkan allocation limits above max_size
+        const char * env_probe = getenv("LLAMA_MOE_CACHE_PROBE_ALLOC");
+        const bool enable_probe = env_probe == nullptr || *env_probe == '\0' || atoi(env_probe) != 0;
 
-        std::lock_guard<std::mutex> lock(mutex);
-
-        auto it = states.find(buft);
-        if (it == states.end()) {
-            // LLAMA_MOE_CACHE_PROBE_ALLOC=0 disables probing Vulkan allocation limits above max_size
-            const char * env_probe = getenv("LLAMA_MOE_CACHE_PROBE_ALLOC");
-            const bool enable_probe = env_probe == nullptr || *env_probe == '\0' || atoi(env_probe) != 0;
-
-            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-            ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            const bool can_probe = reg != nullptr && enable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
-
-            const size_t alignment = ggml_backend_buft_get_alignment(buft);
-            const uint64_t gib = (uint64_t) 1 << 30;
-            const size_t max_probe = alignment < 4*gib ? (size_t) std::min<uint64_t>(4*gib - alignment, (uint64_t) SIZE_MAX) : 0;
-
-            // sizes > max_probe (or > max_size when probing is disabled) fail without allocating
-            const size_t limit = can_probe ? max_probe : max_size;
-            const size_t min_fail = limit < SIZE_MAX ? limit + 1 : SIZE_MAX;
-            it = states.emplace(buft, probe_state { max_size, min_fail }).first;
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const bool can_probe = reg != nullptr && enable_probe && ggml_backend_reg_name(reg) == std::string("Vulkan");
+        if (!can_probe) {
+            return false;
         }
 
-        probe_state & st = it->second;
-        if (size <= st.max_ok) {
-            return true;
-        }
-        if (size >= st.min_fail) {
+        const size_t alignment = ggml_backend_buft_get_alignment(buft);
+        const uint64_t gib = (uint64_t) 1 << 30;
+        const size_t max_probe = alignment < 4*gib ? (size_t) std::min<uint64_t>(4*gib - alignment, (uint64_t) SIZE_MAX) : 0;
+        if (size > max_probe) {
             return false;
         }
         if (no_alloc) {
@@ -1284,15 +1264,9 @@ struct llama_moe_cache::impl {
 
         ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, size));
         const bool ok = buf != nullptr;
-        if (ok) {
-            if (probed_buf != nullptr) {
-                *probed_buf = std::move(buf);
-            }
-            st.max_ok = size;
-        } else {
-            st.min_fail = size;
+        if (ok && probed_buf != nullptr) {
+            *probed_buf = std::move(buf);
         }
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         LLAMA_LOG_INFO("%s: %s: probe allocation size %.2f MiB %s\n", __func__,
             ggml_backend_dev_name(dev), size/1024.0/1024.0, ok ? "ok" : "failed");
         return ok;
