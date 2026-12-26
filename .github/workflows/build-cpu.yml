@@ -51,8 +51,10 @@ jobs:
         include:
           - build: 'x64'
             os: ubuntu-26.04
+            timestamps: ON
           - build: 'arm64'
             os: ubuntu-26.04-arm
+            timestamps: OFF
 
     runs-on: ${{ matrix.os }}
 
@@ -76,6 +78,10 @@ jobs:
             libjpeg-dev build-essential ninja-build libssl-dev \
             git-lfs
 
+      - name: Install ICU
+        if: matrix.timestamps == 'ON'
+        run: sudo apt-get install -y --no-install-recommends libicu-dev
+
       - name: Python Dependencies
         id: python_depends
         run: |
@@ -98,7 +104,8 @@ jobs:
           cmake -B build -G Ninja \
             -DGGML_NATIVE=OFF \
             -DLLAMA_FATAL_WARNINGS=ON \
-            -DGGML_RPC=ON
+            -DGGML_RPC=ON \
+            -DMTMD_SPIKE_WORD_TIMESTAMPS=${{ matrix.timestamps }}
           time cmake --build build --config Release -j $(nproc)
 
       - name: ccache-buckets-save
@@ -118,6 +125,20 @@ jobs:
         run: |
           cd build
           ctest -L main --verbose --timeout 900
+          if [[ "${{ matrix.timestamps }}" == "ON" ]]; then
+            ./bin/test-mtmd-impl
+            ./bin/test-mtmd-model -p cohere_asr_v2
+          else
+            set +e
+            output=$(MTMD_WORD_TIMESTAMPS=1 ./bin/llama-mtmd-cli -m missing.gguf --mmproj missing-mmproj.gguf 2>&1)
+            status=$?
+            set -e
+            if [[ $status -eq 0 ]]; then
+              printf 'timestamp request unexpectedly succeeded in an OFF build\n'
+              exit 1
+            fi
+            grep -F -- '-DMTMD_SPIKE_WORD_TIMESTAMPS=ON' <<< "$output"
+          fi
 
       - name: Test llama2c conversion
         id: llama2c_test
