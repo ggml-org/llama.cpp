@@ -439,6 +439,150 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
 
 #undef HTP_POWER_PROFILE_ENTRY
 
+#define HTP_IDLE_RELEASE_USEC      2000000 // release the power requests after this time without work
+#define HTP_PEEK_TIMEOUT_USEC      50000
+#define HTP_PEEK_IDLE_TIMEOUT_USEC 500000
+
+static int htp_power_acquire(struct htp_context * ctx) {
+    const struct htp_power_profile * pwr = &htp_power_profiles[ctx->power_mode];
+    int err;
+
+    // Set client class
+    {
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(HAP_power_request_t));
+        request.type    = HAP_power_set_apptype;
+        request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            return err;
+        }
+    }
+
+    // DCVS setup
+    {
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(request));
+
+        request.type                              = HAP_power_set_DCVS_v3;
+        request.dcvs_v3.set_dcvs_enable           = TRUE;
+        request.dcvs_v3.dcvs_enable               = pwr->dcvs_enable;
+        request.dcvs_v3.set_bus_params            = TRUE;
+        request.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
+        request.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
+        request.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
+        request.dcvs_v3.set_core_params           = TRUE;
+        request.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
+        request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
+        request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
+        request.dcvs_v3.set_sleep_disable         = TRUE;
+        request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
+
+#if (__HEXAGON_ARCH__ >= 79)
+        HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+        if (ctx->power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE) {
+            HAP_set_ddr_perf_mode(&request, 1);
+        }
+#endif
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            return err;
+        }
+
+        memset(&request, 0, sizeof(request));
+        request.type         = HAP_power_set_HVX;
+        request.hvx.power_up = TRUE;
+        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+            return err;
+        }
+    }
+
+#if __HVX_ARCH__ >= 75
+    {
+        // Power on HMX and set HMX clock
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(HAP_power_request_t));
+        request.type = HAP_power_set_HMX_v2;
+        request.hmx_v2.set_power     = TRUE;
+        request.hmx_v2.power_up      = TRUE;
+        request.hmx_v2.set_clock     = TRUE;
+        request.hmx_v2.target_corner = pwr->hmx_target_corner;
+        request.hmx_v2.min_corner    = pwr->hmx_min_corner;
+        request.hmx_v2.max_corner    = pwr->hmx_max_corner;
+        request.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
+        FARF(ALWAYS, "Setting HMX clock\n");
+        err = HAP_power_set((void *) ctx, &request);
+        if (err != AEE_SUCCESS) {
+            FARF(ERROR, "ggml-hex: error setting HMX clock.");
+            return err;
+        }
+    }
+#else
+    {
+        // Power on HMX
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(HAP_power_request_t));
+        request.type         = HAP_power_set_HMX;
+        request.hmx.power_up = TRUE;
+        FARF(ALWAYS, "Powering HMX on\n");
+        err = HAP_power_set((void *) ctx, &request);
+        if (err != AEE_SUCCESS) {
+            FARF(ERROR, "ggml-hex: error powering on HMX.");
+            return err;
+        }
+    }
+#endif
+
+    return AEE_SUCCESS;
+}
+
+// HMX is not locked between batches (hmx_queue_suspend), so it can be powered off here
+static void htp_power_release(struct htp_context * ctx) {
+    HAP_power_request_t request;
+    int err;
+
+    memset(&request, 0, sizeof(request));
+#if __HVX_ARCH__ >= 75
+    request.type             = HAP_power_set_HMX_v2;
+    request.hmx_v2.set_power = TRUE;
+    request.hmx_v2.power_up  = FALSE;
+#else
+    request.type         = HAP_power_set_HMX;
+    request.hmx.power_up = FALSE;
+#endif
+    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        FARF(ERROR, "ggml-hex: error powering off HMX: 0x%08x", (unsigned) err);
+    }
+
+    memset(&request, 0, sizeof(request));
+    request.type         = HAP_power_set_HVX;
+    request.hvx.power_up = FALSE;
+    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        FARF(ERROR, "ggml-hex: error powering off HVX: 0x%08x", (unsigned) err);
+    }
+
+    memset(&request, 0, sizeof(request));
+    request.type                              = HAP_power_set_DCVS_v3;
+    request.dcvs_v3.set_dcvs_enable           = TRUE;
+    request.dcvs_v3.dcvs_enable               = TRUE;
+    request.dcvs_v3.dcvs_option               = HAP_DCVS_V2_POWER_SAVER_MODE;
+    request.dcvs_v3.set_bus_params            = TRUE;
+    request.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_DISABLE;
+    request.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_DISABLE;
+    request.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_DISABLE;
+    request.dcvs_v3.set_core_params           = TRUE;
+    request.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_DISABLE;
+    request.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_DISABLE;
+    request.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_DISABLE;
+    request.dcvs_v3.set_sleep_disable         = TRUE;
+    request.dcvs_v3.sleep_disable             = FALSE;
+#if (__HEXAGON_ARCH__ >= 79)
+    HAP_set_ddr_perf_mode(&request, 0);
+#endif
+    if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
+        FARF(ERROR, "ggml-hex: error releasing DCVS request: 0x%08x", (unsigned) err);
+    }
+}
+
 AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
     struct htp_handle * h = (struct htp_handle *) handle;
     if (!h) {
@@ -579,95 +723,13 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
 
     HAP_setFARFRuntimeLoggingParams(0xffff, NULL, 0);
 
-    // Set client class
-    {
-        HAP_power_request_t request;
-        memset(&request, 0, sizeof(HAP_power_request_t));
-        request.type    = HAP_power_set_apptype;
-        request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    ctx->power_mode = power_mode;
 
-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-            htp_iface_stop(handle);
-            return err;
-        }
+    err = htp_power_acquire(ctx);
+    if (err != AEE_SUCCESS) {
+        htp_iface_stop(handle);
+        return err;
     }
-
-    // DCVS setup
-    {
-        HAP_power_request_t request;
-        memset(&request, 0, sizeof(request));
-
-        request.type                              = HAP_power_set_DCVS_v3;
-        request.dcvs_v3.set_dcvs_enable           = TRUE;
-        request.dcvs_v3.dcvs_enable               = pwr->dcvs_enable;
-        request.dcvs_v3.set_bus_params            = TRUE;
-        request.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
-        request.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
-        request.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
-        request.dcvs_v3.set_core_params           = TRUE;
-        request.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
-        request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
-        request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
-        request.dcvs_v3.set_sleep_disable         = TRUE;
-        request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
-
-#if (__HEXAGON_ARCH__ >= 79)
-        HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
-        if (power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE) {
-            HAP_set_ddr_perf_mode(&request, 1);
-        }
-#endif
-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-            htp_iface_stop(handle);
-            return err;
-        }
-
-        memset(&request, 0, sizeof(request));
-        request.type         = HAP_power_set_HVX;
-        request.hvx.power_up = TRUE;
-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
-            htp_iface_stop(handle);
-            return err;
-        }
-    }
-
-#if __HVX_ARCH__ >= 75
-    {
-        // Power on HMX and set HMX clock
-        HAP_power_request_t request;
-        memset(&request, 0, sizeof(HAP_power_request_t));
-        request.type = HAP_power_set_HMX_v2;
-        request.hmx_v2.set_power     = TRUE;
-        request.hmx_v2.power_up      = TRUE;
-        request.hmx_v2.set_clock     = TRUE;
-        request.hmx_v2.target_corner = pwr->hmx_target_corner;
-        request.hmx_v2.min_corner    = pwr->hmx_min_corner;
-        request.hmx_v2.max_corner    = pwr->hmx_max_corner;
-        request.hmx_v2.perf_mode     = pwr->hmx_perf_mode;
-        FARF(ALWAYS, "Setting HMX clock\n");
-        err = HAP_power_set((void *) ctx, &request);
-        if (err != AEE_SUCCESS) {
-            FARF(ERROR, "ggml-hex: error setting HMX clock.");
-            htp_iface_stop(handle);
-            return err;
-        }
-    }
-#else
-    {
-        // Power on HMX
-        HAP_power_request_t request;
-        memset(&request, 0, sizeof(HAP_power_request_t));
-        request.type         = HAP_power_set_HMX;
-        request.hmx.power_up = TRUE;
-        FARF(ALWAYS, "Powering HMX on\n");
-        err = HAP_power_set((void *) ctx, &request);
-        if (err != AEE_SUCCESS) {
-            FARF(ERROR, "ggml-hex: error powering on HMX.");
-            htp_iface_stop(handle);
-            return err;
-        }
-    }
-#endif
 
     ctx->n_threads = n_threads;
     ctx->n_hvx     = n_hvx;
@@ -1522,18 +1584,37 @@ static void htp_main_thread(void * context) {
     struct htp_context * ctx = (struct htp_context *) context;
 
     FARF(HIGH, "htp-main-thread: started");
-    unsigned n_err = 0;
+    unsigned n_err     = 0;
+    uint32_t idle_usec = 0;
+    bool     idle      = false;
 
     while (!atomic_load(&ctx->killed)) {
+        const uint32_t timeout_usec = idle ? HTP_PEEK_IDLE_TIMEOUT_USEC : HTP_PEEK_TIMEOUT_USEC;
+
         uint32_t flags = 0;
         uint32_t num_buffers = 0;
         uint32_t message_length = 0;
 
-        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
+        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, timeout_usec);
         if (err == 0) {
-            n_err = 0;
+            n_err     = 0;
+            idle_usec = 0;
+            if (idle) {
+                int perr = htp_power_acquire(ctx);
+                if (perr != 0) {
+                    FARF(ERROR, "ggml-hex: error restoring power requests: 0x%08x", (unsigned) perr);
+                }
+                idle = false;
+            }
             process_ops(ctx);
         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
+            if (!idle) {
+                idle_usec += timeout_usec;
+                if (idle_usec >= HTP_IDLE_RELEASE_USEC) {
+                    htp_power_release(ctx);
+                    idle = true;
+                }
+            }
             continue;
         } else {
             ++n_err;
