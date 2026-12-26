@@ -1,5 +1,8 @@
 #include "models.h"
+#include "lfm3-kkk.h"
+#include "../llama-impl.h"
 #include "../llama-memory-hybrid-iswa.h"
+#include <cmath>
 
 void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
@@ -9,7 +12,6 @@ void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {
         hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
     }
 
-    // LFM3 always mixes full and sliding window attention layers
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
     if (!hparams.is_swa_any()) {
         throw std::runtime_error("LFM3 requires sliding window attention layers");
@@ -19,7 +21,10 @@ void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa);
 
-    // d1: full attention layers read the prompt both ways, sliding window layers stay causal
+    float kkk_sys_temp = lfm3_kkk::KKK_DEFAULT_SYS_TEMP;
+    ml.get_key("lfm3.kkk.sys_temp", kkk_sys_temp, /*required=*/false);
+    lfm3_kkk::set_gguf_sys_temp(kkk_sys_temp);
+
     if (!hparams.causal_attn) {
         hparams.non_causal_type = LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY;
     }
@@ -40,14 +45,14 @@ void llama_model_lfm3::load_arch_tensors(llama_model_loader &) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
     }
 
-    int rope_freqs_flag = 0;
+    ggml_tensor * first_rope_freqs = nullptr;
+    int kkk_layers_found = 0;
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
 
         layer.attn_norm      = create_tensor(tn(LLM_TENSOR_ATTN_NORM,      "weight", i), {n_embd}, 0);
         layer.ffn_norm       = create_tensor(tn(LLM_TENSOR_FFN_NORM,       "weight", i), {n_embd}, 0);
-        // absent when use_sandwich_norm is false
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
         layer.ffn_post_norm  = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM,  "weight", i), {n_embd}, TENSOR_NOT_REQUIRED);
         if ((layer.attn_post_norm == nullptr) != (layer.ffn_post_norm == nullptr)) {
@@ -59,7 +64,6 @@ void llama_model_lfm3::load_arch_tensors(llama_model_loader &) {
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
 
         if (!hparams.is_recr(i)) {
-            // note: n_embd_head_k * n_head may differ from n_embd
             const int64_t n_embd_q = n_embd_head_k * n_head;
             const int64_t n_embd_k = hparams.n_embd_k_gqa(i);
             const int64_t n_embd_v = hparams.n_embd_v_gqa(i);
@@ -72,19 +76,47 @@ void llama_model_lfm3::load_arch_tensors(llama_model_loader &) {
 
             create_tensor_qkv(layer, i, n_embd, n_embd_q, n_embd_k, n_embd_v, 0);
 
-            layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_q, n_embd}, 0);
-
-            layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_head}, 0);
+            layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_q, n_embd}, 0);
+            layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd,   n_head}, 0);
 
             if (!hparams.is_swa(i)) {
-                layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_embd_head_k / 2}, rope_freqs_flag);
-                rope_freqs_flag = TENSOR_DUPLICATED;
+                layer.attn_kk_compress = create_tensor(tn(LLM_TENSOR_ATTN_KK_COMPRESS, "weight", i), {64, lfm3_kkk::KKK_POLY_DIM}, TENSOR_NOT_REQUIRED);
+                ggml_tensor * t_og = create_tensor(tn(LLM_TENSOR_ATTN_OCEAN_GATE,  i), {n_head}, TENSOR_NOT_REQUIRED);
+                ggml_tensor * t_hg = create_tensor(tn(LLM_TENSOR_ATTN_HARBOR_GATE, i), {n_head}, TENSOR_NOT_REQUIRED);
+                if (layer.attn_kk_compress != nullptr && t_og != nullptr && t_hg != nullptr) {
+                    lfm3_kkk::register_layer_weights(i, layer.attn_kk_compress, t_og, t_hg, n_embd_head_k, n_head, hparams.n_head_kv(i));
+                    kkk_layers_found++;
+                }
+
+                if (first_rope_freqs == nullptr) {
+                    first_rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_embd_head_k / 2}, 0);
+                }
+                layer.rope_freqs = first_rope_freqs;
             }
         } else {
             layer.shortconv.conv     = create_tensor(tn(LLM_TENSOR_SHORTCONV_CONV,    "weight", i), {hparams.n_shortconv_l_cache, n_embd}, 0);
             layer.shortconv.in_proj  = create_tensor(tn(LLM_TENSOR_SHORTCONV_INPROJ,  "weight", i), {n_embd, 3 * n_embd}, 0);
             layer.shortconv.out_proj = create_tensor(tn(LLM_TENSOR_SHORTCONV_OUTPROJ, "weight", i), {n_embd, n_embd}, 0);
         }
+    }
+
+    if (kkk_layers_found > 0) {
+        // Set all attention layers to 4096 sliding window mode for native llama_kv_cache, so with -c 10485760 (10M) KV cache allocates only O(1) Fairway window
+        for (int i = 0; i < n_layer; ++i) {
+            if (!hparams.is_recr(i)) {
+                hparams.is_swa_impl[i] = true;
+            }
+        }
+        hparams.n_swa = lfm3_kkk::KKK_DEFAULT_N_CTX;
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hparams.n_ctx_train = 10485760;
+
+        lfm3_kkk::init_vocab_router(&vocab);
+        LLAMA_LOG_INFO("%s: KKK-Attention v4.0 enabled (%d global layers, poly_dim=%lld, fairway_swa=%u, sys_temp=%.3f, sdpa_top_k=%lld)\n",
+                       __func__, kkk_layers_found, (long long) lfm3_kkk::KKK_POLY_DIM,
+                       hparams.n_swa, lfm3_kkk::get_gguf_sys_temp(), (long long) lfm3_kkk::compute_sdpa_top_k());
+    } else {
+        LLAMA_LOG_INFO("%s: using standard LFM3 attention (no KKK weights in GGUF)\n", __func__);
     }
 }
 
@@ -98,6 +130,7 @@ llama_memory_i * llama_model_lfm3::create_memory(const llama_memory_params & par
 }
 
 std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_graph_params & params) const {
+
     if (!hparams.causal_attn) {
         return std::make_unique<graph<true>>(params);
     }
@@ -122,13 +155,40 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
         k = build_norm(k, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
         cb(k, "model.layers.{}.self_attn.k_layernorm", il);
 
-        q = build_rope(q, inp_pos, il);
-        k = build_rope(k, inp_pos, il);
+        ggml_tensor * q_nope_raw = q;
+        ggml_tensor * k_nope_raw = k;
+
+        if (model.layers[il].attn_kk_compress != nullptr) {
+            q = ggml_rope_ext(ctx0, q, inp_pos, model.layers[il].rope_freqs,
+                hparams.n_rot(il), hparams.rope_type, hparams.n_ctx_orig_yarn,
+                hparams.rope_freq_base_train, hparams.rope_freq_scale_train,
+                0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(ctx0, k, inp_pos, model.layers[il].rope_freqs,
+                hparams.n_rot(il), hparams.rope_type, hparams.n_ctx_orig_yarn,
+                hparams.rope_freq_base_train, hparams.rope_freq_scale_train,
+                0.0f, 1.0f, 0.0f, 0.0f);
+        } else {
+            q = build_rope(q, inp_pos, il);
+            k = build_rope(k, inp_pos, il);
+        }
+
+        lfm3_kkk::PreparedKkkStep kkk_prep;
+        if (!decision && model.layers[il].attn_kk_compress != nullptr) {
+            kkk_prep = lfm3_kkk::prepare_kkk_memory(
+                ctx0, gf, hparams, model.layers[il],
+                q_nope_raw, k_nope_raw, v,
+                n_tokens, il, ubatch.token, ubatch.n_tokens, ubatch.pos);
+        }
 
         ggml_tensor * attn_out = build_attn(inp_attn,
                 NULL, NULL,
                 q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
         cb(attn_out, "attn_out", il);
+
+        if (kkk_prep.enabled) {
+            attn_out = lfm3_kkk::fuse_kkk_streams(
+                ctx0, attn_out, q, kkk_prep, n_tokens, n_embd_head, n_head_il, il);
+        }
 
         ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, cur_in);
         gate = ggml_sigmoid(ctx0, gate);
@@ -150,7 +210,6 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
 
     ggml_build_forward_expand(gf, cur);
 
-    // decision: no memory, the whole prompt is read in one batch
     auto * inp_hybrid = decision ? nullptr : build_inp_mem_hybrid_iswa();
     auto * inp_attn   = decision ? build_attn_inp_no_cache() : nullptr;
 

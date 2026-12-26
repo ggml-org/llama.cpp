@@ -249,9 +249,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
 }
 
 bool llama_kv_cache_iswa::get_can_shift() const {
+    // ADR-011: kv_base and kv_swa execute independent K-shift updates in init_update(),
+    // so differing ring sizes (full vs SWA) do not prevent context shifting.
     return kv_base->get_can_shift() &&
-           kv_swa->get_can_shift() &&
-           kv_base->get_size() == kv_swa->get_size();
+           kv_swa->get_can_shift();
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
