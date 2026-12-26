@@ -2904,14 +2904,14 @@ struct test_roll : public test_case {
     const int shift1;
     const int shift3;
     const int shift4;
-    const bool permute;
+    const int permute;
     const std::array<int64_t, 4> ne_a;
 
     std::string vars() override {
         return VARS_TO_STR6(shift0, shift1, shift3, shift4, permute, ne_a);
     }
 
-    test_roll(int shift0 = 3, int shift1 = -2, int shift3 = 1, int shift4 = -1, bool permute = false,
+    test_roll(int shift0 = 3, int shift1 = -2, int shift3 = 1, int shift4 = -1, int permute = 0,
             std::array<int64_t, 4> ne_a = {10, 5, 4, 3})
         : shift0(shift0), shift1(shift1), shift3(shift3), shift4(shift4), permute(permute), ne_a(ne_a) {}
 
@@ -2921,7 +2921,7 @@ struct test_roll : public test_case {
 
         if (permute) {
             // ggml_roll only requires nb[0] == type size, so a permuted src is valid
-            a = ggml_permute(ctx, a, 0, 2, 1, 3);
+            a = permute == 2 ? ggml_permute(ctx, a, 0, 3, 2, 1) : ggml_permute(ctx, a, 0, 2, 1, 3);
             ggml_set_name(a, "a_permuted");
         }
 
@@ -4884,6 +4884,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_roll(3, -2, 1, -1, true));
     test_cases.emplace_back(new test_roll(0, 0, 0, 0, false, {1, 1, 1, 1}));
     test_cases.emplace_back(new test_roll(0, 0, 0, 0, true));
+    test_cases.emplace_back(new test_roll(-9, 2, -3, 1, 2));
+    test_cases.emplace_back(new test_roll(9, -3, 4, -2, 1));
     test_cases.emplace_back(new test_roll(256, 0, 0, 0, false, {257, 1, 1, 1}));
     test_cases.emplace_back(new test_roll(-16, 6, -2, 1, false, {17, 7, 3, 2}));
     test_cases.emplace_back(new test_roll(0, 32768, 0, 0, false, {2, 32770, 1, 1}));

@@ -1876,7 +1876,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ARANGE:
             return true;
         case GGML_OP_ROLL:
-            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op);
         case GGML_OP_FLASH_ATTN_EXT:
             if (ggml_flash_attn_ext_has_bias(op)) {
                 return false;
