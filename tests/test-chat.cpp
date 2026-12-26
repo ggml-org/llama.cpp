@@ -9922,6 +9922,47 @@ static void test_tool_choice_prompt_hints() {
     assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
 }
 
+static void test_tool_calls_keep_to_parallel_tool_calls() {
+    LOG_DBG("%s\n", __func__);
+    // Qwen3 writes each call in its own <tool_call> block (per-call format, no section)
+    auto tmpls = read_templates("models/templates/Qwen-Qwen3-0.6B.jinja");
+
+    common_chat_templates_inputs base;
+    base.messages = { message_user };
+    base.tools = {
+        { "ping", "Ping", R"({"type":"object","properties":{}})" },
+        { "pong", "Pong", R"({"type":"object","properties":{}})" },
+    };
+    base.add_generation_prompt = true;
+    base.reasoning_format      = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+    const std::string ping = "<tool_call>\n{\"name\": \"ping\", \"arguments\": {}}\n</tool_call>";
+    const std::string pong = "<tool_call>\n{\"name\": \"pong\", \"arguments\": {}}\n</tool_call>";
+    auto accepts = [&](const common_chat_tool_choice & choice, bool parallel, const std::string & output) {
+        auto inputs                = base;
+        inputs.tool_choice         = choice;
+        inputs.parallel_tool_calls = parallel;
+        auto params                = common_chat_templates_apply(tmpls.get(), inputs);
+        // a lazy grammar starts at its trigger, the <tool_call> that opens output
+        const std::string constrained = params.grammar_lazy ? output : params.generation_prompt + output;
+        auto grammar = build_grammar(params.grammar);
+        return match_string_detailed(fake_tokenize({}, constrained), grammar.get()).success;
+    };
+    const common_chat_tool_choice auto_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    const common_chat_tool_choice required    = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    const common_chat_tool_choice named       = common_chat_tool_choice_parse_oaicompat(
+        json{{"type", "function"}, {"function", {{"name", "ping"}}}}, base.tools);
+
+    // parallel_tool_calls=false: one block, whatever tool_choice is
+    for (const auto & choice : { auto_choice, required, named }) {
+        assert_equals(true, accepts(choice, false, ping));
+        assert_equals(false, accepts(choice, false, ping + "\n" + ping));
+        assert_equals(true, accepts(choice, true, ping + "\n" + ping));
+    }
+    assert_equals(false, accepts(named, false, pong));
+    assert_equals(false, accepts(named, true, ping + "\n" + pong));
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -10404,6 +10445,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_prompt_parts();
         test_tool_choice_prompt_hints();
+        test_tool_calls_keep_to_parallel_tool_calls();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();
