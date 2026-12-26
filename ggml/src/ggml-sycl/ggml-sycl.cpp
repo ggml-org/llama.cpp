@@ -3425,7 +3425,8 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #ifdef GGML_SYCL_F16
     bool use_fp16 = true;  // TODO(Yu) SYCL capability check
 #else
-    bool use_fp16 = false;
+    // GGML_SYCL_DYNAMIC_PRECISION=F16 lets the library GEMM convert src1 to f16 as in an F16 build
+    bool use_fp16 = g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F16;
 #endif
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
