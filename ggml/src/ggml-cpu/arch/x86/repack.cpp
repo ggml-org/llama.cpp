@@ -512,6 +512,76 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 }
 
 //
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVX512VNNI__)
+static float dot_q3_K_q8_K_avx2(const block_q3_K & w, const block_q8_K & x) {
+    int8_t scales[16];
+    for (int i = 0; i < 4; ++i) {
+        scales[i] = (w.scales[i] & 15) | ((w.scales[i + 8] & 3) << 4);
+        scales[i + 4] = (w.scales[i] >> 4) | (((w.scales[i + 8] >> 2) & 3) << 4);
+        scales[i + 8] = (w.scales[i + 4] & 15) | (((w.scales[i + 8] >> 4) & 3) << 4);
+        scales[i + 12] = (w.scales[i + 4] >> 4) | ((w.scales[i + 8] >> 6) << 4);
+    }
+    for (int i = 0; i < 16; ++i) scales[i] -= 32;
+    __m256 acc = _mm256_setzero_ps();
+    for (int base = 0; base < QK_K; base += 16) {
+        int16_t qw[16], qx[16];
+        for (int j = 0; j < 16; ++j) {
+            const int k = base + j, chunk = k / 32, lane = k % 32;
+            const int q = ((w.qs[lane] >> (2 * chunk)) & 3) -
+                          (((w.hmask[lane] >> chunk) & 1) ? 0 : 4);
+            qw[j] = (int16_t)(q * scales[k / 16]); qx[j] = x.qs[k];
+        }
+        const __m256i a = _mm256_loadu_si256((const __m256i *)qw);
+        const __m256i b = _mm256_loadu_si256((const __m256i *)qx);
+        const __m256i p = _mm256_madd_epi16(a, b);
+        acc = _mm256_add_ps(acc, _mm256_cvtepi32_ps(p));
+    }
+    float lanes[8]; _mm256_storeu_ps(lanes, acc);
+    float sum = 0.0f; for (float v : lanes) sum += v;
+    return sum * GGML_CPU_FP16_TO_FP32(w.d) * x.d;
+}
+
+static void ggml_q3_Kx8_avx2_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+        const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK_K;
+    const block_q3_Kx8 * packed = (const block_q3_Kx8 *) vx;
+    const block_q8_K * inputs = (const block_q8_K *) vy;
+    for (int y = 0; y < nr; ++y) {
+        for (int x = 0; x < nc / 8; ++x) {
+            float sums[8] = {};
+            for (int b = 0; b < nb; ++b) {
+                const block_q3_Kx8 & src = packed[x * nb + b];
+                for (int c = 0; c < 8; ++c) {
+                    block_q3_K w{};
+                    w.d = src.d[c];
+                    for (int i = 0; i < QK_K / 8; ++i) w.hmask[i] = src.hmask[i * 8 + c];
+                    for (int i = 0; i < QK_K / 4; ++i) w.qs[i] = src.qs[i * 8 + c];
+                    for (int i = 0; i < QK_K / 16; ++i) w.scales[i] = src.scales[i * 8 + c];
+                    sums[c] += dot_q3_K_q8_K_avx2(w, inputs[y * nb + b]);
+                }
+            }
+            for (int c = 0; c < 8; ++c) s[y * bs + x * 8 + c] = sums[c];
+        }
+    }
+}
+#endif
+
+void ggml_gemv_q3_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVX512VNNI__)
+    ggml_q3_Kx8_avx2_impl(n, s, bs, vx, vy, nr, nc);
+#else
+    ggml_gemv_q3_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_q3_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVX512VNNI__)
+    ggml_q3_Kx8_avx2_impl(n, s, bs, vx, vy, nr, nc);
+#else
+    ggml_gemm_q3_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
 // GEMV/GEMM templates
 //
 
