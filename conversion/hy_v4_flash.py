@@ -648,3 +648,9 @@ class HYV4FlashVisionModel(MmprojModel):
         if ("mm.0." in new_name or "mm.2." in new_name) and new_name.endswith(".weight"):
             return gguf.GGMLQuantizationType.F16 if self.ftype == gguf.LlamaFileType.MOSTLY_F16 else gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+
+@ModelBase.register("HYV4VLForConditionalGeneration")
+class HYV4VLVisionModel(HYV4FlashVisionModel):
+    model_arch = gguf.MODEL_ARCH.MMPROJ
+    projector_type = gguf.VisionProjectorType.HY_V4_VL
