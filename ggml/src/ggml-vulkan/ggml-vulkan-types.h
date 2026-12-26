@@ -680,14 +680,6 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
     { 6, 0, 5 }, // top_k->src[0]   == add
 };
 
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
@@ -777,30 +769,8 @@ enum topk_moe_mode {
     TOPK_MOE_COUNT,
 };
 
-enum rms_norm_mode {
-    RMS_NORM_MUL,
-    RMS_NORM_MUL_ADD,
-    RMS_NORM_MUL_ADD_MUL,
-    RMS_NORM_MUL_ROPE,
-    RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
-    RMS_NORM_VIEW_SET_ROWS,
-    RMS_NORM_COUNT,
-};
-
 static constexpr std::initializer_list<std::array<int, 3>> rope_view_set_rows_edges {
     { 1, 0, 0 }, // view->src[0]     == rope
-    { 2, 0, 1 }, // set_rows->src[0] == view
-};
-
-static constexpr std::initializer_list<std::array<int, 3>> rms_norm_mul_rope_view_set_rows_edges {
-    { 1, 0, 0 }, // mul->src[0]      == rms
-    { 2, 0, 1 }, // rope->src[0]     == mul
-    { 3, 0, 2 }, // view->src[0]     == rope
-    { 4, 0, 3 }, // set_rows->src[0] == view
-};
-
-static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_rows_edges {
-    { 1, 0, 0 }, // view->src[0]     == rms_norm
     { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
@@ -1063,20 +1033,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
-    // [src/dst 0=fp32,1=bf16][mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
-    // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
-    vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
-    vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
-    vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
-    vk_pipeline pipeline_rms_norm_set_rows_f32_f16;
+    // [src/dst 0=fp32,1=bf16]
+    std::array<vk_pipeline, 3> pipeline_rms_norm[2];
     vk_pipeline pipeline_rms_norm_partials_f32;
-    vk_pipeline pipeline_rms_norm_mul_partials_f32;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
 
@@ -1631,7 +1590,6 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
-    rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER

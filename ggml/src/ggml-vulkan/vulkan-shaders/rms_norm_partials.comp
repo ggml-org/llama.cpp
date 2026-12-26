@@ -1,30 +1,15 @@
 #version 450
 
-#include "generic_binary_head.glsl"
-#include "types.glsl"
+#include "rms_norm_head.glsl"
 
-#define STORE_DEFAULT(idx, v) data_d[get_doffset() + (idx)] = D_TYPE(v)
-#include "store_hook.glsl"
-
-#extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 
 #define BLOCK_SIZE 128
 
-layout (constant_id = 1) const bool do_multiply = false;
-#if RMS_NORM_ADD_FUSION
-layout (constant_id = 2) const bool do_post_multiply = false;
-#endif
-
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 3, std430) readonly buffer PartialsBuf {float partial_sums[];};
-
-#if RMS_NORM_ADD_FUSION
-layout (binding = 4) readonly buffer C {float data_c[];};
-layout (binding = 5) readonly buffer E {float data_e[];};
-#endif
+layout (binding = 2, std430) readonly buffer PartialsBuf {float partial_sums[];};
 
 shared FLOAT_TYPE sumsh[BLOCK_SIZE];
 
@@ -44,13 +29,12 @@ void main() {
     const uint stride_channel   = p.nb02;
     const uint stride_sample    = p.nb03;
 
-    uint32_t a_offset = samp*stride_sample + channel*stride_channel + row*stride_row + get_aoffset();
-    uint32_t b_offset = src1_idx(0, row, channel, samp) + get_boffset();
-    uint32_t d_offset = ((samp*nchannels + channel)*nrows + row)*ncols + get_doffset();
+    const uint a_offset = samp*stride_sample + channel*stride_channel + row*stride_row + p.a_offset;
+    const uint d_offset = ((samp*nchannels + channel)*nrows + row)*ncols;
 
     FLOAT_TYPE sum = FLOAT_TYPE(0.0f); // partial sum for thread in warp
 
-    uint32_t num_partials = p.param3;
+    uint32_t num_partials = p.num_partials;
     for (uint32_t i = gl_SubgroupInvocationID; i < num_partials; i += gl_SubgroupSize) {
         sum += partial_sums[i];
     }
@@ -62,29 +46,7 @@ void main() {
     }
 
     const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
-    const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
+    const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.eps));
 
-    if (do_multiply) {
-        if (ncols > p.ne10) {
-            FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
-#if RMS_NORM_ADD_FUSION
-            value += FLOAT_TYPE(data_c[d_offset + col]);
-            if (do_post_multiply) {
-                value *= FLOAT_TYPE(data_e[0]);
-            }
-#endif
-            data_d[d_offset + col] = D_TYPE(value);
-        } else {
-            FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + col]);
-#if RMS_NORM_ADD_FUSION
-            value += FLOAT_TYPE(data_c[d_offset + col]);
-            if (do_post_multiply) {
-                value *= FLOAT_TYPE(data_e[0]);
-            }
-#endif
-            data_d[d_offset + col] = D_TYPE(value);
-        }
-    } else {
-        store_result(d_offset - get_doffset() + col, scale * FLOAT_TYPE(data_a[a_offset + col]));
-    }
+    store_result(d_offset + col, scale * FLOAT_TYPE(data_a[a_offset + col]));
 }

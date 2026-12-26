@@ -27,12 +27,7 @@ void rope_store(const uint idst, const float value, const rope_params p) {
 #include "rope_yarn.glsl"
 
 uint rope_a_coord(const uint i0, const uint i01, const uint i02, const uint i03, rope_params p) {
-#if RMS_NORM_ROPE_FUSION
-    // Per-row offset in shared memory
-    const uint ix = i0;
-#else
     const uint ix = p.a_offset + i03*p.nb03 + i02*p.nb02 + i01*p.nb01 + i0;
-#endif
     return ix;
 }
 
