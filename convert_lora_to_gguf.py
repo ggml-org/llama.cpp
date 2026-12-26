@@ -83,7 +83,7 @@ class LoraTorchTensor:
                 u
                 for v in (
                     (
-                        (slice(None, None) for _ in range(len(indices) - 1))
+                        (slice(None, None) for _ in range(len(shape) - len(indices) + 1))
                         if i is Ellipsis
                         else (i,)
                     )
@@ -126,6 +126,10 @@ class LoraTorchTensor:
     def size(self, dim=None):
         assert dim is None
         return self.shape
+
+    @property
+    def ndim(self) -> int:
+        return self.dim()
 
     def dim(self) -> int:
         return len(self.shape)
@@ -277,6 +281,42 @@ def get_base_tensor_name(lora_tensor_name: str) -> str:
     base_name = base_name.replace(".lora_embedding_A", ".weight")
     base_name = base_name.replace(".lora_embedding_B", ".weight")
     return base_name
+
+
+def normalize_fused_expert_lora(
+    name: str, a: Tensor, b: Tensor, layout: dict[str, Any], hparams: dict[str, Any],
+) -> tuple[str, Tensor, Tensor]:
+    if layout["lora_A_layout"] != "grouped_by_expert" or a.ndim != 2 or b.ndim != 2:
+        raise ValueError(f"Unsupported fused expert LoRA layout for {name}")
+
+    hidden = hparams["hidden_size"]
+    intermediate = hparams["moe_intermediate_size"]
+    # PEFT saves nested parameter wrappers without the projection in the tensor name.
+    features = (b.shape[0], a.shape[1])
+    if features == (2 * intermediate, hidden):
+        projection = "gate_up_proj"
+    elif features == (hidden, intermediate):
+        projection = "down_proj"
+    else:
+        raise ValueError(f"Unexpected fused expert LoRA shapes for {name}: {a.shape}, {b.shape}")
+
+    parameter = layout["parameters"][projection]
+    experts = hparams["num_experts"]
+    if experts <= 0 or parameter["num_experts"] != experts or a.shape[0] != b.shape[1] or a.shape[0] < experts or a.shape[0] % experts:
+        raise ValueError(f"Invalid expert count or rank for {name}: {a.shape}, {b.shape}")
+
+    rank = a.shape[0] // experts
+    a = a.reshape(experts, rank, a.shape[1])
+    b_layout = parameter.get("lora_B_layout", layout.get("lora_B_layout"))
+    if b_layout == "rank_major":
+        b = b.reshape(b.shape[0], rank, experts).permute(2, 0, 1)
+    elif b_layout == "grouped_by_expert":
+        b = b.reshape(b.shape[0], experts, rank).permute(1, 0, 2)
+    else:
+        raise ValueError(f"Unsupported expert LoRA B layout for {name}: {b_layout!r}")
+
+    prefix = name.removesuffix(".weight").removesuffix(".base_layer")
+    return f"{prefix}.{projection}.weight", a, b
 
 
 def parse_args() -> argparse.Namespace:
@@ -497,10 +537,14 @@ if __name__ == '__main__':
                         else:
                             tensor_map[base_name] = PartialLoraTensor(B=tensor)
 
+                fused_expert_layout = lparams.get("unsloth_fused_expert_lora")
                 for name, tensor in tensor_map.items():
                     assert tensor.A is not None
                     assert tensor.B is not None
-                    yield (name, cast(torch.Tensor, LoraTorchTensor(tensor.A, tensor.B)))
+                    a, b = tensor.A, tensor.B
+                    if fused_expert_layout is not None and name.endswith((".mlp.experts.weight", ".mlp.experts.base_layer.weight")):
+                        name, a, b = normalize_fused_expert_lora(name, a, b, fused_expert_layout, self.hparams)
+                    yield (name, cast(torch.Tensor, LoraTorchTensor(a, b)))
 
             def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
                 dest = list(super().modify_tensors(data_torch, name, bid))
