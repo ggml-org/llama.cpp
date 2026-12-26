@@ -12,8 +12,8 @@ endif()
 
 find_package(Threads REQUIRED)
 
-option(MTMD_SPIKE_WORD_TIMESTAMPS "Enable the development CTC word timestamp spike" OFF)
-if (MTMD_SPIKE_WORD_TIMESTAMPS)
+option(MTMD_WORD_TIMESTAMPS "Enable the development CTC word timestamp spike" OFF)
+if (MTMD_WORD_TIMESTAMPS)
     find_package(ICU COMPONENTS uc REQUIRED)
 endif()
 
@@ -40,7 +40,7 @@ if (MTMD_VIDEO)
     list(APPEND MTMD_CORE_SOURCES mtmd-helper-video-ffmpeg.cpp)
 endif()
 
-if (MTMD_SPIKE_WORD_TIMESTAMPS)
+if (MTMD_WORD_TIMESTAMPS)
     list(APPEND MTMD_CORE_SOURCES mtmd-timestamps.cpp mtmd-timestamps.h)
 endif()
 
@@ -145,8 +145,8 @@ target_compile_features   (mtmd PRIVATE cxx_std_17)
 # for M_PI, set here because a unity batch can include <cmath> before the source that needs it
 target_compile_definitions(mtmd PRIVATE _USE_MATH_DEFINES)
 
-if (MTMD_SPIKE_WORD_TIMESTAMPS)
-    target_compile_definitions(mtmd PUBLIC MTMD_SPIKE_WORD_TIMESTAMPS)
+if (MTMD_WORD_TIMESTAMPS)
+    target_compile_definitions(mtmd PUBLIC MTMD_WORD_TIMESTAMPS)
     target_link_libraries(mtmd PRIVATE ICU::uc vendor::nlohmann)
 endif()
 

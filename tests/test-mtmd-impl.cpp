@@ -10,7 +10,7 @@
 #include "mtmd-internal.h"
 #include "models/models.h"
 
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
 #include "mtmd-timestamps.h"
 #include "gguf.h"
 #include "llama-cpp.h"
@@ -1830,7 +1830,7 @@ MAKE_TEST(test_qwen3a_tokens_for_frames) {
     }
 }
 
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
 struct test_ctc_event {
     int frame;
     int label;

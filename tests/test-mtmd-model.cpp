@@ -4851,7 +4851,7 @@ static bool test_cohere_ctc_output(mtmd_context * ctx, std::vector<float> & out)
         return false;
     }
     out = named.data;
-#ifdef MTMD_SPIKE_WORD_TIMESTAMPS
+#ifdef MTMD_WORD_TIMESTAMPS
     if (named.n_rows != 2) {
         return false;
     }
