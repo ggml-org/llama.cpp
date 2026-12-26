@@ -107,6 +107,13 @@ static void test_matmul(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
     struct ggml_tensor * dst   = ggml_mul_mat(ctx, src0, src1);
     ggml_build_forward_expand(gf, dst);
 
+    // Compare the same input row alone and in a batch on the reference path.
+    ggml_tensor * single = nullptr;
+    if (M > 1 && (quant_type == GGML_TYPE_Q4_K || quant_type == GGML_TYPE_Q6_K)) {
+        single = ggml_mul_mat(ctx, src0, ggml_view_1d(ctx, src1, N, 0));
+        ggml_build_forward_expand(gf, single);
+    }
+
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
 
     fill_tensor(src1, src1_ref, M, N, GGML_TYPE_F32);
@@ -115,6 +122,13 @@ static void test_matmul(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
     cpu_set_use_ref(backend, true);
     ggml_backend_graph_compute(backend, gf);
     ggml_backend_tensor_get(dst, dst_out, 0, ggml_nbytes(dst));
+    if (single) {
+        ggml_backend_tensor_get(single, dst_tiled, 0, ggml_nbytes(single));
+        if (memcmp(dst_out, dst_tiled, ggml_nbytes(single)) != 0) {
+            fprintf(stderr, "reference %s differs between one row and %lld rows\n", ggml_type_name(quant_type), (long long) M);
+            ++n_failed;
+        }
+    }
     cpu_set_use_ref(backend, false);
     ggml_backend_graph_compute(backend, gf);
     ggml_backend_tensor_get(dst, dst_tiled, 0, ggml_nbytes(dst));
