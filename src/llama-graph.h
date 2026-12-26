@@ -826,13 +826,9 @@ public:
             const llama_cparams & cparams,
             std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn,
             std::unique_ptr<llm_graph_input_rs>          inp_rs,
-            const llama_memory_hybrid_iswa_context *     mctx,
-            uint32_t extent,
-            uint32_t extent_swa) :
+            const llama_memory_hybrid_iswa_context *     mctx) :
         inp_attn(std::move(inp_attn)),
         inp_rs(std::move(inp_rs)),
-        extent(extent),
-        extent_swa(extent_swa),
         cparams(cparams),
         mctx(mctx) { }
     virtual ~llm_graph_input_mem_hybrid_iswa_rel() = default;
@@ -847,12 +843,14 @@ public:
     llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
-    // distance from the token to the cell, extent for the empty, future and more distant cells
+    // positions of the tokens and of the cells, see llama_kv_cache::set_input_k_pos()
+    ggml_tensor * self_q_pos     = nullptr; // F32 [1,        n_batch/n_stream, n_stream]
+    ggml_tensor * self_k_pos     = nullptr; // F32 [n_kv,     1,                n_stream]
+    ggml_tensor * self_k_pos_swa = nullptr; // F32 [n_kv_swa, 1,                n_stream]
+
+    // distance from the token to the cell, extent for the empty, future and more distant cells (computed in the graph)
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
-
-    const uint32_t extent;
-    const uint32_t extent_swa;
 
     const llama_cparams cparams;
 
