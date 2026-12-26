@@ -9,6 +9,12 @@ void llama_model_t5::load_arch_hparams(llama_model_loader & ml) {
         hparams.dec_start_token_id = dec_start_token_id;
     }
 
+    // older GGUFs have no logit scale, detect T5 v1.0 by its tied output and ungated FFN (v1.1 has a gated FFN and is not scaled)
+    if (!ml.get_key(LLM_KV_LOGIT_SCALE, hparams.f_logit_scale, false) &&
+        !ml.get_weight("output.weight") && !ml.get_weight("dec.blk.0.ffn_gate.weight")) {
+        hparams.f_logit_scale = 1.0f / sqrtf(float(hparams.n_embd));
+    }
+
     hparams.dec_n_layer = hparams.n_layer();
     ml.get_key(LLM_KV_DECODER_BLOCK_COUNT, hparams.dec_n_layer, false);
     // 0 decoder layers is valid (encoder-only T5 models)
@@ -258,6 +264,10 @@ llama_model_t5::graph<false>::graph(const llm_graph_params & params) : llm_graph
 
     // lm_head
     cur = build_lora_mm(model.output, cur);
+
+    if (hparams.f_logit_scale) {
+        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
