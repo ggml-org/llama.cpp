@@ -192,6 +192,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --invalid-metadata       Check that zero-valued head size / group count metadata is rejected at load time\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2274,6 +2275,44 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// metadata that is used as a divisor or a head size must be rejected at load time, not crash the loader
+static int test_invalid_metadata(const size_t seed, const float stdev, const int verbosity) {
+    GGML_UNUSED(verbosity);
+
+    struct test_case {
+        llm_arch arch;
+        bool     moe;
+        llm_kv   key;
+        const char * what;
+    };
+    const test_case cases[] = {
+        { LLM_ARCH_QWEN2,         false, LLM_KV_ATTENTION_KEY_LENGTH,          "qwen2 key_length = 0"                },
+        { LLM_ARCH_QWEN2,         false, LLM_KV_ATTENTION_VALUE_LENGTH,        "qwen2 value_length = 0"              },
+        { LLM_ARCH_MAMBA2,        false, LLM_KV_SSM_GROUP_COUNT,               "mamba2 ssm.group_count = 0"          },
+        { LLM_ARCH_GRANITE_HYBRID,false, LLM_KV_SSM_GROUP_COUNT,               "granitehybrid ssm.group_count = 0"   },
+        { LLM_ARCH_METIS16,       false, LLM_KV_SSM_GROUP_COUNT,               "metis16 ssm.group_count = 0"         },
+        { LLM_ARCH_RWKV6,         false, LLM_KV_WKV_HEAD_SIZE,                 "rwkv6 wkv.head_size = 0"             },
+        { LLM_ARCH_DEEPSEEK4,     true,  LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,  "deepseek4 output_group_count = 0"     },
+        { LLM_ARCH_DEEPSEEK41,    true,  LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,  "deepseek41 output_group_count = 0"    },
+    };
+
+    int n_fail = 0;
+    for (const test_case & tc : cases) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(tc.arch, tc.moe);
+        gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(tc.arch, tc.key).c_str(), 0);
+
+        bool rejected = false;
+        try {
+            auto model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        } catch (const std::exception &) {
+            rejected = true;
+        }
+        LOG_INF("%s: %-40s %s\n", __func__, tc.what, rejected ? "rejected" : "FAILED (model loaded)");
+        n_fail += rejected ? 0 : 1;
+    }
+    return n_fail == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2313,6 +2352,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool invalid_metadata = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2392,6 +2432,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--invalid-metadata") == 0) {
+            invalid_metadata = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2412,6 +2454,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (invalid_metadata) {
+            return test_invalid_metadata(seed, stdev, verbosity);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
