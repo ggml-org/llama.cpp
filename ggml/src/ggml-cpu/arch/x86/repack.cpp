@@ -517,6 +517,65 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 
 #if defined(__AVX2__) || defined(__AVX512F__)
 
+template<typename block_tx8>
+static inline __m256i unpack_q4_nibbles_avx2(const __m256i nibbles, const __m256i signextendlut) {
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        return nibbles;
+    } else {
+        return _mm256_shuffle_epi8(signextendlut, nibbles);
+    }
+}
+
+template<typename block_tx8>
+static inline __m256i mul_sum_q4_pairs_acc_int32x8(const __m256i acc, const __m256i lhs, const __m256i rhs) {
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        return mul_sum_us8_pairs_acc_int32x8(acc, rhs, lhs);
+    } else {
+        return mul_sum_i8_pairs_acc_int32x8(acc, lhs, rhs);
+    }
+}
+
+static inline void compute_q8_0x4_asum8(const block_q8_0x4 & blk, int32_t * dst) {
+    const __m256i four   = _mm256_set1_epi8(4);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i l0 = _mm256_loadu_si256((const __m256i *)(blk.qs));
+    const __m256i l1 = _mm256_loadu_si256((const __m256i *)(blk.qs + 32));
+    const __m256i l2 = _mm256_loadu_si256((const __m256i *)(blk.qs + 64));
+    const __m256i l3 = _mm256_loadu_si256((const __m256i *)(blk.qs + 96));
+    const __m256i s01 = _mm256_add_epi16(_mm256_maddubs_epi16(four, l0), _mm256_maddubs_epi16(four, l1));
+    const __m256i s23 = _mm256_add_epi16(_mm256_maddubs_epi16(four, l2), _mm256_maddubs_epi16(four, l3));
+    const __m256i sum16 = _mm256_add_epi16(s01, s23);
+    __m256i sum32 = _mm256_madd_epi16(sum16, ones16);
+    sum32 = _mm256_hadd_epi32(sum32, sum32);
+    sum32 = _mm256_slli_epi32(sum32, 1);
+    int32_t buf[8];
+    _mm256_storeu_si256((__m256i *)buf, sum32);
+    dst[0] = buf[0];
+    dst[1] = buf[1];
+    dst[2] = buf[4];
+    dst[3] = buf[5];
+}
+
+#if defined(__AVX512BW__) && defined(__AVX512DQ__)
+template<typename block_tx8>
+static inline __m512i unpack_q4_nibbles_avx512(const __m512i nibbles, const __m512i signextendlut) {
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        return nibbles;
+    } else {
+        return _mm512_shuffle_epi8(signextendlut, nibbles);
+    }
+}
+
+template<typename block_tx8>
+static inline __m512i mul_sum_q4_pairs_acc_int32x16(const __m512i acc, const __m512i lhs, const __m512i rhs) {
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        return mul_sum_us8_pairs_acc_int32x16(acc, rhs, lhs);
+    } else {
+        return mul_sum_i8_pairs_acc_int32x16(acc, lhs, rhs);
+    }
+}
+#endif // defined(__AVX512BW__) && defined(__AVX512DQ__)
+
 // GEMV for 8x blocks of 32 4-bit quants with a single scale factor per block
 template<typename block_tx8>
 static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, __m256i signextendlut) {
@@ -547,6 +606,23 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
         // Pointers to LHS blocks of block_q8_0 format
         const block_q8_0 * a_ptr = a_ptr_start + (y * nb);
 
+        int32_t asum_stack[512];
+        std::vector<int32_t> asum_heap;
+        int32_t * asum = nullptr;
+        if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+            asum = (nb <= 512) ? asum_stack : (asum_heap.resize(nb), asum_heap.data());
+            const __m256i eight  = _mm256_set1_epi8(8);
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            for (int64_t b = 0; b < nb; b++) {
+                const __m256i av  = _mm256_loadu_si256((const __m256i *)a_ptr[b].qs);
+                const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(eight, av), ones16);
+                const __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+                const __m128i s64  = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+                const __m128i s32  = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+                asum[b] = _mm_cvtsi128_si32(s32);
+            }
+        }
+
         // Take group of eight blocks at each pass of the loop and perform dot product operation
         for (int64_t x = 0; x < nc / 8; x++) {
 
@@ -557,22 +633,27 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
             __m256 acc_row = _mm256_setzero_ps();
 
             for (int64_t b = 0; b < nb; b++) {
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    if (b + 4 < nb) {
+                        _mm_prefetch((const char *)(b_ptr + b + 4), _MM_HINT_T0);
+                    }
+                }
                 // Load 8 blocks of 32 interleaved as 8 bytes (B0 - B7)
                 const __m256i rhs_raw_vec_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs));
                 const __m256i rhs_raw_vec_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 1);
                 const __m256i rhs_raw_vec_0123_1 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 2);
                 const __m256i rhs_raw_vec_4567_1 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs) + 3);
 
-                // 4-bit -> 8-bit - Sign is maintained
-                const __m256i rhs_vec_0123_0 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_vec_0123_0, m4b)); // B0(0-7) B1(0-7) B2(0-7) B3(0-7)
-                const __m256i rhs_vec_4567_0 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_vec_4567_0, m4b)); // B4(0-7) B5(0-7) B6(0-7) B7(0-7)
-                const __m256i rhs_vec_0123_1 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_vec_0123_1, m4b)); // B0(8-15) B1(8-15) B2(8-15) B3(8-15)
-                const __m256i rhs_vec_4567_1 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_vec_4567_1, m4b)); // B0(8-15) B1(8-15) B2(8-15) B3(8-15)
+                // 4-bit -> 8-bit (unsigned [0..15] for Q4_0, sign-extended via LUT for IQ4_NL/MXFP4)
+                const __m256i rhs_vec_0123_0 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_vec_0123_0, m4b), signextendlut); // B0(0-7) B1(0-7) B2(0-7) B3(0-7)
+                const __m256i rhs_vec_4567_0 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_vec_4567_0, m4b), signextendlut); // B4(0-7) B5(0-7) B6(0-7) B7(0-7)
+                const __m256i rhs_vec_0123_1 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_vec_0123_1, m4b), signextendlut); // B0(8-15) B1(8-15) B2(8-15) B3(8-15)
+                const __m256i rhs_vec_4567_1 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_vec_4567_1, m4b), signextendlut); // B4(8-15) B5(8-15) B6(8-15) B7(8-15)
 
-                const __m256i rhs_vec_0123_2 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_0, 4), m4b)); // B0(16-23) B1(16-23) B2(16-23) B3(16-23)
-                const __m256i rhs_vec_4567_2 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_0, 4), m4b)); // B4(16-23) B5(16-23) B6(16-23) B7(16-23)
-                const __m256i rhs_vec_0123_3 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_1, 4), m4b)); // B0(24-31) B1(24-31) B2(24-31) B3(24-31)
-                const __m256i rhs_vec_4567_3 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_1, 4), m4b)); // B4(24-31) B5(24-31) B6(24-31) B7(24-31)
+                const __m256i rhs_vec_0123_2 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_0, 4), m4b), signextendlut); // B0(16-23) B1(16-23) B2(16-23) B3(16-23)
+                const __m256i rhs_vec_4567_2 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_0, 4), m4b), signextendlut); // B4(16-23) B5(16-23) B6(16-23) B7(16-23)
+                const __m256i rhs_vec_0123_3 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_1, 4), m4b), signextendlut); // B0(24-31) B1(24-31) B2(24-31) B3(24-31)
+                const __m256i rhs_vec_4567_3 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_1, 4), m4b), signextendlut); // B4(24-31) B5(24-31) B6(24-31) B7(24-31)
 
                 // Load the scale values for the 8 blocks interleaved in block_tx8
                 __m256 col_scale_f32;
@@ -613,17 +694,21 @@ static void gemv_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 // ...........................................................................
                 // B0(28-31) B4(28-31) B1(28-31) B5(28-31) B2(28-31) B6(28-31) B3(28-31) B7(28-31) with A0(28-31)
 
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(rhs_vec_0123_0 ,_mm256_shuffle_epi32(rhs_vec_4567_0, 177), 170), _mm256_shuffle_epi32(lhs_vec_0, 0));
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_0, 177) ,rhs_vec_4567_0, 170), _mm256_shuffle_epi32(lhs_vec_0, 85));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_0, 0),   _mm256_blend_epi32(rhs_vec_0123_0 ,_mm256_shuffle_epi32(rhs_vec_4567_0, 177), 170));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_0, 85),  _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_0, 177) ,rhs_vec_4567_0, 170));
 
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(rhs_vec_0123_1 ,_mm256_shuffle_epi32(rhs_vec_4567_1, 177), 170), _mm256_shuffle_epi32(lhs_vec_0, 170));
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_1, 177) ,rhs_vec_4567_1, 170), _mm256_shuffle_epi32(lhs_vec_0, 255));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_0, 170), _mm256_blend_epi32(rhs_vec_0123_1 ,_mm256_shuffle_epi32(rhs_vec_4567_1, 177), 170));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_0, 255), _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_1, 177) ,rhs_vec_4567_1, 170));
 
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(rhs_vec_0123_2 ,_mm256_shuffle_epi32(rhs_vec_4567_2, 177), 170), _mm256_shuffle_epi32(lhs_vec_1, 0));
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_2, 177) ,rhs_vec_4567_2, 170), _mm256_shuffle_epi32(lhs_vec_1, 85));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_1, 0),   _mm256_blend_epi32(rhs_vec_0123_2 ,_mm256_shuffle_epi32(rhs_vec_4567_2, 177), 170));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_1, 85),  _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_2, 177) ,rhs_vec_4567_2, 170));
 
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(rhs_vec_0123_3 ,_mm256_shuffle_epi32(rhs_vec_4567_3, 177), 170), _mm256_shuffle_epi32(lhs_vec_1, 170));
-                iacc = mul_sum_i8_pairs_acc_int32x8(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_3, 177) ,rhs_vec_4567_3, 170), _mm256_shuffle_epi32(lhs_vec_1, 255));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_1, 170), _mm256_blend_epi32(rhs_vec_0123_3 ,_mm256_shuffle_epi32(rhs_vec_4567_3, 177), 170));
+                iacc = mul_sum_q4_pairs_acc_int32x8<block_tx8>(iacc, _mm256_shuffle_epi32(lhs_vec_1, 255), _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_3, 177) ,rhs_vec_4567_3, 170));
+
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    iacc = _mm256_sub_epi32(iacc, _mm256_set1_epi32(asum[b]));
+                }
 
                 // Accumulated values multiplied with appropriate scales
                 acc_row = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(col_scale_f32, row_scale_f32), acc_row);
@@ -668,6 +753,12 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
     __m512i signextendlutexpanded = _mm512_inserti32x8(_mm512_castsi256_si512(signextendlut), signextendlut, 1);
 
     // Take group of four block_q8_0x4 structures at each pass of the loop and perform dot product operation
+    std::vector<int32_t> asum_q4_512;
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        if (y < anr / 4) {
+            asum_q4_512.resize(nb * 16);
+        }
+    }
     for (; y < anr / 4; y += 4) {
 
         const block_q8_0x4 * a_ptrs[4];
@@ -675,6 +766,14 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
         a_ptrs[0] = a_ptr_start + (y * nb);
         for (int i = 0; i < 3; ++i) {
             a_ptrs[i + 1] = a_ptrs[i] + nb;
+        }
+
+        if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+            for (int rp = 0; rp < 4; rp++) {
+                for (int64_t b = 0; b < nb; b++) {
+                    compute_q8_0x4_asum8(a_ptrs[rp][b], asum_q4_512.data() + (rp * nb + b) * 4);
+                }
+            }
         }
 
         // Take group of two block_tx8 structures at each pass of the loop and perform dot product operation
@@ -690,6 +789,12 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
             }
 
             for (int64_t b = 0; b < nb; b++) {
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    if (b + 4 < nb) {
+                        _mm_prefetch((const char *)(b_ptr_0 + b + 4), _MM_HINT_T0);
+                        _mm_prefetch((const char *)(b_ptr_1 + b + 4), _MM_HINT_T0);
+                    }
+                }
                 // Load the sixteen blocks of quantized values interleaved with each other in chunks of eight - B0,B1 ....BE,BF
                 const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr_0[b].qs));
                 const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr_0[b].qs + 32));
@@ -717,18 +822,18 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 const __m512i rhs_raw_mat_014589CD_1 = _mm512_inserti32x8(_mm512_castsi256_si512(rhs_raw_mat_0145_1), rhs_raw_mat_89CD_1, 1);
                 const __m512i rhs_raw_mat_2367ABEF_1 = _mm512_inserti32x8(_mm512_castsi256_si512(rhs_raw_mat_2367_1), rhs_raw_mat_ABEF_1, 1);
 
-                // 4-bit -> 8-bit - Sign is maintained
-                const __m512i rhs_mat_014589CD_0 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_014589CD_0, m4bexpanded)); //B0(0-7) B1(0-7) B4(0-7) B5(0-7) B8(0-7) B9(0-7) BC(0-7) BD(0-7)
-                const __m512i rhs_mat_2367ABEF_0 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_2367ABEF_0, m4bexpanded)); //B2(0-7) B3(0-7) B6(0-7) B7(0-7) BA(0-7) BB(0-7) BE(0-7) BF(0-7)
+                // 4-bit -> 8-bit (unsigned [0..15] for Q4_0, sign-extended via LUT for IQ4_NL/MXFP4)
+                const __m512i rhs_mat_014589CD_0 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_014589CD_0, m4bexpanded), signextendlutexpanded); //B0(0-7) B1(0-7) B4(0-7) B5(0-7) B8(0-7) B9(0-7) BC(0-7) BD(0-7)
+                const __m512i rhs_mat_2367ABEF_0 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_2367ABEF_0, m4bexpanded), signextendlutexpanded); //B2(0-7) B3(0-7) B6(0-7) B7(0-7) BA(0-7) BB(0-7) BE(0-7) BF(0-7)
 
-                const __m512i rhs_mat_014589CD_1 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_014589CD_1, m4bexpanded)); //B0(8-15) B1(8-15) B4(8-15) B5(8-15) B8(8-15) B9(8-15) BC(8-15) BD(8-15)
-                const __m512i rhs_mat_2367ABEF_1 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_2367ABEF_1, m4bexpanded)); //B2(8-15) B3(8-15) B6(8-15) B7(8-15) BA(8-15) BB(8-15) BE(8-15) BF(8-15)
+                const __m512i rhs_mat_014589CD_1 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_014589CD_1, m4bexpanded), signextendlutexpanded); //B0(8-15) B1(8-15) B4(8-15) B5(8-15) B8(8-15) B9(8-15) BC(8-15) BD(8-15)
+                const __m512i rhs_mat_2367ABEF_1 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_2367ABEF_1, m4bexpanded), signextendlutexpanded); //B2(8-15) B3(8-15) B6(8-15) B7(8-15) BA(8-15) BB(8-15) BE(8-15) BF(8-15)
 
-                const __m512i rhs_mat_014589CD_2 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_0, 4), m4bexpanded)); //B0(16-23) B1(16-23) B4(16-23) B5(16-23) B8(16-23) B9(16-23) BC(16-23) BD(16-23)
-                const __m512i rhs_mat_2367ABEF_2 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_0, 4), m4bexpanded)); //B2(16-23) B3(16-23) B6(16-23) B7(16-23) BA(16-23) BB(16-23) BE(16-23) BF(16-23)
+                const __m512i rhs_mat_014589CD_2 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_0, 4), m4bexpanded), signextendlutexpanded); //B0(16-23) B1(16-23) B4(16-23) B5(16-23) B8(16-23) B9(16-23) BC(16-23) BD(16-23)
+                const __m512i rhs_mat_2367ABEF_2 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_0, 4), m4bexpanded), signextendlutexpanded); //B2(16-23) B3(16-23) B6(16-23) B7(16-23) BA(16-23) BB(16-23) BE(16-23) BF(16-23)
 
-                const __m512i rhs_mat_014589CD_3 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_1, 4), m4bexpanded)); //B0(24-31) B1(24-31) B4(24-31) B5(24-31) B8(24-31) B9(24-31) BC(24-31) BD(24-31)
-                const __m512i rhs_mat_2367ABEF_3 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_1, 4), m4bexpanded)); //B2(24-31) B3(24-31) B6(24-31) B7(24-31) BA(24-31) BB(24-31) BE(24-31) BF(24-31)
+                const __m512i rhs_mat_014589CD_3 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_1, 4), m4bexpanded), signextendlutexpanded); //B0(24-31) B1(24-31) B4(24-31) B5(24-31) B8(24-31) B9(24-31) BC(24-31) BD(24-31)
+                const __m512i rhs_mat_2367ABEF_3 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_1, 4), m4bexpanded), signextendlutexpanded); //B2(24-31) B3(24-31) B6(24-31) B7(24-31) BA(24-31) BB(24-31) BE(24-31) BF(24-31)
 
                 // Shuffle pattern one - right side input
                 const __m512i rhs_mat_014589CD_0_sp1 = _mm512_shuffle_epi32(rhs_mat_014589CD_0, (_MM_PERM_ENUM)136); //B0(0-3) B1(0-3) B0(0-3) B1(0-3) B4(0-3) B5(0-3) B4(0-3) B5(0-3) B8(0-3) B9(0-3) B8(0-3) B9(0-3) BC(0-3) BD(0-3) BC(0-3) BD(0-3)
@@ -842,14 +947,14 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                     // The values arranged in shuffle patterns are operated with dot product operation within 32 bit lane i.e corresponding bytes and multiplied and added into 32 bit integers within 32 bit lane
                     // Resembles MMLAs into 2x2 matrices in ARM Version
                     const __m512i zero = _mm512_setzero_epi32();
-                    __m512i iacc_mat_00_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_01_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_01_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_01_0_sp1, rhs_mat_014589CD_0_sp1);
-                    __m512i iacc_mat_01_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367ABEF_0_sp1);
-                    __m512i iacc_mat_10_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_23_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_23_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_23_0_sp1, rhs_mat_014589CD_0_sp1);
-                    __m512i iacc_mat_11_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367ABEF_0_sp1);
-                    __m512i iacc_mat_00_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_01_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_01_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_01_0_sp2, rhs_mat_014589CD_0_sp2);
-                    __m512i iacc_mat_01_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367ABEF_0_sp2);
-                    __m512i iacc_mat_10_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_23_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_23_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_23_0_sp2, rhs_mat_014589CD_0_sp2);
-                    __m512i iacc_mat_11_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367ABEF_0_sp2);
+                    __m512i iacc_mat_00_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_01_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_01_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_01_0_sp1, rhs_mat_014589CD_0_sp1);
+                    __m512i iacc_mat_01_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367ABEF_0_sp1);
+                    __m512i iacc_mat_10_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_23_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_23_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_23_0_sp1, rhs_mat_014589CD_0_sp1);
+                    __m512i iacc_mat_11_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367ABEF_0_sp1);
+                    __m512i iacc_mat_00_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_01_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_01_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_01_0_sp2, rhs_mat_014589CD_0_sp2);
+                    __m512i iacc_mat_01_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367ABEF_0_sp2);
+                    __m512i iacc_mat_10_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_23_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_23_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_23_0_sp2, rhs_mat_014589CD_0_sp2);
+                    __m512i iacc_mat_11_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367ABEF_0_sp2);
 
                     // Output of both shuffle patterns are added in order to sum dot product outputs of all 32 values in block
                     __m512i iacc_mat_00 = _mm512_add_epi32(iacc_mat_00_sp1, iacc_mat_00_sp2);
@@ -863,6 +968,13 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                     __m512i iacc_row_1 = _mm512_mask_blend_epi32(0xCCCC, _mm512_shuffle_epi32(iacc_mat_00, (_MM_PERM_ENUM)78), iacc_mat_01);
                     __m512i iacc_row_2 = _mm512_mask_blend_epi32(0xCCCC, iacc_mat_10, _mm512_shuffle_epi32(iacc_mat_11, (_MM_PERM_ENUM)78));
                     __m512i iacc_row_3 = _mm512_mask_blend_epi32(0xCCCC, _mm512_shuffle_epi32(iacc_mat_10, (_MM_PERM_ENUM)78), iacc_mat_11);
+                    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                        const int32_t * asum_rp = asum_q4_512.data() + (rp * nb + b) * 4;
+                        iacc_row_0 = _mm512_sub_epi32(iacc_row_0, _mm512_set1_epi32(asum_rp[0]));
+                        iacc_row_1 = _mm512_sub_epi32(iacc_row_1, _mm512_set1_epi32(asum_rp[1]));
+                        iacc_row_2 = _mm512_sub_epi32(iacc_row_2, _mm512_set1_epi32(asum_rp[2]));
+                        iacc_row_3 = _mm512_sub_epi32(iacc_row_3, _mm512_set1_epi32(asum_rp[3]));
+                    }
 
                     // Load the scale(d) values for all the 4 Q8_0 blocks and repeat it across lanes
                     const __m128i row_scale_f16 = _mm_shuffle_epi32(_mm_maskload_epi32((int const*)(a_ptrs[rp][b].d), loadMask), 68);
@@ -884,8 +996,19 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
     }
 
     // Take a block_q8_0x4 structures at each pass of the loop and perform dot product operation
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        if (y < nr / 4) {
+            asum_q4_512.resize(nb * 4);
+        }
+    }
     for (; y < nr / 4; y ++) {
         const block_q8_0x4 * a_ptr = a_ptr_start + (y * nb);
+
+        if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+            for (int64_t b = 0; b < nb; b++) {
+                compute_q8_0x4_asum8(a_ptr[b], asum_q4_512.data() + b * 4);
+            }
+        }
 
         // Take group of two block_tx8 structures at each pass of the loop and perform dot product operation
         for (int64_t x = 0; x < anc / 8; x += 2) {
@@ -900,6 +1023,12 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
             }
 
             for (int64_t b = 0; b < nb; b++) {
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    if (b + 4 < nb) {
+                        _mm_prefetch((const char *)(b_ptr_0 + b + 4), _MM_HINT_T0);
+                        _mm_prefetch((const char *)(b_ptr_1 + b + 4), _MM_HINT_T0);
+                    }
+                }
                 // Load the sixteen blocks of quantized values interleaved with each other in chunks of eight - B0,B1 ....BE,BF
                 const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr_0[b].qs));
                 const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr_0[b].qs + 32));
@@ -927,18 +1056,18 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 const __m512i rhs_raw_mat_014589CD_1 = _mm512_inserti32x8(_mm512_castsi256_si512(rhs_raw_mat_0145_1), rhs_raw_mat_89CD_1, 1);
                 const __m512i rhs_raw_mat_2367ABEF_1 = _mm512_inserti32x8(_mm512_castsi256_si512(rhs_raw_mat_2367_1), rhs_raw_mat_ABEF_1, 1);
 
-                // 4-bit -> 8-bit - Sign is maintained
-                const __m512i rhs_mat_014589CD_0 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_014589CD_0, m4bexpanded)); //B0(0-7) B1(0-7) B4(0-7) B5(0-7) B8(0-7) B9(0-7) BC(0-7) BD(0-7)
-                const __m512i rhs_mat_2367ABEF_0 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_2367ABEF_0, m4bexpanded)); //B2(0-7) B3(0-7) B6(0-7) B7(0-7) BA(0-7) BB(0-7) BE(0-7) BF(0-7)
+                // 4-bit -> 8-bit (unsigned [0..15] for Q4_0, sign-extended via LUT for IQ4_NL/MXFP4)
+                const __m512i rhs_mat_014589CD_0 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_014589CD_0, m4bexpanded), signextendlutexpanded); //B0(0-7) B1(0-7) B4(0-7) B5(0-7) B8(0-7) B9(0-7) BC(0-7) BD(0-7)
+                const __m512i rhs_mat_2367ABEF_0 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_2367ABEF_0, m4bexpanded), signextendlutexpanded); //B2(0-7) B3(0-7) B6(0-7) B7(0-7) BA(0-7) BB(0-7) BE(0-7) BF(0-7)
 
-                const __m512i rhs_mat_014589CD_1 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_014589CD_1, m4bexpanded)); //B0(8-15) B1(8-15) B4(8-15) B5(8-15) B8(8-15) B9(8-15) BC(8-15) BD(8-15)
-                const __m512i rhs_mat_2367ABEF_1 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(rhs_raw_mat_2367ABEF_1, m4bexpanded)); //B2(8-15) B3(8-15) B6(8-15) B7(8-15) BA(8-15) BB(8-15) BE(8-15) BF(8-15)
+                const __m512i rhs_mat_014589CD_1 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_014589CD_1, m4bexpanded), signextendlutexpanded); //B0(8-15) B1(8-15) B4(8-15) B5(8-15) B8(8-15) B9(8-15) BC(8-15) BD(8-15)
+                const __m512i rhs_mat_2367ABEF_1 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(rhs_raw_mat_2367ABEF_1, m4bexpanded), signextendlutexpanded); //B2(8-15) B3(8-15) B6(8-15) B7(8-15) BA(8-15) BB(8-15) BE(8-15) BF(8-15)
 
-                const __m512i rhs_mat_014589CD_2 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_0, 4), m4bexpanded)); //B0(16-23) B1(16-23) B4(16-23) B5(16-23) B8(16-23) B9(16-23) BC(16-23) BD(16-23)
-                const __m512i rhs_mat_2367ABEF_2 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_0, 4), m4bexpanded)); //B2(16-23) B3(16-23) B6(16-23) B7(16-23) BA(16-23) BB(16-23) BE(16-23) BF(16-23)
+                const __m512i rhs_mat_014589CD_2 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_0, 4), m4bexpanded), signextendlutexpanded); //B0(16-23) B1(16-23) B4(16-23) B5(16-23) B8(16-23) B9(16-23) BC(16-23) BD(16-23)
+                const __m512i rhs_mat_2367ABEF_2 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_0, 4), m4bexpanded), signextendlutexpanded); //B2(16-23) B3(16-23) B6(16-23) B7(16-23) BA(16-23) BB(16-23) BE(16-23) BF(16-23)
 
-                const __m512i rhs_mat_014589CD_3 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_1, 4), m4bexpanded)); //B0(24-31) B1(24-31) B4(24-31) B5(24-31) B8(24-31) B9(24-31) BC(24-31) BD(24-31)
-                const __m512i rhs_mat_2367ABEF_3 = _mm512_shuffle_epi8(signextendlutexpanded, _mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_1, 4), m4bexpanded)); //B2(24-31) B3(24-31) B6(24-31) B7(24-31) BA(24-31) BB(24-31) BE(24-31) BF(24-31)
+                const __m512i rhs_mat_014589CD_3 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_014589CD_1, 4), m4bexpanded), signextendlutexpanded); //B0(24-31) B1(24-31) B4(24-31) B5(24-31) B8(24-31) B9(24-31) BC(24-31) BD(24-31)
+                const __m512i rhs_mat_2367ABEF_3 = unpack_q4_nibbles_avx512<block_tx8>(_mm512_and_si512(_mm512_srli_epi16(rhs_raw_mat_2367ABEF_1, 4), m4bexpanded), signextendlutexpanded); //B2(24-31) B3(24-31) B6(24-31) B7(24-31) BA(24-31) BB(24-31) BE(24-31) BF(24-31)
 
                 // Shuffle pattern one - right side input
                 const __m512i rhs_mat_014589CD_0_sp1 = _mm512_shuffle_epi32(rhs_mat_014589CD_0, (_MM_PERM_ENUM)136); //B0(0-3) B1(0-3) B0(0-3) B1(0-3) B4(0-3) B5(0-3) B4(0-3) B5(0-3) B8(0-3) B9(0-3) B8(0-3) B9(0-3) BC(0-3) BD(0-3) BC(0-3) BD(0-3)
@@ -1050,14 +1179,14 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 // The values arranged in shuffle patterns are operated with dot product operation within 32 bit lane i.e corresponding bytes and multiplied and added into 32 bit integers within 32 bit lane
                 // Resembles MMLAs into 2x2 matrices in ARM Version
                 const __m512i zero = _mm512_setzero_epi32();
-                __m512i iacc_mat_00_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_01_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_01_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_01_0_sp1, rhs_mat_014589CD_0_sp1);
-                __m512i iacc_mat_01_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367ABEF_0_sp1);
-                __m512i iacc_mat_10_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_23_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_23_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_23_0_sp1, rhs_mat_014589CD_0_sp1);
-                __m512i iacc_mat_11_sp1 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367ABEF_0_sp1);
-                __m512i iacc_mat_00_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_01_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_01_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_01_0_sp2, rhs_mat_014589CD_0_sp2);
-                __m512i iacc_mat_01_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_01_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367ABEF_0_sp2);
-                __m512i iacc_mat_10_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_23_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_23_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_23_0_sp2, rhs_mat_014589CD_0_sp2);
-                __m512i iacc_mat_11_sp2 = mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(mul_sum_i8_pairs_acc_int32x16(zero, lhs_mat_23_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367ABEF_0_sp2);
+                __m512i iacc_mat_00_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_01_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_01_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_01_0_sp1, rhs_mat_014589CD_0_sp1);
+                __m512i iacc_mat_01_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367ABEF_0_sp1);
+                __m512i iacc_mat_10_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_014589CD_3_sp1), lhs_mat_23_2_sp1, rhs_mat_014589CD_2_sp1), lhs_mat_23_1_sp1, rhs_mat_014589CD_1_sp1), lhs_mat_23_0_sp1, rhs_mat_014589CD_0_sp1);
+                __m512i iacc_mat_11_sp1 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_2367ABEF_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367ABEF_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367ABEF_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367ABEF_0_sp1);
+                __m512i iacc_mat_00_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_01_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_01_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_01_0_sp2, rhs_mat_014589CD_0_sp2);
+                __m512i iacc_mat_01_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367ABEF_0_sp2);
+                __m512i iacc_mat_10_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_014589CD_3_sp2), lhs_mat_23_2_sp2, rhs_mat_014589CD_2_sp2), lhs_mat_23_1_sp2, rhs_mat_014589CD_1_sp2), lhs_mat_23_0_sp2, rhs_mat_014589CD_0_sp2);
+                __m512i iacc_mat_11_sp2 = mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(mul_sum_q4_pairs_acc_int32x16<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_2367ABEF_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367ABEF_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367ABEF_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367ABEF_0_sp2);
 
                 // Output of both shuffle patterns are added in order to sum dot product outputs of all 32 values in block
                 __m512i iacc_mat_00 = _mm512_add_epi32(iacc_mat_00_sp1, iacc_mat_00_sp2);
@@ -1071,6 +1200,13 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 __m512i iacc_row_1 = _mm512_mask_blend_epi32(0xCCCC, _mm512_shuffle_epi32(iacc_mat_00, (_MM_PERM_ENUM)78), iacc_mat_01);
                 __m512i iacc_row_2 = _mm512_mask_blend_epi32(0xCCCC, iacc_mat_10, _mm512_shuffle_epi32(iacc_mat_11, (_MM_PERM_ENUM)78));
                 __m512i iacc_row_3 = _mm512_mask_blend_epi32(0xCCCC, _mm512_shuffle_epi32(iacc_mat_10, (_MM_PERM_ENUM)78), iacc_mat_11);
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    const int32_t * asum_b = asum_q4_512.data() + b * 4;
+                    iacc_row_0 = _mm512_sub_epi32(iacc_row_0, _mm512_set1_epi32(asum_b[0]));
+                    iacc_row_1 = _mm512_sub_epi32(iacc_row_1, _mm512_set1_epi32(asum_b[1]));
+                    iacc_row_2 = _mm512_sub_epi32(iacc_row_2, _mm512_set1_epi32(asum_b[2]));
+                    iacc_row_3 = _mm512_sub_epi32(iacc_row_3, _mm512_set1_epi32(asum_b[3]));
+                }
 
                 // Load the scale(d) values for all the 4 Q8_0 blocks and repeat it across lanes
                 const __m128i row_scale_f16 = _mm_shuffle_epi32(_mm_maskload_epi32((int const*)(a_ptr[b].d), loadMask), 68);
@@ -1096,6 +1232,12 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
 #endif // __AVX512BW__ && __AVX512DQ__
 
     // Take group of four block_q8_0x4 structures at each pass of the loop and perform dot product operation
+    std::vector<int32_t> asum_q4;
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        if (y < anr / 4) {
+            asum_q4.resize(nb * 16);
+        }
+    }
 
     for (; y < anr / 4; y += 4) {
         const block_q8_0x4 * a_ptrs[4];
@@ -1103,6 +1245,14 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
         a_ptrs[0] = a_ptr_start + (y * nb);
         for (int i = 0; i < 3; ++i) {
             a_ptrs[i + 1] = a_ptrs[i] + nb;
+        }
+
+        if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+            for (int rp = 0; rp < 4; rp++) {
+                for (int64_t b = 0; b < nb; b++) {
+                    compute_q8_0x4_asum8(a_ptrs[rp][b], asum_q4.data() + (rp * nb + b) * 4);
+                }
+            }
         }
 
         // Take group of eight block_tx8 structures at each pass of the loop and perform dot product operation
@@ -1117,6 +1267,11 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
             }
 
             for (int64_t b = 0; b < nb; b++) {
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    if (b + 4 < nb) {
+                        _mm_prefetch((const char *)(b_ptr + b + 4), _MM_HINT_T0);
+                    }
+                }
                 // Load the eight blocks of quantized values interleaved with each other in chunks of eight - B0,B1 ....B6,B7
                 const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs));
                 const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs + 32));
@@ -1129,18 +1284,18 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 const __m256i rhs_raw_mat_0145_1 = _mm256_blend_epi32(rhs_raw_mat_0123_1, _mm256_permutevar8x32_epi32(rhs_raw_mat_4567_1, requiredOrder), 240);
                 const __m256i rhs_raw_mat_2367_1 = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(rhs_raw_mat_0123_1, requiredOrder), rhs_raw_mat_4567_1, 240);
 
-                // 4-bit -> 8-bit - Sign is maintained
-                const __m256i rhs_mat_0145_0 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_0145_0, m4b)); //B0(0-7) B1(0-7) B4(0-7) B5(0-7)
-                const __m256i rhs_mat_2367_0 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_2367_0, m4b)); //B2(0-7) B3(0-7) B6(0-7) B7(0-7)
+                // 4-bit -> 8-bit (unsigned [0..15] for Q4_0, sign-extended via LUT for IQ4_NL/MXFP4)
+                const __m256i rhs_mat_0145_0 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_0145_0, m4b), signextendlut); //B0(0-7) B1(0-7) B4(0-7) B5(0-7)
+                const __m256i rhs_mat_2367_0 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_2367_0, m4b), signextendlut); //B2(0-7) B3(0-7) B6(0-7) B7(0-7)
 
-                const __m256i rhs_mat_0145_1 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_0145_1, m4b)); //B0(8-15) B1(8-15) B4(8-15) B5(8-15)
-                const __m256i rhs_mat_2367_1 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_2367_1, m4b)); //B2(8-15) B3(8-15) B6(8-15) B7(8-15)
+                const __m256i rhs_mat_0145_1 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_0145_1, m4b), signextendlut); //B0(8-15) B1(8-15) B4(8-15) B5(8-15)
+                const __m256i rhs_mat_2367_1 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_2367_1, m4b), signextendlut); //B2(8-15) B3(8-15) B6(8-15) B7(8-15)
 
-                const __m256i rhs_mat_0145_2 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_0, 4), m4b)); //B0(16-23) B1(16-23) B4(16-23) B5(16-23)
-                const __m256i rhs_mat_2367_2 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_0, 4), m4b)); //B2(16-23) B3(16-23) B6(16-23) B7(16-23)
+                const __m256i rhs_mat_0145_2 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_0, 4), m4b), signextendlut); //B0(16-23) B1(16-23) B4(16-23) B5(16-23)
+                const __m256i rhs_mat_2367_2 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_0, 4), m4b), signextendlut); //B2(16-23) B3(16-23) B6(16-23) B7(16-23)
 
-                const __m256i rhs_mat_0145_3 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_1, 4), m4b)); //B0(24-31) B1(24-31) B4(24-31) B5(24-31)
-                const __m256i rhs_mat_2367_3 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_1, 4), m4b)); //B2(24-31) B3(24-31) B6(24-31) B7(24-31)
+                const __m256i rhs_mat_0145_3 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_1, 4), m4b), signextendlut); //B0(24-31) B1(24-31) B4(24-31) B5(24-31)
+                const __m256i rhs_mat_2367_3 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_1, 4), m4b), signextendlut); //B2(24-31) B3(24-31) B6(24-31) B7(24-31)
 
                 // Shuffle pattern one - right side input
                 const __m256i rhs_mat_0145_0_sp1 = _mm256_shuffle_epi32(rhs_mat_0145_0, 136);  //B0(0-3) B1(0-3) B0(0-3) B1(0-3) B4(0-3) B5(0-3) B4(0-3) B5(0-3)
@@ -1233,14 +1388,14 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                     // The values arranged in shuffle patterns are operated with dot product operation within 32 bit lane i.e corresponding bytes and multiplied and added into 32 bit integers within 32 bit lane
                     // Resembles MMLAs into 2x2 matrices in ARM Version
                     const __m256i zero = _mm256_setzero_si256();
-                    __m256i iacc_mat_00_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_01_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_01_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_01_0_sp1, rhs_mat_0145_0_sp1);
-                    __m256i iacc_mat_01_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367_0_sp1);
-                    __m256i iacc_mat_10_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_23_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_23_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_23_0_sp1, rhs_mat_0145_0_sp1);
-                    __m256i iacc_mat_11_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367_0_sp1);
-                    __m256i iacc_mat_00_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_01_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_01_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_01_0_sp2, rhs_mat_0145_0_sp2);
-                    __m256i iacc_mat_01_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367_0_sp2);
-                    __m256i iacc_mat_10_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_23_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_23_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_23_0_sp2, rhs_mat_0145_0_sp2);
-                    __m256i iacc_mat_11_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367_0_sp2);
+                    __m256i iacc_mat_00_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_01_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_01_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_01_0_sp1, rhs_mat_0145_0_sp1);
+                    __m256i iacc_mat_01_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367_0_sp1);
+                    __m256i iacc_mat_10_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_23_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_23_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_23_0_sp1, rhs_mat_0145_0_sp1);
+                    __m256i iacc_mat_11_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367_0_sp1);
+                    __m256i iacc_mat_00_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_01_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_01_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_01_0_sp2, rhs_mat_0145_0_sp2);
+                    __m256i iacc_mat_01_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367_0_sp2);
+                    __m256i iacc_mat_10_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_23_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_23_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_23_0_sp2, rhs_mat_0145_0_sp2);
+                    __m256i iacc_mat_11_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367_0_sp2);
 
                     // Output of both shuffle patterns are added in order to sum dot product outputs of all 32 values in block
                     __m256i iacc_mat_00 = _mm256_add_epi32(iacc_mat_00_sp1, iacc_mat_00_sp2);
@@ -1253,6 +1408,13 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                     __m256i iacc_row_1 = _mm256_blend_epi32(_mm256_shuffle_epi32(iacc_mat_00, 78), iacc_mat_01, 204);
                     __m256i iacc_row_2 = _mm256_blend_epi32(iacc_mat_10, _mm256_shuffle_epi32(iacc_mat_11, 78), 204);
                     __m256i iacc_row_3 = _mm256_blend_epi32(_mm256_shuffle_epi32(iacc_mat_10, 78), iacc_mat_11, 204);
+                    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                        const int32_t * asum_rp = asum_q4.data() + (rp * nb + b) * 4;
+                        iacc_row_0 = _mm256_sub_epi32(iacc_row_0, _mm256_set1_epi32(asum_rp[0]));
+                        iacc_row_1 = _mm256_sub_epi32(iacc_row_1, _mm256_set1_epi32(asum_rp[1]));
+                        iacc_row_2 = _mm256_sub_epi32(iacc_row_2, _mm256_set1_epi32(asum_rp[2]));
+                        iacc_row_3 = _mm256_sub_epi32(iacc_row_3, _mm256_set1_epi32(asum_rp[3]));
+                    }
 
                     // Load the scale(d) values for all the 4 Q8_0 blocks and repeat it across lanes
                     const __m256 row_scale_f32 = GGML_F32Cx8_REPEAT_LOAD(a_ptrs[rp][b].d, loadMask);
@@ -1273,8 +1435,19 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
     }
 
     // Take a block_q8_0x4 structures at each pass of the loop and perform dot product operation
+    if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+        if (y < nr / 4) {
+            asum_q4.resize(nb * 4);
+        }
+    }
     for (; y < nr / 4; y ++) {
         const block_q8_0x4 * a_ptr = a_ptr_start + (y * nb);
+
+        if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+            for (int64_t b = 0; b < nb; b++) {
+                compute_q8_0x4_asum8(a_ptr[b], asum_q4.data() + b * 4);
+            }
+        }
 
         // Load the eight blocks of quantized values interleaved with each other in chunks of eight - B0,B1 ....B6,B7
         for (int64_t x = xstart; x < nc / 8; x++) {
@@ -1287,6 +1460,11 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
             }
 
             for (int64_t b = 0; b < nb; b++) {
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    if (b + 4 < nb) {
+                        _mm_prefetch((const char *)(b_ptr + b + 4), _MM_HINT_T0);
+                    }
+                }
                 // Load the eight block_q8_0 quantized values interleaved with each other in chunks of eight - B0,B1 ....B6,B7
                 const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs));
                 const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i *)(b_ptr[b].qs + 32));
@@ -1299,18 +1477,18 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 const __m256i rhs_raw_mat_0145_1 = _mm256_blend_epi32(rhs_raw_mat_0123_1, _mm256_permutevar8x32_epi32(rhs_raw_mat_4567_1, requiredOrder), 240);
                 const __m256i rhs_raw_mat_2367_1 = _mm256_blend_epi32(_mm256_permutevar8x32_epi32(rhs_raw_mat_0123_1, requiredOrder), rhs_raw_mat_4567_1, 240);
 
-                // 4-bit -> 8-bit - Sign is maintained
-                const __m256i rhs_mat_0145_0 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_0145_0, m4b));  //B0(0-7) B1(0-7) B4(0-7) B5(0-7)
-                const __m256i rhs_mat_2367_0 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_2367_0, m4b));  //B2(0-7) B3(0-7) B6(0-7) B7(0-7)
+                // 4-bit -> 8-bit (unsigned [0..15] for Q4_0, sign-extended via LUT for IQ4_NL/MXFP4)
+                const __m256i rhs_mat_0145_0 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_0145_0, m4b), signextendlut);  //B0(0-7) B1(0-7) B4(0-7) B5(0-7)
+                const __m256i rhs_mat_2367_0 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_2367_0, m4b), signextendlut);  //B2(0-7) B3(0-7) B6(0-7) B7(0-7)
 
-                const __m256i rhs_mat_0145_1 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_0145_1, m4b));  //B0(8-15) B1(8-15) B4(8-15) B5(8-15)
-                const __m256i rhs_mat_2367_1 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(rhs_raw_mat_2367_1, m4b));  //B2(8-15) B3(8-15) B6(8-15) B7(8-15)
+                const __m256i rhs_mat_0145_1 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_0145_1, m4b), signextendlut);  //B0(8-15) B1(8-15) B4(8-15) B5(8-15)
+                const __m256i rhs_mat_2367_1 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(rhs_raw_mat_2367_1, m4b), signextendlut);  //B2(8-15) B3(8-15) B6(8-15) B7(8-15)
 
-                const __m256i rhs_mat_0145_2 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_0, 4), m4b));  //B0(16-23) B1(16-23) B4(16-23) B5(16-23)
-                const __m256i rhs_mat_2367_2 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_0, 4), m4b));  //B2(16-23) B3(16-23) B6(16-23) B7(16-23)
+                const __m256i rhs_mat_0145_2 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_0, 4), m4b), signextendlut);  //B0(16-23) B1(16-23) B4(16-23) B5(16-23)
+                const __m256i rhs_mat_2367_2 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_0, 4), m4b), signextendlut);  //B2(16-23) B3(16-23) B6(16-23) B7(16-23)
 
-                const __m256i rhs_mat_0145_3 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_1, 4), m4b));  //B0(24-31) B1(24-31) B4(24-31) B5(24-31)
-                const __m256i rhs_mat_2367_3 = _mm256_shuffle_epi8(signextendlut, _mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_1, 4), m4b));  //B2(24-31) B3(24-31) B6(24-31) B7(24-31)
+                const __m256i rhs_mat_0145_3 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_0145_1, 4), m4b), signextendlut);  //B0(24-31) B1(24-31) B4(24-31) B5(24-31)
+                const __m256i rhs_mat_2367_3 = unpack_q4_nibbles_avx2<block_tx8>(_mm256_and_si256(_mm256_srli_epi16(rhs_raw_mat_2367_1, 4), m4b), signextendlut);  //B2(24-31) B3(24-31) B6(24-31) B7(24-31)
 
                 // Shuffle pattern one - right side input
                 const __m256i rhs_mat_0145_0_sp1 = _mm256_shuffle_epi32(rhs_mat_0145_0, 136);  //B0(0-3) B1(0-3) B0(0-3) B1(0-3) B4(0-3) B5(0-3) B4(0-3) B5(0-3)
@@ -1403,14 +1581,14 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 // The values arranged in shuffle patterns are operated with dot product operation within 32 bit lane i.e corresponding bytes and multiplied and added into 32 bit integers within 32 bit lane
                 // Resembles MMLAs into 2x2 matrices in ARM Version
                 const __m256i zero = _mm256_setzero_si256();
-                __m256i iacc_mat_00_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_01_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_01_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_01_0_sp1, rhs_mat_0145_0_sp1);
-                __m256i iacc_mat_01_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367_0_sp1);
-                __m256i iacc_mat_10_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_23_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_23_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_23_0_sp1, rhs_mat_0145_0_sp1);
-                __m256i iacc_mat_11_sp1 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367_0_sp1);
-                __m256i iacc_mat_00_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_01_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_01_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_01_0_sp2, rhs_mat_0145_0_sp2);
-                __m256i iacc_mat_01_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_01_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367_0_sp2);
-                __m256i iacc_mat_10_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_23_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_23_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_23_0_sp2, rhs_mat_0145_0_sp2);
-                __m256i iacc_mat_11_sp2 = mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(mul_sum_i8_pairs_acc_int32x8(zero, lhs_mat_23_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367_0_sp2);
+                __m256i iacc_mat_00_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_01_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_01_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_01_0_sp1, rhs_mat_0145_0_sp1);
+                __m256i iacc_mat_01_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_01_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_01_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_01_0_sp1, rhs_mat_2367_0_sp1);
+                __m256i iacc_mat_10_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_0145_3_sp1), lhs_mat_23_2_sp1, rhs_mat_0145_2_sp1), lhs_mat_23_1_sp1, rhs_mat_0145_1_sp1), lhs_mat_23_0_sp1, rhs_mat_0145_0_sp1);
+                __m256i iacc_mat_11_sp1 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp1, rhs_mat_2367_3_sp1), lhs_mat_23_2_sp1, rhs_mat_2367_2_sp1), lhs_mat_23_1_sp1, rhs_mat_2367_1_sp1), lhs_mat_23_0_sp1, rhs_mat_2367_0_sp1);
+                __m256i iacc_mat_00_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_01_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_01_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_01_0_sp2, rhs_mat_0145_0_sp2);
+                __m256i iacc_mat_01_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_01_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_01_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_01_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_01_0_sp2, rhs_mat_2367_0_sp2);
+                __m256i iacc_mat_10_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_0145_3_sp2), lhs_mat_23_2_sp2, rhs_mat_0145_2_sp2), lhs_mat_23_1_sp2, rhs_mat_0145_1_sp2), lhs_mat_23_0_sp2, rhs_mat_0145_0_sp2);
+                __m256i iacc_mat_11_sp2 = mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(mul_sum_q4_pairs_acc_int32x8<block_tx8>(zero, lhs_mat_23_3_sp2, rhs_mat_2367_3_sp2), lhs_mat_23_2_sp2, rhs_mat_2367_2_sp2), lhs_mat_23_1_sp2, rhs_mat_2367_1_sp2), lhs_mat_23_0_sp2, rhs_mat_2367_0_sp2);
 
                 // Output of both shuffle patterns are added in order to sum dot product outputs of all 32 values in block
                 __m256i iacc_mat_00 = _mm256_add_epi32(iacc_mat_00_sp1, iacc_mat_00_sp2);
@@ -1424,6 +1602,13 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
                 __m256i iacc_row_1 = _mm256_blend_epi32(_mm256_shuffle_epi32(iacc_mat_00, 78), iacc_mat_01, 204);
                 __m256i iacc_row_2 = _mm256_blend_epi32(iacc_mat_10, _mm256_shuffle_epi32(iacc_mat_11, 78), 204);
                 __m256i iacc_row_3 = _mm256_blend_epi32(_mm256_shuffle_epi32(iacc_mat_10, 78), iacc_mat_11, 204);
+                if constexpr (std::is_same_v<block_tx8, block_q4_0x8>) {
+                    const int32_t * asum_b = asum_q4.data() + b * 4;
+                    iacc_row_0 = _mm256_sub_epi32(iacc_row_0, _mm256_set1_epi32(asum_b[0]));
+                    iacc_row_1 = _mm256_sub_epi32(iacc_row_1, _mm256_set1_epi32(asum_b[1]));
+                    iacc_row_2 = _mm256_sub_epi32(iacc_row_2, _mm256_set1_epi32(asum_b[2]));
+                    iacc_row_3 = _mm256_sub_epi32(iacc_row_3, _mm256_set1_epi32(asum_b[3]));
+                }
 
                 // Load the scale(d) values for all the 4 Q8_0 blocks and repeat it across lanes
                 const __m256 row_scale_f32 = GGML_F32Cx8_REPEAT_LOAD(a_ptr[b].d, loadMask);
