@@ -258,7 +258,7 @@ struct train_context {
             v_diff.push_back(diff);
             print_debug_tensor(diff);
             // free memory of diff_tmp
-            diff_tmp.resize(0);
+            std::vector<uint8_t>().swap(diff_tmp);
         }
     }
 
