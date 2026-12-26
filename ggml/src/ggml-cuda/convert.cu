@@ -67,12 +67,18 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
 
 #pragma unroll
     for (int ix0 = 0; ix0 < nint; ix0 += WARP_SIZE) {
-        if (need_check && i0*sizeof(block_q8_0)/QK8_0 + sizeof(int)*(ix0 + threadIdx.x) >= k*sizeof(block_q8_0)/QK8_0) {
+        if (need_check && i0*sizeof(block_q8_0)/QK8_0 + sizeof(int)*(ix0 + threadIdx.x + 1) > k*sizeof(block_q8_0)/QK8_0) {
             break;
         }
 
         const int ix = ix0 + threadIdx.x;
         vals[ix] = x0[ix];
+    }
+
+    // for an odd number of blocks the data ends 2 bytes into the last int
+    const int64_t nbytes = (k - i0)*sizeof(block_q8_0)/QK8_0;
+    if (need_check && threadIdx.x == 0 && nbytes < nint*sizeof(int) && nbytes % sizeof(int) != 0) {
+        ggml_cuda_memcpy_1<sizeof(half)>(vals + nbytes/sizeof(int), x0 + nbytes/sizeof(int));
     }
 
     __syncthreads();
