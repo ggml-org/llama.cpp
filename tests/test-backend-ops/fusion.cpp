@@ -3434,18 +3434,26 @@ struct test_mul_mat_epilogue : public test_case {
     // The weight scale: 0 none, 1 one value, 2 one per row, 3 one per row in a strided view. The
     // mat-vec applies 1 and 2 before the epilogue; 3 is applied by a later dispatch.
     const int weight_scale;
+    // With n_head > 1, b has n_head matrices, like the heads in attention, and a has n_head / gqa.
+    // per permutes a and b like in test_mul_mat. With k_v > 0, a is a view of the first k columns of
+    // rows of k_v columns.
+    const int64_t n_head;
+    const int64_t gqa;
+    const std::array<int64_t, 4> per;
+    const int64_t k_v;
 
     test_mul_mat_epilogue(ggml_type type_a, int64_t m, int64_t n, int64_t k, std::vector<std::string> ops,
-                          ggml_type type_operand = GGML_TYPE_F32, bool broadcast = false, int weight_scale = 0)
+                          ggml_type type_operand = GGML_TYPE_F32, bool broadcast = false, int weight_scale = 0,
+                          int64_t n_head = 1, int64_t gqa = 1, std::array<int64_t, 4> per = {0, 1, 2, 3}, int64_t k_v = 0)
         : type_a(type_a), m(m), n(n), k(k), ops(std::move(ops)), type_operand(type_operand), broadcast(broadcast),
-          weight_scale(weight_scale) {}
+          weight_scale(weight_scale), n_head(n_head), gqa(gqa), per(per), k_v(k_v) {}
 
     std::string vars() override {
         std::string chain;
         for (const std::string & op : ops) {
             chain += (chain.empty() ? "" : "+") + op;
         }
-        return VARS_TO_STR8(type_a, m, n, k, chain, type_operand, broadcast, weight_scale);
+        return VARS_TO_STR12(type_a, m, n, k, chain, type_operand, broadcast, weight_scale, n_head, gqa, per, k_v);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -3502,8 +3510,21 @@ struct test_mul_mat_epilogue : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
-        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        // Create a and b with the permuted dimensions, then permute them back to the dimensions given by
+        // m, n, k, like test_mul_mat.
+        const bool permuted = per != std::array<int64_t, 4>{0, 1, 2, 3};
+        GGML_ASSERT(!permuted || k_v == 0); // not handled
+        const int64_t ne_a[4] = {k_v != 0 ? k_v : k, m, n_head / gqa, 1};
+        const int64_t ne_b[4] = {k,                  n, n_head,       1};
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, ne_a[per[0]], ne_a[per[1]], ne_a[per[2]], ne_a[per[3]]);
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne_b[per[0]], ne_b[per[1]], ne_b[per[2]], ne_b[per[3]]);
+        if (permuted) {
+            a = ggml_permute(ctx, a, per[0], per[1], per[2], per[3]);
+            b = ggml_permute(ctx, b, per[0], per[1], per[2], per[3]);
+        }
+        if (k_v != 0) {
+            a = ggml_view_3d(ctx, a, k, m, n_head / gqa, a->nb[1], a->nb[2], 0);
+        }
         ggml_tensor * s = nullptr;
         if (weight_scale == 1) {
             s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
@@ -3525,6 +3546,11 @@ struct test_mul_mat_epilogue : public test_case {
             }
             if (op == "sqr") {
                 x = ggml_sqr(ctx, x);
+                continue;
+            }
+            if (op == "permute_cont") {
+                // [m, n, n_head] -> [m, n_head, n], like the attention output
+                x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
                 continue;
             }
             if (op == "scale") {
@@ -4762,10 +4788,32 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
         }
     }
+    // Small-K matmul with contiguous and strided, broadcast inputs.
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 5, {"add", "silu", "mul"}));
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 8, {"add", "permute_cont"}, GGML_TYPE_F32, true, 0,
+                                                          4, 2, {0, 2, 1, 3}));
+    }
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 5, {"scale"}, GGML_TYPE_F32, false, 2));
+    }
+
     // fusable ops after an outer product
     for (bool query : {false, true}) {
         for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{}, {"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"}}) {
             test_cases.emplace_back(new test_out_prod_epilogue(query, ops));
+        }
+    }
+    // The attention mat-vecs without flash attention: K*Q with K and Q permuted, and V*KQ with V a
+    // view of the transposed V cache.
+    for (bool permuted : {true, false}) {
+        for (auto [n_head, gqa] : std::vector<std::pair<int64_t, int64_t>>{{8, 1}, {8, 4}}) {
+            for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{
+                    {"add"}, {"add", "add"}, {"scale", "tanh", "scale"}, {"permute_cont"}, {"add", "permute_cont"}}) {
+                const std::array<int64_t, 4> per = permuted ? std::array<int64_t, 4>{0, 2, 1, 3} : std::array<int64_t, 4>{0, 1, 2, 3};
+                test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_F16, 256, 1, 128, ops, GGML_TYPE_F32, false, 0,
+                                                                  n_head, gqa, per, permuted ? 0 : 256));
+            }
         }
     }
     for (const char * mode : {"scatter", "double_store", "empty_concat", "reshape_rms", "concat_rms", "inplace_branch",
