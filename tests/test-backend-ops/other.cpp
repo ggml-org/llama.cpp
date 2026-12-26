@@ -2861,6 +2861,56 @@ struct test_pad_ext : public test_case {
     }
 };
 
+int test_pad_ext_construction(const char * test, int axis) {
+    ggml_init_params params = { 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return 1;
+    }
+
+    std::array<int64_t, 4> shape = { 2, 2, 2, 2 };
+    std::array<int, 8> padding = {};
+    const bool circular = strcmp(test, "empty") == 0 || strcmp(test, "circular-positive") == 0 ||
+                          strcmp(test, "circular-positive-right") == 0 ||
+                          strcmp(test, "circular-negative") == 0 || strcmp(test, "empty-cancel") == 0 ||
+                          strcmp(test, "circular-crop") == 0;
+    if (circular && strcmp(test, "circular-crop") != 0) {
+        shape[axis] = 0;
+    } else if (strcmp(test, "regular-empty") == 0) {
+        shape[axis] = 0;
+    }
+    if (strcmp(test, "circular-positive") == 0) {
+        padding[2 * axis] = 1;
+    } else if (strcmp(test, "circular-positive-right") == 0) {
+        padding[2 * axis + 1] = 1;
+    } else if (strcmp(test, "circular-negative") == 0) {
+        padding[2 * axis] = -1;
+    } else if (strcmp(test, "empty-cancel") == 0) {
+        padding[2 * axis] = -1;
+        padding[2 * axis + 1] = 1;
+    } else if (strcmp(test, "crop") == 0 || strcmp(test, "circular-crop") == 0) {
+        padding[2 * axis] = -1;
+    } else if (strcmp(test, "empty") != 0 && strcmp(test, "regular-empty") != 0) {
+        ggml_free(ctx);
+        return 1;
+    }
+
+    test_pad_ext test_case(GGML_TYPE_F32, shape, padding[0], padding[1], padding[2], padding[3],
+                           padding[4], padding[5], padding[6], padding[7], 0, circular);
+    ggml_tensor * out = test_case.build_graph(ctx);
+    bool valid = out != nullptr;
+    for (int i = 0; i < 4 && valid; i++) {
+        const int64_t expected = shape[i] + ((int64_t) padding[2 * i] + padding[2 * i + 1]);
+        valid = out->ne[i] == expected;
+    }
+    if (valid) {
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 32, false);
+        ggml_build_forward_expand(graph, out);
+    }
+    ggml_free(ctx);
+    return valid ? 0 : 1;
+}
+
 // GGML_OP_PAD_REFLECT_1D
 struct test_pad_reflect_1d : public test_case {
     const ggml_type type;

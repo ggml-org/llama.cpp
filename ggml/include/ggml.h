@@ -2174,6 +2174,7 @@ extern "C" {
             int                  p3);
 
     // pad each dimension with values on the other side of the torus (looping around)
+    // Circular padding cannot expand an empty source dimension.
     GGML_API struct ggml_tensor * ggml_pad_circular(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2196,6 +2197,7 @@ extern "C" {
             );
 
     // pad each dimension with values on the other side of the torus (looping around)
+    // Circular padding cannot expand an empty source dimension.
     GGML_API struct ggml_tensor * ggml_pad_ext_circular(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
