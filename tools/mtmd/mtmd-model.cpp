@@ -1479,6 +1479,10 @@ struct mtmd_model_loader {
                         get_u32(KEY_PROJ_SAMPLE_WINDOW_SIDE, hparams.downsample_window_side);
                         hparams.warmup_image_size = hparams.image_size;
                     } break;
+                case PROJECTOR_TYPE_TINYCNN:
+                    {
+                        // fixed 64x64 input, plain /255 normalization (mean 0, std 1)
+                    } break;
                 default:
                     throw std::runtime_error(mtmd_format("%s: unknown vision projector type %s\n", __func__, proj_type.c_str()));
             }
@@ -1742,7 +1746,8 @@ struct mtmd_model_loader {
             model.modality  == MTMD_MODALITY_VISION &&
             model.proj_type != PROJECTOR_TYPE_GEMMA3NV &&
             model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR &&
-            model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR2);
+            model.proj_type != PROJECTOR_TYPE_DEEPSEEKOCR2 &&
+            model.proj_type != PROJECTOR_TYPE_TINYCNN);
 
         model.patch_bias = get_tensor(TN_PATCH_BIAS, false);
         model.patch_embeddings_0 = get_tensor(TN_PATCH_EMBD,   has_patch_embd);
@@ -1768,7 +1773,8 @@ struct mtmd_model_loader {
             model.proj_type != PROJECTOR_TYPE_VIBEVOICE_ASR &&
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX &&
             model.proj_type != PROJECTOR_TYPE_CHATTERBOX_SPKENC &&
-            model.proj_type != PROJECTOR_TYPE_YUE2_GEN);
+            model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
+            model.proj_type != PROJECTOR_TYPE_TINYCNN);
 
         // layers
         const int n_layers_to_load = has_standard_layers ? hparams.n_layer : 0;
@@ -4719,6 +4725,17 @@ struct mtmd_model_loader {
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
                     model.mm_0_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "bias"));
                 } break;
+            case PROJECTOR_TYPE_TINYCNN:
+                {
+                    model.tc_conv1_w = get_tensor(mtmd_format(TN_TC_CONV1, "weight"));
+                    model.tc_conv1_b = get_tensor(mtmd_format(TN_TC_CONV1, "bias"));
+                    model.tc_conv2_w = get_tensor(mtmd_format(TN_TC_CONV2, "weight"));
+                    model.tc_conv2_b = get_tensor(mtmd_format(TN_TC_CONV2, "bias"));
+                    model.tc_fc1_w   = get_tensor(mtmd_format(TN_TC_FC1,   "weight"));
+                    model.tc_fc1_b   = get_tensor(mtmd_format(TN_TC_FC1,   "bias"));
+                    model.tc_fc2_w   = get_tensor(mtmd_format(TN_TC_FC2,   "weight"));
+                    model.tc_fc2_b   = get_tensor(mtmd_format(TN_TC_FC2,   "bias"));
+                } break;
             default:
                 GGML_ASSERT(false && "unknown projector type");
         }
@@ -5479,6 +5496,11 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const
                     n_patches += h * (w + 1);
                 }
             } break;
+        case PROJECTOR_TYPE_TINYCNN:
+            {
+                // one embedding per image (image_size == patch_size == 64)
+                n_patches = 1;
+            } break;
         default:
             GGML_ABORT("unsupported projector type");
     }
@@ -5544,6 +5566,8 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
         case PROJECTOR_TYPE_INKLING2V:
             return mm_2_w->ne[1];
+        case PROJECTOR_TYPE_TINYCNN:
+            return tc_fc2_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_MAGEVL:
