@@ -118,6 +118,9 @@ static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor *
     return m;
 }
 
+// true if the buffer type was created by this backend (any HTP device, incl. virtual ones)
+bool htp_buft_is_hexagon(ggml_backend_buffer_type_t buft);
+
 static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
     if (opt_rt_repack == 0) {
         return false;
@@ -127,7 +130,8 @@ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
     }
     if (t->buffer) {
         if (ggml_backend_buft_is_host(t->buffer->buft) ||
-            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            !htp_buft_is_hexagon(t->buffer->buft)) {
             return false;
         }
     }
