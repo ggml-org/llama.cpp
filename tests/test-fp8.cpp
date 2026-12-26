@@ -11,6 +11,10 @@
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-model.h"
 
+#ifdef LLAMA_TEST_QUANTIZE_TOOL
+#include "llama-quant.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -260,6 +264,7 @@ static void check_split_model(const std::string & path, const std::filesystem::p
     }
 }
 
+#ifdef LLAMA_TEST_QUANTIZE_TOOL
 static void check_fp8_requantize(
         const std::string & input, const std::string & reference,
         const std::string & output, const std::string & reference_output,
@@ -271,14 +276,14 @@ static void check_fp8_requantize(
                 {"blk.0.attn_q.weight", importance.data(), importance.size()},
                 {nullptr, nullptr, 0},
             };
-            auto params = llama_model_quantize_default_params();
+            auto params = model_quantize_default_params();
             params.ftype = ftype;
             params.nthread = nthread;
             if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M && nthread == 3) {
                 params.imatrix = imatrix;
             }
-            if (llama_model_quantize(input.c_str(), output.c_str(), &params) != 0 ||
-                llama_model_quantize(reference.c_str(), reference_output.c_str(), &params) != 0) {
+            if (model_quantize(input.c_str(), output.c_str(), &params) != 0 ||
+                model_quantize(reference.c_str(), reference_output.c_str(), &params) != 0) {
                 throw std::runtime_error("FP8 model requantization failed");
             }
             const double error = nmse(load_logits(reference_output, model_params), load_logits(output, model_params));
@@ -289,6 +294,7 @@ static void check_fp8_requantize(
         }
     }
 }
+#endif
 
 static void check_fp8_attention(llama_model * model, bool offload_kqv = true, double max_error = 1e-5) {
     // TODO: enable CPU KV cache tests with tensor split after the meta backend handles the attention transfers.
@@ -645,7 +651,11 @@ static void test_fp8(const std::string & model_path) {
     check_fp8_scales(input, reference, model_params);
     check_split_model(reference, files.dir, model_params);
     check_split_model(input, files.dir, model_params);
+#ifdef LLAMA_TEST_QUANTIZE_TOOL
     check_fp8_requantize(input, reference, output, reference_output, n_embd, model_params);
+#else
+    GGML_UNUSED(n_embd);
+#endif
 }
 
 static const char * test_status_str(test_status status) {

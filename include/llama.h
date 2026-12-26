@@ -361,6 +361,7 @@ extern "C" {
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
+        bool hparams_only;    // only load the hyperparameters, no vocabulary and no weights
         bool check_tensors;   // validate model tensor data
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
@@ -461,6 +462,7 @@ extern "C" {
     };
 
     // model quantization parameters
+    // [DEPRECATED] New options go to tools/quantize/llama-quantize only
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
         enum llama_ftype ftype;                                     // quantize to this llama_ftype
@@ -514,7 +516,9 @@ extern "C" {
     LLAMA_API struct llama_model_params          llama_model_default_params(void);
     LLAMA_API struct llama_context_params        llama_context_default_params(void);
     LLAMA_API struct llama_sampler_chain_params  llama_sampler_chain_default_params(void);
-    LLAMA_API struct llama_model_quantize_params llama_model_quantize_default_params(void);
+
+    DEPRECATED(LLAMA_API struct llama_model_quantize_params llama_model_quantize_default_params(void),
+        "to be removed; the quantizer is now in llama-quantize (tools/quantize)");
 
     // Initialize the llama + ggml backend
     // Call once at the start of the program
@@ -703,10 +707,8 @@ extern "C" {
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
 
     // Returns 0 on success
-    LLAMA_API uint32_t llama_model_quantize(
-            const char * fname_inp,
-            const char * fname_out,
-            const llama_model_quantize_params * params);
+    DEPRECATED(LLAMA_API uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params),
+        "to be removed; the quantizer is now in llama-quantize (tools/quantize)");
 
     //
     // NextN / speculative draft model queries

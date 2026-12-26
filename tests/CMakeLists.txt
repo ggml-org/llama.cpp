@@ -231,7 +231,12 @@ endif()
 
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
-    llama_build(test-fp8.cpp)
+    if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+        llama_build(test-fp8.cpp LINK llama-quantize-impl)
+        target_compile_definitions(test-fp8 PRIVATE LLAMA_TEST_QUANTIZE_TOOL)
+    else()
+        llama_build(test-fp8.cpp)
+    endif()
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
     file(MAKE_DIRECTORY "${FP8_MODEL_DIR}")
     llama_test(test-llama-archs NAME test-generate-fp8-models LABEL "main behavior backend"
@@ -262,6 +267,32 @@ llama_test(
 set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
+
+llama_test(
+    test-llama-archs
+    NAME test-quant-arch-names
+    LABEL "main behavior"
+    ARGS --quant-arch-names ${PROJECT_SOURCE_DIR}/tools/quantize
+)
+
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    target_link_libraries(test-llama-archs PRIVATE llama-quantize-impl)
+    target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_QUANTIZE_TOOL)
+    llama_test(
+        test-llama-archs
+        NAME test-tensor-quantizable
+        LABEL "main behavior"
+        ARGS --quantizable
+    )
+
+    # ToDo: remove once src/llama-quant.cpp is deleted
+    llama_test(
+        test-llama-archs
+        NAME test-tensor-quantizable-tool
+        LABEL "main behavior"
+        ARGS --quantizable-tool
+    )
+endif()
 
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
@@ -356,7 +387,9 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
-llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama-quantize-impl)
+endif()
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -442,10 +475,12 @@ if (TARGET cpp-httplib)
         llama_test(test-gguf-model-data  LABEL "model behavior")
 
         # test-quant-type-selection requires gguf-model-data for remote model metadata
-        llama_build_and_test(test-quant-type-selection.cpp  LABEL "model behavior"  LINK llama)
-        target_link_libraries(test-quant-type-selection PRIVATE gguf-model-data)
-        target_compile_definitions(test-quant-type-selection PRIVATE
-            SNAPSHOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/snapshots")
+        if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+            llama_build_and_test(test-quant-type-selection.cpp  LABEL "model behavior"  LINK llama-quantize-impl)
+            target_link_libraries(test-quant-type-selection PRIVATE gguf-model-data)
+            target_compile_definitions(test-quant-type-selection PRIVATE
+                SNAPSHOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/snapshots")
+        endif()
     endif()
 endif()
 
