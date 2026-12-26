@@ -1531,7 +1531,7 @@ static bool is_spawn_env_allowed(const common_preset_context & ctx, const std::s
             return false;
         }
     }
-    if (key == "LLAMA_CACHE") {
+    if (key == "LLAMA_CACHE" || key == "HF_HUB_CACHE") {
         return true;
     }
     for (const char * prefix : SPAWN_ENV_PREFIXES) {
@@ -1560,6 +1560,8 @@ std::map<std::string, std::string> server_models_spawn_env() {
             out[key] = kv.substr(eq + 1);
         }
     }
+    out.emplace("LLAMA_CACHE", ""); // an unset variable would leave the one of the service
+    out["HF_HUB_CACHE"] = hf_cache::get_cache_path();
     return out;
 }
 
