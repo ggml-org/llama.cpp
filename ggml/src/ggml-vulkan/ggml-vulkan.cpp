@@ -4190,15 +4190,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
-                const bool intel_xe2_mesa_multi_col = device->architecture == INTEL_XE2 &&
-                    device->driver_id == vk::DriverId::eIntelOpenSourceMESA && i >= 1;
+                const bool intel_xe2_mesa = device->architecture == INTEL_XE2 && device->driver_id == vk::DriverId::eIntelOpenSourceMESA;
                 for (const auto & shader : shaders) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const bool use_two_rows_xe2 = intel_xe2_mesa_multi_col &&
-                        (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q4_K ||
-                         shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_Q6_K);
+                    // Two rows are slower for Q6_K with 2 and 3 columns.
+                    const bool use_two_rows_xe2 = intel_xe2_mesa &&
+                        ((i >= 1 && (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q4_K || shader.type == GGML_TYPE_Q5_K)) ||
+                         (i >= 3 && shader.type == GGML_TYPE_Q6_K));
                     const uint32_t rows = use_four_rows && !use_default_rows ? 4u :
                                           use_two_rows_xe2 ? 2u : shader.default_rows;
 
