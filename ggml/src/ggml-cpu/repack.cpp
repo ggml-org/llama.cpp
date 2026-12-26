@@ -5032,6 +5032,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &q4_K_8x4_q8_K;
             }
         }
+#if defined(__MMA__) && defined(__LITTLE_ENDIAN__)
+        // POWER10 and later
+        if (cur->ne[1] % 8 == 0) {
+            return &q4_K_8x4_q8_K;
+        }
+#endif
         if (ggml_cpu_has_riscv_v()) {
             #if defined __riscv_zvfh
             switch (__riscv_vlenb() * 8) {
