@@ -1502,6 +1502,15 @@ private:
             load_progress_callback(1.0f, &load_progress_spec);
         }
 
+        if (llama_model_n_swa(model_tgt) == 0) {
+            if (params_base.swa_full) {
+                params_base.swa_full = false;
+                SRV_WRN("%s\n", "swa_full is not supported by this model, it will be disabled");
+            }
+        }
+
+        n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+
         if (has_mmproj) {
             if (!is_resume) {
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
@@ -1509,14 +1518,22 @@ private:
 
             // the image must fit in one ubatch if the model needs non-causal attention on it
             // a non-causal model also has the text of the prompt in that ubatch, leave half of it to the text
+            // an M-RoPE image chunk must also fit a single ubatch when using a SWA cache since it uses a single temporal position
             {
                 const int n_ubatch = llama_n_ubatch(ctx_tgt);
+                const llama_rope_type rope_type = llama_model_rope_type(model_tgt);
+                const bool swa_pinned = (n_swa > 0) && (rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE);
                 const bool is_mixed = use_mixed_batch();
-                if (is_mixed || mmproj_usage.use_non_causal) {
+                if (is_mixed || mmproj_usage.use_non_causal || swa_pinned) {
                     const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
                     if (mmproj_usage.image_max_tokens > n_max) {
-                        SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch,
-                                is_mixed ? "the model processes the prompt in one ubatch" : "model needs non-causal attention on image");
+                        const char * reason = "model needs non-causal attention on image";
+                        if (is_mixed) {
+                            reason = "the model processes the prompt in one ubatch";
+                        } else if (swa_pinned) {
+                            reason = "the sliding-window cache has to hold the whole image chunk";
+                        }
+                        SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch, reason);
                         SRV_WRN("%s\n", "increase n_ubatch (-ub) to increase vision token budget");
                         mparams.image_max_tokens = n_max;
                         mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_max);
@@ -1562,15 +1579,6 @@ private:
                 SRV_WRN("%s\n", "cache_reuse is not supported by this context, it will be disabled");
             }
         }
-
-        if (llama_model_n_swa(model_tgt) == 0) {
-            if (params_base.swa_full) {
-                params_base.swa_full = false;
-                SRV_WRN("%s\n", "swa_full is not supported by this model, it will be disabled");
-            }
-        }
-
-        n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
 
         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
         n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;

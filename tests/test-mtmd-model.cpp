@@ -544,6 +544,13 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 const int64_t  n_mid      = 2 * hp.n_embd;
                 const int64_t  n_conv_out = is_hy ? 4 * hp.n_embd : int64_t(hp.n_proj);
                 add_vision_kv(w, proj, hp, 512, patch_size);
+                // the converters store the preprocessor pixel limits; these must not override custom token limits
+                const uint32_t n_merge = 2;
+                const uint32_t patch_area = patch_size * patch_size * n_merge * n_merge;
+                const uint32_t min_tokens = proj == PROJECTOR_TYPE_HY_V4_FLASH ? 4 : 256;
+                const uint32_t max_tokens = proj == PROJECTOR_TYPE_HY_V4_FLASH ? 4096 : 16384;
+                w.kv(KEY_IMAGE_MIN_PIXELS, uint32_t(min_tokens * patch_area));
+                w.kv(KEY_IMAGE_MAX_PIXELS, uint32_t(max_tokens * patch_area));
                 w.tensor(TN_PATCH_EMBD, {patch_size, patch_size, 3, hp.n_embd});
                 w.tensor(TN_PATCH_BIAS, {hp.n_embd});
                 w.tensor(fmt(TN_POS_EMBD, "v"), {hp.n_embd, 16 * 16});
@@ -5006,6 +5013,60 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
     rc.check(name, std::move(out), n_rows);
 }
 
+static int image_chunk_n_tokens(mtmd_context * ctx, int nx, int ny) {
+    mtmd::bitmap bmp(nx, ny, nullptr);
+    const mtmd_bitmap * bmp_ptr = bmp.ptr.get();
+    const std::string marker = mtmd_default_marker();
+    mtmd_input_text txt = { marker.c_str(), marker.size(), false, true };
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize(ctx, chunks.ptr.get(), &txt, &bmp_ptr, 1) != 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < chunks.size(); i++) {
+        if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            return (int) mtmd_input_chunk_get_n_tokens(chunks[i]);
+        }
+    }
+    return -1;
+}
+
+// the custom image token limits must win over the clip.vision.image_*_pixels metadata
+static bool test_image_token_limits(projector_type proj, int min_tokens, int max_tokens) {
+    mmproj_writer w;
+    test_model tm;
+    if (!make_mmproj(proj, w, tm)) {
+        return false;
+    }
+
+    const std::string fname = get_tmp_gguf_path();
+    gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+    llama_model_ptr text_model = make_text_model(tm.n_embd_out, tm.text_mrope);
+
+    mtmd_context_params params = mtmd_context_params_default();
+    params.print_timings    = false;
+    params.n_threads        = 4;
+    params.warmup           = false;
+    params.image_min_tokens = min_tokens;
+    params.image_max_tokens = max_tokens;
+
+    bool ok = false;
+    try {
+        mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model.get(), params));
+        const auto usage = mtmd_get_memory_usage(fname.c_str(), params);
+        const int n_tokens = ctx ? image_chunk_n_tokens(ctx.get(), 32, 32) : -1;
+        ok = ctx && usage.image_max_tokens == max_tokens && n_tokens >= min_tokens;
+        if (!ok) {
+            printf("  image_max_tokens = %d (expected %d), 32x32 image tokens = %d (expected >= %d)\n",
+                usage.image_max_tokens, max_tokens, n_tokens, min_tokens);
+        }
+    } catch (const std::exception & e) {
+        printf("  exception: %s\n", e.what());
+    }
+
+    std::filesystem::remove(fname);
+    return ok;
+}
+
 // returns false on error, if an output is not finite, or if a step grows the compute buffers
 static bool run_model(const std::string & fname, llama_model * text_model, const test_model & tm,
         const backend_config & bc, std::vector<std::vector<float>> & outputs) {
@@ -5101,6 +5162,30 @@ int main(int argc, char ** argv) {
     int n_fail = 0;
     int n_skip = 0;
     int n_todo = 0;
+    struct image_limits_case {
+        projector_type proj;
+        const char * name;
+        int min_tokens;
+        int max_tokens;
+    };
+    const image_limits_case limits_cases[] = {
+        { PROJECTOR_TYPE_HY_V4_FLASH, "hy_v4_flash", 16, 1024 },
+        { PROJECTOR_TYPE_HUNYUANVL,   "hunyuanvl",   512, 1024 },
+    };
+    for (const auto & lc : limits_cases) {
+        if (!filter.empty() && !std::regex_search(std::string(lc.name), std::regex(filter))) {
+            continue;
+        }
+        printf("%s image limits\n", lc.name);
+        bool ok = false;
+        try {
+            ok = test_image_token_limits(lc.proj, lc.min_tokens, lc.max_tokens);
+        } catch (const std::exception & e) {
+            printf("  exception: %s\n", e.what());
+        }
+        printf("  %s\n", ok ? "OK" : "FAIL");
+        ok ? n_ok++ : n_fail++;
+    }
     for (const auto & [proj, name] : PROJECTOR_TYPE_NAMES) {
         if (!filter.empty() && !std::regex_search(name, std::regex(filter))) {
             continue;

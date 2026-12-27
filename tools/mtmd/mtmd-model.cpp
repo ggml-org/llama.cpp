@@ -1355,8 +1355,13 @@ struct mtmd_model_loader {
                         hparams.ffn_op = FFN_GELU;
                         hparams.set_limit_image_tokens(256, 16384);
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
-                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                        // optional limits of the model, the custom values take precedence
+                        if (hparams.custom_image_min_tokens <= 0) {
+                            get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
+                        }
+                        if (hparams.custom_image_max_tokens <= 0) {
+                            get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                        }
                         hparams.set_default_max_patches();
                     } break;
                     case PROJECTOR_TYPE_HY_V4_FLASH:
@@ -1372,8 +1377,13 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: spatial_merge_size must be > 0\n", __func__));
                         }
                         hparams.set_limit_image_tokens(4, 4096);
-                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
-                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                        // optional limits of the model, the custom values take precedence
+                        if (hparams.custom_image_min_tokens <= 0) {
+                            get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels, false);
+                        }
+                        if (hparams.custom_image_max_tokens <= 0) {
+                            get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
+                        }
                         hparams.set_default_max_tokens(46*46);
                     } break;
                 case PROJECTOR_TYPE_LFM2A:
