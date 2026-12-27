@@ -15,7 +15,7 @@
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
-// f16 K/V, 16 byte aligned heads, gqa_ratio == 1, no sparse / row lists / bias. Assumes the Mesa Intel coopmat register layout at subgroup size 32:
+// f16 K/V, 16 byte aligned heads, no sparse / bias. Assumes the Mesa Intel coopmat register layout at subgroup size 32:
 //   f16 A:   elements 2i, 2i + 1 = columns 2 * (lane % 8), + 1 of row lane / 8 + 4i
 //   f16 B:   elements 2i, 2i + 1 = rows 2 * (lane / 16 + 2i), + 1 of column lane % 16
 //   f16 acc: same as f16 A
@@ -43,6 +43,9 @@ const uint32_t O_D = DV * (RT / R) / NSG;
 const uint32_t KG = D_split & 15;
 const uint32_t PG = D_split >> 4;
 
+// tile rows are GQA_TOK tokens x gqa_ratio heads instead of tokens of one head
+const bool GROUPED = (Flags & 16384) != 0;
+
 shared uvec4 qsh[Br * DQ * 2];
 shared uint psh[Br * Bc / 2];
 // The row max exchange uses the first Br / 8 rows of psh, the row factors a part of the subgroup's own P tiles.
@@ -57,14 +60,31 @@ shared uint psh[Br * Bc / 2];
 #define h (lane / 16)
 uint32_t kt, srow, ks, vs, k_offset, v_offset, qbase;
 
+uint32_t tok_of(const uint32_t r) {
+    return GROUPED ? row_tok(r) : r;
+}
+
+uint32_t head_of(const uint32_t r) {
+    return GROUPED ? row_head(r) : iq2;
+}
+
+bool row_ok(const uint32_t r) {
+    return GROUPED ? row_valid(r) : r < N;
+}
+
+uint32_t q_row(const uint32_t r) {
+    return GROUPED ? (iq3 * p.nb03 + row_head(r) * p.nb02) / 8 + row_tok(r) * (p.nb01 / 2) : qbase + r * (q_stride / 2);
+}
+
 // tile t of row r, dims 2 * odd + 4 * k and + 1
 uvec4 load_q(const uint32_t r, const uint32_t t, const uint32_t odd) {
     uvec4 u = uvec4(0);
-    if (r < N) {
+    if (row_ok(r)) {
+        const uint32_t qr = q_row(r);
         [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
             const uint32_t dw = (t / KG) * 8 * KG + (odd + 2 * k) * KG + t % KG;
             if (HSK == HSK_pad || dw < HSK / 2) {
-                u[k] = packFloat2x16(f16vec2(data_qv2[qbase + r * (q_stride / 2) + dw] * p.scale));
+                u[k] = packFloat2x16(f16vec2(data_qv2[qr + dw] * p.scale));
             }
         }
     }
@@ -78,10 +98,11 @@ void q_tail_store() {
         const uint32_t r = i * Br + (e / 4) % Br;
         const uint32_t t = DQ + e / (4 * Br);
         uvec2 u = uvec2(0);
-        if (r < N) {
+        if (row_ok(r)) {
+            const uint32_t qr = q_row(r);
             [[unroll]] for (uint32_t k = 0; k < 2; ++k) {
                 const uint32_t dw = (t / KG) * 8 * KG + (((e / 2) & 1) + 4 * (e & 1) + 2 * k) * KG + t % KG;
-                u[k] = packFloat2x16(f16vec2(data_qv2[qbase + r * (q_stride / 2) + dw] * p.scale));
+                u[k] = packFloat2x16(f16vec2(data_qv2[qr + dw] * p.scale));
             }
         }
         psh[e * 2] = u.x;
@@ -98,6 +119,38 @@ uvec4 q_tail(const uint32_t row, const uint32_t t) {
 uint32_t key_shift(const uint32_t j, const uint32_t t) {
     const uint32_t first = j * Bc + t * 16;
     return KV_bounds_check ? first - min(first, KV - 16) : 0;
+}
+
+// cache row of list entry e
+uint32_t kv_row(const uint32_t e) {
+    const uint32_t row = uint32_t(data_kv_indices[kv_indices_base + e]);
+    return row < p.n_kv_cache ? row : 0;
+}
+
+void load_k_rows(inout uint r[16], const uint32_t rows[4], const uint32_t dg) {
+    [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+        [[unroll]] for (uint32_t c = 0; c < KG; ++c) {
+            if ((dg + 1) * 16 * KG <= HSK || dg * 8 * KG + (lane % 8) * KG + c < HSK / 2) {
+                r[c * 4 + k] = data_ku[k_offset / 2 + (lane % 8) * KG + rows[k] * ks + (dg * 8 * KG + c)];
+            } else {
+                r[c * 4 + k] = 0;
+            }
+        }
+    }
+}
+
+void load_v_rows(inout uint r[16], const uint32_t j, const uint32_t c) {
+    const uint32_t e = j * Bc + (c / PG) * 16 * PG + 2 * (c % PG) - key_shift(j, c) + h * 2 * PG + (lane & 1);
+    [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t vbase = (v_offset + kt * O_D * 16) / 2 + (lr / 2) * O_D + kv_row(e + k * 4 * PG) * vs;
+        [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
+            if (HSV == HSV_pad || (kt * 8 + lr / 2) * O_D + d < HSV / 2) {
+                r[d * 4 + k] = data_vu[vbase + d];
+            } else {
+                r[d * 4 + k] = 0;
+            }
+        }
+    }
 }
 
 void load_k(inout uint r[16], const uint32_t j, const uint32_t dg) {
@@ -255,11 +308,22 @@ void main() {
         [[unroll]] for (uint32_t s = 0; s < R; ++s) {
             S[s] = MatC(0);
         }
+        uint32_t k_rows[4];
+        if (USE_KV_ROWS) {
+            const uint32_t e = j * Bc + kt * 16 + ((lane / 8) & 1) * 8 + lane / 16 - key_shift(j, kt);
+            [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                k_rows[k] = kv_row(e + 2 * k);
+            }
+        }
         [[unroll]] for (uint32_t n = 0; n < DK / KG; ++n) {
             // tiles outside of qsh first
             const uint32_t dg = (n + DQ / KG) % (DK / KG);
             uint kr[16];
-            load_k(kr, j, dg);
+            if (USE_KV_ROWS) {
+                load_k_rows(kr, k_rows, dg);
+            } else {
+                load_k(kr, j, dg);
+            }
             [[unroll]] for (uint32_t c = 0; c < KG; ++c) {
                 const uint32_t t = dg * KG + c;
                 MatA A;
@@ -289,10 +353,11 @@ void main() {
                     S[s][k] = p.logit_softcap * tanh(S[s][k]);
                 }
             }
-            const uint32_t me = (m_offset + (row0 + srow + lr) * KV) / 8 + kt * 2 + h + (s * 2 * KV + j * (Bc / 8));
+            const uint32_t me = GROUPED ? (m_offset + tok_of(srow + s * 16 + lr) * KV) / 8 + kt * 2 + h + j * (Bc / 8)
+                                        : (m_offset + (row0 + srow + lr) * KV) / 8 + kt * 2 + h + (s * 2 * KV + j * (Bc / 8));
             if (KV_bounds_check) {
                 const uint32_t shift = key_shift(j, kt);
-                const uint32_t mr = row0 + srow + s * 16 + lr;
+                const uint32_t mr = tok_of(row0 + srow + s * 16 + lr);
                 const uint32_t mk = m_offset + mr * KV + j * Bc + kt * 16 + h * 8 - shift;
                 [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
                     if (h * 8 + k < shift) {
@@ -361,7 +426,11 @@ void main() {
             }
             [[unroll]] for (uint32_t c = 0; c < PG; ++c) {
                 uint vr[16];
-                load_v(vr, j, g * PG + c);
+                if (USE_KV_ROWS) {
+                    load_v_rows(vr, j, g * PG + c);
+                } else {
+                    load_v(vr, j, g * PG + c);
+                }
                 MatB B[O_D];
                 [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
                     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
@@ -400,17 +469,17 @@ void main() {
         o_offset = HSV * p.ne1 * p.ne2 * iq3 * p.k_num + HSV * p.ne1 * split_k_index;
         if (kt == 0 && (R > 1 || h == 0)) {
             const uint32_t row = row0 + srow + (R == 1 ? 0 : h * 16) + lr;
-            if (row < N) {
-                const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (row + p.ne2 * iq3));
-                data_o[lm_offset + iq2] = D_TYPE(Lf);
-                data_o[lm_offset + p.ne1 + iq2] = D_TYPE(Mf);
+            if (row_ok(row)) {
+                const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (tok_of(row) + p.ne2 * iq3));
+                data_o[lm_offset + head_of(row)] = D_TYPE(Lf);
+                data_o[lm_offset + p.ne1 + head_of(row)] = D_TYPE(Mf);
             }
         }
     } else {
         o_offset = iq3 * p.ne2 * p.ne1 * HSV;
         float ms = 1.0f;
         if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
-            const float sink = float(perElemOpGetSink(0, 0u, ACC_TYPE(0), iq2));
+            const float sink = float(perElemOpGetSink(0, 0u, ACC_TYPE(0), head_of(row0 + srow + (R == 1 ? 0 : h * 16) + lr)));
             float vs = 1.0f;
             if (sink > Mf) {
                 ms = exp(Mf - sink);
@@ -430,8 +499,8 @@ void main() {
             const uint32_t col = od + (lane % 8) * 2 * O_D + 2 * d;
             [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                 const uint32_t row = row0 + srow + r * 16 + lane / 8 + 4 * k;
-                if (row < N && (HSV == HSV_pad || col < HSV)) {
-                    const uint32_t o = o_offset + row * o_row_stride + iq2 * HSV + col;
+                if (row_ok(row) && (HSV == HSV_pad || col < HSV)) {
+                    const uint32_t o = o_offset + tok_of(row) * o_row_stride + head_of(row) * HSV + col;
                     data_o[o] = D_TYPE(float(O[r * O_D + d][2 * k]) * a[k]);
                     data_o[o + 1] = D_TYPE(float(O[r * O_D + d][2 * k + 1]) * a[k]);
                 }

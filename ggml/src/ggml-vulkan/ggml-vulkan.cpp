@@ -1646,6 +1646,7 @@ static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 static constexpr uint32_t FA_FLAG_FP8 = 4096;
 // cm1: flash_attn_cm1_xe2 shader
 static constexpr uint32_t FA_FLAG_XE2_TILES = 8192;
+static constexpr uint32_t FA_FLAG_XE2_GROUPED = 16384;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
@@ -11525,14 +11526,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
     // the xe prefill kernel reads row lists compacted into a dense scratch
     const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
-    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 72 || HSK == 80 || HSK == 96 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
-    // the xe2 tile shader has no row lookup
-    const bool xe2_rows_compact = xe2_cm1_fa && ggml_vk_fa_cm1_intel(ctx->device, ctx->device->subgroup_size) && xe2_head_size && f32acc && !bias &&
-                                  k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
     // compact row lists in a pre-pass instead of gathering in the FA shader
     const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
-                               xe2_rows_compact ||
                                (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                                 get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, kv_rows).path == FA_COOPMAT2))));
     const uint32_t cm2_min_queries = KV >= 8192 ? 512 : 1024;
@@ -11776,11 +11772,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     static const bool force_flip = getenv("GGML_VK_FORCE_FA_FLIP") != nullptr;
+    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 72 || HSK == 80 || HSK == 96 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
     if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && !(tuning_params.flip && force_flip) && fp8.mode == FA_FP8_NONE &&
         ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && f32acc &&
         q_stride_eff % 8 == 0 && k_stride % 8 == 0 && v_stride % 8 == 0 && KV >= 16 &&
-        k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && xe2_head_size && N >= 64 &&
-        gqa_ratio == 1 && !use_kv_rows && !use_sparse && !bias) {
+        k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && xe2_head_size &&
+        (gqa_ratio == 1 ? N >= 64 : (32 % gqa_ratio == 0 && neq1 * gqa_ratio >= 32 && max_bias == 0.0f && q_stride % 8 == 0)) &&
+        !use_sparse && !bias) {
         const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV);
         const uint64_t offsets = (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff | nbq2 | nbq3 |
                                  (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data));
@@ -11788,6 +11786,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             tuning_params = xe2_params;
             aligned = KV % tuning_params.block_cols == 0;
             alignment = tuning_params.block_cols;
+            if (gqa_ratio > 1) {
+                gqa_tok = tuning_params.block_rows / gqa_ratio;
+                N = tuning_params.block_rows;
+                workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
+            }
         }
     }
 
@@ -11825,6 +11828,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
+    if (tuning_params.xe2_tiles && gqa_ratio > 1) {
+        fa_pipeline_state.flags |= FA_FLAG_XE2_GROUPED;
+    }
     // GQA rows share one index row, the per-element bias is cheaper there
     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 && fp8.mode != FA_FP8_CM2 &&
         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
