@@ -136,14 +136,8 @@ llama_model_zamba2::graph::graph(const llm_graph_params & params) :
                     n_embd_head, n_head_il, n_head_kv_il, il);
 
             if (n_rot > 0) {
-                Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
-                    n_rot, hparams.rope_type, n_ctx_orig,
-                    freq_base, freq_scale,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
-                Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
-                    n_rot, hparams.rope_type, n_ctx_orig,
-                    freq_base, freq_scale,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
+                Qcur = build_rope(Qcur, inp_pos, il);
+                Kcur = build_rope(Kcur, inp_pos, il);
             }
 
             cb(Qcur, "Qcur", il);
@@ -216,6 +210,4 @@ llama_model_zamba2::graph::graph(const llm_graph_params & params) :
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }
