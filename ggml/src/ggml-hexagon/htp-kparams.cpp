@@ -53,6 +53,7 @@ htp_op_code htp_op_remap(const struct ggml_tensor * t) {
         case GGML_OP_CUMSUM:          return HTP_OP_CUMSUM;
         case GGML_OP_TOP_K_MASK:      return HTP_OP_TOP_K_MASK;
         case GGML_OP_FILL:            return HTP_OP_FILL;
+        case GGML_OP_ARANGE:          return HTP_OP_ARANGE;
         case GGML_OP_DIAG:            return HTP_OP_DIAG;
         case GGML_OP_SOLVE_TRI:       return HTP_OP_SOLVE_TRI;
         case GGML_OP_DSV4_HC_PRE:     return HTP_OP_DSV4_HC_PRE;
@@ -4769,6 +4770,77 @@ static bool htp_kparams_solve_fill(
     return true;
 }
 
+static bool htp_kparams_solve_arange(
+    const struct ggml_hexagon_session * sess,
+    const struct ggml_tensor * op,
+    struct htp_arange_kernel_params * kparams
+) {
+    memset(kparams, 0, sizeof(*kparams));
+
+    const struct ggml_tensor * dst = op;
+
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (!ggml_is_vector(dst) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (dst->ne[0] <= 0 || dst->ne[0] > INT32_MAX) {
+        return false;
+    }
+
+    float start = 0.0f;
+    float step  = 0.0f;
+    memcpy(&start, &op->op_params[0], sizeof(float));
+    memcpy(&step,  &op->op_params[2], sizeof(float));
+
+    const uint32_t total_elems   = (uint32_t) dst->ne[0];
+    const uint32_t elem_size     = (uint32_t) ggml_type_size(dst->type);
+    const uint32_t elems_per_vec = 128u / elem_size;
+    const uint32_t mdev_count    = htp_session_mdev_count(sess);
+
+    uint32_t nelems_per_mdev = total_elems;
+    if (mdev_count > 1) {
+        const uint32_t total_chunks = total_elems / elems_per_vec;
+        if (total_chunks >= mdev_count) {
+            const uint32_t chunks_per_mdev = (total_chunks + mdev_count - 1) / mdev_count;
+            nelems_per_mdev                = chunks_per_mdev * elems_per_vec;
+        }
+    }
+
+    const uint32_t min_elems_per_hvx = 1024u;
+    const uint32_t max_hvx           = (std::max)(1u, (nelems_per_mdev + min_elems_per_hvx - 1) / min_elems_per_hvx);
+    uint32_t       n_hvx             = (std::min)(htp_session_n_hvx(sess), max_hvx);
+    const size_t   vtcm_size         = htp_session_vtcm_size(sess);
+
+    const size_t max_bytes_per_hvx = (size_t) ((nelems_per_mdev + n_hvx - 1) / n_hvx) * elem_size;
+    size_t       chunk_bytes       = (std::min<size_t>)(16384u, hex_round_up((std::max<size_t>)(128u, max_bytes_per_hvx), 128));
+
+    struct htp_arange_vtcm_layout L;
+    htp_arange_vtcm_layout_build(&L, chunk_bytes, n_hvx);
+    while (L.total_bytes > vtcm_size && chunk_bytes > 128) {
+        chunk_bytes = (std::max<size_t>)(128u, (chunk_bytes / 2) & ~(size_t) 127);
+        htp_arange_vtcm_layout_build(&L, chunk_bytes, n_hvx);
+    }
+    while (L.total_bytes > vtcm_size && n_hvx > 1) {
+        n_hvx--;
+        htp_arange_vtcm_layout_build(&L, chunk_bytes, n_hvx);
+    }
+    if (L.total_bytes > vtcm_size) {
+        return false;
+    }
+
+    kparams->n_hvx       = n_hvx;
+    kparams->chunk_bytes = (uint32_t) L.chunk_bytes;
+    kparams->chunk_elems = (uint32_t) (L.chunk_bytes / elem_size);
+    kparams->elem_size   = elem_size;
+    kparams->vtcm_size   = (uint32_t) L.total_bytes;
+    kparams->start       = start;
+    kparams->step        = step;
+
+    return true;
+}
+
 static bool htp_kparams_solve_timestep_embedding(
     const struct ggml_hexagon_session * sess,
     const struct ggml_tensor * op,
@@ -6919,6 +6991,9 @@ bool htp_kparams_solve(
 
         case HTP_OP_FILL:
             return htp_kparams_invoke<htp_kparams_solve_fill>(sess, op, kparams);
+
+        case HTP_OP_ARANGE:
+            return htp_kparams_invoke<htp_kparams_solve_arange>(sess, op, kparams);
 
         case HTP_OP_ROLL:
             return htp_kparams_invoke<htp_kparams_solve_roll>(sess, op, kparams);

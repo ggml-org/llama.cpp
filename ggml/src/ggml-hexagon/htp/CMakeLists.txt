@@ -44,6 +44,7 @@ add_library(${HTP_LIB} SHARED
     cumsum-ops.c
     top-k-mask-ops.c
     fill-ops.c
+    arange-ops.c
     timestep-ops.c
     concat-ops.c
     diag-ops.c

@@ -1,6 +1,7 @@
 #include "htp-opnode.h"
 
 #include "htp/allreduce-ops.h"
+#include "htp/arange-ops.h"
 #include "htp/argsort-ops.h"
 #include "htp/binary-ops.h"
 #include "htp/conv2d-ops.h"
@@ -305,6 +306,10 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_fill_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u vtcm %u", kparams->kernel_type == HTP_FILL_KERNEL_CONTIGUOUS ? "contig" : "strided",
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_ARANGE) {
+        const auto * kparams = node.kparams<htp_arange_kernel_params>();
+        snprintf(str, max_size, "nhvx %u chunk %u vtcm %u", (unsigned int) kparams->n_hvx,
+                 (unsigned int) kparams->chunk_elems, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_ROLL) {
         const auto * kparams = node.kparams<htp_roll_kernel_params>();
         snprintf(str, max_size, "k%d nhvx %u vtcm %u", (int) kparams->kernel_type,
