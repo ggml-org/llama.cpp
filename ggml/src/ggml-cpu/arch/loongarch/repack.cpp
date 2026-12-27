@@ -27,18 +27,15 @@
 #define UNUSED GGML_UNUSED
 
 #if defined(__loongarch_asx)
-static inline __m128 lasx_extract_128_lo_s(__m256 a) {
-    __m128 r;
-    __asm__("" : "=f"(r) : "0"(a));
-    return r;
+#if !defined(__loongarch_asx_sx_conv)
+static inline __m128 __lasx_extract_128_lo_s(__m256 a) {
+    return __builtin_shufflevector(a, a, 0, 1, 2, 3);
 }
 
-static inline __m128 lasx_extract_128_hi_s(__m256 a) {
-    __m256i t = __lasx_xvpermi_d((__m256i) a, 0x0e);
-    __m128  r;
-    __asm__("" : "=f"(r) : "0"(t));
-    return r;
+static inline __m128 __lasx_extract_128_hi_s(__m256 a) {
+    return __builtin_shufflevector(a, a, 4, 5, 6, 7);
 }
+#endif
 
 static inline void lasx_decode_q4_K_scales(const uint8_t * scales, uint32_t * out) {
     const int     perm[8]      = { 0, 1, 2, 2, 3, 4, 5, 5 };
@@ -83,11 +80,10 @@ void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
             max_abs = __lasx_xvfmax_s(max_abs, (__m256) __lasx_xvandn_v((__m256i) sign_bit, (__m256i) v2));
             max_abs = __lasx_xvfmax_s(max_abs, (__m256) __lasx_xvandn_v((__m256i) sign_bit, (__m256i) v3));
 
-            __m128 max4 = __lsx_vfmax_s(lasx_extract_128_hi_s(max_abs), lasx_extract_128_lo_s(max_abs));
+            __m128 max4 = __lsx_vfmax_s(__lasx_extract_128_hi_s(max_abs), __lasx_extract_128_lo_s(max_abs));
             max4        = __lsx_vfmax_s(max4, (__m128) __lsx_vshuf4i_w((__m128i) max4, 0x4e));
             max4        = __lsx_vfmax_s(max4, (__m128) __lsx_vshuf4i_w((__m128i) max4, 0xb1));
-            float max_scalar;
-            __asm__("" : "=f"(max_scalar) : "0"(max4));
+            float max_scalar = max4[0];
 
             // Divided by 127.f to mirror results in quantize_row_q8_0
             const float d = max_scalar / 127.f;
@@ -1181,17 +1177,15 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
             }
 
             max0        = __lasx_xvfmax_s(__lasx_xvfmax_s(max0, max1), __lasx_xvfmax_s(max2, max3));
-            __m128 max4 = __lsx_vfmax_s(lasx_extract_128_hi_s(max0), lasx_extract_128_lo_s(max0));
+            __m128 max4 = __lsx_vfmax_s(__lasx_extract_128_hi_s(max0), __lasx_extract_128_lo_s(max0));
             max4        = __lsx_vfmax_s(max4, (__m128) __lsx_vshuf4i_w((__m128i) max4, 0x4e));
             max4        = __lsx_vfmax_s(max4, (__m128) __lsx_vshuf4i_w((__m128i) max4, 0xb1));
-            float max_scalar;
-            __asm__("" : "=f"(max_scalar) : "0"(max4));
+            float max_scalar = max4[0];
             min0        = __lasx_xvfmin_s(__lasx_xvfmin_s(min0, min1), __lasx_xvfmin_s(min2, min3));
-            __m128 min4 = __lsx_vfmin_s(lasx_extract_128_hi_s(min0), lasx_extract_128_lo_s(min0));
+            __m128 min4 = __lsx_vfmin_s(__lasx_extract_128_hi_s(min0), __lasx_extract_128_lo_s(min0));
             min4        = __lsx_vfmin_s(min4, (__m128) __lsx_vshuf4i_w((__m128i) min4, 0x4e));
             min4        = __lsx_vfmin_s(min4, (__m128) __lsx_vshuf4i_w((__m128i) min4, 0xb1));
-            float min_scalar;
-            __asm__("" : "=f"(min_scalar) : "0"(min4));
+            const float min_scalar = min4[0];
 
             max_scalar           = max_scalar >= -min_scalar ? max_scalar : min_scalar;
             iscale[row_iter]     = max_scalar ? -127.f / max_scalar : 0.0f;
