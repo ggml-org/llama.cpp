@@ -167,22 +167,27 @@ class Metadata:
         # The model card metadata is assumed to always be in YAML (frontmatter)
         # ref: https://github.com/huggingface/transformers/blob/a5c642fe7a1f25d3bdcd76991443ba6ff7ee34b2/src/transformers/modelcard.py#L468-L473
         yaml_content: str = ""
-        with open(model_card_path, "r", encoding="utf-8") as f:
-            content = f.read()
-            lines = content.splitlines()
-            lines_yaml = []
-            if len(lines) == 0:
-                # Empty file
-                return {}
-            if len(lines) > 0 and lines[0] != "---":
-                # No frontmatter
-                return {}
-            for line in lines[1:]:
-                if line == "---":
-                    break # End of frontmatter
-                else:
-                    lines_yaml.append(line)
-            yaml_content = "\n".join(lines_yaml) + "\n"
+        try:
+            with open(model_card_path, "r", encoding="utf-8") as f:
+                content = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            # Model card metadata is optional, do not abort conversion for a bad card
+            logger.error(f"while reading model card: {e}")
+            return {}
+        lines = content.splitlines()
+        lines_yaml = []
+        if len(lines) == 0:
+            # Empty file
+            return {}
+        if len(lines) > 0 and lines[0] != "---":
+            # No frontmatter
+            return {}
+        for line in lines[1:]:
+            if line == "---":
+                break # End of frontmatter
+            else:
+                lines_yaml.append(line)
+        yaml_content = "\n".join(lines_yaml) + "\n"
 
         # Quick hack to fix the Norway problem
         # https://hitchdev.com/strictyaml/why/implicit-typing-removed/
@@ -193,7 +198,11 @@ class Metadata:
         yaml_content = yaml_content.replace("\t", "  ")
 
         if yaml_content:
-            data = yaml.safe_load(yaml_content)
+            try:
+                data = yaml.safe_load(yaml_content)
+            except yaml.YAMLError as e:
+                logger.error(f"while reading YAML model card frontmatter: {e}")
+                return {}
             if isinstance(data, dict):
                 return data
             else:
@@ -387,7 +396,17 @@ class Metadata:
                 if isinstance(tags_value, str):
                     current_value.append(tags_value)
                 elif isinstance(tags_value, list):
-                    current_value.extend(tags_value)
+                    if metadata_key == "tags":
+                        # GGUF string arrays cannot hold non-string entries
+                        for tag in tags_value:
+                            if isinstance(tag, str):
+                                current_value.append(tag)
+                            else:
+                                logger.warning(f"dropping non-string tag {tag!r} from model card")
+                    else:
+                        current_value.extend(tags_value)
+                elif metadata_key == "tags":
+                    logger.warning(f"dropping non-string tag {tags_value!r} from model card")
 
                 setattr(metadata, metadata_key, current_value)
 

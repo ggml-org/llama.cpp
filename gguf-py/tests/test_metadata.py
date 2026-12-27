@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 import os
 import sys
+import tempfile
 
 # Necessary to load the local gguf package
 if "NO_LOCAL_GGUF" not in os.environ and (Path(__file__).parent.parent.parent / 'gguf-py').exists():
@@ -236,6 +237,26 @@ class TestMetadataMethod(unittest.TestCase):
         expect = gguf.Metadata(datasets=[{'name': 'OpenHermes 2.5', 'organization': 'Teknium', 'version': '2.5', 'repo_url': 'https://huggingface.co/teknium/OpenHermes-2.5'}])
         got = gguf.Metadata.apply_metadata_heuristic(gguf.Metadata(), model_card, None, None)
         self.assertEqual(got, expect)
+
+    def test_load_model_card_malformed_frontmatter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "README.md").write_text("---\ntags: [chat, 123\n---\n# Model\n", encoding="utf-8")
+            self.assertEqual(gguf.Metadata.load_model_card(Path(tmp)), {})
+
+    def test_load_model_card_non_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "README.md").write_bytes(b"---\nlicense: \xff\xfe\n---\n")
+            self.assertEqual(gguf.Metadata.load_model_card(Path(tmp)), {})
+
+    def test_load_model_card_valid_frontmatter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "README.md").write_text("---\nlicense: mit\ntags:\n- chat\n---\n# Model\n", encoding="utf-8")
+            self.assertEqual(gguf.Metadata.load_model_card(Path(tmp)), {"license": "mit", "tags": ["chat"]})
+
+    def test_apply_metadata_heuristic_drops_non_string_tags(self):
+        model_card = {"tags": ["chat", 123, True, None], "pipeline_tag": 42}
+        got = gguf.Metadata.apply_metadata_heuristic(gguf.Metadata(), model_card, None, None)
+        self.assertEqual(got.tags, ["chat"])
 
     def test_apply_metadata_heuristic_from_hf_parameters(self):
         hf_params = {"_name_or_path": "./hermes-2-pro-llama-3-8b-DPO"}
