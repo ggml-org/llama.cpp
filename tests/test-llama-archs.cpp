@@ -2050,7 +2050,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     for (const llm_arch & arch : llama_arch_all()) {
         max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
     }
-    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%6s|%10s|%10s|%10s|%10s|%s\n";
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%7s|%10s|%10s|%10s|%10s|%s\n";
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
@@ -2068,14 +2068,17 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
         if (encode) {
             continue;
         }
-        for (bool moe : {false, true}) {
+        for (int config = 0; config < 4; config++) {
+            const bool moe  = config & 1;
+            // YaRN scales the rotated dims by mscale, which the cached K already carries, a shift must only rotate
+            const bool yarn = config & 2;
             if (moe && !moe_implemented(arch)) {
                 continue;
             }
             if (!moe && moe_mandatory(arch)) {
                 continue;
             }
-            const char * config_name = moe ? "MoE" : "Dense";
+            const char * config_name = yarn ? (moe ? "MoE/Y" : "Dense/Y") : (moe ? "MoE" : "Dense");
 
             // the hidden states of the prefix depend on the absolute position:
             // hunyuan/maincoder apply q/k norm weights after RoPE
@@ -2090,6 +2093,8 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             // different bases, so that a shift using the wrong one is caught
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE).c_str(),     20000.0f);
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
+            // a magnitude factor without YaRN, as in LongRoPE models
+            gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_SCALING_ATTN_FACTOR).c_str(), 1.25f);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
@@ -2109,7 +2114,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
                 continue;
             }
 
-            LOG("|%*s|%6s|", (int) max_arch_name_length, llama_arch_name(arch), config_name);
+            LOG("|%*s|%7s|", (int) max_arch_name_length, llama_arch_name(arch), config_name);
             fflush(stdout);
 
             llama_context_params ctx_params = llama_context_default_params();
@@ -2122,7 +2127,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             ctx_params.type_v          = GGML_TYPE_F32;
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
             // differs from the SWA default, so that a shift using the wrong scale is caught
-            ctx_params.rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_LINEAR;
+            ctx_params.rope_scaling_type = yarn ? LLAMA_ROPE_SCALING_TYPE_YARN : LLAMA_ROPE_SCALING_TYPE_LINEAR;
             ctx_params.rope_freq_scale   = 0.5f;
             kq_capture cap;
             ctx_params.cb_eval           = kq_capture_cb;
