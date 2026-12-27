@@ -7375,7 +7375,13 @@ static bool ggml_vk_mmvq_uses_shmem_lut(ggml_type type) {
     switch (type) {
     case GGML_TYPE_IQ1_S:
     case GGML_TYPE_IQ1_M:
+    case GGML_TYPE_IQ2_XXS:
+    case GGML_TYPE_IQ2_XS:
+    case GGML_TYPE_IQ2_S:
+    case GGML_TYPE_IQ3_XXS:
+    case GGML_TYPE_IQ3_S:
     case GGML_TYPE_IQ4_XS:
+    case GGML_TYPE_IQ4_NL:
     case GGML_TYPE_MXFP4:
         return true;
     default:
@@ -9039,6 +9045,9 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
                     return false;
                 }
                 break;
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ4_NL:
+                return false;
             default:
                 break;
             }
