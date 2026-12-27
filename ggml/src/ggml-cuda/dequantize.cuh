@@ -452,6 +452,16 @@ static __device__ __forceinline__ void dequantize_iq1_m(const void * vx, const i
     }
 }
 
+static __device__ __forceinline__ void dequantize_iq4_nl_block(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_iq4_nl * x = (const block_iq4_nl *) vx;
+
+    const float d = x[ib].d;
+    const uint8_t vui = x[ib].qs[iqs];
+
+    v.x = d * kvalues_iq4nl[vui & 0x0F];
+    v.y = d * kvalues_iq4nl[vui >> 4];
+}
+
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_iq4_nl(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 
@@ -483,6 +493,16 @@ static __device__ __forceinline__ void dequantize_iq4_xs(const void * vx, const 
     }
 }
 
+static __device__ __forceinline__ void dequantize_mxfp4_block(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_mxfp4 * x = (const block_mxfp4 *) vx;
+
+    const float d = ggml_cuda_e8m0_to_fp32(x[ib].e) * 0.5f;
+    const uint8_t vui = x[ib].qs[iqs];
+
+    v.x = d * kvalues_mxfp4[vui & 0x0F];
+    v.y = d * kvalues_mxfp4[vui >> 4];
+}
+
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 
@@ -497,4 +517,22 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
         y[j+ 0] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] & 0xf]*0.5f);
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
     }
+}
+
+template <typename dst_t>
+static __device__ __forceinline__ void dequantize_nvfp4(const void * vx, const int64_t ib, dst_t * yy, const int tid) {
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+    const block_nvfp4 & xb = x[ib];
+
+    const int sub = tid / (QK_NVFP4_SUB / 2);
+    const int j = tid % (QK_NVFP4_SUB / 2);
+
+    const float d = ggml_cuda_ue4m3_to_fp32(xb.d[sub]);
+    const uint8_t q = xb.qs[sub * (QK_NVFP4_SUB / 2) + j];
+
+    const int y0 = sub * QK_NVFP4_SUB + j;
+    const int y1 = y0 + QK_NVFP4_SUB / 2;
+
+    yy[y0] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q & 0x0F]);
+    yy[y1] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q >> 4]);
 }
