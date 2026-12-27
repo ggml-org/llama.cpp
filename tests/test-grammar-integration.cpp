@@ -1695,6 +1695,22 @@ static void test_json_schema() {
             std::string(126, '[') + R"("a")" + std::string(126, ']'),
         }
     );
+
+    test_schema(
+        "pattern with digit shorthand",
+        R"""({
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        })""",
+        {
+            R"("2025-12-26")",
+        },
+        {
+            R"("not-a-date")",
+            R"("abc")",
+            R"("2025-1-2")",
+        }
+    );
 }
 
 int main() {

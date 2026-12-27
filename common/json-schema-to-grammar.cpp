@@ -355,6 +355,15 @@ static size_t gbnf_escape_length(const std::string & pattern, size_t pos) {
     return 2 + n_hex;
 }
 
+// only shorthands that emit JSON-safe ASCII chars; \D, \W, \s, \S can match raw quotes, backslashes, or control chars
+static const char * regex_shorthand_class(char c) {
+    switch (c) {
+        case 'd': return "0-9";
+        case 'w': return "a-zA-Z0-9_";
+        default:  return nullptr;
+    }
+}
+
 class common_chat_schema_converter {
 private:
     friend std::string build_grammar(const std::function<void(const common_grammar_builder &)> & cb, const common_grammar_options & options);
@@ -525,17 +534,52 @@ private:
                 } else if (c == '[') {
                     std::string square_brackets = std::string(1, c);
                     i++;
+                    bool has_atom = false;
+                    bool prev_is_range_hyphen = false;
+                    if (i < length && sub_pattern[i] == '^') {
+                        square_brackets += '^';
+                        i++;
+                    }
                     while (i < length && sub_pattern[i] != ']') {
                         if (sub_pattern[i] == '\\') {
+                            if (i + 1 < length) {
+                                if (const char * shorthand = regex_shorthand_class(sub_pattern[i + 1])) {
+                                    bool next_is_range_hyphen = i + 2 < length && sub_pattern[i + 2] == '-' && i + 3 < length && sub_pattern[i + 3] != ']';
+                                    if (prev_is_range_hyphen || next_is_range_hyphen) {
+                                        throw unsupported_pattern("shorthand escape in character class range: " + sub_pattern.substr(i, 2));
+                                    }
+                                    square_brackets += shorthand;
+                                    i += 2;
+                                    has_atom = false;
+                                    prev_is_range_hyphen = false;
+                                    continue;
+                                }
+                            }
                             auto escape_length = gbnf_escape_length(sub_pattern, i);
                             if (escape_length == 0) {
                                 throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
                             }
                             square_brackets += sub_pattern.substr(i, escape_length);
                             i += escape_length;
+                            if (prev_is_range_hyphen) {
+                                prev_is_range_hyphen = false;
+                                has_atom = false;
+                            } else {
+                                has_atom = true;
+                            }
                         } else {
-                            square_brackets += sub_pattern[i];
+                            char cc = sub_pattern[i];
+                            square_brackets += cc;
                             i++;
+                            if (cc == '-' && has_atom) {
+                                prev_is_range_hyphen = true;
+                                has_atom = false;
+                            } else if (prev_is_range_hyphen) {
+                                prev_is_range_hyphen = false;
+                                has_atom = false;
+                            } else {
+                                has_atom = true;
+                            }
                         }
                     }
                     if (i >= length) {
@@ -606,6 +650,9 @@ private:
                         ""
                     );
                     seq.back().second = false;
+                } else if (c == '\\' && i + 1 < length && regex_shorthand_class(sub_pattern[i + 1]) != nullptr) {
+                    seq.emplace_back(std::string("[") + regex_shorthand_class(sub_pattern[i + 1]) + "]", false);
+                    i += 2;
                 } else {
                     std::string literal;
                     auto is_non_literal = [&](char c) {
@@ -617,6 +664,9 @@ private:
                                 throw invalid_pattern("trailing backslash");
                             }
                             char next = sub_pattern[i + 1];
+                            if (regex_shorthand_class(next) != nullptr) {
+                                break;
+                            }
                             if (ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.find(next) != ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS.end()) {
                                 i++;
                                 literal += sub_pattern[i];

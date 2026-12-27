@@ -1526,7 +1526,197 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         "regexp with unsupported shorthand",
         R"""({
             "type": "string",
-            "pattern": "^[0-9]{3}\\w$"
+            "pattern": "^[0-9]{3}\\s$"
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= string
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with digit shorthand",
+        R"""({
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        })""",
+        R"""(
+            root ::= "\"" (root-1{4,4} "-" root-1{2,2} "-" root-1{2,2}) "\""
+            root-1 ::= [0-9]
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with word shorthand",
+        R"""({
+            "type": "string",
+            "pattern": "^\\w+$"
+        })""",
+        R"""(
+            root ::= "\"" ([a-zA-Z0-9_]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with literal prefix and shorthands",
+        R"""({
+            "type": "string",
+            "pattern": "^foo\\d{2}\\w?$"
+        })""",
+        R"""(
+            root ::= "\"" ("foo" root-1{2,2} [a-zA-Z0-9_]?) "\""
+            root-1 ::= [0-9]
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with shorthands in character class",
+        R"""({
+            "type": "string",
+            "pattern": "^[\\d\\-]+$"
+        })""",
+        R"""(
+            root ::= "\"" ([0-9\-]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with multiple shorthands in character class",
+        R"""({
+            "type": "string",
+            "pattern": "^[\\w\\d]+$"
+        })""",
+        R"""(
+            root ::= "\"" ([a-zA-Z0-9_0-9]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with negated shorthand character class",
+        R"""({
+            "type": "string",
+            "pattern": "^[^\\d]+$"
+        })""",
+        R"""(
+            root ::= "\"" ([^0-9]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with leading hyphen and shorthand in character class",
+        R"""({
+            "type": "string",
+            "pattern": "^[-\\d]+$"
+        })""",
+        R"""(
+            root ::= "\"" ([-0-9]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with negated leading hyphen and shorthand in character class",
+        R"""({
+            "type": "string",
+            "pattern": "^[^-\\d]+$"
+        })""",
+        R"""(
+            root ::= "\"" ([^-0-9]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with trailing hyphen and shorthand in character class",
+        R"""({
+            "type": "string",
+            "pattern": "^[\\d-]+$"
+        })""",
+        R"""(
+            root ::= "\"" ([0-9-]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with shorthand after range and literal hyphen",
+        R"""({
+            "type": "string",
+            "pattern": "^[a-z-\\d]+$"
+        })""",
+        R"""(
+            root ::= "\"" ([a-z-0-9]+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with shorthand as range end",
+        R"""({
+            "type": "string",
+            "pattern": "^[a-\\d]+$"
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= string
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with shorthand as range start",
+        R"""({
+            "type": "string",
+            "pattern": "^[\\d-z]+$"
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= string
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with escaped backslash before d",
+        R"""({
+            "type": "string",
+            "pattern": "^\\\\d$"
+        })""",
+        R"""(
+            root ::= "\"" ("\\d") "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp with unsupported negated digit shorthand",
+        R"""({
+            "type": "string",
+            "pattern": "^\\D+$"
         })""",
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
