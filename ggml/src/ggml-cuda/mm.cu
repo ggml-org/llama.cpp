@@ -567,6 +567,17 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
+static bool ggml_cuda_mul_mat_id_use_mmvf(const ggml_tensor * dst, const int cc, const int warp_size) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    // MMVF reads an F32 src1 as float2, a view can have a smaller alignment (FP8 experts have no other path that keeps src1 in F32)
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && src0->type != GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F32 && !ggml_cuda_is_aligned(src1, 2*sizeof(float))) {
+        return false;
+    }
+    return ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true, dst->ne[1]);
+}
+
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
@@ -583,7 +594,7 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                 return false;
             }
-        } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, dst->ne[2], /*mul_mat_id =*/ true, dst->ne[1])) {
+        } else if (ggml_cuda_mul_mat_id_use_mmvf(dst, cc, warp_size)) {
             return false;
         }
     }
@@ -641,7 +652,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
                 }
-            } else if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne2, /*mul_mat_id =*/ true, ne1)) {
+            } else if (ggml_cuda_mul_mat_id_use_mmvf(dst, cc, warp_size)) {
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }

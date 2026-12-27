@@ -844,7 +844,9 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     // the fused GLU path gets the GLU node as dst, which carries no matmul precision, so it accumulates in F32
-    const enum ggml_prec prec = fast_fp16_available(cc) && !(fusion && fusion->gate) ? ggml_prec_get_acc(dst) : GGML_PREC_F32;
+    // an unfused MUL_MAT_ID on NVIDIA accumulates in F32 like MMF, F16 experts can overflow a half2 sum
+    const bool acc_f32 = (fusion && fusion->gate) || (ids && !fusion && GGML_CUDA_CC_IS_NVIDIA(cc));
+    const enum ggml_prec prec = fast_fp16_available(cc) && !acc_f32 ? ggml_prec_get_acc(dst) : GGML_PREC_F32;
 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
@@ -1073,7 +1075,7 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
                 // MMVF uses one block per row, expert used and token here, so the few-row budget counts the experts used (nchannels_dst)
                 if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
                     return !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ true) ||
-                        (src0_ne[0] >= 1024 && ne11 == 1) ||
+                        (src0_ne[0] >= (type_src0 == GGML_TYPE_F32 ? 1024 : 2048) && ne11 == 1) ||
                         (src0_ne[1] <= 256 && ggml_cuda_mmvf_few_rows_beats_mmf(type_src0, cc, src0_ne, ne11, nchannels_dst));
                 }
                 return false;
