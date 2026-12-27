@@ -30,19 +30,6 @@ static bool fattn_dpas_support_arch(gpu_arch arch) {
 static bool fattn_dpas_head_ok(int64_t d) {
     return d == 64 || d == 96 || d == 128 || d == 256 || d == 512;
 }
-
-// F16 K/V: single-token decode at head size 128, read in 16-key blocks of adjacent rows (no kv_rows).
-// Shorter caches are faster on the tile kernel. On Arc B60 the crossover is at 8192 keys for multiples of 16 query heads per KV head and at 16384 for other multiples of 4.
-// It is at 1024 keys for other counts, which the tile kernel handles at most two at a time.
-// With one sequence, one KV head and at most 16 query heads, the keys split into too many slices and the tile kernel is faster.
-static bool fattn_dpas_f16_decode_ok(const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * kv_rows) {
-    if (K->ne[0] != 128 || Q->ne[1] != 1 || K->ne[1] % 16 != 0 || V->ne[1] != K->ne[1] || kv_rows) {
-        return false;
-    }
-    const int64_t G      = Q->ne[2] / K->ne[2];
-    const int64_t min_kv = G % 4 != 0 ? 1024 : G % 16 == 0 ? 8192 : 16384;
-    return G >= 4 && K->ne[1] >= min_kv && K->ne[2] * K->ne[3] * ((G + 15) / 16) >= 2;
-}
 #endif // GGML_SYCL_FA_DPAS_BUILD
 
 bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst) {
@@ -88,10 +75,10 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
     if (f16kv && Q->ne[1] == 1) {
-        // single-token F16 decode: D=128 where it beats the tile kernel, D=256 with G >= 6 behind the experimental knob;
+        // single-token F16 decode stays behind the experimental knob (D=256, G >= 6);
         // multi-query F16 slices (2..31, e.g. QSA) always use DPAS
         const int64_t G = Q->ne[2] / K->ne[2];
-        if (!(g_ggml_sycl_fa_dpas_f16_kv && K->ne[0] == 256 && G >= 6) && !fattn_dpas_f16_decode_ok(Q, K, V, kv_rows)) {
+        if (!g_ggml_sycl_fa_dpas_f16_kv || K->ne[0] != 256 || G < 6) {
             return false;
         }
     }
@@ -940,6 +927,7 @@ static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const 
 
 // DEC: launch fattn_dpas_f16_decode, NR16, TC and ST do not apply
 template <int D, int NR16, int KG, int TC, int ST, bool Q8, bool F16 = false, bool PIPE = false, bool DEC = false>
+template <int D, int NR16, int KG, int TC, int ST, bool Q8, bool F16 = false>
 static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     constexpr int TK = 16 * KG;
 
@@ -989,8 +977,9 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     // DEC: one sub-group per work-group, four 256-register threads per EU
     const int wave     = xe_cores * (DEC ? 32 : NR16 == 1 && !PIPE ? 4 : 2);
     const int nwg      = nkvh * ne03 * (DEC ? (p.G + 15) / 16 : p.nqc);
+    const int wave     = xe_cores * (NR16 == 1 ? 4 : 2);
     const int ntiles   = (ne11 + TK - 1) / TK;
-    int nsplit = std::max(1, std::min(wave / nwg, ntiles));
+    int nsplit = std::max(1, std::min(wave / (nkvh * ne03 * p.nqc), ntiles));
     p.chunk    = ((ntiles + nsplit - 1) / nsplit) * TK;
     nsplit     = (ne11 + p.chunk - 1) / p.chunk;
     p.nsplit   = nsplit;
@@ -1021,6 +1010,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
         launch(std::true_type{});
     } else if constexpr (NR16 == 2) {
         // the large register file pays off for 32-row launches from about 4K keys
+    // the large register file pays off for 32-row launches from about 4K keys
+    if constexpr (NR16 == 2) {
         if (ne11 >= 4096) {
             launch(std::true_type{});
         } else {
@@ -1109,8 +1100,8 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
 #undef FATTN_DPAS_D
 }
 
-// F16-KV arm: multi-query batches (2..31) at all DPAS head sizes, single-token D=128 decode, plus experimental
-// single-token D=256 decode (GGML_SYCL_FA_DPAS_F16_KV=1). supported() guarantees 16-byte alignment of K/V rows.
+// F16-KV arm: multi-query batches (2..31) at all DPAS head sizes, plus experimental single-token D=256 decode
+// (GGML_SYCL_FA_DPAS_F16_KV=1). supported() guarantees 16-byte alignment of K/V rows.
 static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -1139,6 +1130,7 @@ static void fattn_dpas_dispatch_f16(ggml_backend_sycl_context & ctx, ggml_tensor
             if (ne01 == 1) {
                 fattn_dpas_case<128, 1, 1, 1, 0, false, true, false, true>(ctx, dst);
             } else if (rows16) {
+            if (rows16) {
                 fattn_dpas_case<128, 1, 8, 1, 1, false, true>(ctx, dst);
             } else {
                 fattn_dpas_case<128, 2, 4, 1, 1, false, true>(ctx, dst);
