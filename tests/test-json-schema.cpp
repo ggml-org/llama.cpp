@@ -61,8 +61,48 @@ static void test_primitives(testing & t) {
         root<common_chat_schema_null>(t, doc_null);
         auto doc_bool = parse(R"({"type": "boolean"})");
         root<common_chat_schema_boolean>(t, doc_bool);
-        auto doc_num = parse(R"({"type": "number", "minimum": 1, "maximum": 2})");
-        root<common_chat_schema_number>(t, doc_num);
+        auto doc_num = parse(R"({"type": "number"})");
+        const auto & n = root<common_chat_schema_number>(t, doc_num);
+        t.assert_true("unbounded min", !n.has_minimum);
+        t.assert_true("unbounded max", !n.has_maximum);
+    });
+}
+
+static void test_number(testing & t) {
+    t.test("inclusive bounds", [](testing & t) {
+        auto doc = parse(R"({"type": "number", "minimum": -1.5, "maximum": 10.25})");
+        const auto & n = root<common_chat_schema_number>(t, doc);
+        t.assert_true("has_minimum", n.has_minimum);
+        t.assert_true("has_maximum", n.has_maximum);
+        t.assert_true("inclusive min", !n.exclusive_minimum);
+        t.assert_true("inclusive max", !n.exclusive_maximum);
+        t.assert_equal("minimum", -1.5, n.minimum);
+        t.assert_equal("maximum", 10.25, n.maximum);
+    });
+
+    t.test("exclusive bounds", [](testing & t) {
+        auto doc = parse(R"({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10})");
+        const auto & n = root<common_chat_schema_number>(t, doc);
+        t.assert_true("has_minimum", n.has_minimum);
+        t.assert_true("has_maximum", n.has_maximum);
+        t.assert_true("exclusive min", n.exclusive_minimum);
+        t.assert_true("exclusive max", n.exclusive_maximum);
+        t.assert_equal("minimum", 0.0, n.minimum);
+        t.assert_equal("maximum", 10.0, n.maximum);
+    });
+
+    t.test("combined inclusive and exclusive bounds keep stricter", [](testing & t) {
+        auto doc = parse(R"({"type": "number", "minimum": 1, "exclusiveMinimum": 1, "maximum": 5, "exclusiveMaximum": 10})");
+        const auto & n = root<common_chat_schema_number>(t, doc);
+        t.assert_equal("minimum", 1.0, n.minimum);
+        t.assert_true("exclusive min", n.exclusive_minimum);
+        t.assert_equal("maximum", 5.0, n.maximum);
+        t.assert_true("inclusive max", !n.exclusive_maximum);
+    });
+
+    t.test("invalid bound rejected", [](testing & t) {
+        assert_error(t, R"({"type": "number", "minimum": "x"})", "minimum must be a number");
+        assert_error(t, R"({"type": "number", "exclusiveMaximum": true})", "exclusiveMaximum must be a number");
     });
 }
 
@@ -513,6 +553,7 @@ int main(int argc, char * argv[]) {
 
     t.test("any", test_any);
     t.test("primitives", test_primitives);
+    t.test("number", test_number);
     t.test("integer", test_integer);
     t.test("string", test_string);
     t.test("array", test_array);

@@ -1665,9 +1665,7 @@ static void test_json_schema() {
         {
             R"""({})""", // Missing all required properties
             R"""({"productName": "A green door", "price": 12.50, "productId": 1})""", // Out of order properties
-            // TODO: The following line should fail, but currently it passes. `exclusiveMinimum` is not supported, as it would likely be too difficult to implement.
-            //  Perhaps special checks for minimum and maximum values of 0 could be added (since that's relatively easy to do with grammars), but anything else would likely be too complex.
-            // R"""({"productId": 1, "productName": "A green door", "price": -12.50})""",
+            R"""({"productId": 1, "productName": "A green door", "price": -12.50})""", // price violates exclusiveMinimum: 0
             R"""({"productId": 1, "productName": "A green door"})""", // Missing required property (price)
             R"""({"productName": "A green door", "price": 12.50})""", // Missing required property (productId)
             R"""({"productId": 1, "productName": "A green door", "price": 12.50, "tags": []})""", // tags is empty, but minItems is 1
@@ -1675,6 +1673,69 @@ static void test_json_schema() {
             // TODO: The following line should fail, but currently it passes. `uniqueItems` is not supported, as it would likely be too difficult to implement.
             // R"""({"productId": 1, "productName": "A green door", "price": 12.50, "tags": ["home", "green", "home"]})""",
         }
+    );
+
+    test_schema(
+        "bounded number inclusive [0, 10]",
+        R"""({"type": "number", "minimum": 0, "maximum": 10})""",
+        {"0", "0.0", "5.5", "9.999", "10", "10.0", "10.00"},
+        {"-5", "-0.1", "10.01", "100", "1e2"}
+    );
+
+    test_schema(
+        "bounded number exclusive (0, 10)",
+        R"""({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10})""",
+        {"0.001", "0.5", "5.5", "9.999"},
+        {"0", "0.0", "-0.1", "10", "10.0", "10.1"}
+    );
+
+    test_schema(
+        "bounded number fractional [0.25, 0.75]",
+        R"""({"type": "number", "minimum": 0.25, "maximum": 0.75})""",
+        {"0.25", "0.250", "0.3", "0.5", "0.7", "0.749", "0.75", "0.750"},
+        {"0", "0.2", "0.249", "0.751", "0.8", "1"}
+    );
+
+    test_schema(
+        "bounded number fractional common prefix [0.2, 0.205)",
+        R"""({"type": "number", "minimum": 0.2, "exclusiveMaximum": 0.205})""",
+        {"0.2", "0.20", "0.200", "0.2001", "0.2049"},
+        {"0.199", "0.205", "0.2050", "0.21"}
+    );
+
+    test_schema(
+        "bounded number fractional common prefix (0.2, 0.25]",
+        R"""({"type": "number", "exclusiveMinimum": 0.2, "maximum": 0.25})""",
+        {"0.201", "0.2001", "0.21", "0.25", "0.250"},
+        {"0.2", "0.20", "0.200", "0.251"}
+    );
+
+    test_schema(
+        "bounded number negative [-5.5, -1.25]",
+        R"""({"type": "number", "minimum": -5.5, "maximum": -1.25})""",
+        {"-5.5", "-5.50", "-3", "-2.5", "-1.25", "-1.250"},
+        {"-5.51", "-6", "-1.2", "-1.24", "0", "1.25"}
+    );
+
+    test_schema(
+        "bounded number strictly negative (< 0)",
+        R"""({"type": "number", "exclusiveMaximum": 0})""",
+        {"-0.001", "-0.5", "-1", "-100.5"},
+        {"0", "-0", "0.0", "-0.0", "0.001", "1"}
+    );
+
+    test_schema(
+        "bounded number spanning zero [-2.5, 3.5]",
+        R"""({"type": "number", "minimum": -2.5, "maximum": 3.5})""",
+        {"-2.5", "-2.50", "-0.01", "0", "0.0", "1.25", "3.5", "3.50"},
+        {"-2.51", "-3", "3.51", "4"}
+    );
+
+    test_schema(
+        "bounded number point interval [2.5, 2.5]",
+        R"""({"type": "number", "minimum": 2.5, "maximum": 2.5})""",
+        {"2.5", "2.50", "2.500"},
+        {"2", "2.49", "2.51", "3"}
     );
 
     // the deepest schema of json_schema_to_grammar must give a valid grammar

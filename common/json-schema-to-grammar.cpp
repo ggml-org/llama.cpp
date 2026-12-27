@@ -4,6 +4,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <regex>
@@ -227,6 +228,295 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
     }
 
     throw std::runtime_error("At least one of min_value or max_value must be set");
+}
+
+struct decimal_bound {
+    int64_t     int_part  = 0;
+    std::string frac; // fractional digits with trailing zeros stripped
+    bool        exclusive = false;
+};
+
+static decimal_bound decompose_nonneg_decimal(double v, bool exclusive, bool round_up) {
+    if (v <= 0.0) {
+        return { 0, "", exclusive };
+    }
+    std::string s = json(v).dump();
+    int exp = 0;
+    auto e_pos = s.find_first_of("eE");
+    if (e_pos != std::string::npos) {
+        exp = std::stoi(s.substr(e_pos + 1));
+        s   = s.substr(0, e_pos);
+    }
+    size_t dot_pos = s.find('.');
+    std::string digits;
+    int int_digits;
+    if (dot_pos == std::string::npos) {
+        digits     = s;
+        int_digits = (int) s.size();
+    } else {
+        digits     = s.substr(0, dot_pos) + s.substr(dot_pos + 1);
+        int_digits = (int) dot_pos;
+    }
+    int pt = int_digits + exp;
+    decimal_bound res;
+    res.exclusive = exclusive;
+    if (pt <= 0) {
+        res.int_part = 0;
+        res.frac     = std::string(-pt, '0') + digits;
+    } else if (pt >= (int) digits.size()) {
+        res.int_part = std::stoll(digits + std::string(pt - (int) digits.size(), '0'));
+    } else {
+        res.int_part = std::stoll(digits.substr(0, pt));
+        res.frac     = digits.substr(pt);
+    }
+    while (!res.frac.empty() && res.frac.back() == '0') {
+        res.frac.pop_back();
+    }
+    constexpr size_t max_frac = 16;
+    if (res.frac.size() > max_frac) {
+        res.frac.resize(max_frac);
+        res.exclusive = false;
+        if (round_up) {
+            int carry = 1;
+            for (int i = (int) res.frac.size() - 1; i >= 0 && carry; i--) {
+                int d = (res.frac[i] - '0') + carry;
+                if (d == 10) {
+                    res.frac[i] = '0';
+                } else {
+                    res.frac[i] = char('0' + d);
+                    carry = 0;
+                }
+            }
+            if (carry) {
+                res.int_part += 1;
+            }
+        }
+        while (!res.frac.empty() && res.frac.back() == '0') {
+            res.frac.pop_back();
+        }
+    }
+    return res;
+}
+
+static std::string digit_range_str(char from, char to) {
+    if (from == to) {
+        return std::string("[") + from + "]";
+    }
+    return std::string("[") + from + "-" + to + "]";
+}
+
+static std::string frac_ge_rule(const std::string & f, bool excl, bool & uses_decimal_part) {
+    if (f.empty()) {
+        if (!excl) {
+            uses_decimal_part = true;
+            return "decimal-part";
+        }
+        return "\"0\"{0,15} [1-9] [0-9]{0,15}";
+    }
+    std::vector<std::string> alts;
+    for (size_t j = 0; j < f.size(); j++) {
+        if (f[j] < '9') {
+            std::string p = j > 0 ? "\"" + f.substr(0, j) + "\" " : "";
+            alts.push_back(p + digit_range_str(char(f[j] + 1), '9') + " [0-9]{0,15}");
+        }
+    }
+    if (!excl) {
+        alts.push_back("\"" + f + "\" [0-9]{0,15}");
+    } else {
+        alts.push_back("\"" + f + "\" \"0\"{0,15} [1-9] [0-9]{0,15}");
+    }
+    return string_join(alts, " | ");
+}
+
+static std::string frac_le_rule(const std::string & f, bool excl) {
+    if (f.empty()) {
+        return "\"0\"{1,16}";
+    }
+    std::vector<std::string> alts;
+    for (size_t j = 0; j < f.size(); j++) {
+        if (j > 0) {
+            alts.push_back("\"" + f.substr(0, j) + "\"");
+        }
+        if (f[j] > '0') {
+            std::string p = j > 0 ? "\"" + f.substr(0, j) + "\" " : "";
+            alts.push_back(p + digit_range_str('0', char(f[j] - 1)) + " [0-9]{0,15}");
+        }
+    }
+    if (!excl) {
+        alts.push_back("\"" + f + "\" \"0\"{0,15}");
+    }
+    return string_join(alts, " | ");
+}
+
+static std::string frac_between_rule(const std::string & lo, const std::string & hi, bool excl_lo, bool excl_hi, bool & uses_decimal_part) {
+    size_t p = 0;
+    while (true) {
+        char a = p < lo.size() ? lo[p] : '0';
+        char b = p < hi.size() ? hi[p] : '0';
+        if (a != b) {
+            break;
+        }
+        p++;
+    }
+    char a = p < lo.size() ? lo[p] : '0';
+    char b = hi[p];
+
+    std::vector<std::string> alts;
+    if (!excl_lo && lo.size() <= p) {
+        if (!lo.empty()) {
+            if (p == lo.size()) {
+                alts.push_back("\"" + lo + "\"");
+            } else {
+                alts.push_back("\"" + lo + "\" \"0\"{0," + std::to_string(p - lo.size()) + "}");
+            }
+        } else if (p > 0) {
+            alts.push_back("\"0\"{1," + std::to_string(p) + "}");
+        }
+    }
+
+    std::string prefix = p > 0 ? "\"" + hi.substr(0, p) + "\" " : "";
+    if (p + 1 < lo.size()) {
+        alts.push_back(prefix + "\"" + std::string(1, a) + "\" (" + frac_ge_rule(lo.substr(p + 1), excl_lo, uses_decimal_part) + ")");
+    } else if (!excl_lo) {
+        alts.push_back(prefix + "\"" + std::string(1, a) + "\" [0-9]{0,15}");
+    } else {
+        alts.push_back(prefix + "\"" + std::string(1, a) + "\" \"0\"{0,15} [1-9] [0-9]{0,15}");
+    }
+
+    if (a + 1 <= b - 1) {
+        alts.push_back(prefix + digit_range_str(char(a + 1), char(b - 1)) + " [0-9]{0,15}");
+    }
+
+    if (p + 1 < hi.size()) {
+        alts.push_back(prefix + "\"" + std::string(1, b) + "\"");
+        alts.push_back(prefix + "\"" + std::string(1, b) + "\" (" + frac_le_rule(hi.substr(p + 1), excl_hi) + ")");
+    } else if (!excl_hi) {
+        alts.push_back(prefix + "\"" + std::string(1, b) + "\" \"0\"{0,15}");
+    }
+
+    return string_join(alts, " | ");
+}
+
+static int compare_decimal_bounds(const decimal_bound & a, const decimal_bound & b) {
+    if (a.int_part != b.int_part) {
+        return a.int_part < b.int_part ? -1 : 1;
+    }
+    if (a.frac != b.frac) {
+        return a.frac < b.frac ? -1 : 1;
+    }
+    return 0;
+}
+
+static std::string build_nonneg_number_rule(const decimal_bound & lo, bool has_hi, const decimal_bound & hi, bool & uses_decimal_part) {
+    if (has_hi) {
+        int cmp = compare_decimal_bounds(lo, hi);
+        if (cmp > 0 || (cmp == 0 && (lo.exclusive || hi.exclusive))) {
+            throw std::invalid_argument("JSON schema number has an empty range");
+        }
+    }
+    if (has_hi && lo.int_part == hi.int_part) {
+        std::string i_str = "\"" + std::to_string(lo.int_part) + "\"";
+        if (lo.frac == hi.frac) {
+            if (lo.frac.empty()) {
+                return i_str + " (\".\" \"0\"{1,16})?";
+            }
+            return i_str + " \".\" \"" + lo.frac + "\" \"0\"{0,15}";
+        }
+        std::string frac = frac_between_rule(lo.frac, hi.frac, lo.exclusive, hi.exclusive, uses_decimal_part);
+        if (lo.frac.empty() && !lo.exclusive) {
+            return i_str + " (\".\" (" + frac + "))?";
+        }
+        return i_str + " \".\" (" + frac + ")";
+    }
+
+    std::vector<std::string> parts;
+    int64_t mid_lo = lo.int_part;
+    if (!lo.frac.empty() || lo.exclusive) {
+        parts.push_back("\"" + std::to_string(lo.int_part) + "\" \".\" (" + frac_ge_rule(lo.frac, lo.exclusive, uses_decimal_part) + ")");
+        mid_lo = lo.int_part + 1;
+    }
+
+    if (has_hi) {
+        if (mid_lo <= hi.int_part - 1) {
+            std::stringstream mid;
+            build_min_max_int(mid_lo, hi.int_part - 1, mid);
+            uses_decimal_part = true;
+            parts.push_back("(" + mid.str() + ") (\".\" decimal-part)?");
+        }
+        std::string hi_str = "\"" + std::to_string(hi.int_part) + "\"";
+        if (hi.frac.empty()) {
+            if (!hi.exclusive) {
+                parts.push_back(hi_str + " (\".\" \"0\"{1,16})?");
+            }
+        } else {
+            parts.push_back(hi_str + " (\".\" (" + frac_le_rule(hi.frac, hi.exclusive) + "))?");
+        }
+    } else {
+        std::stringstream mid;
+        build_min_max_int(mid_lo, std::numeric_limits<int64_t>::max(), mid);
+        uses_decimal_part = true;
+        parts.push_back("(" + mid.str() + ") (\".\" decimal-part)?");
+    }
+
+    return string_join(parts, " | ");
+}
+
+static std::string build_min_max_number(const common_chat_schema_number & num, bool & uses_decimal_part) {
+    bool   has_min  = num.has_minimum;
+    bool   has_max  = num.has_maximum;
+    double min_val  = num.minimum;
+    double max_val  = num.maximum;
+    bool   excl_min = num.exclusive_minimum;
+    bool   excl_max = num.exclusive_maximum;
+
+    if (has_min && has_max) {
+        if (min_val > max_val || (min_val == max_val && (excl_min || excl_max))) {
+            throw std::invalid_argument("JSON schema number has an empty range");
+        }
+    }
+
+    // 2^53 - 1: largest integer exact in double and within 16 digits
+    constexpr double max_safe_bound = 9007199254740991.0;
+    if (has_min && min_val > max_safe_bound) {
+        throw std::invalid_argument("JSON schema number minimum exceeds supported range");
+    }
+    if (has_max && max_val < -max_safe_bound) {
+        throw std::invalid_argument("JSON schema number maximum exceeds supported range");
+    }
+    if (has_min && min_val < -max_safe_bound) {
+        has_min = false;
+    }
+    if (has_max && max_val > max_safe_bound) {
+        has_max = false;
+    }
+    if (!has_min && !has_max) {
+        return "";
+    }
+
+    // strictly negative range
+    if (has_max && (max_val < 0.0 || (max_val == 0.0 && excl_max))) {
+        decimal_bound lo = decompose_nonneg_decimal(-max_val, excl_max, /* round_up */ true);
+        decimal_bound hi = has_min ? decompose_nonneg_decimal(-min_val, excl_min, /* round_up */ false) : decimal_bound{};
+        return "\"-\" (" + build_nonneg_number_rule(lo, has_min, hi, uses_decimal_part) + ")";
+    }
+
+    // non-negative range
+    if (has_min && min_val >= 0.0) {
+        decimal_bound lo = decompose_nonneg_decimal(min_val, excl_min, /* round_up */ true);
+        decimal_bound hi = has_max ? decompose_nonneg_decimal(max_val, excl_max, /* round_up */ false) : decimal_bound{};
+        return build_nonneg_number_rule(lo, has_max, hi, uses_decimal_part);
+    }
+
+    // range spans zero: negative branch (< 0) | non-negative branch (>= 0)
+    decimal_bound neg_lo { 0, "", true };
+    decimal_bound neg_hi = has_min ? decompose_nonneg_decimal(-min_val, excl_min, /* round_up */ false) : decimal_bound{};
+    std::string neg_rule = "\"-\" (" + build_nonneg_number_rule(neg_lo, has_min, neg_hi, uses_decimal_part) + ")";
+
+    decimal_bound pos_lo { 0, "", false };
+    decimal_bound pos_hi = has_max ? decompose_nonneg_decimal(max_val, excl_max, /* round_up */ false) : decimal_bound{};
+    std::string pos_rule = build_nonneg_number_rule(pos_lo, has_max, pos_hi, uses_decimal_part);
+
+    return neg_rule + " | " + pos_rule;
 }
 
 const std::string SPACE_RULE = "| \" \" | \"\\n\"{1,2} [ \\t]{0,20}";
@@ -918,27 +1208,67 @@ public:
             bool any_integer = false;
             int64_t lo = std::numeric_limits<int64_t>::min();
             int64_t hi = std::numeric_limits<int64_t>::max();
+            common_chat_schema_number merged_num;
+            constexpr double max_safe_bound = 9007199254740991.0;
             for (const auto * leaf : leaves) {
                 if (leaf->kind() == common_chat_schema::KIND_INTEGER) {
                     const auto & i = as<common_chat_schema_integer>(*leaf);
                     any_integer = true;
                     lo = std::max(lo, i.minimum);
                     hi = std::min(hi, i.maximum);
-                } else if (leaf->kind() != common_chat_schema::KIND_NUMBER) {
+                } else if (leaf->kind() == common_chat_schema::KIND_NUMBER) {
+                    const auto & n = as<common_chat_schema_number>(*leaf);
+                    if (n.has_minimum) {
+                        if (!merged_num.has_minimum || n.minimum > merged_num.minimum || (n.minimum == merged_num.minimum && n.exclusive_minimum)) {
+                            merged_num.has_minimum       = true;
+                            merged_num.minimum           = n.minimum;
+                            merged_num.exclusive_minimum = n.exclusive_minimum;
+                        }
+                    }
+                    if (n.has_maximum) {
+                        if (!merged_num.has_maximum || n.maximum < merged_num.maximum || (n.maximum == merged_num.maximum && n.exclusive_maximum)) {
+                            merged_num.has_maximum       = true;
+                            merged_num.maximum           = n.maximum;
+                            merged_num.exclusive_maximum = n.exclusive_maximum;
+                        }
+                    }
+                } else {
                     all_numeric = false;
                 }
             }
             if (all_numeric) {
-                if (lo > hi) {
-                    throw std::invalid_argument("allOf has an empty numeric range");
-                }
                 if (any_integer) {
+                    if (merged_num.has_minimum) {
+                        if (merged_num.minimum > max_safe_bound) {
+                            throw std::invalid_argument("allOf has an empty numeric range");
+                        }
+                        if (merged_num.minimum >= -max_safe_bound) {
+                            int64_t n_lo = merged_num.exclusive_minimum
+                                ? (int64_t) std::floor(merged_num.minimum) + 1
+                                : (int64_t) std::ceil(merged_num.minimum);
+                            lo = std::max(lo, n_lo);
+                        }
+                    }
+                    if (merged_num.has_maximum) {
+                        if (merged_num.maximum < -max_safe_bound) {
+                            throw std::invalid_argument("allOf has an empty numeric range");
+                        }
+                        if (merged_num.maximum <= max_safe_bound) {
+                            int64_t n_hi = merged_num.exclusive_maximum
+                                ? (int64_t) std::ceil(merged_num.maximum) - 1
+                                : (int64_t) std::floor(merged_num.maximum);
+                            hi = std::min(hi, n_hi);
+                        }
+                    }
+                    if (lo > hi) {
+                        throw std::invalid_argument("allOf has an empty numeric range");
+                    }
                     common_chat_schema_integer merged;
                     merged.minimum = lo;
                     merged.maximum = hi;
                     return visit(merged, name);
                 }
-                return visit(*leaves[0], name);
+                return visit(merged_num, name);
             }
         }
         return _add_rule(rule_name, _build_object_rule(properties, required, name, nullptr));
@@ -1032,8 +1362,21 @@ public:
                 out << ")";
                 return _add_rule(rule_name, out.str());
             }
-            case common_chat_schema::KIND_NUMBER:
-                return _visit_primitive(rule_name, "number");
+            case common_chat_schema::KIND_NUMBER: {
+                const auto & n = as<common_chat_schema_number>(schema);
+                if (!n.has_minimum && !n.has_maximum) {
+                    return _visit_primitive(rule_name, "number");
+                }
+                bool uses_decimal_part = false;
+                std::string rule = build_min_max_number(n, uses_decimal_part);
+                if (rule.empty()) {
+                    return _visit_primitive(rule_name, "number");
+                }
+                if (uses_decimal_part) {
+                    _add_primitive("decimal-part", PRIMITIVE_RULES.at("decimal-part"));
+                }
+                return _add_rule(rule_name, "(" + rule + ")");
+            }
             case common_chat_schema::KIND_BOOLEAN:
                 return _visit_primitive(rule_name, "boolean");
             case common_chat_schema::KIND_NULL:
