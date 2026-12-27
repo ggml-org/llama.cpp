@@ -17,6 +17,9 @@ layout (binding = 1) writeonly buffer D4 {u16vec4 data_d4[];};
 #define D_PACKV4 u16vec4
 #endif
 layout (binding = 2) readonly buffer SCALE {float data_scale[];};
+#ifdef FP8_ACTIVATIONS
+layout (binding = 3) readonly buffer B {uvec4 data_b[];};
+#endif
 #else
 layout (binding = 1) buffer D4 {vec4 data_d4[];};
 #endif
@@ -40,6 +43,7 @@ layout (push_constant) uniform parameter {
     uint div_Ls1;
     // bf16-dst only: weight scale, scale_ne0 == 0: no scale
     uint scale_ne0;
+    uint activation_stride;
 } p;
 
 const uint RESOLVE_ROWS = 32;
@@ -100,6 +104,10 @@ void main() {
             result += data_s4[(previous_group * p.BM * p.BN + elem_idx) / 4];
         }
 #ifdef DATA_D_BF16
+#ifdef FP8_ACTIVATIONS
+        const uint row = batch_idx * p.N + ic * p.BN + c;
+        result *= uintBitsToFloat(data_b[(row + 1) * (p.activation_stride / 16) - 1].x);
+#endif
         if (p.scale_ne0 != 0) {
             const uint i0 = ir * p.BM + row_base + (stripe_elem & (RESOLVE_ROWS - 1));
             if (p.scale_ne0 == 1) {

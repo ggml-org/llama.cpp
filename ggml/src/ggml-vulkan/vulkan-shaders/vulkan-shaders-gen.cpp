@@ -533,10 +533,19 @@ void process_shaders() {
 
         // The MoE kernels, for every type with a dequantize4, which leaves out the ternary types.
         if (tname != "tq1_0" && tname != "tq2_0") {
-            string_to_spv("mul_mat_vec_moe_" + tname + "_f32", "mul_mat_vec_moe.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}}));
-        }
-        if (tname == "mxfp4" || tname == "nvfp4") {
-            string_to_spv("mul_mat_vec_moe_" + tname + "_f32_ocp", "mul_mat_vec_moe.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"D_TYPE", "float"}}));
+            for (const std::string b_sfx : {"f32", "bf16"}) {
+                for (const std::string d_sfx : {"f32", "bf16"}) {
+                    std::map<std::string, std::string> dict = d_sfx == "f32" ? std::map<std::string, std::string>{{"D_TYPE", "float"}} : dmmv_bf16_dict;
+                    dict[data_a_key] = "1";
+                    if (b_sfx == "bf16") dict["DATA_B_BF16"] = "1";
+                    const std::string name = "mul_mat_vec_moe_" + tname + "_" + b_sfx + "_" + d_sfx;
+                    string_to_spv(name, "mul_mat_vec_moe.comp", merge_maps(base_dict, dict));
+                    if (tname == "mxfp4" || tname == "nvfp4") {
+                        dict["USE_OCP_FP4"] = "1";
+                        string_to_spv(name + "_ocp", "mul_mat_vec_moe.comp", merge_maps(base_dict, dict));
+                    }
+                }
+            }
         }
 
         auto const &dmmv_spv = [&](const std::string& b_sfx, const std::string& d_sfx, const std::string& sub_sfx,
@@ -641,9 +650,25 @@ void process_shaders() {
 
     string_to_spv("get_rows_i32", "get_rows.comp", {{"TEMP_TYPE", "uint"}, {"A_TYPE", "uint"}, {"B_TYPE", "int"}, {"D_TYPE", "uint"}});
 
-    string_to_spv("mul_mat_vec_p021_f16_f32_subgroup_add", "mul_mat_vec_p021.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
-    string_to_spv("mul_mat_vec_p021_f16_f32",              "mul_mat_vec_p021.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
-    string_to_spv("mul_mat_vec_nc_f16_f32", "mul_mat_vec_nc.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
+    // F32 or BF16 src1 and dst, F32 x F32 has no suffix
+    const std::map<std::string, std::string> act_b_f32  = {{"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}};
+    const std::map<std::string, std::string> act_b_bf16 = {{"B_TYPE", "uint16_t"}, {"B_TYPEV4", "u16vec4"}, {"DATA_B_BF16", "1"}};
+    const std::map<std::string, std::string> act_d_f32  = {{"D_TYPE", "float"}};
+    const std::map<std::string, std::string> act_d_bf16 = {{"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}};
+    const std::vector<std::pair<std::string, std::map<std::string, std::string>>> act_variants = {
+        {"",           merge_maps(act_b_f32,  act_d_f32)},
+        {"_f32_bf16",  merge_maps(act_b_f32,  act_d_bf16)},
+        {"_bf16_f32",  merge_maps(act_b_bf16, act_d_f32)},
+        {"_bf16_bf16", merge_maps(act_b_bf16, act_d_bf16)},
+    };
+
+    for (const auto & [act_sfx, act_dict] : act_variants) {
+        const std::string sfx = act_sfx.empty() ? "_f32" : act_sfx;
+        const auto dict = merge_maps(act_dict, {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}});
+        string_to_spv("mul_mat_vec_p021_f16" + sfx + "_subgroup_add", "mul_mat_vec_p021.comp", merge_maps(dict, {{"USE_SUBGROUP_ADD", "1"}}));
+        string_to_spv("mul_mat_vec_p021_f16" + sfx, "mul_mat_vec_p021.comp", dict);
+        string_to_spv("mul_mat_vec_nc_f16" + sfx, "mul_mat_vec_nc.comp", dict);
+    }
 
     // Norms
     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
@@ -759,6 +784,10 @@ void process_shaders() {
     string_to_spv("stream_k_fixup_bf16", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("split_k_reduce_bf16_native", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("stream_k_fixup_bf16_native", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
+    string_to_spv("split_k_reduce_fp8_bf16", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"FP8_ACTIVATIONS", "1"}, {"D_TYPE", "uint16_t"}});
+    string_to_spv("stream_k_fixup_fp8_bf16", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"FP8_ACTIVATIONS", "1"}, {"D_TYPE", "uint16_t"}});
+    string_to_spv("split_k_reduce_fp8_bf16_native", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"FP8_ACTIVATIONS", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
+    string_to_spv("stream_k_fixup_fp8_bf16_native", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"FP8_ACTIVATIONS", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
@@ -788,9 +817,13 @@ void process_shaders() {
     string_to_spv("quantize_q8_1_bf16_x4_native_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}, {"DATA_A_BF16", "1"}, {"USE_NATIVE_BF16", "1"}});
 
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {}, true, true);
+    string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}}, true, true, false, false, "_bf16");
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}}, true, true);
+    string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_f8_cm1.comp", {{"MUL_MAT_ID", "1"}, {"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}}, true, true, false, false, "_bf16");
     string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "uvec4"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "uvec4"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true);
+    string_to_spv("matmul_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "uvec4"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "uvec4"}, {"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true, false, "_bf16");
     string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"MUL_MAT_ID", "1"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "floate4m3_t"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "fe4m3vec4"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true);
+    string_to_spv("matmul_id_f8_e4m3_f8_e4m3", "mul_mm_cm2.comp", {{"DATA_A_F8_E4M3", "1"}, {"DATA_B_F8_E4M3", "1"}, {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPE_VEC4", "vec4"}, {"MUL_MAT_ID", "1"}, {"LOAD_VEC_A", "1"}, {"B_TYPE", "floate4m3_t"}, {"B_TYPE_SCALAR", "uint8_t"}, {"B_TYPEV4", "fe4m3vec4"}, {"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"}, {"FLOAT_TYPEV8", "mat2x4"}}, true, false, true, false, "_bf16");
     string_to_spv("quantize_f8_e4m3_f32", "quantize_f8_e4m3.comp", {{"A_TYPE", "float"}, {"A_TYPEV4", "vec4"}});
     string_to_spv("quantize_f8_e4m3_f16", "quantize_f8_e4m3.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"DATA_A_F16", "1"}});
     string_to_spv("quantize_f8_e4m3_bf16", "quantize_f8_e4m3.comp", {{"A_TYPE", "bfloat16_t"}, {"A_TYPEV4", "bf16vec4"}, {"DATA_A_BF16", "1"}});
@@ -914,12 +947,19 @@ void process_shaders() {
     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     for (std::string t : {"f32", "f16", "bf16", "f8_e4m3"}) {
-        string_to_spv("mul_mat_small_k_" + t, "mul_mat_small_k.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"FLOAT_TYPE", "float"}});
+        for (const auto & [act_sfx, act_dict] : act_variants) {
+            string_to_spv("mul_mat_small_k_" + t + act_sfx, "mul_mat_small_k.comp", merge_maps(act_dict, {{"DATA_A_" + to_uppercase(t), "1"}, {"FLOAT_TYPE", "float"}}));
+        }
     }
-    string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
-    string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
-    string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
-    string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
+    for (const auto & [a_sfx, a_dict] : std::map<std::string, std::map<std::string, std::string>>{
+            {"_f32", {{"A_TYPE", "float"}}}, {"_f16", {{"A_TYPE", "float16_t"}}}, {"_bf16", {{"A_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}}}}) {
+        for (bool d_bf16 : {false, true}) {
+            const std::string sfx = a_sfx + (d_bf16 ? "_bf16" : "");
+            const auto dict = merge_maps(a_dict, d_bf16 ? act_d_bf16 : act_d_f32);
+            string_to_spv("fwht" + sfx, "fwht.comp", dict);
+            string_to_spv("fwht_shmem" + sfx, "fwht.comp", merge_maps(dict, {{"FWHT_SHMEM", "1"}}));
+        }
+    }
     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",   "dsv4_hc_pre.comp",  {{"A_TYPE", "float"}, {"D_TYPE", "float"}});

@@ -3286,9 +3286,15 @@ struct test_moe_down_sum : public test_case {
     const int64_t n;    // tokens
     const int scale;    // weight scales, see moe_mul_mat
     const int w_layout; // the routing weights: 0 is [1, n_used, n], 1 is [2, n_used/2, n] (broadcast), 2 is a view at byte offset 4
+    const ggml_type type_b;   // type of the input
+    const ggml_type type_dst; // type of the projection and the sum
 
     std::string vars() override {
-        return VARS_TO_STR9(type, n_mats, n_used, m, k, bias, n, scale, w_layout);
+        std::string s = VARS_TO_STR9(type, n_mats, n_used, m, k, bias, n, scale, w_layout);
+        if (type_b != GGML_TYPE_F32 || type_dst != GGML_TYPE_F32) {
+            s += "," + VARS_TO_STR2(type_b, type_dst);
+        }
+        return s;
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -3303,12 +3309,14 @@ struct test_moe_down_sum : public test_case {
     }
 
     test_moe_down_sum(ggml_type type = GGML_TYPE_Q4_K, int n_mats = 32, int n_used = 8, int64_t m = 256, int64_t k = 512,
-                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0)
-        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout) {}
+                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0,
+                      ggml_type type_b = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32)
+        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout),
+          type_b(type_b), type_dst(type_dst) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
-        ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        ggml_tensor * act = ggml_new_tensor_3d(ctx, type_b, k, n_used, n);
         // Match the top-k ID view, with n_used slots per token and an n_mats row stride.
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
         if (n_mats != n_used) {
@@ -3323,7 +3331,9 @@ struct test_moe_down_sum : public test_case {
         } else {
             w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
         }
+        ggml_set_compute_type(ctx, type_dst);
         ggml_tensor * mm = moe_mul_mat(ctx, a, act, ids, scale);
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
         if (bias) {
             GGML_ASSERT(bias == 1 || (n_used == n_mats && n == 1));
             mm = ggml_add_id(ctx, mm, bias == 2 ? mm : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats), ids);
@@ -3381,10 +3391,11 @@ struct test_mul_mat_add : public test_case {
     const mul_mat_add_mode mode;
     const ggml_type type_dst; // type of the mat-mul results
     const ggml_type type_res; // type of the residual
+    const int64_t k_v; // row size of a in memory, a is a strided view if this is not 0
 
     test_mul_mat_add(ggml_type type_a, int64_t m, int64_t n, int64_t k, mul_mat_add_mode mode = MUL_MAT_ADD_MM_RES,
-            ggml_type type_dst = GGML_TYPE_F32, ggml_type type_res = GGML_TYPE_F32)
-        : type_a(type_a), m(m), n(n), k(k), mode(mode), type_dst(type_dst), type_res(type_res) {
+            ggml_type type_dst = GGML_TYPE_F32, ggml_type type_res = GGML_TYPE_F32, int64_t k_v = 0)
+        : type_a(type_a), m(m), n(n), k(k), mode(mode), type_dst(type_dst), type_res(type_res), k_v(k_v) {
         GGML_ASSERT(mode != MUL_MAT_ADD_B_INPLACE || m == k);
     }
 
@@ -3395,6 +3406,9 @@ struct test_mul_mat_add : public test_case {
         }
         if (type_res != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_res);
+        }
+        if (k_v != 0) {
+            s += "," + VAR_TO_STR(k_v);
         }
         return s;
     }
@@ -3411,7 +3425,10 @@ struct test_mul_mat_add : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a,        k, m);
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, type_a, k_v ? k_v : k, m);
+        if (k_v != 0) {
+            a = ggml_view_2d(ctx, a, k, m, a->nb[1], 0);
+        }
         ggml_tensor * b   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_tensor * res = ggml_new_tensor_2d(ctx, type_res, m, mode == MUL_MAT_ADD_ROW ? 1 : n);
 
@@ -3986,6 +4003,8 @@ struct test_mul_mat_fusion : public test_case {
         bool bias = false;
         int scale = 0;
         gate_up_variant variant = NORMAL;
+        ggml_type type_b = GGML_TYPE_F32;
+        ggml_type type_dst = GGML_TYPE_F32;
     };
     bool gate_up_only = false;
     int scale = 0;
@@ -4005,7 +4024,7 @@ struct test_mul_mat_fusion : public test_case {
 
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t tokens, int64_t rows, int64_t k, gate_up_options opts)
         : test_mul_mat_fusion(type, op, tokens, rows, k, opts.experts > 0, opts.experts, opts.used, opts.experts > 0,
-                              opts.bias, true, false, {1, 1}) {
+                              opts.bias, true, false, {1, 1}, false, opts.type_b, opts.type_dst) {
         gate_up_only = true;
         scale = opts.scale;
         variant = opts.variant;
@@ -5113,6 +5132,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // BF16 result plus a BF16 residual, fused into MMVQ/MMVF. An F32 result plus a BF16 residual is not fused.
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_F16, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, type, type, 2048));
+    }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_RES_MM, GGML_TYPE_F32,  GGML_TYPE_BF16));
     // BF16 results of the routed and the shared expert, fused into one MMVQ launch
     test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K, 1, false, GGML_TYPE_BF16));
@@ -5225,6 +5247,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int n : {5, 8}) {
         test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 6, 64, 512, 0, n));
     }
+    // BF16 activations: BF16 throughout, then gate and up that write F32 for a float down projection, and a down projection that reads F32
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::NORMAL, GGML_TYPE_BF16, GGML_TYPE_BF16}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU,     1, 64, 768, { 0, 1, false, 0, variant::NORMAL, GGML_TYPE_BF16, GGML_TYPE_BF16}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU,     1, 64, 768, {16, 4, false, 0, variant::NORMAL, GGML_TYPE_BF16, GGML_TYPE_F32}));
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_K,  16, 8, 64, 768, 0, 1, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_NVFP4, 16, 6, 64, 512, 0, 2, 3, 0, GGML_TYPE_BF16, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0,  16, 4, 64, 512, 0, 1, 0, 0, GGML_TYPE_F32,  GGML_TYPE_BF16));
 
     // conv state + store + ssm_conv + silu fusion (including multi-tile prompt lengths > 64)
     for (bool keep : { true, false }) {

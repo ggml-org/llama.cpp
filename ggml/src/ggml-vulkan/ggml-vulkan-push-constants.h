@@ -50,6 +50,7 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
     uint32_t div_Ls1;
     // bf16-dst fixup only, see vk_mat_mat_push_constants
     uint32_t scale_ne0;
+    uint32_t activation_stride;
 };
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
@@ -64,6 +65,9 @@ struct vk_matmul_reduce_bf16_push_constants {
     uint32_t k_num;
     // bf16-dst reduce only, see vk_mat_mat_push_constants
     uint32_t scale_ne0;
+    // native FP8 only
+    uint32_t M;
+    uint32_t activation_stride;
 };
 
 struct vk_op_mul_mat_scale_push_constants {

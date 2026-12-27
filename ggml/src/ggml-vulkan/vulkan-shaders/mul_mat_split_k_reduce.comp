@@ -12,6 +12,9 @@ layout (binding = 0) readonly buffer A4 {vec4 data_a4[];};
 #ifdef DATA_D_BF16
 layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
 layout (binding = 2) readonly buffer SCALE {float data_scale[];};
+#ifdef FP8_ACTIVATIONS
+layout (binding = 3) readonly buffer B {uvec4 data_b[];};
+#endif
 #else
 layout (binding = 1) writeonly buffer D {float data_d[];};
 layout (binding = 1) writeonly buffer D4 {vec4 data_d4[];};
@@ -22,17 +25,25 @@ layout (push_constant) uniform parameter {
     uint k_num;
 #ifdef DATA_D_BF16
     uint scale_ne0;
+    uint M;
+    uint activation_stride;
 #endif
 } p;
 
 #ifdef DATA_D_BF16
 // Folds the weight scale into the bf16 store, before the single rounding
 float apply_weight_scale(const float val, const uint i0) {
+#ifdef FP8_ACTIVATIONS
+    const uint row = i0 / p.M;
+    const float activation_scale = uintBitsToFloat(data_b[(row + 1) * (p.activation_stride / 16) - 1].x);
+    return val * activation_scale * data_scale[p.scale_ne0 == 1 ? 0 : i0 - row * p.M];
+#else
     if (p.scale_ne0 == 0) {
         return val;
     }
     // i0 is a flattened output index, so a per-channel scale needs the modulo
     return val * data_scale[i0 % p.scale_ne0];
+#endif
 }
 #endif
 

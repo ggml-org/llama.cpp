@@ -197,6 +197,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 // mul_mat_vec_moe.comp
 struct vk_moe_vec_key {
     ggml_type type;
+    ggml_type b_type;
+    ggml_type d_type;
     uint32_t K;
     uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
     int32_t glu;        // >= 0 for MOE_GATE_UP
@@ -204,7 +206,7 @@ struct vk_moe_vec_key {
     uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
 
     bool operator<(const vk_moe_vec_key & o) const {
-        return std::tie(type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
+        return std::tie(type, b_type, d_type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.b_type, o.d_type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
     }
 };
 
@@ -991,6 +993,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_matmul_split_k_reduce_bf16;
     vk_pipeline pipeline_matmul_stream_k_fixup_bf16;
+    vk_pipeline pipeline_matmul_split_k_reduce_fp8_bf16;
+    vk_pipeline pipeline_matmul_stream_k_fixup_fp8_bf16;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
@@ -1008,8 +1012,8 @@ struct vk_device_struct {
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
-    vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
-    vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
+    vk_mat_vec_input_pipelines pipeline_mul_mat_vec_p021_f16[p021_max_gqa_ratio];
+    vk_mat_vec_input_pipelines pipeline_mul_mat_vec_nc_f16;
     // [vec4][short_rows][type]
     vk_pipeline pipeline_get_rows[2][2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_f32[2][2][GGML_TYPE_COUNT];
@@ -1132,9 +1136,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
-    vk_pipeline pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
-    vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
-    vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+    vk_mat_vec_input_pipelines pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
+    // [n][src 0=fp32,1=fp16,2=bf16][dst 0=fp32,1=bf16]
+    vk_pipeline pipeline_fwht[num_fwht_pipelines][3][2];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
