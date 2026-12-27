@@ -25,6 +25,51 @@
 // some compilers don't provide _mm256_set_m128i, e.g. gcc 7
 #define MM256_SET_M128I(a, b) _mm256_insertf128_si256(_mm256_castsi128_si256(b), (a), 1)
 
+#if defined(__SSE2__) || defined(__AVX__)
+// horizontally add 4 int32_t
+static inline int hsum_i32_4(const __m128i a) {
+    const __m128i hi64 = _mm_unpackhi_epi64(a, a);
+    const __m128i sum64 = _mm_add_epi32(hi64, a);
+    const __m128i hi32  = _mm_shuffle_epi32(sum64, _MM_SHUFFLE(2, 3, 0, 1));
+    return _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32));
+}
+#endif
+
+#if defined(__SSE2__) && !defined(__AVX__)
+// SSE2 has no signed byte multiply, so widen to int16. w * scale always fits in int16
+static inline __m128i mul_add_scaled_epi16(const __m128i  acc,
+                                           const __m128i  wlo,
+                                           const __m128i  whi,
+                                           const int      scale,
+                                           const int8_t * q8) {
+    const __m128i s   = _mm_set1_epi16((short) scale);
+    const __m128i q   = _mm_loadu_si128((const __m128i *) q8);
+    const __m128i qlo = _mm_srai_epi16(_mm_unpacklo_epi8(q, q), 8);
+    const __m128i qhi = _mm_srai_epi16(_mm_unpackhi_epi8(q, q), 8);
+    const __m128i plo = _mm_madd_epi16(_mm_mullo_epi16(wlo, s), qlo);
+    const __m128i phi = _mm_madd_epi16(_mm_mullo_epi16(whi, s), qhi);
+    return _mm_add_epi32(acc, _mm_add_epi32(plo, phi));
+}
+
+static inline __m128i mul_add_scaled_epi8(const __m128i acc, const __m128i w, const int scale, const int8_t * q8) {
+    const __m128i wlo = _mm_srai_epi16(_mm_unpacklo_epi8(w, w), 8);
+    const __m128i whi = _mm_srai_epi16(_mm_unpackhi_epi8(w, w), 8);
+    return mul_add_scaled_epi16(acc, wlo, whi, scale, q8);
+}
+
+// each min covers 2 groups of bsums
+static inline int mul_sum_mins_bsums(const uint8_t * mins, const int16_t * bsums) {
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i m8   = _mm_loadl_epi64((const __m128i *) mins);
+    const __m128i m16  = _mm_unpacklo_epi8(m8, m8);
+    const __m128i b0   = _mm_loadu_si128((const __m128i *) bsums);
+    const __m128i b1   = _mm_loadu_si128((const __m128i *) (bsums + 8));
+    const __m128i p0   = _mm_madd_epi16(b0, _mm_unpacklo_epi8(m16, zero));
+    const __m128i p1   = _mm_madd_epi16(b1, _mm_unpackhi_epi8(m16, zero));
+    return hsum_i32_4(_mm_add_epi32(p0, p1));
+}
+#endif
+
 #if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSSE3__)
 // multiply int8_t, add results pairwise twice
 static inline __m128i mul_sum_i8_pairs(const __m128i x, const __m128i y) {
@@ -53,14 +98,6 @@ static inline int hsum_i32_8(const __m256i a) {
     const __m128i sum128 = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extractf128_si256(a, 1));
     const __m128i hi64 = _mm_unpackhi_epi64(sum128, sum128);
     const __m128i sum64 = _mm_add_epi32(hi64, sum128);
-    const __m128i hi32  = _mm_shuffle_epi32(sum64, _MM_SHUFFLE(2, 3, 0, 1));
-    return _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32));
-}
-
-// horizontally add 4 int32_t
-static inline int hsum_i32_4(const __m128i a) {
-    const __m128i hi64 = _mm_unpackhi_epi64(a, a);
-    const __m128i sum64 = _mm_add_epi32(hi64, a);
     const __m128i hi32  = _mm_shuffle_epi32(sum64, _MM_SHUFFLE(2, 3, 0, 1));
     return _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32));
 }
@@ -503,7 +540,58 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 
 // placeholder implementation for Apple targets
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+#if defined(__SSE2__) && !defined(__AVX__)
+    assert(k % QK_K == 0);
+
+    block_q8_K * GGML_RESTRICT r = y;
+
+    const __m128  mabs = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+    const __m128i ones = _mm_set1_epi16(1);
+
+    for (int64_t i = 0; i < k / QK_K; ++i, x += QK_K) {
+        __m128 vmax = _mm_setzero_ps();
+        for (int j = 0; j < QK_K; j += 4) {
+            vmax = _mm_max_ps(_mm_and_ps(_mm_loadu_ps(x + j), mabs), vmax);
+        }
+        vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
+        vmax = _mm_max_ss(vmax, _mm_shuffle_ps(vmax, vmax, 1));
+
+        const float amax = _mm_cvtss_f32(vmax);
+        if (!amax) {
+            r[i].d = 0;
+            memset(r[i].qs, 0, sizeof(r[i].qs));
+            memset(r[i].bsums, 0, sizeof(r[i].bsums));
+            continue;
+        }
+
+        // the first value with the largest magnitude gives the sign, as in the reference
+        int m = 0;
+        while (m < QK_K - 1 && fabsf(x[m]) != amax) {
+            ++m;
+        }
+
+        const float  iscale = -127.f / x[m];
+        const __m128 vscale = _mm_set1_ps(iscale);
+
+        for (int j = 0; j < QK_K; j += 16) {
+            const __m128i i0 = _mm_cvtps_epi32(_mm_mul_ps(vscale, _mm_loadu_ps(x + j + 0)));
+            const __m128i i1 = _mm_cvtps_epi32(_mm_mul_ps(vscale, _mm_loadu_ps(x + j + 4)));
+            const __m128i i2 = _mm_cvtps_epi32(_mm_mul_ps(vscale, _mm_loadu_ps(x + j + 8)));
+            const __m128i i3 = _mm_cvtps_epi32(_mm_mul_ps(vscale, _mm_loadu_ps(x + j + 12)));
+            const __m128i w0 = _mm_packs_epi32(i0, i1);
+            const __m128i w1 = _mm_packs_epi32(i2, i3);
+
+            _mm_storeu_si128((__m128i *) (r[i].qs + j), _mm_packs_epi16(w0, w1));
+
+            r[i].bsums[j / 16] =
+                (int16_t) hsum_i32_4(_mm_add_epi32(_mm_madd_epi16(w0, ones), _mm_madd_epi16(w1, ones)));
+        }
+
+        r[i].d = 1 / iscale;
+    }
+#else
     quantize_row_q8_K_ref(x, y, k);
+#endif
 }
 
 //===================================== Dot products =================================
@@ -2330,6 +2418,51 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = hsum_float_8(acc) + _mm_cvtss_f32(acc_m);
 
+#elif defined __SSE2__
+
+    const __m128i m4   = _mm_set1_epi8(0xF);
+    const __m128i zero = _mm_setzero_si128();
+
+    float sumf = 0;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d    = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
+
+        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
+        const int8_t * GGML_RESTRICT  q8 = y[i].qs;
+
+        memcpy(utmp, x[i].scales, 12);
+        utmp[3]             = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1]             = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2]             = uaux;
+        utmp[0] &= kmask1;
+
+        const uint8_t * scales = (const uint8_t *) &utmp[0];
+        const uint8_t * mins   = (const uint8_t *) &utmp[2];
+
+        __m128i sumi = zero;
+
+        for (int j = 0; j < QK_K / 64; ++j) {
+            for (int l = 0; l < 32; l += 16) {
+                const __m128i b  = _mm_loadu_si128((const __m128i *) (q4 + 32 * j + l));
+                const __m128i lo = _mm_and_si128(b, m4);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
+
+                sumi = mul_add_scaled_epi16(sumi, _mm_unpacklo_epi8(lo, zero), _mm_unpackhi_epi8(lo, zero),
+                                            scales[2 * j + 0], q8 + 64 * j + l);
+                sumi = mul_add_scaled_epi16(sumi, _mm_unpacklo_epi8(hi, zero), _mm_unpackhi_epi8(hi, zero),
+                                            scales[2 * j + 1], q8 + 64 * j + 32 + l);
+            }
+        }
+
+        sumf += d * hsum_i32_4(sumi);
+        sumf += dmin * mul_sum_mins_bsums(mins, y[i].bsums);
+    }
+
+    *s = sumf;
+
 #else
     UNUSED(x);
     UNUSED(y);
@@ -2540,6 +2673,60 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = hsum_float_8(acc) + summs;
 
+#elif defined __SSE2__
+
+    const __m128i m4   = _mm_set1_epi8(0xF);
+    const __m128i x16  = _mm_set1_epi8(16);
+    const __m128i zero = _mm_setzero_si128();
+
+    float sumf = 0;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d    = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
+
+        const uint8_t * GGML_RESTRICT q5 = x[i].qs;
+        const uint8_t * GGML_RESTRICT qh = x[i].qh;
+        const int8_t * GGML_RESTRICT  q8 = y[i].qs;
+
+        memcpy(utmp, x[i].scales, 12);
+        utmp[3]             = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1]             = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2]             = uaux;
+        utmp[0] &= kmask1;
+
+        const uint8_t * scales = (const uint8_t *) &utmp[0];
+        const uint8_t * mins   = (const uint8_t *) &utmp[2];
+
+        __m128i sumi = zero;
+
+        for (int j = 0; j < QK_K / 64; ++j) {
+            // bit 2*j of qh is for the low nibbles, bit 2*j + 1 is for the high nibbles
+            const __m128i mlo = _mm_set1_epi8((char) (1 << (2 * j)));
+            const __m128i mhi = _mm_set1_epi8((char) (2 << (2 * j)));
+
+            for (int l = 0; l < 32; l += 16) {
+                const __m128i b   = _mm_loadu_si128((const __m128i *) (q5 + 32 * j + l));
+                const __m128i h   = _mm_loadu_si128((const __m128i *) (qh + l));
+                const __m128i hlo = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(h, mlo), mlo), x16);
+                const __m128i hhi = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(h, mhi), mhi), x16);
+                const __m128i lo  = _mm_or_si128(_mm_and_si128(b, m4), hlo);
+                const __m128i hi  = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(b, 4), m4), hhi);
+
+                sumi = mul_add_scaled_epi16(sumi, _mm_unpacklo_epi8(lo, zero), _mm_unpackhi_epi8(lo, zero),
+                                            scales[2 * j + 0], q8 + 64 * j + l);
+                sumi = mul_add_scaled_epi16(sumi, _mm_unpacklo_epi8(hi, zero), _mm_unpackhi_epi8(hi, zero),
+                                            scales[2 * j + 1], q8 + 64 * j + 32 + l);
+            }
+        }
+
+        sumf += d * hsum_i32_4(sumi);
+        sumf += dmin * mul_sum_mins_bsums(mins, y[i].bsums);
+    }
+
+    *s = sumf;
+
 #else
     UNUSED(x);
     UNUSED(y);
@@ -2740,6 +2927,54 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     *s = hsum_float_8(acc);
+
+#elif defined __SSE2__
+
+    const __m128i m4  = _mm_set1_epi8(0xF);
+    const __m128i m2  = _mm_set1_epi8(0x30);
+    const __m128i x32 = _mm_set1_epi8(32);
+
+    float sumf = 0;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+
+        const uint8_t * GGML_RESTRICT q6 = x[i].ql;
+        const uint8_t * GGML_RESTRICT qh = x[i].qh;
+        const int8_t * GGML_RESTRICT  q8 = y[i].qs;
+
+        __m128i sumi = _mm_setzero_si128();
+
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const int8_t * scales = x[i].scales + 8 * j;
+
+            for (int l = 0; l < 32; l += 16) {
+                const __m128i a = _mm_loadu_si128((const __m128i *) (q6 + 64 * j + l));
+                const __m128i b = _mm_loadu_si128((const __m128i *) (q6 + 64 * j + 32 + l));
+                const __m128i h = _mm_loadu_si128((const __m128i *) (qh + 32 * j + l));
+
+                // 4 bits from ql and 2 bits from qh, with an offset of 32
+                const __m128i v0 =
+                    _mm_sub_epi8(_mm_or_si128(_mm_and_si128(a, m4), _mm_and_si128(_mm_slli_epi16(h, 4), m2)), x32);
+                const __m128i v1 =
+                    _mm_sub_epi8(_mm_or_si128(_mm_and_si128(b, m4), _mm_and_si128(_mm_slli_epi16(h, 2), m2)), x32);
+                const __m128i v2 =
+                    _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(a, 4), m4), _mm_and_si128(h, m2)), x32);
+                const __m128i v3 = _mm_sub_epi8(
+                    _mm_or_si128(_mm_and_si128(_mm_srli_epi16(b, 4), m4), _mm_and_si128(_mm_srli_epi16(h, 2), m2)),
+                    x32);
+
+                sumi = mul_add_scaled_epi8(sumi, v0, scales[l / 16 + 0], q8 + 128 * j + l + 0);
+                sumi = mul_add_scaled_epi8(sumi, v1, scales[l / 16 + 2], q8 + 128 * j + l + 32);
+                sumi = mul_add_scaled_epi8(sumi, v2, scales[l / 16 + 4], q8 + 128 * j + l + 64);
+                sumi = mul_add_scaled_epi8(sumi, v3, scales[l / 16 + 6], q8 + 128 * j + l + 96);
+            }
+        }
+
+        sumf += d * hsum_i32_4(sumi);
+    }
+
+    *s = sumf;
 
 #else
     UNUSED(x);
