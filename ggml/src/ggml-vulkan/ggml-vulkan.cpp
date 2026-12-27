@@ -14827,6 +14827,7 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
 void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SILU_BACK, { (uint32_t)ggml_nelements(src0), 0, 0.0f, 0.0f, 0.0f, 0.0f });
 }
+
 void ggml_vk_sigmoid_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     vk_op_binary_push_constants pc{};
     pc.ne = ggml_nelements(dst);
@@ -20570,6 +20571,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_SIGMOID_BACK: {
             const ggml_tensor * src0 = op->src[0];
             const ggml_tensor * src1 = op->src[1];
+            // RPC support queries can contain missing source tensors.
+            // The base pipeline also needs the aligned descriptor range to fit.
             return src0 && src1 && op->type == GGML_TYPE_F32 &&
                    src0->type == op->type && src1->type == op->type &&
                    ggml_are_same_shape(src0, op) && ggml_are_same_shape(src1, op) &&
