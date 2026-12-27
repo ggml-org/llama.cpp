@@ -388,11 +388,6 @@ void main() {
     float Lf = 0;
     float Mf = NEG_FLT_MAX_OVER_2;
 
-    float slopes[R];
-    [[unroll]] for (uint32_t s = 0; s < R; ++s) {
-        slopes[s] = p.max_bias > 0.0f ? float(perElemOpComputeSlope(GROUPED ? srow + s * 16 + half_lane : 0, 0, ACC_TYPE(0), iq2)) : 1.0;
-    }
-
     k_offset = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK;
     v_offset = (iv2 * p.nb22 + iv3 * p.nb23) / FaBlockBytesV;
     k_pair_stride = k_stride / 2;
@@ -491,7 +486,11 @@ void main() {
             }
             const uint32_t me = GROUPED ? (m_offset + tok_of(srow + s * 16 + half_lane) * KV) / 8 + kt * 2 + half_id + j * (Bc / 8)
                                         : (m_offset + (row0 + srow + half_lane) * KV) / 8 + kt * 2 + half_id + (s * 2 * KV + j * (Bc / 8));
-            const float slope = slopes[s];
+            // held across the loop, the slopes cause register spills
+            float slope = 1.0;
+            if (p.max_bias > 0.0f) {
+                slope = float(perElemOpComputeSlope(GROUPED ? srow + s * 16 + half_lane : 0, 0, ACC_TYPE(0), iq2));
+            }
             if (USE_SPARSE) {
                 const uint32_t mr = m_offset + tok_of(row0 + srow + s * 16 + half_lane) * KV;
                 [[unroll]] for (uint32_t k = 0; k < 8; ++k) {

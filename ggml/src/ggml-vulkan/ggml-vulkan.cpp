@@ -1676,7 +1676,10 @@ static vk_fa_tuning_params ggml_vk_fa_tile_reuse_params(const vk_device& device,
     if (k_type == GGML_TYPE_BF16 && v_tiles > params.row_split) {
         params.workgroup_size *= 2;
     }
-    params.d_split = (ROUNDUP_POW2(hsk, 16u) % 32 == 0 ? 2 : 1) | (1 << 4);
+    // two decoded K tiles next to 512 output dims spill registers
+    const bool k_16bit = k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_BF16;
+    const bool k_spills = !k_16bit && hsv > 256 && (hsk > 512 || params.kv_rows);
+    params.d_split = (ROUNDUP_POW2(hsk, 16u) % 32 == 0 && !k_spills ? 2 : 1) | (1 << 4);
     params.shmem_staging = 0;
     // only the iq4_nl build has the shared table
     const uint32_t iq_shmem = k_type == GGML_TYPE_IQ4_NL || v_type == GGML_TYPE_IQ4_NL ? 16 * sizeof(ggml_fp16_t) : 0;
