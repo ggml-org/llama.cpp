@@ -11533,8 +11533,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
         // coopmat1: fold the tokens of a small batch into one tile, so the KV cache is read once and not once per token
         // only for long caches: the fold leaves one workgroup per KV head before split_k
+        // not on Intel: it splits the reduction below, and the shader can only split a tile of 16 rows
         const uint32_t cm1_fold_split = std::max(1u, shader_core_count * 2 / (workgroups_y * workgroups_z));
-        if (tuning_params.path == FA_COOPMAT1 && !tuning_params.flip &&
+        if (!is_intel && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip &&
             tuning_params.block_rows < 2 * gqa_ratio && neq1 <= 8 &&
             CEIL_DIV(KV, tuning_params.block_cols) >= 4 * cm1_fold_split) {
             vk_fa_tuning_params p2 = tuning_params;

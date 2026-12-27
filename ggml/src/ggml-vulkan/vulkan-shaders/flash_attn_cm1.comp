@@ -107,7 +107,8 @@ shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 1 : (sg_split * kvsh_stride >= vsh_stride)
 
 shared ACC_TYPE slope[Br];
 // GQA_TOK > 1: mask row offset of each tile row
-shared uint32_t fold_m_row[GQA_TOK > 1 ? Br : 1];
+// unused, it keeps 16 B, so pvsh stays 16-B aligned for coopMatStore
+shared uint32_t fold_m_row[GQA_TOK > 1 ? Br : 4];
 
 // row-tiled builds stage the PV result through sfsh
 const uint32_t osh_stride = col_sgs * MatBr / 4;
