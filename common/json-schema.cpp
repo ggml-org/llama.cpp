@@ -1,6 +1,7 @@
 #include "json-schema.h"
 #include "common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <stdexcept>
@@ -108,7 +109,8 @@ class common_chat_schema_builder {
         return *target;
     }
 
-    common_chat_schema_ptr build_ref(const common_json & value, const std::string & path) {
+    common_chat_schema_ptr build_ref(const common_json & schema, const std::string & path) {
+        const auto & value = schema.at("$ref");
         if (!value.is_string()) {
             fail(path, "$ref must be a string");
         }
@@ -121,6 +123,37 @@ class common_chat_schema_builder {
             refs_[ref] = nullptr;
             refs_[ref] = build_node(resolve_ref(ref, path), ref);
         }
+        // Bounds on a reference must not change the target shared by other references.
+        const auto & target = refs_.at(ref);
+        if (target && target->kind() == common_chat_schema::KIND_INTEGER &&
+                (schema.contains("minimum") || schema.contains("maximum") ||
+                 schema.contains("exclusiveMinimum") || schema.contains("exclusiveMaximum"))) {
+            const auto & base = static_cast<const common_chat_schema_integer &>(*target);
+            auto node = build_integer(schema, path);
+            node->minimum = std::max(base.minimum, node->minimum);
+            node->maximum = std::min(base.maximum, node->maximum);
+            if (node->minimum > node->maximum) {
+                fail(path, "$ref has an empty integer range");
+            }
+            return node;
+        }
+        if (target && target->kind() == common_chat_schema::KIND_STRING &&
+                (schema.contains("minLength") || schema.contains("maxLength"))) {
+            const auto & base = static_cast<const common_chat_schema_string &>(*target);
+            if (base.pattern.empty() && base.format == common_chat_schema::FORMAT_NONE) {
+                auto node = std::make_unique<common_chat_schema_string>();
+                node->min_length = std::max(base.min_length, get_count(schema, "minLength", path, 0));
+                node->max_length = get_count(schema, "maxLength", path, -1);
+                if (base.max_length >= 0 && (node->max_length < 0 || base.max_length < node->max_length)) {
+                    node->max_length = base.max_length;
+                }
+                if (node->max_length >= 0 && node->min_length > node->max_length) {
+                    fail(path, "$ref has an empty string length range");
+                }
+                return node;
+            }
+        }
+
         auto node = std::make_unique<common_chat_schema_ref>(ref);
         pending_.push_back(node.get());
         return node;
@@ -221,7 +254,7 @@ class common_chat_schema_builder {
         return node;
     }
 
-    common_chat_schema_ptr build_integer(const common_json & schema, const std::string & path) {
+    std::unique_ptr<common_chat_schema_integer> build_integer(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_integer>();
         if (schema.contains("minimum")) {
             node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
@@ -254,7 +287,7 @@ class common_chat_schema_builder {
             fail(path, "schema must be an object");
         }
         if (schema.contains("$ref")) {
-            return build_ref(schema.at("$ref"), path);
+            return build_ref(schema, path);
         }
         if ((schema.contains("oneOf") || schema.contains("anyOf")) && !schema.contains("properties")) {
             const std::string key = schema.contains("oneOf") ? "oneOf" : "anyOf";

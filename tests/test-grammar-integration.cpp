@@ -1118,6 +1118,27 @@ static void test_json_schema() {
     // Otherwise, this test structure is the same.
 
     test_schema(
+        "length bounds are local to each reference",
+        R"({
+            "$defs": {"s": {"type": "string", "maxLength": 6}},
+            "properties": {
+                "a": {"$ref": "#/$defs/s", "minLength": 5},
+                "b": {"$ref": "#/$defs/s", "maxLength": 2}
+            },
+            "required": ["a", "b"]
+        })",
+        {R"({"a":"abcde","b":""})", R"({"a":"abcdef","b":"ab"})"},
+        {R"({"a":"","b":""})", R"({"a":"abcdefg","b":""})", R"({"a":"abcde","b":"abc"})"}
+    );
+
+    test_schema(
+        "integer bounds next to a reference",
+        R"({"$defs":{"n":{"type":"integer","maximum":20}},"$ref":"#/$defs/n","minimum":10,"maximum":30})",
+        {"10", "20"},
+        {"0", "-5", "9", "21"}
+    );
+
+    test_schema(
         "empty schema (any value)",
         // Schema
         R"""(

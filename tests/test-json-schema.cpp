@@ -473,6 +473,8 @@ static void test_errors(testing & t) {
     });
 
     t.test("ref", [](testing & t) {
+        assert_error(t, R"({"$defs":{"n":{"type":"integer","minimum":5}},"$ref":"#/$defs/n","exclusiveMaximum":5})", "#: $ref has an empty integer range");
+        assert_error(t, R"({"$defs":{"s":{"type":"string","maxLength":2}},"$ref":"#/$defs/s","minLength":3})", "#: $ref has an empty string length range");
         assert_error(t, R"({"$ref": 5})", "#: $ref must be a string");
         assert_error(t, R"({"$ref": "https://example.com/x.json"})", "#: unsupported $ref https://example.com/x.json");
         assert_error(t, R"({"$ref": ""})", "#: unsupported $ref ,");
