@@ -10,10 +10,23 @@ message(STATUS "Found OpenVINO: ${OpenVINO_DIR} (found version \"${OpenVINO_VERS
 file(GLOB_RECURSE GGML_HEADERS_OPENVINO "*.h" "*.hpp")
 file(GLOB_RECURSE GGML_SOURCES_OPENVINO "*.cpp")
 
+# the key of the compiled model cache holds this hash, so a model that older code converted is not used again
+set(GGML_OPENVINO_SOURCE_HASH_H "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-hash.h")
+add_custom_command(
+    OUTPUT "${GGML_OPENVINO_SOURCE_HASH_H}"
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUTPUT=${GGML_OPENVINO_SOURCE_HASH_H}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/source-hash.cmake"
+    DEPENDS ${GGML_SOURCES_OPENVINO} ${GGML_HEADERS_OPENVINO} source-hash.cmake
+    VERBATIM
+)
+
 ggml_add_backend_library(ggml-openvino
     ${GGML_SOURCES_OPENVINO}
     ${GGML_HEADERS_OPENVINO}
+    "${GGML_OPENVINO_SOURCE_HASH_H}"
 )
+
+target_include_directories(ggml-openvino PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 target_link_libraries(ggml-openvino PRIVATE openvino::runtime openvino::threading OpenCL::OpenCL)
 

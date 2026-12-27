@@ -830,7 +830,7 @@ Notes:
 - Cache-only mode skips the weight reads of the backend only. The llama.cpp loader still reads the GGUF metadata, the tokenizer data and the tensor descriptors, and the graph is still built. Depending on its prefetch settings, the loader can read weight pages: `MAP_POPULATE` or read-ahead on Linux, `PrefetchVirtualMemory` on Windows. Loading without mmap reads all the weights.
 - Windows: cache-only mode commits virtual memory for the backend buffers without touching the weight pages. Large models can still reach the system commit limit. The model-buffer size in the loader log is this virtual size.
 - The cache entries are tied to the GGUF file. Replacing, copying or modifying the file invalidates them. Keep the file unchanged while the model loads and runs.
-- Use the same device and a compatible OpenVINO and plugin installation.
+- Use the same device and the same OpenVINO version. After an update of llama.cpp or OpenVINO, do the first run again.
 - On CPU and GPU, each cached model holds its weights, so it can approach the model size on disk. Loading a cached model still reads its file and initializes the device.
 
 ### NPU: gemma-4 E2B example
@@ -860,7 +860,7 @@ On the NPU, the cache holds the compiled models without weights, plus one shared
    ```bash
    # The backend loads the compiled model instead of compiling it.
    # With -lv 4, the log shows "model cache HIT".
-   # A changed setting or -c value compiles and saves again,
+   # An update of llama.cpp or OpenVINO, a changed setting or a changed -c value compiles and saves again,
    # or stops with an error when GGML_OPENVINO_SELF_CONTAINED_MMAP=1 is set.
    export GGML_OPENVINO_DEVICE=NPU
    export GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=$HOME/ov_cache

@@ -6,6 +6,7 @@
 #include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
+#include "ggml-openvino-source-hash.h"
 #include "openvino/rt_info/weightless_caching_attributes.hpp"
 
 #include <sys/stat.h>
@@ -424,39 +425,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          uint64_t extra_cfg,
                                          const std::string & graph_signature) {
     uint64_t h = FNV_OFFSET;
-    // Version 3 includes dense Q8_0/Q5_1 requantization in q4_asym64_all.
-    // Version 4 uses GatedDeltaNet output 1 for snapshots in snapshot mode; older graphs use the incompatible three-output contract.
-    // Version 5 requantizes K-quant MoE experts to Q4_1_64 on GPU by default.
-    // Version 6 clears recurrent-cache slots with Select, so a NaN in a cleared slot does not survive.
-    // Version 7 reads ROPE frequency factors named other than rope_freqs.weight as a Constant, not a Parameter.
-    // Version 8 drops result_norm from the outputs when it has a consumer, and hashes the output flags.
-    // Version 9 hashes GGML_OPENVINO_ROPE_F32_ANGLE, which became opt-in.
-    // Version 10 hashes only whether GGML_OPENVINO_PROFILING is 2 or more (it then compiles with enable_profiling), and no longer GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which only changes the output bindings.
-    // Version 11 honors explicit F32 MatMul input precision with node-level guards.
-    // Version 12 keeps the Q5_0 layout (was Q4_0_64).
-    // Version 13 keeps models converted from an ambiguous one-token graph apart (see can_run_tokens()).
-    // Version 14 hashes the effective GGML_OPENVINO_ROPE_SINCOS (in extra_cfg) instead of GGML_OPENVINO_ROPE_F32_ANGLE.
-    // Version 15 runs plain GDN on GPU as PagedGatedDeltaNet, which updates the cache in place.
-    // Version 16 keeps a KV cache read by several layers (gemma-4 KV sharing) out of the 4-D layout.
-    // Version 17 gathers the addends of a post-norm residual before its Add on GPU (gemma-3 f16 overflow).
-    // Version 18 tells apart sliding-window and full-attention layer groups of equal size (gpt-oss) when the windowed cache is as large as the full one.
-    // Version 19 keeps 8-bit (Q5_0/Q5_1/Q8_0) MoE experts on GPU (were Q4_0_64).
-    // Version 20 keeps an 8-bit token_embd/output on GPU (was Q8_0_C).
-    // Version 21 sends Q8_0 MoE experts to Q4_1_64 on GPU.
-    // Version 22 stores a Q3_K token_embd as q4_0_128 on the NPU (was Q8_0_C).
-    // Version 23 uses the tanh GELU for GEGLU (was erf).
-    // Version 24 loads MXFP4 MoE experts as i4 on GPU (were raw blocks on the CPU).
-    // Version 25 fuses the gpt-oss MoE block into MOECompressed on GPU.
-    // Version 26 keeps Q8_0 at channel-wise INT8 under q4_asym64_all.
-    // Version 27 restores group-64 INT4 for aligned Q8_0 experts under q4_asym64_all.
-    // Version 28 leaves MoE experts without a zero point unfused on GPU.
-    // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
-    // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
-    // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
-    // Version 32 keeps the token count of the attention scale input dynamic (Ministral 3, Llama 4).
-    // Version 33 reads and writes the rows of whisper's flat KV buffers, not the whole buffers.
-    // Version 34 keeps an f32 / bf16 KV cache out of the 4-D layout.
-    h = fnv1a_u64(h, 34);
+    // Other backend code can convert the same graph into another model.
+    h = fnv1a_u64(h, GGML_OPENVINO_SOURCE_HASH);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");

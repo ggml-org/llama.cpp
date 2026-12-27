@@ -71,7 +71,7 @@ bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
                                        const std::string & manifest_tmp,
                                        const std::string & manifest_path);
 
-// Hash graph structure, source weight identities, configuration, and OpenVINO version.
+// Hash backend sources, graph structure, source weight identities, configuration, and OpenVINO version.
 uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & device,
                                          bool fa,

@@ -103,7 +103,7 @@ Notes:
 - A device workaround names the plugin defect that it covers. Keep its opt-out variable next to its registration in `pass_registry/<device>.cpp`. `openvino/pass_registry/pipeline.h` states this rule and the pass order.
 - NPU compile properties are not passes. `device/npu_config.cpp` builds them.
 - The backend checks the value of each variable in `env_vars[]` at start. Another `GGML_OPENVINO_*` name gives a warning. Document a user variable in [OPENVINO.md](../../../../docs/backend/OPENVINO.md#configuration) and a developer variable in [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md).
-- A setting that changes the converted or compiled graph must be part of the cache key, and a translation change can need a new fingerprint version. See [Cache key](#cache-key).
+- A setting that changes the converted or compiled graph must be part of the cache key. See [Cache key](#cache-key).
 - A GPU plugin with the replay fusion pass matches the replay graph. After a change of that graph, check with such a plugin that the fusion still works: [Testing and profiling](QWEN-MTP.md#testing-and-profiling).
 
 ## Source layout
@@ -119,6 +119,7 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `utils.cpp` | `ov_graph_compute()`: compute-branch filtering, static, dynamic and naive paths, compiled reuse, binding, recurrent row moves and writeback |
 | `ggml-openvino-file*.cpp` | Model file reads (Linux, Windows) that restore released host weights (`GGML_OPENVINO_RELEASE_WEIGHTS`) |
 | `model-cache.cpp` | Compiled model cache on disk: fingerprint, `cache_settings[]`, manifest, NPU weights file, source file identity |
+| `source-hash.cmake` | Build step: writes the hash of the source files, which is part of the fingerprint |
 | `ggml-quants.cpp` | Extraction and requantization of the GGUF weights |
 | `device/npu_config.cpp` | NPU plugin properties: prefill, decode, GDN and MoE compile configs |
 | `device/npu_quant_policy.cpp` | NPU weight layouts and the token embedding layout |
@@ -241,7 +242,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 
 ### Cache key
 
-- `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes a version number, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
+- `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes the backend's source files, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
 - `cache_settings[]` (`model-cache.cpp`) lists the variables whose raw value is part of the key, including set versus unset.
 - `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example of `GGML_OPENVINO_ENABLE_KV_4D` and of `GGML_OPENVINO_ROPE_SINCOS` (its default depends on the device). On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
 - The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0` and `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`.
@@ -249,7 +250,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 - For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
 - NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables, and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
 - Rule: a setting that changes the converted or compiled graph goes into `cache_settings[]` (raw value) or `extra_cfg` (effective value). Otherwise a run with another value imports a wrong blob.
-- Rule: a translation change that makes old blobs wrong for the same key increases the version in `ggml_openvino_model_fingerprint()`. Add a comment line that names the change, as the existing lines do.
+- The build computes the hash of the source files (`source-hash.cmake`). A change in any `.cpp`, `.h` or `.hpp` file of the backend, also in a comment, gives new keys. So the backend never uses a blob that other code converted, and there is no cache version to increase.
 
 ### Cache-only mode
 
@@ -262,7 +263,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 
 ### Source file identity
 
-- Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings and OpenVINO version. The backend does not read the weight bytes to identify them.
+- Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings, backend sources and OpenVINO version. The backend does not read the weight bytes to identify them.
 - Linux uses device and inode; Windows uses volume serial and file index.
 - A weight outside a file mapping (for example with non-mmap loading) has no file identity. A hash of its first and last 4 KiB identifies it.
 - The backend identifies a weight when it is uploaded, also when its buffer is marked as weights only after the upload (whisper.cpp). A weight that was uploaded in parts before that is identified at its first use.

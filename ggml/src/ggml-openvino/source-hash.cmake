@@ -1,0 +1,11 @@
+# Writes a hash of the backend's source files to OUTPUT. It is part of the key of the compiled model cache.
+file(GLOB_RECURSE files RELATIVE "${SOURCE_DIR}" "${SOURCE_DIR}/*.cpp" "${SOURCE_DIR}/*.h" "${SOURCE_DIR}/*.hpp")
+list(SORT files)
+set(list "")
+foreach (file IN LISTS files)
+    file(SHA256 "${SOURCE_DIR}/${file}" hash)
+    string(APPEND list "${file} ${hash}\n")
+endforeach()
+string(SHA256 hash "${list}")
+string(SUBSTRING "${hash}" 0 16 hash)
+file(WRITE "${OUTPUT}" "#define GGML_OPENVINO_SOURCE_HASH 0x${hash}ull\n")
