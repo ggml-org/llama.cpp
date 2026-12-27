@@ -4748,6 +4748,66 @@ void ggml_compute_forward_l2_norm(
 
 // ggml_compute_forward_out_prod
 
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+#define GGML_OUT_PROD_TILE 4
+
+// d[r][i] += sum_k x[k][i]*v[r][k], GGML_OUT_PROD_TILE rows of dst at once
+// keeps the FMA order of ggml_vec_mad_f32, so the result does not depend on the tiling
+static void ggml_out_prod_tile_f32(
+        const int64_t n, const int64_t nk,
+        float * GGML_RESTRICT d, const size_t bd,
+        const float * GGML_RESTRICT x, const size_t bx,
+        const float * GGML_RESTRICT v, const size_t bvr, const size_t bvk) {
+#if defined(__AVX512F__) || defined(__ARM_NEON)
+    enum { NV = 4 }; // 32 registers
+#else
+    enum { NV = 2 }; // 16 registers
+#endif
+    enum { NR = GGML_OUT_PROD_TILE };
+
+    const int64_t np = (n & ~(int64_t) (GGML_F32_STEP - 1));
+
+    for (int64_t i = 0; i < np; i += NV*GGML_F32_EPR) {
+        GGML_F32_VEC a[NR][NV];
+        for (int r = 0; r < NR; ++r) {
+            for (int j = 0; j < NV; ++j) {
+                a[r][j] = GGML_F32_VEC_LOAD((const float *) ((const char *) d + r*bd) + i + j*GGML_F32_EPR);
+            }
+        }
+        for (int64_t k = 0; k < nk; ++k) {
+            const float * xk = (const float *) ((const char *) x + k*bx) + i;
+            const char  * vk = (const char *) v + k*bvk;
+            GGML_F32_VEC ax[NV];
+            for (int j = 0; j < NV; ++j) {
+                ax[j] = GGML_F32_VEC_LOAD(xk + j*GGML_F32_EPR);
+            }
+            for (int r = 0; r < NR; ++r) {
+                const GGML_F32_VEC vr = GGML_F32_VEC_SET1(*(const float *) (vk + r*bvr));
+                for (int j = 0; j < NV; ++j) {
+                    a[r][j] = GGML_F32_VEC_FMA(a[r][j], ax[j], vr);
+                }
+            }
+        }
+        for (int r = 0; r < NR; ++r) {
+            for (int j = 0; j < NV; ++j) {
+                GGML_F32_VEC_STORE((float *) ((char *) d + r*bd) + i + j*GGML_F32_EPR, a[r][j]);
+            }
+        }
+    }
+
+    for (int r = 0; np < n && r < NR; ++r) {
+        float * dr = (float *) ((char *) d + r*bd);
+        for (int64_t k = 0; k < nk; ++k) {
+            const float * xk = (const float *) ((const char *) x + k*bx);
+            const float   vr = *(const float *) ((const char *) v + r*bvr + k*bvk);
+            for (int64_t i = np; i < n; ++i) {
+                dr[i] += xk[i]*vr;
+            }
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_out_prod_f32(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -4832,6 +4892,17 @@ static void ggml_compute_forward_out_prod_f32(
                 //const int64_t i10 = i1;
                 const int64_t i12 = i2;
                 const int64_t i13 = i3;
+
+#ifdef GGML_OUT_PROD_TILE
+                if (!params->use_ref && ir + GGML_OUT_PROD_TILE <= bir1 && i1 + GGML_OUT_PROD_TILE <= ne1) {
+                    ggml_out_prod_tile_f32(ne0, bne01 - bi01,
+                            (float *) ((char *)  dst->data + (i1*nb1 + i2*nb2 + i3*nb3)), nb1,
+                            (const float *) ((const char *) src0->data + (bi01*nb01 + i02*nb02 + i03*nb03)), nb01,
+                            (const float *) ((const char *) src1->data + (i1*nb10 + bi01*nb11 + i12*nb12 + i13*nb13)), nb10, nb11);
+                    ir += GGML_OUT_PROD_TILE - 1;
+                    continue;
+                }
+#endif
 
 #if GGML_VEC_MAD_UNROLL > 2
                 const int64_t bne01_unroll = bne01 - (bne01 % GGML_VEC_MAD_UNROLL);
