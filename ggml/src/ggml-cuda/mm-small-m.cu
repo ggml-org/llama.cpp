@@ -3,7 +3,7 @@
 #include "common-reduce.cuh"
 #include "common-launch.cuh"
 
-// NVIDIA only (32-lane warps, BF16 intrinsics): mm.cu calls these only for NVIDIA devices
+// NVIDIA only (32-lane warps, BF16 intrinsics): mm.cu and fusion.cu call these only for NVIDIA devices
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 static constexpr int mm_small_m_rows = 4; // warps per block, one weight row per warp
@@ -240,10 +240,10 @@ static __device__ __forceinline__ void gemv16_load_x(const TX * x, int64_t k8, f
     }
 }
 
-template <typename TX, typename TD, int wpr>
+template <typename TX, typename TD, int wpr, bool silu_x>
 static __global__ void __launch_bounds__(256) mul_mat_gemv16(
         const nv_bfloat16 * __restrict__ w, const TX * __restrict__ x, TD * __restrict__ dst,
-        const int K8, const int M, const int64_t s01) {
+        const int K8, const int M, const int64_t s01, const float scale) {
     constexpr int rpb = 8/wpr;
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
@@ -260,6 +260,13 @@ static __global__ void __launch_bounds__(256) mul_mat_gemv16(
             const int4 a = __ldg(wr + k8);
             float xv[8];
             gemv16_load_x(x, k8, xv);
+            if constexpr (silu_x) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    // rounded to the src1 type as the separate SILU writes it
+                    xv[i] = ggml_cuda_cast<float>(ggml_cuda_cast<TX>(xv[i]/(1.0f + expf(-xv[i]))));
+                }
+            }
             const nv_bfloat162 * p = (const nv_bfloat162 *) &a;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -289,7 +296,7 @@ static __global__ void __launch_bounds__(256) mul_mat_gemv16(
         return;
     }
     if (row < M) {
-        dst[row] = ggml_cuda_cast<TD>(sum);
+        dst[row] = ggml_cuda_cast<TD>(sum*scale);
     }
 }
 
@@ -318,9 +325,9 @@ bool ggml_cuda_should_use_gemv16(const ggml_tensor * src0, const ggml_tensor * s
     return K >= 256;
 }
 
-template <typename TX, typename TD>
+template <typename TX, typename TD, bool silu_x>
 static void mul_mat_gemv16_cuda(ggml_backend_cuda_context & ctx, const nv_bfloat16 * w, const TX * x, TD * dst,
-        int K, int M, int64_t s01) {
+        int K, int M, int64_t s01, float scale) {
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int K8  = K/8;
     // fewest warps per row that still gives 2 blocks per SM, never more warps than 16-byte steps in a row
@@ -331,30 +338,135 @@ static void mul_mat_gemv16_cuda(ggml_backend_cuda_context & ctx, const nv_bfloat
     const int rpb = 8/wpr;
     const ggml_cuda_kernel_launch_params lp = { dim3((M + rpb - 1)/rpb), dim3(256), 0, ctx.stream() };
     switch (wpr) {
-        case 1: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 1>, lp, w, x, dst, K8, M, s01); break;
-        case 2: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 2>, lp, w, x, dst, K8, M, s01); break;
-        case 4: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 4>, lp, w, x, dst, K8, M, s01); break;
-        default: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 8>, lp, w, x, dst, K8, M, s01); break;
+        case 1: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 1, silu_x>, lp, w, x, dst, K8, M, s01, scale); break;
+        case 2: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 2, silu_x>, lp, w, x, dst, K8, M, s01, scale); break;
+        case 4: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 4, silu_x>, lp, w, x, dst, K8, M, s01, scale); break;
+        default: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 8, silu_x>, lp, w, x, dst, K8, M, s01, scale); break;
     }
 }
 
-void ggml_cuda_mul_mat_gemv16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+template <bool silu_x>
+static void mul_mat_gemv16_types(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, float scale) {
     const int K = src0->ne[0];
     const int M = src0->ne[1];
     const int64_t s01 = src0->nb[1]/2;
     const nv_bfloat16 * w = (const nv_bfloat16 *) src0->data;
     if (src1->type == GGML_TYPE_F32) {
         if (dst->type == GGML_TYPE_F32) {
-            mul_mat_gemv16_cuda<float, float>(ctx, w, (const float *) src1->data, (float *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<float, float, silu_x>(ctx, w, (const float *) src1->data, (float *) dst->data, K, M, s01, scale);
         } else {
-            mul_mat_gemv16_cuda<float, nv_bfloat16>(ctx, w, (const float *) src1->data, (nv_bfloat16 *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<float, nv_bfloat16, silu_x>(ctx, w, (const float *) src1->data, (nv_bfloat16 *) dst->data, K, M, s01, scale);
         }
     } else {
         if (dst->type == GGML_TYPE_F32) {
-            mul_mat_gemv16_cuda<nv_bfloat16, float>(ctx, w, (const nv_bfloat16 *) src1->data, (float *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<nv_bfloat16, float, silu_x>(ctx, w, (const nv_bfloat16 *) src1->data, (float *) dst->data, K, M, s01, scale);
         } else {
-            mul_mat_gemv16_cuda<nv_bfloat16, nv_bfloat16>(ctx, w, (const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<nv_bfloat16, nv_bfloat16, silu_x>(ctx, w, (const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data, K, M, s01, scale);
         }
+    }
+}
+
+void ggml_cuda_mul_mat_gemv16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        float scale, bool silu_src1) {
+    if (silu_src1) {
+        mul_mat_gemv16_types<true>(ctx, src0, src1, dst, scale);
+    } else {
+        mul_mat_gemv16_types<false>(ctx, src0, src1, dst, scale);
+    }
+}
+
+// [shexp gate] dst = a + sigmoid(w . x) * b, one gate value per column: one kernel for the gate matmul, the sigmoid, the
+// MUL and the ADD of the shared expert
+template <typename TW, typename TX, typename TA, typename TB, typename TD>
+static __global__ void __launch_bounds__(256) shexp_gate_kernel(
+        const TW * __restrict__ w, const TX * __restrict__ x, const TA * __restrict__ a, const TB * __restrict__ b, TD * __restrict__ dst,
+        const int K, const int n, const int64_t sx1, const int64_t sa1, const int64_t sb1, const int64_t sd1) {
+    const int t = blockIdx.y;
+    const TX * xt = x + t*sx1;
+
+    ggml_cuda_pdl_sync();
+
+    float sum = 0.0f;
+    if constexpr (std::is_same_v<TW, nv_bfloat16> && std::is_same_v<TX, nv_bfloat16>) {
+        // 16-byte loads, K % 8 == 0 and 16-byte aligned rows (checked by the caller)
+        const int4 * w8 = (const int4 *) w;
+        const int4 * x8 = (const int4 *) xt;
+        for (int k8 = threadIdx.x; k8 < K/8; k8 += blockDim.x) {
+            const int4 wa = __ldg(w8 + k8);
+            const int4 xa = x8[k8];
+            const nv_bfloat162 * wp = (const nv_bfloat162 *) &wa;
+            const nv_bfloat162 * xp = (const nv_bfloat162 *) &xa;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 wf = __bfloat1622float2(wp[j]);
+                const float2 xf = __bfloat1622float2(xp[j]);
+                sum = fmaf(wf.x, xf.x, sum);
+                sum = fmaf(wf.y, xf.y, sum);
+            }
+        }
+    } else {
+        for (int k = threadIdx.x; k < K; k += blockDim.x) {
+            sum = fmaf(ggml_cuda_cast<float>(w[k]), ggml_cuda_cast<float>(xt[k]), sum);
+        }
+    }
+    sum = warp_reduce_sum(sum);
+    __shared__ float buf[8];
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) {
+        buf[warp] = sum;
+    }
+    __syncthreads();
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dot += buf[i];
+    }
+    ggml_cuda_pdl_lc();
+    // the gate rounds to the type of the matmul and sigmoid results, as the unfused graph
+    const float g = ggml_cuda_cast<float>(ggml_cuda_cast<TB>(1.0f/(1.0f + expf(-ggml_cuda_cast<float>(ggml_cuda_cast<TB>(dot))))));
+
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float m = ggml_cuda_cast<float>(ggml_cuda_cast<TB>(ggml_cuda_cast<float>(b[t*sb1 + i])*g));
+        dst[t*sd1 + i] = ggml_cuda_cast<TD>(ggml_cuda_cast<float>(a[t*sa1 + i]) + m);
+    }
+}
+
+template <typename TW, typename TX, typename TA, typename TB, typename TD>
+static void shexp_gate_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * a,
+        const ggml_tensor * b, ggml_tensor * dst) {
+    const int K = w->ne[0];
+    const int n = dst->ne[0];
+    const int T = dst->ne[1];
+    const ggml_cuda_kernel_launch_params lp = { dim3((n + 255)/256, T), dim3(256), 0, ctx.stream() };
+    ggml_cuda_kernel_launch(shexp_gate_kernel<TW, TX, TA, TB, TD>, lp,
+        (const TW *) w->data, (const TX *) x->data, (const TA *) a->data, (const TB *) b->data, (TD *) dst->data, K, n,
+        (int64_t) (x->nb[1]/ggml_type_size(x->type)), (int64_t) (a->nb[1]/ggml_type_size(a->type)),
+        (int64_t) (b->nb[1]/ggml_type_size(b->type)), (int64_t) (dst->nb[1]/ggml_type_size(dst->type)));
+}
+
+bool ggml_cuda_shexp_gate_supported(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * a, const ggml_tensor * b,
+        const ggml_tensor * dst) {
+    // one type per role keeps the instantiations few: the BF16 activation path (all BF16) and the F32 path (all F32, BF16 or F32 w)
+    const bool bf = x->type == GGML_TYPE_BF16 && a->type == GGML_TYPE_BF16 && b->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16;
+    const bool f  = x->type == GGML_TYPE_F32  && a->type == GGML_TYPE_F32  && b->type == GGML_TYPE_F32  && dst->type == GGML_TYPE_F32;
+    if (bf && w->type == GGML_TYPE_BF16 && (w->ne[0] % 8 != 0 || (uintptr_t) w->data % 16 != 0 || (uintptr_t) x->data % 16 != 0 || x->nb[1] % 16 != 0)) {
+        return false;
+    }
+    return (bf || f) && (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32);
+}
+
+void ggml_cuda_shexp_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * a,
+        const ggml_tensor * b, ggml_tensor * dst) {
+    const bool bf = x->type == GGML_TYPE_BF16;
+    if (w->type == GGML_TYPE_BF16) {
+        GGML_ASSERT(!bf || (w->ne[0] % 8 == 0 && (uintptr_t) w->data % 16 == 0 && (uintptr_t) x->data % 16 == 0 && x->nb[1] % 16 == 0));
+        if (bf) { shexp_gate_cuda<nv_bfloat16, nv_bfloat16, nv_bfloat16, nv_bfloat16, nv_bfloat16>(ctx, w, x, a, b, dst); }
+        else    { shexp_gate_cuda<nv_bfloat16, float, float, float, float>(ctx, w, x, a, b, dst); }
+    } else {
+        if (bf) { shexp_gate_cuda<float, nv_bfloat16, nv_bfloat16, nv_bfloat16, nv_bfloat16>(ctx, w, x, a, b, dst); }
+        else    { shexp_gate_cuda<float, float, float, float, float>(ctx, w, x, a, b, dst); }
     }
 }
 
@@ -372,7 +484,15 @@ bool ggml_cuda_should_use_gemv16(const ggml_tensor *, const ggml_tensor *, const
     return false;
 }
 
-void ggml_cuda_mul_mat_gemv16(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
+void ggml_cuda_mul_mat_gemv16(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, float, bool) {
+    GGML_ABORT("not supported");
+}
+
+bool ggml_cuda_shexp_gate_supported(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) {
+    return false;
+}
+
+void ggml_cuda_shexp_gate(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) {
     GGML_ABORT("not supported");
 }
 

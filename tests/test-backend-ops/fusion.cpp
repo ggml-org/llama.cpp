@@ -3416,6 +3416,137 @@ struct test_mul_mat_add : public test_case {
     }
 };
 
+// UNARY(SILU) -> MUL_MAT -> SCALE with one src1 column (the hyper-connection up projection): a backend may apply the
+// SILU to src1 as it reads it and the SCALE to the results
+struct test_mul_mat_silu_src1 : public test_case {
+    const ggml_type type_a;
+    const ggml_type type_x; // src1 and results
+    const int64_t m;
+    const int64_t k;
+    const bool scale;
+
+    test_mul_mat_silu_src1(ggml_type type_a, ggml_type type_x, int64_t m, int64_t k, bool scale)
+        : type_a(type_a), type_x(type_x), m(m), k(k), scale(scale) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, type_x, m, k, scale);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SILU_SRC1";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, type_x, k, 1);
+        ggml_set_compute_type(ctx, type_x);
+        ggml_tensor * out = ggml_mul_mat(ctx, a, ggml_silu(ctx, x));
+        if (scale) {
+            out = ggml_scale(ctx, out, 0.25f);
+        }
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// MUL_MAT(w with one row, x) -> SIGMOID -> MUL(b, gate) -> ADD(a, gated): the shared expert gate of Qwen3-Next and the
+// models derived from it, one gate value per column
+struct test_shexp_gate : public test_case {
+    const ggml_type type_w;
+    const ggml_type type_x; // x, a, b and the results
+    const int64_t n;
+    const int64_t k;
+    const int64_t t;
+    const bool swap; // ADD(gated, a)
+
+    test_shexp_gate(ggml_type type_w, ggml_type type_x, int64_t n, int64_t k, int64_t t, bool swap = false)
+        : type_w(type_w), type_x(type_x), n(n), k(k), t(t), swap(swap) {}
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_w, type_x, n, k, t, swap);
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return "SHEXP_GATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, k, 1);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, type_x, k, t);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_x, n, t);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, type_x, n, t);
+        ggml_set_compute_type(ctx, type_x);
+        ggml_tensor * gate  = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
+        ggml_tensor * gated = ggml_mul(ctx, b, gate);
+        ggml_tensor * out   = swap ? ggml_add(ctx, gated, a) : ggml_add(ctx, a, gated);
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// RMS_NORM(x) * w * SIGMOID(g): the gated output norm of the gated delta net in Qwen4. sigmoid_first builds the SIGMOID
+// before the norm, strided_gate takes g as a view of every other row block of a wider tensor (the z rows of a merged
+// projection)
+struct test_rms_norm_sigmoid_gate : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const bool sigmoid_first;
+    const bool strided_gate;
+
+    test_rms_norm_sigmoid_gate(ggml_type type, std::array<int64_t, 4> ne, bool sigmoid_first = false, bool strided_gate = false)
+        : type(type), ne(ne), sigmoid_first(sigmoid_first), strided_gate(strided_gate) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, ne, sigmoid_first, strided_gate);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_SIGMOID_GATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * g = nullptr;
+        if (strided_gate) {
+            ggml_tensor * gz = ggml_new_tensor_4d(ctx, type, 2*ne[0], ne[1], ne[2], ne[3]);
+            g = ggml_view_4d(ctx, gz, ne[0], ne[1], ne[2], ne[3], gz->nb[1], gz->nb[2], gz->nb[3], ggml_row_size(type, ne[0]));
+        } else {
+            g = ggml_new_tensor(ctx, type, 4, ne.data());
+        }
+        ggml_set_compute_type(ctx, type);
+        ggml_tensor * sig = sigmoid_first ? ggml_sigmoid(ctx, g) : nullptr;
+        ggml_tensor * out = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        out = ggml_mul(ctx, out, sig ? sig : ggml_sigmoid(ctx, g));
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // A mul_mat followed by a chain of elementwise ops (bias, activation, gate, ...), which a backend
 // may fuse into the mat-mul. Each entry of ops is one of:
 // - add, sub, mul, div: x op o, with a new operand o; rsub and rdiv compute o - x and o / x
@@ -5026,6 +5157,39 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // BF16 result plus a BF16 residual, fused into MMVQ/MMVF. An F32 result plus a BF16 residual is not fused.
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 1024, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
+
+    // one-column BF16 mat-vec with a SILU on src1 and/or a SCALE of the results (hyper-connection down/up projections)
+    for (ggml_type type_x : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{ {8192, 256}, {260, 8192} }) {
+            test_cases.emplace_back(new test_mul_mat_silu_src1(GGML_TYPE_BF16, type_x, m, k, false));
+            test_cases.emplace_back(new test_mul_mat_silu_src1(GGML_TYPE_BF16, type_x, m, k, true));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_BF16, 260, 1, 8192, {"scale"}));
+    // the same chains past one column, and with F32 weights: not fused
+    test_cases.emplace_back(new test_mul_mat_silu_src1(GGML_TYPE_F32, GGML_TYPE_F32, 256, 512, true));
+
+    // shared expert gate: decode, a batch, a prompt
+    for (ggml_type type_x : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (ggml_type type_w : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+            for (int64_t t : {1, 5, 64}) {
+                test_cases.emplace_back(new test_shexp_gate(type_w, type_x, 2048, 2048, t));
+            }
+        }
+        test_cases.emplace_back(new test_shexp_gate(GGML_TYPE_BF16, type_x, 1000, 1024, 3, true));
+        // K not a multiple of 8: no 16-byte loads
+        test_cases.emplace_back(new test_shexp_gate(GGML_TYPE_BF16, type_x, 300, 100, 2));
+    }
+
+    // gated output norm of the gated delta net
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (bool sigmoid_first : {false, true}) {
+            for (bool strided_gate : {false, true}) {
+                test_cases.emplace_back(new test_rms_norm_sigmoid_gate(type, {128, 32, 5, 1}, sigmoid_first, strided_gate));
+            }
+        }
+        test_cases.emplace_back(new test_rms_norm_sigmoid_gate(type, {256, 7, 1, 1}));
+    }
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q4_0, 1000, 1, 1024, MUL_MAT_ADD_RES_MM, GGML_TYPE_F32,  GGML_TYPE_BF16));
     // BF16 results of the routed and the shared expert, fused into one MMVQ launch
     test_cases.emplace_back(new test_mul_mat_id_shared(GGML_TYPE_Q4_K, 1, false, GGML_TYPE_BF16));
