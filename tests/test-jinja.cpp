@@ -1000,10 +1000,22 @@ static void test_filters(testing & t) {
         "Hello world"
     );
 
+    test_template(t, "capitalize across concatenated string parts",
+        "{{ ('heL' ~ 'lo Wo' ~ 'rld')|capitalize }}|{{ ('' ~ 'hELLO')|capitalize }}|{{ ('a' ~ 'b' ~ 'c').capitalize() }}",
+        json::object(),
+        "Hello world|Hello|Abc"
+    );
+
     test_template(t, "title",
         "{{ 'hello world'|title }}",
         json::object(),
         "Hello World"
+    );
+
+    test_template(t, "title across concatenated string parts",
+        "{{ ('hel' ~ 'lo wo' ~ 'rld')|title }}|{{ ('hello ' ~ 'world')|title }}|{{ ('a' ~ 'b' ~ 'c').title() }}",
+        json::object(),
+        "Hello World|Hello World|Abc"
     );
 
     test_template(t, "trim",
