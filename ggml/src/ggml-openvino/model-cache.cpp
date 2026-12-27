@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ggml-openvino-source-hash.inc>  // <>: not a file that an in-source build left in this directory
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <openvino/core/model.hpp>
@@ -484,6 +485,24 @@ bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
     return false;
 }
 
+// Number of leading op_params that do not change with the batch. A translator can write them into the model as constants.
+static size_t n_constant_op_params(const ggml_tensor * node) {
+    switch (node->op) {
+    case GGML_OP_VIEW:
+    case GGML_OP_SET:
+    case GGML_OP_ACC:
+    case GGML_OP_ARANGE:
+    case GGML_OP_PAD:
+    case GGML_OP_SSM_SCAN:
+    case GGML_OP_GATED_DELTA_NET:
+        return 0;
+    case GGML_OP_FLASH_ATTN_EXT:
+        return 3;  // the KV size follows
+    default:
+        return std::size(node->op_params);
+    }
+}
+
 uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & device,
                                          bool fa,
@@ -513,8 +532,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                   sizeof("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1"));
     }
 
-    // Topology: node count + each node's op and name (cheap, and distinguishes
-    // graphs that share weights but differ structurally).
+    // Topology: node count + each node's op, name and constant parameters (cheap, and distinguishes
+    // graphs that share weights but differ structurally or in a value such as a LoRA scale).
     h = fnv1a_u64(h, static_cast<uint64_t>(cgraph->n_nodes));
     bool has_gdn = false;
     bool has_moe = false;
@@ -522,6 +541,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
         h = fnv1a(h, node->name, strlen(node->name));
+        h = fnv1a(h, node->op_params, n_constant_op_params(node) * sizeof(node->op_params[0]));
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
         // Older static image batches used chunk-sized IDs or host rows. Keep text-only blobs compatible.
