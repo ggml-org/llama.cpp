@@ -8,11 +8,13 @@
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
+#include "mm-small-m.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "norm-gated.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2173,6 +2175,183 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// RMS_NORM(x) -> MUL(w) and UNARY SIGMOID(g) -> MUL: dst = rms_norm(x) * w * sigmoid(g), the sigmoid before or after the norm
+static int ggml_cuda_try_fuse_rms_norm_sigmoid_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * n0 = cgraph->nodes[i];
+    int i_norm, i_sig, i_out;
+    if (n0->op == GGML_OP_RMS_NORM) {
+        // views of the gate may sit between the weight MUL and the sigmoid
+        int j = i + 2;
+        while (j < cgraph->n_nodes && j < i + 5 && ggml_op_is_empty(cgraph->nodes[j]->op)) {
+            ++j;
+        }
+        i_norm = i; i_sig = j; i_out = j + 1;
+    } else if (n0->op == GGML_OP_UNARY) {
+        // views of the norm input may sit between the sigmoid and the norm
+        int j = i + 1;
+        while (j < cgraph->n_nodes && j < i + 4 && ggml_op_is_empty(cgraph->nodes[j]->op)) {
+            ++j;
+        }
+        i_sig = i; i_norm = j; i_out = j + 2;
+    } else {
+        return 0;
+    }
+    if (i_out >= cgraph->n_nodes) {
+        return 0;
+    }
+    const int i_mw  = i_norm + 1;
+    ggml_tensor * norm = cgraph->nodes[i_norm];
+    ggml_tensor * sig  = cgraph->nodes[i_sig];
+    ggml_tensor * mw   = cgraph->nodes[i_mw];
+    ggml_tensor * out  = cgraph->nodes[i_out];
+    if (norm->op != GGML_OP_RMS_NORM || mw->op != GGML_OP_MUL || out->op != GGML_OP_MUL ||
+        sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    for (const int k : { i_norm, i_mw, i_sig, i_out }) {
+        if ((cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return 0;
+        }
+    }
+    if (!ggml_node_has_n_uses(cgraph, i_norm, 1) || !ggml_node_has_n_uses(cgraph, i_mw, 1) || !ggml_node_has_n_uses(cgraph, i_sig, 1)) {
+        return 0;
+    }
+    const ggml_tensor * w = mw->src[0] == norm ? mw->src[1] : mw->src[0];
+    if ((mw->src[0] != norm && mw->src[1] != norm) || (out->src[0] != mw && out->src[1] != mw) ||
+        (out->src[0] != sig && out->src[1] != sig)) {
+        return 0;
+    }
+    const ggml_tensor * x = norm->src[0];
+    const ggml_tensor * g = sig->src[0];
+    const auto ok_type = [](ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_BF16; };
+    if (!ok_type(x->type) || !ok_type(g->type) || !ok_type(out->type) || w->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_is_contiguous(w) || ggml_nelements(w) != x->ne[0] || !ggml_are_same_shape(x, g) ||
+        !ggml_are_same_shape(x, out) || !ggml_are_same_shape(x, mw) || !ggml_is_contiguous(out) ||
+        x->nb[0] != ggml_type_size(x->type) || g->nb[0] != ggml_type_size(g->type)) {
+        return 0;
+    }
+    // the kernel reads x, w and g and writes only out: the intermediate results are never materialized
+    // out may take the place of x or g element by element (same type and layout): each lane reads x[c] and g[c] before
+    // it writes out[c], and one warp owns a row
+    const auto same_layout = [&](const ggml_tensor * t) {
+        return t->data == out->data && t->type == out->type && t->nb[1] == out->nb[1] && t->nb[2] == out->nb[2] && t->nb[3] == out->nb[3];
+    };
+    if ((ggml_cuda_tensors_overlap(out, x) && !same_layout(x)) || (ggml_cuda_tensors_overlap(out, g) && !same_layout(g)) ||
+        ggml_cuda_tensors_overlap(out, w)) {
+        return 0;
+    }
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(float));
+    ggml_cuda_rms_norm_sigmoid_gate(*cuda_ctx, x, w, g, eps, out);
+    return i_out - i;
+}
+
+// [gemv16] one-column BF16 matmul with a SILU on its src1 and/or a SCALE of its result:
+// UNARY(SILU) -> MUL_MAT, MUL_MAT -> SCALE, or UNARY(SILU) -> MUL_MAT -> SCALE (the hyper-connection down/up matmuls)
+static int ggml_cuda_try_fuse_gemv16(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * n0 = cgraph->nodes[i];
+    int i_mm = i;
+    ggml_tensor * silu = nullptr;
+    if (n0->op == GGML_OP_UNARY) {
+        if (ggml_get_unary_op(n0) != GGML_UNARY_OP_SILU || i + 1 >= cgraph->n_nodes || !ggml_node_has_n_uses(cgraph, i, 1)) {
+            return 0;
+        }
+        silu = n0;
+        i_mm = i + 1;
+    }
+    ggml_tensor * mm = cgraph->nodes[i_mm];
+    if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (silu && (silu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+        return 0;
+    }
+    if (silu && (mm->src[1] != silu || mm->src[0] == silu || !ggml_are_same_shape(silu, silu->src[0]) || silu->type != silu->src[0]->type ||
+            !ggml_is_contiguous(silu->src[0]))) {
+        return 0;
+    }
+    const ggml_tensor * x = silu ? silu->src[0] : mm->src[1];
+    if (!ggml_cuda_should_use_gemv16(mm->src[0], x, mm)) {
+        return 0;
+    }
+    ggml_tensor * out = mm;
+    float scale = 1.0f;
+    const int i_sc = i_mm + 1;
+    if (i_sc < cgraph->n_nodes) {
+        ggml_tensor * sc = cgraph->nodes[i_sc];
+        float sb[2];
+        memcpy(sb, sc->op_params, sizeof(sb));
+        if (sc->op == GGML_OP_SCALE && sc->src[0] == mm && sb[1] == 0.0f && (sc->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_node_has_n_uses(cgraph, i_mm, 1) && sc->type == mm->type && ggml_is_contiguous(sc) &&
+                !ggml_cuda_tensors_overlap(sc, mm->src[0]) && !ggml_cuda_tensors_overlap(sc, x)) {
+            out = sc;
+            scale = sb[0];
+        }
+    }
+    if (!silu && out == mm) {
+        return 0; // nothing to fuse
+    }
+    if (out == mm && ggml_cuda_tensors_overlap(mm, x)) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_gemv16(*cuda_ctx, mm->src[0], x, out, scale, silu != nullptr);
+    return (out == mm ? i_mm : i_sc) - i;
+}
+
+// [shexp gate] MUL_MAT(w with one row, x) -> UNARY(SIGMOID) -> MUL(b, gate) -> ADD(a, gated): the shared expert's gate
+static int ggml_cuda_try_fuse_shexp_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mm  = cgraph->nodes[i];
+    ggml_tensor * sig = cgraph->nodes[i + 1];
+    ggml_tensor * mul = cgraph->nodes[i + 2];
+    ggml_tensor * add = cgraph->nodes[i + 3];
+    if (mm->op != GGML_OP_MUL_MAT || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return 0;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if ((cgraph->nodes[i + k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return 0;
+        }
+    }
+    if (!ggml_node_has_n_uses(cgraph, i, 1) || !ggml_node_has_n_uses(cgraph, i + 1, 1) || !ggml_node_has_n_uses(cgraph, i + 2, 1)) {
+        return 0;
+    }
+    if (sig->src[0] != mm || mul->src[1] != sig || mul->src[0] == sig || (add->src[0] != mul && add->src[1] != mul) || add->src[0] == add->src[1]) {
+        return 0;
+    }
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+    const ggml_tensor * b = mul->src[0];
+    const ggml_tensor * a = add->src[0] == mul ? add->src[1] : add->src[0];
+    // 2D, one weight row and one gate per column of b
+    if (w->ne[1] != 1 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w) || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != ggml_type_size(x->type) ||
+            mm->ne[0] != 1 || mm->ne[1] != b->ne[1] || b->ne[2] != 1 || b->ne[3] != 1 ||
+            !ggml_are_same_shape(a, b) || !ggml_are_same_shape(add, b) || !ggml_are_same_shape(mul, b) ||
+            ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr) {
+        return 0;
+    }
+    if (a->nb[0] != ggml_type_size(a->type) || b->nb[0] != ggml_type_size(b->type) || add->nb[0] != ggml_type_size(add->type) ||
+            sig->type != mul->type || mm->type != mul->type || b->type != mul->type) {
+        return 0;
+    }
+    if (!ggml_cuda_shexp_gate_supported(w, x, a, b, add)) {
+        return 0;
+    }
+    // each thread reads a[i], b[i] before it writes dst[i]; x and w are read by all threads of a column
+    const auto same_layout = [&](const ggml_tensor * t) {
+        return t->data == add->data && t->type == add->type && t->nb[1] == add->nb[1];
+    };
+    if ((ggml_cuda_tensors_overlap(add, a) && !same_layout(a)) || (ggml_cuda_tensors_overlap(add, b) && !same_layout(b)) ||
+            ggml_cuda_tensors_overlap(add, x) || ggml_cuda_tensors_overlap(add, w)) {
+        return 0;
+    }
+    ggml_cuda_shexp_gate(*cuda_ctx, w, x, a, b, add);
+    return 3;
+}
+
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2194,6 +2373,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_UNARY) {
+        if (int n = ggml_cuda_try_fuse_rms_norm_sigmoid_gate(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_shexp_gate(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT || (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU)) {
+        if (int n = ggml_cuda_try_fuse_gemv16(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
