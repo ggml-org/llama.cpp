@@ -5,6 +5,7 @@
 #include "htp/binary-ops.h"
 #include "htp/conv2d-ops.h"
 #include "htp/conv2d-dw-ops.h"
+#include "htp/conv-transpose-1d-ops.h"
 #include "htp/cumsum-ops.h"
 #include "htp/diag-ops.h"
 #include "htp/dsv4-hc-ops.h"
@@ -287,7 +288,7 @@ static std::string format_kernel_params(const htp_opnode & node) {
     } else if (htp_op_is_glu(node.opcode)) {
         const auto * kparams = node.kparams<htp_glu_kernel_params>();
         snprintf(str, max_size, "nhvx %u vtcm %u", (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
-    } else if (node.opcode == HTP_OP_PAD) {
+    } else if (node.opcode == HTP_OP_PAD || node.opcode == HTP_OP_PAD_REFLECT_1D) {
         const auto * kparams = node.kparams<htp_pad_kernel_params>();
         snprintf(str, max_size, "k%d nhvx %u chunk %u vtcm %u", (int) kparams->kernel_type, (unsigned int) kparams->n_hvx, (unsigned int) kparams->chunk_elems, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_CUMSUM) {
@@ -331,6 +332,11 @@ static std::string format_kernel_params(const htp_opnode & node) {
         const auto * kparams = node.kparams<htp_conv2d_dw_kernel_params>();
         snprintf(str, max_size, "k%d nhvx %u vtcm %u", (int) kparams->kernel_type,
                  (unsigned int) kparams->n_hvx, (unsigned int) kparams->vtcm_size);
+    } else if (node.opcode == HTP_OP_CONV_TRANSPOSE_1D) {
+        const auto * kparams = node.kparams<htp_conv_transpose_1d_kernel_params>();
+        snprintf(str, max_size, "nhvx %u t%u ic%u oc%u vtcm %u", (unsigned int) kparams->n_hvx,
+                 (unsigned int) kparams->t_tile, (unsigned int) kparams->ic_blk,
+                 (unsigned int) kparams->oc_blk, (unsigned int) kparams->vtcm_size);
     } else if (node.opcode == HTP_OP_IM2COL || node.opcode == HTP_OP_IM2COL_3D) {
         const auto * kparams = node.kparams<htp_im2col_kernel_params>();
         snprintf(str, max_size, "%s nhvx %u vtcm %u",

@@ -7,8 +7,9 @@
 #include <stdint.h>
 
 enum htp_pad_kernel_type {
-    HTP_PAD_KERNEL_HVX          = 0,
-    HTP_PAD_KERNEL_HVX_CIRCULAR = 1,
+    HTP_PAD_KERNEL_HVX            = 0,
+    HTP_PAD_KERNEL_HVX_CIRCULAR   = 1,
+    HTP_PAD_KERNEL_HVX_REFLECT_1D = 2,
 };
 
 struct htp_pad_vtcm_layout {
