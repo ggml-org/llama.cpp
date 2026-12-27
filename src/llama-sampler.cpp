@@ -893,6 +893,18 @@ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
     return chain->n_nodes;
 }
 
+std::vector<int64_t> llama_sampler_backend_layout(llama_sampler * sampler, int64_t n_vocab) {
+    // like build_sampling(): a row of n_vocab logits and no candidates
+    auto probe = llama_sampler_backend_probe_graph(sampler, n_vocab, GGML_DEFAULT_GRAPH_SIZE, false);
+
+    std::vector<int64_t> layout;
+    for (auto * t = ggml_get_first_tensor(probe.ctx.get()); t; t = ggml_get_next_tensor(probe.ctx.get(), t)) {
+        layout.insert(layout.end(), { t->op, t->type, t->ne[0], t->ne[1], t->ne[2], t->ne[3] });
+    }
+
+    return layout;
+}
+
 llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_context * ctx, int32_t idx) {
     const llama_token   sampled_token  = llama_get_sampled_token_ith     (ctx, idx);
     const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);

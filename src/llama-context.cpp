@@ -908,6 +908,12 @@ void llama_context::sched_new(const sched_params & params) {
 
         LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
 
+        // the graphs of this context overwrite the logits rows that the parent has not copied yet
+        parent->synchronize();
+        for (size_t row = 0; row < parent->logits_deferred.size(); ++row) {
+            parent->logits_fetch_deferred(row);
+        }
+
         // the first reservation can grow the shared compute buffers
         sched_sync_family();
     }
@@ -1012,6 +1018,10 @@ llama_context * llama_context::sched_shared_parent() const {
 
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
+
+    // the deferred logits rows of the other contexts of the family can be overwritten from now on
+    root->sched_epoch++;
+
     if (root != this) {
         ggml_backend_sched_synchronize(root->sched.get());
     }
@@ -1026,11 +1036,14 @@ void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
 
-    if (!sched_need_reserve) {
+    // the plan of a reserve fits every ubatch only while the samplers keep the layouts of that reserve
+    if (!sched_need_reserve && sampling.layouts == sampling.layouts_reserved) {
         return;
     }
 
     sched_need_reserve = false;
+
+    sampling.layouts_reserved = sampling.layouts;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -1399,7 +1412,37 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
 
+    for (size_t row = 0; row < logits_deferred.size(); ++row) {
+        if (!logits_fetch_deferred(row)) {
+            LLAMA_LOG_ERROR("%s: deferred logits row %zu is no longer available\n", __func__, row);
+            return nullptr;
+        }
+    }
+
     return logits.data;
+}
+
+bool llama_context::logits_fetch_deferred(int64_t row) {
+    if ((size_t) row >= logits_deferred.size() || logits_deferred[row] < 0) {
+        return true;
+    }
+
+    // The deferred rows are in the latest decode's logits tensor. If the graph
+    // has been reset or re-reserved, or a new sampler has been set, since that
+    // decode (gf_res_prev_active is null), or another context has used the
+    // shared compute buffers since then, the row cannot be fetched.
+    ggml_tensor * t_logits = gf_res_prev_active ? gf_res_prev_active->get_logits() : nullptr;
+    if (t_logits == nullptr || logits_deferred_epoch != (sched_child ? ctx_parent : this)->sched_epoch) {
+        return false;
+    }
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    ggml_backend_tensor_get(t_logits, logits.data + row*n_vocab, logits_deferred[row]*t_logits->nb[1], n_vocab*sizeof(float));
+
+    logits_deferred[row] = -1;
+
+    return true;
 }
 
 int64_t llama_context::output_resolve_row(int32_t i) const {
@@ -1440,6 +1483,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        if (!logits_fetch_deferred(j)) {
+            throw std::runtime_error("deferred logits row is no longer available");
+        }
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -2092,7 +2138,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        // a server sets the sampler again for every request, so the next decode reserves only if the layouts changed
+        sampling.layouts[seq_id] = llama_sampler_backend_layout(sampler, model.vocab.n_tokens());
+
+        // do not reuse a graph built for the previous sampler, even if the new sampler has the same address
+        gf_res_prev_active = nullptr;
 
         return true;
     }
@@ -2105,13 +2155,14 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         }
 
         sampling.samplers.erase(seq_id);
+        sampling.layouts.erase(seq_id);
 
         return false;
     }
 
+    // the next decode reserves if the layouts no longer match the last reserve
     sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
+    sampling.layouts.erase(seq_id);
 
     return true;
 }
@@ -2321,6 +2372,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
     }
+
+    // the encoder graph replaces the graph that holds the deferred logits
+    logits_deferred.clear();
 
     sched_reserve();
 
@@ -2721,6 +2775,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_sampler_backend_begin(entry.second);
     }
 
+    logits_deferred.assign(n_outputs_all, -1);
+
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
@@ -2827,18 +2883,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
+        // extract logits; backend-sampled rows of the last ubatch stay on the device until first access, a parent with children copies them since its children run before it samples
+        if (logits.data && t_logits && n_outputs > 0) {
+            if (n_tokens_prev + ubatch.n_tokens == n_tokens_all && !needs_raw_logits(ubatch, sampling.samplers) && ctx_children.empty()) {
+                logits_deferred_epoch = (sched_child ? ctx_parent : this)->sched_epoch;
+                for (int32_t i = 0; i < (int32_t) n_outputs; ++i) {
+                    logits_deferred[n_outputs_prev + i] = i;
+                }
+            } else {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                GGML_ASSERT(backend_res != nullptr);
+                GGML_ASSERT(logits.data != nullptr);
 
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+                float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (n_outputs) {
+                    GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
+                    GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -3246,6 +3309,10 @@ void llama_context::output_reorder() {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
+        }
+
+        if (std::max(i0, i1) < logits_deferred.size()) {
+            std::swap(logits_deferred[i0], logits_deferred[i1]);
         }
 
         if (embd.size > 0) {
@@ -5201,15 +5268,7 @@ float * llama_get_logits(llama_context * ctx) {
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
-    float * res = nullptr;
-
-    res = ctx->get_sampled_logits_ith(i);
-
-    if (!res) {
-        res = ctx->get_logits_ith(i);
-    }
-
-    return res;
+    return ctx->get_logits_ith(i);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {
