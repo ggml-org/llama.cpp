@@ -985,27 +985,34 @@ void process_shaders() {
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 
-    string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
-    string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
-    string_to_spv("gated_delta_net_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
+    for (bool bf16 : {false, true}) {
+        const std::string qkv_suffix = bf16 ? "_bf16" : "";
+        auto gdn_dict = base_dict;
+        if (bf16) {
+            gdn_dict["DATA_A_BF16"] = "1";
+        }
+        string_to_spv("gated_delta_net_f32" + qkv_suffix, "gated_delta_net.comp", merge_maps(gdn_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
+        string_to_spv("gated_delta_net_f32_nocluster" + qkv_suffix, "gated_delta_net.comp", merge_maps(gdn_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
+        string_to_spv("gated_delta_net_f32_shmem" + qkv_suffix, "gated_delta_net.comp", merge_maps(gdn_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
 
-    string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
-    string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", merge_maps(base_dict, {{"GDN_REPLAY", "1"}}), true, false, true, false, "_rep");
-    for (bool replay : {false, true}) {
-        for (bool bf16acc : {false, true}) {
-            auto defines = base_dict;
-            if (replay) {
-                defines["GDN_REPLAY"] = "1";
+        string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", gdn_dict, true, false, true, false, qkv_suffix);
+        string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", merge_maps(gdn_dict, {{"GDN_REPLAY", "1"}}), true, false, true, false, "_rep" + qkv_suffix);
+        for (bool replay : {false, true}) {
+            for (bool bf16acc : {false, true}) {
+                auto defines = gdn_dict;
+                if (replay) {
+                    defines["GDN_REPLAY"] = "1";
+                }
+                if (bf16acc) {
+                    defines["BF16ACC"] = "1";
+                }
+                const std::string acc_suffix = bf16acc ? "_bf16acc" : "";
+                const std::string rep_suffix = (replay ? "_rep" : "") + qkv_suffix;
+                string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", defines, true, true, false, false, acc_suffix + rep_suffix);
+                string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", merge_maps(defines, {{"V", "32"}}), true, true, false, false, acc_suffix + "_v32" + rep_suffix);
+                // The whole-head state mirror is too large for shared memory.
+                string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", merge_maps(defines, {{"GMEM_MIRROR", "1"}, {"V", "128"}}), true, true, false, false, acc_suffix + "_v128" + rep_suffix);
             }
-            if (bf16acc) {
-                defines["BF16ACC"] = "1";
-            }
-            const std::string acc_suffix = bf16acc ? "_bf16acc" : "";
-            const std::string rep_suffix = replay ? "_rep" : "";
-            string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", defines, true, true, false, false, acc_suffix + rep_suffix);
-            string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", merge_maps(defines, {{"V", "32"}}), true, true, false, false, acc_suffix + "_v32" + rep_suffix);
-            // The whole-head state mirror is too large for shared memory.
-            string_to_spv("gated_delta_net_f32", "gated_delta_net_cm.comp", merge_maps(defines, {{"GMEM_MIRROR", "1"}, {"V", "128"}}), true, true, false, false, acc_suffix + "_v128" + rep_suffix);
         }
     }
 

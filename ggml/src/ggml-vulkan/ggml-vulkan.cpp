@@ -5147,17 +5147,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const bool use_clustered_reduce = device->subgroup_arithmetic && device->subgroup_clustered && need_partial_subgroup_reduce;
             const bool use_subgroup_reduce = device->subgroup_arithmetic && !need_partial_subgroup_reduce;
             const bool use_subgroup_ops = use_clustered_reduce || use_subgroup_reduce;
-            size_t gdn_len;
-            const char * gdn_data;
+            size_t gdn_len[2];
+            const char * gdn_data[2];
             if (use_clustered_reduce) {
-                gdn_len = gated_delta_net_f32_len;
-                gdn_data = gated_delta_net_f32_data;
+                gdn_len[0] = gated_delta_net_f32_len;
+                gdn_data[0] = gated_delta_net_f32_data;
+                gdn_len[1] = gated_delta_net_f32_bf16_len;
+                gdn_data[1] = gated_delta_net_f32_bf16_data;
             } else if (use_subgroup_reduce) {
-                gdn_len = gated_delta_net_f32_nocluster_len;
-                gdn_data = gated_delta_net_f32_nocluster_data;
+                gdn_len[0] = gated_delta_net_f32_nocluster_len;
+                gdn_data[0] = gated_delta_net_f32_nocluster_data;
+                gdn_len[1] = gated_delta_net_f32_nocluster_bf16_len;
+                gdn_data[1] = gated_delta_net_f32_nocluster_bf16_data;
             } else {
-                gdn_len = gated_delta_net_f32_shmem_len;
-                gdn_data = gated_delta_net_f32_shmem_data;
+                gdn_len[0] = gated_delta_net_f32_shmem_len;
+                gdn_data[0] = gated_delta_net_f32_shmem_data;
+                gdn_len[1] = gated_delta_net_f32_shmem_bf16_len;
+                gdn_data[1] = gated_delta_net_f32_shmem_bf16_data;
             }
 
             // Xe2: one column per subgroup needs more threads than the GPU has, and each thread loads all of q and k.
@@ -5174,10 +5180,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             for (uint32_t kda = 0; kda < 2; kda++) {
                 for (uint32_t rep = 0; rep < 2; rep++) {
-                    const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
-                    ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
-                        name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
-                        wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(packed_rows), rep, cols_per_lane, uint32_t(single_reduction)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                    for (uint32_t bf16 = 0; bf16 < 2; bf16++) {
+                        const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "") + (bf16 ? "_bf16" : "");
+                        ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep][bf16],
+                            name.c_str(), gdn_len[bf16], gdn_data[bf16], "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                            wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(packed_rows), rep, cols_per_lane, uint32_t(single_reduction)}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                    }
                 }
             }
         }
@@ -5187,11 +5195,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const uint32_t gdn_shmem = device->properties.limits.maxComputeSharedMemorySize;
 #if defined(VK_NV_cooperative_matrix2)
         if (gdn_chunked && device->coopmat2 && device->coopmat2_gdn_support) {
-            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm[0],
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm[0][0],
                 "gated_delta_net_f32_cm2", gated_delta_net_f32_cm2_len, gated_delta_net_f32_cm2_data,
                 "main", 7, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
-            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm[1],
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm[0][1],
+                "gated_delta_net_f32_cm2_bf16", gated_delta_net_f32_cm2_bf16_len, gated_delta_net_f32_cm2_bf16_data,
+                "main", 7, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm[1][0],
                 "gated_delta_net_f32_cm2_rep", gated_delta_net_f32_cm2_rep_len, gated_delta_net_f32_cm2_rep_data,
+                "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm[1][1],
+                "gated_delta_net_f32_cm2_rep_bf16", gated_delta_net_f32_cm2_rep_bf16_len, gated_delta_net_f32_cm2_rep_bf16_data,
                 "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, {}, 1, true, true, 32);
         }
 #endif
@@ -5216,23 +5230,29 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     bf16acc ? gated_delta_net_f32_cm1_bf16acc##suffix##_len : gated_delta_net_f32_cm1##suffix##_len, \
     bf16acc ? gated_delta_net_f32_cm1_bf16acc##suffix##_data : gated_delta_net_f32_cm1##suffix##_data
             if (gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(GGML_VK_GDN_CM_V, false)) {
-                create_cm1(device->pipeline_gated_delta_net_cm[0], 7, GDN_CM1_SHADER());
+                create_cm1(device->pipeline_gated_delta_net_cm[0][0], 7, GDN_CM1_SHADER());
+                create_cm1(device->pipeline_gated_delta_net_cm[0][1], 7, GDN_CM1_SHADER(_bf16));
             }
             if (gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(32u, false)) {
-                create_cm1(device->pipeline_gated_delta_net_cm_v32[0], 7, GDN_CM1_SHADER(_v32));
+                create_cm1(device->pipeline_gated_delta_net_cm_v32[0][0], 7, GDN_CM1_SHADER(_v32));
+                create_cm1(device->pipeline_gated_delta_net_cm_v32[0][1], 7, GDN_CM1_SHADER(_v32_bf16));
             }
             if (gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(128u, false)) {
-                create_cm1(device->pipeline_gated_delta_net_cm_v128[0], 8, GDN_CM1_SHADER(_v128));
+                create_cm1(device->pipeline_gated_delta_net_cm_v128[0][0], 8, GDN_CM1_SHADER(_v128));
+                create_cm1(device->pipeline_gated_delta_net_cm_v128[0][1], 8, GDN_CM1_SHADER(_v128_bf16));
             }
             if (device->coopmat_m1_reductions) {
                 if (gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(GGML_VK_GDN_CM_V, false, true)) {
-                    create_cm1(device->pipeline_gated_delta_net_cm[1], 11, GDN_CM1_SHADER(_rep));
+                    create_cm1(device->pipeline_gated_delta_net_cm[1][0], 11, GDN_CM1_SHADER(_rep));
+                    create_cm1(device->pipeline_gated_delta_net_cm[1][1], 11, GDN_CM1_SHADER(_rep_bf16));
                 }
                 if (gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(32u, false, true)) {
-                    create_cm1(device->pipeline_gated_delta_net_cm_v32[1], 11, GDN_CM1_SHADER(_v32_rep));
+                    create_cm1(device->pipeline_gated_delta_net_cm_v32[1][0], 11, GDN_CM1_SHADER(_v32_rep));
+                    create_cm1(device->pipeline_gated_delta_net_cm_v32[1][1], 11, GDN_CM1_SHADER(_v32_rep_bf16));
                 }
                 if (gdn_shmem >= ggml_vk_gated_delta_net_shmem_size(128u, false, true)) {
-                    create_cm1(device->pipeline_gated_delta_net_cm_v128[1], 12, GDN_CM1_SHADER(_v128_rep));
+                    create_cm1(device->pipeline_gated_delta_net_cm_v128[1][0], 12, GDN_CM1_SHADER(_v128_rep));
+                    create_cm1(device->pipeline_gated_delta_net_cm_v128[1][1], 12, GDN_CM1_SHADER(_v128_rep_bf16));
                 }
             }
 #undef GDN_CM1_SHADER
@@ -13109,7 +13129,7 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
         }
         return nullptr;
     case GGML_OP_GATED_DELTA_NET:
-        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        if ((src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
             const uint32_t S_v = dst->src[2]->ne[0];
             const uint32_t kda = (dst->src[3]->ne[0] == (int64_t)S_v) ? 1 : 0;
             const uint32_t rep = dst->src[6] != nullptr ? 1 : 0;
@@ -13121,7 +13141,7 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
                 case 128: si = 3; break;
                 default: return nullptr;
             }
-            return ctx->device->pipeline_gated_delta_net[si][kda][rep];
+            return ctx->device->pipeline_gated_delta_net[si][kda][rep][src0->type == GGML_TYPE_BF16];
         }
         return nullptr;
     case GGML_OP_SSM_SCAN:
@@ -14363,14 +14383,20 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const ggml_tensor * src_g = dst->src[3];
     const bool replay = dst->src[6] != nullptr;
     const bool keep = replay && ggml_get_op_params_i32(dst, 2) != 0;
-    const vk_pipeline & cm = ctx->device->pipeline_gated_delta_net_cm[replay];
-    const vk_pipeline & cm_v32 = ctx->device->pipeline_gated_delta_net_cm_v32[replay];
-    const vk_pipeline & cm_v128 = ctx->device->pipeline_gated_delta_net_cm_v128[replay];
+    const bool bf16 = src_q->type == GGML_TYPE_BF16;
+    const uint32_t misalign_offsets = !bf16 ? 0 :
+        ((get_misalign_bytes(ctx, src_q) / sizeof(ggml_bf16_t)) << 16) |
+        ((get_misalign_bytes(ctx, src_k) / sizeof(ggml_bf16_t)) << 8) |
+         (get_misalign_bytes(ctx, src_v) / sizeof(ggml_bf16_t));
+    const vk_pipeline & cm = ctx->device->pipeline_gated_delta_net_cm[replay][bf16];
+    const vk_pipeline & cm_v32 = ctx->device->pipeline_gated_delta_net_cm_v32[replay][bf16];
+    const vk_pipeline & cm_v128 = ctx->device->pipeline_gated_delta_net_cm_v128[replay][bf16];
     const bool rdna3 = ctx->device->architecture == AMD_RDNA3;
     // RDNA3: the scan is faster below ~4k tokens
     const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
     const bool use_cm = (cm || cm_v32 || cm_v128) &&
-        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
+        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep &&
+        misalign_offsets == 0;
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
     const bool have_v64 = cm != nullptr;
@@ -14406,7 +14432,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     vk_subbuffer src_buf[10] = {};
     for (int i = 0; i < 10; i++) {
         // the replay sources 6..9 bind q when the op has no replay
-        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q);
+        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q, bf16 && (i < 3 || !dst->src[i]));
     }
 
     vk_subbuffer mirror_buf{};
@@ -14429,15 +14455,16 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const ggml_tensor * src_pv  = dst->src[7];
     const ggml_tensor * src_pgb = dst->src[8];
 
-    const uint32_t sq1 = (uint32_t)(src_q->nb[1] / sizeof(float));
-    const uint32_t sq2 = (uint32_t)(src_q->nb[2] / sizeof(float));
-    const uint32_t sq3 = (uint32_t)(src_q->nb[3] / sizeof(float));
-    const uint32_t sk1 = (uint32_t)(src_k->nb[1] / sizeof(float));
-    const uint32_t sk2 = (uint32_t)(src_k->nb[2] / sizeof(float));
-    const uint32_t sk3 = (uint32_t)(src_k->nb[3] / sizeof(float));
-    const uint32_t sv1 = (uint32_t)(src_v->nb[1] / sizeof(float));
-    const uint32_t sv2 = (uint32_t)(src_v->nb[2] / sizeof(float));
-    const uint32_t sv3 = (uint32_t)(src_v->nb[3] / sizeof(float));
+    const size_t qkv_size = ggml_type_size(src_q->type);
+    const uint32_t sq1 = (uint32_t)(src_q->nb[1] / qkv_size);
+    const uint32_t sq2 = (uint32_t)(src_q->nb[2] / qkv_size);
+    const uint32_t sq3 = (uint32_t)(src_q->nb[3] / qkv_size);
+    const uint32_t sk1 = (uint32_t)(src_k->nb[1] / qkv_size);
+    const uint32_t sk2 = (uint32_t)(src_k->nb[2] / qkv_size);
+    const uint32_t sk3 = (uint32_t)(src_k->nb[3] / qkv_size);
+    const uint32_t sv1 = (uint32_t)(src_v->nb[1] / qkv_size);
+    const uint32_t sv2 = (uint32_t)(src_v->nb[2] / qkv_size);
+    const uint32_t sv3 = (uint32_t)(src_v->nb[3] / qkv_size);
     const uint32_t sb1 = (uint32_t)(src_beta->nb[1] / sizeof(float));
     const uint32_t sb2 = (uint32_t)(src_beta->nb[2] / sizeof(float));
     const uint32_t sb3 = (uint32_t)(src_beta->nb[3] / sizeof(float));
@@ -14466,6 +14493,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
+        misalign_offsets,
     };
 
     const std::array<uint32_t, 3> groups = use_cm ?
@@ -20814,8 +20842,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (S_v != 16 && S_v != 32 && S_v != 64 && S_v != 128) {
                     return false;
                 }
+                // q, k and v can be bf16
+                const ggml_type qkv_type = op->src[0]->type;
+                if (qkv_type != GGML_TYPE_F32 && qkv_type != GGML_TYPE_BF16) {
+                    return false;
+                }
                 for (int i = 0; i < 6; i++) {
-                    if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
+                    if (op->src[i] == nullptr || op->src[i]->type != (i < 3 ? qkv_type : GGML_TYPE_F32)) {
                         return false;
                     }
                 }

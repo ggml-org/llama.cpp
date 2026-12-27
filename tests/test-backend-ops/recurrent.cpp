@@ -605,6 +605,9 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 3, 2, 1, false, 4, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 3, 2, 1, true, 4, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 65, 1, 2, false, 4, false, GGML_TYPE_BF16));
+    // fewer and more heads select other value widths of the Vulkan coopmat1 kernel
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, 65, 1, 1, false, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 65, 2, 2, false, 4, false, GGML_TYPE_BF16));
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));

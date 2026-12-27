@@ -18,9 +18,15 @@ layout(push_constant) uniform Parameters {
 #endif
 } p;
 
-layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
-layout(binding = 1) readonly  buffer KBuf     { float data_k[];     };
-layout(binding = 2) readonly  buffer VBuf     { float data_v[];     };
+#ifdef DATA_A_BF16
+#define QKV_TYPE bfloat16_t
+#else
+#define QKV_TYPE float
+#endif
+
+layout(binding = 0) readonly  buffer QBuf     { QKV_TYPE data_q[];  };
+layout(binding = 1) readonly  buffer KBuf     { QKV_TYPE data_k[];  };
+layout(binding = 2) readonly  buffer VBuf     { QKV_TYPE data_v[];  };
 layout(binding = 3) readonly  buffer GBuf     { float data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { float data_beta[];  };
 layout(binding = 5) readonly  buffer StateBuf { float data_state[]; };

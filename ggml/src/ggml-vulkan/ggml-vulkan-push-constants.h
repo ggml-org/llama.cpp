@@ -915,7 +915,10 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t misalign_offsets; // bf16 q, k, v (scan only)
 };
+
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
 
 // mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
 struct vk_op_moe_vec_push_constants {
