@@ -687,10 +687,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint ib  = idx / 64;                         // 4 values per idx
         const uint iqs = (idx % 64) * 4;                   // elem 0,4,8..252
 
-        // 4 consecutive elements share one digit and sit in 4 consecutive
-        // packed bytes in all three block regions, so one vector extraction
-        // replaces the per-element loop. The block is 54 bytes, so there is
-        // no packed-word struct view of it; the bytes are loaded one by one.
+        // 4 consecutive elements share one digit and sit in 4 consecutive packed bytes in all three block regions, so one vector extraction replaces the per-element loop. The block is 54 bytes, so there is no packed-word struct view of it; the bytes are loaded one by one.
         const uint bidx = tq1_0_byte_of(iqs);
         const uint t = tq1_0_digit_of(iqs);
         uvec4 qbytes;
