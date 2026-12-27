@@ -2246,10 +2246,17 @@ static void llama_sampler_temp_ext_backend_apply(
 
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
-    // Calculate min_temp, max_temp, and max_entropy.
+    // Calculate min_temp and max_temp.
     const float min_temp    = std::max(0.0f, sctx->temp - sctx->delta);
     const float max_temp    = sctx->temp + sctx->delta;
-    const float max_entropy = logf(logits->ne[0]);
+
+    // Max entropy is log of the number of candidates left. Earlier backend samplers (top-p, min-p)
+    // set dropped logits to -INFINITY but keep them in the tensor, so count only the finite logits.
+    struct ggml_tensor * finite_mask = ggml_step(ctx, ggml_scale_bias(ctx, logits, 1.0f, 1e30f));
+    struct ggml_tensor * n_valid     = ggml_clamp(ctx, ggml_sum(ctx, finite_mask), 2.0f, INFINITY);
+    struct ggml_tensor * max_entropy = ggml_log(ctx, n_valid);
+    ggml_set_name(finite_mask, "temp_ext_finite_mask");
+    ggml_set_name(max_entropy, "temp_ext_max_entropy");
 
     // Calculate the probabilities.
     struct ggml_tensor * probs = ggml_soft_max(ctx, logits);
@@ -2270,7 +2277,7 @@ static void llama_sampler_temp_ext_backend_apply(
     ggml_set_name(entropy,     "temp_ext_entropy");
 
     // Normalize the entropy, norm_entropy = entropy / max_entropy
-    struct ggml_tensor * norm_entropy = ggml_scale(ctx, entropy, 1.0f / max_entropy);
+    struct ggml_tensor * norm_entropy = ggml_div(ctx, entropy, max_entropy);
     ggml_set_name(norm_entropy, "temp_ext_norm_entropy");
 
     // Calculate the dynamic temperature:
