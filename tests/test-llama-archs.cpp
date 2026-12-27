@@ -892,6 +892,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE,                n_embd/2);
     }
 
+    if (arch == LLM_ARCH_OLMICRO) {
+        ms.add_kv(LLM_KV_EMBEDDING_SCALE, 16.0f);
+        ms.add_kv(LLM_KV_SSM_NORM_EPS,    1e-5f);
+        // recurrent layers, then one attention layer; the value heads are twice the key size, so the split runs
+        std::vector<uint8_t> recr(n_layer, 1);
+        recr[n_layer - 1] = 0;
+        gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(), GGUF_TYPE_BOOL, recr.data(), recr.size());
+    }
+
     if (arch == LLM_ARCH_LIMITE) {
         ms.add_kv(LLM_KV_ATTENTION_SCALE,             0.1f);
         ms.add_kv(LLM_KV_ATTENTION_XSA_EPS,           1e-4f);

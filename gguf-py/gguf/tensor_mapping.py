@@ -3569,6 +3569,20 @@ class TensorNameMap:
             MODEL_TENSOR.FFN_UP:                ("model.layers.{bid}.mlp.up_proj",),
             MODEL_TENSOR.FFN_DOWN:              ("model.layers.{bid}.mlp.w_down",),
         },
+        # the converter joins the q/k/v conv kernels into linear_attn.conv1d
+        MODEL_ARCH.OLMICRO: {
+            MODEL_TENSOR.ATTN_POST_NORM: ("model.layers.{bid}.post_attention_layernorm",),
+            MODEL_TENSOR.FFN_NORM:       ("model.layers.{bid}.ffn_layernorm",),
+            MODEL_TENSOR.ATTN_Q:         ("model.layers.{bid}.self_attn.q_proj", "model.layers.{bid}.linear_attn.q_proj"),
+            MODEL_TENSOR.ATTN_K:         ("model.layers.{bid}.self_attn.k_proj", "model.layers.{bid}.linear_attn.k_proj"),
+            MODEL_TENSOR.ATTN_V:         ("model.layers.{bid}.self_attn.v_proj", "model.layers.{bid}.linear_attn.v_proj"),
+            MODEL_TENSOR.ATTN_OUT:       ("model.layers.{bid}.self_attn.o_proj", "model.layers.{bid}.linear_attn.o_proj"),
+            MODEL_TENSOR.ATTN_GATE:      ("model.layers.{bid}.self_attn.attn_gate", "model.layers.{bid}.linear_attn.g_proj"),
+            MODEL_TENSOR.SSM_CONV1D:     ("model.layers.{bid}.linear_attn.conv1d",),
+            MODEL_TENSOR.SSM_ALPHA:      ("model.layers.{bid}.linear_attn.a_proj",),
+            MODEL_TENSOR.SSM_BETA:       ("model.layers.{bid}.linear_attn.b_proj",),
+            MODEL_TENSOR.SSM_NORM:       ("model.layers.{bid}.linear_attn.o_norm",),
+        },
         MODEL_ARCH.ZAYA1: {
             MODEL_TENSOR.ATTN_Q:        ("model.layers.{bid}.self_attn.qkv_proj.q_proj",),
             MODEL_TENSOR.ATTN_K:        ("model.layers.{bid}.self_attn.qkv_proj.k_proj",),
