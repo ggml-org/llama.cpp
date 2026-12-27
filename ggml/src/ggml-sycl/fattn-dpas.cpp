@@ -217,6 +217,7 @@ struct fa_dpas_params {
     float          scale;
     const float *  sinks;   // per query head softmax sink logit, or null
     const int32_t * kv_rows; // per-slice K/V row list, or null
+    const int32_t * kv_len;  // per-slice end of a grouped list (past its last row only padding), or null
     int            G;      // query heads per KV head
     int            nq;     // query tokens per work-group
     int            nqc;    // token chunks
@@ -354,7 +355,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 sycl::group_barrier(it.get_group());
 
                 const int    k_begin = split * p.chunk;
-                const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
+                const int    k_end   = sycl::min(k_begin + p.chunk, KR && p.kv_len ? p.kv_len[seq] : p.ne11);
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
                 const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
@@ -961,6 +962,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.mask    = mask ? (const char *) mask->data : nullptr;
     p.sinks   = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
     p.kv_rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+    p.kv_len  = nullptr;
     p.dst     = (float *) dst->data;
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
     p.G    = Q->ne[2] / K->ne[2];
@@ -1005,6 +1007,29 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
+
+    // a grouped list holds the union of its queries' rows, then padding (row -1): stop the keys of each list at its last row
+    ggml_sycl_pool_alloc<int32_t> kv_len(ctx.pool());
+    if (kv_rows && ne01 > 1) {
+        kv_len.alloc(ne03);
+        const int32_t * rows = p.kv_rows;
+        int32_t *       len  = kv_len.get();
+        stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ne03 * 256), sycl::range<1>(256)),
+                             [=](sycl::nd_item<1> it) {
+                                 const int64_t   s = it.get_group(0);
+                                 const int32_t * r = rows + s * ne11;
+                                 int             n = 0;
+                                 for (int e = it.get_local_id(0); e < ne11; e += 256) {
+                                     n = r[e] >= 0 ? e + 1 : n;
+                                 }
+                                 n = sycl::reduce_over_group(it.get_group(), n, sycl::maximum<int>());
+                                 if (it.get_local_id(0) == 0) {
+                                     len[s] = n;
+                                 }
+                             });
+        p.kv_len = kv_len.get();
+    }
+
     auto launch = [&](auto lg) {
         constexpr bool LG = decltype(lg)::value;
         if (kv_rows) {
