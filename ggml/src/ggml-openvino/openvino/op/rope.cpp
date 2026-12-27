@@ -156,8 +156,8 @@ OutputVector translate_rope(const NodeContext & context) {
         std::pair<Output<Node>, Output<Node>> sin_cos;
         const bool table = make_rope_table(context, op_params, inp_pos, rope_freqs_weight, mode, head_dim, sin_cos);
         if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
-            GGML_LOG_INFO("ggml-openvino: RoPE translation mode=%d dims=%d ctx=%d path=%s factors=%d\n",
-                          op_params[2], op_params[1], context.get_ctx_size(), table ? "host_table" : "angles",
+            GGML_LOG_INFO("ggml-openvino: RoPE translation mode=%d dims=%d ctx=%d path=%s factors=%d\n", op_params[2],
+                          op_params[1], context.get_ctx_size(), table ? "host_table" : "angles",
                           rope_freqs_weight != nullptr);
         }
         if (!table) {

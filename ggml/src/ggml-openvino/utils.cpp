@@ -1308,7 +1308,9 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     return get_ov_input_tensor(ggml_decoder, param_name);
 }
 
-static bool try_standalone_rope(std::shared_ptr<ov::Model> & original, const std::shared_ptr<GgmlOvDecoder> & decoder,
+// A graph with one ROPE on the NPU, which computes in f16: rotate with one MatMul, [x, x] * [high; low]. The coefficients are computed on the host, "low" holds what f16 loses of "high".
+static bool try_standalone_rope(std::shared_ptr<ov::Model> & original,
+                                const std::shared_ptr<GgmlOvDecoder> & decoder,
                                 const ggml_tensor * node) {
     if (node->op != GGML_OP_ROPE || node->type != GGML_TYPE_F32 || decoder->get_ctx_size() > 0 ||
         (node->op_params[2] != GGML_ROPE_TYPE_NORMAL && node->op_params[2] != GGML_ROPE_TYPE_NEOX) ||
@@ -1404,7 +1406,8 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
     decoder->device = device;
     auto input_model = std::make_shared<ov::frontend::ggml::InputModel>(decoder);
     auto model = ov::frontend::ggml::FrontEnd::convert(input_model, naive);
-    const bool rope_dot = device == "NPU" && cgraph->n_nodes == 1 && try_standalone_rope(model, decoder, cgraph->nodes[0]);
+    const bool rope_dot =
+        device == "NPU" && cgraph->n_nodes == 1 && try_standalone_rope(model, decoder, cgraph->nodes[0]);
     if (ggml_openvino_getenv_int("GGML_OPENVINO_DUMP_IR")) {
         ov::serialize(model, "IR_naive.xml");
     }
@@ -1968,8 +1971,13 @@ struct graph_profile {
     size_t import_calls = 0;
     size_t export_calls = 0;
 
-    graph_profile(ov_runtime_context & context, const char * mode, const char * phase,
-                  const ov_static_variant_key * key = nullptr) : context(context), mode(mode), phase(phase) {
+    graph_profile(ov_runtime_context & context,
+                  const char * mode,
+                  const char * phase,
+                  const ov_static_variant_key * key = nullptr) :
+        context(context),
+        mode(mode),
+        phase(phase) {
         if (enabled) {
             if (context.profile_instance == 0) {
                 static std::atomic<size_t> instances{0};
@@ -1986,15 +1994,17 @@ struct graph_profile {
         }
     }
 
-    void event(const char * action, const ov_static_variant_key * key = nullptr,
-               ov::InferRequest * request = nullptr, int64_t binding_us = -1) const {
+    void event(const char * action,
+               const ov_static_variant_key * key = nullptr,
+               ov::InferRequest * request = nullptr,
+               int64_t binding_us = -1) const {
         if (!enabled) {
             return;
         }
         char variant[80] = "NA";
         if (key) {
-            snprintf(variant, sizeof(variant), "%s:%d:%d:%d", key->prefill ? "prefill" : "decode",
-                     key->attention_size, key->attention_size_swa, key->output_len);
+            snprintf(variant, sizeof(variant), "%s:%d:%d:%d", key->prefill ? "prefill" : "decode", key->attention_size,
+                     key->attention_size_swa, key->output_len);
         }
         std::string devices;
         if (request) {
@@ -2013,11 +2023,11 @@ struct graph_profile {
         if (binding_us >= 0) {
             snprintf(binding, sizeof(binding), "%lld", static_cast<long long>(binding_us));
         }
-        GGML_LOG_INFO("ggml-openvino: profile instance=%zu callback=%zu mode=%s phase=%s device=%s variant=%s "
-                      "event=%s compile_calls=%zu import_calls=%zu export_calls=%zu execution=%s binding_us=%s\n",
-                      context.profile_instance, callback, mode, phase, context.device.c_str(), variant,
-                      action, compile_calls, import_calls, export_calls, devices.empty() ? "NA" : devices.c_str(),
-                      binding);
+        GGML_LOG_INFO(
+            "ggml-openvino: profile instance=%zu callback=%zu mode=%s phase=%s device=%s variant=%s "
+            "event=%s compile_calls=%zu import_calls=%zu export_calls=%zu execution=%s binding_us=%s\n",
+            context.profile_instance, callback, mode, phase, context.device.c_str(), variant, action, compile_calls,
+            import_calls, export_calls, devices.empty() ? "NA" : devices.c_str(), binding);
     }
 };
 
@@ -2080,8 +2090,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
     const int64_t graph_param_compute_start_time = ggml_time_us();
     std::tie(m_params, c_params) = GgmlOvDecoder::compute_llm_params(cgraph, is_static, dynamic_vision);
     const int64_t graph_param_compute_time = ggml_time_us() - graph_param_compute_start_time;
-    graph_profile profile(*r_ctx, "dynamic", m_params.is_cacheless_attn || c_params.input_len > 1 ? "prefill" :
-                                             c_params.input_len == 1 ? "decode" : "NA");
+    graph_profile profile(*r_ctx, "dynamic",
+                          m_params.is_cacheless_attn || c_params.input_len > 1 ? "prefill" :
+                          c_params.input_len == 1                              ? "decode" :
+                                                                                 "NA");
 
     const bool cache_enabled = !model_is_splitted && !cache_disabled;
     const bool stateful_recurrent = r_ctx->stateful && m_params.state_size >= 0;
@@ -3540,15 +3552,14 @@ static void static_load_variants(const static_graph_args & a,
         const int64_t t0 = ggml_time_us();
         ov_static_variant v;
         int64_t t_compile = 0;
-        const bool imported = build_static_model(
-            static_build_args_of(a, e, p.import), p.conv.decoder, profile, p.key, std::move(p.conv.model),
-            static_variant_config(a, e, *p.conv.decoder, p.key.prefill), fp, v.model, v.input_names,
-            v.output_names, p.conv.t_conv, t_compile);
+        const bool imported =
+            build_static_model(static_build_args_of(a, e, p.import), p.conv.decoder, profile, p.key,
+                               std::move(p.conv.model), static_variant_config(a, e, *p.conv.decoder, p.key.prefill), fp,
+                               v.model, v.input_names, v.output_names, p.conv.t_conv, t_compile);
         v.device_routed =
             !p.key.prefill && ggml_openvino_npu_moe_device_routed_enabled() && p.conv.decoder->has_moe_block();
-        const bool log_import = profile.enabled ? imported : p.import;
         GGML_LOG_INFO("ggml-openvino: %s model of KV window %d %s in %.1f ms\n", tag, p.key.attention_size,
-                  log_import ? "imported" : "compiled", (ggml_time_us() - t0) / 1000.0);
+                      imported ? "imported" : "compiled", (ggml_time_us() - t0) / 1000.0);
         p.conv = {};
         if (keep(p.key)) {
             e.variants.emplace(p.key, std::move(v));
@@ -4135,7 +4146,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         GGML_LOG_INFO("\nGGML OpenVINO Backend: \n");
         GGML_LOG_INFO("  - Graph decoder time: %.3f ms \n", (decoder_end_time - start_time) / 1000.0);
         if (!cache_hit) {
-            GGML_LOG_INFO("  - Graph variant preparation time: %.3f ms\n", (conversion_end_time - decoder_end_time) / 1000.0);
+            GGML_LOG_INFO("  - Graph variant preparation time: %.3f ms\n",
+                          (conversion_end_time - decoder_end_time) / 1000.0);
             GGML_LOG_INFO("  - Graph compile time: NA\n");
         }
         GGML_LOG_INFO("  - Graph inference time: %.3f ms \n", (infer_end_time - compile_end_time) / 1000.0);
