@@ -898,7 +898,7 @@ unset GGML_OPENVINO_SELF_CONTAINED_MMAP GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY
 GGML_OPENVINO_SELF_CONTAINED_MMAP=1 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
 ```
 
-- An update that changes neither the backend nor OpenVINO keeps the cache. If you are not sure, start the model first. When the cache is not valid any more, a message names the new subfolder: then delete everything else in the directory.
+- An update that changes neither the backend nor OpenVINO keeps the cache. If you are not sure, start the model first. When the cache is not valid any more, a message names the new subfolder: then delete the other cache files in the directory.
 - Developers: each build with changed backend sources creates a new subfolder. Delete the directory from time to time.
 
 ## Lower memory use

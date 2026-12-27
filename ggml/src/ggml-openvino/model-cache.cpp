@@ -20,6 +20,7 @@
 #include <ggml-openvino-source-hash.inc>  // <>: not a file that an in-source build left in this directory
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <openvino/core/model.hpp>
 #include <openvino/core/version.hpp>
 #include <openvino/op/constant.hpp>
@@ -402,8 +403,12 @@ std::string ggml_openvino_model_cache_dir() {
     // cache (manifest/blob writes fail with no directory to write into).
     std::error_code ec;
     if (!make_dirs(path, ec)) {
-        GGML_LOG_WARN("ggml-openvino: could not create model cache dir '%s' (%s); caching disabled\n", path.c_str(),
-                      ec.message().c_str());
+        // The NPU path calls this function for each graph.
+        static std::once_flag logged;
+        std::call_once(logged, [&] {
+            GGML_LOG_ERROR("ggml-openvino: could not create model cache dir '%s' (%s); caching disabled\n",
+                           path.c_str(), ec.message().c_str());
+        });
         return std::string();
     }
     return path;
@@ -417,7 +422,7 @@ void ggml_openvino_model_cache_log_miss(const std::string & dir) {
         GGML_LOG_ERROR(
             "ggml-openvino: note: the OpenVINO backend or OpenVINO changed, so the first start of each model compiles "
             "it again. The cached models of other versions in %s (%.0f MB) are not used. To free the disk space, "
-            "delete everything there except %s.\n",
+            "delete them, but keep %s.\n",
             path.parent_path().u8string().c_str(), unused / 1e6, path.filename().u8string().c_str());
     }
     GGML_LOG_ERROR(
