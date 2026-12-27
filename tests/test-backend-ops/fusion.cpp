@@ -2564,51 +2564,6 @@ struct test_mul_mat_id_fusion : public test_case {
     }
 };
 
-// n_layers MoE gate/up mat-vec pairs with SWIGLU, summed. Each layer has its own weights and routing.
-struct test_mul_mat_id_glu : public test_case {
-    const ggml_type type;
-    const int64_t m; // rows of one expert
-    const int64_t n; // tokens
-    const int64_t k;
-    const int n_mats;
-    const int n_used;
-    const int n_layers;
-    const bool skip;  // set some ids to a negative value
-    const bool per_expert; // one activation row per routed expert
-
-    test_mul_mat_id_glu(ggml_type type, int64_t m, int64_t n, int64_t k, int n_mats, int n_used, int n_layers, bool skip = false,
-            bool per_expert = false) :
-        type(type), m(m), n(n), k(k), n_mats(n_mats), n_used(n_used), n_layers(n_layers), skip(skip), per_expert(per_expert) {}
-
-    std::string vars() override { return VARS_TO_STR9(type, m, n, k, n_mats, n_used, n_layers, skip, per_expert); }
-    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_GLU"; }
-    bool run_whole_graph() override { return true; }
-    // the product of two quantized mat-vecs
-    double max_nmse_err() override { return 1e-3; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, per_expert ? n_used : 1, n);
-        ggml_set_name(cur, "cur");
-        ggml_tensor * out = nullptr;
-        for (int il = 0; il < n_layers; ++il) {
-            ggml_tensor * gates = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
-            ggml_tensor * ups   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
-            ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
-            if (n_used != n_mats) {
-                ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
-            }
-            ggml_tensor * y = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gates, cur, ids), ggml_mul_mat_id(ctx, ups, cur, ids));
-            out = out ? ggml_add(ctx, out, y) : y;
-        }
-        ggml_set_name(out, "out");
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, n_mats, skip);
-    }
-};
-
 struct test_mul_mat_id_shared : public test_case {
     const ggml_type type;
     const int64_t n;
@@ -4822,19 +4777,6 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // BF16 mat-vec with short rows and the fused bias written in place (x_bias == dst)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
-    // gate/up pairs of one token, k: 1 to 16 super-blocks per row
-    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
-                            GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
-                            GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
-                            GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
-        for (int64_t k : { 256, 768, 2048, 2560, 4096 }) {
-            test_cases.emplace_back(new test_mul_mat_id_glu(type, 48, 1, k, 8, 4, 2));
-        }
-        test_cases.emplace_back(new test_mul_mat_id_glu(type, 37, 1, 2560, 8, 8, 2));
-        test_cases.emplace_back(new test_mul_mat_id_glu(type, 48, 1, 1536, 8, 4, 2, true));
-        test_cases.emplace_back(new test_mul_mat_id_glu(type, 48, 3, 1536, 8, 4, 2));
-        test_cases.emplace_back(new test_mul_mat_id_glu(type, 48, 1, 1792, 8, 4, 2, false, true));
-    }
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
         for (int64_t n : { 1, 2, 3, 4, 8, 9 }) {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));

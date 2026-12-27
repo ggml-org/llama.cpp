@@ -3,7 +3,7 @@
 
 #include "common.hpp"
 
-// Routed-expert mat-vec of one token, with the f32 activation as input:
+// mv: matrix-vector product. Routed-expert mat-vec of one token, with the f32 activation as input:
 //   dst = w * y                    without w_up
 //   dst = swiglu(w * y, w_up * y)  with it
 struct ggml_sycl_moe_mv {
