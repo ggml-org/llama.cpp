@@ -71,7 +71,7 @@ Notes:
 - `GGML_OPENVINO_DEBUG_DYNAMIC_DIMS`: `*` marks the dynamic (token) dimension.
 - `GGML_OPENVINO_LOG_UNSUPPORTED_OPS`: the reason `host weights or KV cache` marks an op of a layer that llama.cpp keeps on the CPU. It is not an error. See [Split graphs](README.md#split-graphs-cpu-layers).
 - `GGML_OPENVINO_LOG_SUPPORTS_OP=2`: the lines of the first calls are missing. These calls come before the log handler prints anything. The summary at exit counts them.
-- The backend rejects some scaled matmuls (`ggml_mul_mat_ext`, `ggml_mul_mat_id_ext`) before the logging code. `GGML_OPENVINO_LOG_SUPPORTS_OP` and `GGML_OPENVINO_LOG_UNSUPPORTED_OPS` do not log or count these rejections.
+- `GGML_OPENVINO_LOG_SUPPORTS_OP` counts calls, including rejections of scaled matmuls (`ggml_mul_mat_ext`, `ggml_mul_mat_id_ext`), not graph splits. Set `GGML_OPENVINO_LOG_UNSUPPORTED_OPS=1` to log the rejection reasons.
 
 ### In-process graph cache
 

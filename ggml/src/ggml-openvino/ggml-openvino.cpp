@@ -3581,8 +3581,7 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
 }
 
 // Report what supports_op() accepts and rejects, so a graph that silently falls back to another
-// backend can be diagnosed. Every op rejected here becomes a graph split; if nothing is rejected,
-// the whole graph runs on OpenVINO.
+// backend can be diagnosed. The scheduler decides how to split the graph.
 //
 // Gated by GGML_OPENVINO_LOG_SUPPORTS_OP:
 //   1  one summary at exit listing every distinct op kind and verdict -- start here
@@ -3624,12 +3623,9 @@ struct supports_op_tally {
                                   key.substr(0, key.size() - 3).c_str(), count);
                 }
                 if (n_reject_kinds == 0) {
-                    GGML_LOG_WARN("ov-supports-op: %zu op kind(s) accepted, 0 rejected"
-                                  " -- every op was supported, so no split originated here\n",
-                                  n_accept_kinds);
+                    GGML_LOG_WARN("ov-supports-op: %zu op kind(s) accepted, 0 rejected\n", n_accept_kinds);
                 } else {
-                    GGML_LOG_WARN("ov-supports-op: %zu op kind(s) accepted, %zu REJECTED"
-                                  " -- each rejected kind forces a graph split\n",
+                    GGML_LOG_WARN("ov-supports-op: %zu op kind(s) accepted, %zu REJECTED\n",
                                   n_accept_kinds, n_reject_kinds);
                 }
             });
@@ -3717,32 +3713,12 @@ static bool uses_host_persistent_data(const ggml_tensor * op) {
     return false;
 }
 
-static bool ggml_backend_openvino_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    // A matmul with scale tensors (ggml_mul_mat_ext / ggml_mul_mat_id_ext, #28898) is supported as long as:
-    //   - it is a MUL_MAT_ID,
-    //   - only the weight scale (ggml_get_src_scale(op, 0)) is set, not the activation scale,
-    //   - the weight scale is contiguous (a strided or permuted scale gives wrong results), and
-    //   - the expert weights are not MXFP4.
-    // translate_mul_mat_id then multiplies the weight scale into the result, e.g. the per-expert
-    // ffn_down_exps.scale of gemma-4 26B-A4B. Any other scaled matmul is rejected and runs on another
-    // backend: translate_mulmat and the MXFP4 path of translate_mul_mat_id do not apply scales.
-    if (ggml_get_src_scale(op, 1) ||
-        (ggml_get_src_scale(op, 0) && (op->op != GGML_OP_MUL_MAT_ID || op->src[0]->type == GGML_TYPE_MXFP4 ||
-                                       !ggml_is_contiguous(ggml_get_src_scale(op, 0))))) {
-        return false;
-    }
-
-    auto res = ggml_backend_openvino_device_supports_op_impl(dev, op);
-    // The static path (NPU) needs the whole graph, so it also runs the ops that read weights in host memory.
-    if (res.is_supported && !ggml_openvino_is_static() && uses_host_persistent_data(op)) {
-        res = {false, "host weights or KV cache"};
-    }
-    const bool supported = res.is_supported;
+static bool report_op_support(const ggml_tensor * op, bool supported, const char * reason) {
     if (!supported) {
         static const bool log_unsupported = ggml_openvino_getenv_int("GGML_OPENVINO_LOG_UNSUPPORTED_OPS") != 0;
         if (log_unsupported) {
             GGML_LOG_WARN("OpenVINO op unsupported: op '%s' (%s), type %s: %s\n",
-                          op->name, ggml_op_name(op->op), ggml_type_name(op->type), res.reason.c_str());
+                          op->name, ggml_op_name(op->op), ggml_type_name(op->type), reason);
         }
     }
 
@@ -3779,6 +3755,38 @@ static bool ggml_backend_openvino_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     return supported;
+}
+
+static bool ggml_backend_openvino_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    // A matmul with scale tensors (ggml_mul_mat_ext / ggml_mul_mat_id_ext, #28898) is supported as long as:
+    //   - it is a MUL_MAT_ID,
+    //   - only the weight scale (ggml_get_src_scale(op, 0)) is set, not the activation scale,
+    //   - the weight scale is contiguous (a strided or permuted scale gives wrong results), and
+    //   - the expert weights are not MXFP4.
+    // translate_mul_mat_id then multiplies the weight scale into the result, e.g. the per-expert
+    // ffn_down_exps.scale of gemma-4 26B-A4B. Any other scaled matmul is rejected and runs on another
+    // backend: translate_mulmat and the MXFP4 path of translate_mul_mat_id do not apply scales.
+    if (ggml_get_src_scale(op, 1)) {
+        return report_op_support(op, false, "activation scales are not supported");
+    }
+    if (const auto * weight_scale = ggml_get_src_scale(op, 0)) {
+        if (op->op != GGML_OP_MUL_MAT_ID) {
+            return report_op_support(op, false, "weight scales require MUL_MAT_ID");
+        }
+        if (op->src[0]->type == GGML_TYPE_MXFP4) {
+            return report_op_support(op, false, "MUL_MAT_ID with MXFP4 weights does not support a weight scale");
+        }
+        if (!ggml_is_contiguous(weight_scale)) {
+            return report_op_support(op, false, "MUL_MAT_ID requires a contiguous weight scale");
+        }
+    }
+
+    auto res = ggml_backend_openvino_device_supports_op_impl(dev, op);
+    // The static path (NPU) needs the whole graph, so it also runs the ops that read weights in host memory.
+    if (res.is_supported && !ggml_openvino_is_static() && uses_host_persistent_data(op)) {
+        res = {false, "host weights or KV cache"};
+    }
+    return report_op_support(op, res.is_supported, res.reason.c_str());
 }
 
 static bool ggml_backend_openvino_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
