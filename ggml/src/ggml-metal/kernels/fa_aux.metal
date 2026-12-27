@@ -180,11 +180,39 @@ kernel void kernel_flash_attn_ext_pad(
 
         if (pad) {
             // here it is not important the exact value that will be used as we rely on masking out the scores in the attention
-            for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
-                k_dst[i] = 0;
+            if ((((uintptr_t) k_dst | nb_k) & 15) == 0) {
+                device uint4 * kd = (device uint4 *) k_dst;
+                const uint64_t n = nb_k / 16;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    kd[i] = uint4(0);
+                }
+            } else if ((((uintptr_t) k_dst | nb_k) & 3) == 0) {
+                device uint * kd = (device uint *) k_dst;
+                const uint64_t n = nb_k / 4;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    kd[i] = 0;
+                }
+            } else {
+                for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
+                    k_dst[i] = 0;
+                }
             }
-            for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
-                v_dst[i] = 0;
+            if ((((uintptr_t) v_dst | nb_v) & 15) == 0) {
+                device uint4 * vd = (device uint4 *) v_dst;
+                const uint64_t n = nb_v / 16;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    vd[i] = uint4(0);
+                }
+            } else if ((((uintptr_t) v_dst | nb_v) & 3) == 0) {
+                device uint * vd = (device uint *) v_dst;
+                const uint64_t n = nb_v / 4;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    vd[i] = 0;
+                }
+            } else {
+                for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
+                    v_dst[i] = 0;
+                }
             }
         } else {
             device const char * k_src = FC_flash_attn_ext_pad_has_rows
@@ -194,11 +222,43 @@ kernel void kernel_flash_attn_ext_pad(
                 ? v + (int64_t) row*args.nb21 + args.nb22*i2
                 : v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
 
-            for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
-                k_dst[i] = k_src[i];
+            if ((((uintptr_t) k_dst | (uintptr_t) k_src | nb_k) & 15) == 0) {
+                device       uint4 * kd = (device       uint4 *) k_dst;
+                device const uint4 * ks = (device const uint4 *) k_src;
+                const uint64_t n = nb_k / 16;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    kd[i] = ks[i];
+                }
+            } else if ((((uintptr_t) k_dst | (uintptr_t) k_src | nb_k) & 3) == 0) {
+                device       uint * kd = (device       uint *) k_dst;
+                device const uint * ks = (device const uint *) k_src;
+                const uint64_t n = nb_k / 4;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    kd[i] = ks[i];
+                }
+            } else {
+                for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
+                    k_dst[i] = k_src[i];
+                }
             }
-            for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
-                v_dst[i] = v_src[i];
+            if ((((uintptr_t) v_dst | (uintptr_t) v_src | nb_v) & 15) == 0) {
+                device       uint4 * vd = (device       uint4 *) v_dst;
+                device const uint4 * vs = (device const uint4 *) v_src;
+                const uint64_t n = nb_v / 16;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    vd[i] = vs[i];
+                }
+            } else if ((((uintptr_t) v_dst | (uintptr_t) v_src | nb_v) & 3) == 0) {
+                device       uint * vd = (device       uint *) v_dst;
+                device const uint * vs = (device const uint *) v_src;
+                const uint64_t n = nb_v / 4;
+                for (uint64_t i = tiitg; i < n; i += ntg.x) {
+                    vd[i] = vs[i];
+                }
+            } else {
+                for (uint64_t i = tiitg; i < nb_v; i += ntg.x) {
+                    v_dst[i] = v_src[i];
+                }
             }
         }
     }
