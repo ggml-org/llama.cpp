@@ -1686,6 +1686,10 @@ static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_t
     }
     params.block_cols = params.row_split * 16;
     params.workgroup_size = params.row_split * params.subgroup_size;
+    // bf16 output tiles are f32, with more than 256 dims a subgroup has registers for only one row tile
+    if (k_type == GGML_TYPE_BF16 && v_tiles > params.row_split) {
+        params.workgroup_size *= 2;
+    }
     params.d_split = (ROUNDUP_POW2(hsk, 16u) % 32 == 0 ? 2 : 1) | (1 << 4);
     params.shmem_staging = 0;
     // only the iq4_nl build has the shared table
@@ -2981,7 +2985,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     shader_size = flash_attn_f32_f16_f8_cm1_len;
                     name = aligned ? "flash_attn_f32_f16_f8_aligned_cm1" : "flash_attn_f32_f16_f8_cm1";
                 }
-            } else if (fa.first.flags & FA_FLAG_XE2_TILES) {
+            } else if ((fa.first.flags & FA_FLAG_XE2_TILES) && !bf16_kv) {
                 const bool iq4_nl = fa.first.k_type == GGML_TYPE_IQ4_NL || fa.first.v_type == GGML_TYPE_IQ4_NL;
                 shader_data = iq4_nl ? flash_attn_f32_f16_xe2_cm1_iq4_nl_data : flash_attn_f32_f16_xe2_cm1_data;
                 shader_size = iq4_nl ? flash_attn_f32_f16_xe2_cm1_iq4_nl_len : flash_attn_f32_f16_xe2_cm1_len;
@@ -2989,7 +2993,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             } else if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16)
                 if (!device->coopmat_bf16_support) continue;
-                if (flip) {
+                if (fa.first.flags & FA_FLAG_XE2_TILES) {
+                    shader_data = flash_attn_f32_f16_bf16_xe2_cm1_data;
+                    shader_size = flash_attn_f32_f16_bf16_xe2_cm1_len;
+                    name = "flash_attn_f32_bf16_aligned_xe2_cm1";
+                } else if (flip) {
                     shader_data = flash_attn_f32_f16_bf16_flip_cm1_data;
                     shader_size = flash_attn_f32_f16_bf16_flip_cm1_len;
                     name = aligned ? "flash_attn_f32_bf16_aligned_flip_cm1" : "flash_attn_f32_bf16_flip_cm1";

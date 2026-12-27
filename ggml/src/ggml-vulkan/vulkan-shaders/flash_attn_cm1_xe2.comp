@@ -16,13 +16,20 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : enable
 
+#if defined(BFLOAT16)
+#extension GL_EXT_bfloat16 : enable
+#endif
+
 #include "types.glsl"
 #include "flash_attn_base.glsl"
+#if !defined(BFLOAT16)
 #include "flash_attn_dequant.glsl"
+#endif
 
 // Assumes the Mesa Intel coopmat register layout at subgroup size 32:
 //   f16 A:   elements 2i, 2i + 1 = columns 2 * (lane % 8), + 1 of row lane / 8 + 4i
 //   f16 B:   elements 2i, 2i + 1 = rows 2 * (lane / 16 + 2i), + 1 of column lane % 16
+//   bf16 A and B: same as f16
 //   f16 acc: same as f16 A
 //   f32 acc: element i           = column lane % 16 of row lane / 16 + 2i
 // Reduction dims and O columns are permuted so that one load feeds several tiles.
@@ -50,18 +57,30 @@ const uint32_t PG = D_split >> 4;
 
 // tile rows are GQA_TOK tokens x gqa_ratio heads instead of tokens of one head
 const bool GROUPED = (Flags & 16384) != 0;
-// f32 and quantized K/V, f16 and bf16 are read as pairs of values
-const bool PACKED_K = FaTypeK != GGML_TYPE_F16 && FaTypeK != GGML_TYPE_BF16;
-const bool PACKED_V = FaTypeV != GGML_TYPE_F16 && FaTypeV != GGML_TYPE_BF16;
+// f32 and quantized K/V, f16 is read as pairs of values
+const bool PACKED_K = FaTypeK != GGML_TYPE_F16;
+const bool PACKED_V = FaTypeV != GGML_TYPE_F16;
 
 shared uvec4 qsh[Br * DQ * 2];
 shared uint psh[Br * Bc / 2];
 // The row max exchange uses the first Br / 8 rows of psh, the row factors a part of the subgroup's own P tiles.
 
-#define MatA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define MatB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatA coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MatC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#define MatO coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MatO coopmat<O_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#if defined(BFLOAT16)
+#define PAIR_FROM_BITS(x) uintBitsToBFloat16EXT(u16vec2((x) & 0xFFFFu, (x) >> 16))
+#define PAIR_TO_BITS(x) packUint2x16(bfloat16BitsToUintEXT(FLOAT_TYPEV2(x)))
+#define LOAD_K(row, pair, idx) data_ku[idx]
+#define LOAD_V(row, pair, idx) data_vu[idx]
+#else
+#define PAIR_FROM_BITS(x) unpackFloat2x16(x)
+#define PAIR_TO_BITS(x) packFloat2x16(FLOAT_TYPEV2(x))
+#define LOAD_K(row, pair, idx) (PACKED_K ? decode_k(row, pair) : data_ku[idx])
+#define LOAD_V(row, pair, idx) (PACKED_V ? decode_v(row, pair) : data_vu[idx])
+#endif
 
 #define lane gl_SubgroupInvocationID
 #define lr (lane % 16)
@@ -92,7 +111,7 @@ uvec4 load_q(const uint32_t r, const uint32_t t, const uint32_t odd) {
         [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
             const uint32_t dw = (t / KG) * 8 * KG + (odd + 2 * k) * KG + t % KG;
             if (HSK == HSK_pad || dw < HSK / 2) {
-                u[k] = packFloat2x16(f16vec2(data_qv2[qr + dw] * p.scale));
+                u[k] = PAIR_TO_BITS(data_qv2[qr + dw] * p.scale);
             }
         }
     }
@@ -113,7 +132,7 @@ void q_tail_store() {
             const uint32_t qr = q_row(r);
             [[unroll]] for (uint32_t k = 0; k < 2; ++k) {
                 const uint32_t dw = (t / KG) * 8 * KG + (((e / 2) & 1) + 4 * (e & 1) + 2 * k) * KG + t % KG;
-                u[k] = packFloat2x16(f16vec2(data_qv2[qr + dw] * p.scale));
+                u[k] = PAIR_TO_BITS(data_qv2[qr + dw] * p.scale);
             }
         }
         psh[e * 2] = u.x;
@@ -126,11 +145,7 @@ uvec4 q_tail(const uint32_t row, const uint32_t t) {
     return uvec4(psh[b], psh[b + 1], psh[b + 2], psh[b + 3]);
 }
 
-// 2 values of a cache row as f16
-uint pair_f16(const uint raw, const uint32_t type) {
-    return type == GGML_TYPE_BF16 ? packHalf2x16(vec2(uintBitsToFloat(raw << 16), uintBitsToFloat(raw & 0xFFFF0000u))) : raw;
-}
-
+#if !defined(BFLOAT16)
 uint decode_k(const uint32_t row, const uint32_t pair) {
     const uint32_t e = 2 * pair;
     const f16vec4 v = dequantize4(row * k_stride + e / BLOCK_SIZE_K, (e % BLOCK_SIZE_K) & ~3, k_offset, BINDING_IDX_K);
@@ -142,6 +157,7 @@ uint decode_v(const uint32_t row, const uint32_t pair) {
     const f16vec4 v = dequantize4(row * v_stride + e / BLOCK_SIZE_V, (e % BLOCK_SIZE_V) & ~3, v_offset, BINDING_IDX_V);
     return packFloat2x16((pair & 1) != 0 ? v.zw : v.xy);
 }
+#endif
 
 // a key tile that passes the end of KV moves back to end at KV, its first keys are then duplicates
 uint32_t key_shift(const uint32_t j, const uint32_t t) {
@@ -162,8 +178,7 @@ void load_k_rows(inout uint r[16], const uint32_t rows[4], const uint32_t dg) {
     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
         [[unroll]] for (uint32_t c = 0; c < KG; ++c) {
             if ((dg + 1) * 16 * KG <= HSK || dg * 8 * KG + (lane % 8) * KG + c < HSK / 2) {
-                r[c * 4 + k] = PACKED_K ? decode_k(rows[k], dg * 8 * KG + (lane % 8) * KG + c)
-                                        : pair_f16(data_ku[k_offset / 2 + (lane % 8) * KG + rows[k] * ks + (dg * 8 * KG + c)], FaTypeK);
+                r[c * 4 + k] = LOAD_K(rows[k], dg * 8 * KG + (lane % 8) * KG + c, k_offset / 2 + (lane % 8) * KG + rows[k] * ks + (dg * 8 * KG + c));
             } else {
                 r[c * 4 + k] = 0;
             }
@@ -178,7 +193,7 @@ void load_v_rows(inout uint r[16], const uint32_t j, const uint32_t c) {
         const uint32_t vbase = (v_offset + kt * O_D * 16) / 2 + (lr / 2) * O_D + row * vs;
         [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
             if (HSV == HSV_pad || (kt * 8 + lr / 2) * O_D + d < HSV / 2) {
-                r[d * 4 + k] = PACKED_V ? decode_v(row, (kt * 8 + lr / 2) * O_D + d) : pair_f16(data_vu[vbase + d], FaTypeV);
+                r[d * 4 + k] = LOAD_V(row, (kt * 8 + lr / 2) * O_D + d, vbase + d);
             } else {
                 r[d * 4 + k] = 0;
             }
@@ -193,8 +208,7 @@ void load_k(inout uint r[16], const uint32_t j, const uint32_t dg) {
     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
         [[unroll]] for (uint32_t c = 0; c < KG; ++c) {
             if ((dg + 1) * 16 * KG <= HSK || dg * 8 * KG + (lane % 8) * KG + c < HSK / 2) {
-                r[c * 4 + k] = PACKED_K ? decode_k(krow + 2 * k, dg * 8 * KG + (lane % 8) * KG + c)
-                                        : pair_f16(data_ku[kbase + (kj + 2 * k * ks + dg * 8 * KG) + c], FaTypeK);
+                r[c * 4 + k] = LOAD_K(krow + 2 * k, dg * 8 * KG + (lane % 8) * KG + c, kbase + (kj + 2 * k * ks + dg * 8 * KG) + c);
             } else {
                 r[c * 4 + k] = 0;
             }
@@ -210,8 +224,7 @@ void load_v(inout uint r[16], const uint32_t j, const uint32_t c) {
     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
         [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
             if (HSV == HSV_pad || (kt * 8 + lr / 2) * O_D + d < HSV / 2) {
-                r[d * 4 + k] = PACKED_V ? decode_v(vrow + k * 4 * PG, (kt * 8 + lr / 2) * O_D + d)
-                                        : pair_f16(data_vu[vbase + (vj + k * 4 * PG * vs + d)], FaTypeV);
+                r[d * 4 + k] = LOAD_V(vrow + k * 4 * PG, (kt * 8 + lr / 2) * O_D + d, vbase + (vj + k * 4 * PG * vs + d));
             } else {
                 r[d * 4 + k] = 0;
             }
@@ -284,6 +297,22 @@ void sg_barrier() {
     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
 }
 
+#if defined(BFLOAT16)
+// row values from the S layout (one row per lane) to the O layout (8 rows per lane)
+void o_rows_store(const float v) {
+    if (R > 1 || h == 0) {
+        psh[(srow + 8 + 2 * (R - 1) * h + (lr & 1)) * (Bc / 2) + kt * 8 + lr / 2] = floatBitsToUint(v);
+    }
+    sg_barrier();
+}
+
+float[8] o_rows(const uint32_t s) {
+    const uint32_t b = (srow + 8 + 2 * s + h) * (Bc / 2) + kt * 8;
+    const vec4 lo = uintBitsToFloat(uvec4(psh[b], psh[b + 1], psh[b + 2], psh[b + 3]));
+    const vec4 hi = uintBitsToFloat(uvec4(psh[b + 4], psh[b + 5], psh[b + 6], psh[b + 7]));
+    return float[8](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+}
+#else
 // row values from the S layout (one row per lane) to the O layout (4 rows per lane)
 void o_rows_store(const float v) {
     if (R > 1 || h == 0) {
@@ -296,6 +325,7 @@ vec4 o_rows(const uint32_t s) {
     const uint32_t b = (srow + 8 + 2 * s + lane / 16) * (Bc / 2) + kt * 8 + ((lane / 8) & 1) * 4;
     return uintBitsToFloat(uvec4(psh[b], psh[b + 1], psh[b + 2], psh[b + 3]));
 }
+#endif
 
 // few query rows have no mask opt bits, check their mask here
 bool block_masked(const uint32_t j, const uint32_t m_offset) {
@@ -434,7 +464,7 @@ void main() {
                 const uint32_t t = dg * KG + c;
                 MatA A;
                 [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                    const f16vec2 v = unpackFloat2x16(kr[c * 4 + k]);
+                    const FLOAT_TYPEV2 v = PAIR_FROM_BITS(kr[c * 4 + k]);
                     A[2 * k] = v.x;
                     A[2 * k + 1] = v.y;
                 }
@@ -443,7 +473,7 @@ void main() {
                     const uvec4 q = t < DQ ? qsh[(t * Br + row) * 2 + h] : q_tail(row, t);
                     MatB B;
                     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                        const f16vec2 v = unpackFloat2x16(q[k]);
+                        const FLOAT_TYPEV2 v = PAIR_FROM_BITS(q[k]);
                         B[2 * k] = v.x;
                         B[2 * k + 1] = v.y;
                     }
@@ -518,10 +548,18 @@ void main() {
         Lf *= alpha;
         o_rows_store(alpha);
         [[unroll]] for (uint32_t r = 0; r < R; ++r) {
+#if defined(BFLOAT16)
+            const float a[8] = o_rows(r);
+#else
             const f16vec4 a = f16vec4(o_rows(r));
+#endif
             [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
                 [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
+#if defined(BFLOAT16)
+                    O[r * O_D + d][k] *= a[k];
+#else
                     O[r * O_D + d][k] *= a[k / 2];
+#endif
                 }
             }
         }
@@ -534,9 +572,12 @@ void main() {
             psum[s] = 0;
             const uint32_t pbase = (srow + s * 16 + lr) * (Bc / 2) + kt * 8 + h * 4;
             [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                const vec2 pv = exp(vec2(S[s][2 * k], S[s][2 * k + 1]) - Ms);
+                vec2 pv = exp(vec2(S[s][2 * k], S[s][2 * k + 1]) - Ms);
+#if defined(BFLOAT16)
+                pv = vec2(FLOAT_TYPEV2(pv));
+#endif
                 psum[s] += pv.x + pv.y;
-                psh[pbase + k] = packFloat2x16(f16vec2(pv));
+                psh[pbase + k] = PAIR_TO_BITS(pv);
             }
         }
         Lf += sg_reduce(psum, true);
@@ -563,10 +604,11 @@ void main() {
                 [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
                     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                         const uint raw = vr[d * 4 + k];
-                        const f16vec2 a = unpackFloat2x16(raw);
-                        const f16vec2 b = unpackFloat2x16(subgroupQuadSwapHorizontal(raw));
+                        const FLOAT_TYPEV2 a = PAIR_FROM_BITS(raw);
+                        const uint swapped = subgroupQuadSwapHorizontal(raw);
+                        const FLOAT_TYPEV2 b = PAIR_FROM_BITS(swapped);
                         const bool odd = (lane & 1) != 0;
-                        const f16vec2 v = f16vec2(odd ? b.y : a.x, odd ? a.y : b.x);
+                        const FLOAT_TYPEV2 v = FLOAT_TYPEV2(odd ? b.y : a.x, odd ? a.y : b.x);
                         B[d][2 * k] = v.x;
                         B[d][2 * k + 1] = v.y;
                     }
@@ -574,7 +616,7 @@ void main() {
                 [[unroll]] for (uint32_t r = 0; r < R; ++r) {
                     MatA A;
                     [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                        const f16vec2 v = unpackFloat2x16(pr[(r * PG + c) * 4 + k]);
+                        const FLOAT_TYPEV2 v = PAIR_FROM_BITS(pr[(r * PG + c) * 4 + k]);
                         A[2 * k] = v.x;
                         A[2 * k + 1] = v.y;
                     }
@@ -618,9 +660,24 @@ void main() {
         }
         scale = Lf == 0.0 ? 0.0 : ms / Lf;
     }
+
     o_rows_store(scale);
 
     const uint32_t o_row_stride = HSV * p.ne1 * p.k_num;
+#if defined(BFLOAT16)
+    [[unroll]] for (uint32_t r = 0; r < R; ++r) {
+        const float a[8] = o_rows(r);
+        [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
+            const uint32_t row = row0 + srow + r * 16 + h + 2 * k;
+            [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
+                const uint32_t col = od + (lr / 2) * 2 * O_D + 2 * d + (lane & 1);
+                if (row_ok(row) && (HSV == HSV_pad || col < HSV)) {
+                    data_o[o_offset + tok_of(row) * o_row_stride + head_of(row) * HSV + col] = D_TYPE(O[r * O_D + d][k] * a[k]);
+                }
+            }
+        }
+    }
+#else
     [[unroll]] for (uint32_t r = 0; r < R; ++r) {
         const vec4 a = o_rows(r);
         [[unroll]] for (uint32_t d = 0; d < O_D; ++d) {
@@ -635,4 +692,5 @@ void main() {
             }
         }
     }
+#endif
 }

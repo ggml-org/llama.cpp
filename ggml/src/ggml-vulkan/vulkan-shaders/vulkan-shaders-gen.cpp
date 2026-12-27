@@ -489,6 +489,10 @@ void process_shaders() {
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
         true, true, false, false);
 
+    string_to_spv("flash_attn_f32_f16_bf16_xe2", "flash_attn_cm1_xe2.comp",
+        merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
+        true, true, false, false);
+
     // fp8 QK and PV
     std::map<std::string, std::string> fa_fp8_dict = {
         {"FLOAT_TYPE",   "float16_t"},
