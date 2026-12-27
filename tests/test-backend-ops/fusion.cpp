@@ -1295,8 +1295,11 @@ struct test_short_conv : public test_case {
             st = ggml_cpy(ctx, tail, cell);
         } else {
             const int64_t kw = std::min(Ts, n_slots);
-            ggml_tensor * order = ggml_arange(ctx, 0.0f, (float) n_slots, 1.0f);
-            order = ggml_cast(ctx, ggml_scale_bias(ctx, order, -1.0f, (float) (n_slots - 1)), GGML_TYPE_I32);
+            // the slot order {n_slots - 1, ..., 0} is shared by all the convs of a graph, so it comes before the conv
+            ggml_tensor * order = ggml_argsort(ctx, ggml_arange(ctx, 0.0f, (float) n_slots, 1.0f), GGML_SORT_ORDER_DESC);
+            if (gf) {
+                ggml_build_forward_expand(gf, order);
+            }
             order = ggml_view_1d(ctx, order, kw, (n_slots - kw)*sizeof(int32_t));
             ggml_tensor * windows = ggml_view_4d(ctx, x, K1, kw, C, S, sizeof(float), x->nb[1], x->nb[2], (Ts - (kw - 1))*sizeof(float));
             ggml_tensor * slots = ggml_view_4d(ctx, state, K1, n_slots, C, S, S*row_size, K1*sizeof(float), row_size, 32*K1*sizeof(float));
