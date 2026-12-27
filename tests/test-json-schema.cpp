@@ -494,6 +494,11 @@ static void test_errors(testing & t) {
         assert_error(t, R"({"type": "string", "minLength": -1})", "#: minLength must be a non-negative integer");
         assert_error(t, R"({"type": "integer", "minimum": "1"})", "#: minimum must be a number");
         assert_error(t, R"({"type": "array", "maxItems": 1.5})", "#: maxItems must be a non-negative integer");
+        assert_error(t, R"({"type": "string", "maxLength": 4294967296})", "#: maxLength exceeds the supported integer range");
+        assert_error(t, R"({"type": "array", "minItems": 4294967296})", "#: minItems exceeds the supported integer range");
+        assert_error(t, R"({"type": "string", "minLength": 5, "maxLength": 2})", "#: minLength must not exceed maxLength");
+        assert_error(t, R"({"type": "array", "minItems": 1, "maxItems": 0})", "#: minItems must not exceed maxItems");
+        assert_error(t, R"({"type": "array", "prefixItems": [{}], "minItems": 2, "maxItems": 1})", "#: minItems must not exceed maxItems");
         assert_error(t, R"({"properties": []})", "#: properties must be an object");
         assert_error(t, R"({"properties": {"a": {"type": "nope"}}})", "#/properties/a: unrecognized type nope");
         assert_error(t, R"({"additionalProperties": null})", "#: additionalProperties must be a boolean or a schema");
