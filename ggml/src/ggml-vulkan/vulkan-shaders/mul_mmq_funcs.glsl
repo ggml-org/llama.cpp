@@ -435,7 +435,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t sum_m = 0;
 
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
-        const uint8_t scale = cache_a[ib_a].scales[iqs / 4];
+        const uint8_t scale = uint8_t(cache_a[ib_a].scales[iqs / 4]);
         const int32_t scale_m = int32_t(scale >> 4) * 0x01010101; // Duplicate 8-bit value across 32-bits.
         const int32_t qs_a = int32_t((cache_a[ib_a].qs[iqs / 4] >> ((iqs % 4) * 2)) & 0x03030303);
 

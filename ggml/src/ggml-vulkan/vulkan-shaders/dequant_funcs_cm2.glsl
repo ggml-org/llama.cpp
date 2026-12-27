@@ -798,7 +798,7 @@ float16_t dequantFuncQ6_K(const in decodeBufQ6_K bl, const in uint blockCoords[2
     uint qh = uint32_t(bl16.block.qh[((idx & 0x80) >> 3) + ((idx & 0x1E) >> 1)]);
     qh = ((qh >> qhshift) & 0x0303) << 4;
 
-    int q = unpack8(ql | qh)[idx & 1];
+    int q = int(unpack8(ql | qh)[idx & 1]);
 
     float16_t ret = dscale * float16_t(q - 32);
 
