@@ -280,7 +280,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // q4_0 / q8_0 decode and small batches, f16 multi-query batches (2..31) and long f16 decode at head size 128 on Xe2: read cache directly via DPAS
+    // q4_0 / q8_0 decode and small batches, and f16 multi-query batches (2..31) on Xe2: read cache directly via DPAS
     if (ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
     }
