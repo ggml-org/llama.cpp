@@ -341,7 +341,7 @@ static value tojson(const func_args & args) {
     return res;
 }
 
-static value & get_attribute(const value & val, const value & attr, value & default_val) {
+static value & get_attribute_part(const value & val, const value & attr, value & default_val) {
     if (!attr->is_undefined()) {
         if (is_val<value_array>(val)) {
             value idx = attr;
@@ -363,6 +363,23 @@ static value & get_attribute(const value & val, const value & attr, value & defa
         }
     }
     return default_val;
+}
+
+// like in jinja2, a string attribute can be a dotted path
+// example: tools | map(attribute="function.name")
+static value get_attribute(value val, const value & attr, value & default_val) {
+    if (!is_val<value_string>(attr)) {
+        return get_attribute_part(val, attr, default_val);
+    }
+    const std::string path = attr->as_string().str();
+    size_t start = 0;
+    size_t end;
+    do {
+        end = path.find('.', start);
+        val = get_attribute_part(val, mk_val<value_string>(path.substr(start, end - start)), default_val);
+        start = end + 1;
+    } while (end != std::string::npos);
+    return val;
 }
 
 template<bool is_reject, bool lookup_attr>
