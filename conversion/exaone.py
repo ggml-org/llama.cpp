@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import math
 
-from pathlib import Path
-from typing import Callable, Iterable, TYPE_CHECKING
+from typing import Any, Callable, Iterable, TYPE_CHECKING
 
 import torch
 
@@ -12,6 +11,32 @@ if TYPE_CHECKING:
 
 from .base import MmprojModel, ModelBase, TextModel, gguf
 from .qwenvl import Qwen2VLVisionModel
+
+
+def _llama3_rope_factors(base: float, dim: int, rope_params: dict[str, Any], default_factor: float) -> Tensor:
+    freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+
+    factor = rope_params.get("factor", default_factor)
+    low_freq_factor = rope_params.get("low_freq_factor", 1.0)
+    high_freq_factor = rope_params.get("high_freq_factor", 4.0)
+    old_context_len = rope_params.get("original_max_position_embeddings", 8192)
+
+    low_freq_wavelen = old_context_len / low_freq_factor
+    high_freq_wavelen = old_context_len / high_freq_factor
+    assert low_freq_wavelen != high_freq_wavelen
+
+    rope_factors = []
+    for freq in freqs:
+        wavelen = 2 * math.pi / freq
+        if wavelen < high_freq_wavelen:
+            rope_factors.append(1)
+        elif wavelen > low_freq_wavelen:
+            rope_factors.append(factor)
+        else:
+            smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
+            rope_factors.append(1 / ((1 - smooth) / factor + smooth))
+
+    return torch.tensor(rope_factors, dtype=torch.float32)
 
 
 @ModelBase.register("ExaoneForCausalLM")
@@ -35,29 +60,7 @@ class ExaoneModel(TextModel):
                 base = self.rope_parameters.get("rope_theta", 10000.0)
                 if (dim := self.hparams.get("head_dim")) is None:
                     dim = self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
-                freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-
-                factor = rope_params.get("factor", 8.0)
-                low_freq_factor = rope_params.get("low_freq_factor", 1.0)
-                high_freq_factor = rope_params.get("high_freq_factor", 4.0)
-                old_context_len = rope_params.get("original_max_position_embeddings", 8192)
-
-                low_freq_wavelen = old_context_len / low_freq_factor
-                high_freq_wavelen = old_context_len / high_freq_factor
-                assert low_freq_wavelen != high_freq_wavelen
-
-                rope_factors = []
-                for freq in freqs:
-                    wavelen = 2 * math.pi / freq
-                    if wavelen < high_freq_wavelen:
-                        rope_factors.append(1)
-                    elif wavelen > low_freq_wavelen:
-                        rope_factors.append(factor)
-                    else:
-                        smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
-                        rope_factors.append(1 / ((1 - smooth) / factor + smooth))
-
-                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), torch.tensor(rope_factors, dtype=torch.float32))
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), _llama3_rope_factors(base, dim, rope_params, 8.0))
 
 
 @ModelBase.register("Exaone4ForCausalLM")
@@ -65,15 +68,13 @@ class ExaoneModel(TextModel):
 class Exaone4Model(TextModel):
     model_arch = gguf.MODEL_ARCH.EXAONE4
 
-    def set_vocab(self):
-        tokens, toktypes, tokpre = self.get_vocab_base()
-        self.gguf_writer.add_tokenizer_model("gpt2")
-        self.gguf_writer.add_tokenizer_pre(tokpre)
-        self.gguf_writer.add_token_list(tokens)
-        self.gguf_writer.add_token_types(toktypes)
-
-        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
-        special_vocab.add_to_gguf(self.gguf_writer)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.n_nextn = int(self.hparams.get("num_nextn_predict_layers", 0) or 0)
+        if self.n_nextn > 0:
+            # the MTP layers are stored after the main layers
+            self.block_count = self.hparams["num_hidden_layers"] + self.n_nextn
+            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -95,34 +96,44 @@ class Exaone4Model(TextModel):
                 if len(sliding_window_pattern) == hparams["num_hidden_layers"]:
                     self.gguf_writer.add_sliding_window_pattern(sliding_window_pattern)
 
+        if self.n_nextn > 0:
+            self.gguf_writer.add_nextn_predict_layers(self.n_nextn)
+
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         if rope_params := self.rope_parameters.get("full_attention", self.rope_parameters):
             if rope_params.get("rope_type", '').lower() == "llama3":
                 base = rope_params.get("rope_theta", 10_000.0)
                 if (dim := self.hparams.get("head_dim")) is None:
                     dim = self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
-                freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), _llama3_rope_factors(base, dim, rope_params, 16.0))
 
-                factor = rope_params.get("factor", 16.0)
-                low_freq_factor = rope_params.get("low_freq_factor", 1.0)
-                high_freq_factor = rope_params.get("high_freq_factor", 4.0)
-                old_context_len = rope_params.get("original_max_position_embeddings", 8192)
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if not name.startswith("mtp."):
+            yield from super().modify_tensors(data_torch, name, bid)
+            return
 
-                low_freq_wavelen = old_context_len / low_freq_factor
-                high_freq_wavelen = old_context_len / high_freq_factor
+        n_layer = self.hparams["num_hidden_layers"]
+        mtp_layers = range(n_layer, n_layer + self.n_nextn)
 
-                rope_factors = []
-                for freq in freqs:
-                    wavelen = 2 * math.pi / freq
-                    if wavelen < high_freq_wavelen:
-                        rope_factors.append(1)
-                    elif wavelen > low_freq_wavelen:
-                        rope_factors.append(factor)
-                    else:
-                        smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
-                        rope_factors.append(1 / ((1 - smooth) / factor + smooth))
+        if name.startswith("mtp.layers."):
+            assert bid is not None
+            # with `mtp_share_layers`, all MTP layers use the weights of the first one
+            for bid_mtp in mtp_layers if self.hparams.get("mtp_share_layers") else mtp_layers[bid:bid + 1]:
+                yield from super().modify_tensors(data_torch, name.replace(f"mtp.layers.{bid}.", f"model.layers.{bid_mtp}."), bid_mtp)
+            return
 
-                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), torch.tensor(rope_factors, dtype=torch.float32))
+        nextn_tensors = {
+            "mtp.fc.weight": gguf.MODEL_TENSOR.NEXTN_EH_PROJ,
+            "mtp.pre_fc_norm_embedding.weight": gguf.MODEL_TENSOR.NEXTN_ENORM,
+            "mtp.pre_fc_norm_hidden.weight": gguf.MODEL_TENSOR.NEXTN_HNORM,
+            "mtp.norm.weight": gguf.MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
+        }
+        if name not in nextn_tensors:
+            raise ValueError(f"Unsupported MTP tensor {name!r}")
+
+        # the projection and the norms are shared by all MTP layers
+        for bid_mtp in mtp_layers:
+            yield from ModelBase.modify_tensors(self, data_torch, self.format_tensor_name(nextn_tensors[name], bid_mtp), bid_mtp)
 
 
 # note: transformers >= 5.1 renamed the class to "ExaoneMoeForCausalLM" (lowercase 'e'),
@@ -131,11 +142,6 @@ class Exaone4Model(TextModel):
 @ModelBase.example("LGAI-EXAONE/K-EXAONE-236B-A23B")
 class ExaoneMoEModel(Exaone4Model):
     model_arch = gguf.MODEL_ARCH.EXAONE_MOE
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.block_count = self.hparams["num_hidden_layers"] + self.hparams.get("num_nextn_predict_layers", 0)
-        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -148,33 +154,12 @@ class ExaoneMoEModel(Exaone4Model):
         self.gguf_writer.add_expert_weights_norm(self.hparams["norm_topk_prob"])
         n_dense_layer = self.hparams.get("first_k_dense_replace", self.hparams.get("first_last_k_dense_replace", 0))
         self.gguf_writer.add_leading_dense_block_count(n_dense_layer)
-        self.gguf_writer.add_nextn_predict_layers(self.hparams.get("num_nextn_predict_layers", 0))
 
         self.gguf_writer.add_rope_scaling_type(gguf.RopeScalingType.NONE)
 
     _experts: list[dict[str, Tensor]] | None = None
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        if name.startswith("mtp."):
-            if name.find("layers.") != -1:
-                # `mtp.layers.0.[module_name]` format
-                name = name.replace(f"mtp.layers.{bid}", f"model.layers.{bid + self.hparams['num_hidden_layers']}")
-            else:
-                # mtp fc/norm weights
-                remapper = {
-                    "mtp.fc": "model.layers.{bid}.eh_proj",
-                    "mtp.pre_fc_norm_embedding": "model.layers.{bid}.enorm",
-                    "mtp.pre_fc_norm_hidden": "model.layers.{bid}.hnorm",
-                    "mtp.norm": "model.layers.{bid}.shared_head.norm",
-                }
-                _n = Path(name)
-                new_name = remapper[_n.stem] + _n.suffix
-
-                # set shared weights for all NextN/MTP layers
-                for bid in range(self.hparams['num_hidden_layers'], self.block_count):
-                    yield from super().modify_tensors(data_torch, new_name.format(bid=bid), bid)
-                return
-
         if name.find("mlp.experts") != -1:
             n_experts = self.find_hparam(["num_local_experts", "num_experts"])
             assert bid is not None
@@ -222,52 +207,6 @@ class Exaone4_5_TextModel(Exaone4Model):
     """Text tower of EXAONE 4.5; Tensors match EXAONE4"""
 
     model_arch = gguf.MODEL_ARCH.EXAONE4
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        n_nextn = int(self.hparams.get("num_nextn_predict_layers", 0) or 0)
-        if n_nextn > 0:
-            self.block_count = self.hparams["num_hidden_layers"] + n_nextn
-            self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
-
-    def set_gguf_parameters(self):
-        super().set_gguf_parameters()
-        n_nextn = int(self.hparams.get("num_nextn_predict_layers", 0) or 0)
-        if n_nextn > 0:
-            self.gguf_writer.add_nextn_predict_layers(n_nextn)
-
-    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        if name.startswith("mtp."):
-            n_nextn = int(self.hparams.get("num_nextn_predict_layers", 0) or 0)
-            if n_nextn <= 0:
-                return
-            nh = self.hparams["num_hidden_layers"]
-            if ".layers." in name:
-                share = self.hparams.get("mtp_share_layers", False)
-                mtp_bid = bid if bid is not None else 0
-                if share:
-                    for k in range(n_nextn):
-                        nn = name.replace(f"mtp.layers.{mtp_bid}", f"model.layers.{nh + k}")
-                        yield from super().modify_tensors(data_torch, nn, nh + k)
-                    return
-                name = name.replace(f"mtp.layers.{mtp_bid}", f"model.layers.{mtp_bid + nh}")
-            else:
-                remapper = {
-                    "mtp.fc": gguf.MODEL_TENSOR.NEXTN_EH_PROJ,
-                    "mtp.pre_fc_norm_embedding": gguf.MODEL_TENSOR.NEXTN_ENORM,
-                    "mtp.pre_fc_norm_hidden": gguf.MODEL_TENSOR.NEXTN_HNORM,
-                    "mtp.norm": gguf.MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
-                }
-                _n = Path(name)
-                key = _n.stem
-                if key not in remapper:
-                    return
-                for bid_mtp in range(nh, self.block_count):
-                    mapped_name = self.format_tensor_name(remapper[key], bid_mtp, suffix=_n.suffix)
-                    yield from ModelBase.modify_tensors(self, data_torch, mapped_name, bid_mtp)
-                return
-
-        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("Exaone4_5_ForConditionalGeneration")
