@@ -243,6 +243,11 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         //  while avoiding to make unnecessary copies of the states)
         auto get_ssm_rows = [&](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
             ggml_tensor * ssm = ggml_reshape_4d(ctx, states, d_state, head_dim, n_head, state_slots);
+            // the recurrent state may be stored in a compacted type (via --cache-type-s);
+            // the ssm_scan kernels read the state as F32, so bridge the type here
+            if (ssm->type != GGML_TYPE_F32) {
+                ssm = ggml_cast(ctx, ssm, GGML_TYPE_F32);
+            }
 
             // TODO: use semistructured matrices to implement state-space duality
             // => {d_inner, n_seq_tokens, n_seqs} and {d_state, d_inner, n_seqs}
