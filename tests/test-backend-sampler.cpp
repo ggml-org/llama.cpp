@@ -2111,8 +2111,14 @@ static void test_top_k_from_logits(const test_params & params) {
         const int32_t k = sp.top_k;
         for (int it = 0; it < 64; ++it) {
             random_logits();
+            if (it % 4 == 3) {
+                // many ties, as from an output layer that computes in f16
+                for (auto & l : logits) {
+                    l = ggml_fp16_to_fp32(ggml_fp32_to_fp16(l));
+                }
+            }
             if (it % 4 == 1) {
-                // a tie at the k-th largest falls back to all logits
+                // a tie at the k-th largest
                 std::iota(order.begin(), order.end(), 0);
                 std::partial_sort(order.begin(), order.begin() + k + 1, order.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
                 logits[order[k]] = logits[order[k - 1]];
@@ -2162,10 +2168,10 @@ static void test_top_k_from_logits(const test_params & params) {
         run("top-p first", sp);
     }
 
-    // a forced token outside the top k of the logits
+    // a forced token outside the top k of the logits, and not one of the first k tokens, which are always kept
     {
         const llama_token tok_start  = 7;
-        const llama_token tok_forced = 9;
+        const llama_token tok_forced = 100;
 
         auto sp = base;
         sp.reasoning_budget_tokens = 0;
