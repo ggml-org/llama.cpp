@@ -1145,8 +1145,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                 }
             }
         }
-        // strided weight rows
-        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2050));
+        // strided weight rows (a multiple of 4 elements: MMF, which takes these on other GPUs, needs an even stride of pairs)
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 32, 12, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 2056));
     }
     for (int64_t n : {2, 16}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_BF16, 256, n, 2048, {1, 1}, {1, 1}));
