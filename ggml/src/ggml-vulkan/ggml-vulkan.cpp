@@ -1672,17 +1672,18 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 }
 
 // d_split packs the number of tiles fed by one K load and by one P load
-static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_tuning_params params, uint32_t head_size) {
+static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_tuning_params params, uint32_t hsk, uint32_t hsv) {
     params.flip = false;
     params.flip_direct = false;
     params.flip_no_prefetch = false;
     params.block_rows = 32;
-    params.block_cols = head_size;
-    params.row_split = head_size / 16;
+    params.block_cols = std::min(hsv, 256u);
+    params.row_split = params.block_cols / 16;
     params.workgroup_size = params.row_split * params.subgroup_size;
     params.d_split = 2 | (1 << 4);
     params.shmem_staging = 0;
-    const uint32_t shmem = params.block_rows * (head_size + params.block_cols) * 2;
+    // the shader keeps at most 512 dims of Q in shared memory
+    const uint32_t shmem = params.block_rows * (std::min(hsk, 512u) + params.block_cols) * 2;
     params.xe2_tiles = shmem <= device->properties.limits.maxComputeSharedMemorySize &&
                        device->properties.limits.maxComputeWorkGroupInvocations >= params.workgroup_size;
     return params;
@@ -11770,11 +11771,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     static const bool force_flip = getenv("GGML_VK_FORCE_FA_FLIP") != nullptr;
+    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
     if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && !(tuning_params.flip && force_flip) && fp8.mode == FA_FP8_NONE &&
         ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && f32acc && aligned &&
-        k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && HSK == HSV && (HSK == 64 || HSK == 128 || HSK == 256) && N >= 64 &&
+        k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && xe2_head_size && N >= 64 &&
         gqa_ratio == 1 && !use_kv_rows && !use_sparse && !bias) {
-        const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK);
+        const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV);
         const uint64_t offsets = (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff | nbq2 | nbq3 |
                                  (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data));
         if (xe2_params.xe2_tiles && KV % xe2_params.block_cols == 0 && offsets % 16 == 0) {
