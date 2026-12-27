@@ -393,6 +393,13 @@ uint tq1_0_trit(uint qbyte, uint t) {
     return ((((qbyte * ((POW3_PACKED >> (7u * (4u - t))) & 0x7Fu)) & 255u) * 3u) >> 8);
 }
 
+// Vector form of tq1_0_trit: the same multiply-truncate identity on 4 bytes at once.
+uvec4 tq1_0_trit4(uvec4 qbytes, uint t) {
+    const uint POW3_PACKED = (1u << 28) | (3u << 21) | (9u << 14) | (27u << 7) | 81u;
+    const uint mult = (POW3_PACKED >> (7u * (4u - t))) & 0x7Fu;
+    return ((((qbytes * mult) & 0xFFu) * 3u) >> 8);
+}
+
 #if defined(DATA_A_TQ1_0)
 #define QUANT_K QUANT_K_TQ1_0
 #define QUANT_R 1
