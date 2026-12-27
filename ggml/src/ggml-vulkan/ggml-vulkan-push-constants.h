@@ -958,6 +958,7 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
     uint32_t nc, ncs, nr, n_t, n_s;
+    uint32_t misalign_offsets;
 };
 
 struct vk_op_conv2d_push_constants {
@@ -1178,6 +1179,17 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
 
     GGML_UNUSED(src1);
     GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_ssm_conv_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    const uint32_t src0_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    const uint32_t src1_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    const uint32_t bias_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    const uint32_t dst_offset  = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+
+    p.misalign_offsets = (src0_offset << 24) | (src1_offset << 16) | (bias_offset << 8) | dst_offset;
+
     GGML_UNUSED(src3);
 }
 

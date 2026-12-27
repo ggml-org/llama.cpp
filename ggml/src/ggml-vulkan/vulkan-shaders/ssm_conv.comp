@@ -21,10 +21,16 @@ layout(push_constant) uniform PushConstants {
     uint nb11;
     uint dst_nb0; uint dst_nb1; uint dst_nb2;
     uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+    uint misalign_offsets;
 #ifdef EPILOGUE
     uint epilogue_offs[EPILOGUE_NUM_SLOTS];
 #endif
 };
+
+uint get_src0_offset() { return misalign_offsets >> 24; }
+uint get_src1_offset() { return (misalign_offsets >> 16) & 0xFF; }
+uint get_bias_offset() { return (misalign_offsets >> 8) & 0xFF; }
+uint get_dst_offset()  { return misalign_offsets & 0xFF; }
 
 // The store hook for generated epilogues (see store_hook.glsl). Without one, the shader stores directly.
 #ifdef EPILOGUE
@@ -41,8 +47,8 @@ void main() {
         return;
     }
 
-    const uint src0_base = i3 * nb02 + i2 + i1 * nb01;
-    const uint src1_base = i1 * nb11;
+    const uint src0_base = get_src0_offset() + i3 * nb02 + i2 + i1 * nb01;
+    const uint src1_base = get_src1_offset() + i1 * nb11;
 
     float sum = 0.0;
 
@@ -58,7 +64,7 @@ void main() {
     }
 
     if (APPLY_BIAS) {
-        sum += bias[i1];
+        sum += bias[get_bias_offset() + i1];
     }
     if (APPLY_SILU) {
         sum = sum / (1.0f + exp(-sum));
@@ -67,7 +73,7 @@ void main() {
 #ifdef EPILOGUE
     store_result((i3 * n_t + i2) * nr + i1, sum);
 #else
-    const uint dst_idx = i3 * dst_nb2 + i2 * dst_nb1 + i1;
+    const uint dst_idx = get_dst_offset() + i3 * dst_nb2 + i2 * dst_nb1 + i1;
     dst[dst_idx] = FLOAT_TO_D(sum);
 #endif
 }

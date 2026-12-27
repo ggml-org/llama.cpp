@@ -1695,6 +1695,7 @@ struct test_ssm_conv_bias_silu : public test_case {
     const std::array<int64_t, 4> ne_b;
     const bool fuse_bias;
     const bool non_cont;
+    const int64_t off; // a, b and bias start off, 2*off and 3*off elements into their tensors
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1704,7 +1705,7 @@ struct test_ssm_conv_bias_silu : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne_a, ne_b, fuse_bias, non_cont);
+        return VARS_TO_STR6(type, ne_a, ne_b, fuse_bias, non_cont, off);
     }
 
     double max_nmse_err() override {
@@ -1713,8 +1714,8 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 
     test_ssm_conv_bias_silu(ggml_type type, std::array<int64_t, 4> ne_a, std::array<int64_t, 4> ne_b,
-            bool fuse_bias, bool non_cont = false)
-        : type(type), ne_a(ne_a), ne_b(ne_b), fuse_bias(fuse_bias), non_cont(non_cont) {}
+            bool fuse_bias, bool non_cont = false, int64_t off = 0)
+        : type(type), ne_a(ne_a), ne_b(ne_b), fuse_bias(fuse_bias), non_cont(non_cont), off(off) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -1726,13 +1727,22 @@ struct test_ssm_conv_bias_silu : public test_case {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         }
         ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        if (off) {
+            ggml_tensor * a_full = ggml_new_tensor_1d(ctx, type, ggml_nelements(a) + off);
+            ggml_tensor * b_full = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(b) + 2 * off);
+            a = ggml_view_3d(ctx, a_full, ne_a[0], ne_a[1], ne_a[2], a->nb[1], a->nb[2], off * a->nb[0]);
+            b = ggml_view_2d(ctx, b_full, ne_b[0], ne_b[1], b->nb[1], 2 * off * b->nb[0]);
+        }
         ggml_set_name(a, "a");
         ggml_set_name(b, "b");
 
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
 
         if (fuse_bias) {
-            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out->ne[0]);
+            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out->ne[0] + 3 * off);
+            if (off) {
+                bias = ggml_view_1d(ctx, bias, out->ne[0], 3 * off * bias->nb[0]);
+            }
             ggml_set_name(bias, "bias");
             out = ggml_add(ctx, out, bias);
         }
@@ -4783,6 +4793,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, true));
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}, false));
+    // inputs that are not aligned to the storage buffer offset alignment
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (bool fuse_bias : {false, true}) {
+            test_cases.emplace_back(new test_ssm_conv_bias_silu(type, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, fuse_bias, false, 1));
+        }
+    }
 
     for (bool use_silu : {false, true}) {
         for (bool has_state_cpy : {false, true}) {

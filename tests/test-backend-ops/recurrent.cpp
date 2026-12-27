@@ -12,16 +12,17 @@ struct test_ssm_conv : public test_case {
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
     const bool non_cont;
+    const int64_t off; // a and b start off and 2*off elements into their tensors
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, ne_b, non_cont);
+        return VARS_TO_STR5(type, ne_a, ne_b, non_cont, off);
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1},
-            bool non_cont = false)
-        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont) {}
+            bool non_cont = false, int64_t off = 0)
+        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont), off(off) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -32,6 +33,12 @@ struct test_ssm_conv : public test_case {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         }
         ggml_tensor * b   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        if (off) {
+            ggml_tensor * a_full = ggml_new_tensor_1d(ctx, type, ggml_nelements(a) + off);
+            ggml_tensor * b_full = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(b) + 2 * off);
+            a = ggml_view_3d(ctx, a_full, ne_a[0], ne_a[1], ne_a[2], a->nb[1], a->nb[2], off * a->nb[0]);
+            b = ggml_view_2d(ctx, b_full, ne_b[0], ne_b[1], b->nb[1], 2 * off * b->nb[0]);
+        }
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
     }
@@ -553,6 +560,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
+    // inputs that are not aligned to the storage buffer offset alignment
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32,  {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, false, 1));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, false, 1));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 3, 1024, 2, 1}, {3, 1024, 1, 1}, false, 1));
 
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
