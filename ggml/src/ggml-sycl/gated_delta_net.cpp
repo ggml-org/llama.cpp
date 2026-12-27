@@ -516,7 +516,8 @@ namespace mx = ggml_sycl_xmx::matrix;
 // Build U, W and P for all chunks in parallel. Only the second kernel needs the incoming state.
 // Keep the solve and the state in F32. Round the operands of the matrix products to F16. The state update adds
 // Kd D in compensated F16 (hi Kd hi D + hi Kd lo D + lo Kd hi D), because its rounding error accumulates in the
-// state over all chunks.
+// state over all chunks. T diag(b) V, with T = (I + A)^-1, reaches the state through D, so it is compensated the same
+// way (hi T hi bV + lo T hi bV + hi T lo bV). W only gets the lo T product.
 
 // Clamp b v, the state and D to the F16 range before they become F16 operands, so an overflow saturates and does
 // not put inf or NaN into the recurrent state. The other operands are bounded by 1 (L2-normed q and k, beta <= 1,
@@ -774,14 +775,18 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
             }
             sycl::group_barrier(it.get_group());
         }
-        // Reuse A for the F16 inverse.
+        // Reuse A for the F16 inverse and its rounding error.
         sycl::half * Th = (sycl::half *) A;
+        sycl::half * Tl = Th + C * C;
         for (int idx = lid; idx < C * C; idx += NI) {
             Th[idx] = (sycl::half) T[idx];
+            Tl[idx] = (sycl::half) (T[idx] - (float) Th[idx]);
         }
         sycl::group_barrier(it.get_group());
         // [b v | b e^G k] as the packed B operand, [NR][C / 2][TN][2]
         sycl::half * Rb = (sycl::half *) X;
+        // The F16 rounding error of b v, packed the same way. It uses the space of Kl, which is written last.
+        sycl::half * Vl = a.Kl + base * S_v;
         for (int r0 = r_lo; r0 < r_hi; r0 += GDN_LD) {
             float bv[GDN_LD], bk[GDN_LD];
 #pragma unroll
@@ -793,9 +798,12 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
             }
 #pragma unroll
             for (int j = 0; j < GDN_LD; ++j) {
-                const int r  = r0 + j;
-                const int n1 = S_v + col;
-                Rb[(col / TN) * C * TN + ((r >> 1) * TN + col % TN) * 2 + (r & 1)] = gdn_f16(BE[r] * bv[j]);
+                const int   r  = r0 + j;
+                const int   n1 = S_v + col;
+                const int   iv = (col / TN) * C * TN + ((r >> 1) * TN + col % TN) * 2 + (r & 1);
+                const float x  = BE[r] * bv[j];
+                Rb[iv] = gdn_f16(x);
+                Vl[iv] = gdn_f16_lo(x);
                 Rb[(n1 / TN) * C * TN + ((r >> 1) * TN + n1 % TN) * 2 + (r & 1)] =
                     (sycl::half) (BE[r] * sycl::exp(G[r]) * bk[j]);
             }
@@ -807,6 +815,10 @@ static void gdn_chunk_wy(const gdn_chunk_args a, const sycl::nd_item<3> & it, fl
             gdn_acc<TN> acc;
             mx::joint_matrix_fill(sg, acc, 0.0f);
             gdn_mad<C, C>(sg, acc, gdn_lp(Th + mt * TM * C), gdn_lp(Rb + nt * C * TN));
+            gdn_mad<C, C>(sg, acc, gdn_lp(Tl + mt * TM * C), gdn_lp(Rb + nt * C * TN));
+            if (nt < S_v / TN) {
+                gdn_mad<C, C>(sg, acc, gdn_lp(Th + mt * TM * C), gdn_gp(Vl + nt * C * TN));
+            }
             float * out = (nt < S_v / TN ? a.U + base * S_v + nt * TN : W + (nt - S_v / TN) * TN) + mt * TM * S_v;
             mx::joint_matrix_store(sg, acc, gdn_gp(out), S_v, mx::layout::row_major);
         }
