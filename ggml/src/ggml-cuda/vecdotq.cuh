@@ -72,6 +72,26 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
     return sumi * d4d8 + m4s8 / (QI8_1 / (vdr * QR4_1));
 }
 
+#define VDR_Q4_F_Q8_1_MMVQ 4
+
+template <int vdr> static __device__ __forceinline__ float vec_dot_q4_f_q8_1_impl(
+    const int * v, const int * u, const float d, const float o, const half2 & ds8) {
+
+    int sumi = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; ++i) {
+        int v0, v1;
+        unpack_q4_f_word((uint32_t) v[i], v0, v1);
+
+        sumi = ggml_cuda_dp4a(v0, u[2*i + 0], sumi);
+        sumi = ggml_cuda_dp4a(v1, u[2*i + 1], sumi);
+    }
+
+    const float2 ds8f = __half22float2(ds8);
+    return d * fmaf(float(sumi), ds8f.x, o * ds8f.y);
+}
+
 #define VDR_Q5_0_Q8_1_MMVQ 2
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
@@ -685,6 +705,27 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
     }
 
     return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
+}
+
+static __device__ __forceinline__ float vec_dot_q4_f_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    static_assert(VDR_Q4_F_Q8_1_MMVQ == 4, "Q4_F MMVQ expects one activation subgroup per call");
+
+    const block_q4_f * bq4_f = (const block_q4_f *) vbq + kbx;
+    const block_q8_1 * bq8 = bq8_1 + (iqs >> 2);
+
+    int v[VDR_Q4_F_Q8_1_MMVQ];
+    int u[2*VDR_Q4_F_Q8_1_MMVQ];
+
+#pragma unroll
+    for (int i = 0; i < VDR_Q4_F_Q8_1_MMVQ; ++i) {
+        v[i]     = get_int_b4(bq4_f->qs, iqs + i);
+        u[2*i+0] = get_int_b4(bq8->qs, 2*i + 0);
+        u[2*i+1] = get_int_b4(bq8->qs, 2*i + 1);
+    }
+
+    return vec_dot_q4_f_q8_1_impl<VDR_Q4_F_Q8_1_MMVQ>(v, u, __half2float(bq4_f->d), __half2float(bq4_f->o), bq8->ds);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(

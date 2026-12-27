@@ -780,6 +780,55 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+void ggml_vec_dot_q4_f_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    const int qk = QK4_F;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q4_f * GGML_RESTRICT x = vx;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const __m128i lowMask = _mm_set1_epi8(0x0F);
+    __m256 acc = _mm256_setzero_ps();
+    float sumf = 0.0f;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        __m256 dot = _mm256_setzero_ps();
+
+        for (int k = 0; k < qk/32; ++k) {
+            const __m128i q4 = _mm_loadu_si128((const __m128i *)(x[ib].qs + 16*k));
+            const __m128i lo = _mm_and_si128(q4, lowMask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(q4, 4), lowMask);
+
+            const __m256i qx = MM256_SET_M128I(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)(y[ib].qs + 32*k));
+
+            dot = _mm256_add_ps(dot, sum_i16_pairs_float(_mm256_maddubs_epi16(qx, qy)));
+        }
+
+        int sumy = 0;
+        for (int j = 0; j < qk/16; ++j) {
+            sumy += y[ib].bsums[j];
+        }
+
+        const float d = GGML_CPU_FP16_TO_FP32(x[ib].d)*y[ib].d;
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_set1_ps(d), dot));
+        sumf += d*GGML_CPU_FP16_TO_FP32(x[ib].o)*sumy;
+    }
+
+    *s = hsum_float_8(acc) + sumf;
+#else
+    ggml_vec_dot_q4_f_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;

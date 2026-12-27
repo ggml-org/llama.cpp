@@ -98,6 +98,7 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
     GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
     GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
+    GGMLQuantizationType.Q4_F:   ((0,   np.uint16), (2, np.uint16)),                  # d, o
     GGMLQuantizationType.MXFP4:  (),                                                  # noop
     GGMLQuantizationType.NVFP4:  (),                                                  # noop
     GGMLQuantizationType.F8_E4M3: (),                                                 # noop
@@ -668,6 +669,38 @@ class TQ1_0(__Quant, qtype=GGMLQuantizationType.TQ1_0):
         qs = ((qs.astype(np.uint16) * 3) >> 8).astype(np.int8) - np.int8(1)
 
         return (d * qs.astype(np.float32))
+
+
+class Q4_F(__Quant, qtype=GGMLQuantizationType.Q4_F):
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        low = blocks.min(axis=-1, keepdims=True)
+        high = blocks.max(axis=-1, keepdims=True)
+        span = high - low
+        span = np.where(span > 0, span, np.abs(high))
+        d = np.maximum(span / np.float32(15), np.float32(2.0 ** -24)).astype(np.float16)
+        d32 = d.astype(np.float32)
+        o = (low / d32).astype(np.float16)
+        o32 = o.astype(np.float32)
+
+        qs = np.rint(blocks / d32 - o32).clip(0, 15).astype(np.uint8)
+        qs = qs.reshape((n_blocks, -1, 2))
+        qs = qs[..., 0] | (qs[..., 1] << 4)
+
+        return np.concatenate([d.view(np.uint8), o.view(np.uint8), qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, o, qs = np.hsplit(blocks, [2, 4])
+        d = d.view(np.float16).astype(np.float32)
+        o = o.view(np.float16).astype(np.float32)
+
+        qs = np.stack([qs & 0x0F, qs >> 4], axis=-1).reshape((n_blocks, 256))
+        return (qs.astype(np.float32) + o) * d
 
 
 class PTQ1_0(__Quant, qtype=GGMLQuantizationType.PTQ1_0):

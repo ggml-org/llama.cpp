@@ -151,6 +151,7 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
         case GGML_TYPE_Q2_0:    return ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>;
         case GGML_TYPE_Q4_0:    return ggml_cuda_mmq_load_tiles_q4_0<type, J, fallback>;
         case GGML_TYPE_Q4_1:    return ggml_cuda_mmq_load_tiles_q4_1<type, J, fallback>;
+        case GGML_TYPE_Q4_F:    return ggml_cuda_mmq_load_tiles_q4_f<type, J, fallback>;
         case GGML_TYPE_Q5_0:    return ggml_cuda_mmq_load_tiles_q5_0<type, J, fallback>;
         case GGML_TYPE_Q5_1:    return ggml_cuda_mmq_load_tiles_q5_1<type, J, fallback>;
         case GGML_TYPE_Q8_0:    return ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback, has_fusion>;
@@ -193,6 +194,8 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() 
         return ggml_cuda_mmq_vec_dot_q4_0_q8_1<type, J, fallback>;
     } else if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1) {
         return ggml_cuda_mmq_vec_dot_q4_1_q8_1<type, J, fallback>;
+    } else if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_F) {
+        return ggml_cuda_mmq_vec_dot_q4_f_q8_1<type, J, fallback>;
     } else if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0) {
         return ggml_cuda_mmq_vec_dot_q8_0_q8_1<type, J, fallback, type == GGML_TYPE_Q4_0 ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4>;
     } else if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1) {

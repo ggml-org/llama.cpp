@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-extern const std::array<ggml_type, 30> all_types;
+extern const std::array<ggml_type, 31> all_types;
 
 extern const std::array<ggml_type, 12> base_types;
 

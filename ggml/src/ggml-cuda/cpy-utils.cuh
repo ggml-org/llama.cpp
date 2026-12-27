@@ -71,6 +71,39 @@ static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, blo
     }
 }
 
+static __device__ void quantize_f32_q4_f_block(const float * __restrict__ x, block_q4_f * __restrict__ y) {
+    float min = FLT_MAX;
+    float max = -FLT_MAX;
+
+    for (int j = 0; j < QK4_F; ++j) {
+        const float v = x[j];
+        if (v < min) min = v;
+        if (v > max) max = v;
+    }
+
+    const float raw_span = max - min;
+    const float span = raw_span > 0.0f ? raw_span : fabsf(max);
+    const float dq = fmaxf(span / 15.0f, 1.0f / 16777216.0f);
+
+    y->d = __float2half_rn(dq);
+    y->o = __float2half_rn(min / __half2float(y->d));
+
+    const float scale = __half2float(y->d);
+    const float offset = __half2float(y->o);
+
+    for (int j = 0; j < QK4_F/2; ++j) {
+        const float x0 = x[2*j + 0]/scale - offset;
+        const float x1 = x[2*j + 1]/scale - offset;
+
+        const float r0 = nearbyintf(x0);
+        const float r1 = nearbyintf(x1);
+        const int q0 = r0 > 0.0f ? (r0 < 15.0f ? (int) r0 : 15) : 0;
+        const int q1 = r1 > 0.0f ? (r1 < 15.0f ? (int) r1 : 15) : 0;
+
+        y->qs[j] = (uint8_t) (q0 | (q1 << 4));
+    }
+}
+
 static __device__ void quantize_f32_q5_0_block(const float * __restrict__ x, block_q5_0 * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
@@ -193,6 +226,10 @@ static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
 
 static __device__ void cpy_blck_f32_q4_1(const char * cxi, char * cdsti) {
     quantize_f32_q4_1_block((const float *)cxi, (block_q4_1 *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_q4_f(const char * cxi, char * cdsti) {
+    quantize_f32_q4_f_block((const float *)cxi, (block_q4_f *)cdsti);
 }
 
 static __device__ void cpy_blck_f32_q5_0(const char * cxi, char * cdsti) {
