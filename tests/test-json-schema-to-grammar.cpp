@@ -5,6 +5,7 @@
 #include "json-schema-to-grammar.h"
 
 #include "../src/llama-grammar.h"
+#include "../src/unicode.h"
 
 #include "json.h"
 
@@ -345,7 +346,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             ]
         })""",
         R"""(
-            date ::= [0-9]{4} "-" ( "0" [1-9] | "1" [0-2] ) "-" ( "0" [1-9] | [1-2] [0-9] | "3" [0-1] )
+            date ::= ( [0-9]{4} "-" ( ( "0" [13578] | "1" [02] ) "-" ( "0" [1-9] | [1-2] [0-9] | "3" [01] ) | ( "0" [469] | "11" ) "-" ( "0" [1-9] | [1-2] [0-9] | "30" ) | "02" "-" ( "0" [1-9] | "1" [0-9] | "2" [0-8] ) ) | ( [0-9]{2} ( "0" [48] | [2468] [048] | [13579] [26] ) | ( "0" [48] | [2468] [048] | [13579] [26] ) "00" ) "-02-29" )
             date-string ::= "\"" date "\""
             date-time ::= date "T" time
             date-time-string ::= "\"" date-time "\""
@@ -1673,6 +1674,56 @@ int main() {
             const auto & item = static_cast<const common_chat_schema_object &>(*doc.root).properties.at(0);
             builder.add_schema("root", *item.schema);
         }));
+    }
+
+    // RFC 3339 date: enforce real month lengths and Gregorian leap years
+    {
+        fprintf(stderr, "- date format calendar validation\n");
+        const std::string grammar = json_schema_to_grammar(common_json::parse(R"""({"type": "string", "format": "date"})"""), true);
+        llama_grammar_parser parsed;
+        parsed.parse(grammar.c_str());
+
+        auto accepts = [&](const std::string & input) {
+            std::vector<const llama_grammar_element *> rules(parsed.c_rules());
+            llama_grammar * g = llama_grammar_init_impl(nullptr, rules.data(), rules.size(), parsed.symbol_ids.at("root"));
+            assert(g != nullptr);
+
+            const auto cpts = unicode_cpts_from_utf8(input);
+            auto & stacks = llama_grammar_get_stacks(g);
+            bool ok = true;
+            for (const auto & cpt : cpts) {
+                llama_grammar_accept(g, cpt);
+                if (stacks.empty()) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                ok = false;
+                for (const auto & stack : stacks) {
+                    if (stack.empty()) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            llama_grammar_free_impl(g);
+            return ok;
+        };
+
+        for (const char * valid : {
+            "\"2025-01-31\"", "\"2025-02-28\"", "\"2024-02-29\"",
+            "\"2000-02-29\"", "\"2025-04-30\"", "\"2025-12-31\"",
+        }) {
+            assert(accepts(valid));
+        }
+        for (const char * invalid : {
+            "\"2025-02-29\"", "\"1900-02-29\"", "\"2100-02-29\"",
+            "\"2025-02-30\"", "\"2025-02-31\"", "\"2025-04-31\"",
+            "\"2025-06-31\"", "\"2025-09-31\"", "\"2025-11-31\"",
+        }) {
+            assert(!accepts(invalid));
+        }
     }
 
     test_all("Check the expectations parse", [](const TestCase & tc) {
