@@ -1510,12 +1510,9 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
 
     // Flipped ownership: each subgroup owns 16 Q rows.
     // uma, nvidia: K/V tiles staged in separate LDS buffers; discrete AMD GQA: K/V loaded directly from global memory.
-    // Xe2: 2 or 4 subgroups split the head dim, staged K/V.
     static const bool disable_flip = getenv("GGML_VK_DISABLE_FA_FLIP") != nullptr;
     static const char * force_flip = getenv("GGML_VK_FORCE_FA_FLIP");
-    const bool flip_xe2 = device->architecture == INTEL_XE2 && ggml_vk_fa_cm1_intel(device, result.subgroup_size) &&
-        k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 && hsk % 32 == 0 && hsv % 32 == 0 && hsk <= 128 && hsv <= 128;
-    const bool flip_arch = force_flip != nullptr || device->vendor_id == VK_VENDOR_ID_NVIDIA || flip_xe2 ||
+    const bool flip_arch = force_flip != nullptr || device->vendor_id == VK_VENDOR_ID_NVIDIA ||
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
          !amd_coopmat_const_crash);
     if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
@@ -1526,7 +1523,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         // Direct loads re-read each K/V tile per subgroup, staged wins once K/V and workgroup drift outgrow the caches
         const double kv_mib = (double)n_kv * n_kv_heads * (hsk + hsv) * ggml_type_size(k_type) / (1024.0 * 1024.0);
         const bool kv_cached = kv_mib * std::sqrt((double)n_rows) < 6000.0;
-        result.flip_direct = !device->uma && qk_ratio > 1 && device->vendor_id != VK_VENDOR_ID_NVIDIA && !flip_xe2 && kv_cached;
+        result.flip_direct = !device->uma && qk_ratio > 1 && device->vendor_id != VK_VENDOR_ID_NVIDIA && kv_cached;
         if (force_flip != nullptr && strcmp(force_flip, "kvsep") == 0) {
             result.flip_direct = false;
         } else if (force_flip != nullptr && strcmp(force_flip, "direct") == 0) {
@@ -1534,15 +1531,6 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         }
         result.block_rows = num_subgroups * coopmat_block_rows;
         result.block_cols = (device->uma && (hsk >= 256 || hsv >= 256)) ? 16 : 32;
-        if (flip_xe2) {
-            // 2 (hs <= 64) or 4 subgroups share 16 rows and split the head dim, so O and Q fit in registers without spills
-            const uint32_t flip_split = std::max(hsk, hsv) <= 64 ? 2 : 4;
-            result.row_split = 16;
-            result.workgroup_size = 16 * result.subgroup_size;
-            result.block_rows = 16 / flip_split * coopmat_block_rows;
-            result.block_cols = 16;
-            result.flip_no_prefetch = flip_split == 4;
-        }
         // Direct coopmat loads require full 16x16 matrices in global memory.
         result.flip_direct = result.flip_direct && (hsk | hsv) % 16 == 0 && n_kv % result.block_cols == 0;
         result.q_in_regs = false;
@@ -1662,7 +1650,6 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.q_in_regs  ? 32 : 0) |
                      (params.flip       ? 64 : 0) |
                      (params.flip_direct ? 128 : 0) |
-                     (params.flip_no_prefetch ? 2048 : 0) |
                      (use_kv_rows       ? 512 : 0) |
                      (use_fp8           ? FA_FLAG_FP8 : 0) |
                      (params.xe2_tiles  ? FA_FLAG_XE2_TILES : 0);
@@ -1676,7 +1663,6 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_tuning_params params, uint32_t hsk, uint32_t hsv, ggml_type k_type, ggml_type v_type) {
     params.flip = false;
     params.flip_direct = false;
-    params.flip_no_prefetch = false;
     params.block_rows = 32;
     const uint32_t k_tiles = ROUNDUP_POW2(hsk, 16u) / 16;
     const uint32_t v_tiles = ROUNDUP_POW2(hsv, 16u) / 16;
@@ -3013,10 +2999,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #else
                 continue;
 #endif
-            } else if (flip && ggml_vk_fa_cm1_intel(device, fa_sgs)) {
-                if (f32acc) { shader_data = flash_attn_f32_f16_flip_cm1_intel_data;        shader_size = flash_attn_f32_f16_flip_cm1_intel_len; }
-                else        { shader_data = flash_attn_f32_f16_flip_f16acc_cm1_intel_data; shader_size = flash_attn_f32_f16_flip_f16acc_cm1_intel_len; }
-                name = aligned ? "flash_attn_f32_f16_aligned_flip_cm1_intel" : "flash_attn_f32_f16_flip_cm1_intel";
             } else if (flip) {
                 if (f32acc) { shader_data = flash_attn_f32_f16_flip_cm1_data;        shader_size = flash_attn_f32_f16_flip_cm1_len; }
                 else        { shader_data = flash_attn_f32_f16_flip_f16acc_cm1_data; shader_size = flash_attn_f32_f16_flip_f16acc_cm1_len; }
@@ -11309,10 +11291,6 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
         const bool p_in_sshf = k_type != GGML_TYPE_BF16;
         const uint32_t pshf = p_in_sshf ? 0 : params.row_split * 16 * (Bc / 4 + 2) * f16vec4;
         total_size = kvshf + sshf + pshf;
-        // head dim split: P slab per row tile and per-row alpha/scale
-        if (params.block_rows / 16 < params.row_split) {
-            total_size += Br * (Bc / 4 + 2) * f16vec4 + Br * 4;
-        }
     }
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
@@ -11789,12 +11767,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         aligned = fa_aligned(tuning_params);
     }
 
-    static const bool force_flip = getenv("GGML_VK_FORCE_FA_FLIP") != nullptr;
     auto xe2_type_ok = [](ggml_type type, uint32_t stride) {
         return (type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) || stride % 8 == 0;
     };
     const bool kv_blocks = k_type_eff != GGML_TYPE_F16 && k_type_eff != GGML_TYPE_BF16 && v_type_eff != GGML_TYPE_F16 && v_type_eff != GGML_TYPE_BF16;
-    if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && !(tuning_params.flip && force_flip) && fp8.mode == FA_FP8_NONE &&
+    if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && fp8.mode == FA_FP8_NONE &&
         ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && ctx->device->coopmat_support_16x16x16_f32acc && ctx->device->coopmat_support_16x16x16_f16acc &&
         q_stride_eff % 8 == 0 && xe2_type_ok(k_type_eff, k_stride) && xe2_type_ok(v_type_eff, v_stride) && KV >= 16 &&
         (gqa_ratio == 1 ? N >= 64 : (neq1 * gqa_ratio >= 24 && q_stride % 8 == 0))) {

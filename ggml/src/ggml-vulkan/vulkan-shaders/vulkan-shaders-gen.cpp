@@ -441,8 +441,6 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
-                string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
-                    merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}, {"FLIP_INTEL", "1"}}), fp16, true, false, f16acc, "_intel");
                 if (!f16acc) {
                     string_to_spv("flash_attn_f32_f16_xe2", "flash_attn_cm1_xe2.comp",
                         merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
