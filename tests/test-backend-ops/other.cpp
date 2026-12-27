@@ -1331,13 +1331,12 @@ struct test_bin_bcast : public test_case {
 
 // GGML_OP_ADD/SUB/MUL/DIV with a permuted src0
 struct test_bin_perm0 : public test_case {
-    using op_t = ggml_tensor * (*) (ggml_context *, ggml_tensor *, ggml_tensor *);
-    op_t op;
+    const ggml_op op;
     const ggml_type type;
     const std::array<int64_t, 4> ne_a; // shape of src0 before the permute
     const std::array<int, 4> perm;
     const std::array<int64_t, 4> ne_b;
-    const bool inplace;     // op is the _inplace variant, so dst is the permuted view too
+    const bool inplace;     // use the _inplace variant, so dst is the permuted view too
     const ggml_type type_b; // type of src1, GGML_TYPE_COUNT -> same as src0
 
     std::string vars() override {
@@ -1348,7 +1347,7 @@ struct test_bin_perm0 : public test_case {
         return s;
     }
 
-    test_bin_perm0(op_t op, ggml_type type, std::array<int64_t, 4> ne_a, std::array<int, 4> perm, std::array<int64_t, 4> ne_b,
+    test_bin_perm0(ggml_op op, ggml_type type, std::array<int64_t, 4> ne_a, std::array<int, 4> perm, std::array<int64_t, 4> ne_b,
             bool inplace = false, ggml_type type_b = GGML_TYPE_COUNT)
         : op(op), type(type), ne_a(ne_a), perm(perm), ne_b(ne_b), inplace(inplace), type_b(type_b) {}
 
@@ -1362,7 +1361,14 @@ struct test_bin_perm0 : public test_case {
         ggml_tensor * b = ggml_new_tensor(ctx, type_b == GGML_TYPE_COUNT ? type : type_b, 4, ne_b.data());
         ggml_set_name(b, "b");
 
-        ggml_tensor * out = op(ctx, a, b);
+        ggml_tensor * out = nullptr;
+        switch (op) {
+            case GGML_OP_ADD: out = inplace ? ggml_add_inplace(ctx, a, b) : ggml_add(ctx, a, b); break;
+            case GGML_OP_SUB: out = inplace ? ggml_sub_inplace(ctx, a, b) : ggml_sub(ctx, a, b); break;
+            case GGML_OP_MUL: out = inplace ? ggml_mul_inplace(ctx, a, b) : ggml_mul(ctx, a, b); break;
+            case GGML_OP_DIV: out = inplace ? ggml_div_inplace(ctx, a, b) : ggml_div(ctx, a, b); break;
+            default: GGML_ABORT("unsupported op");
+        }
         ggml_set_name(out, "out");
 
         return out;
@@ -1370,7 +1376,7 @@ struct test_bin_perm0 : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (op == ggml_mul || op == ggml_div) {
+            if (op == GGML_OP_MUL || op == GGML_OP_DIV) {
                 init_tensor_uniform(t, 0.9f, 1.1f);
             } else {
                 init_tensor_uniform(t);
@@ -4515,24 +4521,33 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         //add_test_bin_bcast(type, {3, 3, 2560, 1280}, {2, 1, 1, 1});
     }
 
-    for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
+    for (ggml_op op : {GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV}) {
         // {128, 7, 20, 1} -> {128, 20, 7, 1}, grouped conv bias in zaya1
         test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}));
         test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F16, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}));
         // src1 is a single row / a single value per row
         test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 1, 1, 1}));
         test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {1, 20, 1, 1}));
+        // src1 is broadcast along dim 1 / repeated along dim 0
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 5, 1, 1}));
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {32, 20, 1, 1}));
         // {64, 5, 4, 3} -> {64, 3, 5, 4}, the row stride is not uniform across dims 2 and 3
         test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {64, 5, 4, 3}, {0, 2, 3, 1}, {64, 3, 5, 4}));
+        for (bool inplace : {false, true}) {
+            // {64, 5, 1, 3} -> {64, 3, 1, 5}, ne[2] == 1 and ne[3] > 1
+            test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {64, 5, 1, 3}, {0, 3, 2, 1}, {64, 3, 1, 5}, inplace));
+            // {128, 7, 1, 3} -> {128, 1, 7, 3}, only a size-1 dim moves, so src0 is both contiguous and permuted
+            test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 1, 3}, {0, 2, 1, 3}, {128, 1, 7, 3}, inplace));
+        }
     }
     // rows not a multiple of 128 bytes
-    test_cases.emplace_back(new test_bin_perm0(ggml_add, GGML_TYPE_F32, {33, 5, 4, 3}, {0, 2, 1, 3}, {33, 4, 5, 3}));
-    test_cases.emplace_back(new test_bin_perm0(ggml_add, GGML_TYPE_F16, {33, 5, 4, 3}, {0, 2, 1, 3}, {33, 4, 5, 3}));
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F32, {33, 5, 4, 3}, {0, 2, 1, 3}, {33, 4, 5, 3}));
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F16, {33, 5, 4, 3}, {0, 2, 1, 3}, {33, 4, 5, 3}));
     // permuted dst: the in-place op writes back through the permuted view
-    test_cases.emplace_back(new test_bin_perm0(ggml_add_inplace, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}, true));
-    test_cases.emplace_back(new test_bin_perm0(ggml_add_inplace, GGML_TYPE_F16, {64, 5, 4, 3}, {0, 2, 3, 1}, {64, 3, 5, 4}, true));
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}, true));
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F16, {64, 5, 4, 3}, {0, 2, 3, 1}, {64, 3, 5, 4}, true));
     // mixed src0/src1 types
-    test_cases.emplace_back(new test_bin_perm0(ggml_add, GGML_TYPE_F16, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}, false, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F16, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}, false, GGML_TYPE_F32));
 
     for (auto op : {ggml_add, ggml_add_inplace}) {
         for (int64_t n : {1, 7, 33}) {
