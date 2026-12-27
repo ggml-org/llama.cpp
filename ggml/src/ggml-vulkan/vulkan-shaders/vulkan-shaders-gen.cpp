@@ -780,6 +780,8 @@ void process_shaders() {
 
     string_to_spv("split_k_reduce", "mul_mat_split_k_reduce.comp", {});
     string_to_spv("stream_k_fixup", "mul_mat_stream_k_fixup.comp", {});
+    string_to_spv("split_k_reduce_fp8", "mul_mat_split_k_reduce.comp", {{"FP8_ACTIVATIONS", "1"}});
+    string_to_spv("stream_k_fixup_fp8", "mul_mat_stream_k_fixup.comp", {{"FP8_ACTIVATIONS", "1"}});
     string_to_spv("split_k_reduce_bf16", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("stream_k_fixup_bf16", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("split_k_reduce_bf16_native", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
@@ -839,7 +841,6 @@ void process_shaders() {
     string_to_spv("repeat_i16", "repeat.comp", {{"A_TYPE", "int16_t"}, {"D_TYPE", "int16_t"}});
 
     string_to_spv("mul_mat_scale_f32", "mul_mat_scale.comp", {});
-    string_to_spv("mul_mat_scale_f32_fp8", "mul_mat_scale.comp", {{"FP8_ACTIVATIONS", "1"}});
 
     string_to_spv("pad_f32", "pad.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
     string_to_spv("pad_reflect_1d_f32", "pad_reflect_1d.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});

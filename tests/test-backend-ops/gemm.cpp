@@ -1033,10 +1033,11 @@ struct test_mul_mat_id_src1_pow2 : public test_mul_mat_id {
     }
 };
 
-// BF16 result of MUL_MAT or MUL_MAT_ID (n_mats > 0) with FP8 weights. The src1 rows differ in magnitude by 2^(r % 5), so an activation scale of the wrong row changes the result.
-struct test_mul_mat_fp8_bf16 : public test_case {
+// F32 or BF16 result (type_d) of MUL_MAT or MUL_MAT_ID (n_mats > 0) with FP8 weights. The src1 rows differ in magnitude by 2^(r % 5), so an activation scale of the wrong row changes the result.
+struct test_mul_mat_fp8_rows : public test_case {
     test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
 
+    const ggml_type type_d;
     const ggml_type type_b;
     const int64_t m;
     const int64_t n;
@@ -1047,15 +1048,15 @@ struct test_mul_mat_fp8_bf16 : public test_case {
     const bool input_scale;
 
     std::string vars() override {
-        return VARS_TO_STR8(type_b, m, n, k, bs, n_mats, scale_per_row, input_scale);
+        return VARS_TO_STR9(type_d, type_b, m, n, k, bs, n_mats, scale_per_row, input_scale);
     }
 
     double max_nmse_err() override {
         return 5e-3;
     }
 
-    test_mul_mat_fp8_bf16(ggml_type type_b, int64_t m, int64_t n, int64_t k, int64_t bs = 1, int64_t n_mats = 0, bool scale_per_row = true, bool input_scale = false)
-        : type_b(type_b), m(m), n(n), k(k), bs(bs), n_mats(n_mats), scale_per_row(scale_per_row), input_scale(input_scale) {}
+    test_mul_mat_fp8_rows(ggml_type type_d, ggml_type type_b, int64_t m, int64_t n, int64_t k, int64_t bs = 1, int64_t n_mats = 0, bool scale_per_row = true, bool input_scale = false)
+        : type_d(type_d), type_b(type_b), m(m), n(n), k(k), bs(bs), n_mats(n_mats), scale_per_row(scale_per_row), input_scale(input_scale) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_used = 2;
@@ -1071,7 +1072,7 @@ struct test_mul_mat_fp8_bf16 : public test_case {
             ggml_set_name(s_in, "s_in");
         }
 
-        ggml_set_compute_type(ctx, GGML_TYPE_BF16);
+        ggml_set_compute_type(ctx, type_d);
         ggml_tensor * out;
         if (n_mats) {
             ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
@@ -1114,7 +1115,7 @@ struct test_mul_mat_fp8_bf16 : public test_case {
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
-        return n_mats ? "MUL_MAT_ID_FP8_BF16" : "MUL_MAT_FP8_BF16";
+        return n_mats ? "MUL_MAT_ID_FP8_ROWS" : "MUL_MAT_FP8_ROWS";
     }
 };
 
@@ -1887,12 +1888,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 180, 64, 1024, {1, 1}, {1, 1}, 2));
     test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_F32,   8, 2, false, 180, 32, 1024, 2));
     // Vulkan native FP8 matmul with a BF16 result: whole K range, few columns, split-K, stream-K, MUL_MAT_ID
-    test_cases.emplace_back(new test_mul_mat_fp8_bf16(GGML_TYPE_BF16,  300,  70,  512, 2));
-    test_cases.emplace_back(new test_mul_mat_fp8_bf16(GGML_TYPE_F32,   256,   5, 1024, 1, 0, false, true));
-    test_cases.emplace_back(new test_mul_mat_fp8_bf16(GGML_TYPE_BF16,  180,  64, 4096, 2, 0, true,  true));
-    test_cases.emplace_back(new test_mul_mat_fp8_bf16(GGML_TYPE_BF16,  640, 512, 2048, 3, 0, true,  false));
-    test_cases.emplace_back(new test_mul_mat_fp8_bf16(GGML_TYPE_BF16,  180, 100,  512, 1, 8, true,  true));
-    test_cases.emplace_back(new test_mul_mat_fp8_bf16(GGML_TYPE_F32,   256, 100,  512, 1, 8, false, false));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_BF16,  300,  70,  512, 2));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_F32,   256,   5, 1024, 1, 0, false, true));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_BF16,  180,  64, 4096, 2, 0, true,  true));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_BF16,  640, 512, 2048, 3, 0, true,  false));
+    // F32 result: split K and Stream-K scale the partial sums when they are combined
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_F32, GGML_TYPE_F32,  256,   5, 4096, 1, 0, false, true));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_F32, GGML_TYPE_F32,  180,  64, 4096, 2, 0, true,  true));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_F32, GGML_TYPE_F32,  640, 512, 2048, 3, 0, true,  false));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_BF16,  180, 100,  512, 1, 8, true,  true));
+    test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_F32,   256, 100,  512, 1, 8, false, false));
     // BF16 src1 that Vulkan coopmat1 converts to F16, contiguous and permuted
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_BF16, 256, 64, 1024, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_BF16,  64, 64,  256, {1, 1}, {4, 2}, {0, 2, 1, 3}));

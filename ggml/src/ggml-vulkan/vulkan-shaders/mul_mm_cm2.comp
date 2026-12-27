@@ -360,14 +360,9 @@ float scaleElemOp(const in uint32_t r, const in uint32_t c, const in float elem,
     const float weight_scale = p.stride_scale != ~0u ? data_scale[m * p.stride_scale] : 1.0;
     return elem * activation_scale(b_offset + n * p.stride_b) * weight_scale;
 }
-// The e4m3 products are scaled by the activation row's scale and the weight row's scale. With split K or Stream-K,
-// the scales are applied after the partial sums are combined.
-#ifdef DATA_D_BF16
-#define SCALES_IN_SHADER (start_k == 0 && end_k == p.K)
-#else
-#define SCALES_IN_SHADER (!stream_k && p.k_split == p.K)
-#endif
-#define APPLY_SCALES(mat) if (SCALES_IN_SHADER) { coopMatPerElementNV(mat, mat, scaleElemOp, row_base, ic * BN, pos_b * 16); }
+// The e4m3 products are scaled by the activation row's scale and the weight row's scale.
+// Partial sums are scaled when they are combined.
+#define APPLY_SCALES(mat) if (start_k == 0 && end_k == p.K) { coopMatPerElementNV(mat, mat, scaleElemOp, row_base, ic * BN, pos_b * 16); }
 #endif
 #else
 #define APPLY_SCALES(mat)

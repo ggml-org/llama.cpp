@@ -223,12 +223,8 @@ void mul_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_offset
             data_d[d_offset + m] = FLOAT_TO_D(buf_d[i] * scale_b * data_a_scale[scale_idx]);
 #else
             float value = buf_d[i];
-#ifdef DATA_D_BF16
-            const bool apply_scales = k_begin == 0 && k_end == p.K;
-#else
-            const bool apply_scales = !stream_k && p.k_split == p.K;
-#endif
-            if (apply_scales) {
+            // Partial sums are scaled when they are combined.
+            if (k_begin == 0 && k_end == p.K) {
                 const float scale_b = uintBitsToFloat(data_b[(b_offset + n * p.stride_b + scale_offset) / 16].x);
                 value *= scale_b;
                 if (p.stride_scale != ~0u) {
