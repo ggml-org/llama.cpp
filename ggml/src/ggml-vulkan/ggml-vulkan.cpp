@@ -11525,9 +11525,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool xe_fa_candidate = xe_fa_usage && xe_fa_kv_ok && tensor_aligned_for_xe_fa(k) && tensor_aligned_for_xe_fa(v);
     // the xe prefill kernel reads row lists compacted into a dense scratch
     const bool xe_fa_rows_prefill = kv_rows && xe_fa_candidate && !xe_fa_decode;
+    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 72 || HSK == 80 || HSK == 96 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
+    // the xe2 tile shader has no row lookup
+    const bool xe2_rows_compact = xe2_cm1_fa && ggml_vk_fa_cm1_intel(ctx->device, ctx->device->subgroup_size) && xe2_head_size && f32acc && !bias &&
+                                  k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
     // compact row lists in a pre-pass instead of gathering in the FA shader
     const bool rows_compact = kv_rows && (xe_fa_rows_prefill || (neq1 >= 64 &&
                               (ctx->device->vendor_id == VK_VENDOR_ID_AMD ||
+                               xe2_rows_compact ||
                                (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA &&
                                 get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, kv_rows).path == FA_COOPMAT2))));
     const uint32_t cm2_min_queries = KV >= 8192 ? 512 : 1024;
@@ -11771,7 +11776,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     static const bool force_flip = getenv("GGML_VK_FORCE_FA_FLIP") != nullptr;
-    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 72 || HSK == 80 || HSK == 96 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
     if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && !(tuning_params.flip && force_flip) && fp8.mode == FA_FP8_NONE &&
         ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && f32acc &&
         q_stride_eff % 8 == 0 && k_stride % 8 == 0 && v_stride % 8 == 0 && KV >= 16 &&
