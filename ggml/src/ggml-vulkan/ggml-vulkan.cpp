@@ -11110,10 +11110,11 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     // slope, plus the mask row table of folded tiles (counted always)
     const uint32_t slope = Br * acctype + Br * (uint32_t)sizeof(uint32_t);
 
-    uint32_t pvsh = 0;
+    // BF16 and native fp8 accumulate PV in f32
+    const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16 || fp8) ? 16u : f16vec4;
+    // more than one row tile: pvsh is unused, the shader keeps 2 elements
+    uint32_t pvsh = 2 * pvsh_elem_size;
     if (Br <= MatBr) {
-        // BF16 and native fp8 accumulate PV in f32
-        const uint32_t pvsh_elem_size = (k_type == GGML_TYPE_BF16 || fp8) ? 16u : f16vec4;
         const uint32_t osh_stride = row_split * MatBr / 4;
         pvsh = Br * osh_stride * pvsh_elem_size;
     }
@@ -11125,7 +11126,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
 
     const uint32_t bias_rows_sh = ggml_vk_fa_cm1_intel(device, params.subgroup_size) ? Br * 2 * (uint32_t)sizeof(uint32_t) : 0;
 
-    uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + qs_sh + kv_rows_sh + bias_rows_sh + params.limit_occupancy_shmem * 16;
+    uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + qs_sh + kv_rows_sh + bias_rows_sh + std::max(params.limit_occupancy_shmem, 1u) * 16;
 
     if (params.flip) {
         const uint32_t d_pad = std::max(hsk_pad, hsv_pad);

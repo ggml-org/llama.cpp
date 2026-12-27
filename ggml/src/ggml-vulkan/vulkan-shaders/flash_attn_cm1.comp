@@ -365,7 +365,7 @@ void main() {
         mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
 
-    if (GQA_TOK > 1) {
+    if (GQA_TOK > 1 && MASK_ENABLE) {
         [[unroll]] for (uint32_t r = tid; r < Br; r += gl_WorkGroupSize.x) {
             fold_m_row[r] = m_offset + min(row_tok(r), p.nem1 - 1) * KV;
         }
