@@ -10,13 +10,16 @@ layout(push_constant) uniform Parameters {
     uint neq1, rq3;
     float scale;
     uint K;
-#ifdef GDN_REPLAY
     uint n_pend, keep;
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
-#endif
+    uint misalign_offsets;
 } p;
+
+uint get_q_offset() { return p.misalign_offsets >> 16; }
+uint get_k_offset() { return (p.misalign_offsets >> 8) & 0xFF; }
+uint get_v_offset() { return p.misalign_offsets & 0xFF; }
 
 #ifdef DATA_A_BF16
 #define QKV_TYPE bfloat16_t

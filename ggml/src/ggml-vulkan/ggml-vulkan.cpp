@@ -14484,10 +14484,11 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const bool replay = dst->src[6] != nullptr;
     const bool keep = replay && ggml_get_op_params_i32(dst, 2) != 0;
     const bool bf16 = src_q->type == GGML_TYPE_BF16;
-    const uint32_t misalign_offsets = !bf16 ? 0 :
-        ((get_misalign_bytes(ctx, src_q) / sizeof(ggml_bf16_t)) << 16) |
-        ((get_misalign_bytes(ctx, src_k) / sizeof(ggml_bf16_t)) << 8) |
-         (get_misalign_bytes(ctx, src_v) / sizeof(ggml_bf16_t));
+    const uint32_t qkv_size = (uint32_t)ggml_type_size(src_q->type);
+    const uint32_t misalign_offsets =
+        ((get_misalign_bytes(ctx, src_q) / qkv_size) << 16) |
+        ((get_misalign_bytes(ctx, src_k) / qkv_size) << 8) |
+         (get_misalign_bytes(ctx, src_v) / qkv_size);
     const vk_pipeline & cm = ctx->device->pipeline_gated_delta_net_cm[replay][bf16];
     const vk_pipeline & cm_v32 = ctx->device->pipeline_gated_delta_net_cm_v32[replay][bf16];
     const vk_pipeline & cm_v128 = ctx->device->pipeline_gated_delta_net_cm_v128[replay][bf16];
@@ -14495,8 +14496,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     // RDNA3: the scan is faster below ~4k tokens
     const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
     const bool use_cm = (cm || cm_v32 || cm_v128) &&
-        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep &&
-        misalign_offsets == 0;
+        src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
 
     const bool use_cm2 = use_cm && ctx->device->coopmat2;
     const bool have_v64 = cm != nullptr;
@@ -14532,7 +14532,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     vk_subbuffer src_buf[10] = {};
     for (int i = 0; i < 10; i++) {
         // the replay sources 6..9 bind q when the op has no replay
-        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q, bf16 && (i < 3 || !dst->src[i]));
+        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q, i < 3 || !dst->src[i]);
     }
 
     vk_subbuffer mirror_buf{};
@@ -14555,7 +14555,6 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const ggml_tensor * src_pv  = dst->src[7];
     const ggml_tensor * src_pgb = dst->src[8];
 
-    const size_t qkv_size = ggml_type_size(src_q->type);
     const uint32_t sq1 = (uint32_t)(src_q->nb[1] / qkv_size);
     const uint32_t sq2 = (uint32_t)(src_q->nb[2] / qkv_size);
     const uint32_t sq3 = (uint32_t)(src_q->nb[3] / qkv_size);

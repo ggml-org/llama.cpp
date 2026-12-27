@@ -234,9 +234,9 @@ void main() {
     const uint v0 = gl_WorkGroupID.x * V;
     const uint iq1 = head_id % p.neq1;
     const uint iq3 = seq_id / p.rq3;
-    const uint q_base = iq3 * p.sq3 + iq1 * p.sq1;
-    const uint k_base = iq3 * p.sk3 + iq1 * p.sk1;
-    const uint v_base = seq_id * p.sv3 + head_id * p.sv1 + v0;
+    const uint q_base = get_q_offset() + iq3 * p.sq3 + iq1 * p.sq1;
+    const uint k_base = get_k_offset() + iq3 * p.sk3 + iq1 * p.sk1;
+    const uint v_base = get_v_offset() + seq_id * p.sv3 + head_id * p.sv1 + v0;
     const uint gb_base = seq_id * p.sb3 + head_id * p.sb1;
     const uint state_base = (seq_id * p.H + head_id) * (D * D) + v0 * D;
     const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * D + v0;

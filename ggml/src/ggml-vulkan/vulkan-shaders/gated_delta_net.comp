@@ -55,6 +55,10 @@ layout(push_constant) uniform Parameters {
     uint misalign_offsets;
 };
 
+uint get_q_offset() { return misalign_offsets >> 16; }
+uint get_k_offset() { return (misalign_offsets >> 8) & 0xFF; }
+uint get_v_offset() { return misalign_offsets & 0xFF; }
+
 #if defined(DATA_A_BF16)
 #define QKV_TYPE uint16_t
 #else
@@ -76,9 +80,9 @@ layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
 
 #if defined(DATA_A_BF16)
-FLOAT_TYPE load_q(uint i) { return bf16_to_fp32(uint32_t(data_q[(misalign_offsets >> 16) + i])); }
-FLOAT_TYPE load_k(uint i) { return bf16_to_fp32(uint32_t(data_k[((misalign_offsets >> 8) & 0xFF) + i])); }
-FLOAT_TYPE load_v(uint i) { return bf16_to_fp32(uint32_t(data_v[(misalign_offsets & 0xFF) + i])); }
+FLOAT_TYPE load_q(uint i) { return bf16_to_fp32(uint32_t(data_q[i])); }
+FLOAT_TYPE load_k(uint i) { return bf16_to_fp32(uint32_t(data_k[i])); }
+FLOAT_TYPE load_v(uint i) { return bf16_to_fp32(uint32_t(data_v[i])); }
 #else
 FLOAT_TYPE load_q(uint i) { return data_q[i]; }
 FLOAT_TYPE load_k(uint i) { return data_k[i]; }
@@ -244,9 +248,9 @@ void main() {
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
 
     for (uint t = 0; t < n_tokens; t++) {
-        const uint q_off = iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
-        const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
+        const uint q_off = get_q_offset() + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const uint k_off = get_k_offset() + iq3 * sk3 + t * sk2 + iq1 * sk1;
+        const uint v_off = get_v_offset() + seq_id * sv3 + t * sv2 + head_id * sv1;
         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
 
