@@ -1875,6 +1875,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+    for (bool causal : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 8, 1100, 7, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, causal));
+    }
     // the CUDA mma kernel is used from 64 columns on NVIDIA and from 9 or 17 columns on AMD, grouped Q heads count as columns
     for (int64_t nb : {12, 20, 64}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 4, 768, nb, 2, 17));

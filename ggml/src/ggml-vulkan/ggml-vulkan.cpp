@@ -11778,7 +11778,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         q_stride_eff % 8 == 0 && k_stride % 8 == 0 && v_stride % 8 == 0 && KV >= 16 &&
         k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && xe2_head_size &&
         (gqa_ratio == 1 ? N >= 64 : (32 % gqa_ratio == 0 && neq1 * gqa_ratio >= 32 && max_bias == 0.0f && q_stride % 8 == 0)) &&
-        !use_sparse && !bias) {
+        !use_sparse) {
         const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV);
         const uint64_t offsets = (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff | nbq2 | nbq3 |
                                  (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data));

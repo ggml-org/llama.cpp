@@ -15,7 +15,7 @@
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
-// f16 K/V, 16 byte aligned heads, no sparse / bias. Assumes the Mesa Intel coopmat register layout at subgroup size 32:
+// f16 K/V, 16 byte aligned heads, no sparse. Assumes the Mesa Intel coopmat register layout at subgroup size 32:
 //   f16 A:   elements 2i, 2i + 1 = columns 2 * (lane % 8), + 1 of row lane / 8 + 4i
 //   f16 B:   elements 2i, 2i + 1 = rows 2 * (lane / 16 + 2i), + 1 of column lane % 16
 //   f16 acc: same as f16 A
@@ -180,6 +180,35 @@ void load_v(inout uint r[16], const uint32_t j, const uint32_t c) {
             }
         }
     }
+}
+
+// bias of 8 keys. Relative positions give descending or equal bins, which need only one load
+float[8] load_bias(const uint32_t idx, const uint32_t table) {
+    uint32_t bins[8];
+    bool run = true;
+    bool same = true;
+    [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
+        bins[k] = uint32_t(data_bias_idx[idx + k]);
+        run = run && bins[k] + k == bins[0];
+        same = same && bins[k] == bins[0];
+    }
+    float bv[8];
+    if (run) {
+        [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
+            bv[k] = data_bias_table[table + bins[7] + (7 - k)];
+        }
+    } else {
+        bv[0] = data_bias_table[table + bins[0]];
+        [[unroll]] for (uint32_t k = 1; k < 8; ++k) {
+            bv[k] = bv[0];
+        }
+        if (!same) {
+            [[unroll]] for (uint32_t k = 1; k < 8; ++k) {
+                bv[k] = data_bias_table[table + bins[k]];
+            }
+        }
+    }
+    return bv;
 }
 
 // lane half h keeps the values of row tile (R - 1) * h, combine those of both halves
@@ -372,6 +401,13 @@ void main() {
                     const vec2 v = unpackHalf2x16(mv[k]);
                     S[s][2 * k] += slope * v.x;
                     S[s][2 * k + 1] += slope * v.y;
+                }
+            }
+            uint32_t bq, bh;
+            if (USE_BIAS && fa_bias_row(srow + s * 16 + lr, bq, bh)) {
+                const float bv[8] = load_bias(bq * p.KV + j * Bc + kt * 16 + h * 8 - key_shift(j, kt), (bq * p.neq2 + bh) * BiasBins);
+                [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
+                    S[s][k] += bv[k];
                 }
             }
             float m = S[s][0];
