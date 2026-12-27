@@ -485,8 +485,7 @@ bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
     return false;
 }
 
-// Number of leading op_params that do not change with the batch. A translator can write them into the model as constants.
-static size_t n_constant_op_params(const ggml_tensor * node) {
+size_t ggml_openvino_n_constant_op_params(const ggml_tensor * node) {
     switch (node->op) {
     case GGML_OP_VIEW:
     case GGML_OP_SET:
@@ -541,7 +540,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
         h = fnv1a(h, node->name, strlen(node->name));
-        h = fnv1a(h, node->op_params, n_constant_op_params(node) * sizeof(node->op_params[0]));
+        h = fnv1a(h, node->op_params, ggml_openvino_n_constant_op_params(node) * sizeof(node->op_params[0]));
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
         // Older static image batches used chunk-sized IDs or host rows. Keep text-only blobs compatible.

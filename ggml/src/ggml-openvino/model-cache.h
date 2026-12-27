@@ -73,6 +73,9 @@ bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
                                        const std::string & manifest_tmp,
                                        const std::string & manifest_path);
 
+// Number of leading op_params that do not change with the batch. A translator can write them into the model as constants, so they are part of the cache keys.
+size_t ggml_openvino_n_constant_op_params(const ggml_tensor * node);
+
 // Hash backend sources, graph structure, source weight identities, configuration, and OpenVINO version.
 uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & device,

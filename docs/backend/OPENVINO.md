@@ -441,6 +441,7 @@ Debug output, switches that turn a default optimization off, experimental option
 - Audio input is experimental. Gemma 4 E2B audio input runs on the CPU and the GPU, and needs a 32 GB system. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
+- LoRA adapters in llama-server: the first request with a new adapter scale compiles the model again. The backend keeps the compiled models of the last four scales. On the CPU and the GPU, each one holds its own copy of the weights.
 - Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
 - `f32` and `bf16` KV cache (`-ctk` / `-ctv`) run on CPU and GPU; `bf16` does not run on the NPU. Prefer `f16` (the default): on the GPU, decode with `f32` or `bf16` is slower, and flash attention computes with `f16` K and V in all cases.
 
