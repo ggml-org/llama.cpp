@@ -42,6 +42,7 @@ static const std::map<std::string, llm_chat_template> LLM_CHAT_TEMPLATES = {
     { "zephyr",            LLM_CHAT_TEMPLATE_ZEPHYR            },
     { "monarch",           LLM_CHAT_TEMPLATE_MONARCH           },
     { "gemma",             LLM_CHAT_TEMPLATE_GEMMA             },
+    { "gemma4",            LLM_CHAT_TEMPLATE_GEMMA_4            },
     { "orion",             LLM_CHAT_TEMPLATE_ORION             },
     { "openchat",          LLM_CHAT_TEMPLATE_OPENCHAT          },
     { "vicuna",            LLM_CHAT_TEMPLATE_VICUNA            },
@@ -235,6 +236,8 @@ llm_chat_template llm_chat_detect_template(const std::string & tmpl) {
         return LLM_CHAT_TEMPLATE_PANGU_EMBED;
     } else if (tmpl_contains("<|begin|>") && tmpl_contains("<|end|>") && tmpl_contains("<|content|>")) {
         return LLM_CHAT_TEMPLATE_SOLAR_OPEN;
+    } else if (tmpl_contains("<|turn>") && tmpl_contains("<turn|>")) {
+        return LLM_CHAT_TEMPLATE_GEMMA_4;
     }
     return LLM_CHAT_TEMPLATE_UNKNOWN;
 }
@@ -936,6 +939,19 @@ int32_t llm_chat_apply_template(
         }
         if (add_ass) {
             ss << "<|begin|>assistant";
+        }
+    } else if (tmpl == LLM_CHAT_TEMPLATE_GEMMA_4) {
+        // google/gemma-4 (MedGemma 2): <|turn>...<turn|> format
+        for (auto message : chat) {
+            std::string role(message->role);
+            // in gemma, "assistant" is "model"
+            if (role == "assistant") {
+                role = "model";
+            }
+            ss << "<|turn>" << role << "\n" << trim(message->content) << "<turn|>\n";
+        }
+        if (add_ass) {
+            ss << "<|turn>model\n<|channel>thought\n<channel|>";
         }
     } else {
         // template not supported
