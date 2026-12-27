@@ -3,25 +3,46 @@
 #include <algorithm>
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-#include <sycl/ext/intel/esimd.hpp>
-#endif
 
-#ifdef GGML_SYCL_DMMV_HAS_ESIMD
-
-#ifndef ESIMD_INLINE
-#define ESIMD_INLINE inline __attribute__((always_inline))
-#endif
+#include "esimd.hpp"
 
 using namespace sycl::ext::intel::esimd;
+
+// One launch for all types. A format struct describes the blocks of a type, one of the two row loops below multiplies a
+// row with the activation, and GLU selects between w * y and swiglu(w * y, w_up * y).
+//
+// Fields of a format:
+//   reordered  the layout it reads: the per-expert reorder (layout.hpp) or the canonical blocks
+//   unit       values of the smallest step
+//   bytes      bytes of a unit in the canonical layout
+//   steps      units per loop step, largest first
+// A unit is addressed as (p, nb, ib): reordered, p is the expert slice, nb its units and ib the unit in the slice;
+// canonical, p is the row and ib the unit in the row.
 
 static constexpr int MOE_MV_WG    = 32;
 static constexpr int MOE_MV_MAX_Y = 16384; // activation values that fit the SLM of the int8 kernels
 
-// SLM of the int8 kernels: [grid] [activation scale per 32 values] [sum of the int8 values per 32] [int8 activation]
+template <int... N> struct moe_mv_steps {};
+
+ESIMD_INLINE float moe_mv_swiglu(const float g, const float u) {
+    return g / (1.0f + sycl::exp(-g)) * u;
+}
+
+//
+// int8 activation: dp4a against 4 weight codes a lane, then scale and min of each group of values
+//
+// Further fields of a format:
+//   group      values per scale, 16 or 32
+//   offset     subtracted from every code
+//   has_min    decode() also gives a min per group, added to every value of it
+//   grid_words dwords of the codebook that is staged in SLM, grid() is its address
+//
+
+// SLM: [codebook] [activation scale per 32 values] [sum of the int8 values per 16] [int8 activation]
 template <int GRID_WORDS> struct moe_mv_slm {
     static constexpr uint32_t yd   = GRID_WORDS * sizeof(uint32_t);
     static constexpr uint32_t ys   = yd + MOE_MV_MAX_Y / 32 * sizeof(float);
-    static constexpr uint32_t yq   = ys + MOE_MV_MAX_Y / 32 * sizeof(int32_t);
+    static constexpr uint32_t yq   = ys + MOE_MV_MAX_Y / 16 * sizeof(int32_t);
     static constexpr uint32_t size = yq + MOE_MV_MAX_Y;
 };
 
@@ -31,9 +52,14 @@ template <typename SLM> ESIMD_INLINE void moe_mv_quantize_y(const float * y, con
         const float       amax = hmax<float>(abs(v));
         const float       id   = amax > 0.0f ? 127.0f / amax : 0.0f;
         simd<int32_t, 32> q    = convert<int32_t>(rnde<float, 32>(v * id));
+        simd<int32_t, 16> q0   = q.select<16, 1>(0);
+        simd<int32_t, 16> q1   = q.select<16, 1>(16);
+        simd<int32_t, 2>  s;
+        s[0] = reduce<int32_t>(q0, std::plus<>{});
+        s[1] = reduce<int32_t>(q1, std::plus<>{});
         slm_block_store<int8_t, 32>(SLM::yq + j * 32, convert<int8_t>(q));
         slm_scalar_store<float>(SLM::yd + j * sizeof(float), amax / 127.0f);
-        slm_scalar_store<int32_t>(SLM::ys + j * sizeof(int32_t), reduce<int32_t>(q, std::plus<>{}));
+        slm_block_store<int32_t, 2>(SLM::ys + j * 2 * sizeof(int32_t), s, element_aligned_tag{});
     }
 }
 
@@ -43,43 +69,177 @@ ESIMD_INLINE void moe_mv_stage_grid(const uint32_t * grid, const int n_words, co
     }
 }
 
-template <int N, int NG>
-ESIMD_INLINE simd<int32_t, NG> moe_mv_dp4a_sums(simd<int32_t, N> yq, simd<uint32_t, N> w) {
-    simd<int32_t, N> p = dp4a<int32_t, int32_t, int32_t, int32_t, N>(simd<int32_t, N>(0), yq, w.template bit_cast_view<int32_t>());
-    simd<int32_t, N / 2> p2 = p.template select<N / 2, 2>(0) + p.template select<N / 2, 2>(1);
-    simd<int32_t, N / 4> p4 = p2.template select<N / 4, 2>(0) + p2.template select<N / 4, 2>(1);
-    if constexpr (N / 4 == NG) {
-        return p4;
+template <int NG, int N> ESIMD_INLINE simd<int32_t, NG> moe_mv_pair_sums(simd<int32_t, N> v) {
+    if constexpr (N == NG) {
+        return v;
     } else {
-        static_assert(N / 8 == NG);
-        return p4.template select<NG, 2>(0) + p4.template select<NG, 2>(1);
+        simd<int32_t, N / 2> h = v.template select<N / 2, 2>(0) + v.template select<N / 2, 2>(1);
+        return moe_mv_pair_sums<NG, N / 2>(h);
     }
 }
 
-template <int NG> ESIMD_INLINE float moe_mv_sum(simd<float, NG> v) {
-    return reduce<float>(v, std::plus<>{});
-}
+template <typename F, bool GLU> struct moe_mv_int8 {
+    static constexpr int R        = GLU ? 1 : 4;
+    using SLM                     = moe_mv_slm<F::grid_words>;
+    static constexpr int slm_size = SLM::size;
 
-// negate the bytes of each 4-byte lane whose bit is set in sgn (4 bits per lane), the bytes are 1..127
-template <int N> ESIMD_INLINE simd<uint32_t, N> moe_mv_apply_signs(simd<uint32_t, N> grid, simd<uint32_t, N> sgn) {
-    simd<uint32_t, N> m = (sgn * 0x00204081u) & 0x01010101u;
-    return (grid ^ (m * 0xffu)) + m;
-}
+    static ESIMD_INLINE void prologue(const ggml_sycl_moe_mv & mv, int tid) {
+        if constexpr (F::grid_words > 0) {
+            moe_mv_stage_grid(F::grid(), F::grid_words, tid);
+        }
+        moe_mv_quantize_y<SLM>(mv.y, mv.n_y * mv.ncols, tid);
+    }
 
-// iq4_nl code to value: a polynomial fit, exact after rounding
-template <int N> ESIMD_INLINE simd<float, N> moe_mv_iq4_values(simd<uint16_t, N> n) {
-    using h = sycl::half;
-    simd<h, N> x = n;
-    x -= h(7.5f);
-    simd<h, N> p = h(1.447913936e-04f);
-    p = p * x + h(1.084357675e-03f);
-    p = p * x + h(6.978526453e-02f);
-    p = p * x + h(-1.134981564e-01f);
-    p = p * x + h(1.161644985e+01f);
-    p = p * x + h(-4.417674999e+00f);
-    simd<float, N> pf = p;
-    return rnde<float, N>(pf);
-}
+    template <int N> struct act {
+        static constexpr int ng = F::unit * N / F::group;
+        simd<int32_t, F::unit * N / 4> q;
+        simd<float, ng>                d;
+        simd<float, ng>                s; // sums, only for formats with an offset or a min
+    };
+
+    template <int N> static ESIMD_INLINE void load_act(const int u, act<N> & y) {
+        constexpr int n32 = F::unit * N / 32;
+        y.q = slm_block_load<int32_t, F::unit * N / 4>(SLM::yq + u * F::unit);
+        simd<float, n32> d = slm_block_load<float, n32>(SLM::yd + u * F::unit / 32 * sizeof(float));
+        y.d = d.template replicate_vs_w_hs<n32, 1, 32 / F::group, 0>(0);
+        if constexpr (F::offset != 0.0f || F::has_min) {
+            simd<int32_t, 2 * n32> s = slm_block_load<int32_t, 2 * n32>(SLM::ys + u * F::unit / 16 * sizeof(int32_t));
+            y.s = convert<float>(moe_mv_pair_sums<act<N>::ng, 2 * n32>(s));
+        }
+    }
+
+    template <int N> static ESIMD_INLINE float dot(const uint8_t * p, size_t nb, size_t ib, act<N> & y) {
+        constexpr int NL = F::unit * N / 4;
+        constexpr int NG = act<N>::ng;
+        simd<uint32_t, NL> w;
+        simd<float, NG>    sc;
+        simd<float, NG>    mn;
+        F::template decode<N>(p, nb, ib, w, sc, mn);
+        simd<int32_t, NL> l = dp4a<int32_t, int32_t, int32_t, int32_t, NL>(simd<int32_t, NL>(0), y.q, w.template bit_cast_view<int32_t>());
+        simd<float, NG>   s = convert<float>(moe_mv_pair_sums<NG, NL>(l));
+        if constexpr (F::offset != 0.0f) {
+            s -= y.s * F::offset;
+        }
+        s *= sc;
+        if constexpr (F::has_min) {
+            s += y.s * mn;
+        }
+        s *= y.d;
+        return reduce<float>(s, std::plus<>{});
+    }
+
+    template <int N, int... REST>
+    static ESIMD_INLINE void walk(moe_mv_steps<N, REST...>, const uint8_t * pg, const uint8_t * pu, size_t nb, size_t ib, int yu, int n, int u, float & g, float & v) {
+        for (; u + N <= n; u += N) {
+            act<N> y;
+            load_act<N>(yu + u, y);
+            g += dot<N>(pg, nb, ib + u, y);
+            if constexpr (GLU) {
+                v += dot<N>(pu, nb, ib + u, y);
+            }
+        }
+        if constexpr (sizeof...(REST) > 0) {
+            walk(moe_mv_steps<REST...>{}, pg, pu, nb, ib, yu, n, u, g, v);
+        }
+    }
+
+    static ESIMD_INLINE void rows(const ggml_sycl_moe_mv & mv, size_t w_off, int iy, int row0, int nr, float * dst) {
+        const int n = mv.ncols / F::unit;
+        for (int r = 0; r < nr; ++r) {
+            const size_t    row = row0 + r;
+            const size_t    off = w_off + (F::reordered ? 0 : row * n * F::bytes);
+            const size_t    ib  = F::reordered ? row * n : 0;
+            const uint8_t * pg  = (const uint8_t *) mv.w + off;
+            const uint8_t * pu  = (const uint8_t *) mv.w_up + off;
+            float g = 0.0f;
+            float v = 0.0f;
+            walk(typename F::steps{}, pg, pu, (size_t) mv.nrows * n, ib, iy * n, n, 0, g, v);
+            dst[r] = GLU ? moe_mv_swiglu(g, v) : g;
+        }
+    }
+};
+
+//
+// f32 activation
+//
+// F::mac() multiplies N units with their activation values and adds the products to the 16 lanes of acc
+//
+
+template <typename F, bool GLU> struct moe_mv_f32 {
+    static constexpr int R        = GLU ? 1 : 2;
+    static constexpr int slm_size = 0;
+
+    template <int N, int... REST>
+    static ESIMD_INLINE void walk(moe_mv_steps<N, REST...>, const uint8_t * pg, const uint8_t * pu, size_t nb, size_t ib, const float * y, int n, int u, simd<float, 16> & g, simd<float, 16> & v) {
+        for (; u + N <= n; u += N) {
+            simd<float, F::unit * N> yv = block_load<float, F::unit * N>(y + u * F::unit);
+            F::template mac<N>(pg, nb, ib + u, yv, g);
+            if constexpr (GLU) {
+                F::template mac<N>(pu, nb, ib + u, yv, v);
+            }
+        }
+        if constexpr (sizeof...(REST) > 0) {
+            walk(moe_mv_steps<REST...>{}, pg, pu, nb, ib, y, n, u, g, v);
+        }
+    }
+
+    static ESIMD_INLINE void rows(const ggml_sycl_moe_mv & mv, size_t w_off, int iy, int row0, int nr, float * dst) {
+        const int     n = mv.ncols / F::unit;
+        const float * y = mv.y + (size_t) iy * mv.ncols;
+        for (int r = 0; r < nr; ++r) {
+            const size_t    row = row0 + r;
+            const size_t    off = w_off + (F::reordered ? 0 : row * n * F::bytes);
+            const size_t    ib  = F::reordered ? row * n : 0;
+            const uint8_t * pg  = (const uint8_t *) mv.w + off;
+            const uint8_t * pu  = (const uint8_t *) mv.w_up + off;
+            simd<float, 16> g = 0.0f;
+            simd<float, 16> v = 0.0f;
+            walk(typename F::steps{}, pg, pu, (size_t) mv.nrows * n, ib, y, n, 0, g, v);
+            const float gs = reduce<float>(g, std::plus<>{});
+            dst[r] = GLU ? moe_mv_swiglu(gs, reduce<float>(v, std::plus<>{})) : gs;
+        }
+    }
+};
+
+// q3_K to q6_K on the decoders of the dense mat-vec, which take two rows at once: gate and up, or two rows of one expert
+template <ggml_type T> struct moe_mv_k {
+    static constexpr bool reordered = true;
+    static constexpr int  unit      = QK_K;
+    static constexpr int  bytes     = 0;
+};
+
+template <ggml_type T, bool GLU> struct moe_mv_f32_pair {
+    static constexpr int R        = GLU ? 1 : 2;
+    static constexpr int slm_size = 0;
+    using traits = ggml_sycl_esimd::esimd_reorder_q_traits<T>;
+
+    static ESIMD_INLINE void rows(const ggml_sycl_moe_mv & mv, size_t w_off, int iy, int row0, int nr, float * dst) {
+        const int     n     = mv.ncols / QK_K;
+        const size_t  nb    = (size_t) mv.nrows * n;
+        const float * y     = mv.y + (size_t) iy * mv.ncols;
+        const bool    has_b = GLU || nr > 1;
+        const auto    pa    = traits::make_ptrs((const uint8_t *) mv.w + w_off, nb);
+        const auto    pb    = traits::make_ptrs((const uint8_t *) (GLU ? mv.w_up : mv.w) + w_off, nb);
+        const size_t  ia    = (size_t) row0 * n;
+        const size_t  ibb   = GLU ? ia : ia + n;
+        simd<float, 32> a = 0.0f;
+        simd<float, 32> b = 0.0f;
+        for (int u = 0; u < n; ++u) {
+            simd<float, 256> yv = block_load<float, 256>(y + u * QK_K);
+            traits::mac_pair(pa, ia + u, pb, ibb + u, has_b, yv, a, b);
+        }
+        const float sa = reduce<float>(a, std::plus<>{});
+        const float sb = reduce<float>(b, std::plus<>{});
+        if constexpr (GLU) {
+            dst[0] = moe_mv_swiglu(sa, sb);
+        } else {
+            dst[0] = sa;
+            if (nr > 1) {
+                dst[1] = sb;
+            }
+        }
+    }
+};
 
 // Walks the (expert, R rows) units of one token with one thread per hardware thread slot: each thread takes every
 // n_threads-th unit, so there is one launch wave and no barrier in the main loop.
@@ -104,168 +264,308 @@ template <typename K> static void moe_mv_launch(const ggml_sycl_moe_mv & mv, dpc
                 const int     row0 = (u - e * n_units) * R;
                 const int32_t id   = mv.ids[e];
                 float *       dst  = (float *) ((char *) mv.dst + (size_t) e * mv.dst_stride) + row0;
-                const int     n    = std::min(R, mv.nrows - row0);
-                for (int r = 0; r < n; ++r) {
-                    // negative id: skipped slot
-                    dst[r] = id < 0 ? 0.0f : K::row(mv, (size_t) id * mv.expert_stride, mv.n_y == 1 ? 0 : e, row0 + r);
+                const int     nr   = std::min(R, mv.nrows - row0);
+                if (id < 0) { // skipped slot
+                    for (int r = 0; r < nr; ++r) {
+                        dst[r] = 0.0f;
+                    }
+                    continue;
                 }
+                K::rows(mv, (size_t) id * mv.expert_stride, mv.n_y == 1 ? 0 : e, row0, nr, dst);
             }
         });
 }
 
-// iq4_nl, canonical blocks, N: 32-value groups in one step
-struct moe_mv_iq4_nl {
-    static constexpr int R        = 2;
-    static constexpr int slm_size = 0;
+//
+// block decoders
+//
 
-    template <int N> static ESIMD_INLINE void step(const uint8_t * p, const float * y, simd<float, 16> & acc) {
-        constexpr int BS = sizeof(block_iq4_nl);
-        simd<uint32_t, N * BS / 4> raw = block_load<uint32_t, N * BS / 4>((const uint32_t *) p, element_aligned_tag{});
-        simd<float, 32 * N>        yv  = block_load<float, 32 * N>(y);
-        auto rb = raw.template bit_cast_view<uint8_t>();
-        auto rh = raw.template bit_cast_view<sycl::half>();
-        simd<uint16_t, 16 * N> q;
-        simd<sycl::half, N>    dh = rh.template select<N, BS / 2>(0);
-        simd<float, N>         d  = dh;
-#pragma unroll
-        for (int s = 0; s < N; ++s) {
-            q.template select<16, 1>(16 * s) = rb.template select<16, 1>(s * BS + 2);
-        }
-        simd<float, 16 * N> lo = moe_mv_iq4_values<16 * N>(q & 0xF);
-        simd<float, 16 * N> hi = moe_mv_iq4_values<16 * N>(q >> 4);
-#pragma unroll
-        for (int s = 0; s < N; ++s) {
-            simd<float, 16> t = yv.template select<16, 1>(32 * s) * lo.template select<16, 1>(16 * s) +
-                                yv.template select<16, 1>(32 * s + 16) * hi.template select<16, 1>(16 * s);
-            const float ds = d[s];
-            acc += t * ds;
-        }
-    }
+// spread the 4 low bits of each lane to the lowest bit of its 4 bytes
+template <int N> ESIMD_INLINE simd<uint32_t, N> moe_mv_spread_bits(simd<uint32_t, N> b) {
+    return ((b & 0xfu) * 0x00204081u) & 0x01010101u;
+}
 
-    static ESIMD_INLINE float row(const ggml_sycl_moe_mv & mv, size_t w_off, int iy, int row) {
-        const int       n = mv.ncols / 32;
-        const uint8_t * p = (const uint8_t *) mv.w + w_off + (size_t) row * n * sizeof(block_iq4_nl);
-        const float *   y = mv.y + (size_t) iy * mv.ncols;
-        simd<float, 16> acc = 0.0f;
-        int b = 0;
-        for (; b + 20 <= n; b += 20) {
-            step<20>(p + b * sizeof(block_iq4_nl), y + b * 32, acc);
-        }
-        for (; b + 8 <= n; b += 8) {
-            step<8>(p + b * sizeof(block_iq4_nl), y + b * 32, acc);
-        }
-        for (; b < n; b += 4) {
-            step<4>(p + b * sizeof(block_iq4_nl), y + b * 32, acc);
-        }
-        return moe_mv_sum<16>(acc);
+// N bytes of a canonical row, whose blocks may start at 2 mod 4
+template <int N> ESIMD_INLINE simd<uint8_t, N> moe_mv_load_bytes(const uint8_t * p) {
+    simd<uint8_t, N> r;
+    if ((uintptr_t) p & 2) {
+        constexpr int NW = (N + 2 + 3) / 4;
+        simd<uint32_t, NW> t = block_load<uint32_t, NW>((const uint32_t *) (p - 2), element_aligned_tag{});
+        r = t.template bit_cast_view<uint8_t>().template select<N, 1>(2);
+    } else {
+        constexpr int NW = (N + 3) / 4;
+        simd<uint32_t, NW> t = block_load<uint32_t, NW>((const uint32_t *) p, element_aligned_tag{});
+        r = t.template bit_cast_view<uint8_t>().template select<N, 1>(0);
     }
+    return r;
+}
+
+template <int N> ESIMD_INLINE simd<float, N> moe_mv_load_half(const uint8_t * p) {
+    simd<sycl::half, N> h = block_load<sycl::half, N>((const sycl::half *) p, element_aligned_tag{});
+    return simd<float, N>(h);
+}
+
+struct moe_mv_format {
+    static constexpr bool  reordered  = true;
+    static constexpr int   bytes      = 0;
+    static constexpr int   group      = 32;
+    static constexpr float offset     = 0.0f;
+    static constexpr bool  has_min    = false;
+    static constexpr int   grid_words = 0;
+    static const uint32_t * grid() { return nullptr; }
 };
 
-// q5_0 and q2_0, canonical blocks, int8 activation. The offsets of the formats come off through the activation sums.
-template <ggml_type TYPE> struct moe_mv_offset_dp4a {
-    static constexpr int R        = 4;
-    using SLM                     = moe_mv_slm<0>;
-    static constexpr int slm_size = SLM::size;
-    static constexpr int   row_bytes_128 = TYPE == GGML_TYPE_Q5_0 ? 4 * sizeof(block_q5_0) : 2 * sizeof(block_q2_0);
-    static constexpr float offset        = TYPE == GGML_TYPE_Q5_0 ? 16.0f : 1.0f;
+// q4_0, q4_1, q5_0, q5_1: 4 blocks of 32 values a unit
+template <typename B> struct moe_mv_q45 : moe_mv_format {
+    static constexpr bool  is_q5     = std::is_same_v<B, block_q5_0> || std::is_same_v<B, block_q5_1>;
+    static constexpr bool  has_min   = std::is_same_v<B, block_q4_1> || std::is_same_v<B, block_q5_1>;
+    static constexpr float offset    = has_min ? 0.0f : is_q5 ? 16.0f : 8.0f;
+    static constexpr bool  reordered = false;
+    static constexpr int   unit      = 128;
+    static constexpr int   bytes     = 4 * sizeof(B);
+    using steps                      = moe_mv_steps<5, 2, 1>;
 
-    static ESIMD_INLINE void prologue(const ggml_sycl_moe_mv & mv, int tid) {
-        moe_mv_quantize_y<SLM>(mv.y, mv.n_y * mv.ncols, tid);
-    }
-
-    // N groups of 32 values: 8 lanes of 4 values and one scale each
-    template <int N> static ESIMD_INLINE void decode(const uint8_t * p, simd<uint32_t, 8 * N> & w, simd<float, N> & d) {
-        constexpr int NW = row_bytes_128 * N / 4 / 4;
-        simd<uint32_t, NW> raw = block_load<uint32_t, NW>((const uint32_t *) p, element_aligned_tag{});
+    template <int NU, int N = 4 * NU>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t, size_t ib, simd<uint32_t, 8 * N> & w, simd<float, N> & sc, simd<float, N> & mn) {
+        constexpr int BS = sizeof(B);
+        constexpr int QH = has_min ? 4 : 2;
+        constexpr int QS = QH + (is_q5 ? 4 : 0);
+        simd<uint32_t, BS * N / 4> raw = block_load<uint32_t, BS * N / 4>((const uint32_t *) (p + ib * bytes), element_aligned_tag{});
         auto rb = raw.template bit_cast_view<uint8_t>();
         auto rh = raw.template bit_cast_view<sycl::half>();
-        if constexpr (TYPE == GGML_TYPE_Q5_0) {
-            constexpr int BS = sizeof(block_q5_0);
-            simd<uint8_t, 16 * N> qs;
-            simd<uint8_t, 4 * N>  qh;
+        simd<uint8_t, 16 * N> qs;
+#pragma unroll
+        for (int s = 0; s < N; ++s) {
+            qs.template select<16, 1>(16 * s) = rb.template select<16, 1>(s * BS + QS);
+        }
+        simd<sycl::half, N> dh = rh.template select<N, BS / 2>(0);
+        sc = dh;
+        if constexpr (has_min) {
+            simd<sycl::half, N> mh = rh.template select<N, BS / 2>(1);
+            mn = mh;
+        }
+        auto w2 = w.template bit_cast_view<uint32_t, N, 8>();
+        auto q2 = qs.template bit_cast_view<uint32_t, N, 4>();
+        w2.template select<N, 1, 4, 1>(0, 0) = q2 & 0x0f0f0f0fu;
+        w2.template select<N, 1, 4, 1>(0, 4) = (q2 >> 4) & 0x0f0f0f0fu;
+        if constexpr (is_q5) {
+            simd<uint8_t, 4 * N> qh;
 #pragma unroll
             for (int s = 0; s < N; ++s) {
-                qh.template select<4, 1>(4 * s)   = rb.template select<4, 1>(s * BS + 2);
-                qs.template select<16, 1>(16 * s) = rb.template select<16, 1>(s * BS + 6);
+                qh.template select<4, 1>(4 * s) = rb.template select<4, 1>(s * BS + QH);
             }
-            simd<sycl::half, N> dh = rh.template select<N, BS / 2>(0);
-            d = dh;
-            auto w2 = w.template bit_cast_view<uint32_t, N, 8>();
-            auto q2 = qs.template bit_cast_view<uint32_t, N, 4>();
-            w2.template select<N, 1, 4, 1>(0, 0) = q2 & 0x0f0f0f0fu;
-            w2.template select<N, 1, 4, 1>(0, 4) = (q2 >> 4) & 0x0f0f0f0fu;
             const simd<uint32_t, 8 * N> lane(0, 1);
             simd<uint32_t, N>           hw = qh.template bit_cast_view<uint32_t>();
             simd<uint32_t, 8 * N>       h  = hw.template replicate_vs_w_hs<N, 1, 8, 0>(0);
-            h = (((h >> ((lane & 7) * 4)) & 0xfu) * 0x00204081u) & 0x01010101u;
-            w |= h << 4;
-        } else {
-            constexpr int BS = sizeof(block_q2_0);
-            simd<uint32_t, 8 * N> x;
-#pragma unroll
-            for (int s = 0; s < N / 2; ++s) {
-                x.template select<16, 1>(16 * s) = rb.template select<16, 1>(s * BS + 2);
-                const sycl::half ds = rh[s * BS / 2];
-                const float      df = ds;
-                d.template select<2, 1>(2 * s) = df;
-            }
-            w = (x | (x << 6) | (x << 12) | (x << 18)) & 0x03030303u;
+            w |= moe_mv_spread_bits<8 * N>(h >> ((lane & 7) * 4)) << 4;
         }
-    }
-
-    template <int N> static ESIMD_INLINE float step(const uint8_t * p, int g) {
-        simd<uint32_t, 8 * N> w;
-        simd<float, N>        d;
-        decode<N>(p, w, d);
-        simd<int32_t, 8 * N> yq = slm_block_load<int32_t, 8 * N>(SLM::yq + g * 32);
-        simd<float, N>       yd = slm_block_load<float, N>(SLM::yd + g * sizeof(float));
-        simd<int32_t, N>     ys = slm_block_load<int32_t, N>(SLM::ys + g * sizeof(int32_t));
-        simd<int32_t, N>     s  = moe_mv_dp4a_sums<8 * N, N>(yq, w);
-        return moe_mv_sum<N>((convert<float>(s) - convert<float>(ys) * offset) * d * yd);
-    }
-
-    static ESIMD_INLINE float row(const ggml_sycl_moe_mv & mv, size_t w_off, int iy, int row) {
-        const int       n   = mv.ncols / 32;
-        const uint8_t * p   = (const uint8_t *) mv.w + w_off + (size_t) row * (n / 4) * row_bytes_128;
-        float           sum = 0.0f;
-        int b = 0;
-        for (; b + 20 <= n; b += 20) {
-            sum += step<20>(p + b / 4 * row_bytes_128, iy * n + b);
-        }
-        for (; b + 8 <= n; b += 8) {
-            sum += step<8>(p + b / 4 * row_bytes_128, iy * n + b);
-        }
-        for (; b < n; b += 4) {
-            sum += step<4>(p + b / 4 * row_bytes_128, iy * n + b);
-        }
-        return sum;
     }
 };
 
-// The grid formats, reordered, int8 activation. decode() gives the 64 lanes of 4 signed weights of each block and the
-// scale of each group of 32 (iq3) or 16 (iq2_s) values.
+// q2_0: 2 blocks of 64 values a unit
+struct moe_mv_q2_0 : moe_mv_format {
+    static constexpr float offset    = 1.0f;
+    static constexpr bool  reordered = false;
+    static constexpr int   unit      = 128;
+    static constexpr int   bytes     = 2 * sizeof(block_q2_0);
+    using steps                      = moe_mv_steps<5, 2, 1>;
 
-// [qs 64] [qh 8] [signs 32] [d, scales 6] per block
-struct moe_mv_iq3_s {
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t, size_t ib, simd<uint32_t, 32 * N> & w, simd<float, 4 * N> & sc, simd<float, 4 * N> &) {
+        constexpr int BS = sizeof(block_q2_0);
+        simd<uint32_t, bytes * N / 4> raw = block_load<uint32_t, bytes * N / 4>((const uint32_t *) (p + ib * bytes), element_aligned_tag{});
+        auto rb = raw.template bit_cast_view<uint8_t>();
+        auto rh = raw.template bit_cast_view<sycl::half>();
+        simd<uint32_t, 32 * N> x;
+#pragma unroll
+        for (int s = 0; s < 2 * N; ++s) {
+            x.template select<16, 1>(16 * s) = rb.template select<16, 1>(s * BS + 2);
+            const sycl::half ds = rh[s * BS / 2];
+            const float      df = ds;
+            sc.template select<2, 1>(2 * s) = df;
+        }
+        w = (x | (x << 6) | (x << 12) | (x << 18)) & 0x03030303u;
+    }
+};
+
+// q1_0: one block of 128 sign bits a unit
+struct moe_mv_q1_0 : moe_mv_format {
+    static constexpr bool reordered = false;
+    static constexpr int  unit      = QK1_0;
+    static constexpr int  bytes     = sizeof(block_q1_0);
+    using steps                     = moe_mv_steps<4, 2, 1>;
+
+    template <int N> static ESIMD_INLINE void mac(const uint8_t * p, size_t, size_t ib, simd<float, 128 * N> & y, simd<float, 16> & acc) {
+        simd<uint8_t, bytes * N> raw = moe_mv_load_bytes<bytes * N>(p + ib * bytes);
+        auto rw = raw.template bit_cast_view<uint16_t>();
+        auto rh = raw.template bit_cast_view<sycl::half>();
+        auto yb = y.template bit_cast_view<uint32_t>();
+        const simd<uint32_t, 16> shift(31, -1);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            simd<float, 16> t = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                // a cleared bit is -d: flip the sign of y
+                const uint32_t       neg = ~(uint32_t) rw[k * bytes / 2 + 1 + s];
+                simd<uint32_t, 16>   m   = (simd<uint32_t, 16>(neg) << shift) & 0x80000000u;
+                simd<uint32_t, 16>   v   = yb.template select<16, 1>(128 * k + 16 * s) ^ m;
+                t += v.template bit_cast_view<float>();
+            }
+            const sycl::half dh = rh[k * bytes / 2];
+            const float      d  = dh;
+            acc += t * d;
+        }
+    }
+};
+
+// E2M1 codes, 4 to a lane: twice the value plus 12
+template <int N> ESIMD_INLINE simd<uint32_t, N> moe_mv_e2m1(simd<uint32_t, N> c) {
+    simd<uint32_t, N> b0 = c & 0x01010101u;
+    simd<uint32_t, N> b1 = (c >> 1) & 0x01010101u;
+    simd<uint32_t, N> b2 = (c >> 2) & 0x01010101u;
+    simd<uint32_t, N> h0 = b0 & b2;
+    simd<uint32_t, N> h1 = b1 & b2;
+    // 0 1 2 3 4 6 8 12
+    simd<uint32_t, N> v  = (c & 0x07070707u) + h0 + (h1 << 1) + ((h0 & h1) << 1);
+    simd<uint32_t, N> m  = ((c >> 3) & 0x01010101u) * 0xffu;
+    return v + 0x0c0c0c0cu - ((v & m) << 1);
+}
+
+// mxfp4: 4 blocks of 32 values a unit
+struct moe_mv_mxfp4 : moe_mv_format {
+    static constexpr float offset = 12.0f;
+    static constexpr int   unit   = 128;
+    using steps                   = moe_mv_steps<5, 2, 1>;
+
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 32 * N> & w, simd<float, 4 * N> & sc, simd<float, 4 * N> &) {
+        simd<uint32_t, 16 * N> q  = block_load<uint32_t, 16 * N>((const uint32_t *) (p + ib * 64), element_aligned_tag{});
+        simd<uint32_t, N>      ew = block_load<uint32_t, N>((const uint32_t *) (p + nb * 64 + ib * 4), element_aligned_tag{});
+        auto w2 = w.template bit_cast_view<uint32_t, 4 * N, 8>();
+        auto q2 = q.template bit_cast_view<uint32_t, 4 * N, 4>();
+        w2.template select<4 * N, 1, 4, 1>(0, 0) = q2 & 0x0f0f0f0fu;
+        w2.template select<4 * N, 1, 4, 1>(0, 4) = (q2 >> 4) & 0x0f0f0f0fu;
+        w = moe_mv_e2m1<32 * N>(w);
+        // GGML_E8M0_TO_FP32_HALF
+        simd<uint32_t, 4 * N> e    = ew.template bit_cast_view<uint8_t>();
+        simd<uint32_t, 4 * N> bits = e << 23;
+        bits.merge(0x00400000u, e == 0);
+        simd<float, 4 * N> f = bits.template bit_cast_view<float>();
+        sc = f * 0.5f;
+    }
+};
+
+// nvfp4: 2 blocks of 64 values a unit
+struct moe_mv_nvfp4 : moe_mv_format {
+    static constexpr int   group     = 16;
+    static constexpr float offset    = 12.0f;
+    static constexpr bool  reordered = false;
+    static constexpr int   unit      = 128;
+    static constexpr int   bytes     = 2 * sizeof(block_nvfp4);
+    using steps                      = moe_mv_steps<5, 2, 1>;
+
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t, size_t ib, simd<uint32_t, 32 * N> & w, simd<float, 8 * N> & sc, simd<float, 8 * N> &) {
+        simd<uint32_t, 18 * N> raw = block_load<uint32_t, 18 * N>((const uint32_t *) (p + ib * bytes), element_aligned_tag{});
+        simd<uint32_t, 2 * N>  dw  = raw.template select<2 * N, 9>(0);
+        auto w2 = w.template bit_cast_view<uint32_t, 8 * N, 4>();
+        simd<uint32_t, 16 * N> q;
+#pragma unroll
+        for (int s = 0; s < 2 * N; ++s) {
+            q.template select<8, 1>(8 * s) = raw.template select<8, 1>(9 * s + 1);
+        }
+        auto q2 = q.template bit_cast_view<uint32_t, 8 * N, 2>();
+        w2.template select<8 * N, 1, 2, 1>(0, 0) = q2 & 0x0f0f0f0fu;
+        w2.template select<8 * N, 1, 2, 1>(0, 2) = (q2 >> 4) & 0x0f0f0f0fu;
+        w = moe_mv_e2m1<32 * N>(w);
+        // ggml_ue4m3_to_fp32
+        simd<uint32_t, 8 * N> x = dw.template bit_cast_view<uint8_t>();
+        simd<uint32_t, 8 * N> e = (x >> 3) & 15u;
+        simd<uint32_t, 8 * N> m = x & 7u;
+        simd<uint32_t, 8 * N> b = ((e + 119u) << 23) | (m << 20);
+        sc = b.template bit_cast_view<float>();
+        sc.merge(simd<float, 8 * N>(m) * (1.0f / 1024.0f), e == 0);
+        sc.merge(0.0f, x == 0x7fu);
+    }
+};
+
+// q2_K: [qs 64] [scales and mins 16] [d, dmin 4] per block
+struct moe_mv_q2_k : moe_mv_format {
+    static constexpr int  group   = 16;
+    static constexpr bool has_min = true;
+    static constexpr int  unit    = QK_K;
+    using steps                   = moe_mv_steps<4, 2, 1>;
+
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 16 * N> & sc, simd<float, 16 * N> & mn) {
+        simd<uint32_t, 16 * N>  q  = block_load<uint32_t, 16 * N>((const uint32_t *) (p + ib * 64), element_aligned_tag{});
+        simd<uint32_t, 4 * N>   sw = block_load<uint32_t, 4 * N>((const uint32_t *) (p + nb * 64 + ib * 16), element_aligned_tag{});
+        simd<uint32_t, N>       dw = block_load<uint32_t, N>((const uint32_t *) (p + nb * 80 + ib * 4), element_aligned_tag{});
+        simd<uint32_t, 16 * N>  s  = sw.template bit_cast_view<uint8_t>();
+        simd<float, 2 * N>      dm = dw.template bit_cast_view<sycl::half>();
+        sc = s & 0xfu;
+        mn = s >> 4;
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const float d = dm[2 * k];
+            const float m = dm[2 * k + 1];
+            sc.template select<16, 1>(16 * k) *= d;
+            mn.template select<16, 1>(16 * k) *= -m;
+        }
+#pragma unroll
+        for (int h = 0; h < 2 * N; ++h) {
+            simd<uint32_t, 8> qh = q.template select<8, 1>(8 * h);
+#pragma unroll
+            for (int s4 = 0; s4 < 4; ++s4) {
+                w.template select<8, 1>(32 * h + 8 * s4) = (qh >> (2 * s4)) & 0x03030303u;
+            }
+        }
+    }
+};
+
+// negate the bytes of each 4-byte lane whose bit is set in sgn (4 bits per lane), the bytes are 1..127
+template <int N> ESIMD_INLINE simd<uint32_t, N> moe_mv_apply_signs(simd<uint32_t, N> grid, simd<uint32_t, N> sgn) {
+    simd<uint32_t, N> m = moe_mv_spread_bits<N>(sgn);
+    return (grid ^ (m * 0xffu)) + m;
+}
+
+// The 8 signs of an 8-value grid entry from their 7-bit field, the 8th is the parity of the 7 bits.
+template <int N> ESIMD_INLINE simd<uint32_t, N> moe_mv_signs7(simd<uint32_t, N> s7) {
+    return s7 | ((cbit(s7) & 1u) << 7);
+}
+
+// 64 lanes from 32 8-value grid entries and their sign bytes
+ESIMD_INLINE simd<uint32_t, 64> moe_mv_grid8(simd<uint32_t, 32> idx, simd<uint32_t, 32> sgn) {
+    const simd<uint32_t, 64> half4 = (simd<uint32_t, 64>(0, 1) & 1) * 4;
+    simd<uint32_t, 64> off = idx.replicate_vs_w_hs<32, 1, 2, 0>(0);
+    simd<uint32_t, 64> sg  = sgn.replicate_vs_w_hs<32, 1, 2, 0>(0);
+    off = off * (uint32_t) sizeof(uint64_t) + half4;
+    return moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sg >> half4);
+}
+
+// iq3_s: [qs 64] [qh 8] [signs 32] [d, scales 6] per block
+struct moe_mv_iq3_s : moe_mv_format {
     static constexpr int grid_words = 512;
-    static constexpr int n_scales   = 8;
+    static constexpr int unit       = QK_K;
+    using steps                     = moe_mv_steps<4, 2, 1>;
     static const uint32_t * grid() { return iq3s_grid; }
 
-    template <int NB> static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * NB> & w, simd<float, 8 * NB> & sc) {
-        simd<uint8_t, 64 * NB> qs   = block_load<uint8_t, 64 * NB>(p + ib * 64);
-        simd<uint8_t, 8 * NB>  qh   = block_load<uint8_t, 8 * NB>(p + nb * 64 + ib * 8);
-        simd<uint8_t, 32 * NB> sg   = block_load<uint8_t, 32 * NB>(p + nb * 72 + ib * 32);
-        simd<uint16_t, 3 * NB> meta = block_load<uint16_t, 3 * NB>((const uint16_t *) (p + nb * 104 + ib * 6), element_aligned_tag{});
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 8 * N> & sc, simd<float, 8 * N> &) {
+        simd<uint8_t, 64 * N> qs   = block_load<uint8_t, 64 * N>(p + ib * 64);
+        simd<uint8_t, 8 * N>  qh   = block_load<uint8_t, 8 * N>(p + nb * 64 + ib * 8);
+        simd<uint8_t, 32 * N> sg   = block_load<uint8_t, 32 * N>(p + nb * 72 + ib * 32);
+        simd<uint16_t, 3 * N> meta = block_load<uint16_t, 3 * N>((const uint16_t *) (p + nb * 104 + ib * 6), element_aligned_tag{});
         const simd<uint32_t, 64> lane(0, 1);
 #pragma unroll
-        for (int k = 0; k < NB; ++k) {
+        for (int k = 0; k < N; ++k) {
             simd<uint32_t, 64> qh64 = qh.template replicate_vs_w_hs<8, 1, 8, 0>(8 * k);
             simd<uint32_t, 64> idx  = qs.template select<64, 1>(64 * k);
             idx |= ((qh64 >> (lane & 7)) & 1u) << 8;
             simd<uint32_t, 64> off  = idx * (uint32_t) sizeof(uint32_t);
             simd<uint32_t, 64> sgn  = sg.template replicate_vs_w_hs<32, 1, 2, 0>(32 * k);
-            sgn = (sgn >> ((lane & 1) * 4)) & 0xfu;
-            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sgn);
+            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sgn >> ((lane & 1) * 4));
 
             const sycl::half dh = meta.template bit_cast_view<sycl::half>()[3 * k];
             const float      d  = dh;
@@ -279,62 +579,110 @@ struct moe_mv_iq3_s {
     }
 };
 
-// [qs 64, scales and signs 32] [d 2] per block, the 8th sign of a group is the parity of its 7 bits
-struct moe_mv_iq3_xxs {
+// iq3_xxs: [qs 64, scales and signs 32] [d 2] per block
+struct moe_mv_iq3_xxs : moe_mv_format {
     static constexpr int grid_words = 256;
-    static constexpr int n_scales   = 8;
+    static constexpr int unit       = QK_K;
+    using steps                     = moe_mv_steps<4, 2, 1>;
     static const uint32_t * grid() { return iq3xxs_grid; }
 
-    template <int NB> static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * NB> & w, simd<float, 8 * NB> & sc) {
-        simd<uint8_t, 96 * NB> q  = block_load<uint8_t, 96 * NB>(p + ib * 96);
-        simd<sycl::half, NB>   dh = block_load<sycl::half, NB>((const sycl::half *) (p + nb * 96) + ib, element_aligned_tag{});
-        simd<float, NB>        d  = dh;
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 8 * N> & sc, simd<float, 8 * N> &) {
+        simd<uint8_t, 96 * N> q = block_load<uint8_t, 96 * N>(p + ib * 96);
+        simd<float, N>        d = moe_mv_load_half<N>(p + nb * 96 + ib * 2);
         const simd<uint32_t, 64> lane(0, 1);
         const simd<uint32_t, 64> shift7 = ((lane & 7) >> 1) * 7;
 #pragma unroll
-        for (int k = 0; k < NB; ++k) {
+        for (int k = 0; k < N; ++k) {
             simd<uint32_t, 64> idx = q.template select<64, 1>(96 * k);
             simd<uint32_t, 64> off = idx * (uint32_t) sizeof(uint32_t);
             simd<uint8_t, 32>  sb  = q.template select<32, 1>(96 * k + 64);
             simd<uint32_t, 8>  aux = sb.template bit_cast_view<uint32_t>();
-            simd<uint32_t, 8>  s4  = aux >> 28;
-            simd<float, 8>     s4f = s4;
+            simd<float, 8>     s4f = aux >> 28;
             const float        dk  = d[k];
             sc.template select<8, 1>(8 * k) = (s4f + 0.5f) * (0.5f * dk);
 
             simd<uint32_t, 64> aux64 = aux.template replicate_vs_w_hs<8, 1, 8, 0>(0);
-            simd<uint32_t, 64> s7    = (aux64 >> shift7) & 127u;
-            simd<uint32_t, 64> s8    = s7 | ((cbit(s7) & 1u) << 7);
-            simd<uint32_t, 64> sgn   = (s8 >> ((lane & 1) * 4)) & 0xfu;
-            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sgn);
+            simd<uint32_t, 64> sgn   = moe_mv_signs7<64>((aux64 >> shift7) & 127u);
+            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sgn >> ((lane & 1) * 4));
         }
     }
 };
 
-// [qs 32, signs 32] [qh 8] [scales 8] [d 2] per block, a grid entry is 8 values
-struct moe_mv_iq2_s {
+// iq2_xxs: [4 grid indices, scale and signs 8] * 8 [d 2] per block
+struct moe_mv_iq2_xxs : moe_mv_format {
+    static constexpr int grid_words = 512;
+    static constexpr int unit       = QK_K;
+    using steps                     = moe_mv_steps<4, 2, 1>;
+    static const uint32_t * grid() { return (const uint32_t *) iq2xxs_grid; }
+
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 8 * N> & sc, simd<float, 8 * N> &) {
+        simd<uint32_t, 16 * N> q = block_load<uint32_t, 16 * N>((const uint32_t *) (p + ib * 64), element_aligned_tag{});
+        simd<float, N>         d = moe_mv_load_half<N>(p + nb * 64 + ib * 2);
+        const simd<uint32_t, 32> lane(0, 1);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            simd<uint32_t, 8>  iw  = q.template select<8, 2>(16 * k);
+            simd<uint32_t, 8>  aux = q.template select<8, 2>(16 * k + 1);
+            simd<uint32_t, 32> idx = iw.template bit_cast_view<uint8_t>();
+            simd<uint32_t, 32> a32 = aux.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+            w.template select<64, 1>(64 * k) = moe_mv_grid8(idx, moe_mv_signs7<32>((a32 >> ((lane & 3) * 7)) & 127u));
+            simd<float, 8> s4f = aux >> 28;
+            const float    dk  = d[k];
+            sc.template select<8, 1>(8 * k) = (s4f + 0.5f) * (0.25f * dk);
+        }
+    }
+};
+
+// iq2_xs: [grid index and signs 2] * 32 [scales 8] [d 2] per block
+struct moe_mv_iq2_xs : moe_mv_format {
+    static constexpr int group      = 16;
+    static constexpr int grid_words = 1024;
+    static constexpr int unit       = QK_K;
+    using steps                     = moe_mv_steps<4, 2, 1>;
+    static const uint32_t * grid() { return (const uint32_t *) iq2xs_grid; }
+
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 16 * N> & sc, simd<float, 16 * N> &) {
+        simd<uint32_t, 16 * N> q  = block_load<uint32_t, 16 * N>((const uint32_t *) (p + ib * 64), element_aligned_tag{});
+        simd<uint32_t, 2 * N>  sw = block_load<uint32_t, 2 * N>((const uint32_t *) (p + nb * 64 + ib * 8), element_aligned_tag{});
+        simd<float, N>         d  = moe_mv_load_half<N>(p + nb * 72 + ib * 2);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            simd<uint32_t, 32> e = q.template bit_cast_view<uint16_t>().template select<32, 1>(32 * k);
+            w.template select<64, 1>(64 * k) = moe_mv_grid8(e & 511u, moe_mv_signs7<32>(e >> 9));
+            simd<uint32_t, 8> s8 = sw.template bit_cast_view<uint8_t>().template select<8, 1>(8 * k);
+            simd<float, 8>    lf = s8 & 0xfu;
+            simd<float, 8>    hf = s8 >> 4;
+            const float       dk = d[k];
+            sc.template select<8, 2>(16 * k)     = (lf + 0.5f) * (0.25f * dk);
+            sc.template select<8, 2>(16 * k + 1) = (hf + 0.5f) * (0.25f * dk);
+        }
+    }
+};
+
+// iq2_s: [qs 32, signs 32] [qh 8] [scales 8] [d 2] per block
+struct moe_mv_iq2_s : moe_mv_format {
+    static constexpr int group      = 16;
     static constexpr int grid_words = 2048;
-    static constexpr int n_scales   = 16;
+    static constexpr int unit       = QK_K;
+    using steps                     = moe_mv_steps<4, 2, 1>;
     static const uint32_t * grid() { return (const uint32_t *) iq2s_grid; }
 
-    template <int NB> static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * NB> & w, simd<float, 16 * NB> & sc) {
-        simd<uint8_t, 64 * NB> qs = block_load<uint8_t, 64 * NB>(p + ib * 64);
-        simd<uint8_t, 8 * NB>  qh = block_load<uint8_t, 8 * NB>(p + nb * 64 + ib * 8);
-        simd<uint8_t, 8 * NB>  sb = block_load<uint8_t, 8 * NB>(p + nb * 72 + ib * 8);
-        simd<sycl::half, NB>   dh = block_load<sycl::half, NB>((const sycl::half *) (p + nb * 80) + ib, element_aligned_tag{});
-        simd<float, NB>        d  = dh;
-        const simd<uint32_t, 64> lane(0, 1);
-        const simd<uint32_t, 64> half4 = (lane & 1) * 4;
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t nb, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 16 * N> & sc, simd<float, 16 * N> &) {
+        simd<uint8_t, 64 * N> qs = block_load<uint8_t, 64 * N>(p + ib * 64);
+        simd<uint8_t, 8 * N>  qh = block_load<uint8_t, 8 * N>(p + nb * 64 + ib * 8);
+        simd<uint8_t, 8 * N>  sb = block_load<uint8_t, 8 * N>(p + nb * 72 + ib * 8);
+        simd<float, N>        d  = moe_mv_load_half<N>(p + nb * 80 + ib * 2);
+        const simd<uint32_t, 32> lane(0, 1);
 #pragma unroll
-        for (int k = 0; k < NB; ++k) {
-            simd<uint32_t, 64> lo   = qs.template replicate_vs_w_hs<32, 1, 2, 0>(64 * k);
-            simd<uint32_t, 64> qh64 = qh.template replicate_vs_w_hs<8, 1, 8, 0>(8 * k);
-            simd<uint32_t, 64> idx  = lo | (((qh64 >> (((lane >> 1) & 3) * 2)) & 3u) << 8);
-            simd<uint32_t, 64> off  = idx * (uint32_t) sizeof(uint64_t) + half4;
-            simd<uint32_t, 64> sgn  = qs.template replicate_vs_w_hs<32, 1, 2, 0>(64 * k + 32);
-            sgn = (sgn >> half4) & 0xfu;
-            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sgn);
-
+        for (int k = 0; k < N; ++k) {
+            simd<uint32_t, 32> lo   = qs.template select<32, 1>(64 * k);
+            simd<uint32_t, 32> sgn  = qs.template select<32, 1>(64 * k + 32);
+            simd<uint32_t, 32> qh32 = qh.template replicate_vs_w_hs<8, 1, 4, 0>(8 * k);
+            w.template select<64, 1>(64 * k) = moe_mv_grid8(lo | (((qh32 >> ((lane & 3) * 2)) & 3u) << 8), sgn);
             simd<uint32_t, 8> s8 = sb.template select<8, 1>(8 * k);
             simd<float, 8>    lf = s8 & 0xfu;
             simd<float, 8>    hf = s8 >> 4;
@@ -345,92 +693,137 @@ struct moe_mv_iq2_s {
     }
 };
 
-ESIMD_INLINE float moe_mv_swiglu(const float g, const float u) {
-    return g / (1.0f + sycl::exp(-g)) * u;
+// iq1_s and iq1_m weights are scale * (g +- 1/8) with g in -1..1: the codes are 8 * (g + 1) + 1 +- 1
+ESIMD_INLINE simd<uint32_t, 64> moe_mv_iq1_codes(simd<uint32_t, 32> idx, simd<uint32_t, 32> neg) {
+    const simd<uint32_t, 64> half4 = (simd<uint32_t, 64>(0, 1) & 1) * 4;
+    simd<uint32_t, 32> g   = slm_gather<uint32_t, 32>(idx * (uint32_t) sizeof(uint32_t));
+    simd<uint32_t, 64> g64 = g.replicate_vs_w_hs<32, 1, 2, 0>(0);
+    simd<uint32_t, 32> add = (neg ^ 1u) * 0x02020202u;
+    simd<uint32_t, 64> a64 = add.replicate_vs_w_hs<32, 1, 2, 0>(0);
+    return (((g64 >> half4) & 0x0f0f0f0fu) << 3) + a64;
 }
 
-// N: blocks in one step
-template <typename F> struct moe_mv_grid_glu {
-    static constexpr int R        = 1;
-    using SLM                     = moe_mv_slm<F::grid_words>;
-    static constexpr int slm_size = SLM::size;
+struct moe_mv_iq1 : moe_mv_format {
+    static constexpr bool  reordered  = false;
+    static constexpr float offset     = 9.0f;
+    static constexpr int   grid_words = NGRID_IQ1S;
+    static constexpr int   unit       = QK_K;
+    using steps                       = moe_mv_steps<4, 2, 1>;
+    static const uint32_t * grid() { return iq1s_grid_gpu; }
+};
 
-    static ESIMD_INLINE void prologue(const ggml_sycl_moe_mv & mv, int tid) {
-        moe_mv_stage_grid(F::grid(), F::grid_words, tid);
-        moe_mv_quantize_y<SLM>(mv.y, mv.n_y * mv.ncols, tid);
-    }
-
-    template <int N>
-    static ESIMD_INLINE float dot(const uint8_t * p, size_t nb, size_t ib, simd<int32_t, 64 * N> yq, simd<float, F::n_scales * N> yd) {
-        constexpr int NS = F::n_scales * N;
-        simd<uint32_t, 64 * N> w;
-        simd<float, NS>        sc;
-        F::template decode<N>(p, nb, ib, w, sc);
-        simd<int32_t, NS> s = moe_mv_dp4a_sums<64 * N, NS>(yq, w);
-        return moe_mv_sum<NS>(convert<float>(s) * sc * yd);
-    }
+// iq1_s: [d 2] [qs 32] [3 high index bits per entry, scale and sign of the delta 2] * 8
+struct moe_mv_iq1_s : moe_mv_iq1 {
+    static constexpr int bytes = sizeof(block_iq1_s);
 
     template <int N>
-    static ESIMD_INLINE void step(const uint8_t * pg, const uint8_t * pu, size_t nb, size_t ib, int b, int yb, float & g, float & u) {
-        simd<int32_t, 64 * N> yq = slm_block_load<int32_t, 64 * N>(SLM::yq + (yb + b) * QK_K);
-        simd<float, 8 * N>    y8 = slm_block_load<float, 8 * N>(SLM::yd + (yb + b) * 8 * sizeof(float));
-        simd<float, F::n_scales * N> yd = y8.template replicate_vs_w_hs<8 * N, 1, F::n_scales / 8, 0>(0);
-        g += dot<N>(pg, nb, ib + b, yq, yd);
-        u += dot<N>(pu, nb, ib + b, yq, yd);
-    }
-
-    static ESIMD_INLINE float row(const ggml_sycl_moe_mv & mv, size_t w_off, int iy, int row) {
-        const int       n  = mv.ncols / QK_K;
-        const size_t    nb = (size_t) mv.nrows * n;
-        const size_t    ib = (size_t) row * n;
-        const uint8_t * pg = (const uint8_t *) mv.w + w_off;
-        const uint8_t * pu = (const uint8_t *) mv.w_up + w_off;
-        float g = 0.0f;
-        float u = 0.0f;
-        int b = 0;
-        for (; b + 4 <= n; b += 4) {
-            step<4>(pg, pu, nb, ib, b, iy * n, g, u);
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 8 * N> & sc, simd<float, 8 * N> &) {
+        simd<uint8_t, bytes * N> raw = moe_mv_load_bytes<bytes * N>(p + ib * bytes);
+        const simd<uint32_t, 32> lane(0, 1);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            simd<uint32_t, 32> lo  = raw.template select<32, 1>(k * bytes + 2);
+            simd<uint32_t, 8>  qh  = raw.template bit_cast_view<uint16_t>().template select<8, 1>((k * bytes + 34) / 2);
+            simd<uint32_t, 32> h32 = qh.template replicate_vs_w_hs<8, 1, 4, 0>(0);
+            w.template select<64, 1>(64 * k) = moe_mv_iq1_codes(lo | (((h32 >> ((lane & 3) * 3)) & 7u) << 8), h32 >> 15);
+            const sycl::half dh = raw.template bit_cast_view<sycl::half>()[k * bytes / 2];
+            const float      d  = dh;
+            simd<float, 8>   s  = ((qh >> 12) & 7u) * 2u + 1u;
+            sc.template select<8, 1>(8 * k) = s * (0.125f * d);
         }
-        for (; b + 2 <= n; b += 2) {
-            step<2>(pg, pu, nb, ib, b, iy * n, g, u);
-        }
-        if (b < n) {
-            step<1>(pg, pu, nb, ib, b, iy * n, g, u);
-        }
-        return moe_mv_swiglu(g, u);
     }
 };
 
-// iq4_xs, reordered: [qs 128] [d, scales_h, scales_l 8] per block, f32 activation
-struct moe_mv_iq4_xs_glu {
-    static constexpr int R        = 1;
-    static constexpr int slm_size = 0;
-    static constexpr int max_blocks = 16;
+// iq1_m: [qs 32] [3 high index bits and the sign of the delta, 4 bits per entry] * 32 [3-bit scales, d 8]
+struct moe_mv_iq1_m : moe_mv_iq1 {
+    static constexpr int group = 16;
+    static constexpr int bytes = sizeof(block_iq1_m);
 
-    struct meta {
-        simd<uint32_t, max_blocks> dh; // d | scales_h << 16
-        simd<uint32_t, max_blocks> sl;
-    };
-
-    // all block records of the row in one round
-    static ESIMD_INLINE meta load_meta(const uint8_t * rec, const int n) {
-        const simd<uint32_t, max_blocks> lane(0, 1);
-        const simd_mask<max_blocks>      in_row = lane < (uint32_t) n;
-        meta m;
-        m.dh = gather<uint32_t, max_blocks>((const uint32_t *) rec, simd<uint32_t, max_blocks>(lane * 8u), in_row);
-        m.sl = gather<uint32_t, max_blocks>((const uint32_t *) rec, simd<uint32_t, max_blocks>(lane * 8u + 4u), in_row);
-        return m;
+    template <int N>
+    static ESIMD_INLINE void decode(const uint8_t * p, size_t, size_t ib, simd<uint32_t, 64 * N> & w, simd<float, 16 * N> & sc, simd<float, 16 * N> &) {
+        simd<uint32_t, bytes * N / 4> rw = block_load<uint32_t, bytes * N / 4>((const uint32_t *) (p + ib * bytes), element_aligned_tag{});
+        auto raw = rw.template bit_cast_view<uint8_t>();
+        const simd<uint32_t, 32> lane(0, 1);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            simd<uint32_t, 32> lo  = raw.template select<32, 1>(k * bytes);
+            simd<uint8_t, 16>  qh  = raw.template select<16, 1>(k * bytes + 32);
+            simd<uint32_t, 32> h32 = qh.template replicate_vs_w_hs<16, 1, 2, 0>(0);
+            h32 = (h32 >> ((lane & 1) * 4)) & 0xfu;
+            w.template select<64, 1>(64 * k) = moe_mv_iq1_codes(lo | ((h32 & 7u) << 8), h32 >> 3);
+            simd<uint32_t, 4>  s16 = rw.template bit_cast_view<uint16_t>().template select<4, 1>((k * bytes + 48) / 2);
+            simd<uint32_t, 4>  top = (s16 >> 12) << (simd<uint32_t, 4>(0, 1) * 4);
+            simd<uint16_t, 1>  db  = (uint16_t) reduce<uint32_t>(top, std::plus<>{});
+            const sycl::half   dh  = db.template bit_cast_view<sycl::half>()[0];
+            const float        d   = dh;
+            simd<uint32_t, 16> s   = s16.template replicate_vs_w_hs<4, 1, 4, 0>(0);
+            simd<float, 16>    sf  = ((s >> ((simd<uint32_t, 16>(0, 1) & 3) * 3)) & 7u) * 2u + 1u;
+            sc.template select<16, 1>(16 * k) = sf * (0.125f * d);
+        }
     }
+};
 
-    static ESIMD_INLINE void block(const uint8_t * qs, const meta & m, const int b, simd<float, 256> & y, simd<float, 16> & acc) {
-        const simd<uint32_t, 8> sub(0, 1);
-        simd<uint16_t, 128> q  = block_load<uint8_t, 128>(qs);
+// iq4_nl code to value: a polynomial fit, exact after rounding
+template <int N> ESIMD_INLINE simd<float, N> moe_mv_iq4_values(simd<uint16_t, N> n) {
+    using h = sycl::half;
+    simd<h, N> x = n;
+    x -= h(7.5f);
+    simd<h, N> p = h(1.447913936e-04f);
+    p = p * x + h(1.084357675e-03f);
+    p = p * x + h(6.978526453e-02f);
+    p = p * x + h(-1.134981564e-01f);
+    p = p * x + h(1.161644985e+01f);
+    p = p * x + h(-4.417674999e+00f);
+    simd<float, N> pf = p;
+    return rnde<float, N>(pf);
+}
+
+// iq4_nl: 4 blocks of 32 values a unit
+struct moe_mv_iq4_nl : moe_mv_format {
+    static constexpr bool reordered = false;
+    static constexpr int  unit      = 128;
+    static constexpr int  bytes     = 4 * sizeof(block_iq4_nl);
+    using steps                     = moe_mv_steps<5, 2, 1>;
+
+    template <int NU> static ESIMD_INLINE void mac(const uint8_t * p, size_t, size_t ib, simd<float, 128 * NU> & y, simd<float, 16> & acc) {
+        constexpr int BS = sizeof(block_iq4_nl);
+        constexpr int N  = 4 * NU;
+        simd<uint32_t, N * BS / 4> raw = block_load<uint32_t, N * BS / 4>((const uint32_t *) (p + ib * bytes), element_aligned_tag{});
+        auto rb = raw.template bit_cast_view<uint8_t>();
+        auto rh = raw.template bit_cast_view<sycl::half>();
+        simd<uint16_t, 16 * N> q;
+        simd<sycl::half, N>    dh = rh.template select<N, BS / 2>(0);
+        simd<float, N>         d  = dh;
+#pragma unroll
+        for (int s = 0; s < N; ++s) {
+            q.template select<16, 1>(16 * s) = rb.template select<16, 1>(s * BS + 2);
+        }
+        simd<float, 16 * N> lo = moe_mv_iq4_values<16 * N>(q & 0xF);
+        simd<float, 16 * N> hi = moe_mv_iq4_values<16 * N>(q >> 4);
+#pragma unroll
+        for (int s = 0; s < N; ++s) {
+            simd<float, 16> t = y.template select<16, 1>(32 * s) * lo.template select<16, 1>(16 * s) +
+                                y.template select<16, 1>(32 * s + 16) * hi.template select<16, 1>(16 * s);
+            const float ds = d[s];
+            acc += t * ds;
+        }
+    }
+};
+
+// iq4_xs: [qs 128] [d, scales_h, scales_l 8] per block
+struct moe_mv_iq4_xs : moe_mv_format {
+    static constexpr int unit = QK_K;
+    using steps               = moe_mv_steps<1>;
+
+    template <int N> static ESIMD_INLINE void mac(const uint8_t * p, size_t nb, size_t ib, simd<float, 256> & y, simd<float, 16> & acc) {
+        simd<uint16_t, 128> q  = block_load<uint8_t, 128>(p + ib * 128);
+        simd<uint32_t, 2>   m  = block_load<uint32_t, 2>((const uint32_t *) (p + nb * 128 + ib * 8), element_aligned_tag{});
         simd<float, 128>    lo = moe_mv_iq4_values<128>(q & 0xF);
         simd<float, 128>    hi = moe_mv_iq4_values<128>(q >> 4);
-        simd<uint32_t, 1>   dh = m.dh[b];
-        const uint32_t      sl = m.sl[b];
-        const uint32_t      sh = dh[0] >> 16;
-        const sycl::half    d  = dh.template bit_cast_view<sycl::half>()[0];
+        const simd<uint32_t, 8> sub(0, 1);
+        const uint32_t      sl = m[1];
+        const uint32_t      sh = m[0] >> 16;
+        const sycl::half    d  = m.template bit_cast_view<sycl::half>()[0];
         const float         df = d;
         simd<uint32_t, 8>   ls = ((sl >> (sub * 4u)) & 0xFu) | (((sh >> (sub * 2u)) & 3u) << 4);
         simd<float, 8>      sc = (convert<float>(ls) - 32.0f) * df;
@@ -442,85 +835,154 @@ struct moe_mv_iq4_xs_glu {
             acc += t * ss;
         }
     }
+};
 
-    static ESIMD_INLINE float row(const ggml_sycl_moe_mv & mv, size_t w_off, int iy, int row) {
-        const int       n   = mv.ncols / QK_K;
-        const size_t    nb  = (size_t) mv.nrows * n;
-        const size_t    ib  = (size_t) row * n;
-        const uint8_t * pg  = (const uint8_t *) mv.w + w_off;
-        const uint8_t * pu  = (const uint8_t *) mv.w_up + w_off;
-        const float *   y   = mv.y + (size_t) iy * mv.ncols;
-        const meta      mg  = load_meta(pg + nb * 128 + ib * 8, n);
-        const meta      mu  = load_meta(pu + nb * 128 + ib * 8, n);
-        simd<float, 16> g   = 0.0f;
-        simd<float, 16> u   = 0.0f;
-        for (int b = 0; b < n; ++b) {
-            simd<float, 256> yv = block_load<float, 256>(y + b * QK_K);
-            block(pg + (ib + b) * 128, mg, b, yv, g);
-            block(pu + (ib + b) * 128, mu, b, yv, u);
+// f16, bf16 and f32
+template <typename T> struct moe_mv_float : moe_mv_format {
+    static constexpr bool reordered = false;
+    static constexpr int  unit      = 128;
+    static constexpr int  bytes     = 128 * sizeof(T);
+    using steps                     = moe_mv_steps<4, 2, 1>;
+
+    template <int N> static ESIMD_INLINE void mac(const uint8_t * p, size_t, size_t ib, simd<float, 128 * N> & y, simd<float, 16> & acc) {
+        constexpr int NV = 128 * N;
+        simd<uint32_t, NV * sizeof(T) / 4> raw = block_load<uint32_t, NV * sizeof(T) / 4>((const uint32_t *) (p + ib * bytes), element_aligned_tag{});
+        simd<float, NV> w;
+        if constexpr (std::is_same_v<T, sycl::ext::oneapi::bfloat16>) {
+            simd<uint32_t, NV> b = raw.template bit_cast_view<uint16_t>();
+            b <<= 16;
+            w = b.template bit_cast_view<float>();
+        } else {
+            simd<T, NV> t = raw.template bit_cast_view<T>();
+            w = t;
         }
-        return moe_mv_swiglu(moe_mv_sum<16>(g), moe_mv_sum<16>(u));
+#pragma unroll
+        for (int s = 0; s < NV / 16; ++s) {
+            acc += y.template select<16, 1>(16 * s) * w.template select<16, 1>(16 * s);
+        }
     }
 };
 
-bool ggml_sycl_moe_mv_esimd(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream) {
-    // steps of 128 values keep every load on a 4-byte boundary
-    if (mv.ncols % 128 != 0 || (uintptr_t) mv.w % 4 != 0 || mv.expert_stride % 4 != 0) {
-        return false;
-    }
-    const bool y_fits_slm = mv.n_y * mv.ncols <= MOE_MV_MAX_Y;
-    if (mv.type == GGML_TYPE_IQ4_NL && !mv.reordered) {
-        moe_mv_launch<moe_mv_iq4_nl>(mv, stream);
-    } else if (mv.type == GGML_TYPE_Q5_0 && !mv.reordered && y_fits_slm) {
-        moe_mv_launch<moe_mv_offset_dp4a<GGML_TYPE_Q5_0>>(mv, stream);
-    } else if (mv.type == GGML_TYPE_Q2_0 && !mv.reordered && y_fits_slm) {
-        moe_mv_launch<moe_mv_offset_dp4a<GGML_TYPE_Q2_0>>(mv, stream);
-    } else {
-        return false;
-    }
-    return true;
-}
+// f8_e4m3
+struct moe_mv_f8_e4m3 : moe_mv_format {
+    static constexpr bool reordered = false;
+    static constexpr int  unit      = 128;
+    static constexpr int  bytes     = 128;
+    using steps                     = moe_mv_steps<2, 1>;
 
-bool ggml_sycl_moe_mv_glu_esimd_supported(const ggml_sycl_moe_mv & mv) {
-    if (mv.ncols % QK_K != 0 || (uintptr_t) mv.w % 4 != 0 || (uintptr_t) mv.w_up % 4 != 0 || mv.expert_stride % 4 != 0) {
-        return false;
+    template <int N> static ESIMD_INLINE void mac(const uint8_t * p, size_t, size_t ib, simd<float, 128 * N> & y, simd<float, 16> & acc) {
+        constexpr int NV = 128 * N;
+        simd<uint32_t, NV / 4> raw = block_load<uint32_t, NV / 4>((const uint32_t *) (p + ib * bytes), element_aligned_tag{});
+        simd<uint32_t, NV> x  = raw.template bit_cast_view<uint8_t>();
+        simd<uint32_t, NV> ax = x & 0x7Fu;
+        // see ggml_f8_e4m3_to_fp32: rebias the exponent, subnormals are M * 2^-9, 0x7F is NaN
+        simd<uint32_t, NV> b   = (ax << 20) + (120u << 23);
+        simd<float, NV>    sub = convert<float>(ax) * (1.0f / 512.0f);
+        b.merge(sub.template bit_cast_view<uint32_t>(), ax < 8u);
+        b.merge(simd<uint32_t, NV>(0x7FC00000u), ax == 0x7Fu);
+        b |= (x & 0x80u) << 24;
+        simd<float, NV> w = b.template bit_cast_view<float>();
+#pragma unroll
+        for (int s = 0; s < NV / 16; ++s) {
+            acc += y.template select<16, 1>(16 * s) * w.template select<16, 1>(16 * s);
+        }
     }
-    switch (mv.type) {
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ2_S:
-            return mv.n_y * mv.ncols <= MOE_MV_MAX_Y;
-        case GGML_TYPE_IQ4_XS:
-            return mv.ncols <= moe_mv_iq4_xs_glu::max_blocks * QK_K;
-        default:
-            return false;
-    }
-}
+};
 
-bool ggml_sycl_moe_mv_glu_esimd(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream) {
-    if (!mv.reordered || !ggml_sycl_moe_mv_glu_esimd_supported(mv)) {
-        return false;
+// q8_0: 4 blocks of 32 values a unit
+struct moe_mv_q8_0 : moe_mv_format {
+    static constexpr int unit = 128;
+    using steps               = moe_mv_steps<2, 1>;
+
+    template <int N> static ESIMD_INLINE void mac(const uint8_t * p, size_t nb, size_t ib, simd<float, 128 * N> & y, simd<float, 16> & acc) {
+        simd<int8_t, 128 * N> q = block_load<int8_t, 128 * N>((const int8_t *) (p + ib * 128));
+        simd<float, 128 * N>  w = convert<float>(q);
+        simd<float, 4 * N>    d = moe_mv_load_half<4 * N>(p + nb * 128 + ib * 8);
+#pragma unroll
+        for (int s = 0; s < 4 * N; ++s) {
+            simd<float, 16> t = y.template select<16, 1>(32 * s) * w.template select<16, 1>(32 * s) +
+                                y.template select<16, 1>(32 * s + 16) * w.template select<16, 1>(32 * s + 16);
+            const float ds = d[s];
+            acc += t * ds;
+        }
     }
-    switch (mv.type) {
-        case GGML_TYPE_IQ3_S:   moe_mv_launch<moe_mv_grid_glu<moe_mv_iq3_s>>(mv, stream); return true;
-        case GGML_TYPE_IQ3_XXS: moe_mv_launch<moe_mv_grid_glu<moe_mv_iq3_xxs>>(mv, stream); return true;
-        case GGML_TYPE_IQ2_S:   moe_mv_launch<moe_mv_grid_glu<moe_mv_iq2_s>>(mv, stream); return true;
-        case GGML_TYPE_IQ4_XS:  moe_mv_launch<moe_mv_iq4_xs_glu>(mv, stream);       return true;
+};
+
+// calls fn with the kernel of the type, false if it has none
+template <bool GLU, typename Fn> static bool moe_mv_dispatch(ggml_type type, Fn && fn) {
+#define MOE_MV_INT8(F) fn(moe_mv_int8<F, GLU>{}, F{}, true)
+#define MOE_MV_F32(F)  fn(moe_mv_f32<F, GLU>{}, F{}, false)
+#define MOE_MV_K(T)    fn(moe_mv_f32_pair<T, GLU>{}, moe_mv_k<T>{}, false)
+    switch (type) {
+        case GGML_TYPE_Q1_0:    return MOE_MV_F32(moe_mv_q1_0);
+        case GGML_TYPE_Q2_0:    return MOE_MV_INT8(moe_mv_q2_0);
+        case GGML_TYPE_Q4_0:    return MOE_MV_INT8(moe_mv_q45<block_q4_0>);
+        case GGML_TYPE_Q4_1:    return MOE_MV_INT8(moe_mv_q45<block_q4_1>);
+        case GGML_TYPE_Q5_0:    return MOE_MV_INT8(moe_mv_q45<block_q5_0>);
+        case GGML_TYPE_Q5_1:    return MOE_MV_INT8(moe_mv_q45<block_q5_1>);
+        case GGML_TYPE_Q8_0:    return MOE_MV_F32(moe_mv_q8_0);
+        case GGML_TYPE_MXFP4:   return MOE_MV_INT8(moe_mv_mxfp4);
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_F8_E4M3:
+            // always have a weight scale, which must be applied before the SWIGLU
+            if constexpr (GLU) {
+                return false;
+            } else {
+                return type == GGML_TYPE_NVFP4 ? MOE_MV_INT8(moe_mv_nvfp4) : MOE_MV_F32(moe_mv_f8_e4m3);
+            }
+        case GGML_TYPE_Q2_K:    return MOE_MV_INT8(moe_mv_q2_k);
+        case GGML_TYPE_Q3_K:    return MOE_MV_K(GGML_TYPE_Q3_K);
+        case GGML_TYPE_Q4_K:    return MOE_MV_K(GGML_TYPE_Q4_K);
+        case GGML_TYPE_Q5_K:    return MOE_MV_K(GGML_TYPE_Q5_K);
+        case GGML_TYPE_Q6_K:    return MOE_MV_K(GGML_TYPE_Q6_K);
+        case GGML_TYPE_IQ1_S:   return MOE_MV_INT8(moe_mv_iq1_s);
+        case GGML_TYPE_IQ1_M:   return MOE_MV_INT8(moe_mv_iq1_m);
+        case GGML_TYPE_IQ2_XXS: return MOE_MV_INT8(moe_mv_iq2_xxs);
+        case GGML_TYPE_IQ2_XS:  return MOE_MV_INT8(moe_mv_iq2_xs);
+        case GGML_TYPE_IQ2_S:   return MOE_MV_INT8(moe_mv_iq2_s);
+        case GGML_TYPE_IQ3_XXS: return MOE_MV_INT8(moe_mv_iq3_xxs);
+        case GGML_TYPE_IQ3_S:   return MOE_MV_INT8(moe_mv_iq3_s);
+        case GGML_TYPE_IQ4_NL:  return MOE_MV_F32(moe_mv_iq4_nl);
+        case GGML_TYPE_IQ4_XS:  return MOE_MV_F32(moe_mv_iq4_xs);
+        case GGML_TYPE_F16:     return MOE_MV_F32(moe_mv_float<sycl::half>);
+        case GGML_TYPE_BF16:    return MOE_MV_F32(moe_mv_float<sycl::ext::oneapi::bfloat16>);
+        case GGML_TYPE_F32:     return MOE_MV_F32(moe_mv_float<float>);
         default:                return false;
     }
+#undef MOE_MV_INT8
+#undef MOE_MV_F32
+#undef MOE_MV_K
+}
+
+template <typename F> static bool moe_mv_fits(const ggml_sycl_moe_mv & mv, const bool int8_y) {
+    // blocks of an odd number of 2-byte words are loaded from any 2-byte boundary, everything else needs 4 bytes
+    const size_t align = F::bytes % 4 != 0 ? 2 : 4;
+    return mv.reordered == F::reordered && mv.ncols % F::unit == 0 && (!int8_y || mv.n_y * mv.ncols <= MOE_MV_MAX_Y) &&
+           ((uintptr_t) mv.w | (uintptr_t) mv.w_up | mv.expert_stride) % align == 0;
+}
+
+bool ggml_sycl_moe_mv_esimd_supported(const ggml_sycl_moe_mv & mv) {
+    return moe_mv_dispatch<false>(mv.type, [&](auto, auto format, bool int8_y) { return moe_mv_fits<decltype(format)>(mv, int8_y); });
+}
+
+bool ggml_sycl_moe_mv_esimd(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream) {
+    auto launch = [&](auto kernel, auto format, bool int8_y) {
+        if (!moe_mv_fits<decltype(format)>(mv, int8_y)) {
+            return false;
+        }
+        moe_mv_launch<decltype(kernel)>(mv, stream);
+        return true;
+    };
+    return mv.w_up ? moe_mv_dispatch<true>(mv.type, launch) : moe_mv_dispatch<false>(mv.type, launch);
 }
 
 #else
 
+bool ggml_sycl_moe_mv_esimd_supported(const ggml_sycl_moe_mv &) {
+    return false;
+}
+
 bool ggml_sycl_moe_mv_esimd(const ggml_sycl_moe_mv &, dpct::queue_ptr) {
-    return false;
-}
-
-bool ggml_sycl_moe_mv_glu_esimd(const ggml_sycl_moe_mv &, dpct::queue_ptr) {
-    return false;
-}
-
-bool ggml_sycl_moe_mv_glu_esimd_supported(const ggml_sycl_moe_mv &) {
     return false;
 }
 

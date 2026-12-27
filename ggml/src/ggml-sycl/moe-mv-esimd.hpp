@@ -3,12 +3,14 @@
 
 #include "common.hpp"
 
-// Routed-expert mat-vec of one token, with the f32 activation as input.
+// Routed-expert mat-vec of one token, with the f32 activation as input:
+//   dst = w * y                    without w_up
+//   dst = swiglu(w * y, w_up * y)  with it
 struct ggml_sycl_moe_mv {
     ggml_type       type;
     bool            reordered;
-    const void *    w;       // expert weights, the gate for the GLU kernels
-    const void *    w_up;    // GLU kernels only
+    const void *    w;       // expert weights, the gate with w_up
+    const void *    w_up;    // up weights of the same type and layout, or null
     const float *   y;       // one activation row, or one per routed expert
     const int32_t * ids;
     float *         dst;
@@ -20,13 +22,10 @@ struct ggml_sycl_moe_mv {
     size_t          dst_stride;
 };
 
-// dst = w * y for each routed expert. False if the type, layout or shape is not covered, nothing is launched then.
+// true if there is a kernel for the type, layout and shape
+bool ggml_sycl_moe_mv_esimd_supported(const ggml_sycl_moe_mv & mv);
+
+// Launches the kernel. False if there is none, nothing is launched then.
 bool ggml_sycl_moe_mv_esimd(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream);
-
-// dst = swiglu(w * y, w_up * y) for each routed expert.
-bool ggml_sycl_moe_mv_glu_esimd(const ggml_sycl_moe_mv & mv, dpct::queue_ptr stream);
-
-// true if ggml_sycl_moe_mv_glu_esimd() takes the type and shape once the weights are reordered
-bool ggml_sycl_moe_mv_glu_esimd_supported(const ggml_sycl_moe_mv & mv);
 
 #endif // GGML_SYCL_MOE_MV_ESIMD_HPP

@@ -1983,18 +1983,6 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(enum ggml_type src0_type, const vo
     return true;
 }
 
-bool ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(enum ggml_type src0_type, const void * vx_gate, const void * vx_up,
-                                                  const float * y, const int32_t * ids_dev, float * dst_base, int ncols,
-                                                  int nrows, int n_experts_used, size_t expert_weight_stride,
-                                                  size_t dst_row_stride, size_t src1_row_stride, dpct::queue_ptr stream) {
-    if (src0_type != GGML_TYPE_Q3_K || ncols % QK_K != 0) {
-        return false;
-    }
-    moe_reorder_esimd_launch<GGML_TYPE_Q3_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows, n_experts_used, 1,
-        expert_weight_stride, dst_row_stride, src1_row_stride, 0, 0, 0, GGML_GLU_OP_SWIGLU, stream);
-    return true;
-}
-
 bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
                                                         const void * vx, const void * vgate, const float * y,
                                                         float * dst, int ncols, int nrows, dpct::queue_ptr stream) {
