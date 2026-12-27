@@ -1500,6 +1500,13 @@ struct mtmd_model_loader {
                         hparams.image_pad_ov      = PAD_NONE;
                         hparams.n_merge = 2; // coarse path pixel shuffle, 2B default
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
+                        if (hparams.image_size <= 0 || hparams.patch_size <= 0 || hparams.n_merge <= 1 ||
+                                hparams.image_size % hparams.patch_size != 0 ||
+                                (hparams.image_size / hparams.patch_size) % hparams.n_merge != 0) {
+                            throw std::runtime_error(mtmd_format(
+                                "%s: granite-docling-v2 requires a positive image size and a scale factor greater than 1 that divides the patch grid\n",
+                                __func__));
+                        }
 
                         // crop_to_patches tiling budget, defaults mirror the HF image processor
                         hparams.preproc_max_patches = 32;
