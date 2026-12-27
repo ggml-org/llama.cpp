@@ -1575,6 +1575,34 @@ static void test_all(const std::string & title, std::function<void(const TestCas
 
     test({
         FAILURE,
+        "maxLength outside int range",
+        R"({"type": "string", "maxLength": 4294967296})",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "minItems outside int range",
+        R"({"type": "array", "minItems": 4294967296})",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "minLength exceeds maxLength",
+        R"({"type": "string", "minLength": 5, "maxLength": 2})",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "minItems exceeds maxItems",
+        R"({"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 2})",
+        ""
+    });
+
+    test({
+        FAILURE,
         "allOf with a $ref cycle",
         R"""({
             "allOf": [{"$ref": "#/$defs/a"}],

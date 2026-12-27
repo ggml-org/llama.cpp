@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -104,6 +105,15 @@ static void test_string(testing & t) {
         t.assert_equal("format", common_chat_schema::FORMAT_NONE, s.format);
         t.assert_equal("min_length", 0, s.min_length);
         t.assert_equal("max_length", -1, s.max_length);
+    });
+
+    t.test("maximum supported count", [](testing & t) {
+        const int max_count = std::numeric_limits<int>::max();
+        auto doc = parse(R"({"type": "string", "minLength": )" + std::to_string(max_count) +
+                         R"(, "maxLength": )" + std::to_string(max_count) + "}");
+        const auto & s = root<common_chat_schema_string>(t, doc);
+        t.assert_equal("min_length", max_count, s.min_length);
+        t.assert_equal("max_length", max_count, s.max_length);
     });
 
     t.test("all keywords are kept", [](testing & t) {
@@ -486,6 +496,19 @@ static void test_errors(testing & t) {
         assert_error(t, R"({"oneOf": []})", "#/oneOf: must not be empty");
         assert_error(t, R"({"anyOf": {}})", "#/anyOf: must be an array of schemas");
         assert_error(t, R"({"anyOf": [{"type": "string"}, {"items": {"type": "x"}}]})", "#/anyOf/1/items: unrecognized type x");
+    });
+
+    t.test("out-of-range counts", [](testing & t) {
+        assert_error(t, R"({"type": "string", "minLength": -4294967296})", "#: minLength must be a non-negative integer");
+        assert_error(t, R"({"type": "string", "maxLength": 4294967296})", "#: maxLength must be a non-negative integer no greater than ");
+        assert_error(t, R"({"type": "array", "minItems": 4294967296})", "#: minItems must be a non-negative integer no greater than ");
+        assert_error(t, R"({"type": "array", "prefixItems": [{}], "maxItems": 18446744073709551615})", "#: maxItems must be a non-negative integer no greater than ");
+    });
+
+    t.test("contradictory counts", [](testing & t) {
+        assert_error(t, R"({"type": "string", "minLength": 5, "maxLength": 2})", "#: minLength must not exceed maxLength");
+        assert_error(t, R"({"properties": {"a": {"type": "array", "minItems": 1, "maxItems": 0}}})",
+                     "#/properties/a: minItems must not exceed maxItems");
     });
 
     t.test("keywords", [](testing & t) {
