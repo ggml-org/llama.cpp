@@ -10,27 +10,25 @@ message(STATUS "Found OpenVINO: ${OpenVINO_DIR} (found version \"${OpenVINO_VERS
 file(GLOB_RECURSE GGML_HEADERS_OPENVINO CONFIGURE_DEPENDS "*.h" "*.hpp")
 file(GLOB_RECURSE GGML_SOURCES_OPENVINO CONFIGURE_DEPENDS "*.cpp")
 
-# the key of the compiled model cache holds this hash, so a model that older code converted is not used again
-# not named .h: in an in-source build, the globs above would find it
-set(GGML_OPENVINO_SOURCE_HASH_INC "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-hash.inc")
-# changes when a file is added or removed, also when no other file changes
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-list.txt" CONTENT "${GGML_SOURCES_OPENVINO};${GGML_HEADERS_OPENVINO}")
-add_custom_command(
-    OUTPUT "${GGML_OPENVINO_SOURCE_HASH_INC}"
-    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUTPUT=${GGML_OPENVINO_SOURCE_HASH_INC}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/source-hash.cmake"
-    DEPENDS ${GGML_SOURCES_OPENVINO} ${GGML_HEADERS_OPENVINO} source-hash.cmake
-            "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-list.txt"
-    VERBATIM
-)
+# part of the key of the compiled model cache, so a model that older code converted is not used again
+set(hashes "")
+foreach (file IN LISTS GGML_SOURCES_OPENVINO GGML_HEADERS_OPENVINO)
+    file(SHA256 ${file} hash)
+    string(APPEND hashes ${hash})
+endforeach()
+string(SHA256 hash ${hashes})
+string(SUBSTRING ${hash} 0 16 hash)
+# .inc: in an in-source build, the glob above does not find it
+file(GENERATE OUTPUT ggml-openvino-source-hash.inc CONTENT "#define GGML_OPENVINO_SOURCE_HASH 0x${hash}ull\n")
+# run CMake again when a source file changes, to update the hash
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GGML_SOURCES_OPENVINO} ${GGML_HEADERS_OPENVINO})
 
 ggml_add_backend_library(ggml-openvino
     ${GGML_SOURCES_OPENVINO}
     ${GGML_HEADERS_OPENVINO}
-    "${GGML_OPENVINO_SOURCE_HASH_INC}"
 )
 
-target_include_directories(ggml-openvino PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(ggml-openvino PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
 target_link_libraries(ggml-openvino PRIVATE openvino::runtime openvino::threading OpenCL::OpenCL)
 

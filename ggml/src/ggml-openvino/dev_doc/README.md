@@ -119,7 +119,6 @@ Backend files, relative to `ggml/src/ggml-openvino/`:
 | `utils.cpp` | `ov_graph_compute()`: compute-branch filtering, static, dynamic and naive paths, compiled reuse, binding, recurrent row moves and writeback |
 | `ggml-openvino-file*.cpp` | Model file reads (Linux, Windows) that restore released host weights (`GGML_OPENVINO_RELEASE_WEIGHTS`) |
 | `model-cache.cpp` | Compiled model cache on disk: fingerprint, `cache_settings[]`, manifest, NPU weights file, source file identity |
-| `source-hash.cmake` | Build step: writes the hash of the source files, which is part of the fingerprint |
 | `ggml-quants.cpp` | Extraction and requantization of the GGUF weights |
 | `device/npu_config.cpp` | NPU plugin properties: prefill, decode, GDN and MoE compile configs |
 | `device/npu_quant_policy.cpp` | NPU weight layouts and the token embedding layout |
@@ -252,7 +251,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 - For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
 - NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables, and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
 - Rule: a setting that changes the converted or compiled graph goes into `cache_settings[]` (raw value) or `extra_cfg` (effective value). Otherwise a run with another value imports a wrong blob.
-- The build computes the hash of the source files (`source-hash.cmake`). A change in any `.cpp`, `.h` or `.hpp` file of the backend, also in a comment, gives new keys. So the backend does not use a blob that an older version of these files converted, and there is no cache version to increase. The hash does not cover ggml code outside the backend directory.
+- CMake computes the hash of the source files (`CMakeLists.txt`), and the build runs CMake again when one of them changes. A change in any `.cpp`, `.h` or `.hpp` file of the backend, also in a comment, gives new keys. So the backend does not use a blob that an older version of these files converted, and there is no cache version to increase. The hash does not cover ggml code outside the backend directory.
 
 ### Cache-only mode
 
