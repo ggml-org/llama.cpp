@@ -922,8 +922,10 @@ void process_shaders() {
     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
-    string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
-    string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+    string_to_spv("dsv4_hc_pre_f32",   "dsv4_hc_pre.comp",  {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+    string_to_spv("dsv4_hc_pre_bf16",  "dsv4_hc_pre.comp",  {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}});
+    string_to_spv("dsv4_hc_post_f32",  "dsv4_hc_post.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+    string_to_spv("dsv4_hc_post_bf16", "dsv4_hc_post.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
     string_to_spv("top_k_rows_i32", "top_k_rows.comp", {{"OUT_TYPE", "int"}, {"IS_LIST", "1"}});
@@ -1082,7 +1084,8 @@ void process_shaders() {
     string_to_spv("ssm_scan_prefill_f32", "ssm_scan_prefill.comp", {});
     string_to_spv("ssm_scan_f32", "ssm_scan_cm2.comp", {}, true, false, true);
 
-    string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+    string_to_spv("ssm_conv_f32",  "ssm_conv.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float"}});
+    string_to_spv("ssm_conv_bf16", "ssm_conv.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}, {"DATA_A_BF16", "1"}, {"DATA_D_BF16", "1"}});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 

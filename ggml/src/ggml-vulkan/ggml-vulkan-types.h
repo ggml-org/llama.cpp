@@ -1143,10 +1143,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_argmax_f32;
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
-    vk_pipeline pipeline_dsv4_hc_pre_f32;
-    vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
-    vk_pipeline pipeline_dsv4_hc_post_f32;
-    vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    // [src/dst 0=fp32,1=bf16][gated]
+    vk_pipeline pipeline_dsv4_hc_pre[2][2];
+    // [src/dst 0=fp32,1=bf16][comb]
+    vk_pipeline pipeline_dsv4_hc_post[2][2];
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
@@ -1183,9 +1183,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_prefill_f32_d256;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d96;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d128;
-    vk_pipeline pipeline_ssm_conv_f32;
-    vk_pipeline pipeline_ssm_conv_silu_f32;
-    vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    // [src0/dst 0=fp32,1=bf16][0=plain,1=silu,2=bias+silu]
+    vk_pipeline pipeline_ssm_conv[2][3];
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
