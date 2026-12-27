@@ -329,6 +329,15 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    // layer value in llama_model_expert_used_override that applies to all layers with experts
+    #define LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL (-1)
+
+    // per-layer override of the number of experts routed per token (top-k) in MoE models
+    struct llama_model_expert_used_override {
+        int32_t  layer;         // 0-based layer index, or LLAMA_MODEL_EXPERT_USED_OVERRIDE_ALL
+        uint32_t n_expert_used; // experts used for this layer; 0 terminates the list
+    };
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -358,6 +367,9 @@ extern "C" {
 
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
+
+        // per-layer MoE expert routing overrides, terminated by an entry with n_expert_used == 0
+        const struct llama_model_expert_used_override * expert_used_overrides;
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights

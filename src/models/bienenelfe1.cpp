@@ -128,7 +128,9 @@ llama_model_bienenelfe1::graph::graph(const llm_graph_params & params)
         ggml_tensor * selection = ggml_add(ctx0, logits, layer.ffn_exp_probs_b);
         cb(selection, "ffn_moe_logits_biased", il);
 
-        ggml_tensor * selected = ggml_argsort_top_k(ctx0, selection, n_expert_used);
+        const int64_t n_expert_used_il = hparams.n_expert_used(il);
+
+        ggml_tensor * selected = ggml_argsort_top_k(ctx0, selection, n_expert_used_il);
         cb(selected, "ffn_moe_topk", il);
 
         ggml_tensor * moe_out = build_moe_ffn(cur,
@@ -137,7 +139,7 @@ llama_model_bienenelfe1::graph::graph(const llm_graph_params & params)
                 layer.ffn_gate_exps,
                 layer.ffn_down_exps,
                 nullptr,
-                n_expert, n_expert_used,
+                n_expert, n_expert_used_il,
                 LLM_FFN_SILU, hparams.expert_weights_norm, 1.0f,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il,
