@@ -114,6 +114,9 @@ struct ggml_metal_op {
 
     int debug_graph;
 
+    // concurrent mul_mm threadgroups in flight since the last memory barrier
+    int64_t n_conc_tgs = 0;
+
 private:
     ggml_cgraph * gf;
 
@@ -157,6 +160,8 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
 }
 
 static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
+    ctx->n_conc_tgs = 0;
+
     if (!ctx->mem_ranges) {
         return true;
     }
@@ -2842,6 +2847,220 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
 }
 
+// Shared constants for Metal 4 tensor_ops split-K partitioning (64x128 tile).
+static constexpr int64_t N_MM_SPLIT_K_MIN_N          = GGML_METAL_MMA_ROWS_MAX + 1; // strictly above few-row MMA (16) and mul_mv_ext (8)
+static constexpr int64_t N_MM_SPLIT_K_MIN_K          = 1024;
+static constexpr int64_t N_MM_SPLIT_K_MAX_SPLITS     = 16;
+static constexpr int64_t N_MM_SPLIT_K_MAX_TMP_FLOATS = 1536 * 1024; // 6 MiB cap
+static constexpr int64_t N_MM_SPLIT_K_NRA            = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y; // 64
+static constexpr int64_t N_MM_SPLIT_K_NRB            = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X; // 128
+
+// Empirical target threadgroup count per Apple Silicon tier to fill under-occupied small-M / large-K grids on the Metal 4 tensor matmul path.
+static int64_t ggml_metal_mul_mm_target_tgs(const ggml_metal_device_props * props_dev) {
+    switch (props_dev->device_id) {
+        case GGML_METAL_DEVICE_M5_ULTRA: return 320;
+        case GGML_METAL_DEVICE_M5_MAX:   return 160;
+        case GGML_METAL_DEVICE_M5_PRO:   return 80;
+        default:                         return 64;
+    }
+}
+
+// Compute split-K parameters for (M, N, K, batch) given K alignment step and device target threadgroups.
+static void ggml_metal_op_mul_mat_split_params(
+        int64_t M, int64_t N, int64_t K, int64_t batch,
+        int64_t step, int64_t target_tgs,
+        int * out_nsplit, int32_t * out_nk) {
+    *out_nsplit = 1;
+    *out_nk     = 0;
+
+    if (N < N_MM_SPLIT_K_MIN_N || K < N_MM_SPLIT_K_MIN_K || K > INT32_MAX - N_MM_NK_TOTAL ||
+        M <= 0 || M > INT32_MAX || N > INT32_MAX || batch <= 0) {
+        return;
+    }
+
+    if (M > (N_MM_SPLIT_K_MAX_TMP_FLOATS / 2) / batch) {
+        return;
+    }
+    const int64_t ne_mb = M * batch;
+    if (N > (N_MM_SPLIT_K_MAX_TMP_FLOATS / 2) / ne_mb) {
+        return;
+    }
+
+    const int64_t ne     = ne_mb * N;
+    const int64_t stride = (int64_t) GGML_PAD((uint64_t) ne, 4);
+
+    const int64_t m_tiles = ((M + N_MM_SPLIT_K_NRA - 1) / N_MM_SPLIT_K_NRA) * batch;
+    const int64_t n_tiles = (N + N_MM_SPLIT_K_NRB - 1) / N_MM_SPLIT_K_NRB;
+    if (m_tiles <= 0 || n_tiles <= 0 || m_tiles >= target_tgs / 2 || n_tiles > (target_tgs / 2) / m_tiles) {
+        return;
+    }
+
+    const int64_t base_tgs = m_tiles * n_tiles;
+    if (base_tgs >= target_tgs / 2) {
+        return;
+    }
+
+    const int64_t min_k_per_split = std::max<int64_t>(step, (ne <= 65536) ? 128 : 256);
+    if (K < 2 * min_k_per_split) {
+        return;
+    }
+
+    const int64_t max_by_k   = K / min_k_per_split;
+    const int64_t max_by_mem = N_MM_SPLIT_K_MAX_TMP_FLOATS / stride;
+
+    int64_t nsplit_want = target_tgs / base_tgs;
+    nsplit_want = std::min<int64_t>({ nsplit_want, max_by_k, max_by_mem, N_MM_SPLIT_K_MAX_SPLITS });
+    if (nsplit_want <= 1) {
+        return;
+    }
+
+    const int64_t nsteps = (K + step - 1) / step;
+    const int64_t steps  = std::max<int64_t>(1, (nsteps + nsplit_want - 1) / nsplit_want);
+    if (steps > INT32_MAX / step) {
+        return;
+    }
+
+    const int32_t nk     = (int32_t) (steps * step);
+    const int64_t nsplit = (K + nk - 1) / nk;
+
+    if (nsplit > 1 && batch <= INT32_MAX / nsplit && nsplit * stride <= N_MM_SPLIT_K_MAX_TMP_FLOATS) {
+        *out_nsplit = (int) nsplit;
+        *out_nk     = nk;
+    }
+}
+
+// Address-independent eligibility check shared between get_alloc_size() and execution.
+static bool ggml_metal_op_mul_mat_can_split_k(
+        const ggml_tensor * op,
+        const ggml_metal_device_props * props_dev,
+        int64_t * out_step,
+        int64_t * out_target_tgs) {
+    if (!op || !op->src[0] || !op->src[1] || !props_dev ||
+        !props_dev->has_tensor || !props_dev->has_simdgroup_mm ||
+        ggml_is_empty(op) || op->view_src != nullptr || !ggml_is_contiguous(op) || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size) ||
+        !ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
+        return false;
+    }
+
+    // Split-K applies only to the Metal 4 tensor path (not the prec_f32 non-tensor path)
+    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && op->src[1]->type == GGML_TYPE_F32;
+    if (prec_f32) {
+        return false;
+    }
+
+    if (op->ne[0] != op->src[0]->ne[1] || op->ne[1] != op->src[1]->ne[1] ||
+        op->ne[2] != op->src[1]->ne[2] || op->ne[3] != op->src[1]->ne[3] ||
+        op->src[0]->ne[2] <= 0 || op->src[0]->ne[3] <= 0 ||
+        op->ne[2] <= 0 || op->ne[3] <= 0 || op->ne[2] > INT16_MAX || op->ne[3] > INT16_MAX ||
+        op->ne[2] % op->src[0]->ne[2] != 0 || op->ne[3] % op->src[0]->ne[3] != 0) {
+        return false;
+    }
+
+    const int64_t blck = ggml_blck_size(op->src[0]->type);
+    const int64_t step = std::max<int64_t>(N_MM_NK_TOTAL, blck);
+    if (blck <= 0 || step % N_MM_NK_TOTAL != 0 || step % blck != 0) {
+        return false;
+    }
+
+    *out_step       = step;
+    *out_target_tgs = ggml_metal_mul_mm_target_tgs(props_dev);
+    return true;
+}
+
+// Runtime split-K configuration (post-allocation); checks alignment to match use_tensor in get_pipeline_mul_mm.
+static void ggml_metal_op_mul_mat_split_cfg(
+        const ggml_tensor * op,
+        const ggml_metal_device_props * props_dev,
+        int * out_nsplit,
+        int32_t * out_nk) {
+    *out_nsplit = 1;
+    *out_nk     = 0;
+
+    int64_t step       = 0;
+    int64_t target_tgs = 0;
+    if (!ggml_metal_op_mul_mat_can_split_k(op, props_dev, &step, &target_tgs)) {
+        return;
+    }
+
+    if (!ggml_metal_tensor_is_aligned(op->src[0]) || !ggml_metal_tensor_is_aligned(op->src[1])) {
+        return;
+    }
+
+    const int64_t K     = op->src[0]->ne[0];
+    const int64_t M     = op->ne[0];
+    const int64_t N     = op->ne[1];
+    const int64_t batch = op->ne[2] * op->ne[3];
+
+    ggml_metal_op_mul_mat_split_params(M, N, K, batch, step, target_tgs, out_nsplit, out_nk);
+}
+
+size_t ggml_metal_op_mul_mat_extra_tmp(const ggml_tensor * op, const ggml_metal_device_props * props_dev) {
+    assert(op->op == GGML_OP_MUL_MAT);
+
+    int64_t step       = 0;
+    int64_t target_tgs = 0;
+    if (!ggml_metal_op_mul_mat_can_split_k(op, props_dev, &step, &target_tgs)) {
+        return 0;
+    }
+
+    const int64_t K     = op->src[0]->ne[0];
+    const int64_t M     = op->ne[0];
+    const int64_t N     = op->ne[1];
+    const int64_t batch = op->ne[2] * op->ne[3];
+
+    if (N < N_MM_SPLIT_K_MIN_N || K < N_MM_SPLIT_K_MIN_K || K > INT32_MAX - N_MM_NK_TOTAL ||
+        M <= 0 || M > INT32_MAX || N > INT32_MAX || batch <= 0) {
+        return 0;
+    }
+
+    const int64_t m_tiles = ((M + N_MM_SPLIT_K_NRA - 1) / N_MM_SPLIT_K_NRA) * batch;
+    if (m_tiles <= 0 || m_tiles >= target_tgs / 2 || M > (N_MM_SPLIT_K_MAX_TMP_FLOATS / 2) / batch) {
+        return 0;
+    }
+
+    const int64_t  ne_mb     = M * batch;
+    const uint64_t cur_bytes = (uint64_t) ggml_nbytes(op);
+
+    auto eval_total = [&](int64_t n_cand) -> uint64_t {
+        int     ns = 1;
+        int32_t nk = 0;
+        ggml_metal_op_mul_mat_split_params(M, n_cand, K, batch, step, target_tgs, &ns, &nk);
+        const uint64_t ne_c  = (uint64_t) ne_mb * (uint64_t) n_cand;
+        const uint64_t bytes = ne_c * sizeof(float);
+        if (ns <= 1) {
+            return bytes;
+        }
+        return bytes + 16 + (uint64_t) ns * GGML_PAD(ne_c, 4) * sizeof(float);
+    };
+
+    // Keep ggml_nbytes(op) + extra_tmp monotonically non-decreasing in N so ggml_gallocr worst-case ubatch reservations never need reallocation on smaller prompts.
+    uint64_t best_total = std::max(cur_bytes, eval_total(N));
+
+    const int64_t max_nt = std::min<int64_t>((N + N_MM_SPLIT_K_NRB - 1) / N_MM_SPLIT_K_NRB, (target_tgs / 2 - 1) / m_tiles);
+    for (int64_t nt = 1; nt <= max_nt; ++nt) {
+        const int64_t nc = std::min<int64_t>(N, nt * N_MM_SPLIT_K_NRB);
+        if (nc >= N_MM_SPLIT_K_MIN_N) {
+            best_total = std::max(best_total, eval_total(nc));
+        }
+    }
+    for (int64_t s = 2; s <= N_MM_SPLIT_K_MAX_SPLITS; ++s) {
+        const int64_t nc = std::min<int64_t>(N, ((N_MM_SPLIT_K_MAX_TMP_FLOATS / s) & ~int64_t(3)) / ne_mb);
+        if (nc >= N_MM_SPLIT_K_MIN_N) {
+            best_total = std::max(best_total, eval_total(nc));
+        }
+    }
+    const int64_t n_64k = std::min<int64_t>(N, 65536 / ne_mb);
+    if (n_64k >= N_MM_SPLIT_K_MIN_N) {
+        best_total = std::max(best_total, eval_total(n_64k));
+    }
+
+    return (best_total > cur_bytes) ? (size_t) (best_total - cur_bytes) : 0;
+}
+
 static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2980,30 +3199,94 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     } else if (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
         //GGML_LOG_INFO("matrix: ne00 = %6d, ne01 = %6d, ne02 = %6d, ne11 = %6d, ne12 = %6d\n", ne00, ne01, ne02, ne11, ne12);
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op);
+        int     nsplit = 1;
+        int32_t nk     = 0;
+        ggml_metal_op_mul_mat_split_cfg(op, props_dev, &nsplit, &nk);
+
+        const int64_t conc_limit = ggml_metal_mul_mm_target_tgs(props_dev) / 2;
+
+        // Skip split-K when enough concurrent mul_mm threadgroups are already encoded since the last barrier.
+        if (nsplit > 1 && ctx->use_concurrency && ctx->n_conc_tgs >= conc_limit) {
+            nsplit = 1;
+            nk     = 0;
+        }
+
+        const uint64_t ne_total = (uint64_t) ggml_nelements(op);
+        const uint64_t stride   = GGML_PAD(ne_total, 4);
+
+        ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
+        ggml_metal_buffer_id bid_tmp = bid_dst;
+
+        if (nsplit > 1) {
+            const size_t dst_buf_len = ggml_metal_buffer_id_length(bid_dst);
+            const size_t dst_bytes   = ggml_nbytes(op);
+            bool tmp_fits = false;
+
+            // Mapped multi-buffer views can place op inside a sub-buffer window that fits op but not the trailing split-K scratch.
+            if (bid_dst.offs <= dst_buf_len && dst_bytes <= dst_buf_len - bid_dst.offs) {
+                const size_t   dst_end         = bid_dst.offs + dst_bytes;
+                const size_t   pad             = (16 - (dst_end & 15)) & 15;
+                const uint64_t split_tmp_bytes = (uint64_t) nsplit * stride * sizeof(float);
+
+                if (pad <= dst_buf_len - dst_end && split_tmp_bytes <= (uint64_t) (dst_buf_len - (dst_end + pad))) {
+                    bid_tmp.offs = dst_end + pad;
+                    tmp_fits     = true;
+                }
+            }
+
+            if (!tmp_fits) {
+                nsplit = 1;
+                nk     = 0;
+            }
+        }
+
+        bool split_k = nsplit > 1;
+        ggml_metal_pipeline_with_params pipeline_r = {};
+        int nth_r = 0;
+
+        if (split_k) {
+            pipeline_r = ggml_metal_library_get_pipeline_mul_mm_reduce(lib);
+            if (!pipeline_r.pipeline) {
+                split_k = false;
+                nsplit  = 1;
+                nk      = 0;
+            } else {
+                nth_r = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_r));
+            }
+        }
+
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, split_k);
+        if (split_k && !pipeline.pipeline) {
+            split_k  = false;
+            nsplit   = 1;
+            nk       = 0;
+            pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op, false);
+        }
 
         ggml_metal_kargs_mul_mm args = {
-            /*.ne00 =*/ ne00,
-            /*.ne02 =*/ ne02,
-            /*.nb01 =*/ nb01,
-            /*.nb02 =*/ nb02,
-            /*.nb03 =*/ nb03,
-            /*.ne12 =*/ ne12,
-            /*.nb10 =*/ nb10,
-            /*.nb11 =*/ nb11,
-            /*.nb12 =*/ nb12,
-            /*.nb13 =*/ nb13,
-            /*.ne0  =*/ ne0,
-            /*.ne1  =*/ ne1,
-            /*.r2   =*/ r2,
-            /*.r3   =*/ r3,
+            /*.ne00   =*/ ne00,
+            /*.ne02   =*/ ne02,
+            /*.nb01   =*/ nb01,
+            /*.nb02   =*/ nb02,
+            /*.nb03   =*/ nb03,
+            /*.ne12   =*/ ne12,
+            /*.nb10   =*/ nb10,
+            /*.nb11   =*/ nb11,
+            /*.nb12   =*/ nb12,
+            /*.nb13   =*/ nb13,
+            /*.ne0    =*/ ne0,
+            /*.ne1    =*/ ne1,
+            /*.r2     =*/ r2,
+            /*.r3     =*/ r3,
+            /*.nk     =*/ nk,
+            /*.stride =*/ stride,
         };
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+        ggml_metal_encoder_set_buffer  (enc, split_k ? bid_tmp : bid_dst,          3);
 
         const size_t smem = pipeline.smem;
 
@@ -3013,7 +3296,35 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         const int nr1 = pipeline.nr1;
         const int nsg = pipeline.nsg;
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
+        const int tg0 = (ne11 + nr1 - 1) / nr1;
+        const int tg1 = (ne01 + nr0 - 1) / nr0;
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, tg0, tg1, ne12 * ne13 * nsplit, 32, nsg, 1);
+
+        if (split_k) {
+            ggml_metal_op_concurrency_reset(ctx);
+
+            ggml_metal_kargs_mul_mm_reduce args_r = {
+                /*.ne     =*/ ne_total,
+                /*.stride =*/ stride,
+                /*.nsplit =*/ nsplit,
+            };
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_r);
+            ggml_metal_encoder_set_bytes   (enc, &args_r, sizeof(args_r), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+            const uint64_t n4 = (ne_total + 3) / 4;
+            ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((n4 + nth_r - 1) / nth_r), 1, 1, nth_r, 1, 1);
+        } else if (ctx->use_concurrency && ctx->n_conc_tgs < conc_limit) {
+            const int64_t rem = conc_limit - ctx->n_conc_tgs;
+            const int64_t b   = (int64_t) ne12 * ne13;
+            const int64_t add = (tg0 > 0 && tg1 > 0 && b > 0 && tg0 <= rem / tg1 && (int64_t) tg0 * tg1 <= rem / b)
+                ? (int64_t) tg0 * tg1 * b
+                : rem;
+            ctx->n_conc_tgs += add;
+        }
     } else {
         return ggml_metal_op_mul_mat_mv(ctx, idx);
     }

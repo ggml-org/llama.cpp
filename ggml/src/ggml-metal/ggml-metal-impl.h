@@ -562,7 +562,15 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    int32_t  nk;
+    uint64_t stride;
 } ggml_metal_kargs_mul_mm;
+
+typedef struct {
+    uint64_t ne;
+    uint64_t stride;
+    int32_t  nsplit;
+} ggml_metal_kargs_mul_mm_reduce;
 
 typedef struct {
     int32_t  ne00;
