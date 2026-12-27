@@ -1505,6 +1505,8 @@ struct vk_graph_resources {
     std::vector<vk::DescriptorSet> descriptor_sets;
     // in submission order
     std::vector<vk::CommandBuffer> cmd_buffers;
+    // estimated work of each batch, stored at its last command buffer
+    std::vector<uint64_t> cmd_buffer_flops;
     // the almost-ready fence is signaled after this many command buffers (0 for none)
     size_t almost_ready_count = 0;
 
@@ -1518,6 +1520,7 @@ struct vk_graph_resources {
         descriptor_pools.clear();
         descriptor_sets.clear();
         cmd_buffers.clear();
+        cmd_buffer_flops.clear();
         almost_ready_count = 0;
     }
 };

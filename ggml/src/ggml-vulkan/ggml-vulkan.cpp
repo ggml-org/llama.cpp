@@ -17136,6 +17136,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
                         replayable = replayable && ctx->device->async_use_transfer_queue && sem.s == ctx->transfer_semaphore.s;
                     }
                     cap->resources.cmd_buffers.push_back(submission.buffer->buf);
+                    cap->resources.cmd_buffer_flops.push_back(0);
                 }
             }
             if (!replayable) {
@@ -18736,14 +18737,14 @@ static int32_t find_first_set(uint32_t x) {
 // Command buffer reuse. The first computation of a graph is recorded normally and the second one is captured.
 // Later computations replay the capture while the graph's nodes stay the same.
 
-// The perf logger, serialized submissions, the pending work limit, result checking and fusion statistics need every graph to be recorded.
+// The perf logger, serialized submissions, result checking and fusion statistics need every graph to be recorded.
 static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
 #ifdef GGML_VULKAN_CHECK_RESULTS
     GGML_UNUSED(ctx);
     return false;
 #else
     static const bool disabled = getenv("GGML_VK_DISABLE_GRAPH_REPLAY") != nullptr;
-    return !disabled && !vk_perf_logger_enabled && !ctx->device->serialize_submissions && !ctx->device->limit_pending_work &&
+    return !disabled && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
            !ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed);
 #endif
 }
@@ -18841,6 +18842,39 @@ static bool ggml_vk_graph_flush_pending(ggml_backend_vk_context * ctx) {
     return true;
 }
 
+static uint64_t ggml_vk_flops_cap(const vk_device & device) {
+    uint64_t flops_cap = 200'000'000'000ULL;
+
+    // On weaker AMD GPUs larger submissions can hit a driver timeout, submit more often to avoid this
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->shader_core_count > 0) {
+        if (device->architecture == AMD_GCN && device->shader_core_count < 32) {
+            flops_cap = 500'000'000ULL * device->shader_core_count;
+        } else if (device->architecture != AMD_GCN && device->shader_core_count < 24) {
+            flops_cap = 2'000'000'000ULL * device->shader_core_count;
+        }
+    }
+    // Adreno resets the GPU when a single submission runs for about two seconds
+    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        flops_cap = 4'000'000'000ULL;
+    }
+    return flops_cap;
+}
+
+// On i915, wait until the queue is empty once enough work was submitted
+static void ggml_vk_limit_pending_work(ggml_backend_vk_context * ctx, uint64_t submitted_flops) {
+    if (!ctx->device->limit_pending_work) {
+        return;
+    }
+    ctx->pending_flops += submitted_flops;
+    if (ctx->pending_flops < ggml_vk_flops_cap(ctx->device)) {
+        return;
+    }
+    ctx->device->compute_queue->handle->submit({}, ctx->fence);
+    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "pending work waitForFences", ctx->device);
+    ctx->device->device.resetFences({ ctx->fence });
+    ctx->pending_flops = 0;
+}
+
 static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph * cached) {
     // a buffer destroyed since the capture may be one the descriptors point to, so record normally and capture again
     if (ctx->device->buffer_destroy_count.load(std::memory_order_acquire) != cached->destroy_count_at_capture) {
@@ -18876,6 +18910,7 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
             si.setPNext(&tl_info);
         }
         ctx->device->compute_queue->handle->submit({ si }, fence);
+        ggml_vk_limit_pending_work(ctx, res.cmd_buffer_flops[i]);
     }
     ctx->submit_pending = true;
     cached->in_flight = true;
@@ -19024,20 +19059,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint32_t submit_count = 0;
     uint64_t batch_flops = 0;
     uint64_t total_flops = 0;
-    uint64_t flops_cap = 200'000'000'000ULL;
+    const uint64_t flops_cap = ggml_vk_flops_cap(ctx->device);
 
-    // On weaker AMD GPUs larger submissions can hit a driver timeout, submit more often to avoid this
-    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->shader_core_count > 0) {
-        if (ctx->device->architecture == AMD_GCN && ctx->device->shader_core_count < 32) {
-            flops_cap = 500'000'000ULL * ctx->device->shader_core_count;
-        } else if (ctx->device->architecture != AMD_GCN && ctx->device->shader_core_count < 24) {
-            flops_cap = 2'000'000'000ULL * ctx->device->shader_core_count;
-        }
-    }
-    // Adreno resets the GPU when a single submission runs for about two seconds
-    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
-        flops_cap = 4'000'000'000ULL;
-    }
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
@@ -19063,15 +19086,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->device->diag_cgraph = cgraph;
             ctx->device->diag_prev_start = start;
             ctx->device->diag_prev_end = end;
-        } else if (ctx->device->limit_pending_work) {
-            ctx->pending_flops += batch_flops;
-            if (ctx->pending_flops >= flops_cap) {
-                // wait until the queue is empty before more work is submitted
-                ctx->device->compute_queue->handle->submit({}, ctx->fence);
-                VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "pending work waitForFences", ctx->device);
-                ctx->device->device.resetFences({ ctx->fence });
-                ctx->pending_flops = 0;
-            }
+        } else {
+            ggml_vk_limit_pending_work(ctx, batch_flops);
+        }
+        if (ctx->active_capture_graph && !ctx->active_capture_graph->resources.cmd_buffer_flops.empty()) {
+            ctx->active_capture_graph->resources.cmd_buffer_flops.back() += batch_flops;
         }
         first_node_in_batch = true;
         submitted_nodes = 0;
