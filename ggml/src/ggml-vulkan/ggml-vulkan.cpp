@@ -1678,14 +1678,21 @@ static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_t
     params.flip_direct = false;
     params.flip_no_prefetch = false;
     params.block_rows = 32;
-    params.block_cols = std::min(ROUNDUP_POW2(hsv, 16u), 256u);
-    params.row_split = params.block_cols / 16;
+    const uint32_t k_tiles = ROUNDUP_POW2(hsk, 16u) / 16;
+    const uint32_t v_tiles = ROUNDUP_POW2(hsv, 16u) / 16;
+    params.row_split = std::min(v_tiles, 16u);
+    while (v_tiles % params.row_split != 0) {
+        --params.row_split;
+    }
+    params.block_cols = params.row_split * 16;
     params.workgroup_size = params.row_split * params.subgroup_size;
     params.d_split = (ROUNDUP_POW2(hsk, 16u) % 32 == 0 ? 2 : 1) | (1 << 4);
     params.shmem_staging = 0;
     // the shader keeps at most 512 dims of Q in shared memory
     const uint32_t shmem = params.block_rows * (std::min(ROUNDUP_POW2(hsk, 16u), 512u) + params.block_cols) * 2;
-    params.xe2_tiles = shmem <= device->properties.limits.maxComputeSharedMemorySize &&
+    // Q dims past 512 have to fit in the P tiles
+    const bool q_fits = k_tiles <= 32 || (hsk % 16 == 0 && (k_tiles - 32) * 16 <= params.block_cols);
+    params.xe2_tiles = hsk % 8 == 0 && hsv % 8 == 0 && q_fits && v_tiles / params.row_split <= 4 && shmem <= device->properties.limits.maxComputeSharedMemorySize &&
                        device->properties.limits.maxComputeWorkGroupInvocations >= params.workgroup_size;
     return params;
 }
@@ -2972,6 +2979,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     shader_size = flash_attn_f32_f16_f8_cm1_len;
                     name = aligned ? "flash_attn_f32_f16_f8_aligned_cm1" : "flash_attn_f32_f16_f8_cm1";
                 }
+            } else if (fa.first.flags & FA_FLAG_XE2_TILES) {
+                const bool iq4_nl = fa.first.k_type == GGML_TYPE_IQ4_NL || fa.first.v_type == GGML_TYPE_IQ4_NL;
+                shader_data = iq4_nl ? flash_attn_f32_f16_xe2_cm1_iq4_nl_data : flash_attn_f32_f16_xe2_cm1_data;
+                shader_size = iq4_nl ? flash_attn_f32_f16_xe2_cm1_iq4_nl_len : flash_attn_f32_f16_xe2_cm1_len;
+                name = "flash_attn_f32_f16_aligned_xe2_cm1";
             } else if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16)
                 if (!device->coopmat_bf16_support) continue;
@@ -2999,10 +3011,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (f32acc) { shader_data = flash_attn_f32_f16_flip_cm1_data;        shader_size = flash_attn_f32_f16_flip_cm1_len; }
                 else        { shader_data = flash_attn_f32_f16_flip_f16acc_cm1_data; shader_size = flash_attn_f32_f16_flip_f16acc_cm1_len; }
                 name = aligned ? "flash_attn_f32_f16_aligned_flip_cm1" : "flash_attn_f32_f16_flip_cm1";
-            } else if (fa.first.flags & FA_FLAG_XE2_TILES) {
-                shader_data = flash_attn_f32_f16_xe2_cm1_data;
-                shader_size = flash_attn_f32_f16_xe2_cm1_len;
-                name = "flash_attn_f32_f16_aligned_xe2_cm1";
             } else if (ggml_vk_fa_cm1_intel(device, fa_sgs)) {
                 if (f32acc) { shader_data = flash_attn_f32_f16_cm1_intel_data;        shader_size = flash_attn_f32_f16_cm1_intel_len; }
                 else        { shader_data = flash_attn_f32_f16_f16acc_cm1_intel_data; shader_size = flash_attn_f32_f16_f16acc_cm1_intel_len; }
@@ -11772,23 +11780,24 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     static const bool force_flip = getenv("GGML_VK_FORCE_FA_FLIP") != nullptr;
-    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 72 || HSK == 80 || HSK == 96 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
+    auto xe2_type_ok = [](ggml_type type, uint32_t stride) {
+        return (type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) || stride % 8 == 0;
+    };
+    const bool kv_blocks = k_type_eff != GGML_TYPE_F16 && k_type_eff != GGML_TYPE_BF16 && v_type_eff != GGML_TYPE_F16 && v_type_eff != GGML_TYPE_BF16;
     if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && !(tuning_params.flip && force_flip) && fp8.mode == FA_FP8_NONE &&
         ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && f32acc &&
-        q_stride_eff % 8 == 0 && k_stride % 8 == 0 && v_stride % 8 == 0 && KV >= 16 &&
-        k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && xe2_head_size &&
-        (gqa_ratio == 1 ? N >= 64 : (32 % gqa_ratio == 0 && neq1 * gqa_ratio >= 32 && max_bias == 0.0f && q_stride % 8 == 0)) &&
-        !use_sparse) {
+        q_stride_eff % 8 == 0 && xe2_type_ok(k_type_eff, k_stride) && xe2_type_ok(v_type_eff, v_stride) && KV >= 16 &&
+        (gqa_ratio == 1 ? N >= 64 : (neq1 * gqa_ratio >= 24 && q_stride % 8 == 0))) {
         const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV);
-        const uint64_t offsets = (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff | nbq2 | nbq3 |
-                                 (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data));
+        const uint64_t offsets = (uint64_t)nbq2 | nbq3 | (kv_blocks ? 0 : (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff |
+                                 (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data)));
         if (xe2_params.xe2_tiles && offsets % 16 == 0) {
             tuning_params = xe2_params;
             aligned = KV % tuning_params.block_cols == 0;
             alignment = tuning_params.block_cols;
             if (gqa_ratio > 1) {
-                gqa_tok = tuning_params.block_rows / gqa_ratio;
-                N = tuning_params.block_rows;
+                gqa_tok = use_sparse ? 1 : tuning_params.block_rows / gqa_ratio;
+                N = gqa_tok * gqa_ratio;
                 workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
             }
         }

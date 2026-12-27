@@ -446,6 +446,9 @@ void process_shaders() {
                 if (!f16acc) {
                     string_to_spv("flash_attn_f32_f16_xe2", "flash_attn_cm1_xe2.comp",
                         merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                    // the shared LUT slows down the other types
+                    string_to_spv("flash_attn_f32_f16_xe2", "flash_attn_cm1_xe2.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc, "_iq4_nl");
                 }
             }
 
