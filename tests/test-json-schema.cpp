@@ -122,6 +122,7 @@ static void test_string(testing & t) {
         };
         expect("time",      common_chat_schema::FORMAT_TIME);
         expect("date-time", common_chat_schema::FORMAT_DATE_TIME);
+        expect("ipv4",      common_chat_schema::FORMAT_IPV4);
         expect("uuid",      common_chat_schema::FORMAT_UUID);
         expect("uuid5",     common_chat_schema::FORMAT_UUID);
         expect("email",     common_chat_schema::FORMAT_NONE);

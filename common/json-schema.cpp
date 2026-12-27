@@ -77,6 +77,9 @@ class common_chat_schema_builder {
         if (format == "date-time") {
             return common_chat_schema::FORMAT_DATE_TIME;
         }
+        if (format == "ipv4") {
+            return common_chat_schema::FORMAT_IPV4;
+        }
         if (format == "uuid" || (format.size() == 5 && format.compare(0, 4, "uuid") == 0 && format[4] >= '1' && format[4] <= '5')) {
             return common_chat_schema::FORMAT_UUID;
         }
