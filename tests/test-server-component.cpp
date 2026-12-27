@@ -1526,6 +1526,15 @@ static void test_dry_sequence_breakers(testing & t) {
     }
 }
 
+static void test_json_schema_with_null_grammar(testing & t) {
+    const json data = {
+        {"json_schema", {{"type", "string"}, {"const", "YES"}}},
+        {"grammar", nullptr},
+    };
+    const auto params = server_schema::eval_llama_cmpl_schema(nullptr, {}, {}, data);
+    t.assert_true("null grammar does not disable json_schema", params.sampling.grammar.type == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT);
+}
+
 static void test_stop_strings(testing & t) {
     common_params params_base;
 
@@ -1914,6 +1923,7 @@ int main(int argc, char ** argv) {
     t.test("decision_media_order",            test_decision_media_order);
     t.test("glob_match",                      test_glob_match);
     t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
+    t.test("json_schema_with_null_grammar",   test_json_schema_with_null_grammar);
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);

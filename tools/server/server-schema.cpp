@@ -6,6 +6,11 @@
 
 namespace server_schema {
 
+// treat a null value as absent so clients can send null to request the server default
+static bool has_value(const json & data, const char * n) {
+    return data.contains(n) && !data.at(n).is_null();
+}
+
 //
 // llama.cpp-specific completion schema
 //
@@ -274,7 +279,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_desc("Set a JSON schema (json_schema) or GBNF grammar string (grammar) for constrained generation. json_schema takes precedence if both are provided")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             auto & params = ctx.params;
-            if (data.contains("json_schema") && !data.contains("grammar")) {
+            if (has_value(data, "json_schema") && !has_value(data, "grammar")) {
                 try {
                     auto schema                  = json_value(data, "json_schema", json::object());
                     if (schema.is_object() && schema.empty()) {
@@ -612,11 +617,6 @@ static void handle_with_catch(const char * name, std::function<void()> func) {
     } catch (const std::exception & e) {
         throw std::invalid_argument(string_format("Field '%s': %s", name, e.what()));
     }
-}
-
-// treat a null value as absent so clients can send null to request the server default
-static bool has_value(const json & data, const char * n) {
-    return data.contains(n) && !data.at(n).is_null();
 }
 
 template <typename T>
