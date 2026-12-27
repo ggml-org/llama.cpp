@@ -11785,7 +11785,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     const bool kv_blocks = k_type_eff != GGML_TYPE_F16 && k_type_eff != GGML_TYPE_BF16 && v_type_eff != GGML_TYPE_F16 && v_type_eff != GGML_TYPE_BF16;
     if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && !(tuning_params.flip && force_flip) && fp8.mode == FA_FP8_NONE &&
-        ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && f32acc &&
+        ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && ctx->device->coopmat_support_16x16x16_f32acc && ctx->device->coopmat_support_16x16x16_f16acc &&
         q_stride_eff % 8 == 0 && xe2_type_ok(k_type_eff, k_stride) && xe2_type_ok(v_type_eff, v_stride) && KV >= 16 &&
         (gqa_ratio == 1 ? N >= 64 : (neq1 * gqa_ratio >= 24 && q_stride % 8 == 0))) {
         const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV);
