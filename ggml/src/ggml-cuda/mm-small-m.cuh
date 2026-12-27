@@ -11,8 +11,8 @@ bool ggml_cuda_should_use_mm_small_m(const ggml_tensor * src0, const ggml_tensor
 
 void ggml_cuda_mul_mat_small_m(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
-// one src1 column with BF16 weights: 16-byte loads and 1 to 8 warps per weight row, for the skinny matrices (few rows or
-// short rows) that MMVF reads with too few bytes in flight (see [gemv16])
+// one src1 column with BF16 weights: 16-byte loads and 1 to 8 warps per weight row; made for the skinny matrices (few
+// rows or short rows) that MMVF reads with too few bytes in flight, but used for all BF16 mat-vecs (see [gemv16])
 bool ggml_cuda_should_use_gemv16(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 void ggml_cuda_mul_mat_gemv16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

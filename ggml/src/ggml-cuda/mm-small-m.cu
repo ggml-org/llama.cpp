@@ -1,6 +1,7 @@
 #include "mm-small-m.cuh"
 #include "convert.cuh"
 #include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
 #include "common-launch.cuh"
 
 // NVIDIA only (32-lane warps, BF16 intrinsics): mm.cu calls these only for NVIDIA devices
@@ -90,7 +91,8 @@ static __global__ void mul_mat_small_m(
 // one warp per element of dst, the lanes sum the K slices
 template <typename TD>
 static __global__ void mul_mat_small_m_reduce(const float * __restrict__ part, TD * __restrict__ dst,
-        const int M, const int N, const int ksplit, const int64_t sd1) {
+        const uint3 M_fd, const int N, const int ksplit, const int64_t sd1) {
+    const int M = M_fd.z;
     const int i    = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     if (i >= M*N) {
@@ -102,7 +104,8 @@ static __global__ void mul_mat_small_m_reduce(const float * __restrict__ part, T
     }
     v = warp_reduce_sum(v);
     if (lane == 0) {
-        dst[(i / M)*sd1 + i % M] = ggml_cuda_cast<TD>(v);
+        const uint2 nm = fast_div_modulo(i, M_fd);
+        dst[nm.x*sd1 + nm.y] = ggml_cuda_cast<TD>(v);
     }
 }
 
@@ -145,7 +148,7 @@ static void mul_mat_small_m_cuda(ggml_backend_cuda_context & ctx,
 
     if (ksplit > 1) {
         const int nel = M*N;
-        mul_mat_small_m_reduce<<<(nel + 3)/4, 4*WARP_SIZE, 0, stream>>>(p, dst, M, N, ksplit, sd1);
+        mul_mat_small_m_reduce<<<(nel + 3)/4, 4*WARP_SIZE, 0, stream>>>(p, dst, init_fastdiv_values(M), N, ksplit, sd1);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -222,7 +225,8 @@ void ggml_cuda_mul_mat_small_m(ggml_backend_cuda_context & ctx, const ggml_tenso
 }
 
 // [gemv16] one src1 column, BF16 weights: 16-byte loads (8 weights per lane and step), wpr warps per row
-// MMVF loads 4 bytes per thread and step, which leaves too few bytes in flight for skinny matrices (few rows or short rows)
+// MMVF loads 4 bytes per thread and step, which leaves too few bytes in flight for skinny matrices (few rows or short rows);
+// it has no upper bound on M, so it also takes the large BF16 mat-vecs (4096 x 14336: 20.0 -> 17.7 us on RTX PRO 6000)
 template <typename TX>
 static __device__ __forceinline__ void gemv16_load_x(const TX * x, int64_t k8, float (&v)[8]) {
     if constexpr (std::is_same_v<TX, float>) {
