@@ -190,7 +190,7 @@
 	let pickerAnchor: HTMLDivElement | null = $state(null);
 	let pickerAnchorBox = $state({ height: 1, top: 0 });
 
-	// the tools panel the + menu's Tools row opens under the form
+	// the tools panel the + menu's Tools row opens under the form; a press in the card closes it
 	let isToolsPanelOpen = $state(false);
 
 	let cwd = $derived(
@@ -1067,6 +1067,7 @@
 					'!bg-muted !outline-2 -outline-offset-2 !outline-dashed !outline-border/50 [--glass-edge-focus:transparent] [--glass-edge:transparent]',
 				disabled && 'cursor-not-allowed opacity-60'
 			]}
+			onpointerdowncapture={() => (isToolsPanelOpen = false)}
 			{...{ [UI_DATA_ATTRS.MENTION_FOCUS]: focusedMentionPath !== null || undefined }}
 			data-single-row={isSingleRow || undefined}
 			data-slot="input-area"
