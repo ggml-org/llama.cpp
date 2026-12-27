@@ -136,6 +136,37 @@ def test_completion_empty_reverse_prompt():
     assert match_regex("(going|bed)+", res.body["content"])
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_completion_stop_before_split_character(stream: bool):
+    global server
+    server = ServerPreset.tinylfm3omni()
+    server.start()
+    text = "a: \U0001f9a9 b"
+    res = server.make_request("POST", "/tokenize", data={"content": text, "with_pieces": True})
+    assert res.status_code == 200
+    # one token has the space and the first bytes of the next character
+    assert [32, 240, 159] in [tok["piece"] for tok in res.body["tokens"]]
+    # the grammar allows only these tokens, so the output does not depend on the model
+    grammar = "root ::= " + " ".join(f"<[{tok['id']}]>" for tok in res.body["tokens"])
+
+    def complete(stop):
+        data = {"prompt": "Hello", "n_predict": 16, "grammar": grammar, "stop": stop, "stream": stream}
+        if stream:
+            chunks = list(server.make_stream_request("POST", "/completion", data=data))
+            return "".join(chunk["content"] for chunk in chunks), chunks[-1]
+        res = server.make_request("POST", "/completion", data=data)
+        assert res.status_code == 200
+        return res.body["content"], res.body
+
+    content, _ = complete([])
+    assert content == text
+
+    content, final = complete([": "])
+    assert content == "a"
+    assert final["stop_type"] == "word"
+    assert final["stopping_word"] == ": "
+
+
 @pytest.mark.fresh_server
 def test_completion_with_openai_library():
     global server

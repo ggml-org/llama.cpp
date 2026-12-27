@@ -814,7 +814,7 @@ struct server_slot {
         }
     }
 
-    size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
+    size_t find_stopping_strings(const std::string & text, bool is_full_stop) {
         GGML_ASSERT(task);
 
         size_t stop_pos = std::string::npos;
@@ -827,10 +827,7 @@ struct server_slot {
             size_t pos;
 
             if (is_full_stop) {
-                const size_t tmp      = word.size() + last_token_size;
-                const size_t from_pos = text.size() > tmp ? text.size() - tmp : 0;
-
-                pos = text.find(word, from_pos);
+                pos = text.find(word);
             } else {
                 // otherwise, partial stop
                 pos = string_find_partial_stop(text, word);
@@ -2423,12 +2420,12 @@ private:
             const std::string str_test = slot.generated.text.substr(pos);
             bool send_text = true;
 
-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
+            size_t stop_pos = slot.find_stopping_strings(str_test, true);
             if (stop_pos != std::string::npos) {
                 slot.generated.truncate(pos + stop_pos);
                 pos = std::min(slot.n_sent_text, slot.generated.text.size());
             } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
-                stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
+                stop_pos = slot.find_stopping_strings(str_test, false);
                 send_text = stop_pos == std::string::npos;
             }
 
