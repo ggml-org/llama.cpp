@@ -1673,7 +1673,7 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
 }
 
 // d_split packs the number of tiles fed by one K load and by one P load
-static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_tuning_params params, uint32_t hsk, uint32_t hsv) {
+static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_tuning_params params, uint32_t hsk, uint32_t hsv, ggml_type k_type, ggml_type v_type) {
     params.flip = false;
     params.flip_direct = false;
     params.flip_no_prefetch = false;
@@ -1688,8 +1688,10 @@ static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_t
     params.workgroup_size = params.row_split * params.subgroup_size;
     params.d_split = (ROUNDUP_POW2(hsk, 16u) % 32 == 0 ? 2 : 1) | (1 << 4);
     params.shmem_staging = 0;
+    // only the iq4_nl build has the shared table
+    const uint32_t iq_shmem = k_type == GGML_TYPE_IQ4_NL || v_type == GGML_TYPE_IQ4_NL ? 16 * sizeof(ggml_fp16_t) : 0;
     // the shader keeps at most 512 dims of Q in shared memory
-    const uint32_t shmem = params.block_rows * (std::min(ROUNDUP_POW2(hsk, 16u), 512u) + params.block_cols) * 2;
+    const uint32_t shmem = params.block_rows * (std::min(ROUNDUP_POW2(hsk, 16u), 512u) + params.block_cols) * 2 + iq_shmem;
     // Q dims past 512 have to fit in the P tiles
     const bool q_fits = k_tiles <= 32 || (hsk % 16 == 0 && (k_tiles - 32) * 16 <= params.block_cols);
     params.xe2_tiles = hsk % 8 == 0 && hsv % 8 == 0 && q_fits && v_tiles / params.row_split <= 4 && shmem <= device->properties.limits.maxComputeSharedMemorySize &&
@@ -11788,7 +11790,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && ctx->device->coopmat_support_16x16x16_f32acc && ctx->device->coopmat_support_16x16x16_f16acc &&
         q_stride_eff % 8 == 0 && xe2_type_ok(k_type_eff, k_stride) && xe2_type_ok(v_type_eff, v_stride) && KV >= 16 &&
         (gqa_ratio == 1 ? N >= 64 : (neq1 * gqa_ratio >= 24 && q_stride % 8 == 0))) {
-        const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV);
+        const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV, k_type_eff, v_type_eff);
         const uint64_t offsets = (uint64_t)nbq2 | nbq3 | (kv_blocks ? 0 : (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff |
                                  (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data)));
         if (xe2_params.xe2_tiles && offsets % 16 == 0) {
