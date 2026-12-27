@@ -52,6 +52,7 @@ export enum HarnessEventType {
 	TOOL_CALL = 'tool_call',
 	TOOL_CALL_DELTA = 'tool_call_delta',
 	TOOL_RESULT = 'tool_result',
+	TOOL_RESULT_REPLACED = 'tool_result_replaced',
 	TOOL_UPDATE = 'tool_update',
 	TURN_END = 'turn_end',
 	TURN_START = 'turn_start'

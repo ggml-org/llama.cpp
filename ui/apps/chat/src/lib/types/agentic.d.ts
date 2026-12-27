@@ -133,11 +133,11 @@ export interface AgenticFlowCallbacks {
 	/** Update an already-created tool result message. Used while a streaming
 	 *  tool (e.g. exec_shell_command) accumulates output chunks before its
 	 *  terminal event; the same message is rewritten in place so the chat UI
-	 *  sees the partial output live. */
+	 *  sees the partial output live. Pass null to clear attachments after an overflow retry. */
 	updateToolResultMessage?: (
 		messageId: string,
 		content: string,
-		extras?: DatabaseMessageExtra[]
+		extras?: DatabaseMessageExtra[] | null
 	) => Promise<void>;
 	/** Create a new assistant message for the next agentic turn */
 	createAssistantMessage?: () => Promise<DatabaseMessage>;

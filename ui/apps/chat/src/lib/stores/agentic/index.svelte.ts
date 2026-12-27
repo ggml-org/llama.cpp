@@ -473,8 +473,7 @@ class AgenticStore {
 			execute: (toolCall, context) =>
 				this.executeTool({ callbacks, context, conversationId, effectiveModel, toolCall })
 		}));
-		// result messages of streaming tools, created while the tool runs, by tool call id
-		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
+		const toolResults = new SvelteMap<string, { content: string; messageId: string }>();
 
 		// what the last request read and wrote, to measure the context before the next one
 		let lastTimings: ChatMessageTimings | undefined;
@@ -495,7 +494,8 @@ class AgenticStore {
 				const prepared = await prepareTurn?.(lastTimings);
 
 				return prepared && (toAgenticMessages(prepared) as Message[]);
-			}
+			},
+			recoverToolOverflow: true
 		});
 
 		let totalToolCallCount = 0;
@@ -573,6 +573,7 @@ class AgenticStore {
 					this.updateSession(conversationId, { streamingToolCall: null });
 
 					if (event.toolCalls && !event.final) {
+						toolResults.clear();
 						totalToolCallCount += event.toolCalls.length;
 						this.updateSession(conversationId, { totalToolCalls: totalToolCallCount });
 					}
@@ -599,7 +600,7 @@ class AgenticStore {
 				case HarnessEventType.TOOL_UPDATE: {
 					if (!createToolResultMessage || !updateToolResultMessage) break;
 
-					const streamed = streamedResults.get(event.toolCall.id);
+					const streamed = toolResults.get(event.toolCall.id);
 
 					if (streamed) {
 						streamed.content = event.content;
@@ -612,7 +613,7 @@ class AgenticStore {
 							conversationsStore.activeConversation?.cwd
 						);
 
-						streamedResults.set(event.toolCall.id, {
+						toolResults.set(event.toolCall.id, {
 							content: event.content,
 							messageId: message.id
 						});
@@ -625,7 +626,7 @@ class AgenticStore {
 					const { content } = event.result;
 					const attachments = (event.result.details as DatabaseMessageExtra[] | undefined) ?? [];
 					const extras = attachments.length > 0 ? attachments : undefined;
-					const streamed = streamedResults.get(event.toolCall.id);
+					const streamed = toolResults.get(event.toolCall.id);
 
 					if (streamed) {
 						// the message already shows the streamed output: rewrite it only when the result differs
@@ -634,8 +635,18 @@ class AgenticStore {
 						}
 					} else if (createToolResultMessage) {
 						// the extras go in with the message: appending them again would show each image twice
-						await createToolResultMessage(event.toolCall.id, content, extras);
+						const message = await createToolResultMessage(event.toolCall.id, content, extras);
+
+						toolResults.set(event.toolCall.id, { content, messageId: message.id });
 					}
+
+					break;
+				}
+
+				case HarnessEventType.TOOL_RESULT_REPLACED: {
+					const result = toolResults.get(event.toolCallId);
+
+					if (result) await updateToolResultMessage?.(result.messageId, event.content, null);
 
 					break;
 				}

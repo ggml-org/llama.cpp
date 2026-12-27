@@ -194,11 +194,15 @@ export type HarnessEvent =
   | { type: "tool_update"; toolCall: ToolCall; content: string }
   /** `skipped` is true when the call did not run because the run was interrupted. */
   | { type: "tool_result"; toolCall: ToolCall; result: ToolResult; skipped: boolean }
+  /** A retry succeeded with the given content in place of an oversized tool result, including its media. */
+  | { type: "tool_result_replaced"; toolCallId: string; content: string }
   | { type: "turn_end"; timings: Timings }
   | { type: "done"; reason: DoneReason; timings?: Timings }
   | { type: "error"; error: Error; timings?: Timings };
 
 export interface RunOptions {
+  /** Retry a rejected prompt once with a short error in place of the largest tool result from the latest turn. */
+  recoverToolOverflow?: boolean;
   /** Turns before `onTurnLimit` is asked. Default: no limit. */
   maxTurns?: number;
   /** Resolve true to run `maxTurns` more turns. Default: the run ends. */

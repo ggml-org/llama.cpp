@@ -1,4 +1,5 @@
 import { isAbortError } from "./abort.js";
+import { isContextOverflowError } from "./context-overflow.js";
 import type {
   DoneReason,
   FinishReason,
@@ -20,6 +21,8 @@ import type {
 } from "./types.js";
 
 const FINISH_LENGTH: FinishReason = "length";
+const TOOL_RESULT_OVERFLOW =
+  "Error: Tool output was omitted because it did not fit in the remaining context. Request a smaller result or try a different approach.";
 
 /** The result of a tool call that did not run because the run was interrupted. */
 export const INTERRUPTED_TOOL_RESULT = "Tool execution was interrupted by a new user message.";
@@ -56,6 +59,39 @@ function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorMessage(error));
 }
 
+function findToolResultToOmit(history: Message[], latestToolCallIds: Set<string>) {
+  let largest = TOOL_RESULT_OVERFLOW.length;
+  let candidate: { index: number; message: Extract<Message, { role: "tool" }> } | undefined;
+
+  // The server counts the full prompt. Use payload size to pick one result, then let the retry verify the fit.
+  for (let i = history.length - 1; i >= 0; i--) {
+    const message = history[i];
+
+    if (message.role !== "tool" || !latestToolCallIds.has(message.tool_call_id)) break;
+
+    const size =
+      typeof message.content === "string"
+        ? message.content.length
+        : message.content.reduce((total, part) => {
+            switch (part.type) {
+              case "text":
+                return total + part.text.length;
+              case "image_url":
+                return total + part.image_url.url.length;
+              case "input_audio":
+                return total + part.input_audio.data.length;
+            }
+          }, 0);
+
+    if (size > largest) {
+      largest = size;
+      candidate = { index: i, message };
+    }
+  }
+
+  return candidate;
+}
+
 /**
  * The default loop: stream a turn, run the tools the model called, give it the results, and repeat until it answers
  * without a tool call. It keeps no state between runs and stores nothing: the app owns the conversation.
@@ -73,8 +109,9 @@ async function* run(
   signal?: AbortSignal,
   options: RunOptions = {},
 ): AsyncGenerator<HarnessEvent> {
-  const { interrupted = () => false, maxTurns = Infinity, onTurnLimit, prepareTurn } = options;
+  const { interrupted = () => false, maxTurns = Infinity, onTurnLimit, prepareTurn, recoverToolOverflow } = options;
   const history = [...messages];
+  let latestToolCallIds = new Set<string>();
   const definitions = tools.map((tool) => tool.definition);
   const toolsByName = new Map(tools.map((tool) => [tool.definition.function.name, tool]));
   const totals: RunTimings = {
@@ -157,56 +194,86 @@ async function* run(
       type: "message",
     });
 
-    try {
-      const stream = client.stream({
-        messages: history,
-        signal,
-        tools: definitions.length > 0 ? definitions : undefined,
-      });
+    let replacement: Extract<Message, { role: "tool" }> | undefined;
 
-      for await (const event of stream) {
-        if (event.type === "text") {
-          content += event.delta;
-          yield event;
-        } else if (event.type === "reasoning") {
-          reasoning += event.delta;
-          yield event;
-        } else if (event.type === "tool_calls") {
-          partialCalls = event.toolCalls;
-          yield { toolCalls: partialCalls, type: "tool_call_delta" };
-        } else if (event.type === "timings") {
-          if (event.timings) {
-            lastTimings = event.timings;
-            turnTimings = event.timings;
+    while (true) {
+      try {
+        const stream = client.stream({
+          messages: history,
+          signal,
+          tools: definitions.length > 0 ? definitions : undefined,
+        });
+
+        for await (const event of stream) {
+          if (event.type === "text") {
+            content += event.delta;
+            yield event;
+          } else if (event.type === "reasoning") {
+            reasoning += event.delta;
+            yield event;
+          } else if (event.type === "tool_calls") {
+            partialCalls = event.toolCalls;
+            yield { toolCalls: partialCalls, type: "tool_call_delta" };
+          } else if (event.type === "timings") {
+            if (event.timings) {
+              lastTimings = event.timings;
+              turnTimings = event.timings;
+            }
+
+            yield { ...event, llm: event.timings && addTimings(totals.llm, event.timings) };
+          } else if (event.type === "finish") {
+            finishReason = event.reason;
+          } else {
+            yield event;
           }
-
-          yield { ...event, llm: event.timings && addTimings(totals.llm, event.timings) };
-        } else if (event.type === "finish") {
-          finishReason = event.reason;
-        } else {
-          yield event;
         }
-      }
 
-      if (turnTimings) {
-        totals.llm = addTimings(totals.llm, turnTimings);
-        stats.llm = addTimings(stats.llm, turnTimings);
-      }
-    } catch (error) {
-      // keep the partial output in both cases
-      yield lastMessage();
+        if (turnTimings) {
+          totals.llm = addTimings(totals.llm, turnTimings);
+          stats.llm = addTimings(stats.llm, turnTimings);
+        }
 
-      if (signal?.aborted) {
-        yield done("aborted");
-      } else {
-        yield {
-          error: error instanceof Error ? error : new Error("LLM stream error"),
-          timings: runTimings(),
-          type: "error",
-        };
-      }
+        break;
+      } catch (error) {
+        if (
+          recoverToolOverflow &&
+          !replacement &&
+          !signal?.aborted &&
+          !interrupted() &&
+          isContextOverflowError(error) &&
+          error.contextInfo &&
+          !content &&
+          !reasoning &&
+          partialCalls.length === 0
+        ) {
+          const candidate = findToolResultToOmit(history, latestToolCallIds);
 
-      return;
+          if (candidate) {
+            replacement = { ...candidate.message, content: TOOL_RESULT_OVERFLOW };
+            history[candidate.index] = replacement;
+            continue;
+          }
+        }
+
+        // keep the partial output in both cases
+        yield lastMessage();
+
+        if (signal?.aborted) {
+          yield done("aborted");
+        } else {
+          yield {
+            error: error instanceof Error ? error : new Error("LLM stream error"),
+            timings: runTimings(),
+            type: "error",
+          };
+        }
+
+        return;
+      }
+    }
+
+    if (replacement && !signal?.aborted) {
+      yield { content: TOOL_RESULT_OVERFLOW, toolCallId: replacement.tool_call_id, type: "tool_result_replaced" };
     }
 
     // a client can swallow the abort and end the stream normally: do not take a cut tool call for a complete one
@@ -242,6 +309,7 @@ async function* run(
     }
 
     const toolCalls = toToolCalls(partialCalls);
+    latestToolCallIds = new Set(toolCalls.map((call) => call.id));
 
     yield {
       content,

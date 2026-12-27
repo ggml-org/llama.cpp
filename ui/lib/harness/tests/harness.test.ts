@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ContextOverflowError,
   createHarness,
   INTERRUPTED_TOOL_RESULT,
   type HarnessEvent,
@@ -142,6 +143,56 @@ describe("createHarness", () => {
       role: "tool",
       tool_call_id: "call_0",
     });
+  });
+
+  it("retries an oversized prompt once with the largest new tool result replaced", async () => {
+    const overflow = new ContextOverflowError("prompt too long", { n_ctx: 512, n_prompt_tokens: 1024 });
+    const output = "line\n".repeat(1024);
+    const { client, requests } = scriptedClient([
+      [callEvent("read", "status")],
+      overflow,
+      [callEvent("read_excerpt")],
+      [{ delta: "done", type: "text" }],
+    ]);
+    let reads = 0;
+    const events = await collect(client, [
+      tool("read", async () => {
+        reads++;
+        return { content: output };
+      }),
+      tool("status"),
+      tool("read_excerpt"),
+    ], { recoverToolOverflow: true });
+
+    expect(reads).toBe(1);
+    expect(requests).toHaveLength(4);
+    const replacement = requests[2].messages[2];
+    expect(requests[1].messages[2].content).toBe(output);
+    expect(replacement).toEqual({
+      content: expect.stringContaining("Request a smaller result"),
+      role: "tool",
+      tool_call_id: "call_0",
+    });
+    const expected = [...requests[1].messages];
+    expected[2] = replacement;
+    expect(requests[2].messages).toEqual(expected);
+    expect(requests[3].messages.slice(0, expected.length)).toEqual(expected);
+    expect(events.filter((event) => event.type === "tool_result_replaced")).toEqual([
+      { content: replacement.content, toolCallId: "call_0", type: "tool_result_replaced" },
+    ]);
+    expect(last(events)).toMatchObject({ reason: "complete" });
+  });
+
+  it("reports overflow without replacing saved output if the retry still does not fit", async () => {
+    const overflow = new ContextOverflowError("prompt too long", { n_ctx: 512, n_prompt_tokens: 1024 });
+    const { client, requests } = scriptedClient([[callEvent("read")], overflow, overflow]);
+    const events = await collect(client, [
+      tool("read", async () => ({ content: "line\n".repeat(1024) })),
+    ], { recoverToolOverflow: true });
+
+    expect(requests).toHaveLength(3);
+    expect(events.some((event) => event.type === "tool_result_replaced")).toBe(false);
+    expect(last(events)).toMatchObject({ error: overflow, type: "error" });
   });
 
   it("reports an unknown tool and a tool that throws to the model", async () => {

@@ -179,7 +179,7 @@ export interface ChatStreamCallbacks {
 	updateToolResultMessage?: (
 		messageId: string,
 		content: string,
-		extras?: DatabaseMessageExtra[]
+		extras?: DatabaseMessageExtra[] | null
 	) => Promise<void>;
 	createAssistantMessage?: () => Promise<DatabaseMessage>;
 	onFlowComplete?: (timings?: ChatMessageTimings) => void;

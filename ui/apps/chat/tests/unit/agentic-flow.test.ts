@@ -586,6 +586,45 @@ describe('agentic flow', () => {
 		expect(named('createToolResultMessage')).toEqual([]);
 	});
 
+	it('rewrites the existing tool message when an overflow retry succeeds', async () => {
+		mockTools(ToolSource.SERVER, 'read_file');
+
+		const execute = vi.spyOn(ToolsService, 'executeTool').mockResolvedValue({
+			content: `${'long result\n'.repeat(1024)}${IMAGE_DATA_URI}`,
+			isError: false
+		});
+
+		vi.spyOn(modelsStore.props, 'modelSupportsVision').mockReturnValue(true);
+
+		const requests = mockTurns(
+			(options) => options.onToolCallChunk?.(toolCalls('read_file')),
+			() => {
+				throw Object.assign(new Error('request exceeds context size'), {
+					contextInfo: { n_ctx: 512, n_prompt_tokens: 4096 }
+				});
+			},
+			(options) => options.onChunk?.('I will request a smaller result.')
+		);
+		const { callbacks, named } = recorder();
+
+		expect(await runFlow(callbacks)).toEqual({ handled: true });
+		expect(execute).toHaveBeenCalledTimes(1);
+		expect(requests).toHaveLength(3);
+		expect(requests[1][2].content).toEqual(
+			expect.arrayContaining([{ image_url: { url: IMAGE_DATA_URI }, type: 'image_url' }])
+		);
+		expect(requests[2][2]).toEqual({
+			content: expect.stringContaining('Request a smaller result'),
+			role: 'tool',
+			tool_call_id: 'call_0'
+		});
+		expect(named('createAssistantMessage')).toHaveLength(1);
+		expect(named('createToolResultMessage')).toHaveLength(1);
+		expect(named('updateToolResultMessage')).toEqual([
+			['updateToolResultMessage', 'msg_0', requests[2][2].content, null]
+		]);
+	});
+
 	it('reports a tool call the output limit cut short', async () => {
 		mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
 		vi.spyOn(modelsStore, 'contextSizeOf').mockReturnValue(null);

@@ -1307,7 +1307,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			updateToolResultMessage: async (
 				messageId: string,
 				content: string,
-				extras?: DatabaseMessageExtra[]
+				extras?: DatabaseMessageExtra[] | null
 			) => {
 				// Persist latest content + merged extras; mirror into the active
 				// store so the chat view sees live updates for streaming tools
@@ -1315,7 +1315,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// pointer stays put - the renderer is already scoped to it.
 				const updates: Partial<DatabaseMessage> = { content };
 
-				if (extras) {
+				if (extras === null) {
+					updates.extra = undefined;
+				} else if (extras) {
 					const idx = conversationsStore.findMessageIndex(messageId);
 					const existing = idx >= 0 ? (conversationsStore.activeMessages[idx]?.extra ?? []) : [];
 					const merged = [...existing, ...extras];
