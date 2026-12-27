@@ -996,9 +996,10 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             a-kv ::= "\"a\"" space ":" space number
-            additional-k ::= ["] ( [a] char+ | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* )? ["]
             additional-kv ::= additional-k ":" space string
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            char-escape ::= [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
@@ -1021,9 +1022,10 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         R"""(
             a-kv ::= "\"a\"" space ":" space number
             a-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] char+ | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* )? ["]
             additional-kv ::= additional-k ":" space number
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            char-escape ::= [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
@@ -1045,12 +1047,13 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "additionalProperties": {"type": "number"}
         })""",
         R"""(
-            additional-k ::= ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*) | [^"s] char*) | [n] ([d] char+ | [^"d] char*) | [^"ln] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([l] ([s] ([o] char+ | ([^"\\\x7F\x00-\x1Fo] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fs] | char-escape) char*) | [n] ([d] char+ | ([^"\\\x7F\x00-\x1Fd] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fln] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* )? ["]
             additional-kv ::= additional-k ":" space number
             also-kv ::= "\"also\"" space ":" space number
             also-rest ::= ( "," space additional-kv )*
             and-kv ::= "\"and\"" space ":" space number
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            char-escape ::= [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
@@ -1074,9 +1077,10 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             -rest ::= ( "," space a-kv )? a-rest
             a-kv ::= "\"a\"" space ":" space integer
             a-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] char+ | [^"a] char* ) ["]
+            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* ) ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            char-escape ::= [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             root ::= ("-"? integral-part)
@@ -1100,9 +1104,10 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             a-rest ::= ( "," space aa-kv )? aa-rest
             aa-kv ::= "\"aa\"" space ":" space integer
             aa-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] ([a] char+ | [^"a] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([a] char+ | ([^"\\\x7F\x00-\x1Fa] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* )? ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            char-escape ::= [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             root ::= "{" space  (a-kv a-rest | aa-kv aa-rest | additional-kv ( "," space additional-kv )* )? space "}"
@@ -1125,9 +1130,10 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             ab-rest ::= ( "," space ac-kv )? ac-rest
             ac-kv ::= "\"ac\"" space ":" space integer
             ac-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] ([b] char+ | [c] char+ | [^"bc] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([b] char+ | [c] char+ | ([^"\\\x7F\x00-\x1Fbc] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* )? ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            char-escape ::= [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             root ::= "{" space  (ab-kv ab-rest | ac-kv ac-rest | additional-kv ( "," space additional-kv )* )? space "}"

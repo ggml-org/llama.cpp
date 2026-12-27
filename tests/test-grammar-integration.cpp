@@ -1677,6 +1677,63 @@ static void test_json_schema() {
         }
     );
 
+    test_schema(
+        "additionalProperties key escaping and control chars",
+        R"""({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "bc": {"type": "integer"}},
+            "additionalProperties": {"type": "string"}
+        })""",
+        // Passing strings
+        {
+            R"""({"a": 1})""",
+            R"""({"bc": 1})""",
+            R"""({"d": "ok"})""",
+            R"""({"ab": "ok"})""",
+            R"""({"\"x": "ok"})""",
+            R"""({"\\x": "ok"})""",
+            R"""({"\n": "ok"})""",
+            R"""({"b\n": "ok"})""",
+            R"""({"\u0041": "ok"})""",
+        },
+        // Failing strings
+        {
+            R"""({"a": "wrong"})""",
+            R"""({"bc": "wrong"})""",
+            std::string("{\"\n\": \"bad\"}"),
+            std::string("{\"\t\": \"bad\"}"),
+            std::string("{\"\x0c\": \"bad\"}"),
+            std::string("{\"\x7f\": \"bad\"}"),
+            std::string("{\"b\n\": \"bad\"}"),
+            R"""({"\z": "bad"})""",
+            R"""({"b\z": "bad"})""",
+            R"""({"\u004": "bad"})""",
+            R"""({"\": "bad"})""",
+        }
+    );
+
+    test_schema(
+        "additionalProperties with hyphen in declared property name",
+        R"""({
+            "type": "object",
+            "properties": {"a!": {"type": "integer"}, "a-": {"type": "integer"}, "a_": {"type": "integer"}},
+            "additionalProperties": {"type": "integer"}
+        })""",
+        // Passing strings
+        {
+            R"""({"a!": 1})""",
+            R"""({"a-": 1})""",
+            R"""({"a_": 1})""",
+            R"""({"a0": 1})""",
+            R"""({"aB": 1})""",
+        },
+        // Failing strings
+        {
+            std::string("{\"a\n\": 1}"),
+            R"""({"a\z": 1})""",
+        }
+    );
+
     // the deepest schema of json_schema_to_grammar must give a valid grammar
     std::string deep_schema;
     for (int i = 0; i < 127; i++) {

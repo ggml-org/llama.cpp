@@ -236,6 +236,8 @@ struct BuiltinRule {
     std::vector<std::string> deps;
 };
 
+static const std::string CHAR_ESCAPE_RULE = "[\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})";
+
 static std::unordered_map<std::string, BuiltinRule> PRIMITIVE_RULES = {
     {"boolean", {"(\"true\" | \"false\")", {}}},
     {"decimal-part", {"[0-9]{1,16}", {}}},
@@ -246,7 +248,7 @@ static std::unordered_map<std::string, BuiltinRule> PRIMITIVE_RULES = {
     {"object", {"\"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"", {"string", "value"}}},
     {"array", {"\"[\" space ( value (\",\" space value)* )? space \"]\"", {"value"}}},
     {"uuid", {"\"\\\"\" [0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12} \"\\\"\"", {}}},
-    {"char",   {"[^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})", {}}},
+    {"char",   {"[^\"\\\\\\x7F\\x00-\\x1F] | " + CHAR_ESCAPE_RULE, {}}},
     {"string", {"\"\\\"\" char* \"\\\"\"", {"char"}}},
     {"null", {"\"null\"", {}}},
 };
@@ -661,14 +663,15 @@ private:
         Returns a rule that matches a JSON string that is none of the provided strings
 
         not_strings({"a"})
-            -> ["] ( [a] char+ | [^"a] char* )? ["]
+            -> ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* )? ["]
         not_strings({"and", "also"})
-            -> ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*) | [^"s] char*) | [n] ([d] char+ | [^"d] char*) | [^"ln] char*) | [^"a] char* )? ["]
+            -> ["] ( [a] ([l] ([s] ([o] char+ | ([^"\\\x7F\x00-\x1Fo] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fs] | char-escape) char*) | [n] ([d] char+ | ([^"\\\x7F\x00-\x1Fd] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fln] | char-escape) char*) | ([^"\\\x7F\x00-\x1Fa] | char-escape) char* )? ["]
     */
     std::string _not_strings(const std::vector<std::string> & strings) {
         common_trie trie(strings);
 
         std::string char_rule = _add_primitive("char", PRIMITIVE_RULES.at("char"));
+        std::string char_escape_rule = _add_rule("char-escape", CHAR_ESCAPE_RULE);
         std::ostringstream out;
         out << "[\"] ( ";
         // one level per char of the longest name
@@ -681,7 +684,14 @@ private:
             auto first = true;
             for (const auto & [sym, child] : node.children) {
                 std::string c = common_unicode_cpt_to_utf8(sym.value);
-                rejects += c;
+                // '"' / '\\' / control chars are already excluded by the negated prefix below;
+                // escape '-' and ']' so sibling keys cannot form GBNF ranges or close the class.
+                if (sym.value != '"' && sym.value != '\\' && sym.value > 0x1F && sym.value != 0x7F) {
+                    if (sym.value == '-' || sym.value == ']') {
+                        rejects += '\\';
+                    }
+                    rejects += c;
+                }
                 if (first) {
                     first = false;
                 } else {
@@ -697,7 +707,7 @@ private:
                 }
             }
             if (!node.children.empty()) {
-                out << " | [^\"" << rejects << "] " << char_rule << "*";
+                out << " | ([^\"\\\\\\x7F\\x00-\\x1F" << rejects << "] | " << char_escape_rule << ") " << char_rule << "*";
             }
         };
         visit(0, 0);
