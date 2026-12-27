@@ -1905,6 +1905,9 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
     } else if (is_inp_scale_rows(input, op)) {
         input_shape = ov::PartialShape{1, 1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, 1};
 
+    } else if (is_inp_attn_scale(input, op)) {
+        input_shape = ov::PartialShape{1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, 1, 1};
+
     } else if (is_inp_mask(input, op)) {
         // mask
         if (m_is_static) {
@@ -3471,6 +3474,10 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             }
             if (is_inp_scale_rows(src, node) || is_inp_embd_leaf(src, node)) {
                 m_node_dynamic_dims[src] = 1;
+                continue;
+            }
+            if (is_inp_attn_scale(src, node)) {
+                m_node_dynamic_dims[src] = 2;
                 continue;
             }
             if (!m_is_static && is_activation_input(src, node)) {

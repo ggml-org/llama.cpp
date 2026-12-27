@@ -650,6 +650,14 @@ public:
                op->src[0]->ne[1] == tensor->ne[1] && op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1;
     }
 
+    // per-token attention scale [1, 1, n_tokens] of Llama 4 and Ministral 3 (build_inp_attn_scale in llama-graph.cpp), multiplied with Q [head_dim, n_head, n_tokens]
+    static bool is_inp_attn_scale(const ggml_tensor * tensor, const ggml_tensor * op) {
+        return tensor && op->op == GGML_OP_MUL && tensor == op->src[1] && tensor->op == GGML_OP_NONE &&
+               (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->type == GGML_TYPE_F32 && tensor->ne[0] == 1 &&
+               tensor->ne[1] == 1 && tensor->ne[3] == 1 && op->src[0]->ne[2] == tensor->ne[2] &&
+               !is_inp_scale_rows(tensor, op);
+    }
+
     // ROPE frequency factors that are a weight (a leaf). Factors computed in the graph stay a regular input.
     static bool is_rope_freqs_weight(const ggml_tensor * tensor, const ggml_tensor * op) {
         return op->op == GGML_OP_ROPE && tensor == op->src[2] && tensor->op == GGML_OP_NONE;

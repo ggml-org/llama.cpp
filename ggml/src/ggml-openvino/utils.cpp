@@ -1007,7 +1007,8 @@ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder
         return input_tensor;
     }
 
-    if (GgmlOvDecoder::is_inp_scale_rows(ggml_tensor, op) && ggml_nelements(ggml_tensor) > 1) {
+    if ((GgmlOvDecoder::is_inp_scale_rows(ggml_tensor, op) || GgmlOvDecoder::is_inp_attn_scale(ggml_tensor, op)) &&
+        ggml_nelements(ggml_tensor) > 1) {
         // One scale per token of the graph.
         ov::Tensor input_tensor(ov::element::f32, ov::Shape{1, 1, 1, 1});
         *input_tensor.data<float>() = static_cast<const float *>(ggml_tensor->data)[row];
@@ -1218,8 +1219,10 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         return input_tensor;
     }
 
-    if (GgmlOvDecoder::is_inp_scale_rows(ggml_tensor, op)) {
-        ov::Tensor input_tensor(ov::element::f32, ov::Shape{1, 1, chunk_size, 1});
+    const bool attn_scale = GgmlOvDecoder::is_inp_attn_scale(ggml_tensor, op);
+    if (attn_scale || GgmlOvDecoder::is_inp_scale_rows(ggml_tensor, op)) {
+        ov::Tensor input_tensor(ov::element::f32,
+                                attn_scale ? ov::Shape{1, chunk_size, 1, 1} : ov::Shape{1, 1, chunk_size, 1});
         auto * dst = input_tensor.data<float>();
         const auto * src = static_cast<const float *>(ggml_tensor->data) + chunk_index * chunk_size;
         std::copy(src, src + chunk_valid_size, dst);
