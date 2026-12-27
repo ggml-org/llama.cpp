@@ -1,5 +1,6 @@
 #include "llama-sampler.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-grammar.h"
@@ -635,6 +636,22 @@ static uint32_t llama_sampler_backend_probe_n_nodes(const llama_sampler_backend_
     return std::max<uint32_t>(ggml_graph_n_nodes(probe.gf), n_tensors);
 }
 
+// check if all ggml ops of a graph are supported by the device
+static bool llama_sampler_backend_support(ggml_backend_dev_t device, ggml_cgraph * gf, const char * name) {
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        struct ggml_tensor * op = ggml_graph_node(gf, i);
+
+        if (!ggml_backend_dev_supports_op(device, op)) {
+            LLAMA_LOG_WARN("%s: device '%s' does not have support for op %s needed for sampler '%s'\n",
+                    __func__, ggml_backend_dev_name(device), ggml_op_name(op->op), name);
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // check if all ggml ops used by the sampler are supported by the backend
 static bool llama_sampler_backend_support(
         llama_sampler              * smpl,
@@ -647,18 +664,7 @@ static bool llama_sampler_backend_support(
 
     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, true);
 
-    for (int i = 0; i < ggml_graph_n_nodes(probe.gf); i++) {
-        struct ggml_tensor * op = ggml_graph_node(probe.gf, i);
-
-        if (!ggml_backend_dev_supports_op(device, op)) {
-            LLAMA_LOG_WARN("%s: device '%s' does not have support for op %s needed for sampler '%s'\n",
-                    __func__, ggml_backend_dev_name(device), ggml_op_name(op->op), smpl->iface->name(smpl));
-
-            return false;
-        }
-    }
-
-    return true;
+    return llama_sampler_backend_support(device, probe.gf, smpl->iface->name(smpl));
 }
 
 // sampler chain
@@ -4290,6 +4296,287 @@ struct llama_sampler * llama_sampler_init_infill(const struct llama_vocab * voca
             /* .buf1  = */ std::vector<char>(512),
         }
     );
+}
+
+int llama_sampler_spec_verify_modes(const llama_sampler * chain) {
+    const auto * ctx = (const llama_sampler_chain *) chain->ctx;
+
+    for (const auto & entry : ctx->samplers) {
+        if (!entry.is_backend) {
+            return 0;
+        }
+    }
+
+    const auto * last = ctx->samplers.empty() ? nullptr : ctx->samplers.back().ptr->iface;
+    if (last == &llama_sampler_dist_i) {
+        return (1 << LLAMA_SPEC_VERIFY_MODE_MATCH) | (1 << LLAMA_SPEC_VERIFY_MODE_REJECTION);
+    }
+    if (last == &llama_sampler_greedy_i) {
+        return 1 << LLAMA_SPEC_VERIFY_MODE_MATCH;
+    }
+
+    return 0;
+}
+
+int64_t llama_sampler_spec_verify_n_inp(int64_t n_rows) {
+    const int64_t n_draft = n_rows - 1;
+
+    // draft tokens, stop flags, draws, q ids, q probs, draft length
+    return n_draft + n_draft + n_rows + 2*LLAMA_SPEC_VERIFY_N_Q_MAX*n_draft + 1;
+}
+
+bool llama_sampler_spec_verify_pack(
+        const llama_sampler * chain, const llama_spec_verify_inputs * inp, const llama_vocab * vocab, int64_t n_rows, std::vector<float> & out) {
+    const int64_t n_draft     = inp->n_draft;
+    const int64_t n_draft_max = n_rows - 1;
+    const int64_t n_q         = inp->n_q;
+    const int64_t n_q_max     = LLAMA_SPEC_VERIFY_N_Q_MAX;
+
+    const bool rejection = inp->mode == LLAMA_SPEC_VERIFY_MODE_REJECTION;
+
+    if ((inp->mode != LLAMA_SPEC_VERIFY_MODE_MATCH && !rejection) || (llama_sampler_spec_verify_modes(chain) & (1 << inp->mode)) == 0) {
+        return false;
+    }
+    if (n_draft < 1 || n_draft > n_draft_max || (rejection && (n_q < 1 || n_q > n_q_max))) {
+        return false;
+    }
+
+    const llama_token n_vocab = (llama_token) vocab->n_tokens();
+
+    for (int64_t i = 0; i < n_draft; ++i) {
+        if (inp->draft[i] < 0 || inp->draft[i] >= n_vocab) {
+            return false;
+        }
+    }
+
+    // token ids are exact in f32, the rows after the draft are padding
+    out.assign(llama_sampler_spec_verify_n_inp(n_rows), 0.0f);
+
+    float * x  = out.data();
+    float * s  = x  + n_draft_max;
+    float * u  = s  + n_draft_max;
+    float * qi = u  + n_rows;
+    float * qp = qi + n_q_max*n_draft_max;
+    float * d  = qp + n_q_max*n_draft_max;
+
+    for (int64_t i = 0; i < n_draft; ++i) {
+        x[i] = (float) inp->draft[i];
+    }
+
+    if (!rejection) {
+        // the host verifier stops after an accepted end-of-generation draft token that is not the last one, a padding row stops too
+        for (int64_t i = 0; i < n_draft_max; ++i) {
+            s[i] = i >= n_draft || (i + 1 < n_draft && vocab->is_eog(inp->draft[i])) ? 1.0f : 0.0f;
+        }
+        return true;
+    }
+
+    for (int64_t i = 0; i <= n_draft; ++i) {
+        u[i] = inp->u[i];
+    }
+
+    // ids outside the vocabulary (and the padding) go to the slot n_vocab, padding entries have probability 0
+    for (int64_t i = 0; i < n_draft_max; ++i) {
+        for (int64_t k = 0; k < n_q_max; ++k) {
+            const bool        has = i < n_draft && k < n_q;
+            const llama_token id  = has ? inp->q_ids[i*n_q + k] : n_vocab;
+
+            qi[i*n_q_max + k] = (float) (id < 0 || id >= n_vocab ? n_vocab : id);
+            qp[i*n_q_max + k] = has ? inp->q_probs[i*n_q + k] : 0.0f;
+        }
+    }
+
+    d[0] = (float) n_draft;
+
+    return true;
+}
+
+// [n, n_rows]
+static ggml_tensor * llama_sampler_spec_verify_stack(ggml_context * ctx, const std::vector<ggml_tensor *> & rows) {
+    const int64_t n = ggml_nelements(rows[0]);
+
+    ggml_tensor * res = ggml_repeat_4d(ctx, ggml_reshape_1d(ctx, rows[0], n), n, rows.size(), 1, 1);
+    for (size_t i = 1; i < rows.size(); ++i) {
+        res = ggml_set_1d_inplace(ctx, res, ggml_reshape_1d(ctx, rows[i], n), i*res->nb[1]);
+    }
+
+    return res;
+}
+
+ggml_tensor * llama_sampler_spec_verify_build(
+        ggml_context * ctx, const std::vector<llama_sampler_data> & rows, ggml_tensor * inp, int32_t mode, int64_t n_vocab) {
+    const int64_t n_rows  = rows.size();
+    const int64_t n_draft = n_rows - 1;
+    const int64_t n_q     = LLAMA_SPEC_VERIFY_N_Q_MAX;
+
+    const size_t sf = sizeof(float);
+
+    ggml_tensor * t = nullptr;
+    std::vector<ggml_tensor *> p_rows;
+    std::vector<ggml_tensor *> c_rows;
+    for (int64_t i = 0; i < n_rows; ++i) {
+        ggml_tensor * t_i = ggml_reshape_1d(ctx, rows[i].sampled, 1);
+        t = t ? ggml_concat(ctx, t, t_i, 0) : t_i;
+
+        if (mode == LLAMA_SPEC_VERIFY_MODE_REJECTION && i < n_draft) {
+            p_rows.push_back(rows[i].probs);
+            if (rows[i].candidates) {
+                c_rows.push_back(ggml_cast(ctx, rows[i].candidates, GGML_TYPE_F32));
+            }
+        }
+    }
+
+    // [n_cand, n_draft]
+    ggml_tensor * p = p_rows.empty() ? nullptr : llama_sampler_spec_verify_stack(ctx, p_rows);
+    ggml_tensor * c = c_rows.empty() ? nullptr : llama_sampler_spec_verify_stack(ctx, c_rows);
+
+    ggml_tensor * x = ggml_view_1d(ctx, inp, n_draft, 0);
+
+    ggml_tensor * rej = nullptr;
+    ggml_tensor * cd  = nullptr;
+    ggml_tensor * w   = nullptr;
+    ggml_tensor * qi  = nullptr;
+    ggml_tensor * qp  = nullptr;
+
+    if (mode == LLAMA_SPEC_VERIFY_MODE_MATCH) {
+        ggml_tensor * stop = ggml_view_1d(ctx, inp, n_draft, n_draft*sf);
+        ggml_tensor * neq  = ggml_step(ctx, ggml_abs(ctx, ggml_sub(ctx, ggml_cast(ctx, ggml_view_1d(ctx, t, n_draft, 0), GGML_TYPE_F32), x)));
+
+        rej = ggml_step(ctx, ggml_add(ctx, neq, stop));
+    } else {
+        w  = ggml_view_2d(ctx, inp, 1, n_rows, sf, 2*n_draft*sf);
+        qi = ggml_view_2d(ctx, inp, n_q, n_draft, n_q*sf, (2*n_draft + n_rows)*sf);
+        qp = ggml_view_2d(ctx, inp, n_q, n_draft, n_q*sf, (2*n_draft + n_rows + n_q*n_draft)*sf);
+
+        ggml_tensor * x_row = ggml_reshape_2d(ctx, x, 1, n_draft);
+
+        ggml_tensor * p_x = nullptr;
+        if (c) {
+            ggml_tensor * eq = ggml_scale_bias(ctx, ggml_step(ctx, ggml_abs(ctx, ggml_sub(ctx, c, x_row))), -1.0f, 1.0f);
+            p_x = ggml_sum_rows(ctx, ggml_mul(ctx, p, eq));
+        } else {
+            p_x = ggml_get_rows(ctx, ggml_reshape_3d(ctx, p, 1, p->ne[0], n_draft), ggml_reshape_2d(ctx, ggml_cast(ctx, x, GGML_TYPE_I32), 1, n_draft));
+        }
+        p_x = ggml_reshape_1d(ctx, p_x, n_draft);
+
+        // a padding row has q_x = 0, so it neither draws nor accepts
+        ggml_tensor * eq_q = ggml_scale_bias(ctx, ggml_step(ctx, ggml_abs(ctx, ggml_sub(ctx, qi, x_row))), -1.0f, 1.0f);
+        ggml_tensor * q_x  = ggml_reshape_1d(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, qp, eq_q)), n_draft);
+
+        // as in the host verifier, a row draws only when q_x > p_x, and takes the draw after those of the rows before it
+        ggml_tensor * q_pos = ggml_step(ctx, q_x);
+        ggml_tensor * drew  = ggml_mul(ctx, q_pos, ggml_step(ctx, ggml_sub(ctx, q_x, p_x)));
+
+        cd = ggml_cumsum(ctx, drew);
+
+        ggml_tensor * u_a = ggml_reshape_1d(ctx, ggml_get_rows(ctx, w, ggml_cast(ctx, ggml_sub(ctx, cd, drew), GGML_TYPE_I32)), n_draft);
+        ggml_tensor * acc = ggml_mul(ctx, q_pos, ggml_step(ctx, ggml_sub(ctx, p_x, ggml_mul(ctx, ggml_mul(ctx, drew, u_a), q_x))));
+
+        rej = ggml_scale_bias(ctx, acc, -1.0f, 1.0f);
+    }
+
+    // accepted draft tokens
+    ggml_tensor * k   = ggml_sum(ctx, ggml_scale_bias(ctx, ggml_step(ctx, ggml_cumsum(ctx, rej)), -1.0f, 1.0f));
+    ggml_tensor * ki  = ggml_cast(ctx, k, GGML_TYPE_I32);
+    ggml_tensor * t_k = ggml_reshape_1d(ctx, ggml_cast(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, t, 1, n_rows), ki), GGML_TYPE_F32), 1);
+
+    if (mode == LLAMA_SPEC_VERIFY_MODE_MATCH) {
+        return ggml_concat(ctx, k, t_k, 0);
+    }
+
+    const int64_t n_cand = p->ne[0];
+
+    // the rejected row (after a full acceptance a row whose residual is not used)
+    ggml_tensor * kc = ggml_cast(ctx, ggml_clamp(ctx, k, 0.0f, n_draft - 1), GGML_TYPE_I32);
+
+    ggml_tensor * p_k = ggml_reshape_1d(ctx, ggml_get_rows(ctx, p, kc), n_cand);
+    ggml_tensor * c_k = c ? ggml_reshape_1d(ctx, ggml_get_rows(ctx, c, kc), n_cand) : ggml_arange(ctx, 0.0f, n_cand, 1.0f);
+
+    // tables and permutations are set_rows scatters into bases built by ops (fill(arange), dup(idx)), as a new tensor would be a data-less leaf allocated before all nodes
+    ggml_tensor * idx  = ggml_reshape_2d(ctx, ggml_arange(ctx, 0.0f, n_cand, 1.0f), 1, n_cand);
+
+    // q at the candidates of row k, each q entry outside them gets its own row (set_rows needs unique rows)
+    ggml_tensor * pos  = ggml_set_rows(ctx, ggml_reshape_2d(ctx, ggml_fill(ctx, ggml_arange(ctx, 0.0f, n_vocab + 1, 1.0f), n_cand), 1, n_vocab + 1),
+            idx, ggml_cast(ctx, c_k, GGML_TYPE_I32));
+    ggml_tensor * qi_k = ggml_reshape_1d(ctx, ggml_get_rows(ctx, pos, ggml_cast(ctx, ggml_reshape_1d(ctx, ggml_get_rows(ctx, qi, kc), n_q), GGML_TYPE_I32)), n_q);
+    ggml_tensor * dst  = ggml_add(ctx, qi_k, ggml_mul(ctx, ggml_step(ctx, ggml_scale_bias(ctx, qi_k, 1.0f, 0.5f - n_cand)), ggml_arange(ctx, 0.0f, n_q, 1.0f)));
+    ggml_tensor * qp_k = ggml_reshape_2d(ctx, ggml_get_rows(ctx, qp, kc), 1, n_q);
+    ggml_tensor * q_c  = ggml_view_1d(ctx, ggml_set_rows(ctx, ggml_reshape_2d(ctx, ggml_fill(ctx, ggml_arange(ctx, 0.0f, n_cand + n_q, 1.0f), 0.0f), 1, n_cand + n_q),
+            qp_k, ggml_cast(ctx, dst, GGML_TYPE_I32)), n_cand, 0);
+
+    // the residual max(0, p - q) in p-descending order, as the host verifier walks it
+    ggml_tensor * r     = ggml_relu(ctx, ggml_sub(ctx, p_k, q_c));
+    ggml_tensor * order = ggml_argsort(ctx, p_k, GGML_SORT_ORDER_DESC);
+    ggml_tensor * rank  = ggml_reshape_1d(ctx, ggml_cast(ctx, ggml_set_rows(ctx, ggml_dup(ctx, idx), idx, order), GGML_TYPE_I32), n_cand);
+    ggml_tensor * r_cdf = ggml_cumsum(ctx, ggml_reshape_1d(ctx, ggml_set_rows(ctx, ggml_dup(ctx, idx), ggml_reshape_2d(ctx, r, 1, n_cand), rank), n_cand));
+    ggml_tensor * r_sum = ggml_view_1d(ctx, r_cdf, 1, (n_cand - 1)*sf);
+
+    // the residual draw follows the draws of rows 0..k and picks the first positive entry whose cdf reaches u*sum
+    ggml_tensor * cd_k = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, cd, 1, n_draft), kc), 1);
+    ggml_tensor * u_r  = ggml_reshape_1d(ctx, ggml_get_rows(ctx, w, ggml_cast(ctx, cd_k, GGML_TYPE_I32)), 1);
+    ggml_tensor * j    = ggml_sum(ctx, ggml_step(ctx, ggml_sub(ctx, ggml_scale_bias(ctx, ggml_step(ctx, r_cdf), -1.0f, 1.0f), ggml_sub(ctx, r_cdf, ggml_mul(ctx, u_r, r_sum)))));
+    ggml_tensor * o_j  = ggml_get_rows(ctx, ggml_reshape_2d(ctx, order, 1, n_cand), ggml_cast(ctx, ggml_clamp(ctx, j, 0.0f, n_cand - 1), GGML_TYPE_I32));
+    ggml_tensor * t_r  = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, c_k, 1, n_cand), ggml_reshape_1d(ctx, o_j, 1)), 1);
+
+    // the last token is the residual draw, unless k is the draft length (bonus row) or the residual is empty
+    ggml_tensor * len   = ggml_view_1d(ctx, inp, 1, (2*n_draft + n_rows + 2*n_q*n_draft)*sf);
+    ggml_tensor * bonus = ggml_step(ctx, ggml_sub(ctx, ggml_scale_bias(ctx, k, 1.0f, 0.5f), len));
+    ggml_tensor * m     = ggml_mul(ctx, ggml_step(ctx, r_sum), ggml_scale_bias(ctx, bonus, -1.0f, 1.0f));
+    ggml_tensor * tok   = ggml_add(ctx, t_k, ggml_mul(ctx, m, ggml_sub(ctx, t_r, t_k)));
+
+    return ggml_concat(ctx, ggml_concat(ctx, k, tok, 0), ggml_add(ctx, cd_k, m), 0);
+}
+
+uint32_t llama_sampler_spec_verify_n_nodes(ggml_backend_buffer_type_t buft, int64_t n_rows_max) {
+    auto * device = ggml_backend_buft_get_device(buft);
+
+    // the input and both stages, with and without candidates, over 2 and 3 rows: the stages are linear in the rows
+    uint32_t n_tensors[2][2] = {};
+
+    for (const int64_t n_rows : { 2, 3 }) {
+        for (const int with_candidates : { 0, 1 }) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ GGML_DEFAULT_GRAPH_SIZE*ggml_tensor_overhead() + ggml_graph_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context_ptr ctx_ptr { ggml_init(params) };
+            auto * ctx = ctx_ptr.get();
+
+            const int64_t n_cand = 128*1024;
+
+            std::vector<llama_sampler_data> rows(n_rows);
+            for (auto & row : rows) {
+                row = {
+                    /*.logits       =*/ nullptr,
+                    /*.probs        =*/ ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_cand),
+                    /*.sampled      =*/ ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1),
+                    /*.candidates   =*/ with_candidates ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_cand) : nullptr,
+                };
+            }
+
+            ggml_tensor * inp = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, llama_sampler_spec_verify_n_inp(n_rows));
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, llama_sampler_spec_verify_build(ctx, rows, inp, LLAMA_SPEC_VERIFY_MODE_MATCH,     n_cand));
+            ggml_build_forward_expand(gf, llama_sampler_spec_verify_build(ctx, rows, inp, LLAMA_SPEC_VERIFY_MODE_REJECTION, n_cand));
+
+            if (device && !llama_sampler_backend_support(device, gf, "speculative verify")) {
+                return 0;
+            }
+
+            // without the probs, sampled and candidates tensors of the rows
+            n_tensors[with_candidates][n_rows - 2] = llama_sampler_backend_probe_n_nodes({ std::move(ctx_ptr), gf }) - n_rows*(2 + with_candidates);
+        }
+    }
+
+    uint32_t res = 0;
+    for (const auto & n : n_tensors) {
+        res = std::max<uint32_t>(res, n[0] + (n_rows_max - 2)*(n[1] - n[0]));
+    }
+
+    return res;
 }
 
 void llama_sampler_copy(const struct llama_sampler * src, struct llama_sampler * dst) {

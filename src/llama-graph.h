@@ -859,6 +859,16 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
+// a speculative step verified on the backend, see llama_spec_verify_arm
+struct llama_spec_verify_step {
+    int32_t                  mode;
+    std::vector<llama_token> draft;
+    std::vector<float>       inp; // see llama_sampler_spec_verify_pack
+
+    // its result slot, set by the decode that verified it
+    const float * result = nullptr;
+};
+
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
     llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
@@ -869,6 +879,11 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    // the armed steps, and per sequence with verify stages: input and computed stage (0 none, 1 + mode)
+    const std::map<llama_seq_id, llama_spec_verify_step> * spec_verify = nullptr;
+    std::map<llama_seq_id, ggml_tensor *> spec_verify_inp;
+    std::map<llama_seq_id, int>           spec_verify_sel;
 };
 
 //
@@ -911,6 +926,8 @@ struct llm_graph_params {
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    const std::map<llama_seq_id, llama_spec_verify_step> * spec_verify;
 
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
@@ -1082,6 +1099,8 @@ public:
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
 
+    std::map<llama_seq_id, ggml_tensor *> t_spec_verify;
+
     std::vector<ggml_tensor *> t_sampling_all;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
@@ -1190,6 +1209,8 @@ struct llm_graph_context {
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    const std::map<llama_seq_id, llama_spec_verify_step> * spec_verify;
 
     const llm_graph_cb & cb_func;
 
