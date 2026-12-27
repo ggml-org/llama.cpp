@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
+#include "mm-small-m.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -524,6 +525,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // few src1 columns and skinny weights: the kernels assume 32-lane warps
+    if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+        if (ggml_cuda_should_use_gemv16(src0, src1, dst)) {
+            ggml_cuda_mul_mat_gemv16(ctx, src0, src1, dst);
+            return false;
+        }
+        if (ggml_cuda_should_use_mm_small_m(src0, src1, dst, ggml_cuda_info().devices[ctx.device].nsm)) {
+            ggml_cuda_mul_mat_small_m(ctx, src0, src1, dst);
+            return false;
+        }
+    }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
