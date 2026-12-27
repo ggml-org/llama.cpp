@@ -1677,13 +1677,13 @@ static vk_fa_tuning_params ggml_vk_fa_xe2_tiles(const vk_device& device, vk_fa_t
     params.flip_direct = false;
     params.flip_no_prefetch = false;
     params.block_rows = 32;
-    params.block_cols = std::min(hsv, 256u);
+    params.block_cols = std::min(ROUNDUP_POW2(hsv, 16u), 256u);
     params.row_split = params.block_cols / 16;
     params.workgroup_size = params.row_split * params.subgroup_size;
-    params.d_split = 2 | (1 << 4);
+    params.d_split = (ROUNDUP_POW2(hsk, 16u) % 32 == 0 ? 2 : 1) | (1 << 4);
     params.shmem_staging = 0;
     // the shader keeps at most 512 dims of Q in shared memory
-    const uint32_t shmem = params.block_rows * (std::min(hsk, 512u) + params.block_cols) * 2;
+    const uint32_t shmem = params.block_rows * (std::min(ROUNDUP_POW2(hsk, 16u), 512u) + params.block_cols) * 2;
     params.xe2_tiles = shmem <= device->properties.limits.maxComputeSharedMemorySize &&
                        device->properties.limits.maxComputeWorkGroupInvocations >= params.workgroup_size;
     return params;
@@ -11771,16 +11771,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     static const bool force_flip = getenv("GGML_VK_FORCE_FA_FLIP") != nullptr;
-    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
+    const bool xe2_head_size = (HSK == HSV && (HSK == 64 || HSK == 72 || HSK == 80 || HSK == 96 || HSK == 128 || HSK == 256 || HSK == 512)) || (HSK == 576 && HSV == 512);
     if (ctx->device->architecture == INTEL_XE2 && tuning_params.path == FA_COOPMAT1 && !(tuning_params.flip && force_flip) && fp8.mode == FA_FP8_NONE &&
-        ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && f32acc && aligned &&
+        ggml_vk_fa_cm1_intel(ctx->device, tuning_params.subgroup_size) && f32acc &&
+        q_stride_eff % 8 == 0 && k_stride % 8 == 0 && v_stride % 8 == 0 && KV >= 16 &&
         k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16 && xe2_head_size && N >= 64 &&
         gqa_ratio == 1 && !use_kv_rows && !use_sparse && !bias) {
         const vk_fa_tuning_params xe2_params = ggml_vk_fa_xe2_tiles(ctx->device, tuning_params, HSK, HSV);
         const uint64_t offsets = (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff | nbq2 | nbq3 |
                                  (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data));
-        if (xe2_params.xe2_tiles && KV % xe2_params.block_cols == 0 && offsets % 16 == 0) {
+        if (xe2_params.xe2_tiles && offsets % 16 == 0) {
             tuning_params = xe2_params;
+            aligned = KV % tuning_params.block_cols == 0;
             alignment = tuning_params.block_cols;
         }
     }
@@ -11962,7 +11964,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
-        split_kv = ROUNDUP_POW2(std::max(1u, one_wave ? CEIL_DIV(KV, split_k) : KV / split_k), alignment);
+        split_kv = CEIL_DIV(std::max(1u, one_wave ? CEIL_DIV(KV, split_k) : KV / split_k), alignment) * alignment;
         split_k = CEIL_DIV(KV, split_kv);
     }
 
