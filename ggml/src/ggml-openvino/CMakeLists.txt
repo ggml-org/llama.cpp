@@ -7,14 +7,15 @@ find_package(OpenCL REQUIRED)
 
 message(STATUS "Found OpenVINO: ${OpenVINO_DIR} (found version \"${OpenVINO_VERSION}\")")
 
-file(GLOB_RECURSE GGML_HEADERS_OPENVINO "*.h" "*.hpp")
-file(GLOB_RECURSE GGML_SOURCES_OPENVINO "*.cpp")
+file(GLOB_RECURSE GGML_HEADERS_OPENVINO CONFIGURE_DEPENDS "*.h" "*.hpp")
+file(GLOB_RECURSE GGML_SOURCES_OPENVINO CONFIGURE_DEPENDS "*.cpp")
 
 # the key of the compiled model cache holds this hash, so a model that older code converted is not used again
-set(GGML_OPENVINO_SOURCE_HASH_H "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-hash.h")
+# not named .h: in an in-source build, the globs above would find it
+set(GGML_OPENVINO_SOURCE_HASH_INC "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-hash.inc")
 add_custom_command(
-    OUTPUT "${GGML_OPENVINO_SOURCE_HASH_H}"
-    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUTPUT=${GGML_OPENVINO_SOURCE_HASH_H}"
+    OUTPUT "${GGML_OPENVINO_SOURCE_HASH_INC}"
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUTPUT=${GGML_OPENVINO_SOURCE_HASH_INC}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/source-hash.cmake"
     DEPENDS ${GGML_SOURCES_OPENVINO} ${GGML_HEADERS_OPENVINO} source-hash.cmake
     VERBATIM
@@ -23,7 +24,7 @@ add_custom_command(
 ggml_add_backend_library(ggml-openvino
     ${GGML_SOURCES_OPENVINO}
     ${GGML_HEADERS_OPENVINO}
-    "${GGML_OPENVINO_SOURCE_HASH_H}"
+    "${GGML_OPENVINO_SOURCE_HASH_INC}"
 )
 
 target_include_directories(ggml-openvino PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

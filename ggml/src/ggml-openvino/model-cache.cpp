@@ -6,7 +6,7 @@
 #include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
-#include "ggml-openvino-source-hash.h"
+#include "ggml-openvino-source-hash.inc"
 #include "openvino/rt_info/weightless_caching_attributes.hpp"
 
 #include <sys/stat.h>
