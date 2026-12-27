@@ -453,7 +453,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
     // Version 30 slices the SSM_SCAN state rows at runtime (several sequence counts with one graph).
     // Version 31 reads a K cache of several streams as K, not as a transposed V cache, when fewer cells are attended than each stream holds.
-    h = fnv1a_u64(h, 31);
+    // Version 32 keeps the token count of the attention scale input dynamic (Ministral 3, Llama 4).
+    h = fnv1a_u64(h, 32);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
