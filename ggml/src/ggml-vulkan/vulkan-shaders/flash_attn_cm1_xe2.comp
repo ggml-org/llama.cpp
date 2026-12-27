@@ -489,7 +489,14 @@ void main() {
                 }
             }
             uint32_t bq, bh;
-            if (USE_BIAS && fa_bias_row(srow + s * 16 + lr, bq, bh)) {
+            if (USE_BIAS && USE_SPARSE && fa_bias_row(srow + s * 16 + lr, bq, bh)) {
+                [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
+                    uint32_t col;
+                    if (fa_kv_index(j * Bc + kt * 16 + h * 8 + k, col)) {
+                        S[s][k] += fa_bias(bq, bh, col);
+                    }
+                }
+            } else if (USE_BIAS && !USE_SPARSE && fa_bias_row(srow + s * 16 + lr, bq, bh)) {
                 const float bv[8] = load_bias(bq * p.KV + j * Bc + kt * 16 + h * 8 - key_shift(j, kt), (bq * p.neq2 + bh) * BiasBins);
                 [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
                     S[s][k] += bv[k];

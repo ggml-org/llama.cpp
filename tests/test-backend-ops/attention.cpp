@@ -1866,6 +1866,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int64_t nb : {1, 4}) {
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, nb, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 512));
     }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 8, 4096, 4, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 512));
+    // n_kv_max is not a multiple of the KV tile
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 8, 4096, 4, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 500));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(256, 2, 3, 768, 65, 2, 17));
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
