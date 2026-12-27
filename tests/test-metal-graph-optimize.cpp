@@ -3,7 +3,9 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-impl.h"
+#include "ggml-metal.h"
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
@@ -167,7 +169,8 @@ static int run_row_independent_pack_cases() {
 // true if the encoder's check fuses a few-row MUL_MAT with a same-shape residual, which is a weight if weight_res;
 // the check compares Metal buffer ranges, so the tensors live in Metal buffers
 static bool encoder_fuses_mul_mat_add(bool weight_res) {
-    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU));
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_metal_reg(), 0);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
     ggml_init_params params = { n_tensors*ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx   = ggml_init(params);
     ggml_context * ctx_w = ggml_init(params);
@@ -273,7 +276,36 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+static bool check_device_type() {
+    ggml_backend_reg_t reg = ggml_backend_metal_reg();
+    const size_t n_dev = ggml_backend_reg_dev_count(reg);
+    bool ok = n_dev > 0;
+
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, i);
+        ggml_metal_device_t mdev = (ggml_metal_device_t) dev->context;
+        const bool unified = ggml_metal_device_get_props(mdev)->has_unified_memory;
+        const auto expected = unified ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
+        const auto actual = ggml_backend_dev_type(dev);
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+
+        if (actual != expected || props.type != expected) {
+            std::printf("Metal device %zu type %d, props.type %d (expected %d for unified=%d): FAIL\n",
+                i, (int) actual, (int) props.type, (int) expected, (int) unified);
+            ok = false;
+        }
+    }
+
+    std::printf("Metal device type matches unified memory: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
+    if (!check_device_type()) {
+        return 1;
+    }
+
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },

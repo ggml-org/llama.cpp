@@ -760,9 +760,11 @@ static void ggml_backend_metal_device_get_memory(ggml_backend_dev_t dev, size_t 
 }
 
 static enum ggml_backend_dev_type ggml_backend_metal_device_get_type(ggml_backend_dev_t dev) {
-    return GGML_BACKEND_DEVICE_TYPE_GPU;
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t) dev->context;
 
-    GGML_UNUSED(dev);
+    return ggml_metal_device_get_props(ctx_dev)->has_unified_memory
+        ? GGML_BACKEND_DEVICE_TYPE_IGPU
+        : GGML_BACKEND_DEVICE_TYPE_GPU;
 }
 
 static void ggml_backend_metal_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
