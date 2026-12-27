@@ -7,6 +7,8 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-impl.h"
+#include "mtmd-model.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <cinttypes>
 #include <cstdarg>
@@ -5042,6 +5044,29 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     return rc.ok;
 }
 
+// a failed allocation of the weights must throw, not abort
+static bool test_weights_alloc_fail() {
+    mmproj_writer w;
+    test_model tm;
+    GGML_ASSERT(make_mmproj(PROJECTOR_TYPE_MLP, w, tm));
+    const std::string fname = get_tmp_gguf_path();
+    gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+
+    ggml_backend_buffer_type buft = {};
+    buft.iface.get_name      = [](ggml_backend_buffer_type_t) { return "no_mem"; };
+    buft.iface.alloc_buffer  = [](ggml_backend_buffer_type_t, size_t) -> ggml_backend_buffer_t { return nullptr; };
+    buft.iface.get_alignment = [](ggml_backend_buffer_type_t) -> size_t { return 32; };
+
+    bool ok = false;
+    try {
+        mtmd_model_load(fname.c_str(), {}, &buft);
+    } catch (const std::exception & e) {
+        ok = strstr(e.what(), "unable to allocate no_mem buffer") != nullptr;
+    }
+    std::filesystem::remove(fname);
+    return ok;
+}
+
 static void usage(char ** argv) {
     printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
     printf("  -t      also run the cases marked TODO\n");
@@ -5101,6 +5126,13 @@ int main(int argc, char ** argv) {
     int n_fail = 0;
     int n_skip = 0;
     int n_todo = 0;
+
+    if (filter.empty()) {
+        const bool ok = test_weights_alloc_fail();
+        printf("weights alloc fail\n  %s\n", ok ? "OK" : "FAIL");
+        ok ? n_ok++ : n_fail++;
+    }
+
     for (const auto & [proj, name] : PROJECTOR_TYPE_NAMES) {
         if (!filter.empty() && !std::regex_search(name, std::regex(filter))) {
             continue;
