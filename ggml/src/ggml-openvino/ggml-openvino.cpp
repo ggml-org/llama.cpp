@@ -3002,12 +3002,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         const int s1 = params[4];
         const int p0 = params[5];
         const int p1 = params[6];
-        if (op->src[0]->type != op->type) {
-            return {false, "POOL_2D with mismatched input/output type is not supported"};
-        }
-        if (has_view_op_input(op)) {
-            return {false, "POOL_2D with VIEW input is not supported"};
-        }
+        // op_params drops the fraction of the padding, only the output size shows it
         if (op->ne[0] != (op->src[0]->ne[0] + 2 * p0 - k0) / s0 + 1 ||
             op->ne[1] != (op->src[0]->ne[1] + 2 * p1 - k1) / s1 + 1) {
             return {false, "POOL_2D with fractional padding is not supported"};
