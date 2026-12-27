@@ -6,6 +6,27 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
+
+static ggml_type parse_kv_type_env(const char * env_name, ggml_type fallback) {
+    const char * val = std::getenv(env_name);
+    if (!val || !val[0]) {
+        return fallback;
+    }
+    if (std::strcmp(val, "f32") == 0)     return GGML_TYPE_F32;
+    if (std::strcmp(val, "f16") == 0)     return GGML_TYPE_F16;
+    if (std::strcmp(val, "bf16") == 0)    return GGML_TYPE_BF16;
+    if (std::strcmp(val, "f8_e4m3") == 0) return GGML_TYPE_F8_E4M3;
+    if (std::strcmp(val, "q8_0") == 0)    return GGML_TYPE_Q8_0;
+    if (std::strcmp(val, "q4_0") == 0)    return GGML_TYPE_Q4_0;
+    if (std::strcmp(val, "q4_1") == 0)    return GGML_TYPE_Q4_1;
+    if (std::strcmp(val, "iq4_nl") == 0)  return GGML_TYPE_IQ4_NL;
+    if (std::strcmp(val, "q5_0") == 0)    return GGML_TYPE_Q5_0;
+    if (std::strcmp(val, "q5_1") == 0)    return GGML_TYPE_Q5_1;
+    LLAMA_LOG_WARN("%s: unknown KV type %s=%s, falling back to %s\n", __func__, env_name, val, ggml_type_name(fallback));
+    return fallback;
+}
 
 //
 // llama_kv_cache_iswa
@@ -97,10 +118,16 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             v_trans, offload, unified, size_base, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
 
-    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+    const ggml_type type_k_swa = parse_kv_type_env("LLAMA_KV_SWA_TYPE_K", type_k);
+    const ggml_type type_v_swa = parse_kv_type_env("LLAMA_KV_SWA_TYPE_V", type_v);
+
+    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells (K=%s, V=%s; global K=%s, V=%s)\n",
+            __func__, size_swa,
+            ggml_type_name(type_k_swa), ggml_type_name(type_v_swa),
+            ggml_type_name(type_k),     ggml_type_name(type_v));
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }
