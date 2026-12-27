@@ -126,7 +126,7 @@ struct common_sampler {
     std::mt19937 rng;
 
     // k of the chain's top-k when every sampler before it is a no-op, else 0
-    int32_t top_k_first = 0;
+    int32_t k_first = 0;
 
     void reset() {
         prev.clear();
@@ -134,7 +134,8 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx, int32_t top_k = 0) {
+    // top_k > 0: the first sampler that changes the candidates is a top-k with this k, so the logits it drops can be left out
+    void set_logits(struct llama_context * ctx, int idx, int32_t top_k) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -159,8 +160,6 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            // return early: given top_k_first is set, reading the raw logits from the model
-            // is safe because no sampler before has modified it.
             if (common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
                 cur_p = { cur.data(), cur.size(), -1, true };
                 return;
@@ -451,11 +450,11 @@ struct common_sampler * common_sampler_init(
     }
 
     // "?"-named samplers come from llama_sampler_init_empty and do not change the candidates
-    int32_t top_k_first = 0;
+    int32_t k_first = 0;
     if (smpl_top_k && params.top_k > 0 && !params.backend_sampling) {
         for (const auto * smpl : samplers) {
             if (smpl == smpl_top_k) {
-                top_k_first = params.top_k;
+                k_first = params.top_k;
                 break;
             }
             if (llama_sampler_name(smpl)[0] != '?') {
@@ -474,7 +473,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
-        /* .top_k_first = */ top_k_first,
+        /* .k_first = */ k_first,
     };
 
     return result;
@@ -559,7 +558,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
-        /* .top_k_first = */ gsmpl->top_k_first,
+        /* .k_first = */ gsmpl->k_first,
     };
 }
 
@@ -581,7 +580,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
-    dst->top_k_first = src->top_k_first;
+    dst->k_first    = src->k_first;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -656,7 +655,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     const bool use_top_k = common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
                            !(grammar_first && grammar_should_apply(gsmpl));
 
-    gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->top_k_first : 0);
+    gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -710,7 +709,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    // the grammar changes the logits before the chain, so it needs all of them
+    gsmpl->set_logits(ctx, idx, 0);
 
     llama_sampler_apply(rbudget,  &cur_p);
 
