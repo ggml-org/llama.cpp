@@ -142,7 +142,7 @@ class Zamba2Model(Mamba2Model):
     }
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        # Skip adapter weights — they are pre-merged into shared weights below
+        # Skip adapter weights - they are pre-merged into shared weights below
         if "adapter" in name.lower():
             return
 

@@ -664,7 +664,7 @@ class LlamaHfVocab(Vocab):
         # In the SPM tokenizer, higher score = higher merge priority.
         # Score = -(merge_rank) for tokens produced by merges.
         # Unranked tokens (base alphabet, byte fallback, special) get 0.0.
-        # Merges may be strings ("▁ t") or two-element arrays (["▁", "t"]).
+        # Merges may be strings ("_ t") or two-element arrays (["_", "t"]).
         self._token_scores: dict[int, float] = {}
         bpe_vocab = tokenizer_model.get('vocab', {})
         for rank, merge in enumerate(tokenizer_model.get('merges', [])):
