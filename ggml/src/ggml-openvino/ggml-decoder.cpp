@@ -16,10 +16,12 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <openvino/core/dimension.hpp>
 #include <openvino/core/except.hpp>
 #include <openvino/core/node.hpp>
@@ -3757,6 +3759,10 @@ bool GgmlOvDecoder::has_fixed_split_input(int64_t n_tokens) const {
 }
 
 void GgmlOvDecoder::compute_node_dynamic_dims() {
+    // number of elements of `dim` and all dims after it
+    auto n_from_dim = [](const ggml_tensor * tensor, int dim) {
+        return std::accumulate(tensor->ne + dim, tensor->ne + GGML_MAX_DIMS, int64_t(1), std::multiplies<int64_t>());
+    };
     auto visit_node = [&](auto && self, ggml_tensor * node) -> void {
         if (!node) {
             return;
@@ -3909,6 +3915,13 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                     break;
                 }
+                // With a split KV cache, build_attn_mha() views Q [head_dim, n_head, n_tokens] as [head_dim, n_head, n_tokens / n_stream, n_stream].
+                if (n_from_dim(node, dynamic_dim_idx) == dynamic_dim_value &&
+                    node->nb[dynamic_dim_idx] == dynamic_dim_stride &&
+                    std::equal(node->ne, node->ne + dynamic_dim_idx, node->src[0]->ne)) {
+                    m_node_dynamic_dims[node] = dynamic_dim_idx;
+                    break;
+                }
                 // A size-1 dim may carry any stride (MLA's k_pe = ggml_view_3d(.., ne1 = 1, ..) gives it the row
                 // stride), so among the dims with the source's stride take the outermost one of the same size.
                 // With a dynamic size of 1 every trailing size-1 dim matches (Qwen3.5's Qcur view: ne2 = n_tokens = 1,
@@ -4053,10 +4066,13 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
 
                     auto dynamic_dim_stride = src_logical_nb[dynamic_dim_idx] / ggml_type_size(node->src[0]->type) *
                                               ggml_type_size(node->type);
+                    // build_attn_mha() merges the tokens of all streams again (`-fa off` with a split KV cache)
+                    const int64_t n_merged = n_from_dim(node->src[0], dynamic_dim_idx);
                     int matched_dim_count = 0;
                     int first_matched_dim = -1;
                     for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                        if (node->nb[i] == dynamic_dim_stride && node->ne[i] == node->src[0]->ne[dynamic_dim_idx]) {
+                        if (node->nb[i] == dynamic_dim_stride &&
+                            (node->ne[i] == node->src[0]->ne[dynamic_dim_idx] || node->ne[i] == n_merged)) {
                             if (first_matched_dim == -1) {
                                 first_matched_dim = i;
                             }
