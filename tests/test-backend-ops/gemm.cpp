@@ -1033,6 +1033,51 @@ struct test_mul_mat_id_src1_pow2 : public test_mul_mat_id {
     }
 };
 
+// One src1 row per channel with padded rows. permuted: the 0213 layout of attention.
+struct test_mul_mat_vec_strided : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
+
+    const ggml_type type_b;
+    const int64_t m;
+    const int64_t k;
+    const int64_t bs;
+    const int64_t nr;
+    const bool permuted;
+    const int64_t pad_a; // elements after each row of a
+    const int64_t pad_b;
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_b, m, k, bs, nr, permuted, pad_a, pad_b);
+    }
+
+    test_mul_mat_vec_strided(ggml_type type_b, int64_t m, int64_t k, int64_t bs, int64_t nr, bool permuted, int64_t pad_a, int64_t pad_b)
+        : type_b(type_b), m(m), k(k), bs(bs), nr(nr), permuted(permuted), pad_a(pad_a), pad_b(pad_b) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = permuted ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k + pad_a, bs, m) : ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k + pad_a, m, bs);
+        ggml_set_name(a, "a");
+        a = ggml_view_3d(ctx, a, k, a->ne[1], a->ne[2], a->nb[1], a->nb[2], 0);
+
+        ggml_tensor * b = ggml_new_tensor_1d(ctx, type_b, (k + pad_b) * bs * nr);
+        ggml_set_name(b, "b");
+        const size_t nb1 = (k + pad_b) * b->nb[0];
+        b = permuted ? ggml_view_3d(ctx, b, k, bs * nr, 1, nb1, nb1 * bs * nr, 0) :
+                       ggml_view_3d(ctx, b, k, 1, bs * nr, nb1, nb1, 0);
+        if (permuted) {
+            a = ggml_permute(ctx, a, 0, 2, 1, 3);
+            b = ggml_permute(ctx, b, 0, 2, 1, 3);
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_VEC_STRIDED";
+    }
+};
+
 // F32 or BF16 result (type_d) of MUL_MAT or MUL_MAT_ID (n_mats > 0) with FP8 weights. The src1 rows differ in magnitude by 2^(r % 5), so an activation scale of the wrong row changes the result.
 struct test_mul_mat_fp8_rows : public test_case {
     test_group group(ggml_tensor *) override { return TEST_GROUP_GEMM; }
@@ -1892,6 +1937,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_F32,   256,   5, 1024, 1, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_BF16,  180,  64, 4096, 2, 0, true,  true));
     test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_BF16, GGML_TYPE_BF16,  640, 512, 2048, 3, 0, true,  false));
+    for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (bool permuted : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_vec_strided(type_b, 32, 128, 4, 1, permuted, 4, 1));
+            test_cases.emplace_back(new test_mul_mat_vec_strided(type_b, 32, 128, 4, 2, permuted, 4, 0));
+        }
+        test_cases.emplace_back(new test_mul_mat_vec_strided(type_b, 32, 128, 4, 1, true, 0, 4));
+        test_cases.emplace_back(new test_mul_mat_vec_strided(type_b, 32, 128, 4, 2, true, 0, 0));
+    }
+
     // F32 result: split K and Stream-K scale the partial sums when they are combined
     test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_F32, GGML_TYPE_F32,  256,   5, 4096, 1, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_fp8_rows(GGML_TYPE_F32, GGML_TYPE_F32,  180,  64, 4096, 2, 0, true,  true));

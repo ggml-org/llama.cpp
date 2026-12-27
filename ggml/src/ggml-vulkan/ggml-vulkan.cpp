@@ -10023,11 +10023,13 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
         return VK_MUL_MAT_FWHT;
     }
     if (src0->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && ggml_vk_special_mul_mat_dst_ok(dst) && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
-        // detect 0213 permutation, and batch size of 1
-        src0->nb[0] <= src0->nb[2] &&
-        src0->nb[2] <= src0->nb[1] &&
+        // detect packed 0213 permutation, and batch size of 1
+        src0->nb[0] == ggml_type_size(src0->type) &&
+        src0->nb[2] == src0->nb[0] * src0->ne[0] &&
+        src0->nb[1] == src0->nb[2] * src0->ne[2] &&
         src0->nb[1] <= src0->nb[3] &&
-        src1->nb[0] <= src1->nb[2] &&
+        src1->nb[0] == ggml_type_size(src1->type) &&
+        src1->nb[2] == src1->nb[0] * src1->ne[0] &&
         src1->nb[2] <= src1->nb[1] &&
         src1->nb[1] <= src1->nb[3] &&
         src0->ne[3] == 1 &&
