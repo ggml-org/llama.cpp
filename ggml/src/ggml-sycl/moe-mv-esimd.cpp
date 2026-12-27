@@ -24,6 +24,9 @@ static constexpr int MOE_MV_MAX_Y = 16384; // activation values that fit the SLM
 
 template <int... N> struct moe_mv_steps {};
 
+// SLM blocks are 16-byte aligned. With the tag the block functions also compile for GPUs without LSC (Xe-LP).
+using moe_mv_slm_aligned = overaligned_tag<16>;
+
 ESIMD_INLINE float moe_mv_swiglu(const float g, const float u) {
     return g / (1.0f + sycl::exp(-g)) * u;
 }
@@ -57,7 +60,7 @@ template <typename SLM> ESIMD_INLINE void moe_mv_quantize_y(const float * y, con
         simd<int32_t, 2>  s;
         s[0] = reduce<int32_t>(q0, std::plus<>{});
         s[1] = reduce<int32_t>(q1, std::plus<>{});
-        slm_block_store<int8_t, 32>(SLM::yq + j * 32, convert<int8_t>(q));
+        slm_block_store<int8_t, 32>(SLM::yq + j * 32, convert<int8_t>(q), moe_mv_slm_aligned{});
         slm_scalar_store<float>(SLM::yd + j * sizeof(float), amax / 127.0f);
         slm_block_store<int32_t, 2>(SLM::ys + j * 2 * sizeof(int32_t), s, element_aligned_tag{});
     }
@@ -65,7 +68,7 @@ template <typename SLM> ESIMD_INLINE void moe_mv_quantize_y(const float * y, con
 
 ESIMD_INLINE void moe_mv_stage_grid(const uint32_t * grid, const int n_words, const int tid) {
     for (int i = tid * 16; i < n_words; i += MOE_MV_WG * 16) {
-        slm_block_store<uint32_t, 16>(i * sizeof(uint32_t), block_load<uint32_t, 16>(grid + i));
+        slm_block_store<uint32_t, 16>(i * sizeof(uint32_t), block_load<uint32_t, 16>(grid + i), moe_mv_slm_aligned{});
     }
 }
 
@@ -99,11 +102,11 @@ template <typename F, bool GLU> struct moe_mv_int8 {
 
     template <int N> static ESIMD_INLINE void load_act(const int u, act<N> & y) {
         constexpr int n32 = F::unit * N / 32;
-        y.q = slm_block_load<int32_t, F::unit * N / 4>(SLM::yq + u * F::unit);
-        simd<float, n32> d = slm_block_load<float, n32>(SLM::yd + u * F::unit / 32 * sizeof(float));
+        y.q = slm_block_load<int32_t, F::unit * N / 4>(SLM::yq + u * F::unit, moe_mv_slm_aligned{});
+        simd<float, n32> d = slm_block_load<float, n32>(SLM::yd + u * F::unit / 32 * sizeof(float), moe_mv_slm_aligned{});
         y.d = d.template replicate_vs_w_hs<n32, 1, 32 / F::group, 0>(0);
         if constexpr (F::offset != 0.0f || F::has_min) {
-            simd<int32_t, 2 * n32> s = slm_block_load<int32_t, 2 * n32>(SLM::ys + u * F::unit / 16 * sizeof(int32_t));
+            simd<int32_t, 2 * n32> s = slm_block_load<int32_t, 2 * n32>(SLM::ys + u * F::unit / 16 * sizeof(int32_t), moe_mv_slm_aligned{});
             y.s = convert<float>(moe_mv_pair_sums<act<N>::ng, 2 * n32>(s));
         }
     }
@@ -524,6 +527,14 @@ struct moe_mv_q2_k : moe_mv_format {
     }
 };
 
+// in two halves: more than 32 lanes need LSC, which Xe-LP does not have
+ESIMD_INLINE simd<uint32_t, 64> moe_mv_slm_gather64(simd<uint32_t, 64> off) {
+    simd<uint32_t, 64> r;
+    r.select<32, 1>(0)  = slm_gather<uint32_t, 32>(off.select<32, 1>(0).read());
+    r.select<32, 1>(32) = slm_gather<uint32_t, 32>(off.select<32, 1>(32).read());
+    return r;
+}
+
 // negate the bytes of each 4-byte lane whose bit is set in sgn (4 bits per lane), the bytes are 1..127
 template <int N> ESIMD_INLINE simd<uint32_t, N> moe_mv_apply_signs(simd<uint32_t, N> grid, simd<uint32_t, N> sgn) {
     simd<uint32_t, N> m = moe_mv_spread_bits<N>(sgn);
@@ -541,7 +552,7 @@ ESIMD_INLINE simd<uint32_t, 64> moe_mv_grid8(simd<uint32_t, 32> idx, simd<uint32
     simd<uint32_t, 64> off = idx.replicate_vs_w_hs<32, 1, 2, 0>(0);
     simd<uint32_t, 64> sg  = sgn.replicate_vs_w_hs<32, 1, 2, 0>(0);
     off = off * (uint32_t) sizeof(uint64_t) + half4;
-    return moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sg >> half4);
+    return moe_mv_apply_signs<64>(moe_mv_slm_gather64(off), sg >> half4);
 }
 
 // iq3_s: [qs 64] [qh 8] [signs 32] [d, scales 6] per block
@@ -565,7 +576,7 @@ struct moe_mv_iq3_s : moe_mv_format {
             idx |= ((qh64 >> (lane & 7)) & 1u) << 8;
             simd<uint32_t, 64> off  = idx * (uint32_t) sizeof(uint32_t);
             simd<uint32_t, 64> sgn  = sg.template replicate_vs_w_hs<32, 1, 2, 0>(32 * k);
-            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sgn >> ((lane & 1) * 4));
+            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(moe_mv_slm_gather64(off), sgn >> ((lane & 1) * 4));
 
             const sycl::half dh = meta.template bit_cast_view<sycl::half>()[3 * k];
             const float      d  = dh;
@@ -604,7 +615,7 @@ struct moe_mv_iq3_xxs : moe_mv_format {
 
             simd<uint32_t, 64> aux64 = aux.template replicate_vs_w_hs<8, 1, 8, 0>(0);
             simd<uint32_t, 64> sgn   = moe_mv_signs7<64>((aux64 >> shift7) & 127u);
-            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(slm_gather<uint32_t, 64>(off), sgn >> ((lane & 1) * 4));
+            w.template select<64, 1>(64 * k) = moe_mv_apply_signs<64>(moe_mv_slm_gather64(off), sgn >> ((lane & 1) * 4));
         }
     }
 };

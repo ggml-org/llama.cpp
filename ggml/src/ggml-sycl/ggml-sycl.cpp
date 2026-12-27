@@ -5973,11 +5973,6 @@ static bool ggml_sycl_is_reordered(const ggml_tensor * t) {
     return t->extra && ((const ggml_tensor_extra_gpu *) t->extra)->optimized_feature.reorder;
 }
 
-// the kernels of moe-mv-esimd.cpp need dp4a and are measured on Xe2 only
-static bool ggml_sycl_moe_mv_enabled(int device) {
-    return g_ggml_sycl_enable_esimd && ggml_sycl_xmx_supports_arch(ggml_sycl_info().devices[device].hw_info.arch);
-}
-
 static ggml_sycl_moe_mv ggml_sycl_moe_mv_args(const ggml_tensor * w, const ggml_tensor * w_up, const ggml_tensor * act,
                                               const ggml_tensor * ids, const ggml_tensor * dst) {
     ggml_sycl_moe_mv mv = {};
@@ -5998,11 +5993,11 @@ static ggml_sycl_moe_mv ggml_sycl_moe_mv_args(const ggml_tensor * w, const ggml_
 }
 
 // true if ggml_sycl_mul_mat_id takes the one-token ESIMD kernel for a type that has no MMVQ kernel (q1_0 and the floats)
-static bool ggml_sycl_mul_mat_id_should_use_moe_mv(int device, const ggml_tensor * dst) {
+static bool ggml_sycl_mul_mat_id_should_use_moe_mv(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
-    return src1->ne[2] == 1 && ggml_sycl_moe_mv_enabled(device) &&
+    return src1->ne[2] == 1 && g_ggml_sycl_enable_esimd &&
            ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, dst) && !ggml_sycl_mul_mat_id_should_use_mmvq(dst) &&
            ggml_sycl_moe_mv_esimd_supported(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst));
 }
@@ -6034,7 +6029,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // both read the f32 activation, so the q8_1 quantize below is skipped (single-token only)
-    if (n_tokens == 1 && ggml_sycl_moe_mv_enabled(ctx.device) &&
+    if (n_tokens == 1 && g_ggml_sycl_enable_esimd &&
         ggml_sycl_moe_mv_esimd(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst), stream)) {
         return true;
     }
@@ -6088,7 +6083,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
 // Returns false if it declined, in which case the caller runs the three nodes normally.
 static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    if (!g_ggml_sycl_enable_fusion || !ggml_sycl_moe_mv_enabled(ctx.device) || node_idx + 2 >= cgraph->n_nodes ||
+    if (!g_ggml_sycl_enable_fusion || !g_ggml_sycl_enable_esimd || node_idx + 2 >= cgraph->n_nodes ||
         !ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { node_idx + 2 })) {
         return false;
     }
@@ -6238,7 +6233,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
-    if (ggml_sycl_mul_mat_id_should_use_moe_mv(ctx.device, dst) &&
+    if (ggml_sycl_mul_mat_id_should_use_moe_mv(dst) &&
         ggml_sycl_moe_mv_esimd(ggml_sycl_moe_mv_args(src0, nullptr, src1, ids, dst), stream)) {
         return;
     }
@@ -7562,7 +7557,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
         return true;
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || ggml_sycl_mul_mat_id_should_use_moe_mv(ctx->device, dst)) {
+    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || ggml_sycl_mul_mat_id_should_use_moe_mv(dst)) {
         return false;
     }
     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
