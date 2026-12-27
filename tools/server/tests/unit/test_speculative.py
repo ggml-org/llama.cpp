@@ -283,3 +283,44 @@ def test_mtp_draft_matches_target():
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+
+
+@pytest.mark.parametrize("n_slots,n_batch", [(1, 8), (2, 16)])
+def test_draft_fits_batch(n_slots, n_batch, monkeypatch):
+    global server
+    server.n_slots = n_slots
+    server.n_batch = n_batch
+    server.n_ubatch = n_batch
+    server.server_continuous_batching = True
+    server.spec_draft_n_min = 1
+    server.spec_draft_n_max = 16
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0")
+    request = {
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.0,
+        "n_predict": 32,
+        "ignore_eos": True,
+        "return_tokens": True,
+    }
+
+    draft_model = server.model_draft
+    server.model_draft = None
+    server.spec_type = None
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    tokens = res.body["tokens"]
+    server.stop()
+
+    server.model_draft = draft_model
+    server.spec_type = "draft-simple"
+    server.start()
+    results = parallel_function_calls([
+        (server.make_request, ("POST", "/completion", request))
+        for _ in range(n_slots)
+    ])
+    for res in results:
+        assert res.status_code == 200
+        assert res.body["tokens_predicted"] == 32
+        assert res.body["tokens"] == tokens
+        assert res.body["timings"]["draft_n"] > 0
