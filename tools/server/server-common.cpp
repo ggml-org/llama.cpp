@@ -3,6 +3,7 @@
 #include "download.h"
 #include "log.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "chat.h"
@@ -1151,6 +1152,21 @@ server_tokens process_mtmd_prompt(
     return result;
 }
 
+
+// tokenize the rendered prompt in one pass, control tokens inside user input parts stay plain text
+static llama_tokens tokenize_chat_parts_protect_input(const llama_vocab * vocab, const std::vector<std::pair<std::string, bool>> & parts) {
+    std::string text;
+    std::vector<std::pair<int32_t, int32_t>> ranges;
+    for (const auto & part : parts) {
+        const int32_t start = (int32_t) text.size();
+        text += part.first;
+        if (part.second && !part.first.empty()) {
+            ranges.emplace_back(start, (int32_t) text.size());
+        }
+    }
+    return llama_tokenize_protected(vocab, text, /* add_special */ false, ranges);
+}
+
 server_tokens tokenize_chat_prompt(
         const llama_vocab * vocab,
         mtmd_context * mctx,
@@ -1168,9 +1184,18 @@ server_tokens tokenize_chat_prompt(
         if (llama_vocab_get_add_bos(vocab)) {
             tokens.push_back(llama_vocab_bos(vocab));
         }
-        for (const auto & part : prompt.parts) {
-            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+        if (!chat_input_special) {
+            std::vector<std::pair<std::string, bool>> parts;
+            for (const auto & part : prompt.parts) {
+                parts.emplace_back(part.text, part.is_input());
+            }
+            auto tmp = tokenize_chat_parts_protect_input(vocab, parts);
             tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        } else {
+            for (const auto & part : prompt.parts) {
+                auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ true);
+                tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+            }
         }
         if (llama_vocab_get_add_eos(vocab)) {
             tokens.push_back(llama_vocab_eos(vocab));
@@ -1214,6 +1239,52 @@ server_tokens tokenize_chat_prompt(
     std::vector<mtmd_helper::video_ptr> videos;
     load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
 
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (!chat_input_special) {
+        // merge text segments between media so part boundaries do not change tokenization
+        struct run {
+            std::string text;
+            std::vector<std::pair<int32_t, int32_t>> ranges;
+            bool is_media = false;
+        };
+        std::vector<run> runs;
+        for (const auto & seg : segs) {
+            if (seg.is_media) {
+                runs.push_back({ "", {}, true });
+                continue;
+            }
+            if (runs.empty() || runs.back().is_media) {
+                runs.push_back({});
+            }
+            auto & r = runs.back();
+            const int32_t start = (int32_t) r.text.size();
+            r.text += seg.text;
+            if (seg.is_input && !seg.text.empty()) {
+                r.ranges.emplace_back(start, (int32_t) r.text.size());
+            }
+        }
+
+        std::vector<mtmd_input_text> texts(runs.size());
+        std::vector<mtmd_input_part> parts(runs.size());
+        std::vector<const mtmd_input_part *> parts_ptr(runs.size());
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> ranges(runs.size());
+        size_t i_bm = 0;
+        for (size_t i = 0; i < runs.size(); i++) {
+            if (runs[i].is_media) {
+                parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+            } else {
+                texts[i] = { runs[i].text.data(), runs[i].text.size(), /* add_special */ false, /* parse_special */ true };
+                parts[i] = { &texts[i], nullptr };
+                ranges[i] = std::move(runs[i].ranges);
+            }
+            parts_ptr[i] = &parts[i];
+        }
+        if (mtmd_tokenize_from_parts_protected(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true, ranges.data()) != 0) {
+            throw std::runtime_error("Failed to tokenize prompt");
+        }
+        return server_tokens(chunks, true);
+    }
+
     std::vector<mtmd_input_text> texts(segs.size());
     std::vector<mtmd_input_part> parts(segs.size());
     std::vector<const mtmd_input_part *> parts_ptr(segs.size());
@@ -1228,7 +1299,6 @@ server_tokens tokenize_chat_prompt(
         parts_ptr[i] = &parts[i];
     }
 
-    mtmd::input_chunks chunks(mtmd_input_chunks_init());
     if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
     }
