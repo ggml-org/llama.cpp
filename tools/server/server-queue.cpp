@@ -146,8 +146,14 @@ bool server_queue::process_new_tasks(bool is_yielding) {
         if (queue_tasks.empty()) {
             return false;
         }
-        server_task task = std::move(queue_tasks.front());
-        queue_tasks.pop_front();
+        server_task task;
+        if (!queue_tasks_yield.empty()) {
+            task = std::move(queue_tasks_yield.front());
+            queue_tasks_yield.pop_front();
+        } else {
+            task = std::move(queue_tasks.front());
+            queue_tasks.pop_front();
+        }
         lock.unlock();
 
         QUE_DBG("processing task, id = %d\n", task.id);
@@ -380,6 +386,9 @@ void server_queue::cleanup_pending_task(int id_target) {
     queue_tasks_unhandled.erase(
         std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), rm_func),
         queue_tasks_unhandled.end());
+    queue_tasks_yield.erase(
+        std::remove_if(queue_tasks_yield.begin(), queue_tasks_yield.end(), rm_func),
+        queue_tasks_yield.end());
 }
 
 //

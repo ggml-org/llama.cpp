@@ -1847,7 +1847,14 @@ private:
 
         // wiring up server queues
         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
-            return process_single_task(std::move(task), is_yielding);
+            // while yielding, only read-only tasks are safe: decoding still holds slot
+            // state and the prompt cache, which are not synchronized with the worker thread
+            if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+                SRV_DBG("decoding, defer task, id_task = %d\n", task.id);
+                queue_tasks.defer_from_yield(std::move(task));
+                return true;
+            }
+            return process_single_task(std::move(task));
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
@@ -3315,14 +3322,8 @@ private:
         return n_read;
     }
 
-    // returns false to decline the task, it is offered again after the decode is done
-    bool process_single_task(server_task && task, bool is_yielding) {
-        // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
-            SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
-            return false;
-        }
-
+    // caller guarantees that no encode / decode is running when this is called
+    bool process_single_task(server_task && task) {
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:

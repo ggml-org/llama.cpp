@@ -27,6 +27,8 @@ private:
     // tasks declined while yielding, put back in queue_tasks once the yield is done
     // note: kept as a member so that cleanup_pending_task() can also reach them
     std::deque<server_task> queue_tasks_unhandled;
+    // tasks deferred from the yield callback until the decode finishes
+    std::deque<server_task> queue_tasks_yield;
 
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
@@ -126,6 +128,13 @@ public:
     // note: while yielding, the callback runs on worker thread, not main thread
     void on_new_task(std::function<bool(server_task &&, bool)> callback) {
         callback_new_task = std::move(callback);
+    }
+
+    // Called by the yield callback to defer a non-read-only task until the decode is done.
+    // The task is processed by process_new_tasks(false) after yield_to_queue() returns.
+    void defer_from_yield(server_task && task) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        queue_tasks_yield.push_back(std::move(task));
     }
 
     // Register the function to be called when all slots data is ready to be processed
