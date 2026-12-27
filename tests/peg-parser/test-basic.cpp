@@ -511,4 +511,66 @@ void test_basic(testing & t) {
             t.assert_true("result_sharp_is_success", result_sharp.success());
         });
     });
+
+    t.test("long ASCII runs", [](testing & t) {
+        t.test("string content across SIMD blocks", [](testing & t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) { return p.string_content('"'); });
+
+            std::string input = std::string(40, 'a') + "\\n" + std::string(40, 'b');
+            input.push_back('"');
+
+            common_peg_parse_context ctx(input);
+            auto result = parser.parse(ctx);
+
+            t.assert_true("success", result.success());
+            t.assert_equal("end", input.size() - 1, result.end);
+        });
+
+        t.test("string content with UTF-8", [](testing & t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) { return p.string_content('"'); });
+
+            std::string input = std::string(40, 'a') + "\xE4\xBD\xA0" + std::string(40, 'b');
+            input.push_back('"');
+
+            common_peg_parse_context ctx(input);
+            auto result = parser.parse(ctx);
+
+            t.assert_true("success", result.success());
+            t.assert_equal("end", input.size() - 1, result.end);
+        });
+
+        t.test("char class run", [](testing & t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) { return p.chars("[a-z0-9_]", 0, -1); });
+
+            std::string input = std::string(70, 'a') + "!";
+
+            common_peg_parse_context ctx(input);
+            auto result = parser.parse(ctx);
+
+            t.assert_true("success", result.success());
+            t.assert_equal("end", (size_t) 70, result.end);
+        });
+
+        t.test("negated char class with UTF-8", [](testing & t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) { return p.chars("[^\"\\n]", 0, -1); });
+
+            std::string input = std::string(40, 'x') + "\xE4\xBD\xA0" + std::string(10, 'y');
+
+            common_peg_parse_context ctx(input);
+            auto result = parser.parse(ctx);
+
+            t.assert_true("success", result.success());
+            t.assert_equal("end", input.size(), result.end);
+        });
+
+        t.test("inverted range matches nothing", [](testing & t) {
+            auto parser = build_peg_parser([](common_peg_parser_builder & p) { return p.chars("[z-a]", 0, -1); });
+
+            common_peg_parse_context ctx("abc");
+            auto result = parser.parse(ctx);
+
+            t.assert_true("success", result.success());
+            t.assert_equal("end", (size_t) 0, result.end);
+        });
+    });
 }

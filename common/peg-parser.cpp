@@ -13,6 +13,10 @@
 #include <set>
 #include <stdexcept>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 // The parser can run with a lower limit than COMMON_RECURSIVE_LIMIT
 static constexpr int RULE_RECURSIVE_LIMIT = 64;
 
@@ -32,6 +36,79 @@ const char * common_peg_parse_result_type_name(common_peg_parse_result_type type
 static bool is_hex_digit(const char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+
+static bool peg_cpu_has_avx2() {
+    static const bool supported = __builtin_cpu_supports("avx2") != 0;
+    return supported;
+}
+
+// Returns the first byte that ends a plain run: delimiter, backslash, or non-ASCII.
+__attribute__((target("avx2,bmi")))
+static size_t peg_scan_string_avx2(std::string_view input, size_t pos, char delimiter) {
+    const size_t size = input.size();
+    if (size - pos < 32) {
+        return pos;
+    }
+    const char * data = input.data();
+    const __m256i delim_vec = _mm256_set1_epi8(delimiter);
+    const __m256i backslash_vec = _mm256_set1_epi8('\\');
+    const __m256i zero = _mm256_setzero_si256();
+    while (size - pos >= 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + pos));
+        const __m256i stop = _mm256_or_si256(
+            _mm256_cmpgt_epi8(zero, v),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, delim_vec), _mm256_cmpeq_epi8(v, backslash_vec)));
+        const uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(stop));
+        if (mask != 0) {
+            return pos + static_cast<size_t>(__builtin_ctz(mask));
+        }
+        pos += 32;
+    }
+    return pos;
+}
+
+// Consumes an ASCII run that matches the ranges. Non-ASCII stops so the scalar UTF-8 path handles it.
+__attribute__((target("avx2,bmi")))
+static size_t peg_scan_chars_avx2(std::string_view input, size_t pos,
+                                  const std::vector<common_peg_chars_parser::char_range> & ranges, bool negated) {
+    constexpr size_t max_ranges = 8;
+    if (input.size() - pos < 32 || ranges.empty() || ranges.size() > max_ranges) {
+        return pos;
+    }
+    __m256i lo[max_ranges];
+    __m256i span[max_ranges];
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if (ranges[i].start >= 0x80 || ranges[i].end >= 0x80 || ranges[i].start > ranges[i].end) {
+            return pos;
+        }
+        lo[i] = _mm256_set1_epi8(static_cast<char>(ranges[i].start));
+        span[i] = _mm256_set1_epi8(static_cast<char>(ranges[i].end - ranges[i].start));
+    }
+    const char * data = input.data();
+    const __m256i zero = _mm256_setzero_si256();
+    while (input.size() - pos >= 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + pos));
+        __m256i matched = _mm256_setzero_si256();
+        for (size_t i = 0; i < ranges.size(); ++i) {
+            const __m256i d = _mm256_sub_epi8(v, lo[i]);
+            matched = _mm256_or_si256(matched, _mm256_cmpeq_epi8(_mm256_min_epu8(d, span[i]), d));
+        }
+        if (negated) {
+            matched = _mm256_xor_si256(matched, _mm256_set1_epi8(-1));
+        }
+        const __m256i allow = _mm256_andnot_si256(_mm256_cmpgt_epi8(zero, v), matched);
+        const uint32_t stop = ~static_cast<uint32_t>(_mm256_movemask_epi8(allow));
+        if (stop != 0) {
+            return pos + static_cast<size_t>(__builtin_ctz(stop));
+        }
+        pos += 32;
+    }
+    return pos;
+}
+
+#endif
 
 static std::pair<uint32_t, size_t> parse_hex_escape(const std::string & str, size_t pos, int hex_count) {
     if (pos + hex_count > str.length()) {
@@ -664,6 +741,14 @@ struct parser_executor {
         auto pos = start_pos;
         int match_count = 0;
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (p.max_count == -1 && peg_cpu_has_avx2()) {
+            const size_t end = peg_scan_chars_avx2(ctx.input, pos, p.ranges, p.negated);
+            match_count += static_cast<int>(end - pos);
+            pos = end;
+        }
+#endif
+
         // Try to match up to max_count times (or unlimited if max_count is -1)
         while (p.max_count == -1 || match_count < p.max_count) {
             auto result = common_parse_utf8_codepoint(ctx.input, pos);
@@ -774,9 +859,20 @@ struct parser_executor {
 
     common_peg_parse_result operator()(const common_peg_string_parser & p) {
         auto pos = start_pos;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const bool has_avx2 = peg_cpu_has_avx2();
+#endif
 
         // Parse string content (without quotes)
         while (pos < ctx.input.size()) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (has_avx2 && ctx.input.size() - pos >= 32) {
+                pos = peg_scan_string_avx2(ctx.input, pos, p.delimiter);
+                if (pos >= ctx.input.size()) {
+                    break;
+                }
+            }
+#endif
             char c = ctx.input[pos];
 
             if (c == p.delimiter) {
