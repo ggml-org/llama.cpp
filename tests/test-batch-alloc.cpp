@@ -1027,6 +1027,47 @@ static void test_mrope(testing & t) {
         t.assert_true("overlap is allowed for embd",     try_pos(9));
         t.assert_true("pos behind memory is rejected",  !try_pos(8));
     });
+
+    t.test("embd_scalar_text_pos_expanded", [&](testing & t) {
+        const uint32_t n_pos  = 4;
+        const uint32_t n_embd = 2;
+
+        batch_builder bb(n_embd, nullptr, 4, n_pos);
+
+        // row 0: explicit scalar text position via set_token_pos_text -> [10, 10, 10, 0]
+        const int32_t idx0 = bb.b.add_token(0);
+        const auto r0 = bb.row(idx0, n_embd);
+        t.assert_true(bb.b.set_token_embd(idx0, { r0.data(), 1, n_embd }));
+        t.assert_true(bb.b.set_token_pos_text(idx0, 10));
+        t.assert_true(bb.b.set_output(idx0, false));
+
+        // row 1: set_token_pos_text overridden by explicit full [11, 0, 0, 0] -> stays [11, 0, 0, 0]
+        const int32_t idx1 = bb.b.add_token(0);
+        const auto r1 = bb.row(idx1, n_embd);
+        const llama_pos explicit_pos[n_pos] = { 11, 0, 0, 0 };
+        t.assert_true(bb.b.set_token_embd(idx1, { r1.data(), 1, n_embd }));
+        t.assert_true(bb.b.set_token_pos_text(idx1, 99));
+        t.assert_true(bb.b.set_token_pos(idx1, explicit_pos));
+        t.assert_true(bb.b.set_output(idx1, true));
+
+        // reject out-of-range index
+        t.assert_true(!bb.b.set_token_pos_text(-1, 5));
+        t.assert_true(!bb.b.set_token_pos_text(2, 5));
+
+        llama_batch_allocr ba(n_pos);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        llama_ubatch ub = ba.split_simple(2);
+        const llama_pos expected[8] = {
+            10, 11, // temporal
+            10,  0, // y
+            10,  0, // x
+             0,  0, // z
+        };
+        for (int i = 0; i < 8; ++i) {
+            t.assert_equal(expected[i], ub.pos[i]);
+        }
+    });
 }
 
 // conversion from the old llama_batch API (llama_batch_compat::init)
@@ -1182,6 +1223,35 @@ static void test_compat(testing & t) {
         t.assert_true(ba.init(bb.b, vocab, false));
         llama_ubatch ub = ba.split_simple(2);
         const llama_pos expected[8] = {10, 11, 5, 6, 7, 8, 0, 0};
+        for (int i = 0; i < 8; ++i) {
+            t.assert_equal(expected[i], ub.pos[i]);
+        }
+    });
+
+    t.test("embd_batch_auto_pos_mrope_expanded", [&](testing & t) {
+        const uint32_t n_pos  = 4;
+        const uint32_t n_embd = 2;
+
+        float embd[2*n_embd] = { 0, 1, 100, 101 };
+
+        llama_batch lb = {};
+        lb.n_tokens = 2;
+        lb.embd     = embd;
+        lb.pos      = nullptr; // auto-generated scalar positions [0, 1]
+
+        batch_builder bb(n_embd, nullptr, 4, n_pos);
+        llama_batch_compat::init(bb.b, lb);
+
+        llama_batch_allocr ba(n_pos);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        llama_ubatch ub = ba.split_simple(2);
+        const llama_pos expected[8] = {
+            0, 1, // temporal
+            0, 1, // y
+            0, 1, // x
+            0, 0, // z
+        };
         for (int i = 0; i < 8; ++i) {
             t.assert_equal(expected[i], ub.pos[i]);
         }

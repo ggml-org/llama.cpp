@@ -147,6 +147,7 @@ struct llama_batch_ext {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
+        bool         expand_pos = false; // expand scalar pos[0] to [p, p, p, 0] for M-RoPE
     };
     std::vector<token> tokens;
     ggml_backend_dev_t embd_dev = nullptr;
@@ -186,6 +187,7 @@ struct llama_batch_ext {
     bool set_token_embd_row(int32_t idx, int32_t row);
     bool set_token_state_row(int32_t idx, int32_t row);
     bool set_token_pos(int32_t idx, const llama_pos * pos_in);
+    bool set_token_pos_text(int32_t idx, llama_pos pos_in);
     bool set_output(int32_t idx, bool output_last);
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);

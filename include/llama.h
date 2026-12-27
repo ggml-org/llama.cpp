@@ -1120,6 +1120,13 @@ extern "C" {
                                                int32_t   idx,
                                        const llama_pos * pos);
 
+    // Set a scalar text position for the entry at index idx in the batch.
+    // For M-RoPE models, expands pos to [pos, pos, pos, 0] for both token and embedding entries.
+    LLAMA_API bool llama_batch_ext_set_pos_text(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                             llama_pos   pos);
+
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
     // Return values are the same as llama_decode()
