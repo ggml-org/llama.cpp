@@ -3,6 +3,8 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 llm_build_mamba_base::llm_build_mamba_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
@@ -152,7 +154,8 @@ ggml_tensor * llm_build_mamba_base::build_mamba_layer(llm_graph_input_rs * inp,
 ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
                                                           ggml_tensor *        cur,
                                                           const llama_ubatch & ubatch,
-                                                          int                  il) const {
+                                                          int                  il,
+                                                          float                dt_min) const {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head  = mctx_cur->get_head();
@@ -235,6 +238,14 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
 
         // {n_head, n_seq_tokens, n_seqs}
         dt = ggml_add(ctx0, ggml_cont(ctx0, dt), model.layers[il].ssm_dt_b);
+
+        // Optional time-step minimum: clamp raw dt so softplus(dt) >= dt_min.
+        // Matches HF runtime: dt = torch.clamp(dt, min=time_step_min) after softplus.
+        // Inverse softplus gives the raw threshold: log(expm1(dt_min)).
+        if (dt_min > 0.0f) {
+            const float raw_dt_min = std::log(std::expm1(dt_min));
+            dt = ggml_clamp(ctx0, dt, raw_dt_min, std::numeric_limits<float>::max());
+        }
 
         ggml_tensor * A = model.layers[il].ssm_a;
 

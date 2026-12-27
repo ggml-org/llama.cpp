@@ -97,6 +97,9 @@ llama_model_zamba2::graph::graph(const llm_graph_params & params) :
     llm_build_mamba_base(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
+    // Zamba2 config: time_step_min = 0.001, enforced at runtime by HF reference
+    const float dt_min = 0.001f;
+
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
@@ -160,7 +163,7 @@ llama_model_zamba2::graph::graph(const llm_graph_params & params) :
                     model.layers[il].ffn_up,   NULL,
                     NULL,                      NULL,
                     model.layers[il].ffn_down, NULL,
-                    NULL, LLM_FFN_GEGLU, LLM_FFN_SEQ, il);
+                    NULL, LLM_FFN_GEGLU_ERF, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
 
             // linear mixing
@@ -174,7 +177,7 @@ llama_model_zamba2::graph::graph(const llm_graph_params & params) :
             cur = build_norm(mamba_input, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
             cb(cur, "mamba_norm", il);
 
-            cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
+            cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il, dt_min);
             cb(cur, "mamba_out", il);
 
             if (il == n_layer - 1 && inp_out_ids) {
@@ -189,7 +192,7 @@ llama_model_zamba2::graph::graph(const llm_graph_params & params) :
             cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
             cb(cur, "attn_norm", il);
 
-            cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
+            cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il, dt_min);
             cb(cur, "mamba_out", il);
 
             if (il == n_layer - 1 && inp_out_ids) {

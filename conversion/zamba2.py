@@ -185,7 +185,13 @@ class Zamba2Model(Mamba2Model):
                         merged = data_torch.float() + correction
                         layer_data = merged.to(data_torch.dtype)
                     else:
-                        layer_data = data_torch
+                        raise ValueError(
+                            f"Adapter {adapter_type!r} visit {global_visit} (layer {target_bid}) "
+                            f"is missing from source layer {bid}. Config requires adapters "
+                            f"(use_shared_attention_adapter={self._use_attn_adapters}, "
+                            f"use_shared_mlp_adapter={self._use_mlp_adapters}) but adapter "
+                            f"weights were not found in the model."
+                        )
                 else:
                     layer_data = data_torch
 
