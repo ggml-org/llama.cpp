@@ -103,6 +103,9 @@ uvec4 load_q(const uint32_t r, const uint32_t t, const uint32_t odd) {
 void q_tail_store() {
     [[unroll]] for (uint32_t idx = 0; idx < Br * (DK - DQ) * 4; idx += WorkGroupSize) {
         const uint32_t e = idx + gl_SubgroupID * 32 + lane;
+        if (e >= Br * (DK - DQ) * 4) {
+            continue;
+        }
         const uint32_t r = i * Br + (e / 4) % Br;
         const uint32_t t = DQ + e / (4 * Br);
         uvec2 u = uvec2(0);
@@ -341,7 +344,9 @@ void main() {
     qbase = (iq2 * p.nb02 + iq3 * p.nb03) / 8;
     [[unroll]] for (uint32_t idx = 0; idx < Br * DQ * 2; idx += WorkGroupSize) {
         const uint32_t e = idx + tid;
-        qsh[e] = load_q(row0 + (e / 2) % Br, e / (2 * Br), e & 1);
+        if (e < Br * DQ * 2) {
+            qsh[e] = load_q(row0 + (e / 2) % Br, e / (2 * Br), e & 1);
+        }
     }
     barrier();
 
