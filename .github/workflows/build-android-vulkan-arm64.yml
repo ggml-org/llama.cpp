@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - fury-vulkan-packed16-upload
+      - fury-v7d-pr30821-integration
   workflow_dispatch:
 
 permissions:
