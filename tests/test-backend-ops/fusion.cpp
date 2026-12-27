@@ -2213,6 +2213,11 @@ struct test_gdn_prologue : public test_case {
         return s;
     }
 
+    double max_nmse_err() override {
+        // the fused kernel rounds the result once, the CPU after each op
+        return type_conv != GGML_TYPE_F32 ? 1e-4 : test_case::max_nmse_err();
+    }
+
     test_gdn_prologue(int64_t head_count = 2, int v_repeat = 2, int64_t n_seq_tokens = 4, int64_t n_seqs = 1, bool replay = true, bool keep = true, bool merged = false,
             ggml_type type_conv = GGML_TYPE_F32)
         : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv) {}
