@@ -22,6 +22,7 @@
 - [Compiled model cache](#compiled-model-cache)
   - [CPU and GPU](#cpu-and-gpu)
   - [NPU: gemma-4 E2B example](#npu-gemma-4-e2b-example)
+  - [After an update](#after-an-update)
 - [Lower memory use](#lower-memory-use)
 - [Part of a model on the CPU](#part-of-a-model-on-the-cpu)
 - [Accuracy and quantization tuning](#accuracy-and-quantization-tuning)
@@ -830,7 +831,7 @@ Notes:
 - Cache-only mode skips the weight reads of the backend only. The llama.cpp loader still reads the GGUF metadata, the tokenizer data and the tensor descriptors, and the graph is still built. Depending on its prefetch settings, the loader can read weight pages: `MAP_POPULATE` or read-ahead on Linux, `PrefetchVirtualMemory` on Windows. Loading without mmap reads all the weights.
 - Windows: cache-only mode commits virtual memory for the backend buffers without touching the weight pages. Large models can still reach the system commit limit. The model-buffer size in the loader log is this virtual size.
 - The cache entries are tied to the GGUF file. Replacing, copying or modifying the file invalidates them. Keep the file unchanged while the model loads and runs.
-- Use the same device and the same OpenVINO version. After an update of llama.cpp or OpenVINO, do the first run again.
+- Use the same device and the same OpenVINO version. After an update of llama.cpp or OpenVINO, see [After an update](#after-an-update).
 - On CPU and GPU, each cached model holds its weights, so it can approach the model size on disk. Loading a cached model still reads its file and initializes the device.
 
 ### NPU: gemma-4 E2B example
@@ -844,7 +845,7 @@ On the NPU, the cache holds the compiled models without weights, plus one shared
    ```bash
    # This start takes longer: the backend compiles the model for the NPU
    # and saves it in the cache directory.
-   # The log shows the warning "no usable cached blobs ... compiling and exporting".
+   # A message says "no usable cached model ... compiling it".
    # Use the model as usual, then exit with /exit.
    export GGML_OPENVINO_DEVICE=NPU
    export GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=$HOME/ov_cache
@@ -873,6 +874,32 @@ On the NPU, the cache holds the compiled models without weights, plus one shared
    ```
 
 - With the default settings, the first prompt writes the prefill model of every KV window up to `-c`. Later runs with the same `-c` find a cached model for any prompt length.
+
+### After an update
+
+Use when: you installed a new version of llama.cpp with changed backend code, or a new version of OpenVINO. The new version does not use the old cache.
+
+```bash
+export GGML_OPENVINO_DEVICE=NPU   # or CPU, GPU
+export GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR=$HOME/ov_cache
+
+# Recommended: delete the old cache to free disk space.
+# If you do not delete it, the new version creates its cache in a new subfolder, and the old files stay on the disk.
+rm -r $HOME/ov_cache
+
+# First start after the update: creates the cache again (slow).
+# These two settings only read the cache, so do not set them in this run.
+unset GGML_OPENVINO_SELF_CONTAINED_MMAP GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
+
+# Later starts: use the cache (fast)
+./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
+# Optional, NPU only: less RAM
+GGML_OPENVINO_SELF_CONTAINED_MMAP=1 ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf -c 1024
+```
+
+- An update that changes neither the backend nor OpenVINO keeps the cache. If you are not sure, start the model first. When the cache is not valid any more, a message names the new subfolder: then delete everything else in the directory.
+- Developers: each build with changed backend sources creates a new subfolder. Delete the directory from time to time.
 
 ## Lower memory use
 

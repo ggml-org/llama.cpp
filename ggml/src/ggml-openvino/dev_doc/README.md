@@ -224,11 +224,13 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 ### Cache entries
 
 ```text
-<dir>/<fingerprint>.blob           compiled model: CPU and GPU blobs hold their weights, NPU blobs are weightless
-<dir>/<fingerprint>.manifest       fingerprint, OpenVINO build, one line per weight, input and output port names
-<dir>/<a>-<b>.weights.bin          NPU: weights file shared by the weightless blobs (<a>, <b>: fingerprints)
-<dir>/<a>-<b>.weights.bin.meta     NPU: size record with a content hash, written after the weights file
+<dir>/<version>/<fingerprint>.blob           compiled model: CPU and GPU blobs hold their weights, NPU blobs are weightless
+<dir>/<version>/<fingerprint>.manifest       fingerprint, OpenVINO build, one line per weight, input and output port names
+<dir>/<version>/<a>-<b>.weights.bin          NPU: weights file shared by the weightless blobs (<a>, <b>: fingerprints)
+<dir>/<version>/<a>-<b>.weights.bin.meta     NPU: size record with a content hash, written after the weights file
 ```
+
+- `<version>` is a hash of the backend's source files and the OpenVINO version. When this subdirectory has no blob yet and `<dir>` holds cached models of other versions, the backend logs a message with their size before it compiles. It does not delete them. This message and the one for a missing cached model use the error level, because `llama-cli` hides warnings by default.
 
 - CPU and GPU: each blob holds its weights, so it can approach the model size for each compiled graph. Import still reads the blob and initializes the device.
 - NPU: weightless blobs plus one shared weights file. Graphs without a KV cache (cacheless graphs) compile without NPUW, so the NPU does not cache them.
@@ -250,7 +252,7 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 - For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
 - NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables, and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
 - Rule: a setting that changes the converted or compiled graph goes into `cache_settings[]` (raw value) or `extra_cfg` (effective value). Otherwise a run with another value imports a wrong blob.
-- The build computes the hash of the source files (`source-hash.cmake`). A change in any `.cpp`, `.h` or `.hpp` file of the backend, also in a comment, gives new keys. So the backend never uses a blob that other code converted, and there is no cache version to increase.
+- The build computes the hash of the source files (`source-hash.cmake`). A change in any `.cpp`, `.h` or `.hpp` file of the backend, also in a comment, gives new keys. So the backend does not use a blob that an older version of these files converted, and there is no cache version to increase. The hash does not cover ggml code outside the backend directory.
 
 ### Cache-only mode
 

@@ -2465,14 +2465,15 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             }
 
             std::shared_ptr<ov::Model> model;
+            // No blob is ever written for these (see ggml_openvino_cpu_blob_importable). MXFP4 does not use GatherMatmul.
+            const auto is_gather_matmul_moe = [](const ggml_tensor * n) {
+                return n->op == GGML_OP_MUL_MAT_ID && n->src[0]->type != GGML_TYPE_MXFP4;
+            };
+            const bool never_cached = !imported && device == "CPU" &&
+                                      std::any_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, is_gather_matmul_moe);
             if (!imported && ggml_openvino_model_cache_only()) {
-                // No blob is ever written for these (see ggml_openvino_cpu_blob_importable), so the
-                // generic advice to run once without cache-only cannot help. MXFP4 does not use GatherMatmul.
-                const auto is_gather_matmul_moe = [](const ggml_tensor * n) {
-                    return n->op == GGML_OP_MUL_MAT_ID && n->src[0]->type != GGML_TYPE_MXFP4;
-                };
-                if (device == "CPU" &&
-                    std::any_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, is_gather_matmul_moe)) {
+                // The generic advice to run once without cache-only cannot help here.
+                if (never_cached) {
                     GGML_LOG_ERROR(
                         "ggml-openvino: GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY does not work for MoE models on CPU: "
                         "the CPU plugin cannot import MoE models with this OpenVINO version, so they are not cached\n");
@@ -2483,6 +2484,9 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                     "GGML_OPENVINO_COMPILED_MODEL_CACHE_ONLY\n",
                     blob_path.c_str());
                 return GGML_STATUS_FAILED;
+            }
+            if (!imported && !model_cache_dir.empty() && !model_is_splitted && !never_cached) {
+                ggml_openvino_model_cache_log_miss(model_cache_dir);
             }
             if (!imported && !ggml_openvino_restore_weight_buffers()) {
                 return GGML_STATUS_FAILED;
@@ -3293,7 +3297,7 @@ static std::vector<ov_static_variant_key> static_variant_keys(const static_graph
     return keys;
 }
 
-// Fingerprint salt of every compiled model of a static graph. It names the cached blobs: keep the formula.
+// Fingerprint salt of every compiled model of a static graph.
 static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefill) {
     uint64_t base_extra = ggml_openvino_model_cache_extra_cfg(/*stateful=*/false, /*recurrent=*/false);
     base_extra = base_extra * 131 + (weightless_bank ? 3u : 0u);
@@ -3525,6 +3529,9 @@ static void static_load_variants(const static_graph_args & a,
     }
     const size_t n_compile = std::count_if(pending.begin(), pending.end(), [](const auto & p) { return !p.import; });
     if (n_compile != 0) {
+        if (a.weightless_bank) {
+            ggml_openvino_model_cache_log_miss(a.model_cache_dir);
+        }
         // as in the dynamic path: write the released host weights again before they are read for the compile
         if (!ggml_openvino_restore_weight_buffers()) {
             throw std::runtime_error("ggml-openvino: cannot write the released host weights again");
@@ -3541,14 +3548,6 @@ static void static_load_variants(const static_graph_args & a,
                     }
                 }
             }
-        }
-        if (a.weightless_bank) {
-            GGML_LOG_WARN(
-                "ggml-openvino: no usable cached blobs in %s for %zu model(s); compiling and exporting them "
-                "as weightless-bank blobs\n",
-                a.model_cache_dir.c_str(),
-                static_cast<size_t>(
-                    std::count_if(pending.begin(), pending.end(), [](const auto & p) { return !p.import; })));
         }
         // Convert the first prefill and decode models before compiling either: a decode model converted after the
         // prefill compile gives wrong output on some NPU models (Bonsai-8B).

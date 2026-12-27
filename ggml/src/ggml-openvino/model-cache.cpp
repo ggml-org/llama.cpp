@@ -6,7 +6,6 @@
 #include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
-#include "ggml-openvino-source-hash.inc"
 #include "openvino/rt_info/weightless_caching_attributes.hpp"
 
 #include <sys/stat.h>
@@ -18,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <ggml-openvino-source-hash.inc>  // <>: not a file that an in-source build left in this directory
 #include <iomanip>
 #include <limits>
 #include <openvino/core/model.hpp>
@@ -124,6 +124,51 @@ bool make_dirs(const std::string & path, std::error_code & ec) {
     std::filesystem::create_directories(fs_path, ec);
     std::error_code ec_dir;
     return std::filesystem::is_directory(fs_path, ec_dir);
+}
+
+// One subdirectory per version of the backend and of OpenVINO, so a user can delete the files of the other versions.
+std::string cache_version_name() {
+    const std::string ver = ov_version_string();
+    return hex64(fnv1a(fnv1a_u64(FNV_OFFSET, GGML_OPENVINO_SOURCE_HASH), ver.data(), ver.size()));
+}
+
+// Size of the cached models that other versions wrote next to |version_dir|. Counts only names that the cache uses.
+uint64_t other_versions_size(const std::filesystem::path & version_dir) {
+    namespace fs = std::filesystem;
+    const auto file_size = [](const fs::directory_entry & e) -> uint64_t {
+        std::error_code ec;
+        const auto size = e.is_regular_file(ec) ? e.file_size(ec) : 0;
+        return ec ? 0 : size;
+    };
+    uint64_t total = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(version_dir.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().u8string();
+        // A name starts with exactly 16 hex digits. The files of the OpenVINO plugin cache start with more digits.
+        const size_t n_hex = std::min(name.find_first_not_of("0123456789abcdef"), name.size());
+        if (n_hex != 16 || it->path().filename() == version_dir.filename()) {
+            continue;
+        }
+        std::error_code ec2;
+        if (name.size() > 16) {
+            total += file_size(*it);
+        } else if (it->is_directory(ec2)) {
+            for (fs::directory_iterator sub(it->path(), ec2); !ec2 && sub != end; sub.increment(ec2)) {
+                total += file_size(*sub);
+            }
+        }
+    }
+    return total;
+}
+
+bool has_blob(const std::filesystem::path & dir) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() == ".blob") {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -348,8 +393,8 @@ std::string ggml_openvino_model_cache_dir() {
     if (!dir || strlen(dir) == 0) {
         return std::string();
     }
-    std::string path(dir);
-    if (ggml_openvino_model_cache_only()) {
+    const std::string path = std::string(dir) + "/" + cache_version_name();
+    if (ggml_openvino_model_cache_only() || ggml_openvino_self_contained_mmap_enabled()) {
         return path;
     }
     // Create the cache directory (and parents) on first use so callers don't
@@ -362,6 +407,23 @@ std::string ggml_openvino_model_cache_dir() {
         return std::string();
     }
     return path;
+}
+
+void ggml_openvino_model_cache_log_miss(const std::string & dir) {
+    // The error level: llama-cli hides warnings by default.
+    const auto path = std::filesystem::u8path(dir);
+    const uint64_t unused = has_blob(path) ? 0 : other_versions_size(path);
+    if (unused > 0) {
+        GGML_LOG_ERROR(
+            "ggml-openvino: note: the OpenVINO backend or OpenVINO changed, so the first start of each model compiles "
+            "it again. The cached models of other versions in %s (%.0f MB) are not used. To free the disk space, "
+            "delete everything there except %s.\n",
+            path.parent_path().u8string().c_str(), unused / 1e6, path.filename().u8string().c_str());
+    }
+    GGML_LOG_ERROR(
+        "ggml-openvino: note: no usable cached model in %s: compiling it, which takes longer than a load from the "
+        "cache.\n",
+        dir.c_str());
 }
 
 std::string ggml_openvino_model_cache_temp_path(const std::string & path) {

@@ -344,7 +344,8 @@ Notes:
 The cache keeps compiled models on disk, so later starts of the same model load faster. `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR` (see [Basic](#basic)) turns it on.
 
 - Use the same model and the same settings in every run. A setting that changes the compiled graph is part of the cache key, for example a weight layout or a plugin property variable. With another value, the backend uses another cache entry and compiles the model again. In cache-only mode and with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, a missing entry stops the run with an error.
-- An update of OpenVINO, or of llama.cpp when it changes the OpenVINO backend, needs new cache entries: the next run compiles the model again. The backend does not delete the old entries. To free the disk space, delete the cache directory.
+- An update of OpenVINO, or of llama.cpp when it changes the OpenVINO backend, needs a new cache: the next start of each model compiles it again and takes longer, and a message tells you. In cache-only mode and with `GGML_OPENVINO_SELF_CONTAINED_MMAP=1`, run once without that setting to create the new cache.
+- Each version writes its own subdirectory, and the backend does not delete the files of other versions. To free the disk space, delete the cache directory after an update: [After an update](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#after-an-update).
 - Recipes: [Compiled model cache](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#compiled-model-cache).
 - Internals and restrictions: [Compiled model cache](../../ggml/src/ggml-openvino/dev_doc/README.md#compiled-model-cache).
 

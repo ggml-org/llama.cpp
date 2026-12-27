@@ -13,11 +13,14 @@ file(GLOB_RECURSE GGML_SOURCES_OPENVINO CONFIGURE_DEPENDS "*.cpp")
 # the key of the compiled model cache holds this hash, so a model that older code converted is not used again
 # not named .h: in an in-source build, the globs above would find it
 set(GGML_OPENVINO_SOURCE_HASH_INC "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-hash.inc")
+# changes when a file is added or removed, also when no other file changes
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-list.txt" CONTENT "${GGML_SOURCES_OPENVINO};${GGML_HEADERS_OPENVINO}")
 add_custom_command(
     OUTPUT "${GGML_OPENVINO_SOURCE_HASH_INC}"
     COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUTPUT=${GGML_OPENVINO_SOURCE_HASH_INC}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/source-hash.cmake"
     DEPENDS ${GGML_SOURCES_OPENVINO} ${GGML_HEADERS_OPENVINO} source-hash.cmake
+            "${CMAKE_CURRENT_BINARY_DIR}/ggml-openvino-source-list.txt"
     VERBATIM
 )
 
