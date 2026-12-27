@@ -2043,6 +2043,10 @@ struct llama_model_exaone_moe : public llama_model_base {
         graph(const llm_graph_params & params);
     };
 
+    struct graph_mtp : public llm_graph_context {
+        graph_mtp(const llm_graph_params & params);
+    };
+
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
