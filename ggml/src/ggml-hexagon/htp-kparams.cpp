@@ -1801,14 +1801,11 @@ static bool htp_kparams_solve_binary_impl(
 
     const bool src0_contig_dim1 = (src0->nb[2] == src0->ne[1] * src0->nb[1]);
     const bool src1_contig_dim1 = (src1->nb[2] == src1->ne[1] * src1->nb[1]);
-    const bool dst_contig_dim1  = (dst->nb[2]  == src0->ne[1] * dst->nb[1]);
+    const bool dst_contig_dim1  = (dst->nb[2]  == dst->ne[1]  * dst->nb[1]);
 
-    const bool src0_contig_dim2 = (src0->nb[3] == src0->ne[2] * src0->nb[2]);
-    const bool src1_contig_dim2 = (src1->nb[3] == src1->ne[2] * src1->nb[2]);
-    const bool dst_contig_dim2  = (dst->nb[3]  == src0->ne[2] * dst->nb[2]);
-
-    // the row stride of a permuted src0/dst is only uniform along dim 1, so keep each block within one ne01 run
-    const bool is_permuted = ggml_is_permuted(src0) || ggml_is_permuted(dst);
+    const bool src0_contig_dim2 = (src0->nb[3] == src0->ne[2] * src0->ne[1] * src0->nb[1]);
+    const bool src1_contig_dim2 = (src1->nb[3] == src1->ne[2] * src1->ne[1] * src1->nb[1]);
+    const bool dst_contig_dim2  = (dst->nb[3]  == dst->ne[2]  * dst->ne[1]  * dst->nb[1]);
 
     bool split_at_ne01 = false;
     if (src0->ne[2] > 1) {
@@ -1820,7 +1817,7 @@ static bool htp_kparams_solve_binary_impl(
             split_at_ne01 = true;
         }
     }
-    if (split_at_ne01 || is_permuted) {
+    if (split_at_ne01) {
         kparams->flags |= HTP_BINARY_FLAG_SPLIT_NE01;
     }
 
