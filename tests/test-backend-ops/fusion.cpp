@@ -3480,19 +3480,22 @@ struct test_mul_mat_epilogue : public test_case {
     const int64_t gqa;
     const std::array<int64_t, 4> per;
     const int64_t k_v;
+    const ggml_type type_dst; // type of the mat-mul result and the ops
 
     test_mul_mat_epilogue(ggml_type type_a, int64_t m, int64_t n, int64_t k, std::vector<std::string> ops,
                           ggml_type type_operand = GGML_TYPE_F32, bool broadcast = false, int weight_scale = 0,
-                          int64_t n_head = 1, int64_t gqa = 1, std::array<int64_t, 4> per = {0, 1, 2, 3}, int64_t k_v = 0)
+                          int64_t n_head = 1, int64_t gqa = 1, std::array<int64_t, 4> per = {0, 1, 2, 3}, int64_t k_v = 0,
+                          ggml_type type_dst = GGML_TYPE_F32)
         : type_a(type_a), m(m), n(n), k(k), ops(std::move(ops)), type_operand(type_operand), broadcast(broadcast),
-          weight_scale(weight_scale), n_head(n_head), gqa(gqa), per(per), k_v(k_v) {}
+          weight_scale(weight_scale), n_head(n_head), gqa(gqa), per(per), k_v(k_v), type_dst(type_dst) {}
 
     std::string vars() override {
         std::string chain;
         for (const std::string & op : ops) {
             chain += (chain.empty() ? "" : "+") + op;
         }
-        return VARS_TO_STR12(type_a, m, n, k, chain, type_operand, broadcast, weight_scale, n_head, gqa, per, k_v);
+        std::string s = VARS_TO_STR12(type_a, m, n, k, chain, type_operand, broadcast, weight_scale, n_head, gqa, per, k_v);
+        return type_dst == GGML_TYPE_F32 ? s : s + "," + VAR_TO_STR(type_dst);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -3575,7 +3578,9 @@ struct test_mul_mat_epilogue : public test_case {
             s = ggml_view_2d(ctx, s, 1, m, s->nb[1], 0);
             s = ggml_permute(ctx, s, 1, 0, 2, 3);
         }
+        ggml_set_compute_type(ctx, type_dst);
         ggml_tensor * x = ggml_mul_mat_ext(ctx, a, b, s, nullptr);
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
 
         for (const std::string & op : ops) {
             if (op == "reshape") {
@@ -3626,7 +3631,7 @@ struct test_mul_mat_epilogue : public test_case {
                 }
             }
             if (glu != GGML_GLU_OP_COUNT) {
-                ggml_tensor * o = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+                ggml_tensor * o = ggml_new_tensor(ctx, x->type, GGML_MAX_DIMS, x->ne);
                 ggml_set_name(o, "glu_operand");
                 ggml_tensor * a = x_is_b ? o : x;
                 ggml_tensor * b = x_is_b ? x : o;
@@ -3645,8 +3650,8 @@ struct test_mul_mat_epilogue : public test_case {
             else if (op == "sub")  { x = ggml_sub(ctx, x, o); }
             else if (op == "mul")  { x = ggml_mul(ctx, x, o); }
             else if (op == "div")  { x = ggml_div(ctx, x, o); }
-            else if (op == "rsub") { x = ggml_sub(ctx, ggml_cast(ctx, ggml_repeat(ctx, o, x), GGML_TYPE_F32), x); }
-            else if (op == "rdiv") { x = ggml_div(ctx, ggml_cast(ctx, ggml_repeat(ctx, o, x), GGML_TYPE_F32), x); }
+            else if (op == "rsub") { x = ggml_sub(ctx, ggml_cast(ctx, ggml_repeat(ctx, o, x), x->type), x); }
+            else if (op == "rdiv") { x = ggml_div(ctx, ggml_cast(ctx, ggml_repeat(ctx, o, x), x->type), x); }
             else { GGML_ABORT("unknown op %s", op.c_str()); }
         }
         ggml_set_name(x, "out");
@@ -3711,12 +3716,16 @@ struct test_mul_mat_branches : public test_case {
     const ggml_type type_a;
     const int64_t n;
     const std::string pattern;
+    const ggml_type type_dst;
     std::vector<ggml_tensor *> outputs;
 
-    test_mul_mat_branches(ggml_type type_a, int64_t n, std::string pattern)
-        : type_a(type_a), n(n), pattern(std::move(pattern)) {}
+    test_mul_mat_branches(ggml_type type_a, int64_t n, std::string pattern, ggml_type type_dst = GGML_TYPE_F32)
+        : type_a(type_a), n(n), pattern(std::move(pattern)), type_dst(type_dst) {}
 
-    std::string vars() override { return VARS_TO_STR3(type_a, n, pattern); }
+    std::string vars() override {
+        std::string s = VARS_TO_STR3(type_a, n, pattern);
+        return type_dst == GGML_TYPE_F32 ? s : s + "," + VAR_TO_STR(type_dst);
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -3746,14 +3755,18 @@ struct test_mul_mat_branches : public test_case {
             const int64_t m = 64, h = 6;
             ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k, m, h);
             ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, h);
+            ggml_set_compute_type(ctx, type_dst);
             ggml_tensor * x = ggml_mul_mat(ctx, a, b);
+            ggml_set_compute_type(ctx, GGML_TYPE_F32);
             return output(ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3)), "out");
         }
         const int64_t m = 160;
         ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
         ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_compute_type(ctx, type_dst);
         ggml_tensor * x = ggml_mul_mat(ctx, a, b);
-        const size_t f = sizeof(float);
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        const size_t f = ggml_type_size(x->type);
         if (pattern == "slices") {
             // split like Mamba-2's in_proj into z | xbc | dt, where xbc is read by an op that
             // can't be fused
@@ -3768,9 +3781,10 @@ struct test_mul_mat_branches : public test_case {
             return output(ggml_cont(ctx, ggml_view_2d(ctx, x, 32, n, x->nb[1], 128 * f)), "out");
         }
         if (pattern == "cpy") {
-            // copied into a strided f16 view of a bigger tensor, like a cache
-            ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2 * m, n + 1);
-            ggml_tensor * view  = ggml_view_2d(ctx, cache, m, n, cache->nb[1], m * ggml_type_size(GGML_TYPE_F16));
+            // copied into a strided view of a bigger tensor of another type, like a cache
+            const ggml_type type_cache = type_dst == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_cache, 2 * m, n + 1);
+            ggml_tensor * view  = ggml_view_2d(ctx, cache, m, n, cache->nb[1], m * ggml_type_size(type_cache));
             ggml_tensor * o     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
             return output(ggml_cpy(ctx, ggml_add(ctx, x, o), view), "out");
         }
@@ -3786,13 +3800,13 @@ struct test_mul_mat_branches : public test_case {
         }
         if (pattern == "concat_conv") {
             // the conv input of a Mamba or GDN layer: the state, followed by xbc transposed, along dim 0
-            ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 128);
+            ggml_tensor * state = ggml_new_tensor_2d(ctx, x->type, 3, 128);
             ggml_tensor * xbc   = ggml_transpose(ctx, ggml_view_2d(ctx, x, 128, n, x->nb[1], 0));
             return output(ggml_concat(ctx, state, xbc, 0), "out");
         }
         if (pattern == "concat_rows") {
             // x first, then the other rows; x is the bigger part, so some threads copy nothing
-            ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, 2);
+            ggml_tensor * rows = ggml_new_tensor_2d(ctx, x->type, m, 2);
             ggml_tensor * o    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
             return output(ggml_concat(ctx, ggml_add(ctx, x, o), rows, 1), "out");
         }
@@ -4839,6 +4853,22 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (const char * pattern : {"permute", "slices", "heads", "cpy", "multi_use", "inplace", "cpy_transposed", "concat_conv", "concat_rows"}) {
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_F16, n, pattern));
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
+        }
+    }
+    // the same with BF16 results
+    for (int64_t n : {1, 3}) {
+        for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{
+                {"add"}, {"rsub"}, {"scale", "silu"}, {"add", "sigmoid", "mul"}, {"reshape", "add", "softplus", "mul"}, {"swiglu"}, {"b:geglu"}}) {
+            for (ggml_type type_operand : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+                test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_F16, 96, n, 256, ops, type_operand, false, 0, 1, 1, {0, 1, 2, 3}, 0, GGML_TYPE_BF16));
+            }
+        }
+        for (ggml_type type_a : {GGML_TYPE_BF16, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 1000, n, 1024, {"scale", "silu"}, GGML_TYPE_F32, false, 0, 1, 1, {0, 1, 2, 3}, 0, GGML_TYPE_BF16));
+        }
+        test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_NVFP4, 96, n, 256, {"add", "silu", "mul"}, GGML_TYPE_BF16, true, 2, 1, 1, {0, 1, 2, 3}, 0, GGML_TYPE_BF16));
+        for (const char * pattern : {"permute", "slices", "heads", "cpy", "multi_use", "inplace", "cpy_transposed", "concat_conv", "concat_rows"}) {
+            test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern, GGML_TYPE_BF16));
         }
     }
     // Small-K matmul with contiguous and strided, broadcast inputs.
