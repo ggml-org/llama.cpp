@@ -124,7 +124,10 @@ std::string Conv3D_GMEM::program_name(const ggml_tensor * op) {
     return std::string("conv3d_gmem_") + (op->src[0]->type == GGML_TYPE_F16 ? "f16_n" : "f32_n") + std::to_string(tile_n_for((cl_uint) op->op_params[11]));
 }
 
-Conv3D_GMEM * Conv3D_GMEM::create(cl_context context, cl_device_id device, cl_command_queue queue, cl_program program, ProfilingInfo & profiling_info, const ggml_tensor * op) {
+Conv3D_GMEM * Conv3D_GMEM::create(cl_context context, cl_device_id device, cl_command_queue queue, cl_program program, ProfilingInfo & profiling_info, decltype(&clCreateBufferWithProperties) create_buffer_with_properties, const ggml_tensor * op) {
+    if (!create_buffer_with_properties) {
+        return nullptr;
+    }
     cl_int status = CL_SUCCESS;
     cl_kernel conv = clCreateKernel(program, "kernel_conv3d_gmem", &status);
     if (status != CL_SUCCESS) {
@@ -147,7 +150,7 @@ Conv3D_GMEM * Conv3D_GMEM::create(cl_context context, cl_device_id device, cl_co
         return nullptr;
     }
     Conv3D_GMEM * result = new Conv3D_GMEM(context, conv, relayout, profiling_info, op);
-    if (!result->init(device, queue)) {
+    if (!result->init(device, queue, create_buffer_with_properties)) {
         delete result;
         return nullptr;
     }
@@ -168,13 +171,16 @@ Conv3D_GMEM::Conv3D_GMEM(cl_context context, cl_kernel kernel_conv, cl_kernel ke
 #endif
 }
 
-bool Conv3D_GMEM::init(cl_device_id device, cl_command_queue queue) {
+bool Conv3D_GMEM::init(cl_device_id device, cl_command_queue queue, decltype(&clCreateBufferWithProperties) create_buffer_with_properties) {
+    if (!create_buffer_with_properties) {
+        return false;
+    }
     cl_int status = CL_SUCCESS;
 
     const size_t element_size = ggml_type_size(weight_type);
     const size_t weight_size = (size_t) padded_oc * fd * fh * fw * ic * element_size;
     const cl_mem_properties properties[] = { CL_MEM_ONCHIP_GLOBAL_QCOM, 1, CL_MEM_ONCHIP_GLOBAL_OFFSET_QCOM, 0, 0 };
-    gmem_weight = clCreateBufferWithProperties(context, properties, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, weight_size, nullptr, &status);
+    gmem_weight = create_buffer_with_properties(context, properties, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, weight_size, nullptr, &status);
     if (status != CL_SUCCESS) {
         return false;
     }
