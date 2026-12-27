@@ -1879,6 +1879,48 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_oaicompat_chat_response_format_default_schema(testing & t) {
+    auto parse_grammar = [](const std::string & body_str, bool use_jinja) {
+        server_chat_params opt;
+        opt.use_jinja   = use_jinja;
+        opt.tmpls       = common_chat_templates_init(nullptr, "chatml");
+        opt.json_schema = R"({"type":"string","const":"YES"})";
+
+        json body = json::parse(body_str);
+
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+        return session.grammar();
+    };
+
+    for (bool use_jinja : {false, true}) {
+        const std::string label = use_jinja ? "jinja" : "non-jinja";
+        t.test(label, [&](testing & t) {
+            const std::string default_grammar = parse_grammar(
+                R"({"messages":[{"role":"user","content":"Hello"}]})",
+                use_jinja);
+            t.assert_true("omitted response_format uses default schema", !default_grammar.empty());
+
+            const std::string null_grammar = parse_grammar(
+                R"({"messages":[{"role":"user","content":"Hello"}],"response_format":null})",
+                use_jinja);
+            t.assert_equal("null response_format inherits default schema", default_grammar, null_grammar);
+
+            const std::string text_grammar = parse_grammar(
+                R"({"messages":[{"role":"user","content":"Hello"}],"response_format":{"type":"text"}})",
+                use_jinja);
+            t.assert_equal("type=text explicitly opts out of default schema", std::string(), text_grammar);
+
+            const std::string override_grammar = parse_grammar(
+                R"({"messages":[{"role":"user","content":"Hello"}],"response_format":{"type":"json_schema","json_schema":{"name":"other","schema":{"type":"string","const":"OTHER"}}}})",
+                use_jinja);
+            t.assert_true("explicit json_schema overrides default schema", !override_grammar.empty() && override_grammar != default_grammar);
+            t.assert_true("override grammar constrains OTHER", override_grammar.find("OTHER") != std::string::npos);
+        });
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1922,6 +1964,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("oaicompat_chat_response_format_default_schema", test_oaicompat_chat_response_format_default_schema);
 
     return t.summary();
 }

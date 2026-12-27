@@ -1577,7 +1577,8 @@ json oaicompat_chat_params_parse(
     }
 
     // Handle "response_format" field
-    if (body.contains("response_format")) {
+    bool has_response_format = body.contains("response_format") && !body.at("response_format").is_null();
+    if (has_response_format) {
         json response_format      = json_value(body, "response_format", json::object());
         std::string response_type = json_value(response_format, "type", std::string());
         if (response_type == "json_object") {
@@ -1598,7 +1599,7 @@ json oaicompat_chat_params_parse(
 
     // fall back to --json-schema if the request doesn't overwrite it
     bool use_tools = has_tools && tool_choice != "none";
-    if (!opt.json_schema.empty() && !use_tools && json_schema.is_null() && grammar.empty() && !body.contains("response_format")) {
+    if (!opt.json_schema.empty() && !use_tools && json_schema.is_null() && grammar.empty() && !has_response_format) {
         json_schema = json::parse(opt.json_schema);
     }
 
