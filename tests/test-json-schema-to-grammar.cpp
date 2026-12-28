@@ -773,7 +773,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "pattern": "^\"$"
         })""",
         R"""(
-            root ::= "\"" ("\"") "\""
+            root ::= "\"" ("\\\"") "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -799,7 +799,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "pattern": "^(\\([0-9]{1,3}\\))?[0-9]{3}-[0-9]{4} a{3,5}nd...$"
         })""",
         R"""(
-            dot ::= [^\x0A\x0D]
+            dot ::= [^\x00-\x1F"\\] | "\\" (["\\bft] | "u000" [0-7BE-Fbe-f] | "u001" [0-9A-Fa-f])
             root ::= "\"" (("(" root-1{1,3} ")")? root-1{3,3} "-" root-1{4,4} " " "a"{3,5} "nd" dot dot dot) "\""
             root-1 ::= [0-9]
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -1523,10 +1523,10 @@ static void test_all(const std::string & title, std::function<void(const TestCas
     // the rules of the partial conversion (here "root-0") must not leak into the grammar
     test({
         SUCCESS,
-        "regexp with unsupported shorthand",
+        "regexp with unsupported escape",
         R"""({
             "type": "string",
-            "pattern": "^[0-9]{3}\\w$"
+            "pattern": "^[0-9]{3}\\b$"
         })""",
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
@@ -1544,7 +1544,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "pattern": "^[a-z\\-]+$"
         })""",
         R"""(
-            root ::= "\"" ([a-z\-]+) "\""
+            root ::= "\"" ([\-a-z]+) "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -1557,9 +1557,39 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "pattern": "^a\\-b$"
         })""",
         R"""(
-            root ::= "\"" ("a\-b") "\""
+            root ::= "\"" ("a-b") "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
+    });
+
+    test({
+        FAILURE,
+        "regexp with inverted character range",
+        R"""({
+            "type": "string",
+            "pattern": "^[z-a]+$"
+        })""",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "regexp with shorthand as range endpoint",
+        R"""({
+            "type": "string",
+            "pattern": "^[\\d-a]+$"
+        })""",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "regexp with empty character class",
+        R"""({
+            "type": "string",
+            "pattern": "^[]+$"
+        })""",
+        ""
     });
 
     // a regexp that is invalid under any flavor is still an error
