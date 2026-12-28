@@ -18,7 +18,12 @@ import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
-import { dictationModelFor, resolveVoiceMode, voiceModelRole } from '#lib/utils/voice-mode.ts';
+import {
+	dictationModelFor,
+	preferredAudioModel,
+	resolveVoiceMode,
+	voiceModelRole
+} from '#lib/utils/voice-mode.ts';
 
 class VoiceStore {
 	/** A router with a model that hears: the microphone stays, so it can say where to pick one. */
@@ -46,10 +51,11 @@ class VoiceStore {
 
 		if (!serverStore.isRouterMode) return null;
 
-		return (
-			modelsStore.models.find(
-				(option) => this.hasAudio(option.model) && modelsStore.isModelLoaded(option.model)
-			)?.model ?? null
+		return preferredAudioModel(
+			modelsStore.models
+				.filter((option) => this.hasAudio(option.model) && modelsStore.isModelLoaded(option.model))
+				.map((option) => option.model),
+			modelsStore.activeModelId
 		);
 	});
 
@@ -91,13 +97,10 @@ class VoiceStore {
 
 		if (!serverStore.isRouterMode || this.dictationModel) return null;
 
-		const hearing = modelsStore.models.filter((option) => this.hasAudio(option.model));
-
-		return (
-			(
-				hearing.find((option) => this.roleOf(option.model) === VoiceModelRole.TRANSCRIPTION) ??
-				hearing[0]
-			)?.model ?? null
+		return preferredAudioModel(
+			modelsStore.models
+				.filter((option) => this.hasAudio(option.model))
+				.map((option) => option.model)
 		);
 	});
 

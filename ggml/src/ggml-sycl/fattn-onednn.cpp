@@ -56,11 +56,14 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     if (ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
-    const ggml_tensor * Q     = dst->src[0];
-    const ggml_tensor * K     = dst->src[1];
-    const ggml_tensor * V     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
     // F16 KV: native SDPA at any KV length.
     // Non-F16: dequant to F16 then SDPA at prefill lengths. Only the
@@ -78,7 +81,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
         if (!k_ok || !v_ok) {
             return false;
         }
-        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 1024)) {
+        if (use_shape_limit && (Q->ne[1] < 32 || n_kv < 1024)) {
             return false;
         }
         for (const ggml_tensor * t : {K, V}) {
@@ -90,15 +93,17 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     // Optional KV-length ceiling (GGML_SYCL_FA_ONEDNN_MAX_KV, 0 = unlimited). Escape hatch:
     // very long sequences make the fused SDPA slow enough to risk the xe driver watchdog on
     // some stacks; past the cap we fall back to the native FA kernel instead.
-    if (g_ggml_sycl_fa_onednn_max_kv > 0 && K->ne[1] > g_ggml_sycl_fa_onednn_max_kv) {
+    if (g_ggml_sycl_fa_onednn_max_kv > 0 && n_kv > g_ggml_sycl_fa_onednn_max_kv) {
         return false;
     }
+    // buffer sizing only: a later ubatch can hold the queries of all slices in one slice
+    const bool any_slices = kv_rows && !use_shape_limit && Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q;
     // gate for the following cases
     // 1. the mask is optional: without one the SDPA graph has no Add node (e.g. vision encoders)
     // 2. types other than f16 need different logical_tensor declaration
     // 3. the mask must be shape [1, 1, q, seq]
     // 4. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || (mask->ne[3] != 1 && !any_slices))) {
         return false;
     }
     if (sinks) {
@@ -112,7 +117,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     }
     // K and V must share head_dim: the SDPA graph uses a single `d` for both.
     const int64_t d = K->ne[0];
-    if (V->ne[0] != d || Q->ne[3] != 1) {
+    if (V->ne[0] != d || (Q->ne[3] != 1 && !any_slices)) {
         return false;
     }
     // GQA must divide evenly.

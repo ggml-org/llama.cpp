@@ -39,3 +39,7 @@ export const DIVIDER_CLASS = 'border-divider';
  *  the titles sit on. */
 export const PANEL_CLOSE_MOBILE_CLASS =
 	'max-md:grid max-md:size-10 max-md:place-items-center max-md:rounded-full max-md:text-muted-foreground max-md:opacity-100 max-md:hover:bg-accent max-md:hover:text-accent-foreground';
+
+export const ICON_CLASS_SM = 'size-icon-sm';
+
+export const ICON_CLASS_XS = 'size-icon-xs';

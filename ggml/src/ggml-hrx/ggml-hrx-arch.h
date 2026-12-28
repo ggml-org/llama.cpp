@@ -29,9 +29,16 @@ struct ggml_hrx_tune {
     ggml_hrx_mul_mat_vec_tune mul_mat_vec[GGML_TYPE_COUNT];
 
     int64_t elementwise_wg_size; // Multiple of 64, at most 1024.
+    int64_t norm_wg_size;        // Multiple of 64, at most 1024.
     int64_t concat_tile;         // 16, 32 or 64. Square tile of the transposed concat.
     // At most 16. Workgroup limit for each CU of the grid-stride copy kernel. 0 disables this kernel.
     int64_t stream_wg_per_cu;
+
+    int64_t rms_norm_rows_max;  // At most 2048.
+    int64_t rms_norm_lanes_max; // 16, 32 or 64. Lanes for each row of the rows kernel.
+
+    // SOFT_MAX: one workgroup of 64 to 1024 lanes for each row. A lane gets about this many values of a row. 1 or more.
+    int64_t soft_max_values_per_lane;
 };
 
 struct ggml_hrx_arch {

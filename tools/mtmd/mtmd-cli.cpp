@@ -413,7 +413,8 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
 
     mtmd::input_chunks chunks(mtmd_input_chunks_init());
     // mbatch must not outlive the chunks it references
-    mtmd::batch_ptr mbatch;
+    mtmd::batch_ptr mbatch(mtmd_batch_init(ctx.ctx_vision.get()));
+    size_t batch_end = 0;
     int32_t res = mtmd_tokenize_from_parts(ctx.ctx_vision.get(),
                         chunks.ptr.get(), // output
                         parts_ptr.data(),
@@ -450,21 +451,9 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
             }
             ctx.n_past = new_n_past;
         } else {
-            // media chunk: try to get embd from existing batch, or create a new batch
-            float * embd = nullptr;
-            if (mbatch) {
-                embd = mtmd_batch_get_output_embd(mbatch.get(), chunk);
-
-                if (embd) {
-                    LOG_DBG("found embd for media chunk %zu in existing batch\n", i);
-                } else {
-                    LOG_DBG("media chunk %zu not found in existing batch, creating new batch\n", i);
-                }
-            }
-
-            if (!embd) {
+            if (i >= batch_end) {
                 // create and encode a new batch with as many media chunks as possible
-                mbatch.reset(mtmd_batch_init(ctx.ctx_vision.get()));
+                mtmd_batch_clear(mbatch.get());
                 res = mtmd_batch_add_chunk(mbatch.get(), chunk);
                 GGML_ASSERT(res == 0); // first chunk must always succeed
 
@@ -492,22 +481,19 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
                 }
                 LOG_INF("mtmd batch encoding done in %d ms\n", (int)(ggml_time_ms() - time_start));
 
-                embd = mtmd_batch_get_output_embd(mbatch.get(), chunk);
+                batch_end = i + n_added;
             }
 
-            GGML_ASSERT(embd != nullptr);
-
             llama_pos new_n_past = ctx.n_past;
-            res = mtmd_helper_decode_image_chunk(ctx.ctx_vision.get(),
+            res = mtmd_helper_decode_batch_chunk(ctx.ctx_vision.get(),
                         ctx.lctx,
                         chunk,
-                        embd,
+                        mbatch.get(),
                         ctx.n_past,
                         0, // seq_id
                         ctx.n_batch,
                         &new_n_past,
-                        nullptr, // callback
-                        nullptr  // user_data
+                        nullptr, nullptr
                     );
             if (res != 0) {
                 LOG_ERR("Unable to decode media chunk %zu\n", i);

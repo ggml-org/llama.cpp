@@ -1,6 +1,5 @@
 <script lang="ts">
 	import ModelLoadHighlight from '../ModelLoadHighlight.svelte';
-	import ModelsSelectorReasoningBadge from './ModelsSelectorReasoningBadge.svelte';
 	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
 	import { Loader2 } from '@lucide/svelte';
@@ -41,7 +40,7 @@
 		disabled?: boolean;
 		forceForegroundText?: boolean;
 		onModelChange?: (modelId: string, modelName: string) => Promise<boolean> | boolean | void;
-		/** The chat's reasoning effort at the foot of the picker (the chat form's selector). */
+		/** The chat's reasoning effort beside the selector. */
 		showReasoning?: boolean;
 		/** The trigger's look: clear under the chat form, a secondary button beside a message. */
 		triggerVariant?: 'ghost' | 'secondary';
@@ -101,6 +100,7 @@
 	]);
 
 	let isOpen = $state(false);
+	let reasoningRef = $state<ChatFormActionReasoning | undefined>(undefined);
 	let highlightedId = $state<string | null>(null);
 
 	const formModel = useChatFormModel();
@@ -127,6 +127,8 @@
 		onOpenChange: (open) => {
 			isOpen = open;
 			highlightedId = null;
+
+			if (open) reasoningRef?.close();
 		},
 		useGlobalSelection: () => useGlobalSelection
 	});
@@ -291,11 +293,6 @@
 				modelId={selectedOption.model}
 				showDraftQuant
 			/>
-
-			<!-- in the model's column -->
-			{#if showReasoning}
-				<ModelsSelectorReasoningBadge />
-			{/if}
 		{:else}
 			<span class="min-w-0 font-medium">Select model</span>
 		{/if}
@@ -305,6 +302,12 @@
 
 	{#if triggerLoading}
 		<ModelLoadHighlight percent={triggerLoadPercent} />
+	{/if}
+{/snippet}
+
+{#snippet reasoningTrigger()}
+	{#if showReasoning}
+		<ChatFormActionReasoning bind:this={reasoningRef} />
 	{/if}
 {/snippet}
 
@@ -344,6 +347,8 @@
 			{@render selectorTriggerInner()}
 		</button>
 
+		{@render reasoningTrigger()}
+
 		<ModelsSelectorSheet
 			bind:open={isOpen}
 			activeId={ms.activeId}
@@ -360,7 +365,6 @@
 			onSelect={ms.handleSelect}
 			{quickItems}
 			searchTerm={ms.searchTerm}
-			{showReasoning}
 			unavailableModel={ms.isCurrentModelInCache ? null : displayModel}
 		/>
 	{:else}
@@ -374,10 +378,11 @@
 			onModelKeyAction={(id, unload) => void handleModelKeyAction(id, unload)}
 			onSearchKeyDown={handleSearchKeyDown}
 			{showOrgName}
-			{showReasoning}
 			{showTriggerBadges}
 			{triggerVariant}
 		/>
+
+		{@render reasoningTrigger()}
 	{/if}
 {:else if isMobile}
 	<!-- a phone has no manager: the single model still gets the drawer, so its
@@ -391,6 +396,8 @@
 	>
 		{@render selectorTriggerInner()}
 	</button>
+
+	{@render reasoningTrigger()}
 
 	<ModelsSelectorSheet
 		bind:open={isOpen}
@@ -408,7 +415,6 @@
 		onSelect={ms.handleSelect}
 		{quickItems}
 		searchTerm={ms.searchTerm}
-		{showReasoning}
 		unavailableModel={ms.isCurrentModelInCache ? null : displayModel}
 	/>
 {:else}
@@ -455,8 +461,6 @@
 		</Tooltip.Trigger>
 	</Tooltip.Root>
 
-	<!-- a lone model has no picker to hold the reasoning effort: it keeps its own button -->
-	{#if showReasoning}
-		<ChatFormActionReasoning />
-	{/if}
+	<!-- the reasoning effort has its own trigger beside the model selector -->
+	{@render reasoningTrigger()}
 {/if}

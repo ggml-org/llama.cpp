@@ -258,7 +258,7 @@ static void ggml_sycl_op_short_conv(ggml_backend_sycl_context & ctx, const ggml_
     }
 }
 
-// the depth mix: one work-group per (query, token) does the dot products of the B stack rows and of cur with the query, the softmax over the B + 1 rows and the weighted sum, written as [Q, n, T]
+// the depth mix: one work-group per (query, token) does the dot products of the B stack rows and of cur with the query, the softmax over the B + 1 rows and the weighted sum, written as [n, Q, T]
 // the norm of cur is a scale of its dot product
 
 static void ggml_sycl_op_depth_mix(ggml_backend_sycl_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
@@ -273,7 +273,7 @@ static void ggml_sycl_op_depth_mix(ggml_backend_sycl_context & ctx, const ggml_t
 
     GGML_ASSERT(B >= 1 && B <= MAX);
     GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
-    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
+    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == n && dst->ne[1] == Q && dst->ne[2] == T);
 
     const float * st_d = (const float *) stack->data;
     const float * cu_d = (const float *) cur->data;
@@ -383,7 +383,7 @@ static void ggml_sycl_op_depth_mix(ggml_backend_sycl_context & ctx, const ggml_t
                         }
                     }
                     o += p_cur * xc[i];
-                    ds_d[((int64_t) t * n + i) * Q + q] = o;
+                    ds_d[((int64_t) t * Q + q) * n + i] = o;
                 }
             });
         });
@@ -673,8 +673,20 @@ static int try_fuse_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, 
     return n - 1;
 }
 
-// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
-static int try_fuse_depth_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+// the nodes of a fused depth mix
+struct ggml_sycl_depth_mix_match {
+    const ggml_tensor * stack;
+    const ggml_tensor * cur;
+    const ggml_tensor * query;
+    ggml_tensor *       dst;
+    bool                norm_cur;
+    float               eps;
+    float               scale;
+};
+
+// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX -> TRANSPOSE -> OUT_PROD
+// returns the number of nodes of the chain that starts at node i, 0 if it does not match
+static int match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_sycl_depth_mix_match & match) {
     const ggml_tensor * node     = cgraph->nodes[i];
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
 
@@ -703,8 +715,7 @@ static int try_fuse_depth_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
     ops[n++] = GGML_OP_MUL_MAT;
     ops[n++] = GGML_OP_SOFT_MAX;
     ops[n++] = GGML_OP_TRANSPOSE;
-    ops[n++] = GGML_OP_CONT;
-    ops[n++] = GGML_OP_MUL_MAT;
+    ops[n++] = GGML_OP_OUT_PROD;
 
     if (i + n > cgraph->n_nodes) {
         return 0;
@@ -716,19 +727,18 @@ static int try_fuse_depth_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
     }
 
     const ggml_tensor * rep = has_rep ? cgraph->nodes[j + 1] : nullptr;
-    const ggml_tensor * mm1 = cgraph->nodes[i + n - 5];
-    const ggml_tensor * sm  = cgraph->nodes[i + n - 4];
-    const ggml_tensor * tr  = cgraph->nodes[i + n - 3];
-    const ggml_tensor * ct  = cgraph->nodes[i + n - 2];
-    ggml_tensor *       mm2 = cgraph->nodes[i + n - 1];
+    const ggml_tensor * mm  = cgraph->nodes[i + n - 4];
+    const ggml_tensor * sm  = cgraph->nodes[i + n - 3];
+    const ggml_tensor * tr  = cgraph->nodes[i + n - 2];
+    ggml_tensor *       op  = cgraph->nodes[i + n - 1];
 
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
-    const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
+    const ggml_tensor * query = has_rep ? rep->src[0] : mm->src[1];
 
-    if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
-        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr || mm2->src[0] != sm ||
-        mm2->src[1] != ct) {
+    if (mm->src[0] != cc || mm->src[1] != (has_rep ? rep : query) || sm->src[0] != mm || sm->src[1] || sm->src[2] ||
+        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
+        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != sm || op->src[0] != cc || op->src[1] != tr) {
         return 0;
     }
 
@@ -737,7 +747,7 @@ static int try_fuse_depth_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
     const int64_t B  = stack->ne[1];
     const int64_t Q  = query->ne[1];
 
-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ stack, cur, query, cc, mm1, sm, mm2 }) {
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ stack, cur, query, cc, mm, sm, op }) {
         if (t->type != GGML_TYPE_F32) {
             return 0;
         }
@@ -745,7 +755,7 @@ static int try_fuse_depth_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > GGML_SYCL_DEPTH_MIX_MAX_ROWS ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 ||
-        (!has_rep && T != 1) || mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
+        (!has_rep && T != 1) || op->ne[0] != ne || op->ne[1] != Q || op->ne[2] != T || op->ne[3] != 1 || !ggml_is_contiguous(op)) {
         return 0;
     }
 
@@ -755,14 +765,36 @@ static int try_fuse_depth_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
         return 0;
     }
 
-    const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
-    GGML_SYCL_DEBUG("[SYCL] inkling2 fused depth_mix (B %d, Q %d, T %d, norm %d) %s\n", (int) B, (int) Q, (int) T,
-                    has_norm, mm2->name);
-    ggml_sycl_op_depth_mix(ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2);
+    match.stack    = stack;
+    match.cur      = cur;
+    match.query    = query;
+    match.dst      = op;
+    match.norm_cur = has_norm;
+    match.eps      = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
+    match.scale    = ggml_get_op_params_f32(sm, 0);
+    return n;
+}
+
+int ggml_sycl_inkling2_depth_mix_nodes(const ggml_cgraph * cgraph, int i) {
+    ggml_sycl_depth_mix_match match;
+    return match_depth_mix(cgraph, i, match);
+}
+
+static int try_fuse_depth_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
+    ggml_sycl_depth_mix_match match;
+    const int n = match_depth_mix(cgraph, i, match);
+    if (n == 0) {
+        return 0;
+    }
+
+    GGML_SYCL_DEBUG("[SYCL] inkling2 fused depth_mix (B %d, Q %d, T %d, norm %d) %s\n", (int) match.stack->ne[1],
+                    (int) match.query->ne[1], (int) match.cur->ne[2], match.norm_cur, match.dst->name);
+    ggml_sycl_op_depth_mix(ctx, match.stack, match.cur, match.norm_cur, match.eps, match.query, match.scale, match.dst);
     return n - 1;
 }
 
 // loop controller: CONCAT(cur, msg) -> RMS_NORM -> RESHAPE -> MUL_MAT(down) -> MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur), MUL_MAT(gain) -> TANH -> MUL(msg) -> ADD
+// the CONCAT inputs are [n, 1, T] views of cur and msg, which may have a row stride
 static int try_fuse_loop_ctrl(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = {
         GGML_OP_CONCAT,  GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY,
@@ -782,7 +814,7 @@ static int try_fuse_loop_ctrl(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
     ggml_tensor ** nd = cgraph->nodes + i;
 
     const ggml_tensor * cc = nd[0];
-    if (ggml_get_op_params_i32(cc, 0) != 1 || cc->src[0]->op != GGML_OP_RESHAPE || cc->src[1]->op != GGML_OP_RESHAPE) {
+    if (ggml_get_op_params_i32(cc, 0) != 1 || cc->src[0]->op != GGML_OP_VIEW || cc->src[1]->op != GGML_OP_VIEW) {
         return 0;
     }
 
@@ -806,10 +838,18 @@ static int try_fuse_loop_ctrl(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
     const int64_t T    = cur->ne[1];
     const int64_t rank = wd->ne[1];
 
-    if (T > GGML_SYCL_LOOP_CTRL_MAX_TOKENS || !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) ||
+    if (T > GGML_SYCL_LOOP_CTRL_MAX_TOKENS || cur->nb[0] != sizeof(float) || msg->nb[0] != sizeof(float) ||
         !ggml_are_same_shape(cur, msg) || cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_are_same_shape(cur, dst) ||
         !ggml_is_contiguous(dst) || !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
         return 0;
+    }
+    // the kernels read cur and msg, so the views must hold the same elements
+    for (const ggml_tensor * v : { cc->src[0], cc->src[1] }) {
+        const ggml_tensor * x = v->src[0];
+        if (v->data != x->data || v->ne[0] != ne || v->ne[1] != 1 || v->ne[2] != T || v->nb[0] != x->nb[0] ||
+            v->nb[2] != x->nb[1]) {
+            return 0;
+        }
     }
     for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cur, msg, wd, wf, wg, down, dst }) {
         if (t->type != GGML_TYPE_F32) {
@@ -825,8 +865,8 @@ static int try_fuse_loop_ctrl(ggml_backend_sycl_context & ctx, ggml_cgraph * cgr
         return 0;
     }
 
-    // dst may be cur: both kernels read each element of cur before it is overwritten
-    const bool in_place = dst->data == cur->data;
+    // dst may be cur when both are contiguous: both kernels read each element of cur before it is overwritten
+    const bool in_place = ggml_is_contiguous(cur) && dst->data == cur->data;
 
     // the down product is written by the first kernel and read by the second, so the output must not overlap it
     // only dst may be cur, so down is checked without may_alias

@@ -20,7 +20,7 @@ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_STATE_SIZE, hparams.ssm_d_state);
     ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
     ml.get_key(LLM_KV_SSM_GROUP_COUNT, hparams.ssm_n_group);
-    ml.get_key(LLM_KV_SSM_HOUSEHOLDER_COUNT, hparams.ssm_n_householder);
+    ml.get_key(LLM_KV_SSM_HOUSEHOLDER_COUNT, hparams.ssm_householder_count);
     std::string cache_mode;
     ml.get_key(LLM_KV_RECURRENT_KV_CACHE_MODE, cache_mode);
     if (cache_mode != "per_loop" && cache_mode != "last_loop") {
@@ -42,7 +42,7 @@ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
     const uint32_t hk = hparams.ssm_n_group;
     const uint32_t sk = hparams.ssm_d_state;
     const uint32_t inner = hparams.ssm_d_inner;
-    const uint32_t m = hparams.ssm_n_householder;
+    const uint32_t m = hparams.ssm_householder_count;
     if (!nh || !nk || nh % nk || !nf || !hparams.n_embd_head_k() ||
             hparams.n_embd_head_k() != hparams.n_embd_head_v() || !hv || !hk || hv % hk ||
             !inner || inner % hv || !sk || !m || m > 16 || hparams.ssm_d_conv < 2 ||
@@ -78,7 +78,15 @@ void llama_model_dory2::load_arch_hparams(llama_model_loader & ml) {
         hparams.n_ff_arr[il] = kind == '-' ? nf : 0;
         hparams.is_recr_impl[il] = kind == 'M';
     }
+    hparams.ssm_state_width = inner;
     type = LLM_TYPE_4B;
+}
+
+llama_model::memory_layers llama_model_dory2::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+    res.attn = [this](uint32_t il) { return cache_layer[il] == il && !hparams.is_recr(il) && hparams.n_ff(il) == 0; };
+    res.recr = [this](uint32_t il) { return hparams.is_recr(il); };
+    return res;
 }
 
 void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
@@ -109,7 +117,7 @@ void llama_model_dory2::load_arch_tensors(llama_model_loader &) {
     const int64_t hv = hparams.ssm_dt_rank;
     const int64_t key_dim = int64_t(hparams.ssm_n_group)*hparams.ssm_d_state;
     const int64_t value_dim = hparams.ssm_d_inner;
-    const int64_t m = hparams.ssm_n_householder;
+    const int64_t m = hparams.ssm_householder_count;
     const int64_t conv_dim = m*value_dim + (m + 1)*key_dim;
     cond.resize(n_layer);
     std::vector<int> first(pattern.size(), -1);
@@ -269,7 +277,7 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     const int64_t hk = hparams.ssm_n_group;
     const int64_t hv = hparams.ssm_dt_rank;
     const int64_t sv = hparams.ssm_d_inner / hv;
-    const int64_t m = hparams.ssm_n_householder;
+    const int64_t m = hparams.ssm_householder_count;
     const int64_t nt = ubatch.n_seq_tokens;
     const int64_t ns = ubatch.n_seqs;
     const int64_t kd = sk*hk;

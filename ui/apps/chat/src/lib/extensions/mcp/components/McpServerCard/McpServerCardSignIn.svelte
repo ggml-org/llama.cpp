@@ -10,26 +10,33 @@
 	import McpServerCardSignInRow from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignInRow.svelte';
 	import { MCP_SIGN_IN_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
 	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
+	import { signOutOfServer } from '#lib/extensions/mcp/sign-in.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+	import { signOutOfHuggingFace } from '#lib/stores/index.ts';
 	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 
 	interface Props {
 		server: MCPServerSettingsEntry;
 		/** The server is connected right now. */
 		connected: boolean;
+		/** Also offer a sign-in the server works without. */
+		showOptional?: boolean;
 	}
 
-	let { connected, server }: Props = $props();
+	let { connected, server, showOptional = false }: Props = $props();
 
 	let target = $derived({ id: server.id, url: server.url, useProxy: server.useProxy });
-	let signedIn = $derived(mcpOAuthFlow.isSignedIn(target));
+	// the Hub's server may be signed in with the Hugging Face account, e.g. from sharing
+	let usesAccount = $derived(connected && mcpStore.usesHuggingFaceAccount(server));
+	let signedIn = $derived(usesAccount || mcpOAuthFlow.isSignedIn(target));
 	let signingIn = $derived(mcpOAuthFlow.isSigningIn(server.id));
 	let needsSignIn = $derived(mcpOAuthFlow.needsSignIn(server.id));
 	let needsClientId = $derived(mcpOAuthFlow.needsClientId(server.id));
 	let error = $derived(mcpOAuthFlow.errorFor(server.id));
-	let issuerHost = $derived(mcpOAuthFlow.issuerHost(target));
+	let issuerHost = $derived(
+		usesAccount ? new URL(server.url).host : mcpOAuthFlow.issuerHost(target)
+	);
 	let offeredHost = $derived(mcpOAuthFlow.offeredSignIn(server.id));
-	let isHubWithAccount = $derived(HUGGING_FACE_ENABLED && isHuggingFaceMcpUrl(server.url));
 	let redirectUrl = $derived(mcpOAuthRedirectUrl());
 
 	let clientId = $state('');
@@ -38,8 +45,7 @@
 
 	// a server that works without signing in may still offer it, e.g. for more of what it has
 	$effect(() => {
-		// the Hub's MCP server signs in with the Hugging Face account instead, on its own row
-		if (!connected || signedIn || needsSignIn || isHubWithAccount) return;
+		if (!showOptional || !connected || signedIn || needsSignIn) return;
 
 		const config = mcpStore.buildServerConfig(server);
 
@@ -64,11 +70,9 @@
 		signingOut = true;
 
 		try {
-			await mcpOAuthFlow.signOut(target);
-			// its tools go with the tokens; the check that follows shows the sign-in again
-			await mcpStore.disconnectServer(server.id);
-			mcpStore.clearHealthCheck(server.id);
-			await mcpStore.runHealthCheck(server, true);
+			// Hugging Face is signed out as a whole: for sharing, and for each of the Hub's servers
+			if (HUGGING_FACE_ENABLED && isHuggingFaceMcpUrl(server.url)) await signOutOfHuggingFace();
+			else await signOutOfServer(server);
 		} finally {
 			signingOut = false;
 		}
@@ -145,7 +149,7 @@
 			</Button>
 		{/snippet}
 	</McpServerCardSignInRow>
-{:else if offeredHost && connected && !signedIn}
+{:else if showOptional && offeredHost && connected && !signedIn}
 	<McpServerCardSignInRow detail={TEXT.withHost(offeredHost)} title={TEXT.OPTIONAL}>
 		{#snippet leading()}
 			<KeyRound class="size-icon-md" />

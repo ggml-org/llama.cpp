@@ -626,37 +626,6 @@ const configTypesMigration: Migration = {
 			console.log(`[Migration] Config types: coerced string booleans (changed=${changed})`);
 	}
 };
-const RENDER_KEYS_MIGRATION_ID = 'render-keys-unfold-v1';
-const LEGACY_RENDER_RAW_TEXT_KEY = 'renderContentAsRawText';
-const renderKeysMigration: Migration = {
-	description: 'Unfold the single raw text render toggle onto the per-surface render keys',
-	id: RENDER_KEYS_MIGRATION_ID,
-
-	async run(): Promise<void> {
-		const configRaw = localStorage.getItem(CONFIG_LOCALSTORAGE_KEY);
-
-		if (configRaw === null) return;
-
-		const config = JSON.parse(configRaw);
-
-		if (!(LEGACY_RENDER_RAW_TEXT_KEY in config)) return;
-
-		// The toggle carried user content and thinking at once and cannot say which surface
-		// was chosen, so it only restores the user key and thinking keeps its own default.
-		if (!(SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN in config)) {
-			config[SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN] =
-				config[LEGACY_RENDER_RAW_TEXT_KEY] !== true;
-		}
-
-		// Dropped rather than preserved: the two render keys and the toggle describe the same
-		// surfaces, so leaving it behind would let a stale value fight the restored one.
-		delete config[LEGACY_RENDER_RAW_TEXT_KEY];
-		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
-
-		if (import.meta.env.DEV && import.meta.env.VITE_DEBUG)
-			console.log('[Migration] Render keys: unfolded the raw text toggle');
-	}
-};
 const LEGACY_MODEL_ORG_NAME_KEY = 'showModelOrgNameInTrigger';
 /** The switches the Model names choice took over, as the config saved them. */
 const LEGACY_MODEL_NAME_KEYS = {
@@ -953,7 +922,7 @@ const fullHeightBlocksRenameMigration: Migration = {
 		delete config.fullHeightCodeBlocks;
 
 		if (carried !== undefined && !('fullHeightBlocks' in config)) {
-			config[SETTINGS_KEYS.FULL_HEIGHT_BLOCKS] = carried;
+			config.fullHeightBlocks = carried;
 		}
 
 		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
@@ -1003,6 +972,48 @@ const retiredSettingsKeysMigration: Migration = {
 		if (carried === true && !(LEGACY_MODEL_NAME_KEYS.TRIGGER_BADGES in config)) {
 			config[LEGACY_MODEL_NAME_KEYS.TRIGGER_BADGES] = true;
 		}
+
+		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
+	}
+};
+const RETIRED_DISPLAY_SETTINGS_MIGRATION_ID = 'retired-display-settings-v1';
+/**
+ * Display settings that became the app's own behaviour: user content and thinking render as
+ * Markdown, tool call, reasoning and code blocks keep their max height, and only the latest exchange
+ * keeps its stats in view. Their saved values have nothing to point at, so they drop.
+ */
+const retiredDisplaySettingsMigration: Migration = {
+	description: 'Drop the retired display settings keys',
+	id: RETIRED_DISPLAY_SETTINGS_MIGRATION_ID,
+
+	async run(): Promise<void> {
+		const configRaw = localStorage.getItem(CONFIG_LOCALSTORAGE_KEY);
+
+		if (configRaw === null) return;
+
+		let config: Record<string, unknown>;
+
+		try {
+			config = JSON.parse(configRaw);
+		} catch {
+			// an unreadable config has no saved value to drop; without this
+			// the migration would fail and run again on every start
+			return;
+		}
+
+		if (!config || typeof config !== 'object') return;
+
+		const RETIRED_KEYS = [
+			'alwaysShowMessageStats',
+			'fullHeightBlocks',
+			'renderContentAsRawText',
+			'renderThinkingAsMarkdown',
+			'renderUserContentAsMarkdown'
+		];
+
+		if (!RETIRED_KEYS.some((key) => key in config)) return;
+
+		for (const key of RETIRED_KEYS) delete config[key];
 
 		localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
 	}
@@ -1060,14 +1071,14 @@ const migrations: Migration[] = [
 	mcpDefaultEnabledMigration,
 	mcpDefaultOverridesMergeMigration,
 	configTypesMigration,
-	renderKeysMigration,
 	modelOrgNameKeyMigration,
 	mcpServerOverridesToToolPolicyMigration,
 	inProgressCollapsedMigration,
 	fullHeightBlocksRenameMigration,
 	retiredSettingsKeysMigration,
 	searchChatsDefaultEnabledMigration,
-	modelNameStyleMigration
+	modelNameStyleMigration,
+	retiredDisplaySettingsMigration
 ];
 
 export const MigrationService = {

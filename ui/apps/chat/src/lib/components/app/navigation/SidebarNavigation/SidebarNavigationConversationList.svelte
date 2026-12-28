@@ -12,6 +12,7 @@
 		SIDEBAR_FLUSH_ROWS_CLASS,
 		SIDEBAR_LIST_SCROLLER_ATTRIBUTE,
 		SIDEBAR_SECTION_IDS,
+		SIDEBAR_SECTION_LIST_CLASS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
 		SIDEBAR_SECTION_RADIUS_CLASS,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
@@ -375,7 +376,7 @@
 
 {#snippet pinnedSection()}
 	<SidebarNavigationDropZone
-		class="flex flex-col gap-4 md:gap-0"
+		class="flex flex-col"
 		holds={(convId) => isPinned(convId)}
 		onDrop={handleDropPinned}
 		sectionId={SIDEBAR_SECTION_IDS.PINNED}
@@ -394,7 +395,9 @@
 
 		<Collapsible.Root open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.PINNED)}
 			><Collapsible.Content>
-				<ul class="flex w-full min-w-0 flex-col {SIDEBAR_FLUSH_ROWS_CLASS} {className}">
+				<ul
+					class="flex w-full min-w-0 flex-col {SIDEBAR_SECTION_LIST_CLASS} {SIDEBAR_FLUSH_ROWS_CLASS} {className}"
+				>
 					{#each previewOf(SIDEBAR_SECTION_IDS.PINNED, pinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
 							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.PINNED)}
@@ -454,7 +457,7 @@
 				<!-- the empty note is no row, so it keeps its own height -->
 				<ul
 					bind:this={recentList}
-					class="flex w-full min-w-0 flex-col {conversations.length
+					class="flex w-full min-w-0 flex-col {SIDEBAR_SECTION_LIST_CLASS} {conversations.length
 						? SIDEBAR_FLUSH_ROWS_CLASS
 						: ''}"
 				>

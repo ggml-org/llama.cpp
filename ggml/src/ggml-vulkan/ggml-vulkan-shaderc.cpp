@@ -49,7 +49,7 @@ private:
     }
 };
 
-shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, std::string & error,
+shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, bool optimize, std::string & error,
                                       const char * epilogue, size_t epilogue_size, size_t n_slots) {
     // The generator writes a header line followed by one NAME=VALUE macro per line.
     std::istringstream recipe(std::string(data, size));
@@ -77,7 +77,7 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, st
     options.SetTargetEnvironment(shaderc_target_env_vulkan, spv16 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
     options.SetTargetSpirv(spv16 ? shaderc_spirv_version_1_6 : shaderc_spirv_version_1_5);
     // spirv-opt workarounds for CM1 (#10734), BF16 (#15344), RoPE (#16860), and SPV_VALVE_mixed_float_dot_product.
-    if (name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
+    if (optimize && name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
         name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
         options.SetOptimizationLevel(shaderc_optimization_level_performance);
     }
@@ -127,10 +127,10 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, st
 
 } // namespace
 
-void ggml_vk_compile_shader_variant(size_t size, const char * data, const char * epilogue, size_t epilogue_size, size_t n_slots,
+void ggml_vk_compile_shader_variant(size_t size, const char * data, bool optimize, const char * epilogue, size_t epilogue_size, size_t n_slots,
                                     void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
     std::string error;
-    auto result = compile_variant(size, data, error, epilogue, epilogue_size, n_slots);
+    auto result = compile_variant(size, data, optimize, error, epilogue, epilogue_size, n_slots);
     if (error.empty()) {
         receive(user, result.cbegin(), result.cend() - result.cbegin(), nullptr);
     } else {

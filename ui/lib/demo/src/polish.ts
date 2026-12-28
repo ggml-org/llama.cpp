@@ -419,6 +419,13 @@ async function drawFrame(shot: Shot): Promise<void> {
   document.getElementById("logo")!.style.opacity = String(shot.logo);
 }
 
+/** How long the opening logo card plays before the footage starts, in seconds. */
+export function introSeconds(): number {
+  const card = process.env.DEMO_POLISH_LOGO;
+
+  return card === "start" || card === "both" ? LOGO_CARD_S : 0;
+}
+
 /** Renders the recorded frames and the demo's timeline into `mp4`. */
 export async function renderPolished(
   browserType: BrowserType,
@@ -497,7 +504,7 @@ export async function renderPolished(
     );
     const start = footage.frames[0].time;
     const seconds = footage.end - start;
-    const intro = card === "start" || card === "both" ? LOGO_CARD_S : 0;
+    const intro = introSeconds();
     const outro = card === "end" || card === "both" ? LOGO_CARD_S : 0;
     const cameraAt = cameraPath(timeline, layout);
     const captionAt = captionTrack(timeline, footage.end);

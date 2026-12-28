@@ -4,7 +4,6 @@
 	import ModelContext from '../ModelContext.svelte';
 	import ModelId from '../ModelId.svelte';
 	import type { ModelQuantGroup } from './utils';
-	import { configuredContext } from './utils';
 	import { ChevronDown, ChevronUp } from '@lucide/svelte';
 	import { MODEL_ROW_GRID_CLASS, MODEL_ROW_TRAILING_CELL_CLASS } from '#lib/constants/index.ts';
 	import { KeyboardKey, ModelGroupKind } from '#lib/enums/index.ts';
@@ -71,11 +70,7 @@
 		</span>
 	</span>
 
-	<ModelContext
-		class="justify-self-end max-md:hidden"
-		configured={configuredContext(contextSource)}
-		option={contextSource}
-	/>
+	<ModelContext class="justify-self-end max-md:hidden" option={contextSource} />
 
 	<span class="justify-self-center max-md:hidden">
 		<span

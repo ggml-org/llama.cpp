@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from sdk import SDK_CONFIGS, get_hexagon_tools_dir, is_valid_sdk
+from sdk import SDK_CONFIGS, get_hexagon_sdk_config, get_hexagon_tools_dir, is_valid_sdk
 
 
 logger = logging.getLogger("setup_sdk")
@@ -54,7 +54,7 @@ def get_sdk_releases(config):
 
 
 def list_sdk_releases():
-    for config in SDK_CONFIGS:
+    for config in (get_hexagon_sdk_config(), SDK_CONFIGS[1]):
         logger.info("%s:", config["name"])
         releases = get_sdk_releases(config)
         if not releases:
@@ -189,6 +189,7 @@ def setup_sdks(args):
     environment = {}
 
     if args.hexagon is not None:
+        hexagon_config = get_hexagon_sdk_config()
         hexagon_dir = install_sdk(hexagon_config, args.hexagon, base_dir, args.force)
         environment["HEXAGON_SDK_ROOT"] = hexagon_dir
         environment["HEXAGON_TOOLS_ROOT"] = get_hexagon_tools_dir(hexagon_dir)
@@ -205,7 +206,7 @@ def main():
     parser = argparse.ArgumentParser(description="Install Windows on Snapdragon SDKs for llama.cpp.")
     parser.add_argument("--list-sdk-releases", action="store_true", help="List available Windows on Snapdragon SDK releases")
     parser.add_argument("--sdk-base-dir", default=DEFAULT_SDK_BASE_DIR, help=r"SDK installation directory (default: C:\Qualcomm)")
-    parser.add_argument("--hexagon", nargs="?", const=SDK_CONFIGS[0]["default_version"], metavar="VERSION", help="Install the Hexagon SDK, optionally selecting a version")
+    parser.add_argument("--hexagon", nargs="?", const="", metavar="VERSION", help="Install the Hexagon SDK selected by the local ggml manifest, optionally selecting a version")
     parser.add_argument("--opencl", nargs="?", const=SDK_CONFIGS[1]["default_version"], metavar="VERSION", help="Install the OpenCL SDK, optionally selecting a version")
     parser.add_argument("--force", action="store_true", help="Reinstall selected SDKs even when they already exist")
     args = parser.parse_args()

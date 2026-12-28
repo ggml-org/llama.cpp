@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isContextUpperBound, modelContextLength } from '../utils';
 	import { Badge } from '@ggml-org/llama-ui/ui/badge';
 	import {
 		ActionIconCopyToClipboard,
@@ -10,7 +11,12 @@
 	import type { ApiLlamaCppServerProps } from '#lib/types/api.js';
 	import type { HfModelDetailInfo } from '#lib/types/huggingface.js';
 	import type { ModelOption } from '#lib/types/models.js';
-	import { formatFileSize, formatNumber, formatParameters } from '#lib/utils/formatters.ts';
+	import {
+		formatContextLength,
+		formatFileSize,
+		formatNumber,
+		formatParameters
+	} from '#lib/utils/formatters.ts';
 
 	interface Props {
 		/** Hub details, when the Hub is enabled and the server reports none. */
@@ -23,6 +29,12 @@
 
 	let meta = $derived(option.meta);
 	let gguf = $derived(hub?.gguf ?? null);
+	let context = $derived(
+		serverProps?.default_generation_settings?.n_ctx ?? modelContextLength(option)
+	);
+	let trainedContext = $derived(
+		typeof meta?.n_ctx_train === 'number' ? meta.n_ctx_train : (gguf?.context_length ?? null)
+	);
 	let quant = $derived(option.parsedId?.quantization ?? null);
 	// a GGUF carries the count in its metadata, a transformers repo in its SafeTensors index
 	let hubParameters = $derived(HuggingFaceService.parameterCount(hub));
@@ -43,15 +55,11 @@
 		},
 		{
 			label: 'Context Size',
-			// the server reports the context it runs with once the model is loaded; until
-			// then the listing, or the Hub, says what the model can take
-			value: serverProps
-				? `${formatNumber(serverProps.default_generation_settings?.n_ctx ?? 0)} tokens`
-				: option.contextLength
-					? `${formatNumber(option.contextLength)} tokens`
-					: gguf?.context_length
-						? `${formatNumber(gguf.context_length)} tokens`
-						: null
+			value: context ? formatContextLength(context, isContextUpperBound(option)) : null
+		},
+		{
+			label: 'Trained Context',
+			value: trainedContext ? formatContextLength(trainedContext) : null
 		},
 		{ label: 'Model Size', value: meta?.size ? formatFileSize(meta.size) : null },
 		{

@@ -1,10 +1,6 @@
 <script lang="ts">
-	import { SYNTAX_CODE_SCROLL_AT_BOTTOM_THRESHOLD_PX, UI_DATA_ATTRS } from '../../../constants';
-	import { BooleanString, ColorMode } from '../../../enums';
+	import { SYNTAX_CODE_SCROLL_AT_BOTTOM_THRESHOLD_PX } from '../../../constants';
 	import { highlightCode } from '../../../utils';
-	import githubLightCss from 'highlight.js/styles/github.css?inline';
-	import githubDarkCss from 'highlight.js/styles/github-dark.css?inline';
-	import { mode } from 'mode-watcher';
 
 	interface Props {
 		code: string;
@@ -34,23 +30,6 @@
 	const SCROLL_BOTTOM_THRESHOLD_PX = SYNTAX_CODE_SCROLL_AT_BOTTOM_THRESHOLD_PX;
 	let pendingFrame: number | null = null;
 
-	function loadHighlightTheme(isDark: boolean) {
-		// a library has no $app/environment; this only runs in an effect, in the browser
-		if (typeof document === 'undefined') return;
-
-		const existingThemes = document.querySelectorAll(
-			`style[${UI_DATA_ATTRS.HIGHLIGHT_THEME_PREVIEW}]`
-		);
-
-		existingThemes.forEach((style) => style.remove());
-
-		const style = document.createElement('style');
-
-		style.setAttribute(UI_DATA_ATTRS.HIGHLIGHT_THEME_PREVIEW, BooleanString.TRUE);
-		style.textContent = isDark ? githubDarkCss : githubLightCss;
-
-		document.head.appendChild(style);
-	}
 
 	function isAtBottom(): boolean {
 		if (!scrollEl) return false;
@@ -88,12 +67,6 @@
 		lastScrollTop = scrollEl.scrollTop;
 	}
 
-	$effect(() => {
-		const currentMode = mode.current;
-		const isDark = currentMode === ColorMode.DARK;
-
-		loadHighlightTheme(isDark);
-	});
 
 	// Pin to bottom at the start of each streaming episode.
 	$effect(() => {

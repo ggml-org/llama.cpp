@@ -2,7 +2,7 @@
 	import ModelContext from '../ModelContext.svelte';
 	import ModelsManagerStatusCell from './ModelsManagerStatusCell.svelte';
 	import { modelRowActions } from './row-actions';
-	import { configuredContext, isRowControlClick } from './utils';
+	import { isRowControlClick } from './utils';
 	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { MoreHorizontal } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
@@ -67,11 +67,7 @@
 			<span class="truncate text-body-sm text-muted-foreground">{option.model}</span>
 		</button>
 
-		<ModelContext
-			class="justify-self-end max-md:hidden"
-			configured={configuredContext(option)}
-			{option}
-		/>
+		<ModelContext class="justify-self-end max-md:hidden" {option} />
 
 		<ModelsManagerStatusCell class="max-md:hidden" {option} />
 

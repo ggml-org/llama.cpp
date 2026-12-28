@@ -23,7 +23,19 @@ layout (push_constant) uniform parameter
 layout(constant_id = 0) const uint GROUP_SIZE = 32;
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef DATA_A_BF16
+#ifdef USE_NATIVE_BF16
+layout (binding = 0) readonly buffer A {bf16vec4 data_a[];};
+#define LOAD_A(i) vec4(data_a[i])
+#else
+// 4 bf16 elements per thread (u16vec4 mirrors the f32 vec4 access pattern)
+layout (binding = 0) readonly buffer A {u16vec4 data_a[];};
+#define LOAD_A(i) vec4(bf16_to_fp32(uint32_t(data_a[i].x)), bf16_to_fp32(uint32_t(data_a[i].y)), bf16_to_fp32(uint32_t(data_a[i].z)), bf16_to_fp32(uint32_t(data_a[i].w)))
+#endif
+#else
 layout (binding = 0) readonly buffer A {vec4 data_a[];};
+#define LOAD_A(i) data_a[i]
+#endif
 #ifndef QBLOCK_X4
 layout (binding = 1) writeonly buffer D {block_q8_1_packed32 data_b[];};
 #else
@@ -57,7 +69,7 @@ void quantize(const uint wgid) {
 
     const uint a_idx = ib * 8 + iqs;
 
-    vec4 vals = a_idx < p.ne / 4 ? data_a[a_idx] : vec4(0.0f);
+    vec4 vals = a_idx < p.ne / 4 ? LOAD_A(a_idx) : vec4(0.0f);
     const vec4 abs_vals = abs(vals);
 
     // Find absolute max for each block

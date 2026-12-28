@@ -1,18 +1,23 @@
 #include "models.h"
 
 void llama_model_exaone4::load_arch_hparams(llama_model_loader & ml) {
-    if (hparams.n_layer() == 64) {    // 32B
-        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
-        hparams.n_swa = 4096;
+    const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+    if (found_swa && hparams.n_swa > 0) {
         load_swa_pattern(ml, 4);
+    }
+
+    if (hparams.is_swa_any()) {
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        // the full attention layers do not use RoPE
         hparams.rope_pattern = hparams.is_swa_impl;
 
         hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
         hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
         ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+    } else {
+        hparams.swa_type = LLAMA_SWA_TYPE_NONE;
     }
 
-    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa, false);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
     switch (hparams.n_layer()) {

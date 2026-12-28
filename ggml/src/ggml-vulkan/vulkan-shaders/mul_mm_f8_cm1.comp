@@ -49,6 +49,8 @@ layout(push_constant) uniform parameter {
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
     uint stride_a_k;
     uint stride_scale;
     uint stride_scale_expert;
@@ -60,6 +62,8 @@ layout(push_constant) uniform parameter {
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint stride_a_k;
+    uint stride_a_3;
     uint padded_N;
     uint k_units_per_tile;
     uint work_units_per_group;
@@ -72,8 +76,6 @@ layout(push_constant) uniform parameter {
     uint broadcast3_mp;
     uint div_Ls0;
     uint div_Ls1;
-    uint stride_a_k;
-    uint stride_a_3;
     uint stride_scale;
 #endif
 } p;

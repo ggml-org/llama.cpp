@@ -4,6 +4,7 @@
 !pre-tokenizer/
 !fusion/
 !llama-context/
+!test-backend-ops/
 *.o
 ggml-common.h
 **/*.swp

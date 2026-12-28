@@ -1522,6 +1522,7 @@ static void htp_main_thread(void * context) {
     struct htp_context * ctx = (struct htp_context *) context;
 
     FARF(HIGH, "htp-main-thread: started");
+    unsigned n_err = 0;
 
     while (!atomic_load(&ctx->killed)) {
         uint32_t flags = 0;
@@ -1530,12 +1531,21 @@ static void htp_main_thread(void * context) {
 
         int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
         if (err == 0) {
+            n_err = 0;
             process_ops(ctx);
-        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
+        } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
             continue;
         } else {
-            FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) err);
-            break;
+            ++n_err;
+            if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {
+                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);
+                break;
+            }
+            // Retry transient dspqueue_peek errors so the host queue stays drained
+            if (n_err <= 8 || (n_err % 100) == 0) {
+                FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
+            }
+            qurt_sleep(1000);
         }
     }
 

@@ -371,7 +371,7 @@ OutputVector translate_mul_mat_id(const NodeContext & context) {
     }
 
     // General (non-packed) path: dense F32/F16/BF16 weights, or the f16 dequantization chain for
-    // quantized MoE experts (see extract_quantized_weights / make_int4_weights / make_int8_weights in
+    // quantized MoE experts (see extract_quantized_weights / make_int_weights in
     // ggml-quants.cpp). Routed through ov::op::internal::GatherMatmul instead of a naive
     // Gather+Broadcast+MatMul, so the selected expert's full weight matrix is never materialized per
     // token. The CPU plugin's ConvertGatherMatmulToGatherMatmulCompressed pass (run during
@@ -421,7 +421,23 @@ OutputVector translate_mul_mat_id(const NodeContext & context) {
     ov::Output<ov::Node> activations_for_gather =
         std::make_shared<ov::op::v1::Transpose>(activations, activations_transpose_order);
 
-    ov::Output<ov::Node> result = std::make_shared<ov::op::internal::GatherMatmul>(activations_for_gather, expert_weights, ids);
+    ov::Output<ov::Node> result;
+    const auto n_used = ids.get_partial_shape()[1];
+    const auto n_act = activations_for_gather.get_partial_shape()[0];
+    if (keep && n_used.is_static() && n_used.get_length() > 1 && n_act.is_static()) {
+        // GatherMatmul computes a wrong row when two slots of a token name the same expert. Ids that do not come from a
+        // TopK can repeat one, so run one GatherMatmul per slot.
+        ov::OutputVector slots;
+        for (int64_t j = 0; j < n_used.get_length(); ++j) {
+            auto acts =
+                n_act.get_length() == 1 ? activations_for_gather : slice_axis(activations_for_gather, 0, j, j + 1);
+            slots.push_back(
+                std::make_shared<ov::op::internal::GatherMatmul>(acts, expert_weights, slice_axis(ids, 1, j, j + 1)));
+        }
+        result = std::make_shared<ov::op::v0::Concat>(slots, 0);
+    } else {
+        result = std::make_shared<ov::op::internal::GatherMatmul>(activations_for_gather, expert_weights, ids);
+    }
 
     // result is [n_used, n_tokens, m]; GGML expects [1, n_tokens, n_used, m], except on the
     // stateful path where the leading batch dim is dropped.

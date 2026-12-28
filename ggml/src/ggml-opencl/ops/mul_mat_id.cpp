@@ -333,6 +333,39 @@ void ggml_cl_load_kernels_mul_mat_id(ggml_backend_opencl_context * backend_ctx) 
         GGML_LOG_CONT(".");
     }
 
+    // mul_mv_id_iq4_xs_f32 (AoS experts)
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_id_iq4_xs_f32.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_id_iq4_xs_f32.cl");
+#endif
+        cl_program prog =
+            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32 = clCreateKernel(prog, "kernel_mul_mv_id_iq4_xs_f32", &err), err));
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = clCreateKernel(prog, "kernel_gemm_moe_iq4_xs_f32_aos", &err);
+        if (err != CL_SUCCESS) { backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos = nullptr; }
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
+    // mul_mv_id_f16_f32 (f16 and bf16 MoE experts; bf16 is stored as f16 on the device)
+    {
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src {
+            #include "mul_mv_id_f16_f32.cl.h"
+        };
+#else
+        const std::string kernel_src = read_file("mul_mv_id_f16_f32.cl");
+#endif
+        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        CL_CHECK((backend_ctx->mul_mat_id.kernel_mul_mv_id_f16_f32 = clCreateKernel(prog, "kernel_mul_mv_id_f16_f32", &err), err));
+        CL_CHECK(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+
     // mul_mv_id_q8_0_f32_flat
     {
 #ifdef GGML_OPENCL_EMBED_KERNELS
@@ -401,6 +434,7 @@ static void moe_router_reoerder(ggml_backend_t backend, const ggml_tensor * src,
     cl_buffer_region region;
 
     backend_ctx->prealloc_post_router.allocate(backend_ctx->context, sizeof(int) * max_post_router_tile * n_tile_size);
+    backend_ctx->moe_reorder_ids = src;
     region.origin = 0;
     region.size = sizeof(int) * max_post_router_tile * n_tile_size;
     cl_mem post_router_buf = clCreateSubBuffer(backend_ctx->prealloc_post_router.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
@@ -538,9 +572,11 @@ static void moe_router_reoerder(ggml_backend_t backend, const ggml_tensor * src,
 // Use the per-token MoE GEMV instead of the tiled expert GEMM for small batches.
 // The GEMV costs one weight pass per token, the GEMM pads every expert to a
 // 32-token tile, so the GEMV wins while tokens rarely share an expert.
-// Default on for X2E up to 4 tokens while 2 * tokens * used < experts.
+// On the Adreno 850 (E17 compiler) that holds up to about 2 tokens per expert,
+// capped at max_tokens. Default on for X2E up to 4 tokens while
+// 2 * tokens * used < experts; elsewhere decode only.
 // GGML_OPENCL_MOE_GEMV_MAX_TOK overrides with a plain token limit (1 = decode only).
-static bool use_adreno_moe_gemv_small_batch(const ggml_backend_opencl_context * backend_ctx, int n_tokens, int n_used, int n_expert) {
+static bool use_adreno_moe_gemv_small_batch(const ggml_backend_opencl_context * backend_ctx, int n_tokens, int n_used, int n_expert, int max_tokens) {
     if (n_tokens <= 1) {
         return true;
     }
@@ -548,9 +584,238 @@ static bool use_adreno_moe_gemv_small_batch(const ggml_backend_opencl_context * 
     if (env) {
         return n_tokens <= std::max(1, atoi(env));
     }
+    if (backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E17) {
+        return n_tokens <= max_tokens && (int64_t) n_tokens * n_used <= 2 * (int64_t) n_expert;
+    }
     return backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && n_tokens <= 4 &&
            2 * (int64_t) n_tokens * n_used < (int64_t) n_expert;
 }
+
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+// The post-router tables are rebuilt when an ARGSORT raised toggle_reorder, which only a graph
+// that routes in the same graph does. Ids from anywhere else (a graph input, a test) would run
+// on tables built for other ids, or on none at all: CL_INVALID_MEM_OBJECT on the 850, a hang on
+// the X2. Also rebuild when the routing tensor is not the one the tables came from.
+static bool ggml_cl_moe_reorder_needed(const ggml_backend_opencl_context * backend_ctx,
+                                       const ggml_tensor * src0, const ggml_tensor * src2) {
+    return strstr(src0->name, "as") != NULL || backend_ctx->toggle_reorder ||
+           backend_ctx->moe_reorder_ids != src2 ||
+           backend_ctx->prealloc_post_router.buffer == nullptr || backend_ctx->prealloc_emap.buffer == nullptr;
+}
+
+// Prefill over AoS IQ experts (iq4_xs / iq2_* / iq1_m): group the tokens by expert with the shared
+// reorder pipeline and run the tiled GEMM, which reads each expert weight once per 32-token tile;
+// the per-slot GEMV re-reads it for every token. Returns false (caller runs the GEMV) for small
+// batches or an unsupported routing layout. Does not depend on the converted-weight MoE layout, so
+// it also serves the parts use_adreno_moe_kernels declines.
+// GGML_OPENCL_MOE_GEMM_IQ=0 opts out.
+static bool ggml_cl_moe_gemm_iq_aos(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1,
+                                    const ggml_tensor * src2, ggml_tensor * dst, cl_kernel kernel, cl_mem grid_img) {
+    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    static const bool on = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM_IQ");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    if (!on || kernel == nullptr || backend_ctx->gpu_family != ADRENO ||
+        backend_ctx->mul_mat_id.kernel_moe_reorder_b == nullptr) {
+        return false;
+    }
+
+    const int ne00 = src0->ne[0];
+    const int ne01 = src0->ne[1];
+    const int ne02 = src0->ne[2];
+    const int ne10 = src1->ne[0];
+    const int ne11 = src1->ne[1];
+    const int ne12 = src1->ne[2];
+    const int ne20 = src2->ne[0];
+    const int ne21 = src2->ne[1];
+    const int ne0  = dst->ne[0];
+    const int ne1  = dst->ne[1];
+    const int ne2  = dst->ne[2];
+    const cl_ulong nb01 = src0->nb[1];
+    const cl_ulong nb02 = src0->nb[2];
+
+    if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) {
+        return false;
+    }
+    const unsigned short map_ratio = (unsigned short) (ne20 / ne11);
+    if (!((map_ratio == 1) || (map_ratio == ne20)) || ne00 % 256 != 0) {
+        return false;
+    }
+
+    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) src0->extra;
+    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) src1->extra;
+    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
+    const cl_ulong offset0 = extra0->offset + src0->view_offs;
+    const cl_ulong offset1 = extra1->offset + src1->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+
+    const int n_tile_size = 32;
+    const int max_post_router_tile = (ne20 * ne21 / n_tile_size) + ne02;
+    cl_int status;
+
+    if (ggml_cl_moe_reorder_needed(backend_ctx, src0, src2)) {
+        moe_router_reoerder(backend, src2, ne20);
+        backend_ctx->toggle_reorder = false;
+    }
+
+    cl_buffer_region region;
+    region.origin = 0;
+    region.size = sizeof(int) * max_post_router_tile * n_tile_size;
+    cl_mem buf_src2 = clCreateSubBuffer(backend_ctx->prealloc_post_router.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    region.origin = 0;
+    region.size = sizeof(short) * max_post_router_tile;
+    cl_mem buf_src2_emap = clCreateSubBuffer(backend_ctx->prealloc_emap.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    // iq4_xs: the codes index a signed int8 table, so the experts run the int8 dot GEMM against
+    // q8_1 activations (reorder and quantization fused). GGML_OPENCL_IQ4XS_MOE_DP4A=0 opts out.
+    static const bool iq4xs_dp4a_on = [] {
+        const char * e = getenv("GGML_OPENCL_IQ4XS_MOE_DP4A");
+        return !(e && strcmp(e, "0") == 0);
+    }();
+    if (src0->type == GGML_TYPE_IQ4_XS && iq4xs_dp4a_on && backend_ctx->has_integer_dot &&
+        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_q8_1_dp4a != nullptr &&
+        backend_ctx->mul_mat_id.kernel_moe_reorder_quant_a_q8_1 != nullptr) {
+        region.origin = offset1;
+        region.size = (size_t) ne10 * ne11 * ne12 * sizeof(float);
+        cl_mem sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+        CL_CHECK(status);
+
+        const size_t tok_slots = (size_t) max_post_router_tile * n_tile_size;
+        const size_t n_blocks  = tok_slots * (ne00 / 32);
+        backend_ctx->prealloc_moe_qa.allocate(backend_ctx->context, tok_slots * ne00 * sizeof(cl_char));
+        backend_ctx->prealloc_moe_da.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+        backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+
+        const cl_uint n_kblocks = (cl_uint) (ne00 / 32);
+        const cl_uint ne00_q    = (cl_uint) ne00;
+        const cl_uint tile_q    = (cl_uint) n_tile_size;
+        cl_kernel rq = backend_ctx->mul_mat_id.kernel_moe_reorder_quant_a_q8_1;
+        CL_CHECK(clSetKernelArg(rq, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
+        CL_CHECK(clSetKernelArg(rq, 1, sizeof(cl_mem),         &buf_src2));
+        CL_CHECK(clSetKernelArg(rq, 2, sizeof(cl_mem),         &backend_ctx->prealloc_moe_qa.buffer));
+        CL_CHECK(clSetKernelArg(rq, 3, sizeof(cl_mem),         &backend_ctx->prealloc_moe_da.buffer));
+        CL_CHECK(clSetKernelArg(rq, 4, sizeof(cl_mem),         &backend_ctx->prealloc_moe_sa.buffer));
+        CL_CHECK(clSetKernelArg(rq, 5, sizeof(cl_mem),         &(backend_ctx->prealloc_total_tiles.buffer)));
+        CL_CHECK(clSetKernelArg(rq, 6, sizeof(cl_uint),        &ne00_q));
+        CL_CHECK(clSetKernelArg(rq, 7, sizeof(unsigned short), &map_ratio));
+        CL_CHECK(clSetKernelArg(rq, 8, sizeof(cl_uint),        &tile_q));
+        CL_CHECK(clSetKernelArg(rq, 9, sizeof(cl_uint),        &n_kblocks));
+        size_t rq_local[2]  = { 32, 1 };
+        size_t rq_global[2] = { (size_t) (((n_kblocks + 31) / 32) * 32), tok_slots };
+        backend_ctx->enqueue_ndrange_kernel(rq, 2, rq_global, rq_local, dst);
+
+        region.origin = offsetd;
+        region.size = (size_t) ne0 * ne1 * ne2 * sizeof(float);
+        cl_mem sub_buf_dst = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+        CL_CHECK(status);
+        cl_image_format ifd = {CL_R, CL_FLOAT};
+        cl_image_desc idd = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>((size_t) ne0 * ne1 * ne2), 0,0,0,0,0,0,0, {sub_buf_dst}};
+        cl_mem buf_dst_image = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &ifd, &idd, NULL, &status);
+        CL_CHECK(status);
+
+        const cl_uint ne01_q = (cl_uint) ne01;
+        cl_kernel dk = backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_q8_1_dp4a;
+        int a = 0;
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &extra0->data_device));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_ulong), &offset0));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_moe_qa.buffer));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_moe_da.buffer));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &buf_src2));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &buf_src2_emap));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &buf_dst_image));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_mem),   &(backend_ctx->prealloc_total_tiles.buffer)));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_uint),  &ne00_q));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_uint),  &ne01_q));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(dk, a++, sizeof(int),      &backend_ctx->adreno_use_moe_ragged_dp4));
+
+        size_t local_size[3]  = {64, 1, 1};
+        size_t global_size[3] = {64, static_cast<size_t>((ne01 + 63) / 64), static_cast<size_t>(max_post_router_tile)};
+        backend_ctx->enqueue_ndrange_kernel(dk, 3, global_size, local_size, dst);
+
+        clReleaseMemObject(sub_buf_src1_pre);
+        clReleaseMemObject(buf_src2);
+        clReleaseMemObject(buf_src2_emap);
+        clReleaseMemObject(sub_buf_dst);
+        clReleaseMemObject(buf_dst_image);
+        return true;
+    }
+
+    // reorder activations: tokens grouped by expert into tiles of 32
+    region.origin = offset1;
+    region.size = (size_t) ne10 * ne11 * ne12 * sizeof(float);
+    cl_mem sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+
+    region.origin = 0;
+    region.size = (size_t) ne00 * max_post_router_tile * n_tile_size * sizeof(float);
+    backend_ctx->prealloc_act_trans.allocate(backend_ctx->context, region.size);
+    cl_mem buf_src1_reordered = clCreateSubBuffer(backend_ctx->prealloc_act_trans.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+    cl_image_format image_format_buf_src1 = {CL_RGBA, CL_FLOAT};
+    cl_image_desc image_desc_buf_src1 = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>((size_t) ne00 * max_post_router_tile * n_tile_size / 4), 0,0,0,0,0,0,0, {buf_src1_reordered}};
+    cl_mem image_src1_reordered = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &image_format_buf_src1, &image_desc_buf_src1, NULL, &status);
+    CL_CHECK(status);
+
+    const unsigned int ne00_u = (unsigned int) ne00;
+    const unsigned int tile_u = (unsigned int) n_tile_size;
+    cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b;
+    CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
+    CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),         &buf_src2));
+    CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_mem),         &buf_src1_reordered));
+    CL_CHECK(clSetKernelArg(rk, 3, sizeof(cl_mem),         &(backend_ctx->prealloc_total_tiles.buffer)));
+    CL_CHECK(clSetKernelArg(rk, 4, sizeof(unsigned int),   &ne00_u));
+    CL_CHECK(clSetKernelArg(rk, 5, sizeof(unsigned short), &map_ratio));
+    CL_CHECK(clSetKernelArg(rk, 6, sizeof(unsigned int),   &tile_u));
+    size_t reorder_b_local_size[3]  = {256, 1, 1};
+    size_t reorder_b_global_size[3] = {static_cast<size_t>(((ne00 / 4) + 255) / 256 * 256), static_cast<size_t>(max_post_router_tile * n_tile_size), 1};
+    backend_ctx->enqueue_ndrange_kernel(rk, 3, reorder_b_global_size, reorder_b_local_size, dst);
+
+    region.origin = offsetd;
+    region.size = (size_t) ne0 * ne1 * ne2 * sizeof(float);
+    cl_mem sub_buf_dst = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+    CL_CHECK(status);
+    cl_image_format image_format_buf_dst = {CL_R, CL_FLOAT};
+    cl_image_desc image_desc_buf_dst = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>((size_t) ne0 * ne1 * ne2), 0,0,0,0,0,0,0, {sub_buf_dst}};
+    cl_mem buf_dst_image = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &image_format_buf_dst, &image_desc_buf_dst, NULL, &status);
+    CL_CHECK(status);
+
+    const unsigned int ne01_u = (unsigned int) ne01;
+    int a = 0;
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong),     &offset0));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &image_src1_reordered));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &buf_src2));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &buf_src2_emap));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &buf_dst_image));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),       &(backend_ctx->prealloc_total_tiles.buffer)));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(unsigned int), &ne00_u));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(unsigned int), &ne01_u));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong),     &nb01));
+    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong),     &nb02));
+    if (grid_img != nullptr) {
+        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &grid_img));
+    }
+
+    size_t local_size[3]  = {64, 1, 1};
+    size_t global_size[3] = {64, static_cast<size_t>((ne01 + 63) / 64), static_cast<size_t>(max_post_router_tile)};
+    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, dst);
+
+    clReleaseMemObject(sub_buf_src1_pre);
+    clReleaseMemObject(buf_src1_reordered);
+    clReleaseMemObject(image_src1_reordered);
+    clReleaseMemObject(buf_src2);
+    clReleaseMemObject(buf_src2_emap);
+    clReleaseMemObject(sub_buf_dst);
+    clReleaseMemObject(buf_dst_image);
+    return true;
+}
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static void ggml_cl_moe_gemm_malu_bin(
@@ -620,6 +885,13 @@ static void ggml_cl_moe_gemm_malu_bin(
     clReleaseMemObject(buf_dst_image);
 }
 
+// Whether the register-A / packed-B build of a coopmat MoE GEMM will serve it (see ggml_cl_moe_gemm_coopmat).
+static bool ggml_cl_moe_coopmat_rp_on(const ggml_backend_opencl_context * backend_ctx, cl_kernel kernel) {
+    static const bool rp_on = [] { const char * e = getenv("GGML_OPENCL_MOE_COOPMAT_RP"); return !e || atoi(e) != 0; }();
+    return rp_on && kernel != nullptr && backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed != nullptr &&
+           backend_ctx->mul_mat_id.moe_coopmat_rp.count(kernel) != 0;
+}
+
 // Run a cl_qcom_kernel_cooperative_matrix MoE GEMM: f16 reorder of the activations, then the GEMM.
 // The weight buffers come first in the kernel args, in the order of the ns kernel of the same type.
 static void ggml_cl_moe_gemm_coopmat(
@@ -637,7 +909,13 @@ static void ggml_cl_moe_gemm_coopmat(
     cl_mem buf_src1_reordered = clCreateSubBuffer(backend_ctx->prealloc_act_trans.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
     CL_CHECK(status);
 
-    cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
+    // the register-A / packed-B build where there is one; GGML_OPENCL_MOE_COOPMAT_RP=0 keeps the original
+    const bool packed = ggml_cl_moe_coopmat_rp_on(backend_ctx, kernel);
+    if (packed) {
+        kernel = backend_ctx->mul_mat_id.moe_coopmat_rp.at(kernel);
+    }
+
+    cl_kernel rk = packed ? backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed : backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
     unsigned int ne00_u = ne00;
     unsigned int tile_u = n_tile_size;
     CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
@@ -812,6 +1090,12 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
     cl_ulong offset2 = extra2->offset + src2->view_offs;
     cl_ulong offsetd = extrad->offset + dst->view_offs;
 
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+    // The MoE GEMV wraps the ids in a sub-buffer, which needs a base-aligned offset;
+    // an unaligned ids view takes the GEMM instead.
+    const bool ids_aligned = offset2 % backend_ctx->alignment == 0;
+#endif
+
     GGML_UNUSED(offset0);
 
 #ifdef GGML_OPENCL_SOA_Q
@@ -917,7 +1201,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q4_0_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -987,7 +1271,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                     bool use_moe_dp4a = q4_0_moe_dp4a_env
                         ? (atoi(q4_0_moe_dp4a_env) != 0)
-                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E
+                        : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_f32_ns_coopmat)
                            && (dp4a_bin_available || !bin_available
                                || (int)(ne20 * ne21) < moe_bin_min));
                     // dot prod has to be available
@@ -1153,6 +1437,11 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_bin) {
                             dk = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_bin;
                         }
+                        const bool rb2 = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_rb2 != nullptr &&
+                                         !backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_bin && (ne01 % 128) == 0;
+                        if (rb2) {
+                            dk = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_0_q8_1_dp4a_rb2;
+                        }
                         int aidx = 0;
                         CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &extra0_q4_0->q_img));
                         CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &extra0_q4_0->d));
@@ -1167,7 +1456,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(int),    &ne01));
                         CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(int),    &backend_ctx->adreno_use_moe_ragged_dp4));
 
-                        size_t dp_global[3] = { 64, (size_t)((ne01 + 63) / 64), (size_t)max_post_router_tile };
+                        size_t dp_global[3] = { 64, (size_t)(rb2 ? ne01 / 128 : (ne01 + 63) / 64), (size_t)max_post_router_tile };
                         size_t dp_local[3]  = { 64, 1, 1 };
                         backend_ctx->enqueue_ndrange_kernel(dk, 3, dp_global, dp_local, dst);
 
@@ -1264,7 +1553,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q4_1_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -1352,6 +1641,24 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
 
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q4_1_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q4_1_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q4_1_moe_dp4a_bin_env || atoi(q4_1_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_bin,
+                                    { extra0_q4_1->q_img, extra0_q4_1->d, extra0_q4_1->m }, true,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
                         static const char * q4_1_moe_malu_env = getenv("GGML_OPENCL_Q4_1_MOE_DP4A");
@@ -1386,6 +1693,91 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                             clReleaseMemObject(buf_src2_emap);
                             return;
                         }
+                    }
+
+                    // dp4a q4_1 GEMM (the q4_0 dp4a kernel built with -DMOE_Q41). q4_1 has no dp4a ILA
+                    // kernel, so keep the plain q4_1 ILA bin where it is loaded (X2 with the kernel lib);
+                    // elsewhere the alternative is the f32 source GEMM.
+                    // Override with GGML_OPENCL_Q4_1_MOE_DP4A=0/1.
+                    static const char * q4_1_moe_dp4a_env = getenv("GGML_OPENCL_Q4_1_MOE_DP4A");
+                    const bool use_q41_dp4a = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a != nullptr &&
+                        (q4_1_moe_dp4a_env
+                            ? (atoi(q4_1_moe_dp4a_env) != 0)
+                            : (backend_ctx->adreno_dp4a_moe() && !backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_f32_ns_bin));
+                    static const char * q41_dispatch_log_env = getenv("GGML_OPENCL_MOE_DISPATCH_LOG");
+                    if (q41_dispatch_log_env && atoi(q41_dispatch_log_env) != 0) {
+                        static int last_logged = -1;
+                        const int moe_routings = (int)(ne20 * ne21);
+                        if (moe_routings != last_logged) {
+                            last_logged = moe_routings;
+                            GGML_LOG_INFO("ggml_opencl: mul_mat_id q4_1 gemm routings=%d (ne11=%d) -> %s\n",
+                                          moe_routings, ne11,
+                                          use_q41_dp4a ? "dp4a" : (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_f32_ns_bin ? "ila-bin" : "source-ns"));
+                        }
+                    }
+                    if (use_q41_dp4a) {
+                        const unsigned short map_ratio_dp = ne20 / ne11;
+                        GGML_ASSERT(((map_ratio_dp == 1) || (map_ratio_dp == ne20)) && "Map ratio not supported\n");
+
+                        const size_t tok_slots = (size_t)max_post_router_tile * n_tile_size;
+                        const size_t n_blocks  = tok_slots * (ne00 / 32);
+                        backend_ctx->prealloc_moe_qa.allocate(backend_ctx->context, tok_slots * ne00 * sizeof(cl_char));
+                        backend_ctx->prealloc_moe_da.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+                        backend_ctx->prealloc_moe_sa.allocate(backend_ctx->context, n_blocks * sizeof(cl_half));
+
+                        const cl_uint n_kblocks = (cl_uint)(ne00 / 32);
+                        cl_kernel rq = backend_ctx->mul_mat_id.kernel_moe_reorder_quant_a_q8_1;
+                        CL_CHECK(clSetKernelArg(rq, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
+                        CL_CHECK(clSetKernelArg(rq, 1, sizeof(cl_mem),         &buf_src2));
+                        CL_CHECK(clSetKernelArg(rq, 2, sizeof(cl_mem),         &backend_ctx->prealloc_moe_qa.buffer));
+                        CL_CHECK(clSetKernelArg(rq, 3, sizeof(cl_mem),         &backend_ctx->prealloc_moe_da.buffer));
+                        CL_CHECK(clSetKernelArg(rq, 4, sizeof(cl_mem),         &backend_ctx->prealloc_moe_sa.buffer));
+                        CL_CHECK(clSetKernelArg(rq, 5, sizeof(cl_mem),         &(backend_ctx->prealloc_total_tiles.buffer)));
+                        CL_CHECK(clSetKernelArg(rq, 6, sizeof(cl_uint),        &ne00));
+                        CL_CHECK(clSetKernelArg(rq, 7, sizeof(unsigned short), &map_ratio_dp));
+                        CL_CHECK(clSetKernelArg(rq, 8, sizeof(cl_uint),        &n_tile_size));
+                        CL_CHECK(clSetKernelArg(rq, 9, sizeof(cl_uint),        &n_kblocks));
+                        size_t rq_local[2]  = { 32, 1 };
+                        size_t rq_global[2] = { (size_t)(((n_kblocks + 31) / 32) * 32), tok_slots };
+                        backend_ctx->enqueue_ndrange_kernel(rq, 2, rq_global, rq_local, dst);
+
+                        region.origin = offsetd;
+                        region.size = ne0 * ne1 * ne2 * sizeof(float);
+                        sub_buf_dst = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                        CL_CHECK(status);
+                        cl_image_format image_format_buf_dst = {CL_R, CL_FLOAT};
+                        cl_image_desc image_desc_buf_dst = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>(ne0 * ne1 * ne2), 0,0,0,0,0,0,0, {sub_buf_dst}};
+                        buf_dst_image = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &image_format_buf_dst, &image_desc_buf_dst, NULL, &status);
+                        CL_CHECK(status);
+
+                        const bool rb2 = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_rb2 != nullptr && (ne01 % 128) == 0;
+                        cl_kernel dk = rb2 ? backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a_rb2 : backend_ctx->mul_mat_id.kernel_gemm_moe_q4_1_q8_1_dp4a;
+                        int aidx = 0;
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &extra0_q4_1->q_img));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &extra0_q4_1->d));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &extra0_q4_1->m));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_qa.buffer));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_da.buffer));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &backend_ctx->prealloc_moe_sa.buffer));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &buf_src2));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &buf_src2_emap));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &buf_dst_image));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(cl_mem), &(backend_ctx->prealloc_total_tiles.buffer)));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(int),    &ne00));
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(int),    &ne01));
+                        const int moe_ragged = backend_ctx->adreno_use_moe_ragged_dp4;
+                        CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(int),    &moe_ragged));
+
+                        size_t dp_global[3] = { 64, (size_t)(rb2 ? ne01 / 128 : (ne01 + 63) / 64), (size_t)max_post_router_tile };
+                        size_t dp_local[3]  = { 64, 1, 1 };
+                        backend_ctx->enqueue_ndrange_kernel(dk, 3, dp_global, dp_local, dst);
+
+                        clReleaseMemObject(sub_buf_src1_pre);
+                        clReleaseMemObject(buf_src2);
+                        clReleaseMemObject(buf_src2_emap);
+                        clReleaseMemObject(sub_buf_dst);
+                        clReleaseMemObject(buf_dst_image);
+                        return;
                     }
 
                     // Create image for reordered src1
@@ -1489,7 +1881,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q5_0_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -1574,11 +1966,29 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
 
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_0_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_0_moe_dp4a_bin_env || atoi(q5_0_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_q8_1_dp4a_bin,
+                                    { extra0_q5_0->qs_img, extra0_q5_0->qh, extra0_q5_0->d }, false,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // Generic dp4a MoE GEMM
                     {
                         static const char * q5mdp4a_env = getenv("GGML_OPENCL_Q5_MOE_DP4A");
                         const bool q5mdp4a_on = q5mdp4a_env ? (atoi(q5mdp4a_env) != 0)
-                                                            : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                            : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q5_0_f32_ns_coopmat));
                         const bool use_q5_moe_dp4a = q5mdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q50 != nullptr
                             && extra0_q5_0->scale != nullptr;
@@ -1781,7 +2191,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q5_1_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -1865,6 +2275,24 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     region.size = ne10 * ne11 * ne12 * sizeof(float);
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
+
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_1_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q5_1_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_1_moe_dp4a_bin_env || atoi(q5_1_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_1_q8_1_dp4a_bin,
+                                    { extra0_q5_1->qs_img, extra0_q5_1->qh, extra0_q5_1->d, extra0_q5_1->m }, true,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
 
                     // binary malu int8 GEMM (A850), same enable rule as the ldck bin kernel: dp4a not disabled by the env var
                     {
@@ -1998,8 +2426,10 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             static const char * moe_gemm_q8_env = getenv("GGML_OPENCL_MOE_GEMM_Q8");
             const bool          moe_gemm_q8     = moe_gemm_q8_env
                 ? (atoi(moe_gemm_q8_env) != 0)
-                : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
-            if (moe_gemm_q8 && use_adreno_moe_kernels(backend_ctx, src0) && ne12 > 1) {
+                : (backend_ctx->adreno_dp4a_moe());
+            // On the Adreno 850 this GEMM loses to the per-token flat GEMV for small batches.
+            if (moe_gemm_q8 && use_adreno_moe_kernels(backend_ctx, src0) &&
+                !use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 32)) {
                 cl_int status;
 
                 size_t local_size[3]  = {64, 2, 1};
@@ -2036,7 +2466,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 {
                     static const char * q8mdp4a_env = getenv("GGML_OPENCL_Q8_MOE_DP4A");
                     const bool q8mdp4a_on = q8mdp4a_env ? (atoi(q8mdp4a_env) != 0)
-                                                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                        : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat));
                     const bool use_q8_moe_dp4a = q8mdp4a_on
                         && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q80 != nullptr
                         && extra0_q8_0->scale != nullptr;
@@ -2104,6 +2534,20 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         clReleaseMemObject(dp_buf_dst_image);
                         return;
                     }
+                }
+
+                // coopmat GEMM (850)
+                if (backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat != nullptr) {
+                    unsigned short cp_map_ratio = ne20 / ne11;
+                    GGML_ASSERT(((cp_map_ratio == 1) || (cp_map_ratio == ne20)) && "Map ratio not supported\n");
+                    ggml_cl_moe_gemm_coopmat(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q8_0_f32_ns_coopmat,
+                            { extra0_q8_0->q, extra0_q8_0->d },
+                            sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                            ne00, ne01, cp_map_ratio, max_post_router_tile, n_tile_size);
+                    clReleaseMemObject(sub_buf_src1_pre);
+                    clReleaseMemObject(buf_src2);
+                    clReleaseMemObject(buf_src2_emap);
+                    return;
                 }
 
                 region.origin = 0;
@@ -2244,6 +2688,138 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 #endif // GGML_OPENCL_SOA_Q
             break;
         }
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16: {   // bf16 weights are stored as f16 on the device
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+            // Batches: group the tokens by expert (shared reorder pipeline) and run a tiled GEMM
+            // that reads each expert weight once per 32-token tile; the per-token GEMV below
+            // re-reads it for every token. Same gate as the q8_0 MoE GEMM.
+            // GGML_OPENCL_MOE_GEMM_F16=0 opts out.
+            static const bool moe_gemm_f16 = [] {
+                const char * e = getenv("GGML_OPENCL_MOE_GEMM_F16");
+                return !(e && e[0] == '0');
+            }();
+            if (moe_gemm_f16 && backend_ctx->mul_mat_id.kernel_gemm_moe_f16_f32_ns != nullptr &&
+                use_adreno_moe_kernels(backend_ctx, src0) && ne00 % 32 == 0 && ne12 > 1) {
+                cl_int status;
+
+                if ((strstr(src0->name, "as") != NULL) || backend_ctx->toggle_reorder) {
+                    moe_router_reoerder(backend, src2, ne20);
+                    backend_ctx->toggle_reorder = false;
+                }
+
+                cl_buffer_region region;
+                region.origin = 0;
+                region.size = sizeof(int) * max_post_router_tile * n_tile_size;
+                cl_mem buf_src2 = clCreateSubBuffer(backend_ctx->prealloc_post_router.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                CL_CHECK(status);
+
+                region.origin = 0;
+                region.size = sizeof(short) * max_post_router_tile;
+                cl_mem buf_src2_emap = clCreateSubBuffer(backend_ctx->prealloc_emap.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                CL_CHECK(status);
+
+                // reorder activations: tokens grouped by expert into tiles of 32
+                region.origin = offset1;
+                region.size = ne10 * ne11 * ne12 * sizeof(float);
+                cl_mem sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                CL_CHECK(status);
+
+                region.origin = 0;
+                region.size = ne00 * max_post_router_tile * n_tile_size * sizeof(float);
+                backend_ctx->prealloc_act_trans.allocate(backend_ctx->context, region.size);
+                cl_mem buf_src1_reordered = clCreateSubBuffer(backend_ctx->prealloc_act_trans.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                CL_CHECK(status);
+                cl_image_format image_format_buf_src1 = {CL_RGBA, CL_FLOAT};
+                cl_image_desc image_desc_buf_src1 = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size / 4), 0,0,0,0,0,0,0, {buf_src1_reordered}};
+                cl_mem image_src1_reordered = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &image_format_buf_src1, &image_desc_buf_src1, NULL, &status);
+                CL_CHECK(status);
+
+                unsigned short map_ratio = ne20 / ne11;
+                GGML_ASSERT(((map_ratio == 1) || (map_ratio == ne20)) && "Map ratio not supported\n");
+                CL_CHECK(clSetKernelArg(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
+                CL_CHECK(clSetKernelArg(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 1, sizeof(cl_mem),         &buf_src2));
+                CL_CHECK(clSetKernelArg(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 2, sizeof(cl_mem),         &buf_src1_reordered));
+                CL_CHECK(clSetKernelArg(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 3, sizeof(cl_mem),         &(backend_ctx->prealloc_total_tiles.buffer)));
+                CL_CHECK(clSetKernelArg(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 4, sizeof(unsigned int),   &ne00));
+                CL_CHECK(clSetKernelArg(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 5, sizeof(unsigned short), &map_ratio));
+                CL_CHECK(clSetKernelArg(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 6, sizeof(unsigned int),   &n_tile_size));
+                size_t reorder_b_local_size[3]  = {256, 1, 1};
+                size_t reorder_b_global_size[3] = {static_cast<size_t>(((ne00 / 4) + 255) / 256 * 256), static_cast<size_t>(max_post_router_tile * n_tile_size), 1};
+                backend_ctx->enqueue_ndrange_kernel(backend_ctx->mul_mat_id.kernel_moe_reorder_b, 3, reorder_b_global_size, reorder_b_local_size, dst);
+
+                region.origin = offsetd;
+                region.size = ne0 * ne1 * ne2 * sizeof(float);
+                cl_mem sub_buf_dst = clCreateSubBuffer(extrad->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
+                CL_CHECK(status);
+                cl_image_format image_format_buf_dst = {CL_R, CL_FLOAT};
+                cl_image_desc image_desc_buf_dst = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>(ne0 * ne1 * ne2), 0,0,0,0,0,0,0, {sub_buf_dst}};
+                cl_mem buf_dst_image = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &image_format_buf_dst, &image_desc_buf_dst, NULL, &status);
+                CL_CHECK(status);
+
+                kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_f16_f32_ns;
+                int arg_idx = 0;
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),   &extra0->data_device));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_ulong), &offset0));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),   &image_src1_reordered));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),   &buf_src2));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),   &buf_src2_emap));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),   &buf_dst_image));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(cl_mem),   &(backend_ctx->prealloc_total_tiles.buffer)));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(int),      &ne00));
+                CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(int),      &ne01));
+
+                size_t local_size[3]  = {64, 1, 1};
+                size_t global_size[3] = {64, static_cast<size_t>((ne01 + 63) / 64), static_cast<size_t>(max_post_router_tile)};
+                backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, dst);
+
+                clReleaseMemObject(sub_buf_src1_pre);
+                clReleaseMemObject(buf_src1_reordered);
+                clReleaseMemObject(image_src1_reordered);
+                clReleaseMemObject(buf_src2);
+                clReleaseMemObject(buf_src2_emap);
+                clReleaseMemObject(sub_buf_dst);
+                clReleaseMemObject(buf_dst_image);
+                return;
+            }
+#endif // GGML_OPENCL_USE_ADRENO_KERNELS
+            kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_f16_f32;
+
+            if (backend_ctx->gpu_family == INTEL) {
+                sgs  = 16;
+                nsg  = 2;
+                ndst = 4;
+            } else if (backend_ctx->gpu_family == ADRENO) {
+                sgs  = 64;
+                nsg  = 2;
+                ndst = 4;
+            } else {
+                GGML_ASSERT(false && "TODO: Unknown GPU");
+            }
+
+            CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+            CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
+            CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
+            CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb01));
+            CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb02));
+            CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne11));
+            CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne12));
+            CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb11));
+            CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb12));
+            CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne20));
+            CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne21));
+            CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+            CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
+            CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
+            break;
+        }
         case GGML_TYPE_Q4_K: {
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
             if (use_adreno_moe_kernels(backend_ctx, src0)) {
@@ -2252,7 +2828,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q4_k_f32_ns;
 
                     // Weight-as-texture MoE decode GEMV
@@ -2321,7 +2897,9 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
 
                 } else { // for gemm
                     kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns;
-                    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                    // the prebuilt kernel mishandles a partial last row tile (ne01 % 64 != 0)
+                    const bool q4k_ila_bin = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin != nullptr && (ne01 % 64) == 0;
+                    if (q4k_ila_bin) {
                         kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin;
                     }
 
@@ -2340,12 +2918,34 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     static const char * q4k_moe_dp4a_env = getenv("GGML_OPENCL_Q4K_MOE_DP4A");
                     bool  use_moe_dp4a = (q4k_moe_dp4a_env != nullptr)
                                          ? (atoi(q4k_moe_dp4a_env) != 0)
-                                         : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                                         : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_coopmat));
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
-                    // bin kernel takes precedence, dp4a bin kernel has higher priority than normal bin kernel
-                    if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin == nullptr) {
-                        use_moe_dp4a = use_moe_dp4a && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin == nullptr;
+                    // The two-rows-per-lane dp4a build runs where it applies (128 | ne01), else the prebuilt
+                    // q4_K dp4a GEMM, else the bin kernel. The prebuilt dp4a GEMM loses to the two-rows-per-lane
+                    // build on the X2-90; GGML_OPENCL_MOE_Q4K_DP4A_BIN=1 takes it for every shape.
+                    static const bool q4k_dp4a_bin_env = []{
+                        const char * e = getenv("GGML_OPENCL_MOE_Q4K_DP4A_BIN");
+                        return e != nullptr && atoi(e) != 0;
+                    }();
+                    const bool q4k_rb2_fits    = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_rb2 != nullptr && (ne01 % 128) == 0;
+                    const bool q4k_dp4a_bin_ok = (q4k_dp4a_bin_env || !q4k_rb2_fits) && backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin != nullptr;
+                    const bool q4k_rb2_ok      = !q4k_dp4a_bin_ok && q4k_rb2_fits;
+                    if (q4k_moe_dp4a_env == nullptr && !q4k_dp4a_bin_ok) {
+                        use_moe_dp4a = use_moe_dp4a && (!q4k_ila_bin || q4k_rb2_ok);
+                    }
+
+                    static const char * q4k_dispatch_log_env = getenv("GGML_OPENCL_MOE_DISPATCH_LOG");
+                    if (q4k_dispatch_log_env && atoi(q4k_dispatch_log_env) != 0) {
+                        static long long last_logged = -1;
+                        const long long key = (long long)ne01 * 1000000 + (long long)(ne20 * ne21);
+                        if (key != last_logged) {
+                            last_logged = key;
+                            GGML_LOG_INFO("ggml_opencl: mul_mat_id q4_K gemm ne01=%d routings=%d -> %s\n",
+                                          (int)ne01, (int)(ne20 * ne21),
+                                          use_moe_dp4a ? (q4k_dp4a_bin_ok ? "dp4a-bin" : q4k_rb2_ok ? "dp4a-rb2" : "dp4a")
+                                                       : (q4k_ila_bin ? "ila-bin" : "source-ns"));
+                        }
                     }
 
                     cl_buffer_region region;
@@ -2418,7 +3018,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         CL_CHECK(status);
                         cl_image_format image_format_buf_src1 = {CL_RGBA, CL_FLOAT};
                         cl_image_desc image_desc_buf_src1 = {CL_MEM_OBJECT_IMAGE1D_BUFFER, static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size / 4), 0,0,0,0,0,0,0, {buf_src1_reordered}};
-                        if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_f32_ns_bin) {
+                        if (q4k_ila_bin) {
                             // bin kernel uses slightly different image format
                             image_format_buf_src1 = {CL_R, CL_FLOAT};
                             image_desc_buf_src1.image_width = static_cast<size_t>(ne00 * max_post_router_tile * n_tile_size);
@@ -2483,9 +3083,12 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         backend_ctx->enqueue_ndrange_kernel(rq, 2, rq_global, rq_local, dst);
 
                         // dp4a GEMM
+                        const bool rb2 = q4k_rb2_ok;
                         cl_kernel dk = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a;
-                        if (backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin) {
+                        if (q4k_dp4a_bin_ok) {
                             dk = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_bin;
+                        } else if (rb2) {
+                            dk = backend_ctx->mul_mat_id.kernel_gemm_moe_q4_k_q8_1_dp4a_rb2;
                         }
 
                         int aidx = 0;
@@ -2504,7 +3107,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                         CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(int),    &ne01));
                         CL_CHECK(clSetKernelArg(dk, aidx++, sizeof(int),    &backend_ctx->adreno_use_moe_ragged_dp4));
 
-                        size_t dp_global[3] = { 64, (size_t)((ne01 + 63) / 64), (size_t)max_post_router_tile };
+                        size_t dp_global[3] = { 64, (size_t)(rb2 ? ne01 / 128 : (ne01 + 63) / 64), (size_t)max_post_router_tile };
                         size_t dp_local[3]  = { 64, 1, 1 };
                         backend_ctx->enqueue_ndrange_kernel(dk, 3, dp_global, dp_local, dst);
 
@@ -2561,7 +3164,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q5_k_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -2648,11 +3251,29 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     sub_buf_src1_pre = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
 
+                    // binary dp4a ila GEMM (X2), used when the kernel lib has it and dp4a is not disabled by the env var
+                    {
+                        static const char * q5_k_moe_dp4a_bin_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
+                        if (backend_ctx->has_integer_dot && (!q5_k_moe_dp4a_bin_env || atoi(q5_k_moe_dp4a_bin_env) != 0) &&
+                                backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_q8_1_dp4a_bin != nullptr) {
+                            unsigned short dp4a_map_ratio = ne20 / ne11;
+                            GGML_ASSERT(((dp4a_map_ratio == 1) || (dp4a_map_ratio == ne20)) && "Map ratio not supported\n");
+                            ggml_cl_moe_gemm_malu_bin(backend_ctx, backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_q8_1_dp4a_bin,
+                                    { extra0_q5_K->q_img, extra0_q5_K->qh, extra0_q5_K->s, extra0_q5_K->d, extra0_q5_K->dm }, true,
+                                    sub_buf_src1_pre, buf_src2, buf_src2_emap, extrad->data_device, offsetd, (size_t)ne0 * ne1 * ne2, dst,
+                                    ne00, ne01, dp4a_map_ratio, max_post_router_tile, n_tile_size);
+                            clReleaseMemObject(sub_buf_src1_pre);
+                            clReleaseMemObject(buf_src2);
+                            clReleaseMemObject(buf_src2_emap);
+                            return;
+                        }
+                    }
+
                     // Generic dp4a MoE GEMM
                     {
                         static const char * q5kmdp4a_env = getenv("GGML_OPENCL_Q5K_MOE_DP4A");
                         const bool q5kmdp4a_on = q5kmdp4a_env ? (atoi(q5kmdp4a_env) != 0)
-                                                              : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E);
+                                                              : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q5_k_f32_ns_coopmat));
                         bool use_moe_dp4a = q5kmdp4a_on
                             && backend_ctx->mul_mat_id.kernel_gemm_moe_q8_1_dp4a_q5k != nullptr
                             && extra0_q5_K->scale != nullptr;
@@ -2857,7 +3478,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02)) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_q6_k_f32_ns;
 
                     cl_mem src1_sub_buffer, buf_src1_image, buf_src2;
@@ -2933,8 +3554,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     static const char * q6k_moe_dp4a_env = getenv("GGML_OPENCL_Q6K_MOE_DP4A");
                                  bool   use_moe_dp4a = (q6k_moe_dp4a_env != nullptr)
                                                          ? (atoi(q6k_moe_dp4a_env) != 0)
-                                                         : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E
-                                                            || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                                                         : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_q6_k_f32_ns_coopmat));
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence, dp4a bin kernel has higher priority than normal bin kernel
@@ -3154,7 +3774,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                 size_t local_size[3] = {64, 2, 1};
                 size_t global_size[3] = {64, 2, 1};
 
-                if (ne12 == 1) { // for gemv
+                if (ids_aligned && use_adreno_moe_gemv_small_batch(backend_ctx, ne12, ne20, ne02, 16)) { // for gemv
                     kernel = backend_ctx->mul_mat_id.kernel_gemv_moe_mxfp4_f32_ns;
 
                     // Weight-as-texture MoE decode GEMV (see q4_K _wimg)
@@ -3171,13 +3791,13 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     // create a sub_buffer for src2
                     cl_buffer_region region;
                     region.origin = offset2;
-                    region.size = ne20 * ne21 * sizeof(int);
+                    region.size = (size_t)nb21 * (ne21 - 1) + ne20 * sizeof(int);
                     buf_src2 = clCreateSubBuffer(extra2->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &region, &status);
                     CL_CHECK(status);
 
                     // set thread grid
                     global_size[0] = static_cast<size_t>(((ne01 + 63) / 64) * 64);
-                    global_size[1] = 4;
+                    global_size[1] = static_cast<size_t>(4 * ne12); // 4 subgroups per token
                     global_size[2] = static_cast<size_t>(ne20);
                     local_size[1] = 4;
 
@@ -3204,6 +3824,9 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(int),       &ne00));
                     CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(int),       &ne01));
                     CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(int),       &ne11));
+                    const int ids_stride = (int)(nb21 / sizeof(int));
+                    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(int),       &ne20));
+                    CL_CHECK(clSetKernelArg(kernel, arg_idx++, sizeof(int),       &ids_stride));
 
                     // launch kernel
                     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_size, local_size, dst);
@@ -3234,7 +3857,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     static const char * mxfp4_moe_dp4a_env = getenv("GGML_OPENCL_MXFP4_MOE_DP4A");
                     bool use_moe_dp4a = mxfp4_moe_dp4a_env
                         ? (atoi(mxfp4_moe_dp4a_env) != 0)
-                        : (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
+                        : (backend_ctx->adreno_dp4a_moe(backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat));
                     // dot prod has to be available
                     use_moe_dp4a = backend_ctx->has_integer_dot && use_moe_dp4a;
                     // bin kernel takes precedence, dp4a bin kernel has higher priority than normal bin kernel
@@ -3255,8 +3878,15 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                     const bool use_moe_coopmat = !use_moe_dp4a &&
                                                  (mxfp4_moe_coopmat_env ? (atoi(mxfp4_moe_coopmat_env) != 0) : true) &&
                                                  backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat != nullptr;
+                    // register-A / packed-B variant, GGML_OPENCL_MXFP4_MOE_COOPMAT_RP=0 keeps the original
+                    static const char * mxfp4_moe_coopmat_rp_env = getenv("GGML_OPENCL_MXFP4_MOE_COOPMAT_RP");
+                    const bool use_moe_coopmat_rp = use_moe_coopmat &&
+                                                    (mxfp4_moe_coopmat_rp_env ? (atoi(mxfp4_moe_coopmat_rp_env) != 0) : true) &&
+                                                    backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp != nullptr &&
+                                                    backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed != nullptr;
                     if (use_moe_coopmat) {
-                        kernel = backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat;
+                        kernel = use_moe_coopmat_rp ? backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat_rp
+                                                    : backend_ctx->mul_mat_id.kernel_gemm_moe_mxfp4_f32_ns_coopmat;
                     }
 
                     cl_buffer_region region;
@@ -3312,7 +3942,7 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
                             &status);
                         CL_CHECK(status);
 
-                        cl_kernel rk = backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
+                        cl_kernel rk = use_moe_coopmat_rp ? backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16_packed : backend_ctx->mul_mat_id.kernel_moe_reorder_b_f16;
                         CL_CHECK(clSetKernelArg(rk, 0, sizeof(cl_mem),         &sub_buf_src1_pre));
                         CL_CHECK(clSetKernelArg(rk, 1, sizeof(cl_mem),         &buf_src2));
                         CL_CHECK(clSetKernelArg(rk, 2, sizeof(cl_mem),         &buf_src1_reordered));
@@ -3585,6 +4215,160 @@ void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const 
             CL_CHECK(clSetKernelArg(kernel, 23, sizeof(int),      &r3));
             CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float)*sgs,nullptr));
 #endif // GGML_OPENCL_SOA_Q
+            break;
+        }
+        case GGML_TYPE_IQ4_XS: {
+            // AoS expert blocks (ggml_cl_iq_moe_aos), one
+            // GEMV per (token, expert slot). Keeps unsloth's IQ4_XS expert layers on the GPU.
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+            if (ggml_cl_moe_gemm_iq_aos(backend, src0, src1, src2, dst,
+                                        backend_ctx->mul_mat_id.kernel_gemm_moe_iq4_xs_f32_aos, nullptr)) {
+                return;
+            }
+#endif
+            kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq4_xs_f32;
+            GGML_ASSERT(kernel != nullptr);
+
+            if (backend_ctx->gpu_family == INTEL) {
+                sgs  = 16;
+                nsg  = 2;
+                ndst = 4;
+            } else if (backend_ctx->gpu_family == ADRENO) {
+                sgs  = 64;
+                nsg  = 2;
+                ndst = 8;
+            } else {
+                GGML_ASSERT(false && "TODO: Unknown GPU");
+            }
+            {
+                // short rows: the kernel puts its spare super-block lanes on more row groups
+                const int bstride = sgs / 8;
+                const int nbs     = std::min((int)(ne00 / 256), bstride);  // QK_K
+                ndst *= bstride / nbs;
+            }
+
+            CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+            CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
+            CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
+            CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb01));
+            CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb02));
+            CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne11));
+            CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne12));
+            CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb11));
+            CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb12));
+            CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne20));
+            CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne21));
+            CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+            CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
+            CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
+            break;
+        }
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_M: {
+            // AoS expert blocks, one GEMV per (token, expert slot); the kernels are the
+            // dense AoS GEMVs with MUL_MAT_ID addressing (unsloth UD-IQ1/IQ2/IQ3 quants).
+            cl_mem grid_img = nullptr;  // for the GEMM, only the types whose GEMM takes one
+            cl_mem mv_grid  = nullptr;  // for the GEMV
+            cl_kernel gemm  = nullptr;
+            switch (src0->type) {
+                case GGML_TYPE_IQ2_XXS:
+                    kernel   = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xxs_f32;
+                    gemm     = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xxs_f32_aos;
+                    grid_img = backend_ctx->iq2_xxs_grid_image;
+                    break;
+                case GGML_TYPE_IQ2_XS:
+                    kernel   = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_xs_f32;
+                    gemm     = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_xs_f32_aos;
+                    grid_img = backend_ctx->iq2_xs_grid_image;
+                    break;
+                case GGML_TYPE_IQ2_S:
+                    kernel  = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq2_s_f32;
+                    gemm    = backend_ctx->mul_mat_id.kernel_gemm_moe_iq2_s_f32_aos;
+                    mv_grid = backend_ctx->iq2_s_grid_image;
+                    break;
+                case GGML_TYPE_IQ3_XXS:
+                    kernel  = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_xxs_f32;
+                    gemm    = backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_xxs_f32_aos;
+                    mv_grid = backend_ctx->iq3_xxs_grid_image;
+                    break;
+                case GGML_TYPE_IQ3_S:
+                    kernel  = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq3_s_f32;
+                    gemm    = backend_ctx->mul_mat_id.kernel_gemm_moe_iq3_s_f32_aos;
+                    mv_grid = backend_ctx->iq3_s_grid_image;
+                    break;
+                default:
+                    kernel = backend_ctx->mul_mat_id.kernel_mul_mv_id_iq1_m_f32;
+                    gemm   = backend_ctx->mul_mat_id.kernel_gemm_moe_iq1_m_f32_aos;
+                    break;
+            }
+            GGML_ASSERT(kernel != nullptr);
+#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+            if (ggml_cl_moe_gemm_iq_aos(backend, src0, src1, src2, dst, gemm, grid_img)) {
+                return;
+            }
+#endif
+            GGML_UNUSED(gemm);
+
+            if (backend_ctx->gpu_family == INTEL) {
+                sgs  = 16;
+                nsg  = 1;
+                ndst = 4;
+            } else if (backend_ctx->gpu_family == ADRENO) {
+                sgs  = 64;
+                nsg  = 1;
+                ndst = 4;
+            } else {
+                GGML_ASSERT(false && "TODO: Unknown GPU");
+            }
+            if (src0->type != GGML_TYPE_IQ1_M) {
+                // MVID_NDST (8) rows per row group; on short rows the kernel puts its spare
+                // super-block lanes on more row groups, same arithmetic as the kernel
+                const int bstride = sgs / 8;
+                const int nbs     = std::min((int)(ne00 / 256), bstride);  // QK_K
+                ndst = 8 * (bstride / nbs);
+            }
+
+            CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+            CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
+            CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
+            CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extrad->data_device));
+            CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offsetd));
+            CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne00));
+            CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne01));
+            CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb01));
+            CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb02));
+            CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &ne11));
+            CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne12));
+            CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb11));
+            CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb12));
+            CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne20));
+            CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne21));
+            CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb21));
+            CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne0));
+            CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne1));
+            if (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
+                src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ3_XXS ||
+                src0->type == GGML_TYPE_IQ3_S) {
+                if (mv_grid == nullptr) {
+                    mv_grid = grid_img;
+                }
+                GGML_ASSERT(mv_grid != nullptr);
+                CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_mem), &mv_grid));
+            }
             break;
         }
         default:

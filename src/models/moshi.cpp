@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 
 // backbone of the Moshi family (e.g. Hibiki): one position per audio frame, the input rows (text + audio codes)
 // are built by mtmd, the head predicts the next text token. Every layer attends to the same sliding window, see create_memory().
@@ -45,6 +46,27 @@ void llama_model_moshi::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
     }
+}
+
+llama_memory_i * llama_model_moshi::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // every layer attends to the same sliding window: one cache that masks it, the cells past the window are reused
+    return new llama_kv_cache(
+            *this,
+            params.no_alloc,
+            hparams,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            LLAMA_SWA_TYPE_STANDARD,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_moshi::build_arch_graph(const llm_graph_params & params) const {

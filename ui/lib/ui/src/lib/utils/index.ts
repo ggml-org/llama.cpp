@@ -5,4 +5,4 @@ export {
   loadHighlightLanguages,
   resolveHighlightLanguage,
   trimCodePadding,
-} from "./code";
+} from "./code.js";

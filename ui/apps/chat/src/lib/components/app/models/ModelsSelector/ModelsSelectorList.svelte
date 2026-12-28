@@ -13,8 +13,7 @@
 	} from '#lib/constants/index.ts';
 	import { ModelDownloadConfirmAction } from '#lib/enums/index.ts';
 	import { modelsStore, settingsStore, voiceStore } from '#lib/stores/index.ts';
-	import type { ModelRowDress } from '#lib/types/models.js';
-	import type { ModelOption } from '#lib/types/models.js';
+	import type { ModelDownloadEntry, ModelOption, ModelRowDress } from '#lib/types/models.js';
 	import {
 		type GroupedModelOptions,
 		groupModelFamilies,
@@ -33,7 +32,6 @@
 		groups: GroupedModelOptions;
 		currentModel: string | null;
 		activeId: string | null;
-		sectionHeaderClass?: string;
 		onSelect: (modelId: string) => void;
 		/**
 		 * One file of a model: hung under the line naming it, or standing on its own when it is that
@@ -56,7 +54,6 @@
 		loaded = [],
 		onSelect,
 		renderOption,
-		sectionHeaderClass = 'm-0 px-2 py-2 text-body-sm font-semibold text-muted-foreground/70 select-none',
 		showOrgName = false
 	}: Props = $props();
 	let render = $derived(renderOption ?? defaultOption);
@@ -193,16 +190,15 @@
 
 		return () => document.removeEventListener('scroll', onScroll, { capture: true });
 	});
-	// section headers stick below the dropdown's search block: `--dropdown-sticky-height`
-	// comes from DropdownMenuSearchable and falls back to 0 in the mobile sheet
-	let headerClass = $derived(`${sectionHeaderClass} sticky z-10 bg-popover`);
-	const headerStyle = 'top: var(--dropdown-sticky-height, 0px)';
 
-	/** In-flight / paused downloads, tracked by the status feed. */
 	// only a running download belongs in the selector; a paused one waits in the
 	// manager table, where its partial files are resumed or dropped
 	let downloadEntries = $derived(
 		modelsStore.status.getDownloadEntries().filter((entry) => !entry.isPaused)
+	);
+
+	const selectedDownload = $derived(
+		downloadEntries.find((entry) => entry.repoWithTag === (currentModel ?? activeId))
 	);
 
 	// cancel is confirmed once for the whole list, so one dialog serves every row
@@ -456,9 +452,20 @@
 	/>
 {/snippet}
 
+{#snippet downloadRow(entry: ModelDownloadEntry)}
+	<ModelsSelectorDownloadItem
+		{entry}
+		onRequestCancel={requestCancel}
+		{showOrgName}
+		sidecars={modelsStore.status.getDraftSidecars(repoOf(entry.repoWithTag))}
+	/>
+{/snippet}
+
 <!-- one list without headings, in the order of what matters now: the conversation's model, the
      models that are up, the favorites, then the rest. Each part leaves out what one above shows -->
-{#if selectedGroup}
+{#if selectedDownload}
+	{@render downloadRow(selectedDownload)}
+{:else if selectedGroup}
 	{@render modelGroup(
 		selectedGroup,
 		dressOf(selectedGroup.base),
@@ -475,18 +482,11 @@
 	{@render modelGroup(group, dressOf(group.base))}
 {/each}
 
-{#if downloadEntries.length > 0}
-	<p class={headerClass} style={headerStyle}>Downloading</p>
-
-	{#each downloadEntries as entry (entry.repoWithTag)}
-		<ModelsSelectorDownloadItem
-			{entry}
-			onRequestCancel={requestCancel}
-			{showOrgName}
-			sidecars={modelsStore.status.getDraftSidecars(repoOf(entry.repoWithTag))}
-		/>
-	{/each}
-{/if}
+{#each downloadEntries as entry (entry.repoWithTag)}
+	{#if entry !== selectedDownload}
+		{@render downloadRow(entry)}
+	{/if}
+{/each}
 
 {#snippet localRows()}
 	{@render listRows(

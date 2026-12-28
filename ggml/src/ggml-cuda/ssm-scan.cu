@@ -1,9 +1,9 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
-#if !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
+#if !defined(GGML_USE_HIP) && (defined(GGML_USE_HGGC) || defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
 #define USE_CUB
-#endif // !defined(GGML_USE_HIP) && (defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
+#endif // !defined(GGML_USE_HIP) && (defined(GGML_USE_HGGC) || defined(GGML_USE_MUSA) || CUDART_VERSION >= 11070)
 
 #ifdef USE_CUB
 #include <cub/cub.cuh>
