@@ -3940,7 +3940,7 @@ class tinyBLAS_PPC {
 
     static inline void load_8(const ggml_fp16_t * p, vector float & lo, vector float & hi) {
         const vector unsigned short v = vec_xl(0, (const unsigned short *) p);
-        lo = vec_extract_fp32_from_shorth(v); 
+        lo = vec_extract_fp32_from_shorth(v);
         hi = vec_extract_fp32_from_shortl(v);
     }
 
@@ -4042,7 +4042,6 @@ class tinyBLAS_PPC {
         }
     }
 
-    
     void KERNEL_4x4(int64_t ii, int64_t jj) {
         vec_t vec_A[4], vec_B[4], vec_C[4];
         acc_t acc_0;
