@@ -30,6 +30,8 @@
 #include <acl/acl.h>
 #include <unistd.h>
 
+#include <any>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -42,6 +44,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <typeindex>
 #include <vector>
 
 #define MATRIX_ROW_PADDING    512
@@ -212,6 +215,42 @@ struct ggml_cann_pool_alloc {
     // Deleted move assignment operator
     ggml_cann_pool_alloc & operator=(ggml_cann_pool_alloc &&) = delete;
 };
+
+#ifdef GGML_CANN_CUSTOM_KERNELS
+// The operator selects the fields that affect its plan. Tensor addresses stay in the launch arguments.
+using ggml_cann_tiling_key = std::array<uint64_t, 6>;
+
+class ggml_cann_tiling_cache {
+    using key = std::pair<std::type_index, ggml_cann_tiling_key>;
+    struct entry {
+        std::any plan;
+        std::list<key>::iterator position;
+    };
+
+    static constexpr size_t capacity = 128;
+    std::map<key, entry> entries;
+    std::list<key> lru;
+
+public:
+    template <typename Op, typename Builder>
+    const typename Op::tiling & get(const ggml_cann_tiling_key & fields, Builder build) {
+        const key k{typeid(Op), fields};
+        auto it = entries.find(k);
+        if (it == entries.end()) {
+            auto plan = build();
+            if (entries.size() == capacity) {
+                entries.erase(lru.back());
+                lru.pop_back();
+            }
+            lru.push_front(k);
+            it = entries.emplace(k, entry{std::move(plan), lru.begin()}).first;
+        } else {
+            lru.splice(lru.begin(), lru, it->second.position);
+        }
+        return std::any_cast<const typename Op::tiling &>(it->second.plan);
+    }
+};
+#endif
 
 #ifdef USE_ACL_GRAPH
 struct ggml_graph_node_properties {
@@ -560,6 +599,9 @@ struct ggml_backend_cann_context {
     std::string name;                 /**< Name of the device. */
     std::string description;          /**< Description of the device. */
     aclrtEvent  copy_event = nullptr; /**< Event for managing copy operations. */
+#ifdef GGML_CANN_CUSTOM_KERNELS
+    ggml_cann_tiling_cache tiling_cache;
+#endif
 #ifdef USE_ACL_GRAPH
     /// Cached CANN ACL graph used for executing the current ggml computation graph.
     ggml_cann_graph_lru_cache graph_lru_cache;
@@ -647,5 +689,15 @@ struct ggml_backend_cann_context {
         return *mem_pool;
     }
 };
+
+#ifdef GGML_CANN_CUSTOM_KERNELS
+template <typename Op>
+auto ggml_cann_launch(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    const auto & plan = ctx.tiling_cache.get<Op>(Op::key(dst), [&] { return Op::make_tiling(ctx, dst); });
+    ggml_cann_pool_alloc scratch;
+    void * workspace = plan.workspace_size ? scratch.alloc(ctx.pool(), plan.workspace_size) : nullptr;
+    return Op::launch(ctx, dst, plan, workspace);
+}
+#endif
 
 #endif  // CANN_COMMON_H
