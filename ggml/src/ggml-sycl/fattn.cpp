@@ -271,7 +271,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     }
 
 #ifndef GGML_SYCL_FA_ALL_QUANTS
-    if (K->type != V->type) {
+    const bool kv_mixed_q8_q4 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0;
+    if (K->type != V->type && !kv_mixed_q8_q4) {
         return BEST_FATTN_KERNEL_NONE;
     }
 #endif // GGML_SYCL_FA_ALL_QUANTS
@@ -295,7 +296,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // kv_rows: the vector kernel has a kv_rows variant only for one query per sequence without softcap (as CUDA),
     // the other cases take TILE.
     const bool has_bf16 = (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16);
-    const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && n_kv % FATTN_KQ_STRIDE == 0
+#ifndef GGML_SYCL_FA_ALL_QUANTS
+    const bool vec_kv_ok = K->type == V->type;
+#else
+    const bool vec_kv_ok = true;
+#endif // GGML_SYCL_FA_ALL_QUANTS
+    const bool can_use_vector_kernel = vec_kv_ok && Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && n_kv % FATTN_KQ_STRIDE == 0
         && !has_bf16 && (!kv_rows || (Q->ne[1] == 1 && logit_softcap == 0.0f));
 
     // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
