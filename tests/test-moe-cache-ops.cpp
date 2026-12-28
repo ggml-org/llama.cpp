@@ -1075,7 +1075,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, size_t
 }
 
 // large batches read and fill a host tier that is smaller than the experts of one layer
-// the reference has no MoE cache and runs on the same device, so that both select the same experts
+// the reference has the same MoE cache without a host tier, so both compute the same experts on the same device
 static test_result test_host_large(ggml_backend_dev_t dev, std::string & err) {
     gguf_context_ptr meta = borrow_model_meta();
     ggml_backend_dev_t devs[] = { dev, nullptr };
@@ -1096,8 +1096,8 @@ static test_result test_host_large(ggml_backend_dev_t dev, std::string & err) {
     cp.n_threads_batch = 4;
     cp.n_ctx           = 256;
     cp.n_ubatch        = 128;
+    cp.moe_cache_size  = 6*1024*1024;
     llama_context_ptr ctx_ref(llama_init_from_model(model.get(), cp));
-    cp.moe_cache_size      = 6*1024*1024;
     cp.moe_cache_host_size = 8*1024*1024;
     llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
     if (!ctx_ref || !ctx) {
