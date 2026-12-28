@@ -48,6 +48,7 @@ def pad(x, n):
 # routing trace (LLAMA_MOE_CACHE_TRACE)
 
 class Group:
+    device: int
     n_expert: int
     layers: list
     split: float
@@ -76,7 +77,7 @@ def read_trace(path):
     groups = []
     for _ in range(n_group):
         g = Group()
-        _, g.n_expert, n_layers = take("3I")
+        g.device, g.n_expert, n_layers = take("3I")
         g.layers = list(take(f"{n_layers}I"))
         g.split, g.split_sum = take("2d")
         g.host_bytes, g.dev_host_bytes, g.alignment = take("3Q")
@@ -107,9 +108,7 @@ def trace_tokens(trace):
 
 # cache simulation, mirrors src/llama-moe-cache.cpp
 
-def n_slots_of(g, size_mib, n_zero, n_expert_used):
-    budget = int(float(size_mib * 1024 * 1024) * g.split / g.split_sum * float(g.host_bytes) / float(g.dev_host_bytes))
-
+def n_slots_of(g, budget, n_zero, n_expert_used):
     def alloc(n):
         return sum(pad(nb2 * (n + n_zero + 1), g.alignment) for nb2 in g.nb2)
 
@@ -123,6 +122,32 @@ def n_slots_of(g, size_mib, n_zero, n_expert_used):
         else:
             hi = mid - 1
     return lo if lo >= n_expert_used else 0
+
+
+def slots_of_groups(groups, size_mib, n_zero, n_expert_used):
+    """the budget of the groups that cannot hold one token goes to the other groups of the device"""
+    size = size_mib * 1024 * 1024
+
+    def need(g):
+        return sum(pad(nb2 * (n_expert_used + n_zero + 1), g.alignment) for nb2 in g.nb2)
+
+    dropped = [len(g.layers) * g.n_expert < n_expert_used or need(g) > int(float(size) * g.split / g.split_sum) for g in groups]
+    while True:
+        live = {}
+        for g, d in zip(groups, dropped):
+            if not d:
+                live[g.device] = live.get(g.device, 0) + g.host_bytes
+        budgets = [0 if d else int(float(size) * g.split / g.split_sum * float(g.host_bytes) / float(live[g.device]))
+                   for g, d in zip(groups, dropped)]
+        worst, worst_ratio = -1, 0.0
+        for i, g in enumerate(groups):
+            if not dropped[i] and need(g) > budgets[i]:
+                ratio = need(g) / max(budgets[i], 1)
+                if ratio > worst_ratio:
+                    worst, worst_ratio = i, ratio
+        if worst < 0:
+            return [n_slots_of(g, b, n_zero, n_expert_used) for g, b in zip(groups, budgets)]
+        dropped[worst] = True
 
 
 def full_mib(trace, share):
@@ -289,8 +314,7 @@ def replay(trace, size_mib, share, skip_tokens):
     share_q = int(math.floor(f32(share * 65536.0) + 0.5))  # std::lround(cpu_share*65536.0f)
     n_zero = min(n_expert_used, 64) if share > 0.0 else 0
     caches, group_of = [], {}
-    for ig, g in enumerate(groups):
-        n = n_slots_of(g, size_mib, n_zero, n_expert_used)
+    for ig, (g, n) in enumerate(zip(groups, slots_of_groups(groups, size_mib, n_zero, n_expert_used))):
         caches.append(ClassLRU(g.layers, g.n_expert, n) if n > 0 else None)
         group_of.update((il, ig) for il in g.layers)
 
