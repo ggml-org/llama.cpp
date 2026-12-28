@@ -35,3 +35,24 @@ static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_conf
 
     return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
 }
+
+// Pipelined MoE kernel, only for J with a regular config (it uses its load_tiles and vec_dot).
+static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config_blackwell_nstages(ggml_type type, int J, bool fallback, int nstages) {
+    CASE_NSTAGES(GGML_TYPE_Q4_K,   256, 1, 128,  8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_Q4_K,   256, 1, 128, 16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_Q4_K,   256, 1, 128, 24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_Q4_K,   256, 1, 128, 32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_Q4_K,   256, 1, 128, 40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+
+    CASE_NSTAGES(GGML_TYPE_Q5_K,   256, 1, 128,  8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_Q5_K,   256, 1, 128, 16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_Q5_K,   256, 1, 128, 24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1, MMQ_ITER_K, 2);
+
+    CASE_NSTAGES(GGML_TYPE_IQ4_XS, 256, 1, 128,  8, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_IQ4_XS, 256, 1, 128, 16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_IQ4_XS, 256, 1, 128, 24, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_IQ4_XS, 256, 1, 128, 32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, 2);
+    CASE_NSTAGES(GGML_TYPE_IQ4_XS, 256, 1, 128, 40, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, MMQ_ITER_K, 2);
+
+    return ggml_cuda_mmq_config(GGML_TYPE_COUNT, 256, 1, 128, 64, GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0, 256, false, true);
+}
