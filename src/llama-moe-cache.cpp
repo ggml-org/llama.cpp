@@ -698,13 +698,21 @@ struct moe_cache_reader {
             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
             return;
         }
+        size_t n_staged = 0;
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
             size_t pad = 0;
 #if defined(__APPLE__)
-            // unified memory: no pinned host buffer type, the device reads a CPU buffer directly
+            // unified memory: pread directly into shared Metal cache slots without a staging ring
+            // (ggml has no shared-buffer cap bit; private Metal buffers expose a synthetic virtual base, so exclude *_Private)
             if (buft == nullptr) {
+                ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(dev);
+                const char * name = dev_buft ? ggml_backend_buft_name(dev_buft) : nullptr;
+                if (name != nullptr && strncmp(name, "MTL", 3) == 0 && strstr(name, "_Private") == nullptr) {
+                    stages[backend]; // empty slots => read directly into destination device slots
+                    continue;
+                }
                 buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
                 pad  = align_max;
             }
@@ -723,11 +731,19 @@ struct moe_cache_reader {
             for (int32_t i = 0; i < n_slots; ++i) {
                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
             }
+            n_staged++;
         }
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        const size_t n_direct_dev = stages.size() - n_staged;
+        if (n_direct_dev > 0 && n_staged == 0) {
+            LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, direct to device (%zu MiB chunks)\n", __func__, n_threads, slot_size/1024/1024);
+        } else if (n_direct_dev > 0) {
+            LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %zu direct-to-device, %zu staged (%d pinned slots of %zu MiB each)\n", __func__, n_threads, n_direct_dev, n_staged, n_slots, slot_size/1024/1024);
+        } else {
+            LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        }
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -848,6 +864,7 @@ struct moe_cache_reader {
             return;
         }
         stage & st = it->second;
+        const bool staged = !st.slots.empty();
 
         // the workers are idle between uploads
         pieces.clear();
@@ -860,26 +877,38 @@ struct moe_cache_reader {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
             }
+            GGML_ASSERT(staged || (r.dst != nullptr && r.dst->data != nullptr));
+            uint8_t * dst_base = staged ? nullptr : (uint8_t *) r.dst->data + r.offs;
             for (size_t done = 0; done < r.size; ) {
                 const size_t offs   = (r.src - f->addr) + done;
-                const size_t skew   = offs & (f->align - 1);
+                const size_t skew   = staged ? (offs & (f->align - 1)) : 0;
                 const size_t n      = std::min(r.size - done, slot_size - skew);
-                const size_t n_read = GGML_PAD(skew + n, f->align);
+                const size_t n_read = staged ? GGML_PAD(skew + n, f->align) : n;
                 const size_t start  = offs - skew;
-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done,
+                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), staged ? f->align : 1, staged ? nullptr : dst_base + done, r.dst, r.offs + done, r.src + done,
                     r.host_dst != nullptr ? r.host_dst + done : nullptr, skew, n });
                 done += n;
             }
         }
+        if (pieces.empty()) {
+            return;
+        }
+        if (!staged) {
+            // ensure the GPU is done reading any reused destination slot before direct writes
+            ggml_backend_synchronize(backend);
+        }
         {
             std::lock_guard<std::mutex> lock(mutex);
             state.assign(pieces.size(), 0);
-            n_ready = 0;
+            n_ready = staged ? 0 : pieces.size();
             n_taken = 0;
+        }
+        if (!staged) {
+            cv_work.notify_all();
         }
 
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
-        size_t n_disp = 0;
+        size_t n_disp = staged ? 0 : pieces.size();
         for (size_t i = 0; i < pieces.size(); ++i) {
             while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
@@ -908,12 +937,17 @@ struct moe_cache_reader {
                     ok = false;
                 }
             }
-            const uint8_t * data = p.buf != nullptr && state[i] == 1 ? p.buf + p.skew : p.src;
+            const bool ok_read = p.buf != nullptr && state[i] == 1;
+            const uint8_t * data = ok_read ? p.buf + p.skew : p.src;
             if (p.host_dst != nullptr) {
                 memcpy(p.host_dst, data, p.n);
             }
+            if (!staged && ok_read) {
+                bytes += p.n;
+                continue;
+            }
             ggml_backend_tensor_set_async(backend, p.dst, data, p.dst_offs, p.n);
-            if (p.buf != nullptr && state[i] == 1) {
+            if (ok_read) {
                 slot & s = st.slots[(st.next + i) % st.slots.size()];
                 if (s.event) {
                     ggml_backend_event_record(s.event, backend);
@@ -923,7 +957,9 @@ struct moe_cache_reader {
             }
         }
 
-        st.next = (st.next + n_disp) % st.slots.size();
+        if (staged) {
+            st.next = (st.next + n_disp) % st.slots.size();
+        }
     }
 };
 
@@ -3779,7 +3815,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->reader) {
         for (const auto & [backend, st] : pimpl->reader->stages) {
-            res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
+            if (st.buf) {
+                res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
+            }
         }
     }
     return res;
