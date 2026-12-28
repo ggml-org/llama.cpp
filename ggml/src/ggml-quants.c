@@ -25,11 +25,7 @@
 
 #define UNUSED GGML_UNUSED
 
-// A super-block scale that is nonzero in fp32 can still round to zero when
-// converted to fp16 (below the smallest fp16 subnormal, 2^-24). Storing zero
-// silently erases the whole block even though the format can represent it:
-// flooring the scale to the smallest nonzero fp16 value and rescaling the
-// per-group sub-scales by the same ratio keeps the encoded products intact.
+// A super-block scale that is nonzero in fp32 can still round to zero when converted to fp16 (below the smallest fp16 subnormal, 2^-24). Storing zero silently erases the whole block even though the format can represent it: flooring the scale to the smallest nonzero fp16 value and rescaling the per-group sub-scales by the same ratio keeps the encoded products intact.
 static float ggml_quants_floor_fp16_nonzero(float v) {
     if (v != 0.f && GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(v)) == 0.f) {
         return copysignf(0x1p-24f, v);
