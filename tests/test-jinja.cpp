@@ -1310,6 +1310,12 @@ static void test_filters(testing & t) {
         "xyz"
     );
 
+    test_template(t, "join none and boolean items",
+        "{{ items|join(' | ') }}",
+        {{"items", json::array({"a", nullptr, true, false, 1})}},
+        "a | None | True | False | 1"
+    );
+
     test_template(t, "abs",
         "{{ -5|abs }}",
         json::object(),
