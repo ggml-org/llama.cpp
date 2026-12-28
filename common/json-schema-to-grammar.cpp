@@ -475,6 +475,25 @@ static std::string format_gbnf_class(const codepoint_set & s, bool negated) {
     return out;
 }
 
+static constexpr std::pair<uint32_t, char> JSON_SHORT_ESCAPES[] = {
+    { '"',  '"'  },
+    { '\\', '\\' },
+    { 0x08, 'b'  },
+    { 0x0C, 'f'  },
+    { 0x0A, 'n'  },
+    { 0x0D, 'r'  },
+    { 0x09, 't'  },
+};
+
+static char json_short_escape(uint32_t cp) {
+    for (const auto & kv : JSON_SHORT_ESCAPES) {
+        if (kv.first == cp) {
+            return kv.second;
+        }
+    }
+    return 0;
+}
+
 // Convert decoded Unicode code points to JSON-string GBNF:
 //   - U+0020..U+10FFFF excluding '"' and '\' -> raw code point
 //   - '"', '\', '\b', '\f', '\n', '\r', '\t' -> 2-char JSON escape
@@ -485,113 +504,58 @@ static std::string json_char_set_to_gbnf(const codepoint_set & decoded, bool wra
     raw.remove('"', '"');
     raw.remove('\\', '\\');
 
-    struct gbnf_alt {
-        std::string expr;
-        bool is_single_atom;
-    };
-    std::vector<gbnf_alt> alts;
+    std::vector<std::string> alts;
 
     if (!raw.empty()) {
         if (raw.ranges.back().second == codepoint_set::MAX_CODEPOINT) {
             // Emit a negated class [^...] when the set reaches MAX_CODEPOINT (e.g. '.' or negated classes)
             codepoint_set neg = raw.complement();
-            alts.push_back({format_gbnf_class(neg, /* negated = */ true), true});
+            alts.push_back(format_gbnf_class(neg, /* negated = */ true));
         } else {
-            alts.push_back({format_gbnf_class(raw, /* negated = */ false), true});
+            alts.push_back(format_gbnf_class(raw, /* negated = */ false));
         }
     }
 
-    static constexpr std::pair<uint32_t, char> SHORT_ESCAPES[] = {
-        { '"',  '"'  },
-        { '\\', '\\' },
-        { 0x08, 'b'  },
-        { 0x0C, 'f'  },
-        { 0x0A, 'n'  },
-        { 0x0D, 'r'  },
-        { 0x09, 't'  },
-    };
+    std::vector<std::string> esc_parts;
+
     codepoint_set short_esc_chars;
-    char single_short_esc = 0;
-    size_t short_esc_count = 0;
-    for (const auto & kv : SHORT_ESCAPES) {
+    for (const auto & kv : JSON_SHORT_ESCAPES) {
         if (decoded.contains(kv.first)) {
             short_esc_chars.add(static_cast<uint32_t>(static_cast<unsigned char>(kv.second)));
-            single_short_esc = kv.second;
-            short_esc_count++;
         }
     }
-    short_esc_chars.normalize();
+    if (!short_esc_chars.empty()) {
+        short_esc_chars.normalize();
+        esc_parts.push_back(format_gbnf_class(short_esc_chars, false));
+    }
 
-    // Convert remaining control characters (U+0000..U+001F) to \u00XX
-    struct ctrl_escape_group {
-        char hi_char;
-        codepoint_set lo_hex_chars;
-        char single_digit; // non-zero iff exactly one decimal digit (0-9)
-    };
-    std::vector<ctrl_escape_group> ctrl_escape_groups;
     for (uint32_t hi = 0; hi <= 1; hi++) {
         codepoint_set lo_hex;
-        size_t n_matched = 0;
-        uint32_t last_lo = 0;
         for (uint32_t lo = 0; lo < 16; lo++) {
             uint32_t cp = (hi << 4) | lo;
-            if (cp == 0x08 || cp == 0x09 || cp == 0x0A || cp == 0x0C || cp == 0x0D) {
+            if (json_short_escape(cp) != 0 || !decoded.contains(cp)) {
                 continue;
             }
-            if (decoded.contains(cp)) {
-                n_matched++;
-                last_lo = lo;
-                if (lo < 10) {
-                    lo_hex.add('0' + lo);
-                } else {
-                    lo_hex.add('A' + (lo - 10));
-                    lo_hex.add('a' + (lo - 10));
-                }
-            }
-        }
-        if (n_matched > 0) {
-            lo_hex.normalize();
-            char single_digit = (n_matched == 1 && last_lo < 10) ? static_cast<char>('0' + last_lo) : 0;
-            ctrl_escape_groups.push_back({static_cast<char>('0' + hi), std::move(lo_hex), single_digit});
-        }
-    }
-
-    if (short_esc_count == 1 && ctrl_escape_groups.empty()) {
-        alts.push_back({format_literal(std::string("\\") + single_short_esc), true});
-    } else if (short_esc_count == 0 && ctrl_escape_groups.size() == 1 && ctrl_escape_groups[0].single_digit != 0) {
-        alts.push_back({format_literal(std::string("\\u00") + ctrl_escape_groups[0].hi_char + ctrl_escape_groups[0].single_digit), true});
-    } else if (short_esc_count == 0 && ctrl_escape_groups.size() == 1) {
-        alts.push_back({format_literal(std::string("\\u00") + ctrl_escape_groups[0].hi_char) + " " + format_gbnf_class(ctrl_escape_groups[0].lo_hex_chars, false), false});
-    } else if (short_esc_count > 0 || !ctrl_escape_groups.empty()) {
-        std::vector<std::string> esc_parts;
-        if (short_esc_count == 1) {
-            esc_parts.push_back(format_literal(std::string(1, single_short_esc)));
-        } else if (short_esc_count > 1) {
-            esc_parts.push_back(format_gbnf_class(short_esc_chars, false));
-        }
-        for (const auto & g : ctrl_escape_groups) {
-            if (g.single_digit != 0) {
-                esc_parts.push_back(format_literal(std::string("u00") + g.hi_char + g.single_digit));
+            if (lo < 10) {
+                lo_hex.add('0' + lo);
             } else {
-                esc_parts.push_back(format_literal(std::string("u00") + g.hi_char) + " " + format_gbnf_class(g.lo_hex_chars, false));
+                lo_hex.add('A' + (lo - 10));
+                lo_hex.add('a' + (lo - 10));
             }
         }
-        if (esc_parts.size() == 1) {
-            alts.push_back({format_literal("\\") + " " + esc_parts[0], false});
-        } else {
-            alts.push_back({format_literal("\\") + " (" + string_join(esc_parts, " | ") + ")", false});
+        if (!lo_hex.empty()) {
+            lo_hex.normalize();
+            esc_parts.push_back(format_literal(std::string("u00") + static_cast<char>('0' + hi)) + " " + format_gbnf_class(lo_hex, false));
         }
     }
 
-    if (alts.size() == 1) {
-        if (wrap && !alts[0].is_single_atom) {
-            return "(" + alts[0].expr + ")";
-        }
-        return alts[0].expr;
+    if (!esc_parts.empty()) {
+        std::string rhs = esc_parts.size() == 1 ? esc_parts[0] : "(" + string_join(esc_parts, " | ") + ")";
+        alts.push_back(format_literal("\\") + " " + rhs);
     }
 
-    std::string joined = alts[0].expr + " | " + alts[1].expr;
-    return wrap ? "(" + joined + ")" : joined;
+    std::string out = string_join(alts, " | ");
+    return (wrap && (alts.size() > 1 || raw.empty())) ? "(" + out + ")" : out;
 }
 
 class common_chat_schema_converter {
@@ -770,15 +734,8 @@ private:
         };
 
         auto encode_json_literal_cp = [&](uint32_t cp) -> literal_or_rule {
-            switch (cp) {
-                case '"':  return { "\\\"", true };
-                case '\\': return { "\\\\", true };
-                case 0x08: return { "\\b",  true };
-                case 0x0C: return { "\\f",  true };
-                case 0x0A: return { "\\n",  true };
-                case 0x0D: return { "\\r",  true };
-                case 0x09: return { "\\t",  true };
-                default: break;
+            if (char esc = json_short_escape(cp)) {
+                return { std::string("\\") + esc, true };
             }
 
             if (cp < 0x20) {
