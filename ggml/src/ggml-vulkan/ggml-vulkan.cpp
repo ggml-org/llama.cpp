@@ -15568,10 +15568,11 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
-void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+static constexpr uint32_t topk_preferred_pipeline = num_topk_pipelines - 3;
+
+void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, uint32_t k) {
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
-    uint32_t k = dst->ne[0];
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
@@ -15621,7 +15622,7 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         // Prefer going as small as num_topk_pipelines - 3 for perf reasons.
         // But if K is larger, then we need a larger workgroup
         uint32_t max_pipeline = num_topk_pipelines - 1;
-        uint32_t preferred_pipeline = std::max(num_topk_pipelines - 3, (uint32_t)log2f(float(k)) + 2);
+        uint32_t preferred_pipeline = std::max(topk_preferred_pipeline, (uint32_t)log2f(float(k)) + 2);
         max_pipeline = std::min(preferred_pipeline, max_pipeline);
         uint32_t min_pipeline = (uint32_t)log2f(float(k)) + 1;
         // require full subgroup
@@ -15911,7 +15912,23 @@ void ggml_vk_cross_entropy_loss_back(ggml_backend_vk_context * ctx, vk_context& 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { grad_buf, logits_buf, labels_buf, dst_buf }, pc, ggml_vk_nrows_elements(nrows));
 }
 
+// The argmax shader uses one workgroup per row, which leaves shader cores idle when there are fewer rows than cores.
+// TOP_K with k = 1 is faster then, because its tournament spreads each row over many workgroups.
+static bool ggml_vk_argmax_use_topk(const ggml_backend_vk_context * ctx, const ggml_tensor * src0) {
+    const vk_device & device = ctx->device;
+    const uint32_t k1_pipeline = std::max(1u, device->subgroup_size_log2);
+    // A wide row needs one X workgroup per block in the first tournament pass.
+    const uint32_t block_size = 1u << std::min(topk_preferred_pipeline, device->max_workgroup_size_log2);
+    return uint64_t(src0->ne[0]) <= uint64_t(block_size) * device->properties.limits.maxComputeWorkGroupCount[0] &&
+           ggml_nrows(src0) <= std::max(16u, device->shader_core_count) &&
+           device->pipeline_topk_f32[k1_pipeline] != nullptr && get_misalign_bytes(ctx, src0) == 0;
+}
+
 void ggml_vk_argmax(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    if (ggml_vk_argmax_use_topk(ctx, src0)) {
+        ggml_vk_topk(ctx, subctx, src0, dst, 1);
+        return;
+    }
     ggml_vk_op_f32<vk_op_push_constants>(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_ARGMAX, { (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], 0.0f, 0.0f, 0.0f, 0.0f });
 }
 
@@ -16887,7 +16904,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_TOP_K:
-        ggml_vk_topk(ctx, compute_ctx, src0, node);
+        ggml_vk_topk(ctx, compute_ctx, src0, node, node->ne[0]);
 
         break;
     case GGML_OP_SUM:
