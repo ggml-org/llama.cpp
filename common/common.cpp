@@ -1673,7 +1673,7 @@ void common_moe_cache_fit(common_params & params) {
         int64_t size = size_first;
         bool    ok   = false;
         bool    used_cache = true;
-        for (int i = 0; i < 4 && size > 0 && !ok; i++) {
+        for (int i = 0; i < 8 && size > 0 && !ok; i++) {
             params.moe_cache_size = (size_t) size;
             measurement mc;
             if (!measure(mc)) {
@@ -1694,7 +1694,8 @@ void common_moe_cache_fit(common_params & params) {
             used_cache = cache > 0;
             ok         = used_cache && scale == 1.0;
             if (!ok) {
-                size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
+                // reduce more on each retry until the cache fits: it has whole slots, only a sufficiently large reduction frees one
+                size = used_cache ? (int64_t) ((double) size*scale) - ((8*MiB) << i) : 0;
             }
         }
         if (!ok) {
@@ -2293,8 +2294,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
 
-    cparams.type_k = params.cache_type_k;
-    cparams.type_v = params.cache_type_v;
+    cparams.type_k   = params.cache_type_k;
+    cparams.type_v   = params.cache_type_v;
+    cparams.type_act = params.act_type;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;

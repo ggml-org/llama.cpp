@@ -165,6 +165,13 @@ overwriting of cached values, thereby improving model inference stability.
 Co-authored-by: MODEL-NAME
 ```
 
+## CUDA
+
+Keep these compiler and hardware pitfalls in mind when writing or reviewing CUDA code (`ggml/src/ggml-cuda/`):
+
+- **`if constexpr` followed by `#pragma unroll` (`nvcc <= 12.6` bug):** On CUDA `<= 12.6` (fixed in CUDA 12.8; Windows CUDA 12 releases still use CUDA 12.4), `cudafe++` silently drops `#pragma unroll` when it immediately follows a discarded last branch of an `if constexpr` (e.g. `if constexpr (false) { ... }` without `else`, or `if constexpr (true) { ... } else { ... }`). This can leave loops un-unrolled and force local arrays into `.local` memory. Separate them with a no-op `(void) 0;` statement and a brief comment, another statement/block boundary, or move the `if constexpr` into a helper function.
+- **PDL + `__restrict__` race conditions:** Do not use raw `__restrict__` in kernels using Programmatic Dependent Launch (`ggml_cuda_pdl_lc()` / `ggml_cuda_pdl_sync()`) or in `__device__` helpers inlined into them. With `__restrict__`, `nvcc` can emit read-only non-coherent loads (`ld.global.nc`) and hoist them above `ggml_cuda_pdl_sync()` (`griddepcontrol.wait`), reading memory before the producing kernel finishes writing it. Use `GGML_CUDA_RESTRICT` (defined in `ggml/src/ggml-cuda/common.cuh`) instead, which expands to empty when PDL is active on Hopper+ (`__CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER`) and `__restrict__` otherwise. In `__global__` kernels, apply `GGML_CUDA_RESTRICT` to local pointer aliases inside the kernel body rather than the kernel parameter list (since `__CUDA_ARCH__` is only defined during device compilation).
+
 ## Before pushing
 
 Do all of these before any `git push` or `gh pr create`:
