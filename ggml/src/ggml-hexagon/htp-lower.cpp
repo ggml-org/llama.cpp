@@ -810,6 +810,27 @@ static bool htp_lower_safe_class(
     return total_internal_uses >= 1;
 }
 
+// ops that only move values: an integer in the source is still an integer in the output
+static bool htp_lower_moves_int_cast(const ggml_tensor * t, const htp_ptr_map & int_roots) {
+    auto is_int = [&](const ggml_tensor * src) {
+        return int_roots.find(htp_tensor_root(src)) >= 0;
+    };
+    switch (t->op) {
+        case GGML_OP_DUP:
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+            return t->src[0]->type == GGML_TYPE_I32 || is_int(t->src[0]);
+        case GGML_OP_CONCAT:
+            return is_int(t->src[0]) || is_int(t->src[1]);
+        case GGML_OP_PAD:
+        case GGML_OP_REPEAT:
+        case GGML_OP_GET_ROWS:
+            return is_int(t->src[0]);
+        default:
+            return false;
+    }
+}
+
 static bool htp_lower_inplace_types_ok(const htp_opnode & node) {
     for (const ggml_tensor * inp : node.inputs) {
         if (!inp) {
@@ -1175,6 +1196,17 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         }
     }
 
+    // F32 roots that hold integers cast from I32 (e.g. token ids): F16 is not exact above 2048
+    htp_ptr_map int_roots;
+    int_roots.init(64);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * tensor = graph->nodes[i];
+        if (tensor->type == GGML_TYPE_F32 && htp_lower_moves_int_cast(tensor, int_roots)) {
+            bool inserted = false;
+            int_roots.find_or_insert(htp_tensor_root(tensor), 1, inserted);
+        }
+    }
+
     for (size_t idx = 0; idx < nodes.size(); ++idx) {
         const htp_opnode & node = nodes[idx];
         auto add_user = [&](const ggml_tensor * t) {
@@ -1222,6 +1254,7 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         const int tid = tensor_map.find(root);
         const bool is_produced = tid >= 0 && tinfos[tid].node_idx >= 0;
         const bool safe = htp_lower_is_root_candidate(root, is_produced) &&
+                          int_roots.find(root) < 0 &&
                           htp_lower_safe_class(graph, root, ctx.class_head[rid], ctx.class_links, tensor_map, tinfos);
         ctx.root_safe_class[rid] = safe ? 1 : 0;
         if (opt_verbose && safe && ctx.owner_idx[rid] >= 0) {
