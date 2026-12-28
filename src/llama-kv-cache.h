@@ -15,6 +15,14 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
+// SWA parameters used to build the KQ mask, overrides the cache parameters when set
+// used when a layer applies the SWA mask to the cells of the non-SWA cache
+struct llama_swa_mask_params {
+    uint32_t       n_swa      = 0;
+    uint32_t       n_swa_sink = 0;
+    llama_swa_type swa_type   = LLAMA_SWA_TYPE_NONE;
+};
+
 //
 // llama_kv_cache
 //
@@ -260,7 +268,8 @@ public:
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+            const llama_swa_mask_params * swa = nullptr) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -487,7 +496,8 @@ public:
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     void set_input_k_shift   (ggml_tensor * dst) const;
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn,
+            const llama_swa_mask_params * swa = nullptr) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;

@@ -23,6 +23,19 @@ int main() {
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
     }
 
+    // standard SWA with sink tokens: the leading n_swa_sink positions are never masked,
+    // the window covers the last (n_swa - n_swa_sink) positions
+    {
+        GGML_ASSERT(!llama_hparams::is_masked_swa(4, 2, LLAMA_SWA_TYPE_STANDARD, 0, 100));
+        GGML_ASSERT(!llama_hparams::is_masked_swa(4, 2, LLAMA_SWA_TYPE_STANDARD, 1, 100));
+        GGML_ASSERT( llama_hparams::is_masked_swa(4, 2, LLAMA_SWA_TYPE_STANDARD, 2, 100));
+        GGML_ASSERT( llama_hparams::is_masked_swa(4, 2, LLAMA_SWA_TYPE_STANDARD, 98, 100));
+        GGML_ASSERT(!llama_hparams::is_masked_swa(4, 2, LLAMA_SWA_TYPE_STANDARD, 99, 100));
+        GGML_ASSERT(!llama_hparams::is_masked_swa(4, 2, LLAMA_SWA_TYPE_STANDARD, 100, 100));
+        GGML_ASSERT( llama_hparams::is_masked_swa(4, 0, LLAMA_SWA_TYPE_STANDARD, 96, 100));
+        GGML_ASSERT(!llama_hparams::is_masked_swa(4, 0, LLAMA_SWA_TYPE_STANDARD, 97, 100));
+    }
+
     {
         llama_kv_cells cells;
         cells.resize(128);
@@ -268,6 +281,58 @@ int main() {
             GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+        }
+    }
+
+    // sink tokens stay in the SWA cache forever, the remaining cells are reused as a ring
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_swa_sink = 2;
+
+        const uint32_t kv_size = 8;
+        const uint32_t n_swa   = 4;
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, kv_size, 1, n_swa, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+        auto add = [&](llama_pos pos) {
+            llama_token  token    = 0;
+            int32_t      n_seq_id = 1;
+            llama_seq_id seq_ids[1] = { 0 };
+            llama_seq_id * seq_id_ptr = seq_ids;
+            int32_t      seq_idx[LLAMA_MAX_SEQ];
+            int8_t       output   = 1;
+            std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+            seq_idx[0] = 0;
+
+            llama_ubatch ubatch = {};
+            ubatch.b_equal_seqs = 1;
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_id_ptr;
+            ubatch.seq_id_unq   = seq_ids;
+            ubatch.seq_idx      = seq_idx;
+            ubatch.output       = &output;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            if (sinfo.empty()) {
+                return false;
+            }
+            kv.apply_ubatch(sinfo, ubatch);
+            return true;
+        };
+
+        for (llama_pos pos = 0; pos < 16; ++pos) {
+            GGML_ASSERT(add(pos));
+            GGML_ASSERT(kv.seq_pos_max(0) == pos);
+            GGML_ASSERT(kv.seq_pos_min(0) == 0);
         }
     }
 

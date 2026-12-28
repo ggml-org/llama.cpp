@@ -216,6 +216,7 @@ class Keys:
         PASS_LORA_RANK               = "{arch}.attention.pass_lora_rank"
         REL_BUCKETS_COUNT            = "{arch}.attention.relative_buckets_count"
         SLIDING_WINDOW               = "{arch}.attention.sliding_window"
+        SLIDING_WINDOW_SINK_TOKENS   = "{arch}.attention.sliding_window_sink_tokens"
         SCALE                        = "{arch}.attention.scale"
         OUTPUT_GROUP_COUNT           = "{arch}.attention.output_group_count"
         OUTPUT_LORA_RANK             = "{arch}.attention.output_lora_rank"
