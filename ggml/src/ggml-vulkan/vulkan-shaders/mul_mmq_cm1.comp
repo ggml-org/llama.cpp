@@ -99,6 +99,7 @@ layout (constant_id = 9) const uint TK = 16;
 layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
 layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
+#define VK_ARCH_AMD_RDNA3 4u
 #define VK_ARCH_AMD_RDNA4 5u
 #define VK_ARCH_INTEL_XE2 7u
 
@@ -108,7 +109,7 @@ const bool XE2 = DEVICE_ARCH == VK_ARCH_INTEL_XE2;
 #ifdef MUL_MAT_ID
 const uint BK_STEP = 2;
 #else
-const uint BK_STEP = XE2 ? 2 : 4;
+const uint BK_STEP = (XE2 || DEVICE_ARCH == VK_ARCH_AMD_RDNA3) ? 2 : 4;
 #endif
 
 // Xe2 keeps each k block contiguous to avoid shared memory bank conflicts
