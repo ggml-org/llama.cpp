@@ -25,6 +25,10 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
 #include "ggml-cann/common.h"
+#include "quant-310p.h"
+#ifdef ASCEND_310P
+#include "quant-310p-layout.h"
+#endif
 #include "ggml-impl.h"
 #include "ggml.h"
 
@@ -33,6 +37,12 @@
 #include <stdarg.h>
 
 #include <chrono>
+#include <algorithm>
+#ifdef GGML_CANN_QUANT_310P
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1122,6 +1132,63 @@ static void ggml_backend_cann_transform_back(const ggml_tensor * tensor, void * 
  * @param type The tensor type to check.
  * @return true if transformation is needed, false otherwise.
  */
+#ifdef ASCEND_310P
+static bool ggml_cann_quant_has_raw_copy(const ggml_tensor * tensor) {
+    if (!ggml_cann_quant_310p_raw_weight(tensor)) {
+        return false;
+    }
+    const auto * weight = tensor->view_src ? tensor->view_src : tensor;
+#ifdef GGML_CANN_QUANT_310P_CUBE
+    if (ggml_cann_quant_310p_cube_weight(weight)) {
+        return true;
+    }
+#endif
+    return ggml_cann_quant_310p_weight_only_weight(weight);
+}
+#endif
+
+/** Device-side stored bytes after CANN quant transform (may exceed ggml_nbytes). */
+static size_t ggml_cann_quant_stored_bytes(const ggml_tensor * tensor) {
+#ifdef ASCEND_310P
+    if (ggml_cann_quant_310p_raw_weight(tensor)) {
+        const size_t k = tensor->ne[0];
+#ifdef GGML_CANN_QUANT_310P_CUBE
+        if (ggml_cann_quant_310p_cube_weight(tensor)) {
+            return ggml_nbytes(tensor) + cann_quant_cube_packed_cols(tensor->ne[1]) * (k + sizeof(uint64_t));
+        }
+#endif
+        if (ggml_cann_quant_310p_weight_only_weight(tensor)) {
+            return ggml_nbytes(tensor) + tensor->ne[1] * (k + k / 16 * sizeof(ggml_fp16_t));
+        }
+    }
+    if (tensor->type == GGML_TYPE_Q4_0 || tensor->type == GGML_TYPE_Q8_0) {
+        if (ggml_is_empty(tensor)) {
+            return 0;
+        }
+        GGML_ASSERT(tensor->ne[0] <= INT64_MAX / 2);
+        const auto layout = cann_quant_layout(tensor->ne[0], tensor->type == GGML_TYPE_Q4_0 ? 4 : 8);
+        const int64_t rows = ggml_nrows(tensor);
+        GGML_ASSERT(rows <= INT64_MAX / layout.stride);
+        int64_t bytes = rows * layout.stride;
+#ifdef GGML_CANN_QUANT_310P_CUBE
+        if (ggml_cann_quant_310p_cube_weight(tensor)) {
+            const int64_t cube_rows = cann_quant_cube_packed_cols(tensor->ne[1]) * tensor->ne[2];
+            const int64_t cube_stride = tensor->ne[0] + sizeof(uint64_t);
+            GGML_ASSERT(cube_rows <= (INT64_MAX - bytes) / cube_stride);
+            bytes += cube_rows * cube_stride;
+        }
+#endif
+        if (ggml_cann_quant_310p_weight_only_weight(tensor)) {
+            const int64_t row_bytes = tensor->ne[0] + tensor->ne[0] / 16 * sizeof(ggml_fp16_t);
+            GGML_ASSERT(rows <= (INT64_MAX - bytes) / row_bytes);
+            bytes += rows * row_bytes;
+        }
+        return size_t(bytes);
+    }
+#endif
+    return ggml_nbytes(tensor);
+}
+
 static bool need_transform(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_0:
@@ -1273,6 +1340,482 @@ static void weight_format_to_nz(ggml_tensor * tensor, int device) {
  * @param offset Offset in the source data from where to start copying.
  * @param size Size of the data to be copied, in bytes.
  */
+#ifdef ASCEND_310P
+static float ggml_cann_quant_abs_max(std::vector<float> & values) {
+    float amax = 0.0f;
+    for (float & value : values) {
+        value = std::isfinite(value) ? value : 0.0f;
+        amax = std::max(amax, std::abs(value));
+    }
+    return amax;
+}
+
+static void ggml_cann_requantize_float(const float * src, int8_t * dst, size_t count, float inverse) {
+#if defined(GGML_CANN_QUANT_310P_CUBE) && defined(__aarch64__) && defined(__ARM_NEON)
+    for (size_t i = 0; i < count; i += 8) {
+        const auto lo = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(src + i), inverse)));
+        const auto hi = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(src + i + 4), inverse)));
+        vst1_s8(dst + i, vqmovn_s16(vcombine_s16(lo, hi)));
+    }
+#else
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = static_cast<int8_t>(std::clamp(std::nearbyint(src[i] * inverse), -128.0f, 127.0f));
+    }
+#endif
+}
+
+#ifdef GGML_CANN_QUANT_310P_CUBE
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static void ggml_cann_unpack_group(const uint8_t * q, bool q4, int8x16_t & lo, int8x16_t & hi) {
+    if (q4) {
+        const auto packed = vld1q_u8(q);
+        const auto zero = vdupq_n_u8(8);
+        lo = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(packed, vdupq_n_u8(15)), zero));
+        hi = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(packed, 4), zero));
+    } else {
+        lo = vreinterpretq_s8_u8(vld1q_u8(q));
+        hi = vreinterpretq_s8_u8(vld1q_u8(q + 16));
+    }
+}
+
+static int8x8_t ggml_cann_requantize(int8x8_t q, float multiplier) {
+    const auto wide = vmovl_s8(q);
+    const auto lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(wide)));
+    const auto hi = vcvtq_f32_s32(vmovl_high_s16(wide));
+    const auto a = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(lo, multiplier)));
+    const auto b = vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(hi, multiplier)));
+    return vqmovn_s16(vcombine_s16(a, b));
+}
+#endif
+
+static uint64_t ggml_cann_quant_cube_scale(float scale) {
+    // TransQuantParamV2 encoding without an offset.
+    const float normalized = scale / cann_quant_cube_scale;
+    uint32_t bits;
+    memcpy(&bits, &normalized, sizeof(bits));
+    return (uint64_t(1) << 46) | (bits & 0xffffe000u);
+}
+
+static void ggml_cann_quant_store_cube(const ggml_tensor * tensor, size_t first, size_t rows,
+                                      cann_quant_row_layout layout, const uint8_t * packed) {
+    const size_t k = tensor->ne[0];
+    const size_t n = tensor->ne[1];
+    const size_t tile = cann_quant_cube_tile_cols(n);
+    const size_t packed_cols = cann_quant_cube_packed_cols(n);
+    const size_t nrows = ggml_nrows(tensor);
+    const bool q4 = tensor->type == GGML_TYPE_Q4_0;
+    const size_t group_bytes = q4 ? QK4_0 / 2 : QK8_0;
+    const bool raw = ggml_cann_quant_310p_raw_weight(tensor);
+    const auto to_float = raw ? ggml_get_type_traits(tensor->type)->to_float : nullptr;
+    GGML_ASSERT(!raw || to_float);
+    std::vector<float> decoded(raw ? k : 0);
+    auto * weights = static_cast<uint8_t *>(tensor->data) + nrows * layout.stride;
+    auto * scales = weights + k * packed_cols * tensor->ne[2];
+
+    while (rows != 0) {
+        const size_t column = first % n;
+        const size_t start = column % tile;
+        const size_t tile_start = column - start;
+        const size_t tile_cols = std::min(tile, n - tile_start);
+        const size_t cube_n = cann_quant_cube_cols(tile_cols);
+        const size_t count = std::min(rows, tile_cols - start);
+        const size_t stored = start + count == tile_cols ? count + cube_n - tile_cols : count;
+        std::vector<int8_t> nz(k * stored);
+        std::vector<uint64_t> encoded(stored);
+
+        for (size_t row = 0; row < count; ++row) {
+            const auto * q = packed + row * layout.stride;
+            if (raw) {
+                to_float(q, decoded.data(), k);
+                const float d8 = ggml_cann_quant_abs_max(decoded) / 127.0f;
+                const float inverse = d8 > 0.0f ? 1.0f / d8 : 0.0f;
+                for (size_t g = 0; g < k / QK8_0; ++g) {
+                    ggml_cann_requantize_float(decoded.data() + g * QK8_0, nz.data() + (g * stored + row) * QK8_0,
+                                              QK8_0, inverse);
+                }
+                encoded[row] = ggml_cann_quant_cube_scale(d8);
+                continue;
+            }
+            const auto * d = q + layout.scale_offset;
+#if !defined(__aarch64__) || !defined(__ARM_NEON)
+            auto unpack = [q4](const uint8_t * block, size_t col) {
+                if (!q4) {
+                    return int(reinterpret_cast<const int8_t *>(block)[col]);
+                }
+                const uint8_t byte = block[col % (QK4_0 / 2)];
+                return int((byte >> (col >= QK4_0 / 2 ? 4 : 0)) & 15) - 8;
+            };
+#endif
+            auto scale = [d](size_t group) {
+                ggml_fp16_t data;
+                memcpy(&data, d + group * sizeof(data), sizeof(data));
+                const float value = ggml_fp16_to_fp32(data);
+                return std::isfinite(value) ? value : 0.0f;
+            };
+
+            float amax = 0.0f;
+            for (size_t g = 0; g < k / QK8_0; ++g) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                int8x16_t lo, hi;
+                ggml_cann_unpack_group(q + g * group_bytes, q4, lo, hi);
+                const auto max_abs = vmaxq_u8(vreinterpretq_u8_s8(vabsq_s8(lo)), vreinterpretq_u8_s8(vabsq_s8(hi)));
+                const int qmax = vmaxvq_u8(max_abs);
+#else
+                int qmax = 0;
+                for (size_t j = 0; j < QK8_0; ++j) {
+                    qmax = std::max(qmax, std::abs(unpack(q + g * group_bytes, j)));
+                }
+#endif
+                amax = std::max(amax, qmax * std::abs(scale(g)));
+            }
+            const float d8 = amax / 127.0f;
+            const float inv = d8 > 0.0f ? 1.0f / d8 : 0.0f;
+            for (size_t g = 0; g < k / QK8_0; ++g) {
+                const float multiplier = scale(g) * inv;
+                auto * out = nz.data() + (g * stored + row) * QK8_0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                int8x16_t lo, hi;
+                ggml_cann_unpack_group(q + g * group_bytes, q4, lo, hi);
+                vst1q_s8(out, vcombine_s8(ggml_cann_requantize(vget_low_s8(lo), multiplier),
+                                         ggml_cann_requantize(vget_high_s8(lo), multiplier)));
+                vst1q_s8(out + 16, vcombine_s8(ggml_cann_requantize(vget_low_s8(hi), multiplier),
+                                              ggml_cann_requantize(vget_high_s8(hi), multiplier)));
+#else
+                for (size_t j = 0; j < QK8_0; ++j) {
+                    out[j] = static_cast<int8_t>(std::nearbyint(unpack(q + g * group_bytes, j) * multiplier));
+                }
+#endif
+            }
+            encoded[row] = ggml_cann_quant_cube_scale(d8);
+        }
+
+        const size_t offset = first / n * packed_cols + tile_start;
+        auto * matrix = weights + offset * k;
+        if (stored == cube_n) {
+            ACL_CHECK(aclrtMemcpy(matrix, nz.size(), nz.data(), nz.size(), ACL_MEMCPY_HOST_TO_DEVICE));
+        } else {
+            const size_t bytes = stored * QK8_0;
+            for (size_t g = 0; g < k / QK8_0; ++g) {
+                ACL_CHECK(aclrtMemcpy(matrix + (g * cube_n + start) * QK8_0, bytes,
+                                     nz.data() + g * bytes, bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+            }
+        }
+        const size_t scale_bytes = stored * sizeof(uint64_t);
+        ACL_CHECK(aclrtMemcpy(scales + (offset + start) * sizeof(uint64_t), scale_bytes,
+                             encoded.data(), scale_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        first += count;
+        rows -= count;
+        packed += count * layout.stride;
+    }
+}
+#endif
+
+static void ggml_cann_quant_store_q6_row(uint8_t * tile, size_t k, size_t width, size_t row, const uint8_t * src) {
+    constexpr size_t group_size = 16;
+    auto * scales = tile + width * k;
+    float amax = 0.0f;
+    for (size_t b = 0; b < k / QK_K; ++b) {
+        block_q6_K block;
+        memcpy(&block, src + b * sizeof(block), sizeof(block));
+        const float d = ggml_fp16_to_fp32(block.d);
+        for (size_t g = 0; g < QK_K / group_size; ++g) {
+            const size_t segment = g % 8 / 2;
+            const size_t lane = g % 2 * group_size;
+            const auto * lo = block.ql + g / 8 * 64 + segment % 2 * 32 + lane;
+            const auto * hi = block.qh + g / 8 * 32 + lane;
+            const size_t index = (b * (QK_K / group_size) + g) * width + row;
+            auto * q = reinterpret_cast<int8_t *>(tile + index * group_size);
+            for (size_t i = 0; i < group_size; ++i) {
+                q[i] = (((lo[i] >> (segment / 2 * 4)) & 15) | (((hi[i] >> (segment * 2)) & 3) << 4)) - 32;
+            }
+            const float block_scale = d * block.scales[g];
+            const ggml_fp16_t scale = ggml_fp32_to_fp16(block_scale);
+            memcpy(scales + index * sizeof(scale), &scale, sizeof(scale));
+#if defined(GGML_CANN_QUANT_310P_CUBE) && defined(__aarch64__) && defined(__ARM_NEON)
+            const auto abs_q = vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(q)));
+            const int qmax = vmaxvq_u8(abs_q);
+#else
+            int qmax = 0;
+            for (size_t i = 0; i < group_size; ++i) {
+                qmax = std::max(qmax, std::abs(int(q[i])));
+            }
+#endif
+            amax = std::max(amax, qmax * std::abs(block_scale));
+        }
+    }
+    const ggml_fp16_t channel_scale = ggml_fp32_to_fp16(std::min(amax / 127.0f, 65504.0f));
+    const float d = ggml_fp16_to_fp32(channel_scale);
+    const float inverse = d > 0.0f ? 1.0f / d : 0.0f;
+    for (size_t g = 0; g < k / group_size; ++g) {
+        const size_t index = g * width + row;
+        auto * q = reinterpret_cast<int8_t *>(tile + index * group_size);
+        ggml_fp16_t scale;
+        memcpy(&scale, scales + index * sizeof(scale), sizeof(scale));
+        const float block_scale = ggml_fp16_to_fp32(scale);
+        const float multiplier = std::isfinite(block_scale) ? block_scale * inverse : 0.0f;
+#if defined(GGML_CANN_QUANT_310P_CUBE) && defined(__aarch64__) && defined(__ARM_NEON)
+        const auto v = vld1q_s8(q);
+        vst1q_s8(q, vcombine_s8(ggml_cann_requantize(vget_low_s8(v), multiplier),
+                                ggml_cann_requantize(vget_high_s8(v), multiplier)));
+#else
+        for (size_t i = 0; i < group_size; ++i) {
+            q[i] = static_cast<int8_t>(std::clamp(std::nearbyint(q[i] * multiplier), -128.0f, 127.0f));
+        }
+#endif
+        memcpy(scales + index * sizeof(channel_scale), &channel_scale, sizeof(channel_scale));
+    }
+}
+
+static void ggml_cann_quant_store_channel_row(uint8_t * tile, size_t width, size_t row, std::vector<float> & decoded) {
+    constexpr size_t group_size = 16;
+    const size_t k = decoded.size();
+    const float amax = ggml_cann_quant_abs_max(decoded);
+    const ggml_fp16_t scale = ggml_fp32_to_fp16(std::min(amax / 127.0f, 65504.0f));
+    const float d = ggml_fp16_to_fp32(scale);
+    const float inverse = d > 0.0f ? 1.0f / d : 0.0f;
+    auto * scales = tile + width * k;
+    for (size_t g = 0; g < k / group_size; ++g) {
+        const size_t index = g * width + row;
+        auto * q = reinterpret_cast<int8_t *>(tile + index * group_size);
+        const auto * src = decoded.data() + g * group_size;
+        ggml_cann_requantize_float(src, q, group_size, inverse);
+        memcpy(scales + index * sizeof(scale), &scale, sizeof(scale));
+    }
+}
+
+static void ggml_cann_quant_store_weight_only(const ggml_tensor * tensor, size_t first, size_t rows,
+                                               cann_quant_row_layout layout, const uint8_t * packed) {
+    constexpr size_t fractal = 16;
+    const size_t tile = ggml_cann_quant_310p_weight_only_cols(tensor);
+    const size_t k = tensor->ne[0];
+    const size_t n = tensor->ne[1];
+    const bool q4 = tensor->type == GGML_TYPE_Q4_0;
+    const bool raw = ggml_cann_quant_310p_raw_weight(tensor) && tensor->type != GGML_TYPE_Q6_K;
+    const auto to_float = raw ? ggml_get_type_traits(tensor->type)->to_float : nullptr;
+    GGML_ASSERT(!raw || to_float);
+    std::vector<float> decoded(raw ? k : 0);
+    const bool per_channel = ggml_cann_quant_310p_weight_only_channel();
+    const size_t row_bytes = k + k / fractal * sizeof(ggml_fp16_t);
+    const size_t begin = first / tile * tile;
+    const size_t last = (first + rows - 1) / tile * tile;
+    const size_t end = std::min(n, last + tile);
+    auto * device = static_cast<char *>(tensor->data) + n * layout.stride + begin * row_bytes;
+    std::vector<uint8_t> weight((end - begin) * row_bytes);
+    if (first != begin) {
+        const size_t bytes = std::min(tile, n - begin) * row_bytes;
+        ACL_CHECK(aclrtMemcpy(weight.data(), bytes, device, bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+    }
+    if (first + rows != end && (last != begin || first == begin)) {
+        const size_t bytes = (end - last) * row_bytes;
+        const size_t offset = (last - begin) * row_bytes;
+        ACL_CHECK(aclrtMemcpy(weight.data() + offset, bytes, device + offset, bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        const size_t row = first + r;
+        const size_t col = row / tile * tile;
+        const size_t width = std::min(tile, n - col);
+        auto * block = weight.data() + (col - begin) * row_bytes;
+        const size_t row_in_tile = row % tile;
+        const auto * src = packed + r * layout.stride;
+        if (tensor->type == GGML_TYPE_Q6_K) {
+            ggml_cann_quant_store_q6_row(block, k, width, row_in_tile, src);
+            continue;
+        }
+        if (raw) {
+            to_float(src, decoded.data(), k);
+            ggml_cann_quant_store_channel_row(block, width, row_in_tile, decoded);
+            continue;
+        }
+        const auto * src_scale = src + layout.scale_offset;
+        const size_t group_bytes = q4 ? QK4_0 / 2 : QK8_0;
+        auto get_scale = [&](size_t group) {
+            ggml_fp16_t d;
+            memcpy(&d, src_scale + group * sizeof(d), sizeof(d));
+            const float f = ggml_fp16_to_fp32(d);
+            return std::isfinite(f) ? f : 0.0f;
+        };
+#if !defined(GGML_CANN_QUANT_310P_CUBE) || !defined(__aarch64__) || !defined(__ARM_NEON)
+        auto get_quant = [q4](const uint8_t * q, size_t j) {
+            return q4 ? int((q[j % 16] >> (j >= 16 ? 4 : 0)) & 15) - 8 : int(int8_t(q[j]));
+        };
+#endif
+        ggml_fp16_t channel_scale = 0;
+        float inverse = 0.0f;
+        if (per_channel) {
+            float amax = 0.0f;
+            for (size_t c = 0; c < k / QK8_0; ++c) {
+                const auto * q = src + c * group_bytes;
+#if defined(GGML_CANN_QUANT_310P_CUBE) && defined(__aarch64__) && defined(__ARM_NEON)
+                int8x16_t lo, hi;
+                ggml_cann_unpack_group(q, q4, lo, hi);
+                const int qmax = vmaxvq_u8(vmaxq_u8(vreinterpretq_u8_s8(vabsq_s8(lo)),
+                                                    vreinterpretq_u8_s8(vabsq_s8(hi))));
+#else
+                int qmax = 0;
+                for (size_t j = 0; j < QK8_0; ++j) {
+                    qmax = std::max(qmax, std::abs(get_quant(q, j)));
+                }
+#endif
+                amax = std::max(amax, qmax * std::abs(get_scale(c)));
+            }
+            channel_scale = ggml_fp32_to_fp16(std::min(amax / 127.0f, 65504.0f));
+            const float d = ggml_fp16_to_fp32(channel_scale);
+            inverse = d > 0.0f ? 1.0f / d : 0.0f;
+        }
+        for (size_t c = 0; c < k / QK8_0; ++c) {
+            auto * dst = block + (2 * c * width + row_in_tile) * fractal;
+            auto * dst_scale = block + width * k + (2 * c * width + row_in_tile) * sizeof(ggml_fp16_t);
+            if (per_channel) {
+                const auto * q = src + c * group_bytes;
+                const float multiplier = get_scale(c) * inverse;
+#if defined(GGML_CANN_QUANT_310P_CUBE) && defined(__aarch64__) && defined(__ARM_NEON)
+                int8x16_t lo, hi;
+                ggml_cann_unpack_group(q, q4, lo, hi);
+                vst1q_s8(reinterpret_cast<int8_t *>(dst), vcombine_s8(
+                    ggml_cann_requantize(vget_low_s8(lo), multiplier), ggml_cann_requantize(vget_high_s8(lo), multiplier)));
+                vst1q_s8(reinterpret_cast<int8_t *>(dst + width * fractal), vcombine_s8(
+                    ggml_cann_requantize(vget_low_s8(hi), multiplier), ggml_cann_requantize(vget_high_s8(hi), multiplier)));
+#else
+                for (size_t j = 0; j < QK8_0; ++j) {
+                    const auto value = std::clamp(std::nearbyint(get_quant(q, j) * multiplier), -128.0f, 127.0f);
+                    dst[j < fractal ? j : width * fractal + j - fractal] = static_cast<int8_t>(value);
+                }
+#endif
+            } else if (q4) {
+                const auto * q = src + c * fractal;
+                for (size_t i = 0; i < fractal; ++i) {
+                    dst[i] = int(q[i] & 15) - 8;
+                    dst[width * fractal + i] = int(q[i] >> 4) - 8;
+                }
+            } else {
+                const auto * q = src + c * QK8_0;
+                memcpy(dst, q, fractal);
+                memcpy(dst + width * fractal, q + fractal, fractal);
+            }
+            if (per_channel) {
+                memcpy(dst_scale, &channel_scale, sizeof(channel_scale));
+            } else {
+                memcpy(dst_scale, src_scale + c * sizeof(ggml_fp16_t), sizeof(ggml_fp16_t));
+            }
+            memcpy(dst_scale + width * sizeof(ggml_fp16_t), dst_scale, sizeof(ggml_fp16_t));
+        }
+    }
+    ACL_CHECK(aclrtMemcpy(device, weight.size(), weight.data(), weight.size(), ACL_MEMCPY_HOST_TO_DEVICE));
+}
+
+static void ggml_cann_quant_transfer_raw(ggml_backend_cann_buffer_context & ctx, const ggml_tensor * tensor,
+                                        const void * data, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+    if (tensor->view_src != nullptr) {
+        GGML_ASSERT(offset <= SIZE_MAX - tensor->view_offs);
+        offset += tensor->view_offs;
+        tensor = tensor->view_src;
+    }
+    GGML_ASSERT(offset <= ggml_nbytes(tensor) && size <= ggml_nbytes(tensor) - offset);
+    const size_t stride = ggml_row_size(tensor->type, tensor->ne[0]);
+    const size_t first = offset / stride;
+    const size_t skip = offset % stride;
+    const size_t rows = (skip + size - 1) / stride + 1;
+    auto * device = static_cast<uint8_t *>(tensor->data) + first * stride;
+    auto * src = static_cast<const uint8_t *>(data);
+    std::vector<uint8_t> partial;
+    std::lock_guard<std::mutex> lock(ctx.tracker_mutex);
+    if (skip != 0 || size % stride != 0) {
+        partial.resize(rows * stride);
+        ACL_CHECK(aclrtMemcpy(partial.data(), partial.size(), device, partial.size(), ACL_MEMCPY_DEVICE_TO_HOST));
+        memcpy(partial.data() + skip, data, size);
+        src = partial.data();
+    }
+    ACL_CHECK(aclrtMemcpy(device + skip, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
+#ifdef GGML_CANN_QUANT_310P_CUBE
+    if (ggml_cann_quant_310p_cube_weight(tensor)) {
+        ggml_cann_quant_store_cube(tensor, first, rows, { 0, int64_t(stride) }, src);
+        return;
+    }
+#endif
+    ggml_cann_quant_store_weight_only(tensor, first, rows, { 0, int64_t(stride) }, src);
+}
+
+static void ggml_cann_quant_transfer(ggml_backend_cann_buffer_context & ctx, const ggml_tensor * tensor,
+                                     void * data, size_t offset, size_t size, bool upload) {
+    if (size == 0) {
+        return;
+    }
+    if (tensor->view_src != nullptr) {
+        GGML_ASSERT(tensor->type == tensor->view_src->type);
+        GGML_ASSERT(offset <= SIZE_MAX - tensor->view_offs);
+        offset += tensor->view_offs;
+        tensor = tensor->view_src;
+    }
+    GGML_ASSERT(tensor->view_src == nullptr && ggml_is_contiguous(tensor));
+    GGML_ASSERT(offset <= ggml_nbytes(tensor) && size <= ggml_nbytes(tensor) - offset);
+    static_assert(QK4_0 == cann_quant_group_size && QK8_0 == cann_quant_group_size, "quantization block size");
+    const bool q4 = tensor->type == GGML_TYPE_Q4_0;
+    const auto layout = cann_quant_layout(tensor->ne[0], q4 ? 4 : 8);
+    const size_t stride = layout.stride;
+    const size_t groups = tensor->ne[0] / cann_quant_group_size;
+    const size_t block_size = ggml_type_size(tensor->type);
+    const size_t quant_size = q4 ? QK4_0 / 2 : QK8_0;
+    const size_t row_size = ggml_row_size(tensor->type, tensor->ne[0]);
+    const size_t first = offset / row_size;
+    const size_t skip = offset % row_size;
+    const size_t rows = (skip + size - 1) / row_size + 1;
+    auto * device = static_cast<uint8_t *>(tensor->data) + first * stride;
+    auto * host = static_cast<uint8_t *>(data);
+    std::vector<uint8_t> packed(rows * stride);
+    std::vector<uint8_t> row(row_size);
+
+    std::lock_guard<std::mutex> lock(ctx.tracker_mutex);
+    if (!upload || skip != 0 || (skip + size) % row_size != 0) {
+        ACL_CHECK(aclrtMemcpy(packed.data(), packed.size(), device, packed.size(), ACL_MEMCPY_DEVICE_TO_HOST));
+    }
+
+    for (size_t i = 0; i < rows; ++i) {
+        auto * quants = packed.data() + i * stride;
+        auto * scales = quants + layout.scale_offset;
+        const size_t begin = i == 0 ? skip : 0;
+        const size_t length = std::min(size, row_size - begin);
+
+        if (!upload || length != row_size) {
+            for (size_t b = 0; b < groups; ++b) {
+                auto * block = row.data() + b * block_size;
+                memcpy(block, scales + b * sizeof(ggml_fp16_t), sizeof(ggml_fp16_t));
+                memcpy(block + sizeof(ggml_fp16_t), quants + b * quant_size, quant_size);
+            }
+        }
+        if (upload) {
+            const uint8_t * canonical = host;
+            if (length != row_size) {
+                memcpy(row.data() + begin, host, length);
+                canonical = row.data();
+            }
+            for (size_t b = 0; b < groups; ++b) {
+                const auto * block = canonical + b * block_size;
+                memcpy(scales + b * sizeof(ggml_fp16_t), block, sizeof(ggml_fp16_t));
+                memcpy(quants + b * quant_size, block + sizeof(ggml_fp16_t), quant_size);
+            }
+        } else {
+            memcpy(host, row.data() + begin, length);
+        }
+        host += length;
+        size -= length;
+    }
+    if (upload) {
+        ACL_CHECK(aclrtMemcpy(device, packed.size(), packed.data(), packed.size(), ACL_MEMCPY_HOST_TO_DEVICE));
+#ifdef GGML_CANN_QUANT_310P_CUBE
+        if (ggml_cann_quant_310p_cube_weight(tensor)) {
+            ggml_cann_quant_store_cube(tensor, first, rows, layout, packed.data());
+        }
+#endif
+        if (ggml_cann_quant_310p_weight_only_weight(tensor)) {
+            ggml_cann_quant_store_weight_only(tensor, first, rows, layout, packed.data());
+        }
+    }
+}
+#endif
+
 static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *         tensor,
                                                 const void *          data,
@@ -1282,10 +1825,25 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cann_set_device(ctx->device);
 
+#ifdef ASCEND_310P
+    if (ggml_cann_quant_has_raw_copy(tensor)) {
+        ggml_cann_quant_transfer_raw(*ctx, tensor, data, offset, size);
+        return;
+    }
+    if (need_transform(tensor->type)) {
+        ggml_cann_quant_transfer(*ctx, tensor, const_cast<void *>(data), offset, size, true);
+        return;
+    }
+#endif
+
     // Only check env once.
     static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
 
+#ifdef ASCEND_310P
+    bool is_quantized = false;
+#else
     bool is_quantized = need_transform(tensor->type);
+#endif
     bool is_nz        = !is_quantized && tensor->type != GGML_TYPE_BF16 && weight_to_nz &&
                  is_matmul_weight((const ggml_tensor *) tensor);
 
@@ -1372,6 +1930,12 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     ggml_cann_set_device(ctx->device);
 
+#ifdef ASCEND_310P
+    if (need_transform(tensor->type)) {
+        ggml_cann_quant_transfer(*ctx, tensor, data, offset, size, false);
+        return;
+    }
+#endif
     if (!need_transform(tensor->type)) {
         ACL_CHECK(aclrtMemcpy(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
     } else {
@@ -1551,6 +2115,11 @@ static size_t ggml_backend_cann_buffer_type_get_alignment(ggml_backend_buffer_ty
  */
 static size_t ggml_backend_cann_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft,
                                                            const ggml_tensor *        tensor) {
+#ifdef ASCEND_310P
+    if (need_transform(tensor->type) || ggml_cann_quant_has_raw_copy(tensor)) {
+        return ggml_cann_quant_stored_bytes(tensor);
+    }
+#endif
     size_t  size = ggml_nbytes(tensor);
     int64_t ne0  = tensor->ne[0];
 
@@ -1711,6 +2280,14 @@ static void * ggml_cann_host_malloc(size_t size) {
     if (err != ACL_SUCCESS) {
         GGML_LOG_WARN("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__, size / 1024.0 / 1024.0,
                       aclGetRecentErrMsg());
+        return nullptr;
+    }
+    // ggml_backend_cpu_buffer_from_ptr requires TENSOR_ALIGNMENT; some CANN
+    // runtimes return host pointers that are not sufficiently aligned.
+    if (hostPtr != nullptr && (reinterpret_cast<uintptr_t>(hostPtr) % TENSOR_ALIGNMENT) != 0) {
+        GGML_LOG_WARN("%s: pinned host ptr %p not %d-byte aligned; falling back to pageable CPU buffer\n", __func__,
+                      hostPtr, (int) TENSOR_ALIGNMENT);
+        ACL_CHECK(aclrtFreeHost(hostPtr));
         return nullptr;
     }
     return hostPtr;
@@ -2250,6 +2827,32 @@ static bool ggml_cann_can_fuse(const struct ggml_cgraph *          cgraph,
 }
 
 /**
+ * @brief True when dst's storage overlaps the cached input tensor's storage.
+ *
+ * Used to drop W8A8 activation (and similar) caches after an in-graph write
+ * may have changed the bytes those caches were derived from.
+ */
+static bool ggml_cann_overwrites(const ggml_tensor * input, const ggml_tensor * dst) {
+    if (input == nullptr) {
+        return false;
+    }
+    const auto src_data = reinterpret_cast<uintptr_t>(input->data);
+    const auto dst_data = reinterpret_cast<uintptr_t>(dst->data);
+    return dst_data >= src_data ? dst_data - src_data < ggml_nbytes(input) : src_data - dst_data < ggml_nbytes(dst);
+}
+
+static void ggml_cann_invalidate_cached_inputs(ggml_backend_cann_context & ctx, const ggml_tensor * dst) {
+#ifdef GGML_CANN_QUANT_310P_CUBE
+    if (ggml_cann_overwrites(ctx.quant_activation_input, dst)) {
+        ctx.quant_activation_input = nullptr;
+    }
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+#endif
+}
+
+/**
  * @brief Evaluate the computation graph and optionally capture or execute it using CANN graph API.
  *
  * If CANN graph execution is enabled and graph capture is required, this function begins
@@ -2280,6 +2883,8 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
             ggml_tensor * node = cgraph->nodes[i];
             if (opt_fusion) {
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
+                    ggml_cann_invalidate_cached_inputs(*cann_ctx, node);
+                    ggml_cann_invalidate_cached_inputs(*cann_ctx, cgraph->nodes[i + 1]);
                     ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
                     i++;
                     continue;
@@ -2295,7 +2900,11 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                 continue;
             }
 
+            ggml_cann_invalidate_cached_inputs(*cann_ctx, node);
             bool ok = ggml_cann_compute_forward(*cann_ctx, node);
+            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_ROPE) {
+                ggml_cann_invalidate_cached_inputs(*cann_ctx, node);
+            }
             if (!ok) {
                 GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
             }
@@ -2337,6 +2946,11 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
 
     // calculate rope cache for fist layer in current device.
     cann_ctx->rope_cache.cached = false;
+#ifdef GGML_CANN_QUANT_310P_CUBE
+    // Drop W8A8 activation cache across graphs: ggml_tensor* addresses are often
+    // reused after each test/context free, which would otherwise skip re-quantize.
+    cann_ctx->quant_activation_input = nullptr;
+#endif
 
     bool graph_capture_required = false;
 #ifdef USE_ACL_GRAPH
@@ -2466,8 +3080,15 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_Q4_0:
 #ifdef ASCEND_310P
-                        // Q4 && Q8 per group is not support on 310p device
-                        return false;
+                    case GGML_TYPE_Q4_1:
+                    case GGML_TYPE_Q5_0:
+                    case GGML_TYPE_Q5_1:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_Q8_1:
+                    case GGML_TYPE_Q8_K:
+                        return ggml_cann_quant_310p_supports(op);
 #else
                         // only support contiguous for quantized types.
                         return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
@@ -2489,8 +3110,7 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
 #ifdef ASCEND_310P
-                    // Q4 && Q8 per group is not support on 310p device
-                    return false;
+                    return ggml_cann_quant_310p_supports(op);
 #else
                     // only support contiguous for quantized types.
                     return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
@@ -2506,9 +3126,17 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                     case GGML_TYPE_F16:
 #ifndef ASCEND_310P
                     case GGML_TYPE_BF16:
+                        return true;
 #endif
+#ifdef ASCEND_310P
+                        return true;
+                    case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_Q4_0:
+                        return ggml_cann_quant_310p_supports(op);
+#else
                     case GGML_TYPE_Q8_0:
                         return true;
+#endif
                     default:
                         return false;
                 }

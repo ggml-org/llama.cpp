@@ -21,6 +21,7 @@
  */
 
 #include "aclnn_ops.h"
+#include "quant-310p.h"
 
 #include "ggml-impl.h"
 #include "ggml.h"
@@ -66,7 +67,11 @@
 #include <aclnnop/aclnn_permute.h>
 #include <aclnnop/aclnn_pow.h>
 #include <aclnnop/aclnn_pow_tensor_tensor.h>
-#include <aclnnop/aclnn_recurrent_gated_delta_rule.h>
+#if defined(__has_include)
+#    if __has_include(<aclnnop/aclnn_recurrent_gated_delta_rule.h>)
+#        include <aclnnop/aclnn_recurrent_gated_delta_rule.h>
+#    endif
+#endif
 #include <aclnnop/aclnn_reduce_sum.h>
 #include <aclnnop/aclnn_reflection_pad1d.h>
 #include <aclnnop/aclnn_repeat.h>
@@ -74,7 +79,11 @@
 #include <aclnnop/aclnn_rms_norm.h>
 #include <aclnnop/aclnn_roll.h>
 #include <aclnnop/aclnn_softmax.h>
-#include <aclnnop/aclnn_softmax_cross_entropy_with_logits.h>
+#if defined(__has_include)
+#    if __has_include(<aclnnop/aclnn_softmax_cross_entropy_with_logits.h>)
+#        include <aclnnop/aclnn_softmax_cross_entropy_with_logits.h>
+#    endif
+#endif
 #include <aclnnop/aclnn_sub.h>
 #include <aclnnop/aclnn_sum.h>
 #include <aclnnop/aclnn_threshold.h>
@@ -629,6 +638,7 @@ void ggml_cann_l2_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cann_cross_entropy_loss(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+#if defined(__has_include) && __has_include(<aclnnop/aclnn_softmax_cross_entropy_with_logits.h>)
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
 
@@ -691,6 +701,11 @@ void ggml_cann_cross_entropy_loss(ggml_backend_cann_context & ctx, ggml_tensor *
         ggml_cann_create_tensor(dst->data, ACL_FLOAT, sizeof(float), total_sum_ne, total_sum_nb, 1);
 
     GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_total_sum.get(), scale_factor.get(), acl_dst.get());
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("CANN: SoftmaxCrossEntropyWithLogits not available in this CANN version");
+#endif
 }
 
 void ggml_cann_group_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
@@ -2009,6 +2024,12 @@ void ggml_cann_get_rows(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
                                src_cast_nb);
             }
             break;
+#ifdef ASCEND_310P
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+            ggml_cann_quant_310p(ctx, dst);
+            break;
+#else
         case GGML_TYPE_Q8_0:
             {
                 // Dequantize Q8_0 to dst type, then gather.
@@ -2059,6 +2080,7 @@ void ggml_cann_get_rows(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
                                dequant_nb);
                 break;
             }
+#endif
         default:
             GGML_ABORT("Unsupported tensor type for GGML_OP_GET_ROWS");
             break;
@@ -2388,7 +2410,19 @@ void ggml_cann_mul_mat(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
             break;
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
+#ifdef ASCEND_310P
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_1:
+        case GGML_TYPE_Q8_K:
+            ggml_cann_quant_310p(ctx, dst);
+#else
             ggml_cann_mul_mat_quant(ctx, dst, type);
+#endif
             break;
         default:
             GGML_ABORT("Unsupported type for mul_mat");
@@ -2947,6 +2981,11 @@ void ggml_cann_rope(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     // init ctx.rope_cos/rope_sin cache
     aclnn_rope_cache_init(ctx, dst, corr_dims, ext_factor, theta_scale, freq_scale, attn_factor, is_neox, sections,
                           mrope_used, is_imrope, is_vision, rope_dims);
+#ifdef GGML_CANN_QUANT_310P
+    if (rope_dims == ne00 && ggml_cann_rope_310p(ctx, dst, is_neox)) {
+        return;
+    }
+#endif
 
     // Cache is generated with ne00 dimensions, so we use ne00 for reshape
     int64_t sin_reshape_ne[4] = { rope_dims, 1, ne02, 1 };
@@ -3867,7 +3906,11 @@ void ggml_cann_mul_mat_id(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
             break;
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q8_0:
+#ifdef ASCEND_310P
+            ggml_cann_quant_310p(ctx, dst);
+#else
             ggml_cann_mul_mat_id_quant(ctx, dst);
+#endif
             break;
         default:
             GGML_ABORT("Unsupported type for mul_mat_id");
