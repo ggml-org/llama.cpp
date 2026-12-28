@@ -991,6 +991,9 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // Trailing KV slots share the weights and device of these layers.
+    std::vector<uint32_t> layer_reuse;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models

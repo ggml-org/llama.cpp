@@ -38,7 +38,8 @@
 		size = 'size-5'
 	}: Props = $props();
 
-	let parsedId = $derived(ModelsService.parseModelId(option.model));
+	let model = $derived(option.model);
+	let parsedId = $derived(ModelsService.parseModelId(model));
 	let orgName = $derived(parsedId.orgName);
 	// A row names neither flag: a family heading already carries the base org, so a
 	// grouped list shows the repo's own org, and an ungrouped one the base org with the
@@ -74,7 +75,7 @@
 
 		let cancelled = false;
 
-		void HuggingFaceService.getBaseModel(option.model)
+		void HuggingFaceService.getBaseModel(model)
 			.then((base) => {
 				if (!cancelled && base?.org) fetchedBaseModelOrg = base.org;
 			})

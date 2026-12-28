@@ -4713,11 +4713,16 @@ ssize_t write_request_line(Stream &strm, const std::string &method,
   return strm.write(s.data(), s.size());
 }
 
-ssize_t write_response_line(Stream &strm, int status) {
+ssize_t write_response_line(Stream &strm, int status,
+                                   const std::string &reason = std::string()) {
   std::string s = "HTTP/1.1 ";
   s += std::to_string(status);
   s += ' ';
-  s += httplib::status_message(status);
+  if (reason.empty()) {
+    s += httplib::status_message(status);
+  } else {
+    s += reason;
+  }
   s += "\r\n";
   return strm.write(s.data(), s.size());
 }
@@ -6343,6 +6348,13 @@ bool is_request_target(const std::string &s) {
   return std::all_of(s.begin(), s.end(), is_field_vchar);
 }
 
+// RFC 9112 §4: reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
+bool is_reason_phrase(const std::string &s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) {
+    return c == '\t' || c == ' ' || is_field_vchar(c);
+  });
+}
+
 // RFC 9110 §7.2: the bytes of uri-host [ ":" port ], i.e. unreserved,
 // sub-delims, "%", ":" and the IP-literal brackets. An empty value is valid.
 bool is_host(const std::string &s) {
@@ -7484,8 +7496,8 @@ const char *status_message(int status) {
   case StatusCode::NetworkAuthenticationRequired_511:
     return "Network Authentication Required";
 
-  default:
   case StatusCode::InternalServerError_500: return "Internal Server Error";
+  default: return "";
   }
 }
 
@@ -8108,6 +8120,11 @@ void clear_content_provider(Response &res) {
 void clear_content(Response &res) {
   res.body.clear();
   clear_content_provider(res);
+}
+
+void replace_status(Response &res, int status) {
+  res.status = status;
+  res.reason.clear();
 }
 
 // The Content-Type of the old content goes with it.
@@ -10313,8 +10330,11 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
   }
 
   // Response line and headers
+  if (!detail::fields::is_reason_phrase(res.reason)) { res.reason.clear(); }
   detail::BufferStream bstrm;
-  if (!detail::write_response_line(bstrm, res.status)) { return false; }
+  if (!detail::write_response_line(bstrm, res.status, res.reason)) {
+    return false;
+  }
   if (header_writer_(bstrm, res.headers) <= 0) { return false; }
 
   // Combine a small body with the headers so the whole response leaves in a
@@ -10878,7 +10898,7 @@ bool Server::accept_loop(TaskQueue &task_queue) {
 // Call from a catch block. The response is a 500 unless the exception handler
 // sets another status. Returns whether the exception handler ran.
 bool Server::handle_exception(Request &req, Response &res) {
-  res.status = StatusCode::InternalServerError_500;
+  detail::replace_status(res, StatusCode::InternalServerError_500);
   if (!exception_handler_) { return false; }
   exception_handler_(req, res, std::current_exception());
   return true;
@@ -10961,7 +10981,7 @@ bool Server::routing(Request &req, Response &res, Stream &strm,
         if (content_reader_payload_too_large) {
           // Enforce the limit: override any status the handler may have set
           // and return false so the error path sends a plain 413 response.
-          res.status = StatusCode::PayloadTooLarge_413;
+          detail::replace_status(res, StatusCode::PayloadTooLarge_413);
           detail::clear_content(res);
           return false;
         }
@@ -11604,7 +11624,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       const auto &path = res.file_content_path_;
       auto mm = std::make_shared<detail::mmap>(path.c_str());
       if (!mm->is_open()) {
-        res.status = StatusCode::NotFound_404;
+        detail::replace_status(res, StatusCode::NotFound_404);
         output_error_log(Error::OpenFile, &req);
         file_open_error = true;
       } else {
@@ -11628,7 +11648,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       ret = write_response(strm, close_after_response, req, res);
     } else if (detail::range_error(req, res)) {
       detail::clear_content(res);
-      res.status = StatusCode::RangeNotSatisfiable_416;
+      detail::replace_status(res, StatusCode::RangeNotSatisfiable_416);
       ret = write_response(strm, close_after_response, req, res);
     } else {
       ret = write_response_with_content(strm, close_after_response, req, res);
@@ -13514,9 +13534,9 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
     }
   }
 
-  // Body
-  if ((res.status != StatusCode::NoContent_204) && req.method != "HEAD" &&
-      req.method != "CONNECT") {
+  auto process_body = res.status != StatusCode::NoContent_204 &&
+                      req.method != "HEAD" && req.method != "CONNECT";
+  if (process_body) {
     // Reject ambiguous framing (RFC 9112 §6.3). Unlike a request, a response
     // whose final transfer coding is not chunked is not ambiguous: its body
     // runs until the server closes the connection, so it is not rejected.
@@ -13531,20 +13551,23 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
         socket_should_be_closed_when_request_is_done_ = true;
       }
     }
+  }
 
-    // A redirect or a challenge the client answers itself is not the response
-    // the caller asked for.
-    std::map<std::string, std::string> auth;
-    auto answered_by_client = (follow_location_ && detail::is_redirect(res)) ||
-                              answers_auth_challenge(req, res, auth);
+  // A redirect or a challenge the client answers itself is not the response
+  // the caller asked for.
+  std::map<std::string, std::string> auth;
+  auto answered_by_client = (follow_location_ && detail::is_redirect(res)) ||
+                            answers_auth_challenge(req, res, auth);
 
-    if (req.response_handler && !answered_by_client) {
-      if (!req.response_handler(res)) {
-        error = Error::Canceled;
-        return false;
-      }
+  if (req.response_handler && !answered_by_client) {
+    if (!req.response_handler(res)) {
+      error = Error::Canceled;
+      return false;
     }
+  }
 
+  // Body
+  if (process_body) {
     auto out =
         req.content_receiver
             ? static_cast<ContentReceiverWithProgress>(
@@ -16512,6 +16535,14 @@ STACK_OF(X509_NAME) *
   return ca_list;
 }
 
+// A fixed buffer would drop the entries that do not fit
+std::string x509_name_to_string(const X509_NAME *name) {
+  auto str = X509_NAME_oneline(name, nullptr, 0);
+  if (!str) { return std::string(); }
+  auto se = detail::scope_exit([&] { OPENSSL_free(str); });
+  return std::string(str);
+}
+
 void free_verify_callback(void * /*parent*/, void *ptr,
                                  CRYPTO_EX_DATA * /*ad*/, int /*idx*/,
                                  long /*argl*/, void * /*argp*/) {
@@ -17137,9 +17168,7 @@ std::string get_cert_issuer_name(cert_t cert) {
   auto issuer_name = X509_get_issuer_name(x509);
   if (!issuer_name) return "";
 
-  char buf[256];
-  X509_NAME_oneline(issuer_name, buf, sizeof(buf));
-  return std::string(buf);
+  return impl::x509_name_to_string(issuer_name);
 }
 
 bool get_cert_sans(cert_t cert, std::vector<SanEntry> &sans) {
@@ -17375,11 +17404,7 @@ std::vector<std::string> get_ca_names(ctx_t ctx) {
       auto x509 = X509_OBJECT_get0_X509(obj);
       if (x509) {
         auto subject = X509_get_subject_name(x509);
-        if (subject) {
-          char buf[512];
-          X509_NAME_oneline(subject, buf, sizeof(buf));
-          names.push_back(buf);
-        }
+        if (subject) { names.push_back(impl::x509_name_to_string(subject)); }
       }
     }
   }
@@ -19117,6 +19142,26 @@ void set_wolfssl_password_cb(WOLFSSL_CTX *ctx, const char *password) {
       });
 }
 
+std::string asn1_string_to_string(WOLFSSL_ASN1_STRING *str) {
+  auto data = wolfSSL_ASN1_STRING_data(str);
+  auto len = wolfSSL_ASN1_STRING_length(str);
+  if (!data || len <= 0) { return std::string(); }
+  return std::string(reinterpret_cast<const char *>(data),
+                     static_cast<size_t>(len));
+}
+
+// With FP_ECC and HAVE_THREAD_LS, wolfSSL caches curve points per thread, and
+// each thread has to free its cache before it ends (without HAVE_THREAD_LS the
+// threads share one cache). Called wherever wolfSSL may fill the cache.
+void free_ecc_cache_at_thread_exit() {
+#if defined(FP_ECC) && defined(HAVE_THREAD_LS)
+  struct CacheReleaser {
+    ~CacheReleaser() { wc_ecc_fp_free(); }
+  };
+  static thread_local CacheReleaser releaser;
+#endif
+}
+
 } // namespace impl
 
 ctx_t create_client_context() {
@@ -19279,6 +19324,7 @@ bool set_client_cert_pem(ctx_t ctx, const char *cert, const char *key,
                                 const char *password) {
   if (!ctx || !cert || !key) { return false; }
   auto wctx = static_cast<impl::WolfSSLContext *>(ctx);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Load certificate
   int ret = wolfSSL_CTX_use_certificate_buffer(
@@ -19311,6 +19357,7 @@ bool set_client_cert_file(ctx_t ctx, const char *cert_path,
                                  const char *key_path, const char *password) {
   if (!ctx || !cert_path || !key_path) { return false; }
   auto wctx = static_cast<impl::WolfSSLContext *>(ctx);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Load certificate file
   int ret =
@@ -19404,6 +19451,7 @@ TlsError connect(session_t session) {
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
   int ret = wolfSSL_connect(wsession->ssl);
 
   if (ret == SSL_SUCCESS) {
@@ -19426,6 +19474,7 @@ TlsError accept(session_t session) {
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
   int ret = wolfSSL_accept(wsession->ssl);
 
   if (ret == SSL_SUCCESS) {
@@ -19453,6 +19502,7 @@ bool connect_nonblocking(session_t session, socket_t sock,
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Set socket to non-blocking mode
   detail::set_nonblocking(sock, true);
@@ -19497,6 +19547,7 @@ bool accept_nonblocking(session_t session, socket_t sock,
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Set socket to non-blocking mode
   detail::set_nonblocking(sock, true);
@@ -19705,42 +19756,28 @@ bool verify_hostname(cert_t cert, const char *hostname) {
   auto *san_names = static_cast<WOLF_STACK_OF(WOLFSSL_GENERAL_NAME) *>(
       wolfSSL_X509_get_ext_d2i(x509, NID_subject_alt_name, nullptr, nullptr));
 
-  if (san_names) {
-    int san_count = wolfSSL_sk_num(san_names);
-    for (int i = 0; i < san_count; i++) {
-      auto *names =
-          static_cast<WOLFSSL_GENERAL_NAME *>(wolfSSL_sk_value(san_names, i));
-      if (!names) continue;
+  auto matched = false;
+  auto san_count = san_names ? wolfSSL_sk_num(san_names) : 0;
+  for (int i = 0; i < san_count && !matched; i++) {
+    auto *names =
+        static_cast<WOLFSSL_GENERAL_NAME *>(wolfSSL_sk_value(san_names, i));
+    if (!names) continue;
 
-      if (!is_ip && names->type == WOLFSSL_GEN_DNS) {
-        // DNS name
-        unsigned char *dns_name = nullptr;
-        int dns_len = wolfSSL_ASN1_STRING_to_UTF8(&dns_name, names->d.dNSName);
-        if (dns_name && dns_len > 0) {
-          std::string san_name(reinterpret_cast<char *>(dns_name),
-                               static_cast<size_t>(dns_len));
-          XFREE(dns_name, nullptr, DYNAMIC_TYPE_OPENSSL);
-          if (detail::match_hostname(san_name, host_str)) {
-            wolfSSL_sk_free(san_names);
-            return true;
-          }
-        }
-      } else if (is_ip && names->type == WOLFSSL_GEN_IPADD) {
-        // IP address: only an iPAddress SAN of the same family (4 bytes for
-        // IPv4, 16 bytes for IPv6) may authenticate the host.
-        unsigned char *ip_data = wolfSSL_ASN1_STRING_data(names->d.iPAddress);
-        auto san_ip_len = wolfSSL_ASN1_STRING_length(names->d.iPAddress);
-        if (ip_data && san_ip_len == static_cast<int>(ip_len) &&
-            memcmp(ip_data, ip_bytes, ip_len) == 0) {
-          wolfSSL_sk_free(san_names);
-          return true;
-        }
-      }
+    if (!is_ip && names->type == WOLFSSL_GEN_DNS) {
+      auto san_name = impl::asn1_string_to_string(names->d.dNSName);
+      matched = !san_name.empty() && detail::match_hostname(san_name, host_str);
+    } else if (is_ip && names->type == WOLFSSL_GEN_IPADD) {
+      // IP address: only an iPAddress SAN of the same family (4 bytes for
+      // IPv4, 16 bytes for IPv6) may authenticate the host.
+      auto ip_data = wolfSSL_ASN1_STRING_data(names->d.iPAddress);
+      auto san_ip_len = wolfSSL_ASN1_STRING_length(names->d.iPAddress);
+      matched = ip_data && san_ip_len == static_cast<int>(ip_len) &&
+                memcmp(ip_data, ip_bytes, ip_len) == 0;
     }
-    wolfSSL_sk_free(san_names);
   }
+  wolfSSL_GENERAL_NAMES_free(san_names);
 
-  return false;
+  return matched;
 }
 
 uint64_t hostname_mismatch_code() {
@@ -19801,17 +19838,10 @@ bool get_cert_sans(cert_t cert, std::vector<SanEntry> &sans) {
 
     SanEntry entry;
     switch (name->type) {
-    case WOLFSSL_GEN_DNS: {
+    case WOLFSSL_GEN_DNS:
       entry.type = SanType::DNS;
-      unsigned char *dns_name = nullptr;
-      int dns_len = wolfSSL_ASN1_STRING_to_UTF8(&dns_name, name->d.dNSName);
-      if (dns_name && dns_len > 0) {
-        entry.value = std::string(reinterpret_cast<char *>(dns_name),
-                                  static_cast<size_t>(dns_len));
-        XFREE(dns_name, nullptr, DYNAMIC_TYPE_OPENSSL);
-      }
+      entry.value = impl::asn1_string_to_string(name->d.dNSName);
       break;
-    }
     case WOLFSSL_GEN_IPADD: {
       entry.type = SanType::IP;
       unsigned char *ip_data = wolfSSL_ASN1_STRING_data(name->d.iPAddress);
@@ -19836,35 +19866,19 @@ bool get_cert_sans(cert_t cert, std::vector<SanEntry> &sans) {
     }
     case WOLFSSL_GEN_EMAIL:
       entry.type = SanType::EMAIL;
-      {
-        unsigned char *email = nullptr;
-        int email_len = wolfSSL_ASN1_STRING_to_UTF8(&email, name->d.rfc822Name);
-        if (email && email_len > 0) {
-          entry.value = std::string(reinterpret_cast<char *>(email),
-                                    static_cast<size_t>(email_len));
-          XFREE(email, nullptr, DYNAMIC_TYPE_OPENSSL);
-        }
-      }
+      entry.value = impl::asn1_string_to_string(name->d.rfc822Name);
       break;
     case WOLFSSL_GEN_URI:
       entry.type = SanType::URI;
-      {
-        unsigned char *uri = nullptr;
-        int uri_len = wolfSSL_ASN1_STRING_to_UTF8(
-            &uri, name->d.uniformResourceIdentifier);
-        if (uri && uri_len > 0) {
-          entry.value = std::string(reinterpret_cast<char *>(uri),
-                                    static_cast<size_t>(uri_len));
-          XFREE(uri, nullptr, DYNAMIC_TYPE_OPENSSL);
-        }
-      }
+      entry.value =
+          impl::asn1_string_to_string(name->d.uniformResourceIdentifier);
       break;
     default: entry.type = SanType::OTHER; break;
     }
 
     if (!entry.value.empty()) { sans.push_back(std::move(entry)); }
   }
-  wolfSSL_sk_free(san_names);
+  wolfSSL_GENERAL_NAMES_free(san_names);
   return true;
 }
 

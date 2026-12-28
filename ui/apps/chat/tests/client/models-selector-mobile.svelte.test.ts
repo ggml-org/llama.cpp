@@ -2,7 +2,7 @@
 // desktop menu's search and sections, opening on the models in reach when there are any.
 
 import ModelsSelector from '#lib/components/app/models/ModelsSelector/ModelsSelector.svelte';
-import { SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { MODELS_SHEET_TEXT, SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ModelNameStyle, ServerRole } from '#lib/enums/index.ts';
 import { ModelsService } from '#lib/services/models.service.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
@@ -89,5 +89,25 @@ describe('model picker drawer on a phone', () => {
 
 		await expect.element(screen.getByRole('heading', { name: 'All models' })).toBeVisible();
 		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+	});
+
+	it('keeps reasoning beside the model button and closes it when the model picker opens', async () => {
+		const screen = render(ModelsSelector, { showReasoning: true });
+
+		await expect.element(screen.getByRole('button', { name: /Q4_K_M/ })).toBeVisible();
+		await expect.element(screen.getByRole('button', { name: 'Reasoning effort' })).toBeVisible();
+
+		await screen.getByRole('button', { name: 'Reasoning effort' }).click();
+
+		await expect.element(screen.getByRole('dialog')).toBeVisible();
+
+		await screen.getByRole('button', { name: /Q4_K_M/ }).click();
+
+		await expect
+			.element(screen.getByRole('heading', { name: MODELS_SHEET_TEXT.SELECT_MODEL }))
+			.toBeVisible();
+		await expect
+			.poll(() => screen.getByRole('heading', { name: 'Reasoning effort' }).query())
+			.toBeNull();
 	});
 });

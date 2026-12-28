@@ -15,24 +15,31 @@ struct Params {
     ne2: u32,
 };
 
-@group(0) @binding(0) var<storage, read_write> src0: array<f32>; // [n_embd, n_experts_used, n_token]
-@group(0) @binding(1) var<storage, read_write> src1: array<f32>; // [n_embd, n_experts]
-@group(0) @binding(2) var<storage, read_write> ids:  array<i32>; // [n_experts_used, n_token]
+#ifdef SRC_OVERLAP
 
-#ifdef INPLACE
-
-@group(0) @binding(3)
-var<uniform> params: Params;
+// src0 and src1 overlap, so they share one binding
+@group(0) @binding(0) var<storage, read_write> src0: array<f32>;
+@group(0) @binding(1) var<storage, read_write> ids:  array<i32>; // [n_experts_used, n_token]
+#define src1 src0
+#define DST_BINDING 2
 
 #else
 
-@group(0) @binding(3)
-var<storage, read_write> dst: array<f32>;
-
-@group(0) @binding(4)
-var<uniform> params: Params;
+@group(0) @binding(0) var<storage, read_write> src0: array<f32>; // [n_embd, n_experts_used, n_token]
+@group(0) @binding(1) var<storage, read_write> src1: array<f32>; // [n_embd, n_experts]
+@group(0) @binding(2) var<storage, read_write> ids:  array<i32>; // [n_experts_used, n_token]
+#define DST_BINDING 3
 
 #endif
+
+#ifdef INPLACE
+#define PARAMS_BINDING DST_BINDING
+#else
+@group(0) @binding(DST_BINDING) var<storage, read_write> dst: array<f32>;
+#define PARAMS_BINDING (DST_BINDING + 1)
+#endif
+
+@group(0) @binding(PARAMS_BINDING) var<uniform> params: Params;
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,

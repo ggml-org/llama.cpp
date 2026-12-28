@@ -102,6 +102,7 @@ enum llm_arch {
     LLM_ARCH_GLM4,
     LLM_ARCH_GLM4_MOE,
     LLM_ARCH_GLM_DSA,
+    LLM_ARCH_GLM_LOOP,
     LLM_ARCH_BITNET,
     LLM_ARCH_T5,
     LLM_ARCH_T5ENCODER,
@@ -637,6 +638,8 @@ enum llm_tensor {
     LLM_TENSOR_FFN_LATENT_UP,
     LLM_TENSOR_FFN_POST_CONV,
     LLM_TENSOR_FFN_RES_QUERY,
+    LLM_TENSOR_LOOP_GATE_0,
+    LLM_TENSOR_LOOP_GATE_1,
     LLM_TENSOR_LOOP_MSG_QUERY,
     LLM_TENSOR_LOOP_Q_CTRL_DOWN,
     LLM_TENSOR_LOOP_Q_CTRL_GAIN,
@@ -1075,4 +1078,5 @@ bool llm_arch_is_diffusion      (const llm_arch & arch);
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
+bool llm_arch_supports_act_bf16(const llm_arch & arch); // tested with BF16 activations, the other architectures use F32
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

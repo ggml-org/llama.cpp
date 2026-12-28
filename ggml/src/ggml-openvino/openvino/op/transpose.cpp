@@ -3,6 +3,7 @@
 #include "../utils.h"
 
 #include <openvino/op/transpose.hpp>
+#include <openvino/op/unsqueeze.hpp>
 
 namespace ov {
 namespace frontend {
@@ -41,8 +42,35 @@ OutputVector translate_transpose(const NodeContext & context) {
 
     auto input = process_view_input_new(context, 0);
 
+    // 2D weight Constants (e.g. Gemma 3 mm.input_projection.weight) and rank-3 stateful tensors have
+    // rank < 4; drop the leading identity axes from the 4D ggml permute_order to match input rank.
+    // When the permute moves a leading axis, unsqueeze the input to 4D instead.
+    std::vector<int64_t> order = permute_order;
+    const auto in_rank = input.get_partial_shape().rank();
+    if (in_rank.is_static() && in_rank.get_length() < 4) {
+        const int64_t r = in_rank.get_length();
+        const int64_t shift = 4 - r;
+        bool leading_identity = true;
+        for (int64_t i = 0; i < shift; ++i) {
+            leading_identity = leading_identity && permute_order[static_cast<size_t>(i)] == i;
+        }
+        if (leading_identity) {
+            order.resize(static_cast<size_t>(r));
+            for (int64_t i = 0; i < r; ++i) {
+                order[static_cast<size_t>(i)] = permute_order[static_cast<size_t>(i + shift)] - shift;
+            }
+        } else {
+            std::vector<int64_t> axes(static_cast<size_t>(shift));
+            for (int64_t i = 0; i < shift; ++i) {
+                axes[static_cast<size_t>(i)] = i;
+            }
+            input = std::make_shared<ov::op::v0::Unsqueeze>(
+                input, ov::op::v0::Constant::create(ov::element::i64, {axes.size()}, axes));
+        }
+    }
+
     auto res = std::make_shared<ov::op::v1::Transpose>(
-        input, ov::op::v0::Constant::create(ov::element::i64, {4}, permute_order));
+        input, ov::op::v0::Constant::create(ov::element::i64, {order.size()}, order));
     return rename_outputs_with_suffix({res}, context.get_name());
 }
 
