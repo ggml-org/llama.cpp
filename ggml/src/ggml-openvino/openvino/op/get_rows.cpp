@@ -2,6 +2,8 @@
 #include "../op_table.h"
 #include "../utils.h"
 
+#include "ggml-openvino/ggml-openvino-extra.h"
+
 #include <climits>
 #include <openvino/core/node.hpp>
 #include <openvino/core/node_output.hpp>
@@ -146,8 +148,17 @@ OutputVector translate_get_rows(const NodeContext & context) {
             // Work-around for a bug in ov cpu plugin for test-backend-ops
             data = std::make_shared<ov::op::v1::Reshape>(
                 data, get_dimensions(data.get_node_shared_ptr(), {2, 3}), false);
-            auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
-            res = std::make_shared<ov::op::v8::Gather>(data, indices, axis);
+            const auto & data_shape = data.get_partial_shape();
+            if (op_case == 1 && context.is_static() && !context.is_prefill() &&
+                ggml_openvino_npu_decode_lean_state_enabled() && data_shape.rank() == 2 && data_shape[0].is_static() &&
+                data_shape[0].get_length() == 1) {
+                // Recurrent state of a one-slot cache: the only row is the one to read, whatever the index
+                auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+                res = std::make_shared<ov::op::v0::Unsqueeze>(data, axis);
+            } else {
+                auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
+                res = std::make_shared<ov::op::v8::Gather>(data, indices, axis);
+            }
         } else {
             auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
             const auto data_4d = data;

@@ -4124,6 +4124,21 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         }
         infer_end_time = ggml_time_us();
     } else {
+        if (ggml_openvino_npu_decode_lean_state_enabled() &&
+            ggml_decoder->get_compute_params().cache_rs_reset_len > 0) {
+            // The decode graph has no reset Select: clear the rows to reset in the caches here
+            const auto & cp = ggml_decoder->get_compute_params();
+            for (const auto & name : ov_input_names_local) {
+                if (ggml_decoder->get_model_inputs().count(name) == 0) {
+                    continue;
+                }
+                const auto * cache = ggml_decoder->get_input_ggml_tensor(name);
+                if (GgmlOvDecoder::is_recurrent_cache(cache) && cache->data != nullptr) {
+                    std::memset(static_cast<char *>(cache->data) + cp.cache_rs_reset_idx * cache->nb[1], 0,
+                                cp.cache_rs_reset_len * cache->nb[1]);
+                }
+            }
+        }
         for (size_t i = 0; i < ov_input_names_local.size(); i++) {
             const auto & param_name = ov_input_names_local[i];
             auto input_tensor = get_ov_input_tensor_static_decode(ggml_decoder, param_name);

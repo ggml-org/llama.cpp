@@ -1658,6 +1658,11 @@ bool is_recurrent_cache_reset_case(const NodeContext & context) {
 
 OutputVector translate_recurrent_cache_reset(const NodeContext & context) {
     auto cache_rs = context.get_input(0);
+    // Lean state: the host clears the rows to reset (ov_graph_compute_static). Not renamed: it can be the Parameter,
+    // whose name binds the input tensor.
+    if (context.is_static() && !context.is_prefill() && ggml_openvino_npu_decode_lean_state_enabled()) {
+        return {cache_rs};
+    }
     auto cache_rs_reset_idx = context.get_input("cache_rs_reset_idx");
     auto cache_rs_reset_len = context.get_input("cache_rs_reset_len");
 
