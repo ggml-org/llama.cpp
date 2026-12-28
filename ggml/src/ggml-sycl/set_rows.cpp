@@ -237,8 +237,7 @@ static void k_set_rows(
     const int64_t dst_row = src1[calculate_offset<3>({nb10, nb11, nb12}, {i10, i11, i12}) / sizeof(TIdx)];
 
     const size_t src_offset = calculate_offset<3>({nb01, nb02, nb03}, {i01, i02, i03});
-    // not calculate_offset(), which is 32-bit: dst can be larger than 2 GiB
-    const size_t dst_offset = dst_row*nb1 + i02*nb2 + i03*nb3;
+    const size_t dst_offset = calculate_offset<3>({nb1, nb2, nb3}, {dst_row, i02, i03});
 
     dst[dst_offset / sizeof(TOut) + i00] = ggml_sycl_cast<TOut>(src0[src_offset / sizeof(TIn) + i00]);
 }
