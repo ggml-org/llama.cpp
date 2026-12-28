@@ -1,9 +1,5 @@
 #include "types.glsl"
 
-#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
-#define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
-#define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
-#define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
 // weight scale in data_fuse0; _VEC: per-output (dense) / per-expert (id), else scalar;
 // _2D (id only): per-channel-per-expert [n_out, n_expert]
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
@@ -90,23 +86,16 @@ vec4 load_b_vec4(uint idx) {
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
 #if defined(DATA_D_BF16)
-// bf16 dst: D and any fused bias/scale operands carry bf16, the f32 weight scale needs its own view
+// The weight scale stays f32 when the destination is bf16.
 layout (binding = 3) readonly buffer Fuse0f { float data_fuse0f[]; };
-#ifdef USE_NATIVE_BF16
-#define FUSE_READ(x) float(x)
-#else
-#define FUSE_READ(x) bf16_to_fp32(uint32_t(x))
-#endif
 #define WEIGHT_SCALE_READ(idx) data_fuse0f[idx]
 #else
-#define FUSE_READ(x) float(x)
 #define WEIGHT_SCALE_READ(idx) data_fuse0[idx]
 #endif
 
 layout (binding = 3) readonly buffer Fuse0 {D_TYPE data_fuse0[];};
-layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
 
 #ifdef MUL_MAT_ID
-layout (binding = 5) readonly buffer IDS {int data_ids[];};
+layout (binding = 4) readonly buffer IDS {int data_ids[];};
 #endif
 

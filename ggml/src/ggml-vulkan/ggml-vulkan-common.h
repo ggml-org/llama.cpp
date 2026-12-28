@@ -154,8 +154,11 @@ enum vk_mul_mat_path {
     VK_MUL_MAT_MAT,            // matmul
 };
 vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+bool ggml_vk_can_use_mul_mat_small_k(const vk_device & device, const ggml_tensor * dst);
 bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
 vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y);
+vk_pipeline ggml_vk_mat_vec_p021_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+vk_pipeline ggml_vk_mat_vec_nc_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst);
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
 
 // flash-attn

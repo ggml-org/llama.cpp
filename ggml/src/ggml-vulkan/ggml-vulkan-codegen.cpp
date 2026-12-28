@@ -1369,14 +1369,29 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
     switch (node->op) {
         case GGML_OP_MUL_MAT:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+                if (ggml_vk_can_use_mul_mat_small_k(ctx->device, node)) {
+                    return { node->src[2] ? 0 : sizeof(vk_op_mul_mat_small_k_push_constants), 3 };
+                }
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
             }
-            return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+            switch (ggml_vk_mul_mat_path(ctx, node)) {
+                case VK_MUL_MAT_VEC:
+                    return { scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
+                // These paths apply weight scales in a later dispatch.
+                case VK_MUL_MAT_VEC_P021:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_p021_push_constants), 4 };
+                case VK_MUL_MAT_VEC_NC:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_nc_push_constants), 4 };
+                case VK_MUL_MAT_SMALL_K:
+                    return { node->src[2] ? 0 : sizeof(vk_op_mul_mat_small_k_push_constants), 3 };
+                default:
+                    return { 0, 0 };
+            }
         case GGML_OP_MUL_MAT_ID:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
@@ -1598,7 +1613,14 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     // Compile before skipping graph nodes or recording their memory dependencies.
     const ggml_tensor * node = ep.anchor;
     vk_pipeline anchor;
-    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+    const vk_mul_mat_path path = node->op == GGML_OP_MUL_MAT ? ggml_vk_mul_mat_path(ctx, node) : VK_MUL_MAT_VEC;
+    if (path == VK_MUL_MAT_VEC_P021) {
+        anchor = ggml_vk_mat_vec_p021_pipeline(ctx, node);
+    } else if (path == VK_MUL_MAT_VEC_NC) {
+        anchor = ggml_vk_mat_vec_nc_pipeline(ctx, node);
+    } else if (path == VK_MUL_MAT_SMALL_K) {
+        anchor = ctx->device->pipeline_mul_mat_small_k[node->src[0]->type];
+    } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
     } else {
