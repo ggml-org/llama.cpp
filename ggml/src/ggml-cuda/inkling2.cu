@@ -662,6 +662,9 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
             continue;
         }
 
+        const char * label = has_w ? (has_f ? "MUL+L2_NORM+SCALE+MUL" : "MUL+L2_NORM+SCALE")
+                                   : (has_f ? "L2_NORM+SCALE+MUL" : "L2_NORM+SCALE");
+        ggml_cuda_fusion_count(cuda_ctx->device, label);
         ggml_cuda_op_l2_clip(*cuda_ctx, x, w, l2, sc, f, dst);
         return n - 1;
     }
@@ -729,6 +732,7 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         ggml_get_op_params_f32(nd[0], 1), ggml_get_op_params_f32(nd[2], 1), ggml_get_op_params_f32(nd[6], 1), ggml_get_op_params_f32(nd[8], 1),
     };
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "SITU");
     ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9]);
     return n - 1;
 }
@@ -856,6 +860,7 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         return 0;
     }
 
+    ggml_cuda_fusion_count(cuda_ctx->device, match.norm_cur ? "RMS_NORM+DEPTH_MIX" : "DEPTH_MIX");
     ggml_cuda_op_depth_mix(*cuda_ctx, match.stack, match.cur, match.norm_cur, match.eps, match.query, match.scale,
                            match.dst);
     return n - 1;
@@ -944,6 +949,7 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
         return 0;
     }
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "LOOP_CTRL");
     ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
     return n - 1;
 }
@@ -1229,6 +1235,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.scale        = ggml_get_op_params_f32(sc, 0);
     args.bias         = ggml_get_op_params_f32(sc, 1);
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "SHORT_CONV");
     ggml_cuda_op_short_conv(*cuda_ctx, args);
     return n - 1;
 }
@@ -1274,6 +1281,7 @@ static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggm
         return 0;
     }
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "PAD+MUL_MAT+SUB");
     ggml_cuda_op_rel_bias(*cuda_ctx, w, r, s, dst);
     return 2;
 }
