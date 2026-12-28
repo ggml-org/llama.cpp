@@ -1638,6 +1638,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_MAMBA:
         case LLM_ARCH_MAMBA2:
         case LLM_ARCH_JAMBA:
+        case LLM_ARCH_ZAMBA2:
         case LLM_ARCH_FALCON_H1:
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
