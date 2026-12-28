@@ -1396,6 +1396,43 @@ static void test_filters(testing & t) {
         "3.14"
     );
 
+    test_template(t, "float from string with trailing garbage",
+        "{{ '1.5abc'|float }} {{ '12abc'|float(9.5) }} {{ '1 2'|float(9.5) }} {{ '1.5e'|float(9.5) }}",
+        json::object(),
+        "0.0 9.5 9.5 9.5"
+    );
+
+    test_template(t, "float from string with surrounding whitespace",
+        "{{ ' 1.5 '|float }} {{ '\t1.5\n'|float }} {{ '\u00A01.5'|float }} {{ '1.5\u00A0'|float }}",
+        json::object(),
+        "1.5 1.5 1.5 1.5"
+    );
+
+    test_template(t, "float from hex float string",
+        "{{ '0x1p3'|float(9.5) }} {{ '0x10'|float(9.5) }} {{ '0x1.8p3'|float(9.5) }}",
+        json::object(),
+        "9.5 9.5 9.5"
+    );
+
+    test_template(t, "float from string out of range",
+        "{{ '1e400'|float }} {{ '-1e400'|float }} {{ '1e-400'|float(9.5) }} {{ '-1e-400'|float(9.5) }}",
+        json::object(),
+        "inf -inf 0.0 -0.0"
+    );
+
+    test_template(t, "float from inf and nan string",
+        "{{ 'inf'|float }} {{ '-Infinity'|float }} {{ 'nan'|float }} "
+        "{{ 'nan(1)'|float(9.5) }} {{ 'infinityx'|float(9.5) }}",
+        json::object(),
+        "inf -inf nan 9.5 9.5"
+    );
+
+    test_template(t, "float from invalid string with non-float default",
+        "{{ 'abc'|float('x') }} {{ 'abc'|float(default='y') }} {{ 'abc'|float(9) }}",
+        json::object(),
+        "x y 9"
+    );
+
     test_template(t, "default with value",
         "{{ x|default('fallback') }}",
         {{"x", "actual"}},
