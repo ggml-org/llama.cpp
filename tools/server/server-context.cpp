@@ -2416,6 +2416,9 @@ private:
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
 
+        const bool context_full = !params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx;
+        const bool budget_exhausted = slot.stats.n_gen > 0 && !slot.has_budget();
+
         // search stop word and delete it
         if (!incomplete) {
             size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
@@ -2427,7 +2430,8 @@ private:
             if (stop_pos != std::string::npos) {
                 slot.generated.truncate(pos + stop_pos);
                 pos = std::min(slot.n_sent_text, slot.generated.text.size());
-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
+            } else if (slot.has_next_token && !context_full && !budget_exhausted && !llama_vocab_is_eog(vocab, result.tok)) {
+                // Only withhold a partial stop string if another token can complete it.
                 stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
                 send_text = stop_pos == std::string::npos;
             }
@@ -2453,7 +2457,7 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (context_full) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -2463,7 +2467,7 @@ private:
         }
 
         // check the limits
-        if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
+        if (slot.has_next_token && budget_exhausted) {
             slot.stop           = STOP_TYPE_LIMIT_TOKEN;
             slot.has_next_token = false;
 

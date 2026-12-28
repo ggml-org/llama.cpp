@@ -98,6 +98,23 @@ def test_completion_stream_vs_non_stream():
     assert content_stream == res_non_stream.body["content"]
 
 
+def test_completion_stream_partial_stop_at_token_limit():
+    server.start()
+    params = {
+        "prompt": "Hello",
+        "max_tokens": 1,
+        "grammar": 'root ::= "E"',
+        "stop": ["END"],
+    }
+    res = server.make_request("POST", "/completion", data=params)
+    assert res.status_code == 200
+    assert res.body["stop_type"] == "limit"
+    assert res.body["content"] == "E"
+
+    stream = server.make_stream_request("POST", "/completion", data={**params, "stream": True})
+    assert "".join(chunk["content"] for chunk in stream) == res.body["content"]
+
+
 def test_completion_connection_reuse():
     server.start()
     conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=30)
