@@ -1398,6 +1398,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
                 if (std::regex_search(tensor_name, pattern)) {
+                    switch (tn_tensor) {
+                        case LLM_TENSOR_FFN_DOWN_EXPS:
+                        case LLM_TENSOR_FFN_GATE_EXPS:
+                        case LLM_TENSOR_FFN_UP_EXPS:
+                        case LLM_TENSOR_FFN_GATE_UP_EXPS:
+                        case LLM_TENSOR_FFN_DOWN_CHEXPS:
+                        case LLM_TENSOR_FFN_GATE_CHEXPS:
+                        case LLM_TENSOR_FFN_UP_CHEXPS:
+                            has_expert_override = true;
+                            break;
+                        default:
+                            break;
+                    }
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
