@@ -18,10 +18,16 @@ layout (binding = 0) readonly buffer S {S_TYPE data_s[];};
 #define S_TO_FLOAT(x) float(x)
 #endif
 
+#if defined(A_TYPE_PACKED16)
+#define Q_TYPE A_TYPE_PACKED16
+#else
+#define Q_TYPE A_TYPE
+#endif
+
 #if defined(SET_ROWS)
 #include "generic_binary_head.glsl"
 layout (binding = 1) readonly buffer C {B_TYPE data_i[];};
-layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
+layout (binding = 2) writeonly buffer Q {Q_TYPE data_q[];};
 
 #if B_SIZE == 64
 #define DATA_I_SWIZZLE .x
@@ -31,7 +37,7 @@ layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
 
 #else
 #include "generic_unary_head.glsl"
-layout (binding = 1) writeonly buffer Q {A_TYPE data_q[];};
+layout (binding = 1) writeonly buffer Q {Q_TYPE data_q[];};
 #endif
 
 #if defined(DATA_A_Q4_0)
@@ -53,14 +59,23 @@ void quantize(uint dst_idx, uint src_idx)
 
     data_q[dst_idx].d = float16_t(d);
 
-    [[unroll]] for (int j = 0; j < QUANT_K_Q4_0/2; ++j) {
-        const float x0 = S_TO_FLOAT(data_s[src_idx + 0              + j])*id;
-        const float x1 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_0/2 + j])*id;
+    [[unroll]] for (int j = 0; j < QUANT_K_Q4_0/4; ++j) {
+        const int j0 = 2 * j;
+        const int j1 = 2 * j + 1;
 
-        const uint xi0 = min(15, int(x0 + 8.5));
-        const uint xi1 = min(15, int(x1 + 8.5));
+        const float x00 = S_TO_FLOAT(data_s[src_idx + 0              + j0])*id;
+        const float x01 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_0/2 + j0])*id;
+        const uint xi00 = min(15, int(x00 + 8.5));
+        const uint xi01 = min(15, int(x01 + 8.5));
+        const uint b0 = (xi00 | (xi01 << 4)) & 0xFFu;
 
-        data_q[dst_idx].qs[j]  = uint8_t(xi0 | (xi1 << 4));
+        const float x10 = S_TO_FLOAT(data_s[src_idx + 0              + j1])*id;
+        const float x11 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_0/2 + j1])*id;
+        const uint xi10 = min(15, int(x10 + 8.5));
+        const uint xi11 = min(15, int(x11 + 8.5));
+        const uint b1 = (xi10 | (xi11 << 4)) & 0xFFu;
+
+        data_q[dst_idx].qs[j] = uint16_t(b0 | (b1 << 8));
     }
 }
 #endif
@@ -84,14 +99,23 @@ void quantize(uint dst_idx, uint src_idx)
     data_q[dst_idx].d = float16_t(d);
     data_q[dst_idx].m = float16_t(vmin);
 
-    [[unroll]] for (int j = 0; j < QUANT_K_Q4_1/2; ++j) {
-        const float x0 = (S_TO_FLOAT(data_s[src_idx + 0              + j]) - vmin)*id;
-        const float x1 = (S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_1/2 + j]) - vmin)*id;
+    [[unroll]] for (int j = 0; j < QUANT_K_Q4_1/4; ++j) {
+        const int j0 = 2 * j;
+        const int j1 = 2 * j + 1;
 
-        const uint xi0 = min(15, int(x0 + 0.5));
-        const uint xi1 = min(15, int(x1 + 0.5));
+        const float x00 = (S_TO_FLOAT(data_s[src_idx + 0              + j0]) - vmin)*id;
+        const float x01 = (S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_1/2 + j0]) - vmin)*id;
+        const uint xi00 = min(15, int(x00 + 0.5));
+        const uint xi01 = min(15, int(x01 + 0.5));
+        const uint b0 = (xi00 | (xi01 << 4)) & 0xFFu;
 
-        data_q[dst_idx].qs[j]  = uint8_t(xi0 | (xi1 << 4));
+        const float x10 = (S_TO_FLOAT(data_s[src_idx + 0              + j1]) - vmin)*id;
+        const float x11 = (S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_1/2 + j1]) - vmin)*id;
+        const uint xi10 = min(15, int(x10 + 0.5));
+        const uint xi11 = min(15, int(x11 + 0.5));
+        const uint b1 = (xi10 | (xi11 << 4)) & 0xFFu;
+
+        data_q[dst_idx].qs[j] = uint16_t(b0 | (b1 << 8));
     }
 }
 #endif
@@ -116,16 +140,27 @@ void quantize(uint dst_idx, uint src_idx)
     data_q[dst_idx].d = float16_t(d);
 
     uint32_t qh = 0;
-    [[unroll]] for (int j = 0; j < QUANT_K_Q5_0/2; ++j) {
-        const float x0 = S_TO_FLOAT(data_s[src_idx + 0              + j])*id;
-        const float x1 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q5_0/2 + j])*id;
+    [[unroll]] for (int j = 0; j < QUANT_K_Q5_0/4; ++j) {
+        const int j0 = 2 * j;
+        const int j1 = 2 * j + 1;
 
-        const uint xi0 = min(31, int(x0 + 16.5));
-        const uint xi1 = min(31, int(x1 + 16.5));
+        const float x00 = S_TO_FLOAT(data_s[src_idx + 0              + j0])*id;
+        const float x01 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q5_0/2 + j0])*id;
+        const uint xi00 = min(31, int(x00 + 16.5));
+        const uint xi01 = min(31, int(x01 + 16.5));
+        const uint b0 = (xi00 & 0xfu) | ((xi01 & 0xfu) << 4);
+        qh |= ((xi00 & 0x10u) >> 4) << (j0 + 0);
+        qh |= ((xi01 & 0x10u) >> 4) << (j0 + QUANT_K_Q5_0/2);
 
-        data_q[dst_idx].qs[j]  = uint8_t((xi0 & 0xf) | ((xi1 & 0xf) << 4));
-        qh |= ((xi0 & 0x10u) >> 4) << (j + 0);
-        qh |= ((xi1 & 0x10u) >> 4) << (j + QUANT_K_Q5_0/2);
+        const float x10 = S_TO_FLOAT(data_s[src_idx + 0              + j1])*id;
+        const float x11 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q5_0/2 + j1])*id;
+        const uint xi10 = min(31, int(x10 + 16.5));
+        const uint xi11 = min(31, int(x11 + 16.5));
+        const uint b1 = (xi10 & 0xfu) | ((xi11 & 0xfu) << 4);
+        qh |= ((xi10 & 0x10u) >> 4) << (j1 + 0);
+        qh |= ((xi11 & 0x10u) >> 4) << (j1 + QUANT_K_Q5_0/2);
+
+        data_q[dst_idx].qs[j] = uint16_t(b0 | (b1 << 8));
     }
     data_q[dst_idx].qh[0] = uint16_t(qh & 0xFFFF);
     data_q[dst_idx].qh[1] = uint16_t(qh >> 16);
@@ -151,16 +186,27 @@ void quantize(uint dst_idx, uint src_idx)
     data_q[dst_idx].m = float16_t(min);
 
     uint32_t qh = 0;
-    [[unroll]] for (int j = 0; j < QUANT_K_Q5_1/2; ++j) {
-        const float x0 = (S_TO_FLOAT(data_s[src_idx + 0              + j]) - min)*id;
-        const float x1 = (S_TO_FLOAT(data_s[src_idx + QUANT_K_Q5_1/2 + j]) - min)*id;
+    [[unroll]] for (int j = 0; j < QUANT_K_Q5_1/4; ++j) {
+        const int j0 = 2 * j;
+        const int j1 = 2 * j + 1;
 
-        const uint xi0 = uint(x0 + 0.5);
-        const uint xi1 = uint(x1 + 0.5);
+        const float x00 = (S_TO_FLOAT(data_s[src_idx + 0              + j0]) - min)*id;
+        const float x01 = (S_TO_FLOAT(data_s[src_idx + QUANT_K_Q5_1/2 + j0]) - min)*id;
+        const uint xi00 = uint(x00 + 0.5);
+        const uint xi01 = uint(x01 + 0.5);
+        const uint b0 = (xi00 & 0xfu) | ((xi01 & 0xfu) << 4);
+        qh |= ((xi00 & 0x10u) >> 4) << (j0 + 0);
+        qh |= ((xi01 & 0x10u) >> 4) << (j0 + QUANT_K_Q5_1/2);
 
-        data_q[dst_idx].qs[j]  = uint8_t((xi0 & 0xf) | ((xi1 & 0xf) << 4));
-        qh |= ((xi0 & 0x10u) >> 4) << (j + 0);
-        qh |= ((xi1 & 0x10u) >> 4) << (j + QUANT_K_Q5_1/2);
+        const float x10 = (S_TO_FLOAT(data_s[src_idx + 0              + j1]) - min)*id;
+        const float x11 = (S_TO_FLOAT(data_s[src_idx + QUANT_K_Q5_1/2 + j1]) - min)*id;
+        const uint xi10 = uint(x10 + 0.5);
+        const uint xi11 = uint(x11 + 0.5);
+        const uint b1 = (xi10 & 0xfu) | ((xi11 & 0xfu) << 4);
+        qh |= ((xi10 & 0x10u) >> 4) << (j1 + 0);
+        qh |= ((xi11 & 0x10u) >> 4) << (j1 + QUANT_K_Q5_1/2);
+
+        data_q[dst_idx].qs[j] = uint16_t(b0 | (b1 << 8));
     }
     data_q[dst_idx].qh = qh;
 }
@@ -181,10 +227,13 @@ void quantize(uint dst_idx, uint src_idx)
 
     data_q[dst_idx].d = float16_t(d);
 
-    [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; ++j) {
-        const float x0 = S_TO_FLOAT(data_s[src_idx + j])*id;
+    [[unroll]] for (int j = 0; j < QUANT_K_Q8_0/2; ++j) {
+        const float x0 = S_TO_FLOAT(data_s[src_idx + 2*j    ])*id;
+        const float x1 = S_TO_FLOAT(data_s[src_idx + 2*j + 1])*id;
+        const uint q0 = uint(int(round(x0))) & 0xFFu;
+        const uint q1 = uint(int(round(x1))) & 0xFFu;
 
-        data_q[dst_idx].qs[j] = int8_t(round(x0));
+        data_q[dst_idx].qs[j] = int16_t(q0 | (q1 << 8));
     }
 }
 #endif
@@ -202,14 +251,14 @@ void quantize(uint dst_idx, uint src_idx)
 
     data_q[dst_idx].d = float16_t(d);
 
-    [[unroll]] for (int j = 0; j < QUANT_K_Q1_0 / 8; ++j) {
-        data_q[dst_idx].qs[j] = uint8_t(0);
-    }
-
-    [[unroll]] for (int j = 0; j < QUANT_K_Q1_0; ++j) {
-        if (S_TO_FLOAT(data_s[src_idx + j]) >= 0.0) {
-            data_q[dst_idx].qs[j / 8] |= uint8_t(1 << (j % 8));
+    [[unroll]] for (int j = 0; j < QUANT_K_Q1_0 / 16; ++j) {
+        uint w = 0u;
+        [[unroll]] for (int b = 0; b < 16; ++b) {
+            if (S_TO_FLOAT(data_s[src_idx + j * 16 + b]) >= 0.0) {
+                w |= (1u << b);
+            }
         }
+        data_q[dst_idx].qs[j] = uint16_t(w);
     }
 }
 #endif
@@ -234,12 +283,17 @@ void quantize(uint dst_idx, uint src_idx)
 
     data_q[dst_idx].d = float16_t(d);
 
-    [[unroll]] for (int j = 0; j < QUANT_K_Q2_0 / 4; ++j) {
-        const uint q0 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 4*j    ]) * id);
-        const uint q1 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 4*j + 1]) * id);
-        const uint q2 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 4*j + 2]) * id);
-        const uint q3 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 4*j + 3]) * id);
-        data_q[dst_idx].qs[j] = uint8_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
+    [[unroll]] for (int j = 0; j < QUANT_K_Q2_0 / 8; ++j) {
+        const uint q0 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j    ]) * id);
+        const uint q1 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j + 1]) * id);
+        const uint q2 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j + 2]) * id);
+        const uint q3 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j + 3]) * id);
+        const uint q4 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j + 4]) * id);
+        const uint q5 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j + 5]) * id);
+        const uint q6 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j + 6]) * id);
+        const uint q7 = quantize_q2_0(S_TO_FLOAT(data_s[src_idx + 8*j + 7]) * id);
+        data_q[dst_idx].qs[j] = uint16_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u) |
+                                         (q4 << 8u) | (q5 << 10u) | (q6 << 12u) | (q7 << 14u));
     }
 }
 #endif
@@ -273,18 +327,35 @@ void quantize(uint dst_idx, uint src_idx)
     const float id = (d != 0.0) ? 1.0/d : 0.0;
 
     float sumqx = 0, sumq2 = 0;
-    [[unroll]] for (int j = 0; j < QUANT_K_IQ4_NL/2; ++j) {
-        const float x0 = S_TO_FLOAT(data_s[src_idx + 0                + j])*id;
-        const float x1 = S_TO_FLOAT(data_s[src_idx + QUANT_K_IQ4_NL/2 + j])*id;
-        const uint xi0 = best_index(x0);
-        const uint xi1 = best_index(x1);
-        data_q[dst_idx].qs[j] = uint8_t(xi0 | (xi1 << 4));
-        const float v0 = kvalues_iq4nl[xi0];
-        const float v1 = kvalues_iq4nl[xi1];
-        const float w0 = S_TO_FLOAT(data_s[src_idx + 0                + j])*S_TO_FLOAT(data_s[src_idx + 0                + j]);
-        const float w1 = S_TO_FLOAT(data_s[src_idx + QUANT_K_IQ4_NL/2 + j])*S_TO_FLOAT(data_s[src_idx + QUANT_K_IQ4_NL/2 + j]);
-        sumqx += w0*v0*S_TO_FLOAT(data_s[src_idx + j]) + w1*v1*S_TO_FLOAT(data_s[src_idx + QUANT_K_IQ4_NL/2 + j]);
-        sumq2 += w0*v0*v0 + w1*v1*v1;
+    [[unroll]] for (int j = 0; j < QUANT_K_IQ4_NL/4; ++j) {
+        const int j0 = 2 * j;
+        const int j1 = 2 * j + 1;
+
+        const float s00 = S_TO_FLOAT(data_s[src_idx + 0                + j0]);
+        const float s01 = S_TO_FLOAT(data_s[src_idx + QUANT_K_IQ4_NL/2 + j0]);
+        const uint xi00 = best_index(s00 * id);
+        const uint xi01 = best_index(s01 * id);
+        const uint b0 = (xi00 | (xi01 << 4)) & 0xFFu;
+        const float v00 = kvalues_iq4nl[xi00];
+        const float v01 = kvalues_iq4nl[xi01];
+        const float w00 = s00 * s00;
+        const float w01 = s01 * s01;
+        sumqx += w00*v00*s00 + w01*v01*s01;
+        sumq2 += w00*v00*v00 + w01*v01*v01;
+
+        const float s10 = S_TO_FLOAT(data_s[src_idx + 0                + j1]);
+        const float s11 = S_TO_FLOAT(data_s[src_idx + QUANT_K_IQ4_NL/2 + j1]);
+        const uint xi10 = best_index(s10 * id);
+        const uint xi11 = best_index(s11 * id);
+        const uint b1 = (xi10 | (xi11 << 4)) & 0xFFu;
+        const float v10 = kvalues_iq4nl[xi10];
+        const float v11 = kvalues_iq4nl[xi11];
+        const float w10 = s10 * s10;
+        const float w11 = s11 * s11;
+        sumqx += w10*v10*s10 + w11*v11*s11;
+        sumq2 += w10*v10*v10 + w11*v11*v11;
+
+        data_q[dst_idx].qs[j] = uint16_t(b0 | (b1 << 8));
     }
 
     data_q[dst_idx].d = float16_t(sumq2 > 0 ? sumqx/sumq2 : d);
