@@ -325,7 +325,6 @@ std::string gbnf_format_rule_name(const std::string & name) {
     return out;
 }
 
-// Sorted, disjoint, non-adjacent closed intervals over Unicode scalar space [0, MAX_CODEPOINT].
 struct codepoint_set {
     static constexpr uint32_t MAX_CODEPOINT = 0x10FFFF;
 
@@ -336,38 +335,31 @@ struct codepoint_set {
     void add(uint32_t cp) { add(cp, cp); }
 
     void add(const codepoint_set & other) {
-        for (const auto & r : other.ranges) {
-            add(r.first, r.second);
-        }
+        ranges.insert(ranges.end(), other.ranges.begin(), other.ranges.end());
     }
 
     void add(uint32_t lo, uint32_t hi) {
         if (lo > hi || lo > MAX_CODEPOINT) {
             return;
         }
-        hi = std::min(hi, MAX_CODEPOINT);
+        ranges.emplace_back(lo, std::min(hi, MAX_CODEPOINT));
+    }
 
-        std::vector<std::pair<uint32_t, uint32_t>> next;
-        next.reserve(ranges.size() + 1);
-        bool inserted = false;
-        for (const auto & r : ranges) {
-            if (r.second + 1 < lo) {
-                next.push_back(r);
-            } else if (hi + 1 < r.first) {
-                if (!inserted) {
-                    next.emplace_back(lo, hi);
-                    inserted = true;
-                }
-                next.push_back(r);
+    // Must be called after building the set to sort and merge intervals.
+    void normalize() {
+        if (ranges.size() <= 1) {
+            return;
+        }
+        std::sort(ranges.begin(), ranges.end());
+        size_t w = 0;
+        for (size_t i = 1; i < ranges.size(); i++) {
+            if (ranges[i].first <= ranges[w].second + 1) {
+                ranges[w].second = std::max(ranges[w].second, ranges[i].second);
             } else {
-                lo = std::min(lo, r.first);
-                hi = std::max(hi, r.second);
+                ranges[++w] = ranges[i];
             }
         }
-        if (!inserted) {
-            next.emplace_back(lo, hi);
-        }
-        ranges = std::move(next);
+        ranges.resize(w + 1);
     }
 
     void remove(uint32_t lo, uint32_t hi) {
@@ -443,6 +435,7 @@ static bool parse_shorthand_char_set(char esc, codepoint_set & out) {
         default:
             return false;
     }
+    base.normalize();
     out = (esc == 'D' || esc == 'W' || esc == 'S') ? base.complement() : std::move(base);
     return true;
 }
@@ -527,6 +520,7 @@ static std::string json_char_set_to_gbnf(const codepoint_set & decoded, bool wra
             short_esc_count++;
         }
     }
+    short_esc_chars.normalize();
 
     // Convert remaining control characters (U+0000..U+001F) to \u00XX
     struct ctrl_escape_group {
@@ -556,6 +550,7 @@ static std::string json_char_set_to_gbnf(const codepoint_set & decoded, bool wra
             }
         }
         if (n_matched > 0) {
+            lo_hex.normalize();
             char single_digit = (n_matched == 1 && last_lo < 10) ? static_cast<char>('0' + last_lo) : 0;
             ctrl_escape_groups.push_back({static_cast<char>('0' + hi), std::move(lo_hex), single_digit});
         }
@@ -816,6 +811,7 @@ private:
                     s.add(0x0B, 0x0C);
                     s.add(0x0E, codepoint_set::MAX_CODEPOINT);
                 }
+                s.normalize();
                 return _add_rule("dot", json_char_set_to_gbnf(s, /* wrap = */ false));
             };
 
@@ -919,6 +915,7 @@ private:
                         throw invalid_pattern("unterminated character class");
                     }
                     i++;
+                    cls.normalize();
                     if (is_negated) {
                         cls = cls.complement();
                     }
