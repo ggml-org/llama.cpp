@@ -3663,10 +3663,6 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                // ANS needs a valid probability for each proposed token
-                const bool use_ans = spec->pruner && dp.result_p && dp.result_p->size() == result.size() &&
-                    std::all_of(dp.result_p->begin(), dp.result_p->end(), [](float p) { return p > 0.0f && p <= 1.0f; });
-
                 if (dp.n_max > 0) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
@@ -3679,18 +3675,19 @@ void common_speculative_draft(common_speculative * spec) {
                     }
                 }
 
+                // ANS needs the drafter's probability of each token (n-gram drafters have none), and skips drafts
+                // verified by rejection sampling, where a trim that depends on the sampled tokens biases the output
+                const bool use_ans = spec->pruner && dp.result_p && dp.result_p->size() == result.size() &&
+                    (!dp.result_q || dp.result_q->empty());
+
                 if (use_ans) {
                     // prune the draft suffix that the target will likely reject
                     auto & probabilities = *dp.result_p;
-                    probabilities.resize(result.size());
                     const size_t keep = spec->pruner->keep(seq_id, probabilities);
                     if (keep < result.size()) {
                         SPC_DBG("pruning draft from %zu to %zu tokens\n", result.size(), keep);
                         result.resize(keep);
                         probabilities.resize(keep);
-                        if (dp.result_q && dp.result_q->size() > keep) {
-                            dp.result_q->resize(keep);
-                        }
                     }
                 }
 
