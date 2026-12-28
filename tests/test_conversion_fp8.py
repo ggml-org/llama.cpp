@@ -21,6 +21,7 @@ from safetensors.torch import save_file
 
 from conversion.base import LazyTorchTensor, gguf
 from conversion.deepseek import DeepseekV2Model
+from conversion.dory2 import Dory2Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
@@ -892,6 +893,87 @@ class TestInkling2PackedConversion(unittest.TestCase):
                 tensor = model.gguf_writer.tensors[0][f"blk.{layer}.ffn_gate_up_exps.weight"].tensor
                 with self.assertRaisesRegex(ValueError, r"w13_weight.*expert [01]"):
                     self.written_bytes(tensor, path / "tensor.bin")
+
+
+class TestDory2PerMatrixConversion(unittest.TestCase):
+    NVFP4 = "model.layers.0.mixer.q_proj.weight"
+    MXFP8 = "model.layers.0.mixer.out_proj.weight"
+    PLAIN = "model.layers.0.mixer.k_proj.weight"
+
+    def setUp(self):
+        self.formats = {self.NVFP4: "NVFP4", self.MXFP8: "MXFP8", self.PLAIN: "BF16"}
+        self.tensors = {
+            self.NVFP4: torch.arange(256, dtype=torch.uint8).reshape(4, 64),
+            self.NVFP4 + "_scale": torch.arange(1, 33).reshape(4, 8).to(torch.float8_e4m3fn),
+            self.NVFP4 + "_scale_2": torch.tensor(3e-4),
+            self.MXFP8: torch.arange(-256, 256).reshape(4, 128).to(torch.float8_e4m3fn),
+            self.MXFP8 + "_scale": torch.arange(120, 136, dtype=torch.uint8).reshape(4, 4),
+            self.PLAIN: torch.linspace(-1, 1, 512).reshape(4, 128).bfloat16(),
+        }
+
+    def convert(self, tensors, formats, ftype=gguf.LlamaFileType.MOSTLY_BF16, **kwargs):
+        hp = {"model_type": "dory2", "architectures": ["Dory2ForCausalLM"], "num_hidden_layers": 1,
+              "per_tensor_quantization": {"version": 1, "allocation": "quantization_allocation.json"}}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        (path / "quantization_allocation.json").write_text(json.dumps({"formats": formats}))
+        save_file(tensors, path / "model.safetensors")
+        model = Dory2Model(path, ftype, path / "out.gguf", hparams=hp, **kwargs)
+        model.prepare_tensors()
+        return model.gguf_writer.tensors[0]
+
+    def test_exact_conversion(self):
+        t = self.tensors
+        codes = torch.stack((t[self.NVFP4] & 15, t[self.NVFP4] >> 4), dim=-1).flatten(1)
+        e2m1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
+        qtype = gguf.GGMLQuantizationType
+        nv_scales = t[self.NVFP4 + "_scale"].float().repeat_interleave(16, -1)
+        mx_scales = torch.exp2(t[self.MXFP8 + "_scale"].float() - 127).repeat_interleave(32, -1)
+        expected = {
+            "blk.0.attn_q.weight": (qtype.NVFP4, e2m1[codes.long()] * nv_scales),
+            "blk.0.attn_q.scale": (qtype.F32, t[self.NVFP4 + "_scale_2"].reshape(1)),
+            "blk.0.ssm_out.weight": (qtype.BF16, t[self.MXFP8].float() * mx_scales),
+            "blk.0.attn_k.weight": (qtype.BF16, t[self.PLAIN].float()),
+        }
+        for eager in (False, True):
+            with self.subTest(eager=eager):
+                infos = self.convert(t, self.formats, eager=eager)
+                self.assertEqual(infos.keys(), expected.keys())
+                for name, (dtype, ref) in expected.items():
+                    info = infos[name]
+                    self.assertEqual(info.dtype, dtype, name)
+                    data = gguf.LazyNumpyTensor.to_eager(info.tensor)
+                    np.testing.assert_array_equal(gguf.dequantize(data, info.dtype), ref.numpy(), name)
+
+    def test_fp8_as_q8(self):
+        infos = self.convert(self.tensors, self.formats, fp8_as_q8=True)
+        self.assertEqual(infos["blk.0.ssm_out.weight"].dtype, gguf.GGMLQuantizationType.Q8_0)
+        self.assertEqual(infos["blk.0.attn_q.weight"].dtype, gguf.GGMLQuantizationType.NVFP4)
+        self.assertEqual(infos["blk.0.attn_k.weight"].dtype, gguf.GGMLQuantizationType.BF16)
+
+    def test_errors(self):
+        tensors, formats = self.tensors, self.formats
+        nv_scale = self.NVFP4 + "_scale"
+        mx_scale = self.MXFP8 + "_scale"
+        blocks = tensors[nv_scale].float()
+        # Zero weights would otherwise hide a reserved E8M0 exponent.
+        invalid_mx = {self.MXFP8: torch.zeros_like(tensors[self.MXFP8]), mx_scale: torch.full_like(tensors[mx_scale], 255)}
+        cases = (
+            ({}, formats, tensors | invalid_mx, "NaN E8M0"),
+            ({}, formats, tensors | {self.PLAIN: tensors[self.PLAIN].float()}, "BF16.*unexpected storage"),
+            ({}, formats, tensors | {nv_scale: (-blocks).to(torch.float8_e4m3fn)}, "nonnegative block scales"),
+            ({}, formats, tensors | {nv_scale: torch.full_like(blocks, float("nan")).to(torch.float8_e4m3fn)}, "finite nonnegative"),
+            ({}, formats, tensors | {self.NVFP4 + "_scale_2": torch.tensor(float("inf"))}, "invalid per-tensor scale"),
+            ({}, formats, {k: v for k, v in tensors.items() if k != mx_scale}, "missing its block scale"),
+            ({"ftype": gguf.LlamaFileType.MOSTLY_F16}, formats, tensors, "--outtype bf16"),
+            ({}, {k: v for k, v in formats.items() if k != self.PLAIN}, tensors, "does not match"),
+            ({}, formats | {self.PLAIN: "Q4"}, tensors, "Unsupported format"),
+            ({}, formats | {self.MXFP8: "NVFP4"}, tensors, "unexpected storage"),
+        )
+        for kwargs, case_formats, case_tensors, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.convert(case_tensors, case_formats, **kwargs)
 
 
 class TestInkling2TextNames(unittest.TestCase):
