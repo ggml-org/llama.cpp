@@ -148,6 +148,27 @@ def test_vision_chat_completion_token_count():
     assert res.body["input_tokens"] > 10
 
 
+def test_vision_apply_template_completion():
+    global server
+    server.start()
+    image = get_img_url("IMG_BASE64_0")
+    res = server.make_request("POST", "/apply-template", data={
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "What is this:\n"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image}},
+        ]}],
+    })
+    assert res.status_code == 200, res.body
+    prompt = res.body["prompt"]
+    assert prompt.count(server.make_request("GET", "/props").body["media_marker"]) == 1
+    res = server.make_request("POST", "/completion", data={
+        "prompt": {"prompt_string": prompt, "multimodal_data": [image]},
+        "n_predict": 1,
+    })
+    assert res.status_code == 200, res.body
+    assert res.body["tokens_evaluated"] > 256
+
+
 @pytest.mark.parametrize("n_images", [0, 1, 2])
 def test_vision_chat_completion_media_marker_in_text(n_images: int):
     # the media marker from /props, typed in the user text, must be normal text, not a media slot
