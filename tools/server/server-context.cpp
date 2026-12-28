@@ -336,6 +336,7 @@ struct server_batch {
 
 struct server_slot {
     int id;
+    server_prompt_split last_miss;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -1874,6 +1875,8 @@ private:
             }
         }
 
+        slot_sched.cache_idle_slots = params_base.cache_idle_slots;
+
         {
             const std::string & cfg = params_base.ui_config_json;
             if (!cfg.empty()) {
@@ -2123,12 +2126,18 @@ private:
     }
 
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    void update_prompt_cache(server_slot & slot, const server_task & task, size_t split) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        if (split && !prompt_cache->admit_split(slot.id, slot.last_miss, split, slot.prompt.tokens, task.tokens)) {
+            prompt_cache->update();
+            return;
+        }
+        if (slot.prompt_save(*prompt_cache) && split) {
+            prompt_cache->states.back().split_slot = slot.id;
+        }
 
         const auto lora = get_task_lora(task);
 
@@ -3384,7 +3393,7 @@ private:
 
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                        update_prompt_cache(*slot, task, plan.split);
                     }
 
                     const auto donor = find_donor(*slot, task);

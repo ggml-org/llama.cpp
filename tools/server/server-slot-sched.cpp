@@ -882,6 +882,25 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
+bool server_prompt_cache::admit_split(int id_slot, server_prompt_split & last_miss, size_t split, const server_tokens & outgoing, const server_tokens & incoming) {
+    // The previous save did not help. Release it and wait for a branch to return before saving again.
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (it->split_slot == id_slot) {
+            states.erase(it);
+            last_miss = { split, outgoing[split] };
+            return false;
+        }
+    }
+
+    if (last_miss.pos == split && last_miss.token != incoming[split]) {
+        last_miss.token = outgoing[split];
+        return false;
+    }
+
+    last_miss = {};
+    return true;
+}
+
 void server_prompt_cache::update() {
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
@@ -952,6 +971,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
+    size_t split = 0;
 
     // a new request would take the cells that a paused request needs to resume, so it waits
     for (const auto & slot : slots) {
@@ -1019,6 +1039,16 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
+                // A recurrent state past the split needs a checkpoint to reuse the common prefix.
+                const bool loses_prefix = donor_exact && lcp_len < tokens.size() && lcp_len < task.tokens.size() &&
+                        slot.prompt->get_reuse(lcp_len, true, 0, INT32_MAX).n_past == 0;
+
+                // Prefer an idle slot unless that would also copy the old state to the prompt cache.
+                if (loses_prefix && task.id_slot == -1 && !(prompt_cache && cache_idle_slots)) {
+                    continue;
+                }
+
+                split      = loses_prefix ? lcp_len : 0;
                 f_sim_best = f_sim_cur;
 
                 ret = &slot;
@@ -1068,7 +1098,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // the cache can still hold a better start for this task, so ask it
     update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
 
-    return { ret->id, update_cache };
+    return { ret->id, update_cache || split > 0, update_cache ? 0 : split };
 }
 
 int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {

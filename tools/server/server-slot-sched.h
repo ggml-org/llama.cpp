@@ -79,6 +79,7 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    int split_slot = -1; // saved only because a recurrent state could not roll back
 
     size_t size() const {
         size_t res = data.size();
@@ -168,6 +169,11 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
+struct server_prompt_split {
+    size_t pos = 0;
+    llama_token token = LLAMA_TOKEN_NULL;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -202,6 +208,8 @@ struct server_prompt_cache {
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+
+    bool admit_split(int id_slot, server_prompt_split & last_miss, size_t split, const server_tokens & outgoing, const server_tokens & incoming);
 
     void update();
 
@@ -247,6 +255,7 @@ struct server_slot_plan {
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+    size_t split = 0; // nonzero for a save based only on a recurrent split
 };
 
 // a busy slot that has, or will have, the start of the prompt of a new task
@@ -260,6 +269,7 @@ struct server_slot_donor {
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;
+    bool cache_idle_slots = false;
 
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;
