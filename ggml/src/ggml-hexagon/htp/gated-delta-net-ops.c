@@ -2822,10 +2822,7 @@ static __attribute__((noinline)) void gdn_hvx_phase1b(
     const HVX_Vector v_one_f16   = hvx_vec_splat_f16(1.0f);
 #if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
 
-    // Cumulative gate in FP32. Rounding gamma to FP16 before the subtraction (|gamma| up to ~64*20)
-    // gives an absolute error of 0.25..0.5 in gamma_t - gamma_s, i.e. up to 28%..65% error in
-    // exp(gamma_t - gamma_s) for tokens with a weak gate. Subtract in FP32, convert the (clamped,
-    // log2-scaled) difference to FP16 only for the exp2.
+    // Cumulative gate in FP32: rounding gamma to FP16 before subtracting causes 28%-65% error in exp(gamma_t - gamma_s) for weak gates, so convert only the clamped, log2-scaled difference to FP16 for exp2.
     const HVX_Vector v_zero_f32  = Q6_V_vzero();
     const HVX_Vector v_neg20_f32 = hvx_vec_splat_f32(-20.0f);
     const HVX_Vector v_log2e_f32 = hvx_vec_splat_f32(1.4426950408889634f);

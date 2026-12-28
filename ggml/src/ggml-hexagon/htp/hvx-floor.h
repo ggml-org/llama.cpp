@@ -105,9 +105,7 @@ static inline HVX_Vector hvx_vec_ceil_f32(HVX_Vector in_vec) {
     return Q6_V_vmux_QVV(q_zero, in_vec, vout);
 }
 
-// Native FP16 ceil on the raw halfword bits: no f16->f32->f16 conversion, so it does not depend on the
-// qf32 conversion path. For positive values round the magnitude up by adding the fraction mask and clearing
-// it (a carry into the exponent is the correct result); for negative values truncate the magnitude.
+// Native FP16 ceil on raw halfword bits (avoids f16->f32->f16): for positive values round magnitude up by adding and clearing the fraction mask (exponent carry is correct); for negative values truncate magnitude.
 static inline HVX_Vector hvx_vec_ceil_f16(HVX_Vector in_vec) {
     const HVX_Vector zero    = Q6_V_vzero();
     const HVX_Vector exp_msk = Q6_Vh_vsplat_R(0x1f);

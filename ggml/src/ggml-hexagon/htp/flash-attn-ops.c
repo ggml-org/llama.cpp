@@ -590,12 +590,7 @@ static inline HVX_Vector fa_exp2_neg_f16(HVX_Vector x_v) {
 }
 #endif
 
-// Make the online-softmax rescale factor exactly 1.0 when the running max is unchanged (x_src == +/-0).
-// The polynomial hvx_vec_exp2_neg_f16 used below v81 returns 1 + 2^-10 for +0 and 1 - 2^-10 for -0
-// (measured on hexagon-sim for v69 and v73). The factor is applied to the O and l accumulators once
-// per KV block, so the error compounds as (1 +/- 2^-10)^n_blocks and over-weights early keys on long
-// contexts (relative weight ~1.65x after 512 blocks of 64 keys). The correction is only enabled for
-// v69 (__HVX_ARCH__ < 73); on v73 and newer this helper is a no-op and the generated code is unchanged.
+// Make the online-softmax rescale factor exactly 1.0 when the running max is unchanged (x_src == +/-0). The polynomial hvx_vec_exp2_neg_f16 used below v81 returns 1 + 2^-10 for +0 and 1 - 2^-10 for -0 (measured on hexagon-sim for v69 and v73), which compounds per KV block (~1.65x after 512 blocks of 64 keys). Enabled only on v69 (__HVX_ARCH__ < 73); v73+ is a no-op.
 static inline HVX_Vector fa_exp2_rescale_unity(HVX_Vector x_src, HVX_Vector e) {
 #if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 73)
     const HVX_VectorPred q_zero = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(x_src, Q6_Vh_vsplat_R(0x7FFF)), Q6_V_vzero());

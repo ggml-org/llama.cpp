@@ -51,8 +51,7 @@ static inline HVX_Vector hvx_div_mul_f16_const_using_f16(HVX_Vector vec1_hf, HVX
     return HVX_OP_MUL_F16(vec1_hf, const_inv_hf);
 }
 
-// v69: the qf16 reciprocal and the f16 reciprocal constant below are only good to ~1e-4, which flips the last f16
-// bit in ~40% of the results. Do the division in f32 (Newton reciprocal) and round once to f16.
+// v69: qf16 and f16 reciprocal constants are only ~1e-4 accurate (~40% last-bit flips); divide in f32 (Newton reciprocal) and round once to f16.
 static inline HVX_Vector hvx_div_f16_v69_const(HVX_Vector vec_hf, HVX_Vector inv_sf) {
     HVX_VectorPair p = hvx_vec_f16_to_f32(vec_hf);
     return hvx_vec_f32_to_f16(hvx_vec_mul_f32_f32(Q6_V_lo_W(p), inv_sf), hvx_vec_mul_f32_f32(Q6_V_hi_W(p), inv_sf));
