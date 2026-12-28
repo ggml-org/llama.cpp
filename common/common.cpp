@@ -1316,7 +1316,7 @@ void common_moe_cache_fit(common_params & params) {
         try {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
-            // room_dev accounts for a given host tier on integrated GPUs, also when measuring without a device cache
+            // room_dev accounts for a given host tier on devices that share the RAM, also when measuring without a device cache
             cparams.moe_cache_host_size = 0;
             const uint32_t n_streams  = cparams.kv_unified ? 1 : std::max<uint32_t>(1, cparams.n_seq_max);
             const bool     n_ctx_auto = params.fit_params && cparams.n_ctx == 0 && n_streams > 1;
@@ -1401,6 +1401,16 @@ void common_moe_cache_fit(common_params & params) {
         }
         return (double) std::max<int64_t>(m.mem[i].free - (int64_t) (m.mem[i].model + m.mem[i].context), 1);
     };
+    // whether the memory of the device is the RAM that the host tier takes too
+    // Metal reports the GPU of Apple Silicon as a discrete one, its free memory is the part of the RAM that the GPU may use
+    auto shares_ram = [](ggml_backend_dev_t dev) {
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0) {
+            return true;
+        }
+#endif
+        return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    };
     // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
     // the free memory of an integrated GPU is the RAM, which the host weights need too
     // dft_own: a draft context does not share the compute buffers of the main context
@@ -1409,9 +1419,9 @@ void common_moe_cache_fit(common_params & params) {
         if (ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
             const auto & host = m.mem.back();
             shared = host_weights(m) + (int64_t) (host.context + host.compute);
-            if (keep.host_size) {
-                shared += (int64_t) std::min(params.moe_cache_host_size, host.moe_host_experts);
-            }
+        }
+        if (keep.host_size && shares_ram(m.devs[i])) {
+            shared += (int64_t) std::min(params.moe_cache_host_size, m.mem.back().moe_host_experts);
         }
         return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
     };
@@ -1623,6 +1633,7 @@ void common_moe_cache_fit(common_params & params) {
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
     bool cuda      = true;
     bool igpu      = false;
+    bool ram_dev   = false; // a device cache is in the RAM
     bool mmap_auto = true;
     for (ggml_backend_dev_t dev : m.devs) {
         ggml_backend_dev_props props;
@@ -1630,6 +1641,7 @@ void common_moe_cache_fit(common_params & params) {
         mmap_auto = mmap_auto && props.caps.mmap_support;
         cuda      = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
         igpu      = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        ram_dev   = ram_dev || shares_ram(dev);
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute) + m.dft_host;
@@ -1692,7 +1704,10 @@ void common_moe_cache_fit(common_params & params) {
     // as in load_tensors, auto falls back to a full load if any device requires it
     const bool    pageable  = llama_supports_mmap() && (params.load_mode == LLAMA_LOAD_MODE_MMAP || (params.load_mode == LLAMA_LOAD_MODE_AUTO && mmap_auto));
     const int64_t ram_other = ram_need - (pageable ? host_experts : 0);
-    const int64_t ram_tier  = ram_avail > 0 ? ram_avail - ram_other - 4096*MiB : 0;
+    // the tier keeps its RAM, so what the program fills later has to stay free next to the 4096 MiB
+    const int64_t ram_later = (int64_t) params.moe_cache_fit_ram;
+    const int64_t ram_tier  = ram_avail > 0 ? ram_avail - ram_other - 4096*MiB - ram_later : 0;
+    const std::string str_later = ram_later > 0 ? string_format(" - %" PRId64 " for the prompt cache (--cache-ram)", ram_later/MiB) : "";
     std::string line_host = string_format("%zu, kept as given", (size_t) (params.moe_cache_host_size/MiB));
     if (keep.host_size) {
         if (params.moe_cache_host_size > 0 && pinned) {
@@ -1702,26 +1717,27 @@ void common_moe_cache_fit(common_params & params) {
         }
     } else {
         params.moe_cache_host_size = 0;
-        const char * reason = nullptr;
+        std::string reason;
         if (pinned) {
             reason = "the host experts are in pinned memory";
         } else if (!pageable) {
             reason = "the host experts are loaded or locked in RAM";
-        } else if (igpu) {
-            reason = "the cache of an integrated GPU is in the RAM";
+        } else if (ram_dev) {
+            reason = "the device cache is in the RAM too";
         } else if (ram_avail <= 0) {
             reason = "the available RAM is not known";
         } else if (ram_need + 4096*MiB <= ram_avail) {
             reason = "the host experts fit in the RAM";
         } else if (ram_tier < 1024*MiB) {
-            reason = "less than 1024 MiB of RAM are left for it";
+            reason = string_format("less than 1024 MiB are left for it: %" PRId64 " MiB of RAM available - %" PRId64 " MiB of other host weights and buffers - 4096%s",
+                ram_avail/MiB, ram_other/MiB, str_later.c_str());
         }
-        if (reason == nullptr) {
+        if (reason.empty()) {
             params.moe_cache_host_size = (size_t) (ram_tier/MiB*MiB);
-            line_host = string_format("%zu (%" PRId64 " MiB of RAM available - %" PRId64 " MiB of other host weights and buffers - 4096, "
-                "the %" PRId64 " MiB of host experts do not fit)", (size_t) (params.moe_cache_host_size/MiB), ram_avail/MiB, ram_other/MiB, host_experts/MiB);
+            line_host = string_format("%zu (%" PRId64 " MiB of RAM available - %" PRId64 " MiB of other host weights and buffers - 4096%s, "
+                "the %" PRId64 " MiB of host experts do not fit)", (size_t) (params.moe_cache_host_size/MiB), ram_avail/MiB, ram_other/MiB, str_later.c_str(), host_experts/MiB);
         } else {
-            line_host = string_format("0 (%s)", reason);
+            line_host = string_format("0 (%s)", reason.c_str());
         }
     }
 
