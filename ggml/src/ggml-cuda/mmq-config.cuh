@@ -381,7 +381,7 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_stage_nbytes(cons
 }
 
 static constexpr __host__ __device__ int ggml_cuda_mmq_kq_pipe_tile_x_nbytes(const ggml_cuda_mmq_config & config) {
-    return config.I*ggml_cuda_mmq_get_sram_stride(config.sram_layout)*4;
+    return config.I*ggml_cuda_mmq_calc_sram_stride(config.sram_layout, 4)*4;
 }
 
 // Tile slots, ids_dst, the weight tile and the stages.

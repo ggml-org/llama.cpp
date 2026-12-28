@@ -288,7 +288,8 @@ static __global__ void mul_mat_q_kq_pipe_moe(
     static_assert(config.type == type && I == GGML_CUDA_MMQ_KQ_PIPE_I && NST >= 2, "bad pipelined config");
     static_assert(ggml_cuda_mmq_get_nthreads(type, J, false, GGML_PREC_Q8) == config.nthreads && config.nthreads == 256 &&
         ggml_cuda_mmq_get_I(type, J, false, GGML_PREC_Q8) == I &&
-        ggml_cuda_mmq_get_sram_layout(type, J, false, GGML_PREC_Q8) == config.sram_layout,
+        ggml_cuda_mmq_get_sram_layout(type, J, false, GGML_PREC_Q8) == config.sram_layout &&
+        ggml_cuda_mmq_get_sram_stride(type, J, false, GGML_PREC_Q8)*I == TILE_X_W,
         "the pipe uses load_tiles and vec_dot of the regular config");
     static_assert(ROW_B % CP_B == 0 && (I*ROW_B) % 16 == 0, "bad stage layout");
 
