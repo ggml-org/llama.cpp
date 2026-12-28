@@ -104,12 +104,18 @@ struct block_a_cache {
 };
 #elif defined(DATA_A_Q5_K)
 #define QUANT_R_MMQ 1
+#ifndef MUL_MAT_ID
+#define BK_STEP 2
+#endif
 struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPEV2 dm;
 };
 #elif defined(DATA_A_Q6_K)
 #define QUANT_R_MMQ 1
+#ifndef MUL_MAT_ID
+#define BK_STEP 2
+#endif
 struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPEV2 d_scales;
