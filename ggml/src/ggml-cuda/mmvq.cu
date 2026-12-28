@@ -123,13 +123,9 @@ static __global__ void ggml_cuda_mmvq_kernel(
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
-#if defined(GCN)
     // The host selects small K using the default block's coverage. Keep the loop if the small block covers less.
     constexpr auto config_default = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_DEFAULT);
     constexpr bool single_iter = small_k && blocks_per_iter >= config_default.vdr * config_default.nthreads / qi;
-#else
-    constexpr bool single_iter = false;
-#endif
 
     // rows past the end of a group matrix read its last row, their results are not written
     int row_offset[rows_per_cuda_block];
@@ -686,6 +682,7 @@ static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int n
     const int blocks_per_iter  = config_default.vdr * config_default.nthreads / qi;
 
     // Trigger small-K when the default thread block covers all K blocks in a single loop iteration.
+    // The kernel relies on this bound to stop the up and gate loops after one iteration.
     const ggml_cuda_mmvq_config config_small = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_SMALL, cc);
     if (config_small.type != GGML_TYPE_COUNT && blocks_per_row_x <= blocks_per_iter) {
         return GGML_CUDA_MMVQ_K_SMALL;
