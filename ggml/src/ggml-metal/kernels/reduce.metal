@@ -16,7 +16,7 @@ kernel void kernel_op_sum_f32(
     }
 
     // TODO: become function constant
-    const uint nsg = (ntg.x + 31) / 32;
+    const uint nsg = (ntg.x + N_SIMDWIDTH - 1) / N_SIMDWIDTH;
 
     float sumf = 0;
 
