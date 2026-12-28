@@ -62,7 +62,7 @@ struct ggml_cuda_short_conv_args {
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & args);
 
-// depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states, written as [Q, n, T]
+// depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states, written as [n, Q, T]
 // norm_cur false: cur is already normalized
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst);

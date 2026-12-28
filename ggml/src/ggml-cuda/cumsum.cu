@@ -82,16 +82,10 @@ static __global__ void cumsum_cub_kernel(
 #endif // GGML_CUDA_USE_CUB
 }
 
-// Fallback kernel implementation
+// Fallback implementation: inclusive scan of src_row[i0_begin, i0_end) by one block, starting from carry0
 template<typename T>
-static __global__ void cumsum_kernel(
-        const T * src, T * dst,
-        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
-        const int64_t  s00, const int64_t  s01, const int64_t  s02, const int64_t  s03,
-        const int64_t   s0, const int64_t   s1, const int64_t   s2, const int64_t   s3) {
-
-    GGML_UNUSED_VARS(s00, s0);
-
+static __device__ __forceinline__ void cumsum_block(
+        const T * src_row, T * dst_row, const int64_t i0_begin, const int64_t i0_end, const float carry0) {
     const int tid = threadIdx.x;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int lane = tid % warp_size;
@@ -106,34 +100,24 @@ static __global__ void cumsum_kernel(
 
     // Initialize carry
     if (tid == 0) {
-        *s_carry = 0.0f;
+        *s_carry = carry0;
     }
     __syncthreads();
-
-    const int64_t i3 = blockIdx.z;
-    const int64_t i2 = blockIdx.y;
-    const int64_t i1 = blockIdx.x;
-    if (i3 >= ne03 || i2 >= ne02 || i1 >= ne01) {
-        return;
-    }
-
-    const T * src_row = src + i1 * s01 + i2 * s02 + i3 * s03;
-    T       * dst_row = dst + i1 * s1  + i2 * s2  + i3 * s3;
 
     // register blocking: process 4 elements per thread to hide latency
     // and reduce synchronization overhead
     constexpr int num_unroll = 4;
     T             temp[num_unroll];
 
-    for (int64_t i = 0; i < ne00; i += num_unroll * blockDim.x) {
+    for (int64_t i = i0_begin; i < i0_end; i += num_unroll * blockDim.x) {
         int64_t idx = i + tid * num_unroll;
 
         // thread local sequential scan
-        temp[0] = (idx < ne00 ? src_row[idx] : T(0));
+        temp[0] = (idx < i0_end ? src_row[idx] : T(0));
 #pragma unroll
         for (int64_t j = 1; j < num_unroll; j++) {
             temp[j] = temp[j - 1];
-            if (idx + j < ne00) {
+            if (idx + j < i0_end) {
                 temp[j] += src_row[idx + j];
             } else {
                 temp[j] += 0;
@@ -141,7 +125,7 @@ static __global__ void cumsum_kernel(
         }
 
         // last emenent is sum of all values assigned to thread
-        float val = (idx < ne00) ? ggml_cuda_cast<float, T>(temp[num_unroll - 1]) : 0.0f;
+        float val = (idx < i0_end) ? ggml_cuda_cast<float, T>(temp[num_unroll - 1]) : 0.0f;
 
         // Warp inclusive scan
         val = warp_prefix_inclusive_sum<T, warp_size>(val);
@@ -172,7 +156,7 @@ static __global__ void cumsum_kernel(
 
 #pragma unroll
         for (int32_t j = 0; j < num_unroll; j++) {
-            if (idx + j < ne00) {
+            if (idx + j < i0_end) {
                 dst_row[idx + j] = temp[j] + ggml_cuda_cast<T, float>(final_val_offset);
             }
         }
@@ -183,6 +167,77 @@ static __global__ void cumsum_kernel(
         if (tid == 0) {
             *s_carry += *s_chunk_total;
         }
+    }
+}
+
+template<typename T>
+static __global__ void cumsum_kernel(
+        const T * src, T * dst,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t  s00, const int64_t  s01, const int64_t  s02, const int64_t  s03,
+        const int64_t   s0, const int64_t   s1, const int64_t   s2, const int64_t   s3) {
+
+    GGML_UNUSED_VARS(s00, s0);
+
+    const int64_t i3 = blockIdx.z;
+    const int64_t i2 = blockIdx.y;
+    const int64_t i1 = blockIdx.x;
+    if (i3 >= ne03 || i2 >= ne02 || i1 >= ne01) {
+        return;
+    }
+
+    cumsum_block(src + i1 * s01 + i2 * s02 + i3 * s03, dst + i1 * s1 + i2 * s2 + i3 * s3, 0, ne00, 0.0f);
+}
+
+template<typename T>
+static __device__ __forceinline__ float cumsum_block_sum(const T * x, const int64_t n) {
+    float sum = 0.0f;
+#pragma unroll 4
+    for (int64_t i = threadIdx.x; i < n; i += CUDA_CUMSUM_BLOCK_SIZE) {
+        sum += ggml_cuda_cast<float, T>(x[i]);
+    }
+    __shared__ float s_sum[WARP_SIZE];
+    return block_reduce<block_reduce_method::SUM, CUDA_CUMSUM_BLOCK_SIZE>(sum, s_sum);
+}
+
+// row blockIdx.y split into segments of seg_len values: the block blockIdx.x scans its segment, starting from the sum of
+// the previous segments. This sum is taken from seg_sums if given, else from the source values.
+template<typename T>
+static __global__ void cumsum_seg_kernel(
+        const T * src, T * dst, const float * seg_sums,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const int64_t  s01, const int64_t  s02, const int64_t  s03,
+        const int64_t   s1, const int64_t   s2, const int64_t   s3, const int64_t seg_len) {
+    const int64_t row = blockIdx.y;
+    const int64_t i1  = row % ne01;
+    const int64_t i2  = (row / ne01) % ne02;
+    const int64_t i3  = row / (ne01 * ne02);
+
+    const T *     src_row  = src + i1 * s01 + i2 * s02 + i3 * s03;
+    const int64_t i0_begin = blockIdx.x * seg_len;
+    const int64_t i0_end   = min(ne00, i0_begin + seg_len);
+    const float   carry0   = seg_sums ? cumsum_block_sum(seg_sums + row * gridDim.x, blockIdx.x) : cumsum_block_sum(src_row, i0_begin);
+
+    cumsum_block(src_row, dst + i1 * s1 + i2 * s2 + i3 * s3, i0_begin, i0_end, carry0);
+}
+
+// sum of the segment blockIdx.x of seg_len values of the row blockIdx.y
+template<typename T>
+static __global__ void cumsum_seg_sum_kernel(
+        const T * src, float * seg_sums,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const int64_t  s01, const int64_t  s02, const int64_t  s03, const int64_t seg_len) {
+    const int64_t row = blockIdx.y;
+    const int64_t i1  = row % ne01;
+    const int64_t i2  = (row / ne01) % ne02;
+    const int64_t i3  = row / (ne01 * ne02);
+
+    const int64_t i0_begin = blockIdx.x * seg_len;
+    const int64_t i0_end   = min(ne00, i0_begin + seg_len);
+    const float   sum      = cumsum_block_sum(src + i1 * s01 + i2 * s02 + i3 * s03 + i0_begin, i0_end - i0_begin);
+
+    if (threadIdx.x == 0) {
+        seg_sums[row * gridDim.x + blockIdx.x] = sum;
     }
 }
 
@@ -254,6 +309,31 @@ static void cumsum_cuda(
     dim3 block_dims(block_size, 1, 1);
     const int warps_per_block = block_size / warp_size;
     const size_t shmem_size = (block_size + warps_per_block + 2) * sizeof(float);
+
+#ifndef GGML_CUDA_USE_CUB
+    {
+        const int64_t nrows   = ne01 * ne02 * ne03;
+        const int64_t seg_len = 4 * CUDA_CUMSUM_BLOCK_SIZE;
+        const int64_t nseg    = (ne00 + seg_len - 1) / seg_len;
+        if (nseg > 1 && nrows < info.nsm && nrows <= 65535) {
+            ggml_cuda_pool_alloc<float> seg_alloc(ctx.pool());
+            float * seg = nullptr;
+
+            const dim3 seg_grid(nseg, nrows, 1);
+            if (nseg > 8) {
+                seg = seg_alloc.alloc(nseg * nrows);
+                cumsum_seg_sum_kernel<<<seg_grid, CUDA_CUMSUM_BLOCK_SIZE, 0, stream>>>(
+                    src, seg, ne00, ne01, ne02, nb01 / type_size, nb02 / type_size, nb03 / type_size, seg_len);
+            }
+
+            cumsum_seg_kernel<<<seg_grid, CUDA_CUMSUM_BLOCK_SIZE, (CUDA_CUMSUM_BLOCK_SIZE + CUDA_CUMSUM_BLOCK_SIZE / warp_size + 2) * sizeof(float), stream>>>(
+                src, dst, seg, ne00, ne01, ne02,
+                nb01 / type_size, nb02 / type_size, nb03 / type_size,
+                nb1 / type_size, nb2 / type_size, nb3 / type_size, seg_len);
+            return;
+        }
+    }
+#endif // GGML_CUDA_USE_CUB
 
     if (use_cub && ne00 >= 1024) {
         cumsum_cub_kernel<T, CUDA_CUMSUM_BLOCK_SIZE><<<grid_dims, CUDA_CUMSUM_BLOCK_SIZE, 0, stream>>>(

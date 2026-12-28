@@ -358,13 +358,14 @@
 					</div>
 
 					<div class="flex items-center gap-2">
-						<SettingsFieldRevert fieldKey={field.key} />
-
+						<!-- bound to the config both ways, so a change that is asked about first shows its saved value until it is saved -->
 						<Switch
-							checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
+							bind:checked={
+								() => fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key]),
+								(checked) => onConfigChange(field.key, checked)
+							}
 							disabled={fieldDefaults.isLocked(field)}
 							id={field.key}
-							onCheckedChange={(checked) => onConfigChange(field.key, checked)}
 							size="md"
 						/>
 					</div>

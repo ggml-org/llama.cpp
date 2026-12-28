@@ -1,8 +1,8 @@
-// Guards that opening a panel on a phone leaves its corner close alone: the tap that
-// opened the panel is already inside it, so a focus ring on that close reads as a stray
+// Guards that opening the settings panel on a phone leaves its corner close alone: the tap
+// that opened the panel is already inside it, so a focus ring on that close reads as a stray
 // highlight.
 
-import DialogPanelWrapper from './components/DialogPanelWrapper.svelte';
+import DialogSettingsChat from '#lib/components/app/dialogs/DialogSettingsChat.svelte';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
@@ -10,7 +10,7 @@ import { render } from 'vitest-browser-svelte';
 const PHONE = { height: 844, width: 390 };
 const DESKTOP = { height: 900, width: 1280 };
 
-describe.each(['settings', 'mcp'] as const)('%s panel on a phone', (panel) => {
+describe('settings panel on a phone', () => {
 	beforeEach(async () => {
 		await page.viewport(PHONE.width, PHONE.height);
 	});
@@ -20,7 +20,7 @@ describe.each(['settings', 'mcp'] as const)('%s panel on a phone', (panel) => {
 	});
 
 	it('leaves the corner close unfocused', async () => {
-		const screen = render(DialogPanelWrapper, { panel });
+		const screen = render(DialogSettingsChat, { open: true });
 
 		await expect.element(screen.getByRole('dialog')).toBeVisible();
 

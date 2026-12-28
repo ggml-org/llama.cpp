@@ -78,11 +78,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
-    ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
-            coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
-
-    ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
-    coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
+    ggml_tensor * coeff_all = ggml_view_4d(ctx0, coeffs, 1, n_groups, kernel_size, n_tokens,
+            coeffs->nb[0], coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
     coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
 
     ggml_tensor * base_side = ggml_reshape_4d(ctx0,
@@ -104,10 +101,9 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
         }
         values = ggml_reshape_2d(ctx0, values, hidden_size, n_tokens);
 
-        ggml_tensor * weight = ggml_reshape_2d(ctx0,
-                ggml_cont(ctx0, ggml_view_4d(ctx0, weight_all, group_size, n_groups, 1, n_tokens,
-                        weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
-                hidden_size, n_tokens);
+        // Each token stores all taps. Read the selected tap with the token stride.
+        ggml_tensor * weight = ggml_view_2d(ctx0, weight_all, hidden_size, n_tokens,
+                weight_all->nb[3], tap * weight_all->nb[2]);
 
         ggml_tensor * term = ggml_mul(ctx0, weight, values);
         result = result ? ggml_add(ctx0, result, term) : term;
@@ -170,13 +166,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
                 rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
-        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
+        ggml_tensor * cond  = ggml_mul(ctx0, predecessor, gate_bcast);
         ggml_tensor * score = ggml_mul_mat(ctx0, successor, cond);
         if (n_pred == 1) {
             score = ggml_repeat_4d(ctx0, score, top_k, top_k, n_pos, n_blocks);
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
-        score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
+        score = ggml_add(ctx0, score, unary_bcast);
         if (hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f) {
             const float cap = hparams.f_final_logit_softcapping;
             score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
@@ -214,7 +210,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
 llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         build_inject();
         return;
     }

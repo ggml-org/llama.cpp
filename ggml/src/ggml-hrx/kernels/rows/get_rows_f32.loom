@@ -1,0 +1,145 @@
+// ggml_get_rows_f32 is the generic kernel: one work item for each element.
+// ggml_get_rows_f32_rows copies 4 values for each work item with a vec4 load.
+// ggml_get_rows_f32_stream also copies 4 values for each work item, and a grid-stride loop lets a small grid cover all values.
+// Strides are in elements. dst must be contiguous.
+// A row id out of range leaves the dst element unchanged.
+
+config.decl @ggml.elementwise.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+func.decl @ggml_hrx_get_rows_lookup(%ids: buffer, %ids_span: index, %i1: index, %i2: index, %i3: index, %ids_s0: index, %ids_s1: index, %ids_s2: index, %src_rows: index) -> (index, i1)
+
+func.decl @ggml_hrx_get_rows_vector4(%src: buffer, %ids: buffer, %dst: buffer, %j: index, %n: index, %ne0: index, %ne1: index, %ne2: index, %src_rows: index, %s1: index, %s2: index, %s3: index, %src_span: index, %ids_s0: index, %ids_s1: index, %ids_s2: index, %ids_span: index)
+
+kernel.def target(@ggml_wave64) export("ggml_get_rows_f32") @ggml_get_rows_f32(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %round = index.sub %wg_size, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %src_rows_in: index, %s0_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %ids_s0_in: index, %ids_s1_in: index, %ids_s2_in: index, %ids_span_in: index, %src: buffer, %ids: buffer, %dst: buffer) {
+  // supports_get_rows checks these ranges.
+  %n = index.assume %n_in [range(%n_in, 1, 2147483647)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %src_rows = index.assume %src_rows_in [range(%src_rows_in, 1, 2147483647)] : index
+  %s0 = index.assume %s0_in [range(%s0_in, 0, 2147483647)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483647)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 1, 2147483647)] : index
+  %ids_s0 = index.assume %ids_s0_in [range(%ids_s0_in, 0, 2147483647)] : index
+  %ids_s1 = index.assume %ids_s1_in [range(%ids_s1_in, 0, 2147483647)] : index
+  %ids_s2 = index.assume %ids_s2_in [range(%ids_s2_in, 0, 2147483647)] : index
+  %ids_span = index.assume %ids_span_in [range(%ids_span_in, 1, 2147483647)] : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %i = index.add %base, %item : index
+  %in_bounds = index.cmp ult, %i, %n : index
+  %zero = index.constant 0 : offset
+  %src_view = buffer.view %src[%zero] : buffer -> view<[%src_span]xf32>
+  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  scf.if %in_bounds {
+    %i0 = index.rem %i, %ne0 : index
+    %t0 = index.div %i, %ne0 : index
+    %i1 = index.rem %t0, %ne1 : index
+    %t1 = index.div %t0, %ne1 : index
+    %i2 = index.rem %t1, %ne2 : index
+    %i3 = index.div %t1, %ne2 : index
+
+    %row, %valid = func.call @ggml_hrx_get_rows_lookup(%ids, %ids_span, %i1, %i2, %i3, %ids_s0, %ids_s1, %ids_s2, %src_rows) : (buffer, index, index, index, index, index, index, index, index) -> (index, i1)
+    scf.if %valid {
+      %so0 = index.mul %i0, %s0 : index
+      %so1 = index.mul %row, %s1 : index
+      %so2 = index.mul %i2, %s2 : index
+      %so3 = index.mul %i3, %s3 : index
+      %so01 = index.add %so0, %so1 : index
+      %so23 = index.add %so2, %so3 : index
+      %src_idx = index.add %so01, %so23 : index
+      %src_off = index.assume %src_idx [range(%src_idx, 0, 2147483646)] : index
+      %src_ok = index.cmp ult, %src_off, %src_span : index
+      scf.if %src_ok {
+        %x = view.load %src_view[%src_off] : view<[%src_span]xf32> -> f32
+        view.store %x, %dst_view[%i] : f32, view<[%n]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+kernel.def target(@ggml_wave64) export("ggml_get_rows_f32_rows") @ggml_get_rows_f32_rows(%n: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %wg_x2 = index.add %wg_size, %wg_size : index
+  %per_group = index.add %wg_x2, %wg_x2 : index
+  %round = index.sub %per_group, %one : index
+  %n_round = index.add %n, %round : index
+  %groups = index.div %n_round, %per_group : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %src_rows_in: index, %s0_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %ids_s0_in: index, %ids_s1_in: index, %ids_s2_in: index, %ids_span_in: index, %src: buffer, %ids: buffer, %dst: buffer) {
+  // The caller checks these ranges. n and ne0 must be multiples of 4. s0 must be 1.
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 4, 2147483644)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %src_rows = index.assume %src_rows_in [range(%src_rows_in, 1, 2147483647)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483647)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 1, 2147483647)] : index
+  %ids_s0 = index.assume %ids_s0_in [range(%ids_s0_in, 0, 2147483647)] : index
+  %ids_s1 = index.assume %ids_s1_in [range(%ids_s1_in, 0, 2147483647)] : index
+  %ids_s2 = index.assume %ids_s2_in [range(%ids_s2_in, 0, 2147483647)] : index
+  %ids_span = index.assume %ids_span_in [range(%ids_span_in, 1, 2147483647)] : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %wg_x2 = index.add %wg_size, %wg_size : index
+  %per_group = index.add %wg_x2, %wg_x2 : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %per_group : index
+  %lane = index.mul %item, %c4 : index
+  %j_raw = index.add %base, %lane : index
+  %j = index.assume %j_raw [range(%j_raw, 0, 2147483644)] : index
+  func.call @ggml_hrx_get_rows_vector4(%src, %ids, %dst, %j, %n, %ne0, %ne1, %ne2, %src_rows, %s1, %s2, %s3, %src_span, %ids_s0, %ids_s1, %ids_s2, %ids_span) : (buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index) -> ()
+  kernel.return
+}
+kernel.def target(@ggml_wave64) export("ggml_get_rows_f32_stream") @ggml_get_rows_f32_stream(%groups: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%n_in: index, %groups_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %src_rows_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %ids_s0_in: index, %ids_s1_in: index, %ids_s2_in: index, %ids_span_in: index, %src: buffer, %ids: buffer, %dst: buffer) {
+  // The caller checks these ranges. n and ne0 must be multiples of 4. s0 must be 1.
+  %n = index.assume %n_in [range(%n_in, 4, 2147483644)] : index
+  %groups = index.assume %groups_in [range(%groups_in, 1, 65535)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 4, 2147483644)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %src_rows = index.assume %src_rows_in [range(%src_rows_in, 1, 2147483647)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483647)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 1, 2147483647)] : index
+  %ids_s0 = index.assume %ids_s0_in [range(%ids_s0_in, 0, 2147483647)] : index
+  %ids_s1 = index.assume %ids_s1_in [range(%ids_s1_in, 0, 2147483647)] : index
+  %ids_s2 = index.assume %ids_s2_in [range(%ids_s2_in, 0, 2147483647)] : index
+  %ids_span = index.assume %ids_span_in [range(%ids_span_in, 1, 2147483647)] : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.elementwise.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %base = index.mul %group, %wg_size : index
+  %lane = index.add %base, %item : index
+  %first = index.mul %lane, %c4 : index
+  %lanes = index.mul %groups, %wg_size : index
+  %stride = index.mul %lanes, %c4 : index
+  scf.for %j_raw = [%first to %n step %stride] {
+    %j = index.assume %j_raw [range(%j_raw, 0, 2147483640)] : index
+    func.call @ggml_hrx_get_rows_vector4(%src, %ids, %dst, %j, %n, %ne0, %ne1, %ne2, %src_rows, %s1, %s2, %s3, %src_span, %ids_s0, %ids_s1, %ids_s2, %ids_span) : (buffer, buffer, buffer, index, index, index, index, index, index, index, index, index, index, index, index, index, index) -> ()
+  }
+  kernel.return
+}

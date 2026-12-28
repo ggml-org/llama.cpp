@@ -21,10 +21,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -83,6 +85,48 @@ MAKE_TEST(test_image_preprocessor_longest_edge) {
         t.assert_equal(name + " width", expected.width, actual.width);
         t.assert_equal(name + " height", expected.height, actual.height);
     }
+}
+
+MAKE_TEST(test_pixtral_resize_opencv) {
+    mtmd_model model = {};
+    auto & hp = model.hparams;
+    hp.image_longest_edge = 1540;
+    hp.patch_size = 14;
+    hp.n_merge = 2;
+    hp.image_floor_before_align = true;
+    auto target = [&](int w, int h) {
+        return mtmd_image_preprocessor_longest_edge::get_target_size(hp, {w, h});
+    };
+    t.assert_equal("floor before alignment", 84, target(2000, 110).height);
+    hp.image_floor_before_align = false;
+    hp.image_round_half_even = true;
+    t.assert_equal("round before alignment", 112, target(2000, 110).height);
+    t.assert_equal("round 84.5 to even", 84, target(3080, 169).height);
+    t.assert_equal("thin image", 28, target(4000, 1).height);
+
+    hp.patch_size = 2;
+    hp.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+    for (int c = 0; c < 3; ++c) {
+        hp.image_mean[c] = 0.0f;
+        hp.image_std[c] = 1.0f;
+    }
+
+    mtmd_image_preprocessor_longest_edge preproc(&model);
+    mtmd_image_u8 img;
+    img.set_size({2, 2}, false);
+    img.set_pixel(1, 0, {255, 0, 0});
+    img.set_pixel(0, 1, {255, 0, 0});
+    const auto out = preproc.preprocess(img);
+    const auto & pixels = out.entries.at(0).get_ro_buf();
+    // cv2.resize(..., interpolation=cv2.INTER_CUBIC) on a float32 checkerboard
+    const float expected[] = {-0.23318481f, 0.16888428f, 0.83111572f, 1.23318481f};
+    for (int x = 0; x < 4; ++x) {
+        t.assert_true("red " + std::to_string(x), std::abs(pixels.at(3*x) - expected[x]) < 1e-6f);
+    }
+
+    img.set_size({2, 2}, true);
+    const auto placeholder = preproc.preprocess(img);
+    t.assert_true("placeholder", placeholder.entries.at(0).is_placeholder());
 }
 
 MAKE_TEST(test_image_preprocessor_dyn_size) {
@@ -588,6 +632,32 @@ static std::string video_sequence_to_str(testing & t, mtmd_helper_video_seq & vi
     return out;
 }
 
+MAKE_TEST(test_video_frame_indices_muse_glimmer) {
+    // { source frames, fps, sample count, sample position, expected index from torch.linspace(...).long() }
+    const std::vector<std::tuple<int32_t, float, int32_t, int32_t, int32_t>> cases = {
+        {     1, 30.0f,   1,   0,     0 },
+        {   360, 60.0f,  12,   2,    65 },
+        {   456, 24.0f,  38,  18,   221 },
+        {  2000, 25.0f, 160,  80,  1005 },
+        {   706, 24.0f,  58,  19,   234 },
+        {   344, 30.0f,  22,  15,   245 },
+        { 25339, 30.0f, 600, 396, 16750 },
+    };
+
+    for (const auto & [n_frames, fps, n, pos, expected] : cases) {
+        const mtmd_helper_video_stream_info src = { 64, 64, fps, n_frames, -1.0f, 0, 0 };
+        const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, nullptr, src.width, src.height, n_frames, fps);
+        test_video_source video(n_frames);
+        video.configure(cfg, src, 0.0f);
+        const std::string name = std::to_string(n_frames) + " frames";
+        if (t.assert_equal(name + " sample count", (size_t) n, video.frame_indices.size())) {
+            t.assert_equal(name + " first", 0, video.frame_indices.front());
+            t.assert_equal(name + " last", n_frames - 1, video.frame_indices.back());
+            t.assert_equal(name + " sample " + std::to_string(pos), expected, video.frame_indices[pos]);
+        }
+    }
+}
+
 MAKE_TEST(test_video_sequence_qwen3vl) {
     mtmd_hparams hparams;
     hparams.patch_size = 16;
@@ -608,6 +678,45 @@ MAKE_TEST(test_video_sequence_qwen3vl) {
         { { 1280, 720, 30000.0f / 1001.0f, 300, -1.0f, 0, 0 }, { 1280, 704 },
             "<0.3 seconds>[0][16]<1.3 seconds>[31][47]<2.4 seconds>[63][79]<3.4 seconds>[94][110]<4.5 seconds>[126][142]"
             "<5.5 seconds>[157][173]<6.6 seconds>[189][205]<7.6 seconds>[220][236]<8.7 seconds>[252][268]<9.7 seconds>[283][299]" },
+    };
+
+    for (const auto & [src, expected_size, expected] : cases) {
+        const std::string name = std::to_string(src.n_frames) + " frames of " + std::to_string(src.width) + "x" + std::to_string(src.height);
+        const mtmd_video_config cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_QWEN3VL, &preproc, src.width, src.height, src.n_frames, src.fps);
+        test_video_source video(src.n_frames);
+        video.configure(cfg, src, 0.0f);
+        video.src_alive = true;
+        t.assert_equal(name + " frame size", image_size_to_str(expected_size), image_size_to_str({ (int) video.info.width, (int) video.info.height }));
+        t.assert_equal(name + " sequence", expected, video_sequence_to_str(t, video));
+    }
+}
+
+// vllm-d3: at most 32 frames, each at most 196 tokens (200704 pixels)
+MAKE_TEST(test_video_sequence_vllm_d3) {
+    mtmd_hparams hparams;
+    hparams.patch_size = 16;
+    hparams.n_merge = 2;
+    hparams.video_max_frames       = 32;
+    hparams.video_max_frame_tokens = 196;
+    const mtmd_image_preprocessor_qwen3vl preproc(hparams);
+
+    // { source video, expected frame size and sequence from d3_runtime.py (Qwen3VLProcessor, transformers 5.17.0) }
+    const std::vector<std::tuple<mtmd_helper_video_stream_info, mtmd_image_size, std::string>> cases = {
+        { {  640,  360,  8.0f,  32, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.2 seconds>[0][4]<1.4 seconds>[9][13]<2.5 seconds>[18][22]<3.6 seconds>[27][31]" },
+        { {  640,  360, 30.0f, 300, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.3 seconds>[0][16]<1.3 seconds>[31][47]<2.4 seconds>[63][79]<3.4 seconds>[94][110]<4.5 seconds>[126][142]"
+            "<5.5 seconds>[157][173]<6.6 seconds>[189][205]<7.6 seconds>[220][236]<8.7 seconds>[252][268]<9.7 seconds>[283][299]" },
+        // 40 frames at 2 fps, capped to 32
+        { {  640,  360, 30.0f, 600, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.3 seconds>[0][19]<1.6 seconds>[39][58]<2.9 seconds>[77][97]<4.2 seconds>[116][135]<5.5 seconds>[155][174]"
+            "<6.8 seconds>[193][213]<8.1 seconds>[232][251]<9.3 seconds>[271][290]<10.6 seconds>[309][328]<11.9 seconds>[348][367]"
+            "<13.2 seconds>[386][406]<14.5 seconds>[425][444]<15.8 seconds>[464][483]<17.1 seconds>[502][522]<18.4 seconds>[541][560]"
+            "<19.6 seconds>[580][599]" },
+        // odd frame count: the last group repeats its last frame
+        { { 1920, 1080, 30.0f, 225, -1.0f, 0, 0 }, { 576, 320 },
+            "<0.3 seconds>[0][16]<1.3 seconds>[32][48]<2.4 seconds>[64][80]<3.5 seconds>[96][112]<4.5 seconds>[128][144]"
+            "<5.6 seconds>[160][176]<6.7 seconds>[192][208]<7.5 seconds>[224]" },
     };
 
     for (const auto & [src, expected_size, expected] : cases) {
@@ -1362,6 +1471,108 @@ MAKE_TEST(test_helper_resampler) {
     }
 
     t.assert_true("invalid rate", mtmd_helper_resampler_init(0, rate_out) == nullptr);
+}
+
+//
+// pocket-tts / phonon
+//
+
+// a vocab-only GGUF with a phonon-like (t5 / unigram) tokenizer: words "a" and "b" and the punctuation it splits on
+// "..." is one piece, as in the phonon vocab, and scores above three "."
+static std::string pockettts_vocab_gguf() {
+    const std::vector<std::tuple<const char *, float, int32_t>> pieces = {
+        { "<pad>", 0.0f, LLAMA_TOKEN_TYPE_CONTROL }, { "</s>", 0.0f, LLAMA_TOKEN_TYPE_CONTROL },
+        { "<unk>", 0.0f, LLAMA_TOKEN_TYPE_UNKNOWN },
+        { "\xe2\x96\x81", -2.0f, LLAMA_TOKEN_TYPE_NORMAL }, { "\xe2\x96\x81" "a", -1.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { "\xe2\x96\x81" "b", -1.0f, LLAMA_TOKEN_TYPE_NORMAL }, { "a", -3.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { "b", -3.0f, LLAMA_TOKEN_TYPE_NORMAL }, { ".", -2.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { "...", -2.5f, LLAMA_TOKEN_TYPE_NORMAL }, { "?", -2.0f, LLAMA_TOKEN_TYPE_NORMAL },
+        { ",", -2.0f, LLAMA_TOKEN_TYPE_NORMAL },
+    };
+    std::vector<const char *> tokens;
+    std::vector<float> scores;
+    std::vector<int32_t> types;
+    for (const auto & [piece, score, type] : pieces) {
+        tokens.push_back(piece);
+        scores.push_back(score);
+        types.push_back(type);
+    }
+
+    gguf_context_ptr ctx(gguf_init_empty());
+    gguf_set_val_str(ctx.get(), "general.architecture", "pockettts");
+    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "t5");
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_val_bool(ctx.get(), "tokenizer.ggml.add_space_prefix", true);
+    gguf_set_val_bool(ctx.get(), "tokenizer.ggml.add_bos_token", false);
+    gguf_set_val_bool(ctx.get(), "tokenizer.ggml.add_eos_token", false);
+
+    static const unsigned int proc_id = std::random_device{}();
+    const std::string fname = (std::filesystem::temp_directory_path() /
+                               ("test-mtmd-impl-pockettts-vocab-" + std::to_string(proc_id) + ".gguf")).string();
+    gguf_write_to_file(ctx.get(), fname.c_str(), false);
+    return fname;
+}
+
+MAKE_TEST(test_pockettts_split_chunks) {
+    const std::string fname = pockettts_vocab_gguf();
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(fname.c_str(), mparams);
+    std::filesystem::remove(fname);
+    if (!t.assert_true("vocab loads", model != nullptr)) {
+        return;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    auto tokenize = [&](const std::string & text) {
+        std::vector<llama_token> ids(text.size() + 8);
+        const int n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, false);
+        ids.resize(std::max(n, 0));
+        return ids;
+    };
+    auto words = [](const char * w, int n) {
+        std::string s;
+        for (int i = 0; i < n; i++) {
+            s += (i ? " " : "") + std::string(w);
+        }
+        return s;
+    };
+    // each chunk as its token count, and the piece it ends on
+    auto describe = [&](const std::vector<std::vector<llama_token>> & chunks) {
+        std::string out;
+        for (const auto & c : chunks) {
+            std::string piece(16, '\0');
+            const int len = c.empty() ? 0 : llama_token_to_piece(vocab, c.back(), piece.data(), (int32_t) piece.size(), 0, false);
+            piece.resize(std::max(len, 0));
+            piece.erase(0, piece.find_first_not_of(' '));
+            out += (out.empty() ? "" : " | ") + std::to_string(c.size()) + " " + piece;
+        }
+        return out;
+    };
+
+    const int max_tokens = 50;
+    // the sentence end each case's text uses, with the chunks expected
+    const std::vector<std::tuple<std::string, std::string, std::string>> cases = {
+        // 30 words and the mark are 31 tokens: two such sentences do not fit in one chunk
+        { "full stop",       words("a", 30) + ". " + words("b", 30) + ".",     "31 . | 31 ." },
+        { "ellipsis",        words("a", 30) + "... " + words("b", 30) + "...", "31 ... | 31 ..." },
+        { "question mark",   words("a", 30) + "? " + words("b", 30) + "?",     "31 ? | 31 ?" },
+        // a sentence too long for one chunk is cut again at a comma
+        { "comma",           words("a", 40) + ", " + words("b", 30) + ".",     "41 , | 31 ." },
+        // short sentences are packed together up to the limit
+        { "packed",          words("a", 10) + ". " + words("b", 10) + ". " + words("a", 40) + ".", "22 . | 41 ." },
+        // nothing to cut at: one oversized chunk, which warns
+        { "no punctuation",  words("a", 60),                                   "60 a" },
+        { "short",           words("a", 10) + "...",                           "11 ..." },
+    };
+    for (const auto & [name, text, expected] : cases) {
+        const auto ids = tokenize(text);
+        t.assert_equal(name, expected, describe(mtmd_helper_pockettts_split_chunks(vocab, ids, max_tokens)));
+    }
+
+    llama_model_free(model);
 }
 
 //

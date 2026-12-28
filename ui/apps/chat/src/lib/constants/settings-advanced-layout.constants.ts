@@ -8,7 +8,6 @@ import {
 	SETTINGS_ADVANCED_SWITCH_FIELDS,
 	SETTINGS_CHAT_SECTIONS,
 	SETTINGS_ESSENTIAL_FIELDS,
-	SETTINGS_FEATURE_FIELDS,
 	SETTINGS_SECTION_SLUGS,
 	SETTINGS_SECTION_TITLES
 } from './settings.constants';
@@ -20,6 +19,7 @@ import Code from '@lucide/svelte/icons/code';
 import Database from '@lucide/svelte/icons/database';
 import MessageSquare from '@lucide/svelte/icons/message-square';
 import Mic from '@lucide/svelte/icons/mic';
+import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import type {
 	SettingsFieldConfig,
@@ -32,6 +32,8 @@ interface SettingsLayoutGroup {
 	title: string;
 	/** Rarely changed: where the sections show at once, it waits folded under Advanced. */
 	isAdvanced?: boolean;
+	/** Its fields side by side, one per column, where there is room. */
+	inColumns?: boolean;
 	keys?: string[];
 	/** Settings listed after them, only on a server that runs agents. */
 	agentKeys?: string[];
@@ -43,6 +45,8 @@ interface SettingsLayoutSection {
 	title: SettingsSectionTitle;
 	/** Only on a server that runs agents. */
 	requiresAgent?: boolean;
+	/** Only in a build with the agent's features, MCP among them; any server. */
+	requiresAgentBuild?: boolean;
 	/** Every setting of this registry section, drawn by that section's own tab. */
 	registrySlug?: string;
 	/** Drawn by its own tab, with no groups of fields. */
@@ -53,6 +57,7 @@ interface SettingsLayoutSection {
 export interface SettingsFieldGroup {
 	title: string;
 	isAdvanced?: boolean;
+	inColumns?: boolean;
 	fields: SettingsFieldConfig[];
 }
 
@@ -72,6 +77,7 @@ const HIDDEN_REGISTRY_SLUGS: readonly string[] = [SETTINGS_SECTION_SLUGS.SAMPLIN
  */
 const HIDDEN_KEYS: readonly string[] = [
 	...(MODELS_MANAGER_ENABLED ? [] : [SETTINGS_KEYS.SHOW_MODELS_MANAGER]),
+	...(AGENT_ENABLED ? [] : [SETTINGS_KEYS.ENABLE_MCP]),
 	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
 	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT,
 	SETTINGS_KEYS.DISABLE_REASONING_PARSING,
@@ -93,15 +99,6 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 			{
 				keys: [SETTINGS_KEYS.PDF_AS_IMAGE, SETTINGS_KEYS.PDF_DPI],
 				title: 'Attachments'
-			},
-			{
-				keys: [
-					SETTINGS_KEYS.RENDER_USER_CONTENT_AS_MARKDOWN,
-					SETTINGS_KEYS.RENDER_THINKING_AS_MARKDOWN,
-					SETTINGS_KEYS.FULL_HEIGHT_BLOCKS,
-					SETTINGS_KEYS.ALWAYS_SHOW_MESSAGE_STATS
-				],
-				title: 'Rendering'
 			},
 			{
 				keys: [SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS, SETTINGS_KEYS.DISABLE_AUTO_SCROLL],
@@ -165,6 +162,14 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		slug: SETTINGS_SECTION_SLUGS.AGENTIC,
 		title: SETTINGS_SECTION_TITLES.AGENTIC
 	},
+	// the MCP servers' page while MCP is on, with the switch under the list
+	{
+		groups: [{ keys: [SETTINGS_KEYS.ENABLE_MCP], title: SETTINGS_SECTION_TITLES.EXTENSIONS }],
+		icon: McpLogo,
+		requiresAgentBuild: true,
+		slug: SETTINGS_SECTION_SLUGS.EXTENSIONS,
+		title: SETTINGS_SECTION_TITLES.EXTENSIONS
+	},
 	{
 		groups: [],
 		icon: Mic,
@@ -187,6 +192,7 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Requests'
 			},
 			{
+				inColumns: true,
 				isAdvanced: true,
 				keys: [SETTINGS_KEYS.CUSTOM_JSON, SETTINGS_KEYS.CUSTOM_CSS],
 				title: 'Custom JSON and CSS'
@@ -240,7 +246,8 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 	});
 	const hasFields = (group: SettingsFieldGroup) => group.fields.length > 0;
 	const sections = SETTINGS_ADVANCED_LAYOUT.filter(
-		(section) => !section.requiresAgent || offersAgent
+		(section) =>
+			(!section.requiresAgent || offersAgent) && (!section.requiresAgentBuild || AGENT_ENABLED)
 	).map((section): SettingsAdvancedSection => {
 		const own = section.registrySlug
 			? (SETTINGS_CHAT_SECTIONS.find((entry) => entry.slug === section.registrySlug)?.fields ?? [])
@@ -248,13 +255,14 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 					.map((field) => field.key)
 			: [];
 		const groups = [
-			...section.groups.map((group) =>
-				resolve(
+			...section.groups.map((group) => ({
+				...resolve(
 					group.title,
 					[...(group.keys ?? []), ...(offersAgent ? (group.agentKeys ?? []) : [])],
 					group.isAdvanced
-				)
-			),
+				),
+				inColumns: group.inColumns
+			})),
 			resolve(section.title, own)
 		].filter(hasFields);
 
@@ -291,7 +299,6 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 export const SETTINGS_GENERAL_GROUP_TITLES = {
 	ADVANCED: 'Advanced',
 	DISPLAY: SETTINGS_SECTION_TITLES.DISPLAY,
-	FEATURES: 'Features',
 	SYSTEM_MESSAGE: SYSTEM_MESSAGE_PLACEHOLDER
 } as const;
 
@@ -306,19 +313,17 @@ export const SETTINGS_SEARCH_TEXT = {
 export interface SettingsSearchScope {
 	/** The API key's field shows: the server is not known to answer without one. */
 	apiKeyRequired: boolean;
-	/** The MCP servers have their section. */
-	mcpServersShown: boolean;
 	/** The server offers its tools, and so the Agent settings. */
 	serverOffersTools: boolean;
 }
 
 /**
  * Every section a search for settings looks through, in the order the settings show them: General
- * with its groups, the MCP servers, which draw a page of their own, then the advanced sections. A
- * setting for another kind of device is still here: the search leaves it out.
+ * with its groups, then the advanced sections. A setting for another kind of device is still here:
+ * the search leaves it out.
  */
 export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdvancedSection[] {
-	const { ADVANCED, DISPLAY, FEATURES, SYSTEM_MESSAGE } = SETTINGS_GENERAL_GROUP_TITLES;
+	const { ADVANCED, DISPLAY, SYSTEM_MESSAGE } = SETTINGS_GENERAL_GROUP_TITLES;
 	const isText = (field: SettingsFieldConfig) => field.type === SettingsFieldType.TEXTAREA;
 	const display = SETTINGS_ESSENTIAL_FIELDS.filter((field) => !isText(field));
 	const generalGroups: SettingsFieldGroup[] = [
@@ -326,24 +331,11 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 			fields: scope.apiKeyRequired ? [...display, ...SETTINGS_API_KEY_FIELDS] : display,
 			title: DISPLAY
 		},
-		{ fields: AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : [], title: FEATURES },
 		{ fields: SETTINGS_ESSENTIAL_FIELDS.filter(isText), title: SYSTEM_MESSAGE },
 		{ fields: SETTINGS_ADVANCED_SWITCH_FIELDS, title: ADVANCED }
 	].filter((group) => group.fields.length > 0);
 	const general = SETTINGS_CHAT_SECTIONS.find(
 		(section) => section.slug === SETTINGS_SECTION_SLUGS.GENERAL
-	);
-	const ownPages = SETTINGS_CHAT_SECTIONS.filter(
-		(section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS && scope.mcpServersShown
-	).map(
-		(section): SettingsAdvancedSection => ({
-			fields: [],
-			groups: [],
-			hasOwnPage: true,
-			icon: section.icon,
-			slug: section.slug,
-			title: section.title
-		})
 	);
 
 	return [
@@ -358,7 +350,6 @@ export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdva
 					}
 				]
 			: []),
-		...ownPages,
 		...settingsAdvancedSections(scope.serverOffersTools)
 	];
 }

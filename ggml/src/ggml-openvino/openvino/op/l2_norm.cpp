@@ -23,10 +23,7 @@ OutputVector translate_l2_norm(const NodeContext & context) {
     auto input_node = process_view_input_new(context, 0);
 
     if (context.get_op_case() == 1) {
-        // 92: [   128,    16,     1,     2] VIEW                 q_conv-1
-        //      [  6144,     1,     2,     1]            0: UNARY       conv_output_silu-1
-        // 93: [   128,    16,     1,     2] L2_NORM              q_conv_predelta-1
-        //      [   128,    16,     1,     2]            0: VIEW        q_conv-1
+        // Slice Q or K from the packed convolution output and restore the head dimensions.
         auto output_shape = context.get_output_shape().to_shape();
         input_node = process_view_input(context, 0, output_shape[2] * output_shape[3], 3);
         input_node =

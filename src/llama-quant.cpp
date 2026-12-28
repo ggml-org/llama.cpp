@@ -331,6 +331,10 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("mudd_")               == std::string::npos;
     }
 
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        quantize &= name.find("loop_gate_") != 0;
+    }
+
     // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         quantize &= name.find("_conv.weight")         == std::string::npos;
@@ -340,10 +344,20 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find(".loop_")               == std::string::npos;
     }
 
+    // quark: the small value residual projections stay F32
+    if (arch == LLM_ARCH_QUARK) {
+        quantize &= name.find("attn_value_res_") == std::string::npos;
+    }
+
     // zaya1: the top-1 router and the grouped conv kernels stay F32
     if (arch == LLM_ARCH_ZAYA1) {
         quantize &= name.find("ffn_router_")  == std::string::npos;
         quantize &= name.find("cca_conv_grp") == std::string::npos;
+    }
+
+    // plamo2: the input of ssm_out is far above the range of F16, which the matmul uses for F16 and quantized weights
+    if (arch == LLM_ARCH_PLAMO2) {
+        quantize &= name.find("ssm_out.weight") == std::string::npos;
     }
 
     // do not quantize positional embeddings and token types (BERT)

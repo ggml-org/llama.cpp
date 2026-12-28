@@ -36,7 +36,7 @@ void register_common_passes(ov::pass::Manager & manager, const GraphTraits & tra
     }
     manager.register_pass<ov::pass::MarkCompressedFloatConstants>();
     // Marks the Convert/Subtract/Multiply nodes of our GatherMatmul dequantization chain
-    // (make_int4_weights/make_int8_weights, for_gather_matmul=true) with disable_constant_folding,
+    // (make_int_weights, for_gather_matmul=true) with disable_constant_folding,
     // so it survives ConstantFolding regardless of whether the target plugin's own
     // is_decompression_multiply() recognizes GatherMatmul as a valid consumer.
     manager.register_pass<ov::pass::MarkDequantization>(

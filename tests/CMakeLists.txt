@@ -184,7 +184,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
-    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-sampling.cpp  LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
@@ -371,7 +371,20 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
-llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+set(LLAMA_TEST_NAME test-backend-ops)
+llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
+            test-backend-ops/gemm.cpp
+            test-backend-ops/conv.cpp
+            test-backend-ops/attention.cpp
+            test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
+            test-backend-ops/other.cpp
+            test-backend-ops/example.cpp
+            LINK ggml Threads::Threads)
+# every test case must be registered from the file of its group
+llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
 # MoE cache internal ops and compute buffer borrowing

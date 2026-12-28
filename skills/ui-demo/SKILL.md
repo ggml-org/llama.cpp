@@ -58,6 +58,7 @@ The video is rendered from the recording, not the raw screencast: the app in a w
 - **Zooms** are for a detail too small to read in the frame. The camera aims where the target is when the zoom starts and does not follow it, so zoom after the layout settles (wait with `expect` first), and zoom out before an action that moves the target, such as sending a message. Zoom on desktop demos; a phone's UI already fills a portrait video, so leave phone demos unzoomed unless a detail is too small to read even there.
 - **Phones:** `test.use({ hasTouch: true, isMobile: true, viewport: { height: 844, width: 390 } })` gives a 1080x1920 video with a phone's corners, and every click shows as a fingertip tap.
 - **Dark mode:** `test.use({ colorScheme: 'dark' })` records the dark theme on the night sky.
+- **Sound:** the mp4 has what the page plays through the Web Audio API (a reply read aloud) and what `demo.speak` says, in time with the picture. The GIF preview is silent, so keep a caption for anything said.
 - **Timing:** the harness adds the render's time to the test's timeout after the demo, so a demo needs no long `test.setTimeout`.
 
 `DEMO_POLISH_LOGO=end` adds a Llama logo card, for a video that goes out on its own; `DEMO_POLISH=0` gives the plain screencast.

@@ -6,6 +6,7 @@
 #include "gguf.h"
 #include "llama.h"
 #include "llama-cpp.h"
+#include "backend-feature.h"
 #include "../src/llama-context.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-model.h"
@@ -289,7 +290,7 @@ static void check_fp8_requantize(
     }
 }
 
-static void check_fp8_attention(llama_model * model, bool offload_kqv = true) {
+static void check_fp8_attention(llama_model * model, bool offload_kqv = true, double max_error = 1e-5) {
     // TODO: enable CPU KV cache tests with tensor split after the meta backend handles the attention transfers.
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && !offload_kqv) {
         LOG("FP8 attention: tensor split with CPU KV cache is not supported, skipping\n");
@@ -464,10 +465,10 @@ static void check_fp8_attention(llama_model * model, bool offload_kqv = true) {
                 }
             }
             const double error = nmse(expected, tensors[3]);
-            if (!std::isfinite(error) || error >= 1e-5) {
+            if (!std::isfinite(error) || error >= max_error) {
                 LOG_ERR("FP8 attention: flash=%s scaled=%d offload=%d nmse=%.2e\n", llama_flash_attn_type_name(flash), scaled, offload_kqv, error);
             }
-            GGML_ASSERT(std::isfinite(error) && error < 1e-5);
+            GGML_ASSERT(std::isfinite(error) && error < max_error);
         }
     }
     model->layers[0].k_cache_s = old_k_scale;
@@ -589,17 +590,21 @@ static test_status test_fp8_kv(const std::string & path, const char * target_bac
         params.devices = devices;
         LOG("FP8 KV: device=%s\n", ggml_backend_dev_name(dev));
         llama_model_ptr model = load_model(path, params);
-        check_fp8_attention(model.get());
-        check_fp8_attention(model.get(), false);
+        // native fp8 attention may quantize Q/P and kq/kqv activations to fp8, same tolerance as test-backend-ops
+        const double max_error = dev_has_feature(dev, "NATIVE_FP8") ? 5e-3 : 1e-5;
+        check_fp8_attention(model.get(), true, max_error);
+        check_fp8_attention(model.get(), false, max_error);
     }
     if (!target_backend && supports_tensor_split && !devices_meta.empty()) {
+        const bool native_fp8 = std::any_of(devices_meta.begin(), devices_meta.end(), [](ggml_backend_dev_t dev) { return dev_has_feature(dev, "NATIVE_FP8"); });
+        const double max_error = native_fp8 ? 5e-3 : 1e-5;
         devices_meta.push_back(nullptr);
         params.devices = devices_meta.data();
         params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
         LOG("FP8 KV: tensor split\n");
         llama_model_ptr model = load_model(path, params);
-        check_fp8_attention(model.get());
-        check_fp8_attention(model.get(), false);
+        check_fp8_attention(model.get(), true, max_error);
+        check_fp8_attention(model.get(), false, max_error);
     }
     return test_status::PASS;
 }

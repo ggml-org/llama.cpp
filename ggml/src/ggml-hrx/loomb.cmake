@@ -107,13 +107,6 @@ if(CMAKE_SCRIPT_MODE_FILE AND CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST
     return()
 endif()
 
-find_program(GGML_HRX_LOOM_LINK loom-link
-    HINTS "${loomc_DIR}/../../../bin" "${hrx_DIR}/../../../bin"
-    DOC "The Loom linker of the HRX SDK")
-if(NOT GGML_HRX_LOOM_LINK)
-    message(FATAL_ERROR "ggml-hrx: loom-link was not found. Install it with the HRX SDK, see docs/build.md, or set GGML_HRX_LOOM_LINK.")
-endif()
-
 set(GGML_HRX_KERNEL_DIR  "${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 set(GGML_HRX_LOOMB_DIR   "${CMAKE_CURRENT_BINARY_DIR}/loomb")
 set(GGML_HRX_KERNELS_H   "${CMAKE_CURRENT_BINARY_DIR}/kernels.generated.h")

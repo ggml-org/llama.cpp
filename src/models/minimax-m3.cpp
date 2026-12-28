@@ -24,11 +24,15 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,    hparams.indexer_block_size);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,  hparams.indexer_local_blocks);
 
-    // BC for MiniMax-M3 GGUFs without indexer_types metadata: leading dense layers have no indexer
-    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-        hparams.is_indexer_full_impl[il] = il >= hparams.n_layer_dense_lead;
+    // Preserve legacy indexer defaults and detect indexers in leading dense layers when metadata is absent.
+    if (!ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false)) {
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            const std::string name = tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il).str();
+            hparams.is_indexer_full_impl[il] =
+                il >= hparams.n_layer_dense_lead ||
+                ml.get_tensor_meta(name.c_str()) != nullptr;
+        }
     }
-    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
 
     msa_p = {
         /*.blk          =*/ (int) hparams.indexer_block_size,
@@ -94,6 +98,28 @@ void llama_model_minimax_m3::load_arch_tensors(llama_model_loader &) {
             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {hparams.indexer_head_size}, 0);
         }
     }
+}
+
+llama_memory_i * llama_model_minimax_m3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // only sparse (MSA) layers carry an indexer key cache
+    llama_kv_cache::layer_filter_cb filter_idx =
+        [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+    return new llama_kv_cache_msa(
+            *this,
+            params.no_alloc,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            hparams.swa_type,
+            nullptr,
+            filter_idx,
+            nullptr);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_minimax_m3::build_arch_graph(const llm_graph_params & params) const {

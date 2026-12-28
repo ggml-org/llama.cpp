@@ -120,6 +120,9 @@ def main() -> None:
     parser.add_argument("--verbose",              action="store_true",            help="Increase output verbosity")
     args = parser.parse_args(None if len(sys.argv) > 2 else ["--help"])
 
+    if args.output.exists() and args.input.samefile(args.output):
+        parser.error("input and output must be different files")
+
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
 
     new_metadata = {}

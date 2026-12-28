@@ -47,6 +47,27 @@ void llama_model_moshi::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+llama_memory_i * llama_model_moshi::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // every layer attends to the same sliding window: one cache that masks it, the cells past the window are reused
+    return new llama_kv_cache(
+            *this,
+            params.no_alloc,
+            hparams,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            LLAMA_SWA_TYPE_STANDARD,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_moshi::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

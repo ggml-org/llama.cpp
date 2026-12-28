@@ -7,10 +7,8 @@ import { isSettingShownOn, searchSettingsSections } from '#lib/utils/index.ts';
  * What the settings dialog and the phone's settings sheet share: the search over the sections, the
  * API key's visibility and the filter for fields of another kind of device. Saving differs (the
  * dialog buffers until Save, the sheet applies each change), so each keeps its own.
- *
- * @param mcpServersShown Whether the MCP servers section is on offer, read live.
  */
-export function useSettingsForm(mcpServersShown: () => boolean) {
+export function useSettingsForm() {
 	let searchQuery = $state('');
 
 	// the API key's field shows but for a server known to answer without one
@@ -19,7 +17,6 @@ export function useSettingsForm(mcpServersShown: () => boolean) {
 		searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired,
-				mcpServersShown: mcpServersShown(),
 				serverOffersTools: agentMode.fromServer
 			}),
 			searchQuery,

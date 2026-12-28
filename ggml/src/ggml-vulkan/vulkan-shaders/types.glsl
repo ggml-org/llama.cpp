@@ -16,8 +16,38 @@
 #extension GL_EXT_float_e4m3 : require
 #endif
 
+#ifdef USE_NATIVE_BF16
+#extension GL_EXT_bfloat16 : require
+#endif
+
 #if defined(DATA_A_F8_E4M3)
 #extension GL_EXT_shader_8bit_storage : require
+#endif
+
+// Qualcomm drivers miscompile unpack8() and pack32() on 8-bit vectors. On those devices the host
+// defines AVOID_8BIT_VECTORS, and the 8-bit vector types and these two builtins are replaced
+// with 32-bit integer code. FP8, FP4 and coopmat2 shaders need the real 8-bit types and keep them.
+#if defined(AVOID_8BIT_VECTORS) && !defined(DATA_A_F8_E4M3) && !defined(USE_OCP_FP4) && !defined(COOPMAT2)
+uvec4 avoid8_unpack8(const uint32_t w) {
+    return uvec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8));
+}
+ivec4 avoid8_unpack8(const int32_t w) {
+    return ivec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8));
+}
+uint32_t avoid8_pack32(const uvec4 v) {
+    return (v.x & 0xFFu) | ((v.y & 0xFFu) << 8) | ((v.z & 0xFFu) << 16) | (v.w << 24);
+}
+int32_t avoid8_pack32(const ivec4 v) {
+    return int32_t((uint(v.x) & 0xFFu) | ((uint(v.y) & 0xFFu) << 8) | ((uint(v.z) & 0xFFu) << 16) | (uint(v.w) << 24));
+}
+uint32_t avoid8_pack32(const u16vec2 v) { return pack32(v); }
+int32_t avoid8_pack32(const i16vec2 v) { return pack32(v); }
+#define unpack8 avoid8_unpack8
+#define pack32  avoid8_pack32
+#define i8vec2  ivec2
+#define u8vec2  uvec2
+#define i8vec4  ivec4
+#define u8vec4  uvec4
 #endif
 
 #if defined(DATA_A_F32)
@@ -52,6 +82,16 @@
 #define QUANT_K 1
 #define QUANT_R 1
 
+#ifdef USE_NATIVE_BF16
+#if LOAD_VEC_A == 4
+#define A_TYPE bf16vec4
+#elif LOAD_VEC_A == 8
+#error unsupported
+#else
+#define A_TYPE bfloat16_t
+#endif
+#define A_TYPEV4 bf16vec4
+#else
 #if LOAD_VEC_A == 4
 #define A_TYPE u16vec4
 #elif LOAD_VEC_A == 8
@@ -60,6 +100,7 @@
 #define A_TYPE uint16_t
 #endif
 #define A_TYPEV4 u16vec4
+#endif
 #endif
 
 #if defined(DATA_A_F8_E4M3)
@@ -1031,6 +1072,36 @@ float bf16_to_fp32(uint32_t u)
     return uintBitsToFloat(u << 16);
 }
 
+// Saturating f32 -> OCP e4m3 conversion, ties-to-even, matches ggml_fp32_to_f8_e4m3 in ggml-impl.h.
+uint8_t fp32_to_e4m3_bits(float x) {
+    const uint b = floatBitsToUint(x);
+    const uint sign = (b >> 24) & 0x80u;
+    const uint rest = b & 0x7FFFFFFFu;
+    if (rest >= 0x43E00000u) {
+        // |x| >= 448 or inf: saturate; NaN gets the canonical 0x7F
+        return uint8_t(rest > 0x7F800000u ? 0x7Fu : (sign | 0x7Eu));
+    }
+    if (rest < 0x3C800000u) {
+        // below the smallest normal: round(x * 512) into the subnormal man, 8 carries into the smallest normal
+        return uint8_t(sign | uint(roundEven(abs(x) * 512.0)));
+    }
+    uint man = (rest >> 20) & 0x7u;      // top 3 mantissa bits
+    const uint rem = rest & 0xFFFFFu;    // 20 dropped bits
+    uint e = (rest >> 23) - 120u;        // rebias: f32 bias 127 -> e4m3 bias 7
+    if (rem > 0x80000u || (rem == 0x80000u && (man & 1u) != 0u)) {
+        man += 1u;
+        if (man == 8u) {
+            man = 0u;
+            e += 1u;
+        }
+    }
+    if (e >= 15u && man >= 7u) {
+        // would encode NaN, saturate to 448
+        return uint8_t(sign | 0x7Eu);
+    }
+    return uint8_t(sign | (e << 3) | man);
+}
+
 vec4 bf16_to_fp32(uvec4 u)
 {
     return vec4(bf16_to_fp32(u.x), bf16_to_fp32(u.y), bf16_to_fp32(u.z), bf16_to_fp32(u.w));
@@ -1052,12 +1123,15 @@ vec4 bf16_to_fp32(uvec4 u)
 #define C_TO_FLOAT(x) float(x)
 #endif
 #if defined(DATA_D_BF16)
+#ifdef USE_NATIVE_BF16
+#define FLOAT_TO_D(x) D_TYPE(x)
+#else
 #define FLOAT_TO_D(x) D_TYPE(fp32_to_bf16(x))
+#endif
 #else
 #define FLOAT_TO_D(x) D_TYPE(x)
 #endif
 
-#if defined(DATA_A_F8_E4M3)
 // OCP E4M3: 1 sign, 4 exponent (bias 7), 3 mantissa. No infinities; S.1111.111 is NaN.
 #ifdef USE_NATIVE_FP8
 float e4m3_to_fp32(uint8_t x) {
@@ -1091,10 +1165,48 @@ vec4 e4m3_to_fp32(u8vec4 input_bits) {
 }
 #endif
 
+#if defined(FLOAT16) && !defined(USE_NATIVE_FP8)
+// one e4m3 byte in the low byte of each 16-bit half
+// shift exp/mantissa into f16 position and rebias exp by 8; subnormals via (0x2400 | m) - 2^-6; 480.0 is the 0x7F NaN
+f16vec2 e4m3x2_to_f16(uint p) {
+    const uint h = (p & 0x007F007Fu) << 7;
+    const f16vec2 normal = unpackFloat2x16(h + 0x20002000u);
+    const f16vec2 subnormal = unpackFloat2x16(h | 0x24002400u) - f16vec2(0.015625);
+    f16vec2 v = mix(normal, subnormal, lessThan(normal, f16vec2(0.015625)));
+    v = mix(v, unpackFloat2x16(0x7E007E00u), equal(normal, f16vec2(480.0)));
+    return unpackFloat2x16(packFloat2x16(v) | ((p & 0x00800080u) << 8));
+}
+
+f16vec4 e4m3_to_f16(uint32_t x) {
+    const f16vec2 even = e4m3x2_to_f16(x & 0x00FF00FFu);
+    const f16vec2 odd = e4m3x2_to_f16((x >> 8) & 0x00FF00FFu);
+    return f16vec4(even.x, odd.x, even.y, odd.y);
+}
+
+f16vec2 e4m3_to_f16(uint8_t a, uint8_t b) {
+    return e4m3x2_to_f16(uint(a) | (uint(b) << 16));
+}
+
+float16_t e4m3_to_f16(uint8_t x) {
+    return e4m3x2_to_f16(uint(x)).x;
+}
+#elif defined(FLOAT16)
+f16vec4 e4m3_to_f16(uint32_t x) {
+    return f16vec4(e4m3_to_fp32(unpack8(x)));
+}
+
+f16vec2 e4m3_to_f16(uint8_t a, uint8_t b) {
+    return f16vec2(e4m3_to_fp32(a), e4m3_to_fp32(b));
+}
+
+float16_t e4m3_to_f16(uint8_t x) {
+    return float16_t(e4m3_to_fp32(x));
+}
+#endif
+
 vec4 e4m3_to_fp32(uint32_t x) {
     return e4m3_to_fp32(unpack8(x));
 }
-#endif
 
 float e8m0_to_fp32(uint8_t x) {
     uint32_t bits;

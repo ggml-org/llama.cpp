@@ -8,8 +8,19 @@
 // </think>. Reasoning therefore terminates at the think close tag or at a tool
 // call start, like the Qwen3-Coder and Kimi K3 parsers. With thinking off the
 // template pre-closes the think block instead, and the model emits bare content.
-common_chat_params common_chat_params_init_ling3(const common_chat_template &          tmpl,
-                                                        const autoparser::generation_params & inputs) {
+namespace {
+
+struct ling3_dialect final : common_chat_dialect {
+    const char * name() const override { return "Ling 3.0 (Bailing V3)"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params ling3_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -197,4 +208,17 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &   
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_ling3(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Ling 3.0 / Bailing V3 - <role>X</role> sections with <arg_key>/<arg_value> tagged
+    // tool calls. <role> sections are unique to this family among the tagged-arg templates.
+    if (src.find("<role>ASSISTANT</role>") != std::string::npos &&
+        src.find("<arg_key>") != std::string::npos) {
+        return std::make_unique<ling3_dialect>();
+    }
+    return nullptr;
 }

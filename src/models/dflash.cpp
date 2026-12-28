@@ -150,6 +150,32 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
+    if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
+        GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+
+        return new llama_kv_cache_iswa(
+                *this,
+                params.no_alloc,
+                params.type_k,
+                params.type_v,
+                !cparams.flash_attn,
+                cparams.offload_kqv,
+                params.swa_full,
+                cparams.kv_unified,
+                cparams.n_ctx_seq,
+                cparams.n_seq_max,
+                cparams.n_ubatch,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr);
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
     if (hparams.dsv4_hc_mult > 0) {
         return 32;
@@ -261,7 +287,19 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
         inp.embd_rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
         ggml_set_input(inp.embd_rows);
 
-        return ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+        ggml_tensor * rows = ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+
+        // gather on the device of the target buffer, then only the rows are copied when the draft is on another device
+        ggml_backend_dev_t dev_src = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(g.layer_inp_src->buffer));
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+            if (ggml_backend_get_device(backend) == dev_src) {
+                ggml_backend_sched_set_tensor_backend(g.sched, rows, backend);
+                break;
+            }
+        }
+
+        return rows;
     }
 
     inp.embd = ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_embd_inp, g.n_tokens);
@@ -672,7 +710,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
 
 llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         build_inject();
         return;
     }

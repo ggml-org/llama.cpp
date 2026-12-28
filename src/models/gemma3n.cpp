@@ -80,6 +80,16 @@ void llama_model_gemma3n::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_model::memory_layers llama_model_gemma3n::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+
+    res.reuse = [this](int32_t il) -> int32_t {
+        return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
+    };
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_gemma3n::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

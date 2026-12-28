@@ -20,7 +20,7 @@ def create_server():
     server = ServerPreset.router()
     port = server.server_port
     server.service_sock = f"tmp/service-{port}.sock"
-    server.config_dir = f"tmp/config-{port}"
+    server.llama_home = f"tmp/home-{port}"
 
 
 def _find(model_id: str) -> dict | None:
@@ -59,7 +59,7 @@ def _spawn(args: list[str], **kwargs) -> ServerResponse:
 
 
 def _lock_path() -> str:
-    return os.path.join(server.config_dir, "llama.cpp", "service.json")
+    return os.path.join(server.llama_home, "service.json")
 
 
 def test_service_status_and_lock():
@@ -76,6 +76,8 @@ def test_service_status_and_lock():
         lock = json.load(f)
     assert lock["pid"] == server.process.pid
     assert lock["port"] == server.server_port
+    assert lock["url"].startswith("http://")
+    assert lock["url"].endswith(f":{server.server_port}")
     assert lock["sock"] == os.path.abspath(server.service_sock)
     assert "--service-sock" in lock["args"]
 
@@ -93,7 +95,7 @@ def test_service_second_router_is_refused():
     other = ServerPreset.router()
     other.server_port = server.server_port + 1
     other.service_sock = server.service_sock
-    other.config_dir = server.config_dir
+    other.llama_home = server.llama_home
     with pytest.raises(RuntimeError):
         other.start()
     other.stop()
@@ -107,7 +109,7 @@ def test_service_starts_over_stale_lock():
     # a crashed service left its service.json, and its pid now belongs to another process
     os.makedirs(os.path.dirname(_lock_path()), exist_ok=True)
     with open(_lock_path(), "w") as f:
-        json.dump({"pid": os.getpid(), "host": "127.0.0.1", "port": 1, "sock": server.service_sock, "build": "b0", "args": []}, f)
+        json.dump({"pid": os.getpid(), "port": 1, "url": "http://127.0.0.1:1", "sock": server.service_sock, "build": "b0", "args": []}, f)
     server.start()
     res = server.make_sock_request("GET", "/service/status")
     assert res.status_code == 200
@@ -164,6 +166,33 @@ def test_service_spawn_reserved_args_are_stripped():
     args = _model(MODEL)["status"]["args"]
     assert args[args.index("--port") + 1] != "1234"
     assert "--models-max" not in args
+
+
+def test_service_spawn_router_options(monkeypatch, tmp_path):
+    global server
+    monkeypatch.setenv("LLAMA_ARG_TIMEOUT", "71")
+    server.api_key = "test-router-key"
+    server.start()
+
+    res = _spawn(["-hf", MODEL, "--models-max", "2", "--timeout", "3600", "--api-key", "wrong-key"],
+                 check_router_options=True)
+    assert res.status_code == 400
+    message = res.body["error"]["message"]
+    for arg in ("--models-max", "--timeout", "--api-key"):
+        assert arg in message
+    assert "test-router-key" not in message and "wrong-key" not in message
+
+    (tmp_path / "key.txt").write_text("wrong-key\n")
+    res = _spawn(["-hf", MODEL], cwd=str(tmp_path), env={"LLAMA_ARG_API_KEY_FILE": "key.txt"}, check_router_options=True)
+    assert res.status_code == 400
+    assert "LLAMA_ARG_API_KEY_FILE" in res.body["error"]["message"]
+    assert "wrong-key" not in res.body["error"]["message"]
+
+    (tmp_path / "key.txt").write_text("test-router-key\n")
+    res = _spawn(["-hf", MODEL, "--models-max", "04", "--models-memory-margin", "0", "--models-autoload",
+                  "--timeout", "71", "--no-agent"],
+                 cwd=str(tmp_path), env={"LLAMA_ARG_API_KEY_FILE": "key.txt"}, check_router_options=True)
+    assert res.status_code == 200
 
 
 def test_service_spawn_bad_args():

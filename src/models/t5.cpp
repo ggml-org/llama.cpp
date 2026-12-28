@@ -11,6 +11,10 @@ void llama_model_t5::load_arch_hparams(llama_model_loader & ml) {
 
     hparams.dec_n_layer = hparams.n_layer();
     ml.get_key(LLM_KV_DECODER_BLOCK_COUNT, hparams.dec_n_layer, false);
+    // 0 decoder layers is valid (encoder-only T5 models)
+    if (hparams.dec_n_layer > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("t5: decoder_block_count must be at most %d, got %u", LLAMA_MAX_LAYERS, hparams.dec_n_layer));
+    }
 
     switch (hparams.n_layer()) {
         case 6:  type = LLM_TYPE_60M;  break; // t5-small

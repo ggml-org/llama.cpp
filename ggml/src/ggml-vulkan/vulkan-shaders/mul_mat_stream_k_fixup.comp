@@ -1,11 +1,25 @@
 #version 450
 
+#ifdef DATA_D_BF16
+#include "types.glsl"
+#endif
 #include "utils.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer S4 {vec4 data_s4[];};
+#ifdef DATA_D_BF16
+#ifdef USE_NATIVE_BF16
+layout (binding = 1) writeonly buffer D4 {bf16vec4 data_d4[];};
+#define D_PACKV4 bf16vec4
+#else
+layout (binding = 1) writeonly buffer D4 {u16vec4 data_d4[];};
+#define D_PACKV4 u16vec4
+#endif
+layout (binding = 2) readonly buffer SCALE {float data_scale[];};
+#else
 layout (binding = 1) buffer D4 {vec4 data_d4[];};
+#endif
 
 layout (push_constant) uniform parameter {
     uint M;
@@ -24,6 +38,8 @@ layout (push_constant) uniform parameter {
     uint large_group_work_mp;
     uint div_Ls0;
     uint div_Ls1;
+    // bf16-dst only: weight scale, scale_ne0 == 0: no scale
+    uint scale_ne0;
 } p;
 
 const uint RESOLVE_ROWS = 32;
@@ -31,13 +47,11 @@ const uint RESOLVE_ROWS = 32;
 // A normal matmul workgroup accumulates one BM x BN output tile over the full K range.
 // Stream-K divides that accumulation into work units. Each work unit covers 256 consecutive K values and produces a BM x BN partial sum.
 // Work units are ordered [K unit, M tile, N tile, batch] and divided into one contiguous range per main workgroup.
-// A main workgroup writes its partial sum to D when it reaches the end of an output tile, or to scratch when its range stops within a tile.
-// Scratch has shape [BM, BN, stream_k_groups] and stores float partial sums.
+// For f32 output the last segment goes to D. For bf16 output all segments of a split tile go to scratch.
+// Scratch has one tile per workgroup for incomplete tiles, then one per workgroup for completed splits when D is bf16.
 // Element [r, c, g] is workgroup g's contribution to local output element [r, c] in the last output tile of its range.
 // The output tile for each scratch slot is derived from the workgroup's range and is not stored in scratch.
-// Only the last output tile in a workgroup's range can stop early, so one scratch slot is enough.
 // Fixup workgroup (x, y) handles main workgroup x and rows 32*y through 32*y+31.
-// If main workgroup x starts within a tile and completes it, fixup adds the earlier groups' partial sums from scratch to D.
 
 // Find the main workgroup whose range contains work.
 // With q = work_units_per_group and r = groups_with_extra_unit, the first r workgroups get q + 1 units and all others get q.
@@ -76,11 +90,30 @@ void main() {
         const uint elem_idx = c * p.BM + r;
         const uint dst_idx = batch_idx * p.M * p.N + (ic * p.BN + c) * p.M + ir * p.BM + r;
 
-        // D contains the completing segment. Add the earlier segments from scratch.
+#ifdef DATA_D_BF16
+        const uint completing_slot = gl_NumWorkGroups.x + group_idx;
+        vec4 result = data_s4[(completing_slot * p.BM * p.BN + elem_idx) / 4];
+#else
         vec4 result = data_d4[dst_idx / 4];
+#endif
         for (uint previous_group = first_group; previous_group < group_idx; ++previous_group) {
             result += data_s4[(previous_group * p.BM * p.BN + elem_idx) / 4];
         }
+#ifdef DATA_D_BF16
+        if (p.scale_ne0 != 0) {
+            const uint i0 = ir * p.BM + row_base + (stripe_elem & (RESOLVE_ROWS - 1));
+            if (p.scale_ne0 == 1) {
+                result *= data_scale[0];
+            } else {
+                result.x *= data_scale[i0];
+                result.y *= data_scale[i0 + 1];
+                result.z *= data_scale[i0 + 2];
+                result.w *= data_scale[i0 + 3];
+            }
+        }
+        data_d4[dst_idx / 4] = D_PACKV4(FLOAT_TO_D(result.x), FLOAT_TO_D(result.y), FLOAT_TO_D(result.z), FLOAT_TO_D(result.w));
+#else
         data_d4[dst_idx / 4] = result;
+#endif
     }
 }

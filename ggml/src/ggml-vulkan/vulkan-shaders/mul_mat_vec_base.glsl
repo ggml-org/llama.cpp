@@ -45,7 +45,7 @@ layout (push_constant) uniform parameter
 #endif
 } p;
 
-#define STORE_DEFAULT(idx, v) data_d[idx] = D_TYPE(v)
+#define STORE_DEFAULT(idx, v) data_d[idx] = FLOAT_TO_D(v)
 #include "store_hook.glsl"
 
 #ifdef MUL_MAT_ID
@@ -108,7 +108,7 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 #endif
 #define APPLY_WEIGHT_SCALE(acc, row) \
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) { \
-        (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
+        (acc) *= FLOAT_TYPE(WEIGHT_SCALE_READ(WEIGHT_SCALE_INDEX(row))); \
     }
 
 // Applies the fused ops to the result for column j and row first_row + n, and stores it.
@@ -116,25 +116,25 @@ void store_output(const uint j, const uint n, const uint d_offset, const uint fi
     APPLY_WEIGHT_SCALE(value, first_row + n);
 #ifdef MUL_MAT_ID
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-        value += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
+        value += FLOAT_TYPE(FUSE_READ(data_fuse0[expert_id*p.stride_d + first_row + n]));
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
         const uint expert_i0 = gl_GlobalInvocationID.y;
-        value *= FLOAT_TYPE(data_fuse0[expert_i0]);
+        value *= FLOAT_TYPE(FUSE_READ(data_fuse0[expert_i0]));
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
         const uint expert_i0 = gl_GlobalInvocationID.y;
-        value *= FLOAT_TYPE(data_fuse1[expert_i0]);
+        value *= FLOAT_TYPE(FUSE_READ(data_fuse1[expert_i0]));
     }
     if (expert_skip) {
         value = FLOAT_TYPE(0);
     }
 #else
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-        value += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+        value += FLOAT_TYPE(FUSE_READ(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]));
     }
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-        value += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+        value += FLOAT_TYPE(FUSE_READ(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]));
     }
 #endif
     store_result(j*p.batch_stride_d + d_offset + first_row + n, value);

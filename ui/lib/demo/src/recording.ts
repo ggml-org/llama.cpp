@@ -3,8 +3,10 @@
  * it, and rendered into an mp4 that the app's manifest lists for the CLI.
  */
 
+import { addAudio, collectAudio, prepareAudio } from "./audio.ts";
 import { installCursorOverlay, timelines } from "./demo.ts";
 import {
+  introSeconds,
   POLISH,
   POLISH_RENDER_TIMEOUT_MS,
   type PolishEvent,
@@ -48,6 +50,7 @@ export async function prepareDemoPage(
   if (POLISH && page.viewportSize()) timelines.set(page, []);
 
   await page.addInitScript(installCursorOverlay);
+  await prepareAudio(page);
 }
 
 /** Records `page` while `run` drives it, then renders the video and lists it in the script's manifest. */
@@ -70,6 +73,9 @@ export async function recordDemo(
 
   await recorder.start(page);
   await run();
+
+  const audio = await collectAudio(page);
+
   await recorder.stop();
 
   // added once the demo is done, so a test.setTimeout() in it cannot take the render's time away
@@ -85,6 +91,9 @@ export async function recordDemo(
   const mp4 = resolve(options.videosDir, `${name}.mp4`);
 
   mkdirSync(options.videosDir, { recursive: true });
+
+  // seconds, as the frames' times are
+  const start = recorder.footage.frames[0].time;
 
   if (timeline) {
     if (!viewport || !browserType) {
@@ -106,6 +115,13 @@ export async function recordDemo(
   } else {
     recorder.encode(mp4);
   }
+
+  if (audio)
+    addAudio(
+      mp4,
+      audio,
+      audio.startedAt / 1000 - start + (timeline ? introSeconds() : 0),
+    );
 
   // the CLI reads which videos a script made, in order, with their titles
   appendFileSync(

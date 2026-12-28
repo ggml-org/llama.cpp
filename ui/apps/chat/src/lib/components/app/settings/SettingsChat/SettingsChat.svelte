@@ -2,19 +2,19 @@
 	import { DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
-	import { SearchInput } from '#lib/components/app/index.ts';
+	import { DialogConfirmMcpOff, SearchInput } from '#lib/components/app/index.ts';
 	import {
 		SettingsChatDesktopSidebar,
 		SettingsChatEssentials,
 		SettingsChatFields,
 		SettingsChatImportExportTab,
+		SettingsChatMcpServersTab,
 		SettingsChatMobileHeader,
 		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
 	import type { SettingsFieldGroup } from '#lib/constants/index.ts';
 	import {
-		AGENT_ENABLED,
 		ICON_CLASS_SM,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
@@ -22,7 +22,6 @@
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
 		SETTINGS_ESSENTIAL_FIELDS,
-		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
@@ -99,8 +98,7 @@
 		untrack(() => (advancedRevealed = false));
 	});
 
-	// the MCP servers have a dialog of their own, reached from the sidebar
-	const form = useSettingsForm(() => false);
+	const form = useSettingsForm();
 
 	// every other setting, in sections by topic with a menu beside them; the agent's only on a
 	// server that runs agents
@@ -218,12 +216,6 @@
 	let textFields = $derived(
 		sectionFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
-	// the feature switches, for any server: MCP works in a plain chat too
-	let featureFields = $derived(
-		(AGENT_ENABLED ? SETTINGS_FEATURE_FIELDS : []).filter((field) =>
-			isSettingShownOn(field, deviceStore.isMobile)
-		)
-	);
 
 	let fetchInitiated = false;
 
@@ -245,7 +237,20 @@
 
 	// every field commits as it is changed, checked and adjusted as the old Save did it; the field
 	// keeps a Revert for the window while its value can be put back
+	let confirmingMcpOff = $state(false);
+
+	// turning MCP off takes every tool away from chats, so it waits for a yes
 	function handleConfigChange(key: string, value: string | boolean) {
+		if (key === SETTINGS_KEYS.ENABLE_MCP && value === false) {
+			confirmingMcpOff = true;
+
+			return;
+		}
+
+		applyConfigChange(key, value);
+	}
+
+	function applyConfigChange(key: string, value: string | boolean) {
 		if (key === SETTINGS_KEYS.CUSTOM_JSON && typeof value === 'string' && value.trim()) {
 			try {
 				JSON.parse(value);
@@ -286,7 +291,9 @@
 		if (String(previous ?? '') === String(committed)) return;
 
 		settingsStore.updateConfig(key, committed);
-		settingsReverts.record(key, previous);
+
+		// a switch is undone by flipping it back
+		if (typeof committed !== 'boolean') settingsReverts.record(key, previous);
 	}
 </script>
 
@@ -351,6 +358,15 @@
 		</div>
 	</div>
 </div>
+
+<DialogConfirmMcpOff
+	bind:open={confirmingMcpOff}
+	onCancel={() => (confirmingMcpOff = false)}
+	onConfirm={() => {
+		confirmingMcpOff = false;
+		applyConfigChange(SETTINGS_KEYS.ENABLE_MCP, false);
+	}}
+/>
 
 {#snippet search()}
 	<SearchInput
@@ -439,7 +455,7 @@
 					/>
 				{/if}
 
-				{@render essentials([...featureFields, ...textFields])}
+				{@render essentials(textFields)}
 
 				<!-- the switch that brings the rest of the settings goes last, at the very bottom, under
 				     a line so it does not read as part of the list -->
@@ -448,6 +464,15 @@
 				</div>
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
 				<SettingsChatImportExportTab />
+			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
+				{@const section = activeSection}
+
+				<!-- the switch closes the servers' list, and steps aside in a server's details or the add form -->
+				<SettingsChatMcpServersTab>
+					{#snippet footer()}
+						{@render groups(activeGroups, section)}
+					{/snippet}
+				</SettingsChatMcpServersTab>
 			{:else}
 				{@render groups(activeGroups, activeSection)}
 
@@ -474,6 +499,14 @@
 					onConfigChange={handleConfigChange}
 					withPicker
 				/>
+			{:else if group.inColumns}
+				<div class="grid gap-5 md:grid-cols-2">
+					<SettingsChatFields
+						fields={group.fields}
+						{localConfig}
+						onConfigChange={handleConfigChange}
+					/>
+				</div>
 			{:else}
 				<SettingsChatFields
 					fields={group.fields}
