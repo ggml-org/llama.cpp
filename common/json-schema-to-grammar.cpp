@@ -429,8 +429,17 @@ static bool parse_shorthand_char_set(char esc, codepoint_set & out) {
             break;
         case 's':
         case 'S':
-            base.add(0x09, 0x0D); // \t, \n, \v, \f, \r
+            // ECMA-262 WhiteSpace + LineTerminator
+            base.add(0x09, 0x0D);
             base.add(' ');
+            base.add(0x00A0);
+            base.add(0x1680);
+            base.add(0x2000, 0x200A);
+            base.add(0x2028, 0x2029);
+            base.add(0x202F);
+            base.add(0x205F);
+            base.add(0x3000);
+            base.add(0xFEFF);
             break;
         default:
             return false;
