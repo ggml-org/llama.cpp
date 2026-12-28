@@ -1,8 +1,19 @@
 #include "parsers.h"
 
 // Harmony with XML tool calls: <|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="KEY">\nVALUE\n</rfl:parameter>
-common_chat_params common_chat_params_init_harmony_xml(const common_chat_template &          tmpl,
-                                                       const autoparser::generation_params & inputs) {
+namespace {
+
+struct harmony_xml_dialect final : common_chat_dialect {
+    const char * name() const override { return "Harmony XML"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params harmony_xml_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -207,4 +218,16 @@ common_chat_params common_chat_params_init_harmony_xml(const common_chat_templat
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_harmony_xml(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Harmony XML tool calls, checked before the GPT-OSS JSON calls
+    if (src.find("<|channel|>") != std::string::npos && src.find("<|constrain|>xml") != std::string::npos &&
+        src.find("rfl:parameter") != std::string::npos) {
+        return std::make_unique<harmony_xml_dialect>();
+    }
+    return nullptr;
 }

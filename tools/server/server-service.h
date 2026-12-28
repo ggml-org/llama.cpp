@@ -20,8 +20,9 @@
 
 struct server_models_routes;
 
-// under the user config directory
+// under the user data directory (or the legacy config directory while an older service runs)
 std::filesystem::path server_service_dir();
+void                  server_service_create_dir();
 std::filesystem::path server_service_lock_path();
 std::filesystem::path server_service_mutex_path();
 std::filesystem::path server_service_default_sock();

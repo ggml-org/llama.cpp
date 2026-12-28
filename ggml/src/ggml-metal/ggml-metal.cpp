@@ -975,18 +975,6 @@ static void ggml_backend_metal_tuning_clear_fa_vec_override(void) {
     ggml_metal_tuning::fa_vec_clear_override();
 }
 
-static int ggml_backend_metal_tuning_fa_vec_ne11_bucket(int64_t ne11) {
-    return ggml_metal_tuning::fa_vec_ne11_bucket(ne11);
-}
-
-static int ggml_backend_metal_tuning_fa_vec_ne01_bucket(int64_t ne01) {
-    return ggml_metal_tuning::fa_vec_ne01_bucket(ne01);
-}
-
-static int ggml_backend_metal_tuning_fa_vec_baseline_ne(int dk, int dv) {
-    return ggml_metal_tuning::fa_vec_baseline_ne(dk, dv);
-}
-
 static const char * ggml_backend_metal_tuning_device_token(ggml_backend_dev_t dev) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -1026,15 +1014,6 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_tuning_clear_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_clear_fa_vec_override;
-    }
-    if (strcmp(name, "ggml_backend_metal_tuning_fa_vec_ne11_bucket") == 0) {
-        return (void *)ggml_backend_metal_tuning_fa_vec_ne11_bucket;
-    }
-    if (strcmp(name, "ggml_backend_metal_tuning_fa_vec_ne01_bucket") == 0) {
-        return (void *)ggml_backend_metal_tuning_fa_vec_ne01_bucket;
-    }
-    if (strcmp(name, "ggml_backend_metal_tuning_fa_vec_baseline_ne") == 0) {
-        return (void *)ggml_backend_metal_tuning_fa_vec_baseline_ne;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_device_token") == 0) {
         return (void *)ggml_backend_metal_tuning_device_token;

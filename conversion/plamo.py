@@ -147,6 +147,12 @@ class Plamo2Model(TextModel):
 
         yield from super().modify_tensors(data_torch, name, bid)
 
+    def tensor_force_quant(self, name, new_name, bid, n_dims):
+        # the input of ssm_out is far above the range of F16, which the matmul uses for F16 and quantized weights
+        if new_name.endswith(".ssm_out.weight"):
+            return gguf.GGMLQuantizationType.BF16 if self.ftype == gguf.LlamaFileType.MOSTLY_BF16 else gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
 
 @ModelBase.register("Plamo3ForCausalLM", "PLaMo3ForCausalLM")
 # [TAG_HF_EXAMPLE_GATED] pfnet/plamo-3-nict-2b-base is gated

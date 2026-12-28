@@ -1,10 +1,5 @@
 #include "parsers.h"
 
-bool is_inkling_template(const std::string & src) {
-    return src.find("<|message_user|>") != std::string::npos &&
-           src.find("<|content_image|>") != std::string::npos;
-}
-
 // the template makes one message block per content part, but a media marker comes inside the text of a message
 // <header><|content_text|>{media}text<|end_message|> --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
 static void inkling_split_media(common_chat_prompt & prompt) {
@@ -72,8 +67,19 @@ static void inkling_split_media(common_chat_prompt & prompt) {
 //   <|message_model|><|content_thinking|>...<|end_message|>
 //   <|message_model|><|content_text|>...<|end_message|>
 //   <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
-common_chat_params common_chat_params_init_inkling(const common_chat_template &          tmpl,
-                                                   const autoparser::generation_params & inputs) {
+namespace {
+
+struct inkling_dialect final : common_chat_dialect {
+    const char * name() const override { return "Inkling"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params inkling_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -183,4 +189,16 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_inkling(const common_chat_template & tmpl) {
+    // Inkling 1 and 2
+    const auto & src = tmpl.source();
+    if (src.find("<|message_user|>") != std::string::npos &&
+        src.find("<|content_image|>") != std::string::npos) {
+        return std::make_unique<inkling_dialect>();
+    }
+    return nullptr;
 }

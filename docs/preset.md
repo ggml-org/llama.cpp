@@ -23,7 +23,7 @@ Example of a `preset.ini`:
 ```ini
 [*]
 ctx-size             = 0
-mmap                 = 1
+load-mode            = mmap
 kv-unified           = 1
 parallel             = 4
 spec-default         = 1
@@ -63,7 +63,7 @@ If you want to define multiple preset configurations for one or more GGUF models
 
 ```ini
 [*]
-mmap = 1
+load-mode   = mmap
 
 [gpt-oss-20b-hf]
 hf          = ggml-org/gpt-oss-20b-GGUF
@@ -99,8 +99,10 @@ Please make sure to provide the correct `hf-repo` for each child preset. Otherwi
 The system-level config, added in PR [#26118](https://github.com/ggml-org/llama.cpp/pull/26118), allows sharing the same set of options among multiple tools and examples. Unlike the sections above, it is not limited to the server.
 
 These files are loaded on startup if present. A later file overrides an earlier one:
-1. System-wide: `/etc/llama.cpp/config.ini` (or `%PROGRAMDATA%\llama.cpp\config.ini` on Windows)
-2. User-level: `$XDG_CONFIG_HOME/llama.cpp/config.ini`, `~/.config/llama.cpp/config.ini` by default (or `%APPDATA%\llama.cpp\config.ini` on Windows)
+1. System-wide: `/etc/llama/config.ini` (or `%PROGRAMDATA%\llama\config.ini` on Windows). The old `llama.cpp` folder (`/etc/llama.cpp/config.ini` or `%PROGRAMDATA%\llama.cpp\config.ini`) is still read before it.
+2. User-level: `$XDG_CONFIG_HOME/llama/config.ini`, `~/.config/llama/config.ini` by default (or `%APPDATA%\llama\config.ini` on Windows)
+
+A user-level `config.ini` in the old `llama.cpp` folder is moved to the `llama` folder the first time a tool starts.
 
 The config file is applied first, then its options are overridden by ENV variables, CLI arguments and model presets (in router mode).
 

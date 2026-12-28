@@ -121,21 +121,19 @@ export const VOICE_LANGUAGE_CODES = [
 	'zh'
 ] as const;
 
-/** What the menu beside the chat form's microphone says. */
+/** What the microphone context menu says. */
 export const VOICE_MENU_TEXT = {
 	ALWAYS_DICTATE: 'Always dictate',
 	AUTO_LANGUAGE: 'Auto',
 	LANGUAGE: 'Language',
-	MICROPHONE: 'Microphone',
-	TRIGGER: 'Voice options'
+	MICROPHONE: 'Microphone'
 } as const;
 
 /** What a voice message attachment is called, in place of its file name. */
 export const VOICE_MESSAGE_LABEL = VOICE_WAVEFORM_DEFAULT_LABEL;
 
 /**
- * The Transcription model setting's Automatic choice: the chat model when it hears, else a
- * model with audio input that is already loaded, so dictating loads nothing.
+ * The Transcription model setting's Automatic choice: prefer loaded speech-to-text models without loading another model.
  */
 export const VOICE_TRANSCRIPTION_MODEL_AUTO = '';
 
@@ -145,7 +143,7 @@ export const VOICE_TRANSCRIPTION_MODEL_AUTO = '';
  * does not say so, so the app goes by the name.
  */
 export const VOICE_TRANSCRIPTION_ONLY_PATTERN =
-	/(^|[^a-z0-9])(asr|whisper|parakeet|canary|moonshine|sensevoice|stt)([^a-z0-9]|$)/i;
+	/(^|[^a-z0-9])(cohere[-_ ]transcribe|asr|whisper|parakeet|canary|moonshine|sensevoice|stt)([^a-z0-9]|$)/i;
 
 /** How the model picker and the Models manager name a kind of model with audio input. */
 export const VOICE_MODEL_ROLE_LABEL = {

@@ -57,13 +57,14 @@ OutputVector translate_glu_geglu(const NodeContext & context) {
         // TODO: Temporary solution for NPU accuracy issue due to fp16 overflow
         // To be removed once permanent solution is implemented
         // Justification:
-        // For |x| > 5, GELU(x) ≈ max(x, 0)  (behaves like ReLU)
-        // So Clamp(-10, 10) only affects values where GELU would return ≈ x anyway.
+        // For |x| > 5, GELU(x) ~= max(x, 0)  (behaves like ReLU)
+        // So Clamp(-10, 10) only affects values where GELU would return ~= x anyway.
         // The only loss: values > 10 get mapped to 10 instead of x.
         // In practice, FFN intermediates rarely exceed 10 after GEGLU gating.
         src0 = std::make_shared<ov::op::v0::Clamp>(src0, -10.0, 10.0);
     }
-    auto gelu = std::make_shared<ov::op::v7::Gelu>(src0);
+    // ggml GEGLU uses the tanh approximation (GEGLU_ERF is the erf form)
+    auto gelu = std::make_shared<ov::op::v7::Gelu>(src0, ov::op::GeluApproximationMode::TANH);
     auto res = std::make_shared<ov::op::v1::Multiply>(gelu, src1);
 
     return rename_outputs_with_suffix({res}, context.get_name());

@@ -2,9 +2,10 @@
 	import { seedServerHealth, seedSignInStates, servers, signInServers } from './fixtures';
 	import { defineMeta } from '@storybook/addon-svelte-csf';
 	import McpServerCard from '#lib/extensions/mcp/components/McpServerCard/McpServerCard.svelte';
+	import McpServerDetails from '#lib/extensions/mcp/components/McpServerCard/McpServerDetails.svelte';
 	import StateGallery from '$llama-ui-stories/helpers/StateGallery.svelte';
 	import StateGalleryItem from '$llama-ui-stories/helpers/StateGalleryItem.svelte';
-	import { expect } from 'storybook/test';
+	import { expect, within } from 'storybook/test';
 
 	const { Story } = defineMeta({
 		component: McpServerCard,
@@ -68,6 +69,35 @@
 
 		<StateGalleryItem label="Signed in">
 			<McpServerCard {...handlers} server={signInServers.signedIn} />
+		</StateGalleryItem>
+	</StateGallery>
+</Story>
+
+<!-- a server that works without signing in offers its sign-in in the details, not in the list -->
+<Story
+	asChild
+	beforeEach={seedSignInStates}
+	name="Optional sign-in"
+	play={async ({ canvas }) => {
+		const card = within(await canvas.findByTestId('card'));
+		const details = within(canvas.getByTestId('details'));
+
+		await expect(card.queryByRole('button', { name: 'Sign in' })).toBeNull();
+		await expect(details.getByText('Works without signing in')).toBeInTheDocument();
+		await expect(details.getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+	}}
+>
+	<StateGallery columns={2} minItemWidth="24rem">
+		<StateGalleryItem label="In the list">
+			<div data-testid="card">
+				<McpServerCard {...handlers} server={signInServers.optional} />
+			</div>
+		</StateGalleryItem>
+
+		<StateGalleryItem label="In the details">
+			<div data-testid="details">
+				<McpServerDetails {...handlers} onBack={() => {}} server={signInServers.optional} />
+			</div>
 		</StateGalleryItem>
 	</StateGallery>
 </Story>

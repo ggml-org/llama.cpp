@@ -844,6 +844,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             } break;
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
+        case PROJECTOR_TYPE_MINICPMO5_5:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
             {
                 builder = std::make_unique<mtmd_graph_minicpmv4_6>(ctx, img);

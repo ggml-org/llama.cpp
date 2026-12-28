@@ -7,6 +7,8 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.LOOP_GATE_0: ("loop_region_gate_1_0",),
+        MODEL_TENSOR.LOOP_GATE_1: ("loop_region_gate_1_1",),
         MODEL_TENSOR.HC_HEAD_READ: ("wide_residual_readout.read_logit",),
 
         # Token embeddings
@@ -71,6 +73,7 @@ class TensorNameMap:
             "model.embedding_norm",       # lfm2
             "model.embed_tokens.embed_norm", # inkling2
             "model.embed_norm",           # inkling2
+            "model.norm_emb",             # quark
         ),
 
         # Position embeddings
@@ -2513,6 +2516,7 @@ class TensorNameMap:
             "model.vision_tower.vision_model.post_layernorm", # Granite4Vision
             "vision_tower.vision_model.post_layernorm",
             "model.vision_tower.post_layernorm", # minicpmv4_6
+            "vpm.post_layernorm", # minicpmo5_5
             "model.vision_model.post_layernorm", # SmolVLM
             "vision_model.layernorm_post", # llama4
             "visual.merger.ln_q", # qwen2vl
@@ -2548,6 +2552,7 @@ class TensorNameMap:
             "vision_tower.merger.ln_q", # dots.ocr
             "vision_encoder.adapter.ln_q", # dots3note
             "model.merger.mlp.0.pre_norm", # minicpmv4_6
+            "resampler.mlp.0.pre_norm", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MM_SOFT_EMB_NORM: (
@@ -2643,34 +2648,42 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_MERGER_LN1: (
             "model.vision_tower.vit_merger.layer_norm1", # minicpmv4_6
+            "vpm.vit_merger.layer_norm1", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_Q: (
             "model.vision_tower.vit_merger.self_attn.q_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.q_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_K: (
             "model.vision_tower.vit_merger.self_attn.k_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.k_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_V: (
             "model.vision_tower.vit_merger.self_attn.v_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.v_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_ATTN_O: (
             "model.vision_tower.vit_merger.self_attn.out_proj", # minicpmv4_6
+            "vpm.vit_merger.self_attn.out_proj", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_DS_LN: (
             "model.vision_tower.vit_merger.pre_norm", # minicpmv4_6
+            "vpm.vit_merger.pre_norm", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_DS_UP: (
             "model.vision_tower.vit_merger.linear_1", # minicpmv4_6
+            "vpm.vit_merger.linear_1", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MERGER_DS_DOWN: (
             "model.vision_tower.vit_merger.linear_2", # minicpmv4_6
+            "vpm.vit_merger.linear_2", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_SAM_POS_EMBD: (
@@ -2741,12 +2754,14 @@ class TensorNameMap:
             "model.vision.linear_proj.dense_h_to_4h", # cogvlm
             "visual.merger.up_proj", # glm4v
             "model.merger.mlp.0.linear_1", # minicpmv4_6
+            "resampler.mlp.0.linear_1", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MM_DOWN: (
             "model.vision.linear_proj.dense_4h_to_h", # cogvlm
             "visual.merger.down_proj", # glm4v
             "model.merger.mlp.0.linear_2", # minicpmv4_6
+            "resampler.mlp.0.linear_2", # minicpmo5_5
         ),
 
         MODEL_TENSOR.V_MM_GATE: (
@@ -3541,6 +3556,30 @@ class TensorNameMap:
             MODEL_TENSOR.MOE_LATENT_UP:    ("layers.{bid}.routed_expert_up_proj",),
             MODEL_TENSOR.FFN_ROUTED_NORM:  ("layers.{bid}.routed_expert_norm",),
             MODEL_TENSOR.FFN_EXP_PROBS_B:  ("layers.{bid}.router_biases",),
+        },
+        # local layers keep their attention under mixer.swa, global layers directly under mixer
+        # kv_proj and w_gate_up are split by the converter
+        MODEL_ARCH.QUARK: {
+            MODEL_TENSOR.ATTN_NORM:             ("model.layers.{bid}.norm_mix",),
+            MODEL_TENSOR.ATTN_POST_NORM:        ("model.layers.{bid}.post_mix",),
+            MODEL_TENSOR.FFN_NORM:              ("model.layers.{bid}.norm_mlp",),
+            MODEL_TENSOR.FFN_POST_NORM:         ("model.layers.{bid}.post_mlp",),
+            MODEL_TENSOR.ATTN_Q:                ("model.layers.{bid}.mixer.swa.q_proj", "model.layers.{bid}.mixer.q_proj"),
+            MODEL_TENSOR.ATTN_K:                ("model.layers.{bid}.mixer.swa.k_proj", "model.layers.{bid}.mixer.k_proj"),
+            MODEL_TENSOR.ATTN_V:                ("model.layers.{bid}.mixer.swa.v_proj", "model.layers.{bid}.mixer.v_proj"),
+            MODEL_TENSOR.ATTN_OUT:              ("model.layers.{bid}.mixer.swa.o_proj", "model.layers.{bid}.mixer.o_proj"),
+            MODEL_TENSOR.ATTN_Q_NORM:           ("model.layers.{bid}.mixer.swa.q_norm", "model.layers.{bid}.mixer.q_norm"),
+            MODEL_TENSOR.ATTN_K_NORM:           ("model.layers.{bid}.mixer.swa.k_norm", "model.layers.{bid}.mixer.k_norm"),
+            MODEL_TENSOR.ATTN_SINKS:            ("model.layers.{bid}.mixer.swa.sink",),
+            MODEL_TENSOR.ATTN_VALUE_RES_Z:      ("model.layers.{bid}.mixer.swa.mgvr.w_z", "model.layers.{bid}.mixer.mgvr.w_z"),
+            MODEL_TENSOR.ATTN_VALUE_RES_LAMBDA: ("model.layers.{bid}.mixer.swa.mgvr.lam", "model.layers.{bid}.mixer.mgvr.lam"),
+            MODEL_TENSOR.SHORTCONV_CONV:        ("model.layers.{bid}.mixer.conv.conv",),
+            MODEL_TENSOR.SHORTCONV_INPROJ:      ("model.layers.{bid}.mixer.conv.in_proj",),
+            MODEL_TENSOR.SHORTCONV_OUTPROJ:     ("model.layers.{bid}.mixer.conv.out_proj",),
+            MODEL_TENSOR.LOCAL_MIX:             ("model.layers.{bid}.mixer.mix",),
+            MODEL_TENSOR.FFN_GATE:              ("model.layers.{bid}.mlp.gate_proj",),
+            MODEL_TENSOR.FFN_UP:                ("model.layers.{bid}.mlp.up_proj",),
+            MODEL_TENSOR.FFN_DOWN:              ("model.layers.{bid}.mlp.w_down",),
         },
         MODEL_ARCH.ZAYA1: {
             MODEL_TENSOR.ATTN_Q:        ("model.layers.{bid}.self_attn.qkv_proj.q_proj",),

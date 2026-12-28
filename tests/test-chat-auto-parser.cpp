@@ -450,11 +450,10 @@ static int debug_single_template(const debug_options & opts) {
 
         generation_params params = prepare_debug_params(opts, tools);
         common_chat_params            parser_data;
-        if (std::optional<common_chat_params> spec_tmpl =
-                common_chat_try_specialized_template(chat_template, params)) {
+        if (chat_template.dialect) {
             LOG_ERR("\n");
             LOG_ERR("This template uses a specialized parser, analysis results will not be available.\n");
-            parser_data = *spec_tmpl;
+            parser_data = chat_template.dialect->init(chat_template, params);
         } else {
             // Render template scenarios if requested
             if (opts.input_message != input_message_type::NONE &&
@@ -2428,7 +2427,7 @@ static json build_edit_tool() {
 // Verifies that detect_user_start_marker / detect_assistant_start_marker
 // return the correct boundary text between turns for every template that
 // falls through to the differential autoparser (i.e. is not handled by a
-// dedicated specialized template in common_chat_try_specialized_template).
+// dedicated dialect).
 //
 // Markers were deduced manually from the jinja sources in models/templates/.
 // ============================================================================

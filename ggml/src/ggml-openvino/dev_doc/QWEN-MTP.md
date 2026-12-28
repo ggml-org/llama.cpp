@@ -1,13 +1,13 @@
 # Qwen MTP and recurrent replay
 
-This page covers how the OpenVINO backend runs Qwen3.5/Qwen3.6 multi-token prediction (MTP): recurrent replay on the GPU and the multi-slot draft sampling graph. Commands: [Speculative decoding](COOKBOOK.md#speculative-decoding). Terms: [Glossary](README.md#glossary).
+This page covers how the OpenVINO backend runs Qwen3.5/Qwen3.6 multi-token prediction (MTP): recurrent replay on CPU and GPU and the multi-slot draft sampling graph. Commands: [Speculative decoding](COOKBOOK.md#speculative-decoding). Terms: [Glossary](README.md#glossary).
 
 - The default Qwen3.5/Qwen3.6 MTP path uses pending-token replay, dynamic stateless execution and stable pure-top-k sampling.
 - When MTP discards a suffix, the next batch replays the retained tokens before it processes new tokens.
 - The backend finds replay groups by graph structure. It is validated with `qwen35` and `qwen35moe`, with one or more slots.
 - Reference model: the [UD](README.md#glossary) Qwen3.6-35B-A3B MTP GGUF model file.
 - Attention KV binding (`GGML_OPENVINO_ENABLE_KV_4D`, `GGML_OPENVINO_KV_SLICE`, `GGML_OPENVINO_GPU_KV_ROUND_UP`): [KV cache binding](README.md#kv-cache-binding).
-- Backend files: [Source layout](README.md#source-layout). Known limitation of cache-only MTP serving: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
+- Backend files: [Source layout](README.md#source-layout).
 
 Contents:
 
@@ -15,8 +15,7 @@ Contents:
 - [Replay graph selection](#replay-graph-selection)
 - [Buffer ownership and operation boundaries](#buffer-ownership-and-operation-boundaries)
 - [Replay graph contract](#replay-graph-contract)
-- [Convolution cache stores](#convolution-cache-stores)
-- [GPU replay fusion](#gpu-replay-fusion)
+- [Paired GDN replay](#paired-gdn-replay)
 - [Plain GDN on PagedGatedDeltaNet](#plain-gdn-on-pagedgateddeltanet)
 - [Stable multi-slot draft sampling](#stable-multi-slot-draft-sampling)
 - [Compiled models and the cache](#compiled-models-and-the-cache)
@@ -24,10 +23,10 @@ Contents:
 
 ## Requirements
 
-- Dynamic stateless GPU execution (`GGML_OPENVINO_DEVICE=GPU`). OpenVINO replay requires it.
 - A GGUF model file that contains MTP weights.
+- CPU or GPU, with dynamic stateless execution. See [Replay graph contract](#replay-graph-contract). MTP does not run on the NPU: see [Known Limitations](../../../../docs/backend/OPENVINO.md#npu).
 - For several slots, the unified KV cache (`--kv-unified`) is the recommended layout. See [KV cache binding](README.md#kv-cache-binding).
-- For Qwen3.6-35B-A3B Q4_K_M, the recommended requantization is `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all`. Details: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
+- The recommended weight layout for Qwen3.6-35B-A3B Q4_K_M: [Advanced tuning](../../../../docs/backend/OPENVINO.md#advanced-tuning).
 
 ## Replay graph selection
 
@@ -37,88 +36,43 @@ Contents:
 - Both forms use `GGML_OP_GATED_DELTA_NET`. The replay form sets `op_params[1]` to the pending-token capacity and adds inputs for pending K, V, gate/beta and the per-sequence replay count. `op_params[2]` holds the keep flag.
 - A fresh prompt supplies a replay count of zero.
 - A ubatch commits its final state when it has one token, or more than `n_rs_seq + 1` tokens, per sequence. Other ubatches stay pending.
-- The unfused OpenVINO graph processes current tokens in a `Loop` and uses a bounded unrolled recurrence for the retained prefix.
 
 ## Buffer ownership and operation boundaries
 
-The table shows where each state lives on the GPU and how the fused path updates it.
+The backend binds the active rows of the GGML recurrent banks and writes the results back to their destination slots.
 
 | State | Storage and lifetime | Update path |
 |---|---|---|
-| Attention K/V | Full caller-owned USM allocation, sized by context and KV layout | Native stateless KV fusion when eligible; SDPA reads the live prefix |
-| Convolution `cache_r` | Caller-owned USM bank: history and pending columns | Fused reset, original-row gather/reorder, convolution, ordered writes |
-| GDN `cache_s`, `cache_sp*` | Caller-owned USM banks: committed state, pending token inputs | Fused reset, original-row gather/reorder, GDN, ordered writes |
-| Runtime controls | Reused USM host storage on GPU | Row maps, offsets and write controls remain runtime inputs |
-| Protected source rows | Private device scratch | Staged before writes to protect cycles, duplicate sources and overlaps |
-| Inactive sampling results | Private device-USM scratch | Discarded without touching inactive GGML output buffers |
+| Attention K/V | Full caller-owned allocation, sized by context and KV layout | SDPA reads the live prefix. GPU uses native stateless KV fusion when eligible |
+| Convolution `cache_r` | Caller-owned bank with history and pending columns | Active rows in and out |
+| GDN `cache_s`, `cache_sp*` | Caller-owned banks with committed state and pending inputs | Active rows in and out |
+| Runtime controls | Host tensors with USM staging on GPU where eligible | The backend uses row maps and reset offsets. The graph reads replay counts and the keep flag |
+| Protected source rows | Private host or device scratch | Staged before writes to protect cycles, duplicate sources and overlaps |
+| Inactive sampling results | Private host or device scratch | Discarded without touching inactive GGML output buffers |
 
-- The GDN pending banks are `cache_spk`, `cache_spv` and `cache_spgb` (pending K, V, gate and beta).
-- Ordered writes: history and pending columns for the convolution; committed state and pending K, V, gate and beta for GDN.
-- Recurrent-cache size depends on slot capacity and pending-token capacity.
-- Each fused cache input Parameter binds a caller-owned writable allocation.
-
-The GPU plugin pass emits two internal ops. They exist only with a matching OpenVINO GPU plugin build (see [GPU replay fusion](#gpu-replay-fusion)).
-
-| Op | Returns | Writes |
-|---|---|---|
-| `RecurrentConvCacheReplayUpdate` | Convolution `[1,B,T,C]` | History and pending columns |
-| `RecurrentGatedDeltaNetReplayUpdate` | Attention | Committed state and pending K, V, gate and beta |
-
-- Both kernels write their cache inputs directly.
+The GDN pending banks are `cache_spk`, `cache_spv` and `cache_spgb`. Slot capacity and pending-token capacity determine the recurrent allocation sizes.
 
 ## Replay graph contract
 
-The backend emits the replay graph only on GPU, for a dynamic, stateless graph that is not split. On other devices, and on the static or stateful path, `supports_replay_cache_banks()` (`ggml-openvino.cpp`) rejects the replay ops and their cache stores, and another GGML backend runs them. A split graph with a replay `GATED_DELTA_NET` fails in translation ("GATED_DELTA_NET replay requires a complete recurrent cache group"). `GGML_OPENVINO_DISABLE_FUSED_RECURRENCE=1` turns the replay translation off ([Switches for default optimizations](OpenVINO-ENV-VARS.md#switches-for-default-optimizations)).
+The backend recognizes complete GGML replay groups on dynamic stateless CPU and GPU graphs. The group must have contiguous FP32 banks and a complete set of readers and writes for each bank. `RecurrentReplayFusion` replaces the bank operations with active-row Parameters and Results. Q/K normalization and packing of the next pending inputs stay in the surrounding graph. Replay state and its computations use FP32.
 
-Standard-op graph and `Assign` sinks:
+The backend clears reset rows, stages inputs when required and schedules slot moves before inference. With writable GPU USM, these operations run on the shared in-order queue and the Results bind to GGML cache slices. On CPU and for GPU banks without remote bindings, the backend stages and writes back active rows through host tensors and applies the same ordered row moves.
 
-- `RecurrentReplayFusion` (`openvino/recurrent_replay_fusion.cpp`) recognizes the GGML replay groups and translates them with standard OpenVINO ops.
-- The computation feeds later layers, and the updated banks feed standard `Assign` sinks.
-- Fusion requires each bank to be a direct FP32 `Parameter` of shape `[1, 1, slots, features]`, backed by caller-owned writable GPU USM.
-- The backend opts each bank into in-place fusion by giving its sink the variable ID `__ggml_replay_cache_<Parameter friendly name>`.
-- The backend keeps the replay subgraph, its `Loop` body and its bank inputs in FP32 under the GPU f16 inference hint.
+Convolution gathers the history window selected by the replay counts and uses standard grouped convolution. Its commit flag selects the next history window, and its Result includes the pending columns.
 
-Writeback without fusion:
+On other devices and on the static or stateful path, `supports_replay_cache_banks()` rejects the replay group for OpenVINO. If the GGML model graph changes, use retained prefixes and mixed slots to verify that the backend still recognizes every replay group.
 
-- When a sink remains, for example on a GPU plugin without the fusion pass, the backend finds it with `query_state()` after compilation or import (`utils.cpp`).
-- After each inference, the backend copies that state to the original GGML bank.
+## Paired GDN replay
 
-Source of the replay pattern:
+For scalar gates, the backend emits one six-input OpenVINO `GatedDeltaNet` to replay the retained prefix and a second to process the live tokens. A per-sequence mask zeros pending K, V, gate and beta after the retained prefix. The first GDN produces the replayed state and the second uses that state to compute attention and the live state. A scalar commit flag selects which state to write back. Transposes adapt the compact cache layout `[B,H,Dv,Dk]` to the standard op layout `[B,H,Dk,Dv]`.
 
-- The backend builds the graph in [`openvino/op/recurrent_replay_graph.hpp`](../openvino/op/recurrent_replay_graph.hpp).
-- The GPU plugin pass compares it to a reference built from the OpenVINO copy of `recurrent_replay_graph.hpp`. Keep the two copies in sync.
+A GPU plugin with the replay fusion pass lowers this graph to one replay kernel. The kernel skips rejected positions and reads and writes the compact layout directly. OpenVINO 2026.5.1 does not have this pass: it runs the two GDN nodes separately, with the same result. To check, see [Testing and profiling](#testing-and-profiling). For per-key gates, the backend uses arithmetic for pending replay and a `Loop` for live tokens. Both translations use compact cache bindings and keep Q/K normalization and pending-bank writeback outside the GDN computation.
 
-When upstream modeling changes the GGML graph:
+On GPU with remote banks, the backend enqueues resets, active input staging and inactive row moves on the shared in-order queue. It binds contiguous input rows directly where the read is safe. At compilation or blob import, it checks that every compact GDN state Result has a replay kernel and caches the decision with the compiled model. In that case, committed state can use the same contiguous source and destination rows when no preceding move overwrites them. Scratch protects other overlapping or non-contiguous inputs and one scratch row breaks cycles in the inactive row moves.
 
-1. Adapt the backend recognition and check what it emits.
-2. If the emitted replay pattern or its semantics change, update the reference and the relevant matcher and kernel logic with the translation.
-3. Verify that the graph still fuses and that the standard-op writeback still works.
+The graph assembles the updated active rows. With remote GPU bindings, each bank Result targets the destination slice of the GGML USM bank. The GPU plugin can still materialize its internal output and copy it to the bound slice before `infer()` returns. For GDN state the source is output 1. For convolution it is the `Concat` of next history and pending columns. Pending K/V and gate/beta have their own active-row outputs.
 
-## Convolution cache stores
-
-- The structural replay graph gathers history using the retained-token count, concatenates live input, and uses one grouped convolution.
-- A slice selects history and pending columns for the next batch.
-- `ScatterNDUpdate` produces the updated bank for the `Assign` sink.
-- Row maps, replay counts and reset rows are runtime inputs.
-
-## GPU replay fusion
-
-The fusion needs a matching OpenVINO GPU plugin build. Without it, the standard-op replay graph and the `query_state()` writeback run. On this page, "the GPU plugin pass" is the OpenVINO transformation, and `RecurrentReplayFusion` is the backend class.
-
-- The GPU plugin pass structurally fuses complete replay groups into its internal convolution and GDN ops.
-- The GPU plugin requires the transformed model to preserve its `Result` count. Sinks express writeback separately from that output interface.
-- The pass can replace the computation and remove its matched sinks and variables while keeping the Results. The internal op then writes through the original input binding. This avoids the GPU runtime changes that would be needed to alias a cache output to its input.
-- The variable ID supplies the write permission. The pass still matches the computation, row controls, reset, reordering and writeback structure. It also requires exclusive bank readers and a live computation output.
-- The kernel checks for overlapping buffer ranges.
-
-The fused GPU computation uses two stages:
-
-1. It preserves the required original rows in scratch while it applies logical reset and precision rounding.
-2. It computes and performs the ordered writes.
-
-- This order avoids overwriting a source before another destination has read it.
-- Identity reorder sources need no scratch writes.
-- In-place execution removes the spare full output bank, not every cache read or internal memory transaction.
+The remaining writeback optimization is generic GPU output binding through layout-preserving views, including the actual producer output index. Propagating the user's USM binding to that producer could remove the active-row copy where shape, layout and buffer lifetimes permit it. The convolution kernel reads history across workgroups, so overlapping history must be protected before writing the updated row.
 
 ## Plain GDN on PagedGatedDeltaNet
 
@@ -126,11 +80,10 @@ Without replay (`n_rs_seq=0`), a dynamic stateless GPU graph that is not split r
 
 - The state table is the cache bank itself, a caller-owned GPU USM `Parameter`. A cell (`[H_v, S_v, S_k]`, `S_k` contiguous) is one row of the table, so no transpose is needed.
 - Sequence `s` reads and writes row `head + s` (`block_indices = [head + s, head + s]`, `cache_interval = 0`). `head` is the runtime input `rs_slot_begin_<state write-back>`. The bank is no longer a model output.
-- Before the inference, `prepare_paged_gdn_banks()` (`openvino/paged_gdn_fusion.cpp`) clears the reset cells. When `s_copy` is not the identity, it reads the source cells into a host buffer and writes them to cells `head` to `head + n - 1`, where `n` is the length of `s_copy`. All sources are read before any cell is written, as in GGML.
+- The infer request records which banks the translator bound for in-place GDN updates. For banks with a shared `s_copy` and reset range, the backend submits resets and row moves on the GPU queue before inference. Identity rows need no copy. Overlapping moves preserve the old sources, with one GPU scratch row for cycles. Banks outside this case use the existing host staging path.
 - The op keeps the table in FP32: f16 conversion is disabled on the node and the table input is precision-sensitive. A converted copy would receive the update instead of the cache.
-- The convolution state keeps the standard-op path: `PagedCausalConv1D` stores `K` columns per channel, the GGML cell `K - 1`.
 
-It needs a GPU plugin with `PagedGatedDeltaNet` (queried once). `GGML_OPENVINO_DISABLE_PAGED_GDN=1` turns it off.
+Ordinary convolution uses `GroupConvolution`. Eligible dynamic GPU groups bind compact history rows and write the last `K - 1` columns through active-row Results. If the GPU lacks `PagedGatedDeltaNet` or `GGML_OPENVINO_DISABLE_PAGED_GDN=1`, the same compact interface carries the rows for ordinary GDN.
 
 ## Stable multi-slot draft sampling
 
@@ -212,15 +165,14 @@ slot 3 -> row 0 -> private scratch, ignored
 - `compiled_graph_key()` holds the node flags, including COMPUTE. It is the shared in-process key without a cache directory, and for a graph that does not match the dynamic entry. Split graphs get no shared key. Its disk-cache form names the exact disk entry. A change of the active subset hits `graph_key` first.
 - The trunk and other graph stages still have their own entries. Genuinely different graph stages and configurations remain separate.
 - Different sampler configurations, recurrent capacities, rollback modes or incompatible KV layouts can require additional models.
-- Graphs with the replay interface get their own cache entries, because the interface replaces the bank Results with `Assign` sinks (an extra `extra_cfg` term in `utils.cpp`).
+- The compact replay graph has its own cache entry. Prepare blobs with the current backend and the runtime used for inference.
 - Cache-only mode still requires initial preparation: prepare compatible blobs once, then use cache-only mode. A change of the active subset needs no extra preparation.
 - The first import and runtime preparation still have a cost.
-- Cache-only MTP serving needs an OpenVINO fix that is not in a release yet: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations).
 - Cache internals: [Compiled model cache](README.md#compiled-model-cache).
 
 ## Testing and profiling
 
-- `GGML_OPENVINO_DUMP_CGRAPH=1` also logs the number of convolution and GDN replay groups (`replay fusion: <n> convolution, <m> GDN groups`) when it converts a graph. An import or a `graph_key` hit logs nothing. The line has the INFO level, so llama-cli needs `-lv 4`. To read the dump, see [Reading graph dumps](README.md#reading-graph-dumps).
+- `GGML_OPENVINO_DUMP_CGRAPH=1` also logs the number of convolution and GDN replay groups (`replay fusion: <n> convolution, <m> GDN groups`) when it converts a graph. On the GPU, it also logs how many GDN replay layers the plugin fused into the replay kernel (`<n>/<m> compact GDN replay layers fused`), after a compilation or an import. `<n>` is 0 with a plugin without the replay fusion pass, such as OpenVINO 2026.5.1. An import or a `graph_key` hit does not log the group counts. The lines have the INFO level, so llama-cli needs `-lv 4`. To read the dump, see [Reading graph dumps](README.md#reading-graph-dumps).
 - `test-backend-ops` does not cover the OpenVINO replay path. Its replay cases have no recurrent cache banks, so the backend rejects them. To check replay with an MTP model, see [Speculative decoding](COOKBOOK.md#speculative-decoding).
 - GPU profiles and OpenCL copy traces add overhead.
 - The lack of an explicit copy call does not prove zero traffic inside a kernel.

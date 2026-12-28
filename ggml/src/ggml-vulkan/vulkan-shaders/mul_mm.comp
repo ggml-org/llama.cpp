@@ -53,24 +53,11 @@ const uint ALIGNED_K_TAIL = 2;
 
 #ifdef MULMAT_QUANT
 
-uint mm_load_vec_a() {
-    switch (MmTypeA) {
-    case GGML_TYPE_Q1_0:
-    case GGML_TYPE_Q4_0:
-    case GGML_TYPE_Q4_1:
-    case GGML_TYPE_Q5_1:
-        return 8u;
-    case GGML_TYPE_Q2_0:
-    case GGML_TYPE_Q5_0:
-    case GGML_TYPE_Q8_0:
-    case GGML_TYPE_Q2_K:
-    case GGML_TYPE_Q4_K:
-    case GGML_TYPE_Q5_K:
-        return 4u;
-    default:
-        return 2u;
-    }
-}
+#define mm_load_vec_a() (                                                                   \
+    (MmTypeA == GGML_TYPE_Q1_0 || MmTypeA == GGML_TYPE_Q4_0 ||                              \
+     MmTypeA == GGML_TYPE_Q4_1 || MmTypeA == GGML_TYPE_Q5_1) ? 8u :                         \
+    (MmTypeA == GGML_TYPE_Q2_0 || MmTypeA == GGML_TYPE_Q5_0 || MmTypeA == GGML_TYPE_Q8_0 || \
+     MmTypeA == GGML_TYPE_Q2_K || MmTypeA == GGML_TYPE_Q4_K || MmTypeA == GGML_TYPE_Q5_K) ? 4u : 2u)
 #endif
 
 #if !defined(TO_FLOAT_TYPE)

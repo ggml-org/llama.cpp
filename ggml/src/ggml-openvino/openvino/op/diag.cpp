@@ -13,7 +13,7 @@ namespace op {
 
 // GGML DIAG takes a 1D vector (ne0, 1, ne2, ne3) and produces a diagonal matrix
 // of shape (ne0, ne0, ne2, ne3).
-// In OV layout (ggml [ne0, ne1, ne2, ne3] → OV [ne3, ne2, ne1, ne0]):
+// In OV layout (ggml [ne0, ne1, ne2, ne3] -> OV [ne3, ne2, ne1, ne0]):
 //   input:  [ne3, ne2, 1, ne0]
 //   output: [ne3, ne2, ne0, ne0]
 // The diagonal: output[..., i, j] = input[..., 0, j] if i == j, else 0.

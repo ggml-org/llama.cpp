@@ -1,11 +1,11 @@
 // highlightCode and its helpers, from ui/apps/chat's utils/code.ts (only what SyntaxHighlightedCode uses)
-import { CODE_BLOCK } from "../constants";
+import { CODE_BLOCK } from "../constants/code-block.constants.js";
 import {
   HIGHLIGHT_AUTO_DETECT_LANGUAGES,
   HIGHLIGHT_LANGUAGE_ALIASES,
   HIGHLIGHT_LANGUAGE_LOADERS,
   HIGHLIGHT_SUB_LANGUAGES,
-} from "./highlight-languages";
+} from "./highlight-languages.js";
 import type { HLJSApi, LanguageFn } from "highlight.js";
 import { createSubscriber } from "svelte/reactivity";
 

@@ -1,15 +1,10 @@
 <!-- Adding an MCP server, a level below the list as a server's details are -->
 <script lang="ts">
-	import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
-	import { HfLogo } from '@ggml-org/llama-huggingface/svelte';
-	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
-	import * as Alert from '@ggml-org/llama-ui/ui/alert';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
-	import { Info, Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
+	import { Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
 	import {
 		DISMISSED_MCP_STDIO_HOW_TO_LOCALSTORAGE_KEY,
 		DISMISSED_RECOMMENDED_MCP_SERVERS_LOCALSTORAGE_KEY,
-		HUGGING_FACE_ENABLED,
 		MCP_SERVER_ID_PREFIX
 	} from '#lib/constants/index.ts';
 	import { BooleanString } from '#lib/enums/index.ts';
@@ -21,16 +16,13 @@
 	import McpServerBackButton from '#lib/extensions/mcp/components/McpServerBackButton.svelte';
 	import {
 		MCP_ADD_SERVER_DEBOUNCE_MS,
-		MCP_SIGN_IN_TEXT as SIGN_IN_TEXT,
 		RECOMMENDED_MCP_SERVERS
 	} from '#lib/extensions/mcp/constants/index.ts';
 	import { HealthCheckStatus, McpAuthMode } from '#lib/extensions/mcp/enums.ts';
-	import { huggingFaceAccountCanSignIn } from '#lib/extensions/mcp/hf-account.ts';
 	import { llamaServerMcpServers } from '#lib/extensions/mcp/llama-server.ts';
 	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { enableAllToolsForServer } from '#lib/extensions/mcp/tools.ts';
-	import { huggingFace } from '#lib/stores/index.ts';
 	import { canonicalizeServerUrl, parseHeadersToArray, uuid } from '#lib/utils/index.ts';
 	import { browser } from '$app/env';
 
@@ -108,21 +100,9 @@
 		useProxy: newServerUseProxy
 	});
 
-	// the Hub's MCP server signs in with the Hugging Face account; any other server with OAuth
-	let usesHuggingFaceAccount = $derived(
-		HUGGING_FACE_ENABLED && isHuggingFaceMcpUrl(newServerUrl.trim())
-	);
-	let isSignedInNew = $derived(
-		usesHuggingFaceAccount ? huggingFaceAccountCanSignIn() : mcpOAuthFlow.isSignedIn(oauthServer)
-	);
-	// signed in before this dialog opened, e.g. to share traces
-	const hadHuggingFaceAccount = huggingFaceAccountCanSignIn();
-	let isSigningInNew = $derived(
-		usesHuggingFaceAccount ? huggingFace.isSigningInWithHf : mcpOAuthFlow.isSigningIn(newServerId)
-	);
-	let signInError = $derived(
-		usesHuggingFaceAccount ? huggingFace.oauthError : mcpOAuthFlow.errorFor(newServerId)
-	);
+	let isSignedInNew = $derived(mcpOAuthFlow.isSignedIn(oauthServer));
+	let isSigningInNew = $derived(mcpOAuthFlow.isSigningIn(newServerId));
+	let signInError = $derived(mcpOAuthFlow.errorFor(newServerId));
 
 	// a sign-in that did not work out leaves the token as the way in: the caret goes to its field
 	$effect(() => {
@@ -136,8 +116,7 @@
 		// a token typed before would be sent next to the sign-in
 		selectAuthMode(McpAuthMode.OAUTH);
 
-		if (usesHuggingFaceAccount) huggingFace.signInWithHuggingFacePopup();
-		else mcpOAuthFlow.signInWithPopup(oauthServer);
+		mcpOAuthFlow.signInWithPopup(oauthServer);
 	}
 
 	/** Leaves without saving: a sign-in made here for the server goes, as it has no server to belong to. */
@@ -452,42 +431,17 @@
 									</p>
 								{:else if needsClientIdNew}
 									<McpServerAddOAuthClient onSignIn={signInNewServer} server={oauthServer} />
-								{:else if isSignedInNew && usesHuggingFaceAccount && huggingFace.user && hadHuggingFaceAccount}
-									<Alert.Root>
-										<Info class="size-icon-md" />
-
-										<Alert.Title>{SIGN_IN_TEXT.signedInAs(huggingFace.user.name)}</Alert.Title>
-
-										<Alert.Description>{SIGN_IN_TEXT.HF_ALREADY_SIGNED_IN}</Alert.Description>
-									</Alert.Root>
-								{:else if isSignedInNew && usesHuggingFaceAccount && huggingFace.user}
-									<!-- whose account the server will use: its picture and name -->
-									<div class="flex items-center gap-2 text-body-sm">
-										<ModelOrgAvatar org={huggingFace.user.name} size="size-6" />
-
-										<span class="min-w-0 flex-1 truncate">
-											Signed in as <span class="font-medium">{huggingFace.user.name}</span>
-										</span>
-									</div>
-
-									<p class="text-caption text-muted-foreground">This server uses your account.</p>
 								{:else if isSignedInNew}
 									<p class="flex items-center gap-2 text-caption text-muted-foreground">
 										<ShieldCheck class="size-icon-md shrink-0" />
 
-										{usesHuggingFaceAccount
-											? 'Signed in with Hugging Face. This server uses your account.'
-											: 'Signed in. The server is saved with its sign-in.'}
+										Signed in. The server is saved with its sign-in.
 									</p>
 								{:else}
 									<Button onclick={signInNewServer} type="button" variant="outline">
-										{#if usesHuggingFaceAccount}
-											<HfLogo />
-										{:else}
-											<LogIn class="size-icon-md" />
-										{/if}
+										<LogIn class="size-icon-md" />
 
-										{usesHuggingFaceAccount ? 'Sign in with Hugging Face' : 'Sign in'}
+										Sign in
 									</Button>
 
 									{#if signInError}

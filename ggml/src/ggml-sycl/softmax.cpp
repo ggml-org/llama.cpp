@@ -269,8 +269,10 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
 
     const dpct::dim3 block_dims(nth, 1, 1);
     const dpct::dim3 block_nums(params.ne01, params.ne02, params.ne03);
+    // the kernel keeps one value per sub-group in front of the cached row
+    const int    n_warp_vals   = std::max(nth / WARP_SIZE, WARP_SIZE);
     const size_t nbytes_shared =
-        (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE) * sizeof(float);
+        (GGML_PAD(ncols_x, WARP_SIZE) + n_warp_vals) * sizeof(float);
 
     const int id       = get_current_device_id();
     const size_t smpbo = ggml_sycl_info().devices[id].smpbo;
@@ -280,7 +282,7 @@ static void soft_max_f32_sycl(const float *x, const T *mask,
             x, mask, sinks, dst, params, stream, block_dims, block_nums,
             nbytes_shared);
     } else {
-        const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
+        const size_t nbytes_shared_low = n_warp_vals * sizeof(float);
 
         stream->submit([&](sycl::handler &cgh) {
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(

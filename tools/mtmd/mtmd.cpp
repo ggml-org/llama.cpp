@@ -1126,6 +1126,7 @@ struct mtmd_context {
                 } break;
             case PROJECTOR_TYPE_MINICPMV4_6:
             case PROJECTOR_TYPE_MINICPMV4_7:
+            case PROJECTOR_TYPE_MINICPMO5_5:
             case PROJECTOR_TYPE_MINICPM_OCR_1_0:
                 {
                     slice_tmpl        = MTMD_SLICE_TMPL_MINICPMV_2_6;
@@ -1148,6 +1149,13 @@ struct mtmd_context {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
+                    // vllm-d3 has the same projector as Qwen3-VL, only the text model tells them apart
+                    char decision_type[64];
+                    if (text_model && llama_model_meta_val_str(text_model, "qwen35.decision.type", decision_type, sizeof(decision_type)) >= 0
+                            && std::string(decision_type) == "vllm-d3") {
+                        models.v->hparams.video_max_frames       = 32;
+                        models.v->hparams.video_max_frame_tokens = 196; // 200704 pixels
+                    }
                     image_preproc = std::make_unique<mtmd_image_preprocessor_qwen3vl>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
@@ -2116,7 +2124,8 @@ struct mtmd_tokenizer {
             const bool has_tiling_grid = (preproc_out.grid_x > 0 && preproc_out.grid_y > 0)
                 || preproc_out.has_overview();
 
-            if (has_tiling_grid && ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7) {
+            if (has_tiling_grid && (ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7 ||
+                                    ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMO5_5)) {
                 GGML_ASSERT(bitmaps.size() == 1);
                 if (ctx->has_prompt_img_id) {
                     add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
@@ -5115,7 +5124,12 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
     }
 
     int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
-    n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
+    // a model may sample fewer frames than its processor (e.g. vllm-d3: 32)
+    int32_t max_frames = tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768;
+    if (preproc && preproc->get_video_max_frames() > 0) {
+        max_frames = std::min(max_frames, preproc->get_video_max_frames());
+    }
+    n = std::clamp(n, 4, std::max(4, max_frames));
     n = std::min(n, src_n_frames);
     cfg.n_frames = n;
 

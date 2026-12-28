@@ -56,7 +56,7 @@ bool add_bank_reader(PagedGdnGroup & group, const ggml_cgraph * graph, int j) {
 
 bool paged_gdn_enabled(const GgmlOvDecoder & decoder) {
     return !decoder.m_naive && !decoder.is_static() && !decoder.is_stateful() && !decoder.is_splited_model() &&
-           ggml_openvino_paged_gdn_enabled() && !decoder.get_model_extra_inputs().count("rs_replay_rows");
+           ggml_openvino_paged_gdn_enabled() && !decoder.get_compute_params().replay;
 }
 
 std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {
@@ -126,13 +126,56 @@ std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {
     return found;
 }
 
-void prepare_paged_gdn_banks(const GgmlOvDecoder & decoder) {
+PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder,
+                                  const std::vector<std::string> & inputs,
+                                  const std::vector<std::string> & outputs) {
+    PagedGdnBanks banks;
     if (!paged_gdn_enabled(decoder)) {
+        return banks;
+    }
+    const auto * graph = decoder.get_cgraph();
+    const auto & params = decoder.get_compute_params();
+    const auto * map =
+        decoder.get_model_inputs().count("rs_active_rows") ? decoder.get_input_ggml_tensor("rs_active_rows") : nullptr;
+    banks.shared_row_map = map && map->type == GGML_TYPE_I32 && map->buffer &&
+                           ggml_backend_buffer_is_host(map->buffer) && params.gdn_state_slot_begin >= 0 &&
+                           params.shared_rs_reset && params.cache_rs_reset_len >= 0 &&
+                           ggml_openvino_get_cl_queue(decoder.device) && ggml_openvino_get_clEnqueueMemcpyINTEL() &&
+                           ggml_openvino_get_clEnqueueMemFillINTEL();
+    for (const auto & group : find_paged_gdn_groups(graph)) {
+        const auto name = GgmlOvDecoder::get_tensor_name(graph, group.bank);
+        // Only prepare banks whose compiled model performs the write in place.
+        if (std::find(inputs.begin(), inputs.end(), name) == inputs.end() ||
+            std::find(outputs.begin(), outputs.end(), name) != outputs.end()) {
+            continue;
+        }
+        banks.names.push_back(name);
+        if (banks.shared_row_map) {
+            const auto row = group.bank->nb[1];
+            const auto head = graph->nodes[group.write]->view_offs / row;
+            banks.shared_row_map =
+                group.copy == map && group.reset && head == static_cast<size_t>(params.gdn_state_slot_begin) &&
+                ggml_nbytes(group.reset) == params.cache_rs_reset_len * row &&
+                (params.cache_rs_reset_len == 0 || group.reset->view_offs == params.cache_rs_reset_idx * row);
+        }
+    }
+    if (banks.shared_row_map && !banks.names.empty() && ggml_openvino_getenv_int("GGML_OPENVINO_DUMP_CGRAPH")) {
+        GGML_LOG_INFO("ggml-openvino: paged GDN USM row moves: %zu banks\n", banks.names.size());
+    }
+    return banks;
+}
+
+void prepare_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vector<std::string> & banks) {
+    if (banks.empty()) {
         return;
     }
     const auto graph = decoder.get_cgraph();
     std::vector<char> rows;
     for (const auto & group : find_paged_gdn_groups(graph)) {
+        const auto name = GgmlOvDecoder::get_tensor_name(graph, group.bank);
+        if (std::find(banks.begin(), banks.end(), name) == banks.end()) {
+            continue;
+        }
         // the bank is a graph leaf in a writable buffer
         auto * bank = const_cast<ggml_tensor *>(group.bank);
         const size_t row = bank->nb[1];

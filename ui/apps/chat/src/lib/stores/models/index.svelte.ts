@@ -8,6 +8,7 @@
  */
 
 import {
+	DEFAULT_REASONING_EFFORT,
 	FAVORITE_MODELS_LOCALSTORAGE_KEY,
 	HIDDEN_MODELS_LOCALSTORAGE_KEY,
 	MODEL_GROUP_OPEN_LOCALSTORAGE_KEY,
@@ -16,7 +17,7 @@ import {
 	RECENT_MODEL_LIMIT,
 	RECENT_MODELS_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
-import { ReasoningEffort, ServerModelSource, ServerModelStatus } from '#lib/enums/index.ts';
+import { ServerModelSource, ServerModelStatus } from '#lib/enums/index.ts';
 import { HuggingFaceService } from '#lib/services/huggingface.service.ts';
 import { ModelsService } from '#lib/services/models.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -477,11 +478,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 
 			if (options?.recordRecent) this.recordRecentModel(modelId);
 
-			// reasoning levels belong to the model that answered: another model in the chat starts at Default
+			// reasoning levels belong to the model that answered: another model in the chat starts at Medium
 			const conversationModel = getConversationModel(conversationsStore.activeMessages);
 
 			if (conversationModel && conversationModel !== option.model) {
-				void conversationsStore.preferences.setReasoningEffort(ReasoningEffort.DEFAULT);
+				void conversationsStore.preferences.setReasoningEffort(DEFAULT_REASONING_EFFORT);
 			}
 		} finally {
 			this.updating = false;
