@@ -3865,6 +3865,15 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_assist_call_content)
             .run();
 
+        // JSON object keys may appear in any order
+        tst.test(
+               "<tool_call>\n"
+               "{\"arguments\": {\"arg1\": 1}, \"name\": \"special_function\"}"
+               "\n</tool_call>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+
         // Note: Hermes template doesn't support thinking/reasoning natively
         // Note: We only support one tool calling format per template, no alternate formats
 
@@ -3874,6 +3883,18 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .add_generation_prompt(false)
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Hello, world!\nWhat's up?")
+            .run();
+    }
+    {
+        // Qwen3 (same <tool_call> JSON format as Hermes)
+        auto tst = peg_tester("models/templates/Qwen-Qwen3-0.6B.jinja", detailed_debug);
+
+        tst.test(
+               "<tool_call>\n"
+               "{\"arguments\": {\"arg1\": 1}, \"name\": \"special_function\"}"
+               "\n</tool_call>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
             .run();
     }
     {
@@ -7379,6 +7400,17 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_rules({ "tool-0" })
             .run();
 
+        // JSON object keys may appear in any order
+        tst.test("[TOOL_CALLS][{\"arguments\": {\"arg1\": 1}, \"name\": \"special_function\", \"id\": \"123456789\"}]")
+            .tools({ special_function_tool })
+            .expect(message_assist_call_id)
+            .run();
+
+        tst.test("[TOOL_CALLS][{\"id\": \"123456789\", \"arguments\": {\"arg1\": 1}, \"name\": \"special_function\"}]")
+            .tools({ special_function_tool })
+            .expect(message_assist_call_id)
+            .run();
+
         // Continuation tests
         tst.test("world!\nWhat's up?")
             .messages({ message_user, message_assist_prefill_content })
@@ -7845,6 +7877,17 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Llama 3.3
         auto tst = peg_tester("models/templates/meta-llama-Llama-3.3-70B-Instruct.jinja", detailed_debug);
         tst.test("Hello, world!\nWhat's up?").tools({ python_tool }).expect(message_assist).expect_reconstruction().run();
+
+        tst.test("{\"name\": \"special_function\", \"parameters\": {\"arg1\": 1}}")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
+
+        // JSON object keys may appear in any order
+        tst.test("{\"parameters\": {\"arg1\": 1}, \"name\": \"special_function\"}")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .run();
 
         // Continuation tests
         tst.test("world!\nWhat's up?")
