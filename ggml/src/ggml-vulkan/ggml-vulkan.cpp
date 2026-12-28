@@ -1729,6 +1729,15 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_device& device, cons
     };
 }
 
+static bool ggml_vk_is_apple_gpu(const vk_device & device) {
+#if VK_HEADER_VERSION >= 287
+    if (device->driver_id == vk::DriverId::eMesaHoneykrisp) {
+        return true;
+    }
+#endif
+    return device->vendor_id == VK_VENDOR_ID_APPLE;
+}
+
 static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, const vk_xe_fa_pipeline_state& pipeline_state, bool use_prefill) {
     vk_xe_fa_tuning_params params {};
     size_t shmem_sz = 0;
@@ -2047,7 +2056,9 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     // Needs to stay aligned with ggml_vk_mul_mm_spec.
     const bool intel_shmem_stride_pad_zero = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
                                               device->driver_id == vk::DriverId::eIntelProprietaryWindows;
-    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
+    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 :
+                                          (ggml_vk_is_apple_gpu(device) && device->coopmat_support ? 4u :
+                                          (device->coopmat_support ? 8 : 1));
     const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
 
@@ -2663,9 +2674,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // Two 64x64 coopmat warps do not fit in 32 KB of shared memory, which disables mul_mat_id
             m_warptile_id    = { 64, 64, 64, 16, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
             m_warptile_mmqid = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+        } else if (ggml_vk_is_apple_gpu(device) && device->coopmat_support) {
+            // 64x128 with 256 threads and SHMEM_STRIDE_PAD=2 fits within 16 KB shmem for 2 WGs/core on Apple AGX
+            l_warptile       = { 256,  64, 128, 16, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
+            l_warptile_mmq   = { 256,  64, 128, 32, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
+            l_warptile_id    = { 256,  64, 128, 16, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
+            l_warptile_mmqid = { 256,  64, 128, 32, 32, 32, 2, tm_l, tn_l, tk_l, 32 };
         }
 
-        l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
+        l_mmq_wg_denoms = l_wg_denoms = { l_warptile[1], l_warptile[2], 1 };
         m_mmq_wg_denoms = m_wg_denoms = { 64,  64, 1 };
         s_mmq_wg_denoms = s_wg_denoms = { 32,  32, 1 };
         l_align = 128;
@@ -3069,6 +3086,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
             spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0
             spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true
+        } else if (ggml_vk_is_apple_gpu(device) && device->coopmat_support) {
+            spec.push_back(2u);  // constantID=12: SHMEM_STRIDE_PAD = 2
+            spec.push_back(0u);  // constantID=13: APPLY_SLM_A_RESHAPE = false
         }
         return spec;
     };
@@ -3080,6 +3100,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
             spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0
             spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true
+        } else if (ggml_vk_is_apple_gpu(device) && device->coopmat_support) {
+            spec.push_back(2u);  // constantID=13: SHMEM_STRIDE_PAD = 2
+            spec.push_back(0u);  // constantID=14: APPLY_SLM_A_RESHAPE = false
         }
         return spec;
     };
@@ -6606,11 +6629,11 @@ vk_device ggml_vk_get_device(size_t idx) {
                 break;
             }
             case VK_VENDOR_ID_APPLE:
-                device->mul_mat_l[i] = false;
+                device->mul_mat_l[i] = device->coopmat_support;
                 device->mul_mat_l_int[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = false;
-                device->mul_mat_id_l[i] = false;
+                device->mul_mat_id_l[i] = device->coopmat_support;
                 device->mul_mat_id_m[i] = true;
                 device->mul_mat_id_s[i] = false;
                 break;
@@ -6648,11 +6671,11 @@ vk_device ggml_vk_get_device(size_t idx) {
             // Honeykrisp driver for Asahi Linux doesn't report VK_VENDOR_ID_APPLE.
             // Check for Honeykrisp driver and force same configuration as the VK_VENDOR_ID_APPLE case.
             if (device->driver_id == vk::DriverId::eMesaHoneykrisp) {
-                device->mul_mat_l[i] = false;
+                device->mul_mat_l[i] = device->coopmat_support;
                 device->mul_mat_l_int[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = false;
-                device->mul_mat_id_l[i] = false;
+                device->mul_mat_id_l[i] = device->coopmat_support;
                 device->mul_mat_id_m[i] = true;
                 device->mul_mat_id_s[i] = false;
             }
@@ -6660,7 +6683,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
             device->mul_mat_m_int[i]    = device->mul_mat_m[i];
             device->mul_mat_s_int[i]    = device->mul_mat_s[i];
-            device->mul_mat_id_l_int[i] = device->mul_mat_id_l[i];
+            device->mul_mat_id_l_int[i] = device->mul_mat_l_int[i] && device->mul_mat_id_l[i];
             device->mul_mat_id_m_int[i] = device->mul_mat_id_m[i];
             device->mul_mat_id_s_int[i] = device->mul_mat_id_s[i];
         }
