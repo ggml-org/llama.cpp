@@ -42,6 +42,8 @@ class Cohere2Model(TextModel):
 
         self.gguf_writer.add_logit_scale(self.hparams["logit_scale"])
         self.gguf_writer.add_sliding_window(self.hparams["sliding_window"])
+        if layer_types := self.hparams.get("layer_types"):
+            self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])
         self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
 
         rotary_pct = self.hparams["rotary_pct"]

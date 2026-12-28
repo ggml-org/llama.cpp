@@ -1,8 +1,8 @@
 #include "models.h"
 
 void llama_model_gemma_embedding::load_arch_hparams(llama_model_loader & ml) {
-    hparams.swa_type = LLAMA_SWA_TYPE_SYMMETRIC;
     load_swa_pattern(ml, 6);
+    hparams.swa_type = hparams.is_swa_any() ? LLAMA_SWA_TYPE_SYMMETRIC : LLAMA_SWA_TYPE_NONE;
 
     hparams.causal_attn = false; // embeddings do not use causal attention
 

@@ -134,4 +134,6 @@ class GptOssModel(TextModel):
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self.gguf_writer.add_sliding_window(self.hparams["sliding_window"])
+        if layer_types := self.hparams.get("layer_types"):
+            self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])
         self.gguf_writer.add_expert_feed_forward_length(self.hparams["intermediate_size"])
