@@ -39,20 +39,29 @@ __dpct_inline__ static void quantize_q8_1_impl(const float * __restrict__ x,
 
 #pragma unroll(ElementsPerWI)
     for (int i = 0; i < ElementsPerWI; i++) {
-        sum += wi_f32_vals[i];
         amax                = sycl::fmax(amax, sycl::fabs(wi_f32_vals[i]));
         quantized_values[i] = 0;
     }
-    sum  = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
     amax = sycl::reduce_over_group(it.get_sub_group(), amax, sycl::maximum<float>());
     d    = amax == 0 ? 1 : amax / 127;
+
+    // The correction sum must be built from the quantized values, not the
+    // unquantized activations: the q4_0/q4_1/q5_1 dot products use ds.y for
+    // the offset/min term while the main term uses the quantized values, so
+    // the rounding error would not cancel otherwise. Same fix as CUDA
+    // #31247: ds.y = d * sum(q).
+    int sumi = 0;
 
 #pragma unroll(ElementsPerWI)
     for (int i = 0; i < ElementsPerWI; i++) {
         quantized_values[i] = sycl::round(wi_f32_vals[i] / d);
+        sumi += quantized_values[i];
     }
 
-    d = amax == 0 ? 0 : d;
+    sumi = sycl::reduce_over_group(it.get_sub_group(), sumi, sycl::plus<int>());
+
+    d   = amax == 0 ? 0 : d;
+    sum = d * sumi;
 }
 
 // No op to control codepath in ggml_sycl_op_mul_mat
@@ -130,4 +139,25 @@ void quantize_row_q8_1_sycl(const float * x, void * vy, const int kx, const int 
                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              quantize_f<QK8_1 / WARP_SIZE>()(x, vy, kx, kx_padded, it);
                          });
+
+    // The quantize kernels only write the kx-wide part of each q8_1 row;
+    // the padded tail (kx..kx_padded) is never written. Zero it here so a
+    // pooled buffer cannot leak stale data into MMQ tile reads. The tail is
+    // unused padding in both layouts: in the AoS layout
+    // (quantize_q8_1) and in the SoA layout
+    // (quantize_and_reorder_q8_1_soa) the first
+    // (kx / QK8_1) * sizeof(block_q8_1) bytes of a row are live and the
+    // rest up to (kx_padded / QK8_1) * sizeof(block_q8_1) is padding, so
+    // clearing it is safe for MMVQ and the GLU / MUL_MAT_ID callers too.
+    if (kx_padded != kx) {
+        const size_t row_bytes  = (size_t) (kx_padded / QK8_1) * sizeof(block_q8_1);
+        const size_t used_bytes = (size_t) (kx / QK8_1) * sizeof(block_q8_1);
+        const size_t tail_bytes = row_bytes - used_bytes;
+        char *       vy_bytes   = (char *) vy;
+        stream->parallel_for(sycl::range<1>(ky * tail_bytes), [=](sycl::id<1> idx) {
+            const size_t row = idx / tail_bytes;
+            const size_t off = idx % tail_bytes;
+            vy_bytes[row * row_bytes + used_bytes + off] = 0;
+        });
+    }
 }
