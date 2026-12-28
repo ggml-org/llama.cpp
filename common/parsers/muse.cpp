@@ -34,7 +34,20 @@ common_chat_params muse_dialect::init(
         const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+
+    // Muse Glimmer 1.5 states the schema in the system message
+    std::optional<json> additional_context;
+    if (has_response_format) {
+        additional_context = json{
+            { "response_format", {
+                { "type", "json_schema" },
+                { "json_schema", { { "schema", inputs.json_schema } } },
+            } },
+        };
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, additional_context);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -69,10 +82,9 @@ common_chat_params muse_dialect::init(
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto has_tools       = inputs.tools.is_array() && !inputs.tools.empty();
     // Constrained grammar whenever tools are offered or a response format is requested.
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
