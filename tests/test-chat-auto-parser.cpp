@@ -99,6 +99,7 @@ static void test_normalize_quotes_with_embedded_quotes(testing & t);
 // TAG_WITH_TAGGED argument parsing tests
 static void test_tagged_args_with_embedded_quotes(testing & t);
 static void test_bailing_v3_tool_format(testing & t);
+static void test_tagged_nullable_string_arg(testing & t);
 
 static void test_role_markers_all_templates(testing & t);
 
@@ -563,6 +564,7 @@ int main(int argc, char * argv[]) {
     t.test("normalize_quotes_to_json", test_normalize_quotes_to_json);
     t.test("tagged_args_embedded_quotes", test_tagged_args_with_embedded_quotes);
     t.test("bailing_v3", test_bailing_v3_tool_format);
+    t.test("tagged_nullable_string_arg", test_tagged_nullable_string_arg);
     t.test("role_markers_all_templates", test_role_markers_all_templates);
 
     return t.summary();
@@ -2724,4 +2726,80 @@ static void test_tagged_args_with_embedded_quotes(testing & t) {
             t.assert_true(std::string("arguments should be valid JSON: ") + e.what(), false);
         }
     }
+}
+
+// A bare "null" for a ["string", "null"] parameter in a tagged-args format is
+// JSON null, not the string "null" (tagged values are unquoted text); other
+// text, including "nullx", still parses as a raw string.
+static void test_tagged_nullable_string_arg(testing & t) {
+    const std::string template_source = R"JINJA(
+{%- if tools %}{{ tools | tojson }}{%- endif %}
+{%- for message in messages %}
+    {%- if message.role == "user" %}
+        {{- '<role>HUMAN</role>' + message.content + '<|role_end|>' }}
+    {%- elif message.role == "assistant" %}
+        {{- '<role>ASSISTANT</role>' }}
+        {%- if message.tool_calls %}
+            {%- for tool_call in message.tool_calls %}
+                {%- set tc = tool_call.function %}
+                {{- '<tool_call>' + tc.name }}
+                {%- for k, v in tc.arguments.items() %}
+                    {{- '<arg_key>' + k + '</arg_key>' }}
+                    {{- '\n<arg_value>' + v + '</arg_value>' }}
+                {%- endfor %}
+                {{- '\n</tool_call>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|role_end|>' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}{{- '<role>ASSISTANT</role>' }}{%- endif %}
+)JINJA";
+
+    common_chat_template tmpl(template_source, "", "");
+    struct autoparser analysis;
+    analysis.analyze_template(tmpl);
+
+    generation_params inputs;
+    inputs.tools = json::array({
+        {
+            { "type", "function" },
+            { "function", {
+                { "name", "create_event" },
+                { "parameters", {
+                    { "type", "object" },
+                    { "properties", {
+                        { "location", { { "type", json::array({ "string", "null" }) } } },
+                    } },
+                    { "required", json::array({ "location" }) },
+                } },
+            } },
+        },
+    });
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+    auto parser = analysis.build_parser(inputs, "");
+
+    auto parse_location = [&](const std::string & value) {
+        const std::string output =
+            "<tool_call>create_event\n"
+            "<arg_key>location</arg_key>\n"
+            "<arg_value>" + value + "</arg_value>\n"
+            "</tool_call>";
+        common_peg_parse_context ctx(output, COMMON_PEG_PARSE_FLAG_LENIENT);
+        auto result = parser.parse(ctx);
+        if (!result.success()) {
+            return json("<parse failed>");
+        }
+        common_chat_msg msg;
+        common_chat_peg_mapper mapper(msg);
+        mapper.from_ast(ctx.ast, result);
+        if (msg.tool_calls.size() != 1) {
+            return json("<no tool call>");
+        }
+        return json::parse(msg.tool_calls[0].arguments).at("location");
+    };
+
+    t.assert_true("bare null is JSON null", parse_location("null").is_null());
+    t.assert_equal("plain text stays a string", "Room 4B", parse_location("Room 4B").get<std::string>());
+    t.assert_equal("nullx stays a string", "nullx", parse_location("nullx").get<std::string>());
 }
