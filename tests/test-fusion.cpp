@@ -435,11 +435,12 @@ int main(int argc, char ** argv) {
             std::vector<const char *> labels;
             std::vector<uint64_t> counts_fused;
             {
-                llama_context_ptr ctx = create_ctx(model.get(), 32);
+                // before the context is created: the fusion state can change the size of the reserved compute buffers
                 if (has_counts) {
                     api_set_enabled(finfo, true);
                     api_stats_reset(finfo);
                 }
+                llama_context_ptr ctx = create_ctx(model.get(), 32);
                 logits_fused = mode.decode(model.get(), ctx.get(), tokens);
                 if (has_counts) {
                     read_counts(api_stats_get, finfo, labels, counts_fused);
@@ -450,11 +451,11 @@ int main(int argc, char ** argv) {
             std::vector<float> logits_unfused;
             std::vector<uint64_t> counts_unfused;
             {
-                llama_context_ptr ctx = create_ctx(model.get(), 32);
                 if (has_counts) {
                     api_set_enabled(finfo, false);
                     api_stats_reset(finfo);
                 }
+                llama_context_ptr ctx = create_ctx(model.get(), 32);
                 logits_unfused = mode.decode(model.get(), ctx.get(), tokens);
                 if (has_counts) {
                     read_counts(api_stats_get, finfo, labels, counts_unfused);
