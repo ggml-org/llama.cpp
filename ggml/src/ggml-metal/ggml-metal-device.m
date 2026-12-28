@@ -10,6 +10,7 @@
 
 #include <Metal/Metal.h>
 
+#include <limits.h>
 #include <stdatomic.h>
 
 #ifndef TARGET_OS_VISION
@@ -2051,6 +2052,23 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
             return true;
+        case GGML_OP_GATED_LINEAR_ATTN:
+            {
+                const int64_t head_size = op->src[0]->ne[0];
+                const int64_t n_heads   = op->src[0]->ne[1];
+                const int64_t n_seqs    = op->src[4]->ne[1];
+
+                for (int i = 0; i < 5; ++i) {
+                    if (op->src[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[i])) {
+                        return false;
+                    }
+                }
+
+                return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+                    (head_size == 64 || head_size == 128) &&
+                    n_heads > 0 && n_heads <= INT_MAX &&
+                    n_seqs > 0 && n_seqs <= INT_MAX && op->src[0]->ne[2] % n_seqs == 0;
+            }
         case GGML_OP_GATED_DELTA_NET:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && op->src[2]->ne[0] % 32 == 0;
         case GGML_OP_SOLVE_TRI:
