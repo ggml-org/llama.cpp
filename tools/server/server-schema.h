@@ -28,6 +28,9 @@ struct field {
     std::vector<const char *> name;
     const char * desc = "";
     field_handler custom_handler;
+    // when true, a request that carries several of the field's names with different values is rejected
+    // instead of silently using the first name found
+    bool reject_conflicting_aliases = false;
     field() = default;
     field(const char * n) : name({n}) {}
     virtual ~field() = default;
@@ -38,6 +41,10 @@ struct field {
     // if 'name' is present, use it, otherwise look for aliases following the order they were added
     field * add_alias(const char * n) {
         name.push_back(n);
+        return this;
+    }
+    field * set_reject_conflicting_aliases() {
+        reject_conflicting_aliases = true;
         return this;
     }
     field * set_handler(field_handler h) { this->custom_handler = h; return this; }

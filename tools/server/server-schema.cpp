@@ -2,6 +2,7 @@
 
 #include "json-schema-to-grammar.h"
 
+#include <cstring>
 #include <unordered_set>
 
 namespace server_schema {
@@ -47,6 +48,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(-1, INT32_MAX)
         ->add_alias("max_completion_tokens")
         ->add_alias("max_tokens")
+        ->set_reject_conflicting_aliases()
         ->set_desc("Set the maximum number of tokens to predict. When 0, no tokens will be generated but the prompt is evaluated into the cache"));
 
     add((new field_num("n_indent", params.n_indent))
@@ -64,6 +66,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_num("n_cmpl", params.n_cmpl))
         ->set_hard_limits(1, params_base.n_parallel)
         ->add_alias("n") // alias "n" as fallback (OpenAI completions API)
+        ->set_reject_conflicting_aliases()
         ->set_desc("Number of completions to generate. If the input has multiple prompts, total outputs will be N prompts times n_cmpl"));
 
     add((new field_num("n_cache_reuse", params.n_cache_reuse))
@@ -624,6 +627,15 @@ void field_num<T>::eval(field_eval_context & ctx, const json & data) {
     for (const auto & n : name) {
         if (has_value(data, n)) {
             handle_with_catch(n, [&]() {
+                // the aliases are one field: a request that assigns them different values is ambiguous,
+                // so refuse it instead of silently honouring the first name in the list
+                if (reject_conflicting_aliases) {
+                    for (const auto & other : name) {
+                        if (strcmp(other, n) != 0 && has_value(data, other) && data.at(other) != data.at(n)) {
+                            throw std::invalid_argument(std::string("Conflicting values: ") + n + " = " + data.at(n).dump() + ", " + other + " = " + data.at(other).dump());
+                        }
+                    }
+                }
                 if (custom_handler) {
                 custom_handler(ctx, data);
                 } else if (!is_hard_limit) {
