@@ -689,8 +689,6 @@ private:
 
         static const std::unordered_set<char> LITERAL_ESCAPES = {
             '\\', '"', '/', '-', '[', ']', '^',
-        };
-        static const std::unordered_set<char> OUTSIDE_CLASS_ESCAPES = {
             '$', '.', '(', ')', '|', '{', '}', '*', '+', '?',
         };
 
@@ -718,7 +716,7 @@ private:
                     }
                     throw unsupported_pattern("unsupported escape: \\b");
                 default:
-                    if (LITERAL_ESCAPES.count(esc) || (!in_char_class && OUTSIDE_CLASS_ESCAPES.count(esc))) {
+                    if (LITERAL_ESCAPES.count(esc)) {
                         pos += 2;
                         return static_cast<uint32_t>(static_cast<unsigned char>(esc));
                     }
@@ -891,17 +889,19 @@ private:
                         if (sub_pattern[i] == '\\' && i + 1 < length && parse_shorthand_char_set(sub_pattern[i + 1], sh)) {
                             i += 2;
                             cls.add(sh);
-                            // Reject ranges with shorthands
                             if (i < length && sub_pattern[i] == '-' && i + 1 < length && sub_pattern[i + 1] != ']') {
-                                throw invalid_pattern("invalid character range");
+                                cls.add('-');
+                                i++;
                             }
                             continue;
                         }
                         uint32_t lo = decode_regex_atom(i, /* in_char_class = */ true);
                         if (i < length && sub_pattern[i] == '-' && i + 1 < length && sub_pattern[i + 1] != ']') {
-                            i++; // consume range '-'
+                            i++;
                             if (sub_pattern[i] == '\\' && i + 1 < length && parse_shorthand_char_set(sub_pattern[i + 1], sh)) {
-                                throw invalid_pattern("invalid character range");
+                                cls.add(lo);
+                                cls.add('-');
+                                continue;
                             }
                             uint32_t hi = decode_regex_atom(i, /* in_char_class = */ true);
                             if (lo > hi) {
@@ -917,7 +917,7 @@ private:
                     }
                     i++;
                     if (cls.empty()) {
-                        throw invalid_pattern("empty character class");
+                        throw unsupported_pattern("empty character class");
                     }
                     cls.normalize();
                     if (is_negated) {

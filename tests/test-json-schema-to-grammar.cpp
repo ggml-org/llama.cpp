@@ -1573,35 +1573,50 @@ static void test_all(const std::string & title, std::function<void(const TestCas
     });
 
     test({
-        FAILURE,
-        "regexp with shorthand as range endpoint",
+        SUCCESS,
+        "regexp with hyphen next to shorthand",
         R"""({
-            "type": "string",
-            "pattern": "^[\\d-a]+$"
+            "type": "object",
+            "properties": {
+                "email": { "type": "string", "pattern": "^[\\w-\\.]+@([\\w-]+\\.)+[\\w-]{2,4}$" },
+                "rhs":   { "type": "string", "pattern": "^[a-\\d]+$" }
+            },
+            "required": ["email", "rhs"],
+            "additionalProperties": false
         })""",
-        ""
-    });
-
-    test({
-        FAILURE,
-        "regexp with empty character class",
-        R"""({
-            "type": "string",
-            "pattern": "^[]+$"
-        })""",
-        ""
+        R"""(
+            email ::= "\"" ([\--.0-9A-Z_a-z]+ "@" ([\-0-9A-Z_a-z]+ ".")+ email-1{2,4}) "\""
+            email-1 ::= [\-0-9A-Z_a-z]
+            email-kv ::= "\"email\"" space ":" space email
+            rhs ::= "\"" ([\-0-9a]+) "\""
+            rhs-kv ::= "\"rhs\"" space ":" space rhs
+            root ::= "{" space email-kv "," space rhs-kv space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
     });
 
     test({
         SUCCESS,
-        "regexp with empty negated character class",
+        "regexp with empty character classes",
         R"""({
-            "type": "string",
-            "pattern": "^[^\\s\\S]+$"
+            "type": "object",
+            "properties": {
+                "empty":  { "type": "string", "pattern": "^[]+$" },
+                "py":     { "type": "string", "pattern": "^[]abc]+$" },
+                "neg":    { "type": "string", "pattern": "^[^\\s\\S]+$" }
+            },
+            "required": ["empty", "py", "neg"],
+            "additionalProperties": false
         })""",
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-            root ::= string
+            empty ::= string
+            empty-kv ::= "\"empty\"" space ":" space empty
+            neg ::= string
+            neg-kv ::= "\"neg\"" space ":" space neg
+            py ::= string
+            py-kv ::= "\"py\"" space ":" space py
+            root ::= "{" space empty-kv "," space py-kv "," space neg-kv space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
             string ::= "\"" char* "\""
         )"""
