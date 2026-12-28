@@ -1316,7 +1316,7 @@ void common_moe_cache_fit(common_params & params) {
         try {
             auto mparams = common_model_params_to_llama(params);
             auto cparams = common_context_params_to_llama(params);
-            // the host tier is picked below from the RAM, a measurement does not allocate it
+            // room_dev accounts for a given host tier on integrated GPUs, also when measuring without a device cache
             cparams.moe_cache_host_size = 0;
             const uint32_t n_streams  = cparams.kv_unified ? 1 : std::max<uint32_t>(1, cparams.n_seq_max);
             const bool     n_ctx_auto = params.fit_params && cparams.n_ctx == 0 && n_streams > 1;
@@ -1405,8 +1405,14 @@ void common_moe_cache_fit(common_params & params) {
     // the free memory of an integrated GPU is the RAM, which the host weights need too
     // dft_own: a draft context does not share the compute buffers of the main context
     auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
-        const auto & host = m.mem.back();
-        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
+        int64_t shared = 0;
+        if (ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const auto & host = m.mem.back();
+            shared = host_weights(m) + (int64_t) (host.context + host.compute);
+            if (keep.host_size) {
+                shared += (int64_t) std::min(params.moe_cache_host_size, host.moe_host_experts);
+            }
+        }
         return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
     };
     // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
@@ -1615,11 +1621,15 @@ void common_moe_cache_fit(common_params & params) {
     }
 
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
-    bool cuda = true;
-    bool igpu = false;
+    bool cuda      = true;
+    bool igpu      = false;
+    bool mmap_auto = true;
     for (ggml_backend_dev_t dev : m.devs) {
-        cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
-        igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        mmap_auto = mmap_auto && props.caps.mmap_support;
+        cuda      = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+        igpu      = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute) + m.dft_host;
@@ -1678,10 +1688,10 @@ void common_moe_cache_fit(common_params & params) {
         }
     }
 
-    // host tier: an LRU in pinned RAM between the cache and the model files, for host experts that the RAM cannot hold
-    // it gets the RAM that the other host weights, the host buffers and 4 GiB leave, the uncached experts are then read with direct I/O
-    // not needed when the host experts are pinned or fit in the RAM, nor on an integrated GPU: its cache is in the RAM already
-    const int64_t ram_other = host_model - host_experts + (int64_t) (m.mem.back().context + m.mem.back().compute) + m.dft_host;
+    // only unlocked mappings can give their RAM to the host tier
+    // as in load_tensors, auto falls back to a full load if any device requires it
+    const bool    pageable  = llama_supports_mmap() && (params.load_mode == LLAMA_LOAD_MODE_MMAP || (params.load_mode == LLAMA_LOAD_MODE_AUTO && mmap_auto));
+    const int64_t ram_other = ram_need - (pageable ? host_experts : 0);
     const int64_t ram_tier  = ram_avail > 0 ? ram_avail - ram_other - 4096*MiB : 0;
     std::string line_host = string_format("%zu, kept as given", (size_t) (params.moe_cache_host_size/MiB));
     if (keep.host_size) {
@@ -1695,6 +1705,8 @@ void common_moe_cache_fit(common_params & params) {
         const char * reason = nullptr;
         if (pinned) {
             reason = "the host experts are in pinned memory";
+        } else if (!pageable) {
+            reason = "the host experts are loaded or locked in RAM";
         } else if (igpu) {
             reason = "the cache of an integrated GPU is in the RAM";
         } else if (ram_avail <= 0) {
