@@ -3,10 +3,18 @@ enable subgroups;
 #endif
 enable f16;
 
+#ifdef MMVQ
+requires packed_4x8_integer_dot_product;
+#endif
+
 #define DECLARE_BYTE_LOADERS_SRC0
 #include "common_decls.tmpl"
 
+#ifdef MMVQ
+#include "mul_mat_vec_q_acc.tmpl"
+#else
 #include "mul_mat_vec_acc.tmpl"
+#endif
 
 struct MulMatIdVecParams {
     offset_src0: u32,
@@ -27,7 +35,11 @@ struct MulMatIdVecParams {
 };
 
 @group(0) @binding(0) var<storage, read_write> src0: array<SRC0_TYPE>; // [cols, rows, n_expert]
+#ifdef MMVQ
+@group(0) @binding(1) var<storage, read_write> src1q: array<q8_1>;    // src1 as q8_1, row by row
+#else
 @group(0) @binding(1) var<storage, read_write> src1: array<SRC1_TYPE>; // [cols, b_ne1, n_tokens(1)]
+#endif
 @group(0) @binding(2) var<storage, read_write> ids: array<u32>;        // [n_experd_used, n_tokens(1)]
 @group(0) @binding(3) var<storage, read_write> dst: array<f32>;   // [rows, n_expert_used, n_tokens(1)]
 
@@ -75,12 +87,16 @@ fn main(
     let skipped = i32(own_expert) == -1;
 
     let src0_batch_offset = params.offset_src0 + select(own_expert, 0u, skipped) * params.stride_02;
-    let src1_idx_base     = params.offset_src1 + (slot % params.b_ne1) * params.stride_11;
     let dst_idx_base      = params.offset_dst + slot * params.m + row_base;
 
     var acc: array<array<f32, OUTPUTS_PER_WG>, NUM_COLS>;
     if (!skipped) {
+#ifdef MMVQ
+        acc = accumulate_vec_q_dot(thread_id, row_base, src0_batch_offset, (slot % params.b_ne1) * (params.k / 32u));
+#else
+        let src1_idx_base = params.offset_src1 + (slot % params.b_ne1) * params.stride_11;
         acc = accumulate_vec_dot(thread_id, row_base, src0_batch_offset, src1_idx_base);
+#endif
     }
 
 #ifdef USE_SUBGROUP_REDUCTION
