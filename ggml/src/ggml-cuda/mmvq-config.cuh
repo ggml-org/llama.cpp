@@ -11,6 +11,10 @@ enum ggml_cuda_mmvq_k_mode {
     GGML_CUDA_MMVQ_K_DEFAULT,
     GGML_CUDA_MMVQ_K_SMALL,
     GGML_CUDA_MMVQ_K_LARGE,
+    // Narrower than default, for K short enough that this many threads cover it in a single loop iteration.
+    GGML_CUDA_MMVQ_K_FIT_32,
+    GGML_CUDA_MMVQ_K_FIT_64,
+    GGML_CUDA_MMVQ_K_FIT_128,
 };
 
 // Config options for the MMVQ kernel.
@@ -23,7 +27,7 @@ struct ggml_cuda_mmvq_config {
     int                   J;             // Number of columns per CUDA block (src1->ne[1]/dst->ne[1] direction).
     int                   vdr;           // Vec dot ratio: number of contiguous 32-bit quant ints per thread per vec_dot call.
     int                   prefetch_dist; // L2 prefetch distance in K-loop iterations (0 disables prefetch).
-    ggml_cuda_mmvq_k_mode k_mode;        // K-dimension specialization (default, small K, large K).
+    ggml_cuda_mmvq_k_mode k_mode;        // K-dimension specialization (default, small K, large K, K that fits N threads).
 
     constexpr __host__ __device__ ggml_cuda_mmvq_config() :
         type(GGML_TYPE_COUNT), nthreads(128), occupancy(1), I(1), J(1), vdr(1), prefetch_dist(0), k_mode(GGML_CUDA_MMVQ_K_DEFAULT) {}

@@ -5058,12 +5058,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // single-column gate fusion with K around the CUDA small-K limit, n is not a multiple of the rows per block
+    // and has enough rows for 4 warps on RDNA4
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
         for (int64_t k : {1792, 2048, 2304}) {
-            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 30, k,
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 2046, k,
                 false, 1, 1, false, false, true, false, {1, 1}));
         }
     }
+    // single-column gate fusion with enough rows for 2 warps on RDNA4
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU, 1, 4096, 1024,
+        false, 1, 1, false, false, true, false, {1, 1}));
 
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
