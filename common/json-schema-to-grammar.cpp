@@ -754,17 +754,21 @@ private:
         };
 
         auto decode_regex_atom = [&](size_t & pos, bool in_char_class) -> uint32_t {
+            uint32_t cp = 0;
             if (sub_pattern[pos] == '\\') {
-                return decode_regex_escape(pos, in_char_class);
+                cp = decode_regex_escape(pos, in_char_class);
+            } else {
+                auto res = common_parse_utf8_codepoint(sub_pattern, pos);
+                if (res.status != utf8_parse_result::SUCCESS || res.codepoint > codepoint_set::MAX_CODEPOINT) {
+                    throw invalid_pattern("invalid UTF-8 in pattern");
+                }
+                pos += res.bytes_consumed;
+                cp = res.codepoint;
             }
-
-            auto res = common_parse_utf8_codepoint(sub_pattern, pos);
-            if (res.status != utf8_parse_result::SUCCESS || res.codepoint > codepoint_set::MAX_CODEPOINT) {
-                throw invalid_pattern("invalid UTF-8 in pattern");
+            if (cp >= 0xD800 && cp <= 0xDFFF) {
+                throw unsupported_pattern("surrogate code point in pattern");
             }
-
-            pos += res.bytes_consumed;
-            return res.codepoint;
+            return cp;
         };
 
         auto encode_json_literal_cp = [&](uint32_t cp) -> literal_or_rule {
@@ -791,9 +795,6 @@ private:
             }
             if (cp == 0x7F) {
                 return { "\"\\x7F\"", false };
-            }
-            if (cp >= 0xD800 && cp <= 0xDFFF) {
-                throw unsupported_pattern("surrogate code point in pattern");
             }
 
             return { common_unicode_cpt_to_utf8(cp), true };
@@ -921,6 +922,9 @@ private:
                     }
                     if (cls.empty()) {
                         throw invalid_pattern("empty character class");
+                    }
+                    if (cls.ranges.front().first >= 0xD800 && cls.ranges.back().second <= 0xDFFF) {
+                        throw unsupported_pattern("surrogate code point in pattern");
                     }
                     seq.emplace_back(json_char_set_to_gbnf(cls, /* wrap = */ true), false);
                 } else if (c == '|') {

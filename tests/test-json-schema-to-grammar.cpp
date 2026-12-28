@@ -1641,6 +1641,36 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             string ::= "\"" char* "\""
         )"""
     });
+
+    test({
+        SUCCESS,
+        "regexp with surrogate code points",
+        R"""({
+            "type": "object",
+            "properties": {
+                "lit":  { "type": "string", "pattern": "^\\uD83D\\uDE00$" },
+                "cls":  { "type": "string", "pattern": "^[\\uD83D\\uDE00]+$" },
+                "neg":  { "type": "string", "pattern": "^[^\\x00-\\uD7FF\\uE000-\\U0010FFFF]$" },
+                "span": { "type": "string", "pattern": "^[\\uD7FF-\\uE000]$" }
+            },
+            "required": ["lit", "cls", "neg", "span"],
+            "additionalProperties": false
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            cls ::= string
+            cls-kv ::= "\"cls\"" space ":" space cls
+            lit ::= string
+            lit-kv ::= "\"lit\"" space ":" space lit
+            neg ::= string
+            neg-kv ::= "\"neg\"" space ":" space neg
+            root ::= "{" space lit-kv "," space cls-kv "," space neg-kv "," space span-kv space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            span ::= "\"" ([\uD7FF-\uE000]) "\""
+            span-kv ::= "\"span\"" space ":" space span
+            string ::= "\"" char* "\""
+        )"""
+    });
 }
 
 int main() {
