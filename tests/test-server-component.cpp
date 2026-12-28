@@ -1714,9 +1714,10 @@ static void test_anthropic_text_content(testing & t) {
     });
 }
 
-static common_chat_session make_anthropic_test_session(bool with_tools, bool enable_thinking, bool ling3) {
+static common_chat_session make_anthropic_test_session(bool with_tools, bool enable_thinking, int fmt) {
     static const common_chat_templates_ptr qwen_tmpls = common_chat_templates_init(nullptr, "{%- if tools %}Tools: {{ tools | tojson }}\n{%- endif %}{%- for message in messages %}{%- if message.role == 'user' %}<|im_start|>user\n{{ message.content }}<|im_end|>\n{%- elif message.role == 'assistant' %}<|im_start|>assistant\n{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{%- endif %}{{ message.content }}{%- if message.tool_calls %}{%- for tc in message.tool_calls %}<tool_call>{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments }}}</tool_call>{%- endfor %}{%- endif %}<|im_end|>\n{%- endif %}{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant\n{%- endif %}");
     static const common_chat_templates_ptr ling3_tmpls = common_chat_templates_init(nullptr, "{%- if tools %}{{ tools | tojson }}{%- endif %}{%- for m in messages %}{{ m.content }}{%- if m.tool_calls %}<arg_key>{%- endif %}{%- endfor %}{%- if add_generation_prompt %}<role>ASSISTANT</role>\n<think>\n</think>\n{%- endif %}");
+    static const common_chat_templates_ptr gpt_oss_tmpls = common_chat_templates_init(nullptr, "{% for message in messages %}<|start|>{{ message.role }}<|channel|>final<|message|>{{ message.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}");
     common_chat_templates_inputs in;
     in.messages.push_back({"user", "hi", {}, {}, "", "", "", ""});
     in.add_generation_prompt = in.use_jinja = in.parallel_tool_calls = true;
@@ -1729,7 +1730,7 @@ static common_chat_session make_anthropic_test_session(bool with_tools, bool ena
             {"ping",    "Ping",        "{\"type\":\"object\",\"properties\":{}}"},
         };
     }
-    return common_chat_session(ling3 ? ling3_tmpls.get() : qwen_tmpls.get(), nullptr, in, {});
+    return common_chat_session((fmt == 2 ? gpt_oss_tmpls : fmt == 1 ? ling3_tmpls : qwen_tmpls).get(), nullptr, in, {});
 }
 
 struct anthropic_stream_parsed {
@@ -1822,33 +1823,39 @@ static void test_anthropic_stream_lifecycle(testing & t) {
         bool with_tools, enable_thinking;
         std::vector<std::string> chunks, expected_blocks;
         std::string final_chunk = "";
-        bool ling3 = false, agg_parity = false, prepend_progress = false;
+        int fmt = 0;
+        bool agg_parity = false, prepend_progress = false;
         std::vector<std::string> expected_texts = {};
         size_t min_tool0_deltas = 0;
         int32_t first_n_decoded = 1;
+        stop_type stop = STOP_TYPE_EOS;
     };
     const std::string tc_w = "<tool_call>{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>",
                       tc_c = "<tool_call>{\"name\": \"clock\", \"arguments\": {\"tz\": \"UTC\"}}</tool_call>",
                       tc_l = "<tool_call>weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
     const anthropic_stream_case cases[] = {
-        {"reasoning_and_text",                      "end_turn", false, true,  {"<thi", "nk>plan ", "step 1.", " step 2.</th", "ink>Final ", "answer."}, {"thinking", "text"}},
-        {"reasoning_and_tool_use",                  "tool_use", true,  true,  {"<think>need ", "weather</think>", "<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"city\": \"Paris\"}}</tool_call>"}, {"thinking", "tool_use"}},
-        {"multiple_tools_with_reasoning",           "tool_use", true,  true,  {"<think>check both</think>", tc_w, tc_c}, {"thinking", "tool_use", "tool_use"}},
-        {"multiple_tools_with_text",                "tool_use", true,  false, {"Checking both.", tc_w, tc_c}, {"text", "tool_use", "tool_use"}},
-        {"multiple_tools_only",                     "tool_use", true,  false, {tc_w, tc_c}, {"tool_use", "tool_use"}},
-        {"text_after_tool",                         "tool_use", true,  false, {tc_l, "Done."}, {"tool_use", "text"}, "", true, true, false, {"Done."}},
-        {"text_tool_text",                          "tool_use", true,  false, {"Checking now.", tc_l, "Done."}, {"text", "tool_use", "text"}, "", true, true, false, {"Checking now.", "Done."}},
-        {"same_chunk_tool_close_and_text_open",     "tool_use", true,  false, {"<tool_call>weather<arg_key>city</arg_key><arg_value>Par", "is</arg_value><arg_key>unit</arg_key><arg_value>C</arg_value></tool_call>After tool."}, {"tool_use", "text"}, "", true, true, false, {"After tool."}},
-        {"single_chunk_tool_and_text",              "tool_use", true,  false, {tc_l + "Done."}, {"text", "tool_use"}, "", true, false, false, {"Done."}},
-        {"fragmented_tool_arguments",               "tool_use", true,  false, {"<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"ci", "", "ty\": \"San ", "Francisco\", \"un", "", "it\": \"cel"}, {"tool_use"}, "sius\"}}</tool_call>", false, false, false, {}, 3},
-        {"empty_tool_arguments",                    "tool_use", true,  false, {"<tool_call>{\"name\": \"ping\", ", "\"arguments\": {}}</tool_call>"}, {"tool_use"}},
-        {"zero_partial_chunks_empty",               "end_turn", false, false, {}, {}},
-        {"zero_partial_chunks_with_content",        "end_turn", false, true,  {}, {"thinking", "text"}, "<think>fast</think>ok"},
-        {"first_chunk_n_decoded_gt_1_and_progress", "end_turn", false, true,  {"<think>multi", "byte</think>", "hello"}, {"thinking", "text"}, "", false, false, true, {}, 0, 3},
+        {"reasoning_and_text",                      "end_turn",   false, true,  {"<thi", "nk>plan ", "step 1.", " step 2.</th", "ink>Final ", "answer."}, {"thinking", "text"}},
+        {"reasoning_and_tool_use",                  "tool_use",   true,  true,  {"<think>need ", "weather</think>", "<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"city\": \"Paris\"}}</tool_call>"}, {"thinking", "tool_use"}},
+        {"multiple_tools_with_reasoning",           "tool_use",   true,  true,  {"<think>check both</think>", tc_w, tc_c}, {"thinking", "tool_use", "tool_use"}},
+        {"multiple_tools_with_text",                "tool_use",   true,  false, {"Checking both.", tc_w, tc_c}, {"text", "tool_use", "tool_use"}},
+        {"multiple_tools_only",                     "tool_use",   true,  false, {tc_w, tc_c}, {"tool_use", "tool_use"}},
+        {"text_after_tool",                         "tool_use",   true,  false, {tc_l, "Done."}, {"tool_use", "text"}, "", 1, true, false, {"Done."}},
+        {"text_tool_text",                          "tool_use",   true,  false, {"Checking now.", tc_l, "Done."}, {"text", "tool_use", "text"}, "", 1, true, false, {"Checking now.", "Done."}},
+        {"same_chunk_tool_close_and_text_open",     "tool_use",   true,  false, {"<tool_call>weather<arg_key>city</arg_key><arg_value>Par", "is</arg_value><arg_key>unit</arg_key><arg_value>C</arg_value></tool_call>After tool."}, {"tool_use", "text"}, "", 1, true, false, {"After tool."}},
+        {"single_chunk_tool_and_text",              "tool_use",   true,  false, {tc_l + "Done."}, {"text", "tool_use"}, "", 1, false, false, {"Done."}},
+        {"fragmented_tool_arguments",               "tool_use",   true,  false, {"<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"ci", "", "ty\": \"San ", "Francisco\", \"un", "", "it\": \"cel"}, {"tool_use"}, "sius\"}}</tool_call>", 0, false, false, {}, 3},
+        {"empty_tool_arguments",                    "tool_use",   true,  false, {"<tool_call>{\"name\": \"ping\", ", "\"arguments\": {}}</tool_call>"}, {"tool_use"}},
+        {"zero_partial_chunks_empty",               "end_turn",   false, false, {}, {}},
+        {"zero_partial_chunks_with_content",        "end_turn",   false, true,  {}, {"thinking", "text"}, "<think>fast</think>ok"},
+        {"first_chunk_n_decoded_gt_1_and_progress", "end_turn",   false, true,  {"<think>multi", "byte</think>", "hello"}, {"thinking", "text"}, "", 0, false, true, {}, 0, 3},
+        {"text_before_thinking_and_tool",           "tool_use",   true,  true,  {"<|channel|>commentary<|message|>Let me check.<|end|>", "<|start|>assistant<|channel|>analysis<|message|>Need ping.<|end|>", "<|start|>assistant<|channel|>commentary to=functions.ping <|constrain|>json<|message|>{}"}, {"text", "thinking", "tool_use"}, "", 2, true, false, {"Let me check."}},
+        {"text_thinking_text_same_chunk_holdback",  "end_turn",   false, true,  {"<|channel|>commentary<|message|>Wait <", "1.<|end|><|start|>assistant<|channel|>analysis<|message|>Check.<|end|>", "<|start|>assistant<|channel|>final<|message|>Done."}, {"text", "thinking", "text"}, "", 2, true, false, {"Wait <1.", "Done."}},
+        {"final_flushes_held_back_text",            "max_tokens", false, true,  {"<|channel|>final<|message|>1 ", "<"}, {"text"}, "", 2, false, false, {"1 <"}, 0, 1, STOP_TYPE_LIMIT_TOKEN},
+        {"final_flushes_held_back_thinking",        "max_tokens", false, true,  {"<think>plan ", "<"}, {"thinking"}, "", 0, false, false, {}, 0, 1, STOP_TYPE_LIMIT_TOKEN},
     };
     for (const auto & tc : cases) {
         t.test(tc.name, [&](testing & t) {
-            task_result_state st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.ling3));
+            task_result_state st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.fmt));
             json events = json::array();
             int32_t n_dec = tc.first_n_decoded;
             auto emit = [&](auto & r, int32_t dec, const std::string & s, task_result_state & state, bool collect) {
@@ -1876,9 +1883,9 @@ static void test_anthropic_stream_lifecycle(testing & t) {
             }
             const int32_t final_dec = tc.chunks.empty() ? (tc.final_chunk.empty() ? 0 : tc.first_n_decoded) : n_dec;
             server_task_result_cmpl_final fs{}, fn{};
-            fs.stream = true; fs.stop = fn.stop = STOP_TYPE_EOS;
+            fs.stream = true; fs.stop = fn.stop = tc.stop;
             emit(fs, final_dec, tc.final_chunk, st, true);
-            task_result_state fresh_st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.ling3));
+            task_result_state fresh_st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.fmt));
             const json fresh_msg = emit(fn, final_dec, full_text + tc.final_chunk, fresh_st, false);
             const auto streamed = validate_anthropic_stream(t, events);
             const json same_msg = fs.to_json_anthropic();

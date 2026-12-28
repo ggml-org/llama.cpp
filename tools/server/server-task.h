@@ -543,7 +543,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string oai_resp_message_id;
     std::string oai_resp_fc_id;
 
-    // for Anthropic API: track if any reasoning content has been generated
+    // for OpenAI Responses API: track if any reasoning content has been generated
     bool anthropic_has_reasoning = false;
     anthropic_stream_state anthropic_state;
 

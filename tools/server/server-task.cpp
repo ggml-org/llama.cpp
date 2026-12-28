@@ -1078,7 +1078,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     anthropic_has_reasoning = !state.chat_msg.reasoning_content.empty();
 
     anthropic_state = state.anthropic_stream;
-    if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC && !is_progress) {
+    if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC && (!is_progress || !oaicompat_msg_diffs.empty())) {
         state.anthropic_stream.message_started = true;
         anthropic_stream_apply_diffs(state.anthropic_stream, oaicompat_msg_diffs, nullptr);
     }
@@ -1424,7 +1424,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
 
 json server_task_result_cmpl_partial::to_json_anthropic() {
     json events = json::array();
-    if (is_progress) {
+    if (is_progress && oaicompat_msg_diffs.empty()) {
         return events;
     }
 
