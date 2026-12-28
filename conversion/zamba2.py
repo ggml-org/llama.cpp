@@ -12,6 +12,7 @@ from .mamba import Mamba2Model
 
 
 @ModelBase.register("Zamba2ForCausalLM")
+@ModelBase.example("Zyphra/Zamba2-1.2B")
 class Zamba2Model(Mamba2Model):
     model_arch = gguf.MODEL_ARCH.ZAMBA2
 
