@@ -47,6 +47,7 @@ enum htp_fa_flags {
     HTP_FA_FLAG_PIPELINE     = (1u << 3), // pipelined HMX execution
     HTP_FA_FLAG_INDEXED_BIAS = (1u << 4), // indexed bias (src[6] table, src[7] I32 indices): score += mask + table[bins[ic, t], head, t]
     HTP_FA_FLAG_BIAS_F32     = (1u << 5), // indexed-bias table is F32 (otherwise F16)
+    HTP_FA_FLAG_KV_SLAB      = (1u << 6), // outer kv_blk loop prefetching all local KV heads as a contiguous slab
 };
 
 // Indexed-bias table dtype as seen by the kernels
@@ -203,6 +204,7 @@ struct hmx_fa_vtcm_layout {
 #define FA_MAX_KV_BLOCKS       1024
 #define FA_MAX_KV_BLOCKS_CMASK 512
 #define FA_MAX_ROW_TILES       128
+#define FA_MAX_SLAB_HEADS      64
 
 struct hmx_fa_layout_params {
     int    kernel_type;
@@ -221,6 +223,7 @@ struct hmx_fa_layout_params {
     bool   has_bias;             // indexed bias present (implies a broadcast mask)
     size_t n_bins;
     size_t bias_es;              // table element size, 2 (F16) or 4 (F32)
+    size_t slab_heads;           // >1: KV-slab mode holding this many local KV heads in VTCM
 };
 
 // Build the VTCM layout.
@@ -239,6 +242,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const bool   has_mask       = p->has_mask;
     const bool   mask_broadcast = p->mask_broadcast;
     const bool   has_sinks      = p->has_sinks;
+    const size_t slab_heads     = (p->slab_heads >= 2 && !is_w8a8) ? p->slab_heads : 1;
 
     const size_t g_br           = hex_align_up(gqa_factor * Br, is_w8a8 ? HMX_W8A8_ACT_TILE_N_ROWS : HMX_FP16_TILE_N_ROWS);
     const size_t n_row_tiles_64 = g_br / HMX_W8A8_ACT_TILE_N_ROWS;
@@ -314,9 +318,9 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     size_t off = 0;
 
     // Group A (Part 1 - HMX Tiled buffers)
-    VTCM_LAYOUT_ALLOC(off, off_q_tiles,                 q_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_tiles[0],     o_tile_size, !is_w8a8);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_tiles[1],     o_tile_size, !is_w8a8);
+    VTCM_LAYOUT_ALLOC(off, off_q_tiles,                 q_tile_size * slab_heads);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_tiles[0],     o_tile_size * slab_heads, !is_w8a8);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_tiles[1],     o_tile_size * slab_heads, !is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_tiles[0],     d_tile_size, !is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_tiles[1],     d_tile_size, !is_w8a8 && pipeline);
 
@@ -357,7 +361,7 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
 
     // Group C: Q fetch DMA buffer
     size_t off_group_c = off_group_b_c;
-    VTCM_LAYOUT_ALLOC(off_group_c, off_q_dma,         q_dma_size);
+    VTCM_LAYOUT_ALLOC(off_group_c, off_q_dma,         q_dma_size * slab_heads);
 
     const size_t group_c_size = off_group_c - off_group_b_c;
 
@@ -365,12 +369,12 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
 
     // Group A (Part 2 - remaining non-HMX buffers)
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_o_f32, o_f32_size, is_w8a8);
-    VTCM_LAYOUT_ALLOC(off, off_k_fp16[0],     k_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_k_fp16[1],     k_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_v_fp16[0],     v_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_v_fp16[1],     v_dma_size);
-    VTCM_LAYOUT_ALLOC(off, off_m_vec,         col_vec_size);
-    VTCM_LAYOUT_ALLOC(off, off_l_vec,         col_vec_size);
+    VTCM_LAYOUT_ALLOC(off, off_k_fp16[0],     k_dma_size * slab_heads);
+    VTCM_LAYOUT_ALLOC(off, off_k_fp16[1],     k_dma_size * slab_heads);
+    VTCM_LAYOUT_ALLOC(off, off_v_fp16[0],     v_dma_size * slab_heads);
+    VTCM_LAYOUT_ALLOC(off, off_v_fp16[1],     v_dma_size * slab_heads);
+    VTCM_LAYOUT_ALLOC(off, off_m_vec,         col_vec_size * slab_heads);
+    VTCM_LAYOUT_ALLOC(off, off_l_vec,         col_vec_size * slab_heads);
     VTCM_LAYOUT_ALLOC(off, off_hmx_scales_id, 256);
     VTCM_LAYOUT_ALLOC(off, off_hmx_scales_qk, 256);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_mask_buf, m_buf_size, has_mask);

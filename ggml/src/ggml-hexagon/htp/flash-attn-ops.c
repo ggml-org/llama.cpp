@@ -5328,6 +5328,351 @@ static inline void fa_prefetch_block(dma_queue * dma_q, const struct htp_tensor 
     }
 }
 
+static void hmx_flash_attn_ext_kv_slab(
+        struct hmx_fa_context *       factx,
+        dma_queue *                   dma_q,
+        hmx_queue_t                   hmx_q,
+        const struct htp_tensor *     q,
+        const struct htp_tensor *     k,
+        const struct htp_tensor *     v,
+        const struct htp_tensor *     mask,
+        const struct htp_tensor *     dst,
+        uint32_t                      q_start,
+        uint32_t                      kv_head_min,
+        uint32_t                      kv_head_max,
+        uint32_t                      ib3,
+        uint32_t                      ik3,
+        uint32_t                      iv3,
+        uint32_t                      im3,
+        uint32_t                      n_rows_q,
+        size_t                        n_rows_g,
+        size_t                        n_row_tiles,
+        size_t                        n_row_tiles_g_br,
+        size_t                        n_tiles_per_bc,
+        size_t                        q_elem_row_bytes,
+        bool                          q_transposed,
+        const uint16_t *              active_blocks,
+        uint32_t                      n_active_blocks,
+        size_t                        size_k_row,
+        size_t                        size_v_row,
+        size_t                        m_line_bytes) {
+    struct htp_thread_trace * tr_hvx = &factx->octx->ctx->trace[0];
+    const uint32_t sh        = kv_head_max - kv_head_min;
+    const uint32_t Bc        = factx->Bc;
+    const uint32_t G         = factx->G;
+    const uint32_t nek1      = factx->n_kv;
+    const uint32_t DK_pad    = factx->DK_pad;
+    const uint32_t DV_pad    = factx->DV_pad;
+
+    const size_t q_tile_elms  = factx->q_tile_bytes / sizeof(__fp16);
+    const size_t o_tile_elms  = factx->o_tile_bytes / sizeof(__fp16);
+    const size_t col_vec_vecs = factx->col_vec_bytes / sizeof(HVX_Vector);
+
+    __fp16 * const     q_tiles_base = factx->vtcm_q_tiles;
+    __fp16 * const     o_tiles_base[2] = { factx->vtcm_o_tiles[0], factx->vtcm_o_tiles[1] };
+    HVX_Vector * const m_vec_base   = factx->vtcm_m_vec;
+    HVX_Vector * const l_vec_base   = factx->vtcm_l_vec;
+
+    const size_t k_slab_row_bytes = (size_t) sh * size_k_row;
+    const size_t v_slab_row_bytes = (size_t) sh * size_v_row;
+    const size_t k_slab_stride    = k_slab_row_bytes / sizeof(__fp16);
+    const size_t v_slab_stride    = v_slab_row_bytes / sizeof(__fp16);
+
+    const dma_addr_t k_head_base = k->data + kv_head_min * k->nb[2] + ik3 * k->nb[3];
+    const dma_addr_t v_head_base = v->data + kv_head_min * v->nb[2] + iv3 * v->nb[3];
+
+    const size_t q_head_bytes = hex_align_up((size_t) G * q_elem_row_bytes, 128);
+    uint8_t * const q_dma_base = (uint8_t *) factx->vtcm_q_dma;
+
+    uint8_t o_prev_idx[FA_MAX_SLAB_HEADS];
+    memset(o_prev_idx, 0, sh);
+
+    // Prologue: push Q DMA(s) first, then immediately enqueue block-0 K/V/mask slabs
+    // so DRAM transfers overlap with Q prep and per-head state initialization.
+    // vtcm_k_fp16 / vtcm_v_fp16 / vtcm_mask_buf live in Group A (disjoint from Group C vtcm_q_dma).
+    const bool q_slab_contig = (!q_transposed && q->nb[2] == q_elem_row_bytes && q_head_bytes == (size_t) G * q_elem_row_bytes);
+    if (q_slab_contig) {
+        const dma_addr_t q_ptr = q->data + q_start * q->nb[1] + (kv_head_min * G) * q->nb[2] + ib3 * q->nb[3];
+        const size_t     bytes = (size_t) sh * q_head_bytes;
+        dma_queue_push(dma_q, dma_make_data(q_dma_base, q_ptr), bytes, bytes, bytes, 1);
+    } else {
+        for (uint32_t h = 0; h < sh; ++h) {
+            fa_push_q_dma(dma_q, q, q_dma_base + (size_t) h * q_head_bytes, q_start, kv_head_min + h, ib3, G, n_rows_q, q_elem_row_bytes, q_transposed);
+            dma_queue_pop(dma_q);
+        }
+    }
+
+    if (n_active_blocks > 0) {
+        const uint32_t b0_start = active_blocks[0] * Bc;
+        const uint32_t b0_rows  = hex_smin(Bc, nek1 - b0_start);
+        dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[0], k_head_base + b0_start * k->nb[1]),
+                       k_slab_row_bytes, k->nb[1], k_slab_row_bytes, b0_rows);
+        dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[0], v_head_base + b0_start * v->nb[1]),
+                       v_slab_row_bytes, v->nb[1], v_slab_row_bytes, b0_rows);
+        if (mask) {
+            const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b0_start * sizeof(__fp16);
+            dma_cache_fa_push(dma_q, factx->m_cache, ms_src, m_line_bytes, mask->nb[1], b0_rows * sizeof(__fp16), n_rows_q);
+        }
+    }
+
+    if (q_slab_contig) {
+        dma_queue_pop(dma_q);
+    }
+    for (uint32_t h = 0; h < sh; ++h) {
+        factx->vtcm_q_dma      = (__fp16 *) (q_dma_base + (size_t) h * q_head_bytes);
+        factx->vtcm_q_tiles    = q_tiles_base + (size_t) h * q_tile_elms;
+        factx->vtcm_o_tiles[0] = o_tiles_base[0] + (size_t) h * o_tile_elms;
+        factx->vtcm_m_vec      = m_vec_base + (size_t) h * col_vec_vecs;
+        factx->vtcm_l_vec      = l_vec_base + (size_t) h * col_vec_vecs;
+        fa_phase_q_load(factx, q, q_start, n_rows_g);
+    }
+    factx->vtcm_q_dma = (__fp16 *) q_dma_base;
+
+    htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) q_start);
+    fa_compute_slopes(factx, kv_head_min, n_rows_g);
+    htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_A_PREP, (uint16_t) q_start);
+
+    if (n_active_blocks > 0) {
+        hmx_fa_qk_job_t       qk_job[2];
+        hmx_fa_o_update_job_t ou_job[2];
+
+        uint8_t * k_slab[2]    = { NULL, NULL };
+        uint8_t * v_slab[2]    = { NULL, NULL };
+        __fp16 *  mask_vtcm[2] = { NULL, NULL };
+
+        const uint32_t b0_start = active_blocks[0] * Bc;
+        const uint32_t b0_rows  = hex_smin(Bc, nek1 - b0_start);
+
+        // Prefetch block 1 slab DMAs.
+        if (n_active_blocks > 1) {
+            const uint32_t b1_start = active_blocks[1] * Bc;
+            const uint32_t b1_rows  = hex_smin(Bc, nek1 - b1_start);
+            dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[1], k_head_base + b1_start * k->nb[1]),
+                           k_slab_row_bytes, k->nb[1], k_slab_row_bytes, b1_rows);
+            dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[1], v_head_base + b1_start * v->nb[1]),
+                           v_slab_row_bytes, v->nb[1], v_slab_row_bytes, b1_rows);
+            if (mask) {
+                const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + b1_start * sizeof(__fp16);
+                dma_cache_fa_push(dma_q, factx->m_cache, ms_src, m_line_bytes, mask->nb[1], b1_rows * sizeof(__fp16), n_rows_q);
+            }
+        }
+
+        // Wait block 0 K slab, prep head 0, and launch QK-dot(0, 0).
+        k_slab[0] = (uint8_t *) dma_queue_pop(dma_q).dst;
+        fa_phase_k_interleave(factx, b0_rows, k_slab_stride, k_slab[0], b0_start, 0);
+
+        qk_job[0].q_tiles        = q_tiles_base;
+        qk_job[0].k_tiles        = factx->vtcm_k_tiles[0];
+        qk_job[0].s_tiles        = factx->vtcm_s_tiles[0];
+        qk_job[0].tile_cmask     = NULL;
+        qk_job[0].n_row_tiles    = n_row_tiles;
+        qk_job[0].n_col_tiles    = hmx_ceil_div(b0_rows, HMX_FP16_TILE_N_COLS);
+        qk_job[0].n_dot_tiles    = DK_pad / 32;
+        qk_job[0].n_tiles_per_bc = n_tiles_per_bc;
+        qk_job[0].hmx_scales     = factx->vtcm_hmx_scales_qk;
+        hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[0]));
+
+        // Wait block 0 V slab and optional broadcast mask.
+        v_slab[0] = (uint8_t *) dma_queue_pop(dma_q).dst;
+        if (mask) {
+            mask_vtcm[0] = (__fp16 *) dma_queue_pop(dma_q).dst;
+        }
+
+        const uint32_t total_iters = n_active_blocks * sh;
+        uint32_t       step        = 0;
+        uint32_t       h           = 0;
+        uint32_t       prev_h      = 0;
+        size_t         prev_ct     = 0;
+        size_t         buf_idx     = 0;
+
+        for (uint32_t iter = 0; iter < total_iters; ++iter) {
+            const size_t   sbuf        = step & 1u;
+            const size_t   next_buf    = buf_idx ^ 1u;
+            const uint32_t kv_blk      = active_blocks[step];
+            const uint32_t kv_start    = kv_blk * Bc;
+            const uint32_t kv_rows     = hex_smin(Bc, nek1 - kv_start);
+            const size_t   n_col_tiles = hmx_ceil_div(kv_rows, HMX_FP16_TILE_N_COLS);
+
+            // 1. V-prep for (step, h) directly from V slab.
+            fa_phase_v_interleave(factx, kv_rows, v_slab_stride, v_slab[sbuf] + (size_t) h * size_v_row,
+                                  factx->vtcm_v_tiles[buf_idx], n_tiles_per_bc, kv_start, buf_idx);
+
+            // 2. Push HMX O-update for iter - 1 (must precede next QK-dot to preserve FIFO pop order).
+            if (iter > 0) {
+                const uint32_t op = o_prev_idx[prev_h];
+                ou_job[next_buf].o_curr           = o_tiles_base[op ^ 1u] + (size_t) prev_h * o_tile_elms;
+                ou_job[next_buf].o_prev           = o_tiles_base[op]      + (size_t) prev_h * o_tile_elms;
+                ou_job[next_buf].p_tiles          = factx->vtcm_p_tiles[next_buf];
+                ou_job[next_buf].v_tiles          = factx->vtcm_v_tiles[next_buf];
+                ou_job[next_buf].d_tiles          = factx->vtcm_d_tiles[next_buf];
+                ou_job[next_buf].hmx_scales       = factx->vtcm_hmx_scales_id;
+                ou_job[next_buf].tile_cmask       = NULL;
+                ou_job[next_buf].n_row_tiles      = n_row_tiles;
+                ou_job[next_buf].n_col_tiles      = prev_ct;
+                ou_job[next_buf].n_row_tiles_g_br = n_row_tiles_g_br;
+                ou_job[next_buf].n_tiles_per_bc   = n_tiles_per_bc;
+                ou_job[next_buf].DV               = DV_pad;
+                hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job[next_buf]));
+            }
+
+            // 3. K-prep + launch QK-dot for iter + 1.
+            if (iter + 1 < total_iters) {
+                const uint32_t next_h    = (h + 1 == sh) ? 0 : (h + 1);
+                const uint32_t next_step = (h + 1 == sh) ? (step + 1) : step;
+                const size_t   next_sbuf = next_step & 1u;
+                const uint32_t next_start = active_blocks[next_step] * Bc;
+                const uint32_t next_rows  = hex_smin(Bc, nek1 - next_start);
+
+                if (next_h == 0) {
+                    k_slab[next_sbuf] = (uint8_t *) dma_queue_pop(dma_q).dst;
+                }
+                fa_phase_k_interleave(factx, next_rows, k_slab_stride, k_slab[next_sbuf] + (size_t) next_h * size_k_row,
+                                      next_start, next_buf);
+
+                qk_job[next_buf].q_tiles        = q_tiles_base + (size_t) next_h * q_tile_elms;
+                qk_job[next_buf].k_tiles        = factx->vtcm_k_tiles[next_buf];
+                qk_job[next_buf].s_tiles        = factx->vtcm_s_tiles[next_buf];
+                qk_job[next_buf].tile_cmask     = NULL;
+                qk_job[next_buf].n_row_tiles    = n_row_tiles;
+                qk_job[next_buf].n_col_tiles    = hmx_ceil_div(next_rows, HMX_FP16_TILE_N_COLS);
+                qk_job[next_buf].n_dot_tiles    = DK_pad / 32;
+                qk_job[next_buf].n_tiles_per_bc = n_tiles_per_bc;
+                qk_job[next_buf].hmx_scales     = factx->vtcm_hmx_scales_qk;
+                hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[next_buf]));
+            }
+
+            // 4. Wait QK-dot(step, h).
+            hmx_queue_pop(hmx_q);
+
+            // 5. Softmax + build_D for (step, h).
+            factx->vtcm_m_vec = m_vec_base + (size_t) h * col_vec_vecs;
+            factx->vtcm_l_vec = l_vec_base + (size_t) h * col_vec_vecs;
+
+            fa_softmax_args_t sargs;
+            memset(&sargs, 0, sizeof(sargs));
+            sargs.factx                = factx;
+            sargs.buf_idx              = buf_idx;
+            sargs.kv_rows              = kv_rows;
+            sargs.n_rows_g             = n_rows_g;
+            sargs.n_col_tiles          = n_col_tiles;
+            sargs.n_tiles_per_bc       = n_tiles_per_bc;
+            sargs.n_row_tiles          = n_row_tiles;
+            sargs.n_row_tiles_g_br     = n_row_tiles_g_br;
+            sargs.Bc                   = Bc;
+            sargs.G                    = G;
+            sargs.kv_head              = kv_head_min + h;
+            sargs.kv_start             = kv_start;
+            sargs.q_start              = q_start;
+            sargs.ib3                  = ib3;
+            sargs.has_alibi            = false;
+            sargs.mask_is_binary       = false;
+            sargs.mask                 = mask;
+            sargs.mask_vtcm            = mask_vtcm[sbuf];
+            sargs.mask_vtcm_row_stride = factx->mask_buf_row_stride;
+            sargs.tile_cmask           = NULL;
+            sargs.bias_idx             = NULL;
+            sargs.slopes               = factx->vtcm_slopes;
+            fa_phase_softmax_and_build_d(factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+
+            // 6. Wait O-update(iter - 1) and flip ping-pong index for prev_h.
+            if (iter > 0) {
+                hmx_queue_pop(hmx_q);
+                o_prev_idx[prev_h] ^= 1u;
+            }
+
+            // 7. On last head of this KV block, advance V/mask slabs and prefetch step + 2.
+            if (h + 1 == sh) {
+                if (step + 1 < n_active_blocks) {
+                    v_slab[sbuf ^ 1u] = (uint8_t *) dma_queue_pop(dma_q).dst;
+                    if (mask) {
+                        mask_vtcm[sbuf ^ 1u] = (__fp16 *) dma_queue_pop(dma_q).dst;
+                    }
+                }
+                if (step + 2 < n_active_blocks) {
+                    const uint32_t pf_start = active_blocks[step + 2] * Bc;
+                    const uint32_t pf_rows  = hex_smin(Bc, nek1 - pf_start);
+                    dma_queue_push(dma_q, dma_make_data(factx->vtcm_k_fp16[sbuf], k_head_base + pf_start * k->nb[1]),
+                                   k_slab_row_bytes, k->nb[1], k_slab_row_bytes, pf_rows);
+                    dma_queue_push(dma_q, dma_make_data(factx->vtcm_v_fp16[sbuf], v_head_base + pf_start * v->nb[1]),
+                                   v_slab_row_bytes, v->nb[1], v_slab_row_bytes, pf_rows);
+                    if (mask) {
+                        const dma_addr_t ms_src = mask->data + q_start * mask->nb[1] + im3 * mask->nb[3] + pf_start * sizeof(__fp16);
+                        dma_cache_fa_push(dma_q, factx->m_cache, ms_src, m_line_bytes, mask->nb[1], pf_rows * sizeof(__fp16), n_rows_q);
+                    }
+                }
+            }
+
+            prev_h  = h;
+            prev_ct = n_col_tiles;
+            buf_idx = next_buf;
+            if (++h == sh) {
+                h = 0;
+                ++step;
+            }
+        }
+
+        // Epilogue: launch final O-update, overlap sinks update, then wait.
+        const size_t   last_buf = buf_idx ^ 1u;
+        const uint32_t op       = o_prev_idx[prev_h];
+        ou_job[0].o_curr           = o_tiles_base[op ^ 1u] + (size_t) prev_h * o_tile_elms;
+        ou_job[0].o_prev           = o_tiles_base[op]      + (size_t) prev_h * o_tile_elms;
+        ou_job[0].p_tiles          = factx->vtcm_p_tiles[last_buf];
+        ou_job[0].v_tiles          = factx->vtcm_v_tiles[last_buf];
+        ou_job[0].d_tiles          = factx->vtcm_d_tiles[last_buf];
+        ou_job[0].hmx_scales       = factx->vtcm_hmx_scales_id;
+        ou_job[0].tile_cmask       = NULL;
+        ou_job[0].n_row_tiles      = n_row_tiles;
+        ou_job[0].n_col_tiles      = prev_ct;
+        ou_job[0].n_row_tiles_g_br = n_row_tiles_g_br;
+        ou_job[0].n_tiles_per_bc   = n_tiles_per_bc;
+        ou_job[0].DV               = DV_pad;
+        hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_update_worker, &ou_job[0]));
+
+        if (factx->sinks) {
+            htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
+            for (uint32_t hi = 0; hi < sh; ++hi) {
+                factx->vtcm_m_vec = m_vec_base + (size_t) hi * col_vec_vecs;
+                factx->vtcm_l_vec = l_vec_base + (size_t) hi * col_vec_vecs;
+                fa_apply_sinks_to_l(factx, n_row_tiles, kv_head_min + hi, n_rows_g);
+            }
+            htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
+        }
+
+        hmx_queue_pop(hmx_q);
+        o_prev_idx[prev_h] ^= 1u;
+    } else if (factx->sinks) {
+        htp_trace_event_start(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
+        for (uint32_t hi = 0; hi < sh; ++hi) {
+            factx->vtcm_m_vec = m_vec_base + (size_t) hi * col_vec_vecs;
+            factx->vtcm_l_vec = l_vec_base + (size_t) hi * col_vec_vecs;
+            fa_apply_sinks_to_l(factx, n_row_tiles, kv_head_min + hi, n_rows_g);
+        }
+        htp_trace_event_stop(tr_hvx, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) q_start);
+    }
+
+    // Store normalized O for all local KV heads.
+    const uint32_t dma_cap_lim = dma_queue_capacity(dma_q) > 2 ? dma_queue_capacity(dma_q) - 2 : 1;
+    for (uint32_t hi = 0; hi < sh; ++hi) {
+        if (dma_queue_depth(dma_q) >= dma_cap_lim) {
+            dma_queue_pop(dma_q);
+        }
+        factx->vtcm_m_vec = m_vec_base + (size_t) hi * col_vec_vecs;
+        factx->vtcm_l_vec = l_vec_base + (size_t) hi * col_vec_vecs;
+        const uint32_t op = o_prev_idx[hi];
+        fa_phase_o_store(factx, dma_q, dst,
+                         o_tiles_base[op] + (size_t) hi * o_tile_elms,
+                         (uint8_t *) (o_tiles_base[op ^ 1u] + (size_t) hi * o_tile_elms),
+                         q_start, kv_head_min + hi, ib3, n_rows_g, n_row_tiles_g_br);
+    }
+    dma_queue_flush(dma_q);
+
+    factx->vtcm_q_tiles    = q_tiles_base;
+    factx->vtcm_o_tiles[0] = o_tiles_base[0];
+    factx->vtcm_o_tiles[1] = o_tiles_base[1];
+    factx->vtcm_m_vec      = m_vec_base;
+    factx->vtcm_l_vec      = l_vec_base;
+}
+
 // ============================================================================
 // Core HMX flash attention algorithm (GQA-merged)
 // ============================================================================
@@ -5482,6 +5827,9 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     // so the HMX interleave/tile logic can operate on 64-aligned head dims.
     // Build the VTCM layout once (shared with the host estimator) and place every
     // scratch buffer at its computed offset. Padded head dims size the HMX tiles.
+    const uint32_t n_kv_local = kv_head_max - kv_head_min;
+    const bool     kv_slab    = (kparams->flags & HTP_FA_FLAG_KV_SLAB) != 0 &&
+                                n_kv_local >= 2 && n_kv_local <= FA_MAX_SLAB_HEADS;
     const struct hmx_fa_layout_params lp = {
         .kernel_type    = kparams->kernel_type,
         .q_type         = q->type,
@@ -5499,6 +5847,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
         .has_bias       = factx.bias_mode != HTP_FA_BIAS_NONE,
         .n_bins         = kparams->n_bins,
         .bias_es        = htp_fa_bias_elem_size(factx.bias_mode),
+        .slab_heads     = kv_slab ? n_kv_local : 1,
     };
     struct hmx_fa_vtcm_layout L;
     hmx_fa_vtcm_layout_build(&L, &lp);
@@ -5667,6 +6016,16 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
 
             const uint32_t ik3 = fastdiv(ib3, &kparams->broadcast_rk3);
             const uint32_t iv3 = fastdiv(ib3, &kparams->broadcast_rv3);
+
+            if (kv_slab && kv_head_min < kv_head_max) {
+                hmx_flash_attn_ext_kv_slab(
+                    &factx, dma_q, ctx->hmx_queue, q, k, v, mask, dst,
+                    q_start, kv_head_min, kv_head_max, ib3, ik3, iv3, im3,
+                    n_rows_q, n_rows_g, n_row_tiles, n_row_tiles_g_br, n_tiles_per_bc,
+                    q_elem_row_bytes, q_transposed, active_blocks, n_active_blocks,
+                    size_k_row, size_v_row, m_line_bytes);
+                continue;
+            }
 
             // Prologue: dummy O writeback + first kv_head Q/bias_tab/b0 DMAs.
             dma_queue_push(dma_q, dma_make_data(dst->data, factx.vtcm_o_tiles[0]), 0, 0, 0, 0);
