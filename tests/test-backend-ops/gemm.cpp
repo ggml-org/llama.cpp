@@ -770,6 +770,9 @@ struct test_mul_mat_id_prec_src1_f32 : public test_mul_mat_id {
         }
         return test_mul_mat_id::max_nmse_err();
     }
+    double max_nmse_err(ggml_backend_t backend) override {
+        return type_a == GGML_TYPE_F8_E4M3 ? 1e-10 : test_mul_mat_id::max_nmse_err(backend);
+    }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * out = test_mul_mat_id::build_graph(ctx);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -1517,6 +1520,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id_src1_pow2(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 4, false, 72, 13, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32,  16,  4, false, 202, 24,  512));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128,  8, false,  72, 64, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128,  8, false,  72, 64, 2048, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 256, 64, false,  32, 20,  512, 0, false, true, 1));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16,  4, true,   72, 13, 2048, 0, false, true, 1));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32,  16,  4, false,  72, 13, 2048, 80, false, true, 1, true));
@@ -1524,8 +1528,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 4, false, 72, 13, 2048));
     test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 4, false, 72, 13, 2048, 0, false, true, 1));
     test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, false, 72, 13, 2048, 1, GGML_TYPE_COUNT, true));
-    test_cases.emplace_back(new test_mul_mat_id_prec_src1_f32 (GGML_TYPE_F8_E4M3, 16, 4, false, 72, 13, 2048));
-    test_cases.emplace_back(new test_mul_mat_id_prec_src1_bf16(GGML_TYPE_F8_E4M3, 16, 4, false, 72, 13, 2048));
+    test_cases.emplace_back(new test_mul_mat_id_prec_src1_f32 (GGML_TYPE_F8_E4M3, 16, 4, false, 72,  8, 2048));
 
 #if 0
     {

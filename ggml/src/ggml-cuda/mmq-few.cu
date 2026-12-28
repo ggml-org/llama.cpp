@@ -1727,6 +1727,10 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (ids && src0->type == GGML_TYPE_F8_E4M3) {
         // F8_E4M3 has no MUL_MAT_ID MMQ/MMF; few-row beats the host-sync fallback up to ~1 column group per expert on average
         max_ncols = ids->ne[0] > 0 ? MMQ_FEW_NCOLS*src0->ne[2]/ids->ne[0] : 0;
+        if ((cc == GGML_CUDA_CC_GB10         && src0->nb[2] >= 24*1024*1024) ||
+            (cc == GGML_CUDA_CC_ADA_LOVELACE && src0->nb[2] >= 72*1024*1024)) {
+            max_ncols /= 2; // the second column group of such an expert is read from memory again, not from L2
+        }
     } else if (!ids && src0->type == GGML_TYPE_MXFP4 && blackwell_mma_available(cc) &&
             ggml_cuda_mmq_prec_src1_supported(prec_requested) &&
             ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, prec_requested, cc) == GGML_PREC_Q4) {
