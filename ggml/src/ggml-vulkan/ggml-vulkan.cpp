@@ -6,6 +6,8 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 
+#include <fstream>
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -5576,6 +5578,18 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
 }
 
+// kernel driver of a DRM device node, read from sysfs. empty if not found (not Linux)
+static std::string ggml_vk_drm_kernel_driver(int64_t major, int64_t minor) {
+    std::ifstream uevent("/sys/dev/char/" + std::to_string(major) + ":" + std::to_string(minor) + "/device/uevent");
+    std::string line;
+    while (std::getline(uevent, line)) {
+        if (line.rfind("DRIVER=", 0) == 0) {
+            return line.substr(7);
+        }
+    }
+    return "";
+}
+
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
 
@@ -5634,6 +5648,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool shader_float8_extension = false;
         bool workgroup_memory_explicit_layout_support = false;
         bool shader_clock_support = false;
+        bool physical_device_drm = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
@@ -5702,6 +5717,8 @@ vk_device ggml_vk_get_device(size_t idx) {
                 internally_sync_support = true;
             } else if (strcmp("VK_EXT_device_fault", properties.extensionName) == 0) {
                 device->device_fault = true;
+            } else if (strcmp("VK_EXT_physical_device_drm", properties.extensionName) == 0) {
+                physical_device_drm = true;
             }
         }
 
@@ -5717,6 +5734,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         vk::PhysicalDeviceSubgroupSizeControlPropertiesEXT subgroup_size_control_props;
         vk::PhysicalDeviceShaderIntegerDotProductPropertiesKHR shader_integer_dot_product_props;
         vk::PhysicalDeviceExternalMemoryHostPropertiesEXT external_memory_host_props;
+        vk::PhysicalDeviceDrmPropertiesEXT drm_props;
 
         props2.pNext = &props3;
         props3.pNext = &subgroup_props;
@@ -5760,6 +5778,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             last_struct->pNext = (VkBaseOutStructure *)&external_memory_host_props;
             last_struct = (VkBaseOutStructure *)&external_memory_host_props;
         }
+        if (physical_device_drm) {
+            last_struct->pNext = (VkBaseOutStructure *)&drm_props;
+            last_struct = (VkBaseOutStructure *)&drm_props;
+        }
 
         device->physical_device.getProperties2(&props2);
         device->properties = props2.properties;
@@ -5774,6 +5796,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         // GGML_VK_SPIRV_OPT=0 or 1 overrides the default.
         const char * spirv_opt_env = getenv("GGML_VK_SPIRV_OPT");
         device->spirv_opt = spirv_opt_env ? atoi(spirv_opt_env) != 0 : device->driver_id != vk::DriverId::eNvidiaProprietary;
+
+        // the i915 kernel driver cancels work that stays in the queue for more than 20 seconds
+        device->limit_pending_work = physical_device_drm && drm_props.hasRender &&
+                                     ggml_vk_drm_kernel_driver(drm_props.renderMajor, drm_props.renderMinor) == "i915";
 
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
 
@@ -17141,6 +17167,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
                         replayable = replayable && ctx->device->async_use_transfer_queue && sem.s == ctx->transfer_semaphore.s;
                     }
                     cap->resources.cmd_buffers.push_back(submission.buffer->buf);
+                    cap->resources.cmd_buffer_flops.push_back(0);
                 }
             }
             if (!replayable) {
@@ -17869,6 +17896,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             ggml_vk_wait_for_fence(ctx);
         }
         ctx->submit_pending = false;
+        ctx->pending_flops = 0;
         if (cmd_buf) {
             cmd_buf->in_use = false;
             cmd_buf->buf.reset();
@@ -18845,6 +18873,39 @@ static bool ggml_vk_graph_flush_pending(ggml_backend_vk_context * ctx) {
     return true;
 }
 
+static uint64_t ggml_vk_flops_cap(const vk_device & device) {
+    uint64_t flops_cap = 200'000'000'000ULL;
+
+    // On weaker AMD GPUs larger submissions can hit a driver timeout, submit more often to avoid this
+    if (device->vendor_id == VK_VENDOR_ID_AMD && device->shader_core_count > 0) {
+        if (device->architecture == AMD_GCN && device->shader_core_count < 32) {
+            flops_cap = 500'000'000ULL * device->shader_core_count;
+        } else if (device->architecture != AMD_GCN && device->shader_core_count < 24) {
+            flops_cap = 2'000'000'000ULL * device->shader_core_count;
+        }
+    }
+    // Adreno resets the GPU when a single submission runs for about two seconds
+    if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+        flops_cap = 4'000'000'000ULL;
+    }
+    return flops_cap;
+}
+
+// On i915, wait until the queue is empty once enough work was submitted
+static void ggml_vk_limit_pending_work(ggml_backend_vk_context * ctx, uint64_t submitted_flops) {
+    if (!ctx->device->limit_pending_work) {
+        return;
+    }
+    ctx->pending_flops += submitted_flops;
+    if (ctx->pending_flops < ggml_vk_flops_cap(ctx->device)) {
+        return;
+    }
+    ctx->device->compute_queue->handle->submit({}, ctx->fence);
+    VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "pending work waitForFences", ctx->device);
+    ctx->device->device.resetFences({ ctx->fence });
+    ctx->pending_flops = 0;
+}
+
 static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph * cached) {
     // a buffer destroyed since the capture may be one the descriptors point to, so record normally and capture again
     if (ctx->device->buffer_destroy_count.load(std::memory_order_acquire) != cached->destroy_count_at_capture) {
@@ -18880,6 +18941,7 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
             si.setPNext(&tl_info);
         }
         ctx->device->compute_queue->handle->submit({ si }, fence);
+        ggml_vk_limit_pending_work(ctx, res.cmd_buffer_flops[i]);
     }
     ctx->submit_pending = true;
     cached->in_flight = true;
@@ -19028,20 +19090,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint32_t submit_count = 0;
     uint64_t batch_flops = 0;
     uint64_t total_flops = 0;
-    uint64_t flops_cap = 200'000'000'000ULL;
+    const uint64_t flops_cap = ggml_vk_flops_cap(ctx->device);
 
-    // On weaker AMD GPUs larger submissions can hit a driver timeout, submit more often to avoid this
-    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->shader_core_count > 0) {
-        if (ctx->device->architecture == AMD_GCN && ctx->device->shader_core_count < 32) {
-            flops_cap = 500'000'000ULL * ctx->device->shader_core_count;
-        } else if (ctx->device->architecture != AMD_GCN && ctx->device->shader_core_count < 24) {
-            flops_cap = 2'000'000'000ULL * ctx->device->shader_core_count;
-        }
-    }
-    // Adreno resets the GPU when a single submission runs for about two seconds
-    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
-        flops_cap = 4'000'000'000ULL;
-    }
     // small graphs gain nothing from splitting, each submit costs CPU time
     uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
@@ -19067,6 +19117,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->device->diag_cgraph = cgraph;
             ctx->device->diag_prev_start = start;
             ctx->device->diag_prev_end = end;
+        } else {
+            ggml_vk_limit_pending_work(ctx, batch_flops);
+        }
+        if (ctx->active_capture_graph && !ctx->active_capture_graph->resources.cmd_buffer_flops.empty()) {
+            ctx->active_capture_graph->resources.cmd_buffer_flops.back() += batch_flops;
         }
         first_node_in_batch = true;
         submitted_nodes = 0;

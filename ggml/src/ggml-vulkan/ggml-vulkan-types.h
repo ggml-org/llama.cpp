@@ -954,6 +954,7 @@ struct vk_device_struct {
     std::atomic<bool> device_lost {false};
 
     bool serialize_submissions {};
+    bool limit_pending_work {};
 
     const ggml_cgraph * diag_cgraph {};
     int diag_prev_start = -1;
@@ -1504,6 +1505,8 @@ struct vk_graph_resources {
     std::vector<vk::DescriptorSet> descriptor_sets;
     // in submission order
     std::vector<vk::CommandBuffer> cmd_buffers;
+    // estimated work of each batch, stored at its last command buffer
+    std::vector<uint64_t> cmd_buffer_flops;
     // the almost-ready fence is signaled after this many command buffers (0 for none)
     size_t almost_ready_count = 0;
 
@@ -1517,6 +1520,7 @@ struct vk_graph_resources {
         descriptor_pools.clear();
         descriptor_sets.clear();
         cmd_buffers.clear();
+        cmd_buffer_flops.clear();
         almost_ready_count = 0;
     }
 };
@@ -1566,6 +1570,7 @@ struct ggml_backend_vk_context {
     bool do_add_rms_partials;
 
     uint64_t last_total_flops {UINT64_MAX};
+    uint64_t pending_flops {};
 
     // Cache the last conversion into prealloc_y.
     vk_pipeline_struct * prealloc_y_last_pipeline_used {};
