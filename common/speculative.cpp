@@ -3630,9 +3630,6 @@ void common_speculative_draft(common_speculative * spec) {
 
             if (dp.drafting) {
                 n_drafting++;
-                if (dp.result_p) {
-                    dp.result_p->clear();
-                }
             }
         }
 
@@ -3702,9 +3699,6 @@ void common_speculative_draft(common_speculative * spec) {
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
                 }
-            } else if (dp.result_p) {
-                // no draft from this implementation, the next one starts without its probabilities
-                dp.result_p->clear();
             }
 
             if (dp.drafting) {
