@@ -546,6 +546,10 @@ bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst) {
     return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_ONEDNN;
 }
 
+bool ggml_sycl_flash_attn_ext_uses_mkl(int device, const ggml_tensor * dst) {
+    return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_MKL;
+}
+
 static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, size_t n_halves) {
     if (n_halves == 0) {
         return 0;
