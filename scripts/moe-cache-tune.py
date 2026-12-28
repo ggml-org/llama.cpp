@@ -50,6 +50,7 @@ def pad(x, n):
 class Group:
     n_expert: int
     layers: list
+    visits: dict
     split: float
     split_sum: float
     host_bytes: int
@@ -62,7 +63,7 @@ class Group:
 def read_trace(path):
     with open(path, "rb") as f:
         data = f.read()
-    if data[:4] != b"MCT1":
+    if data[:4] not in (b"MCT1", b"MCT2"):
         sys.exit(f"{path}: not a MoE cache trace")
     pos = 4
 
@@ -77,7 +78,12 @@ def read_trace(path):
     for _ in range(n_group):
         g = Group()
         _, g.n_expert, n_layers = take("3I")
-        g.layers = list(take(f"{n_layers}I"))
+        if data[:4] == b"MCT2":
+            g.visits = dict(take("2I") for _ in range(n_layers))
+            g.layers = list(g.visits)
+        else:
+            g.layers = list(take(f"{n_layers}I"))
+            g.visits = dict.fromkeys(g.layers, 1)
         g.split, g.split_sum = take("2d")
         g.host_bytes, g.dev_host_bytes, g.alignment = take("3Q")
         (n_tensors,) = take("I")
@@ -97,6 +103,9 @@ def read_trace(path):
 def concat_traces(paths):
     traces = [read_trace(p) for p in paths]
     n_layer, n_expert_used, groups, _ = traces[0]
+    for trace in traces[1:]:
+        if [g.visits for g in trace[2]] != [g.visits for g in groups]:
+            sys.exit("incompatible cache groups or loop priorities, use a fresh --out directory")
     return n_layer, n_expert_used, groups, [rec for t in traces for rec in t[3]]
 
 
@@ -141,7 +150,8 @@ class ClassLRU:
     N_CLASS = 8
     CRF_HALF_LIFE = 128.0  # tokens
 
-    def __init__(self, layers, n_expert, n_slots):
+    def __init__(self, layers, n_expert, n_slots, visits):
+        self.visits = visits
         self.n_expert = n_expert
         self.n_slots = n_slots
         self.slot_map = {il: [n_slots] * n_expert for il in layers}
@@ -181,7 +191,8 @@ class ClassLRU:
         self.list_of[s] = c
 
     def class_of(self, key):
-        return min(self.N_CLASS - 1, int(f32(math.log2(self.crf[key]))))  # (int) log2f
+        weighted = f32(self.crf[key] * self.visits[key // self.n_expert])
+        return min(self.N_CLASS - 1, int(f32(math.log2(weighted))))  # (int) log2f
 
     def decayed_crf(self, il, key):
         crf = self.crf.get(key, 0.0)
@@ -291,7 +302,7 @@ def replay(trace, size_mib, share, skip_tokens):
     caches, group_of = [], {}
     for ig, g in enumerate(groups):
         n = n_slots_of(g, size_mib, n_zero, n_expert_used)
-        caches.append(ClassLRU(g.layers, g.n_expert, n) if n > 0 else None)
+        caches.append(ClassLRU(g.layers, g.n_expert, n, g.visits) if n > 0 else None)
         group_of.update((il, ig) for il in g.layers)
 
     first = min(il for il, _, _ in records)

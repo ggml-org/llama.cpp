@@ -9,6 +9,7 @@
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-moe-cache.h"
 
 #include <algorithm>
 #include <array>
@@ -275,6 +276,41 @@ struct cache_ref {
         log()[2] = 0;
     }
 };
+
+static bool test_loop_priority() {
+    const int n_class = llama_moe_cache_priority::n_class;
+    cache_ref ref(2, 3, 2, n_class, 16, 1);
+    float * thresholds = ref.decay.data() + ref.n_decay;
+    for (int visits : { 1, 2, 3, 7, 128, 512 }) {
+        const llama_moe_cache_priority priority { visits };
+        priority.thresholds(thresholds);
+        for (int c = 1; c < n_class; ++c) {
+            const float x = thresholds[c];
+            for (float crf : { 1.0f, std::max(1.0f, std::nextafter(x, 0.0f)), x, std::nextafter(x, 256.0f), 185.0f }) {
+                ref.crf[0] = crf;
+                const int expected = std::min(n_class - 1, (int) std::log2(crf*visits));
+                if (priority.class_of(crf) != expected || ref.class_of(0) != expected) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // A third layer needs a slot. At equal age the oldest expert survives only with a higher class.
+    for (int visits : { 1, 3 }) {
+        cache_ref cache(2, 3, 2, n_class, 16, 1);
+        for (int il : { 0, 1, 2 }) {
+            const llama_moe_cache_priority priority { il == 0 ? visits : 1 };
+            priority.thresholds(cache.decay.data() + cache.n_decay);
+            cache.assign(il, { 0 }, 1);
+            cache.book(il);
+        }
+        if (cache.map[0] != (visits == 1 ? -1 : 0) || cache.map[2] != (visits == 1 ? 1 : -1) || cache.map[4] < 0) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // memory that the device reads at its host address, in its host buffer type if it has one
 struct host_memory {
@@ -1140,8 +1176,10 @@ int main(void) {
         host_case(96,   3,  false),
     };
 
-    int n_ok   = 0;
-    int n_fail = 0;
+    const bool priority_ok = test_loop_priority();
+    printf("MoE cache loop priority (host): %s\n", priority_ok ? "OK" : "FAIL");
+    int n_ok   = priority_ok ? 1 : 0;
+    int n_fail = priority_ok ? 0 : 1;
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));

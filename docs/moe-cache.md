@@ -70,6 +70,7 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 
 | Variable | Default | Effect |
 |---|---|---|
+| `LLAMA_MOE_CACHE_LOOP_PRIORITY` | on | In a group with different visit counts, scale the frequency used for eviction by the number of layer visits that share the experts on this device. `0` uses the unweighted frequency. |
 | `LLAMA_MOE_CACHE_WARMUP` | on | `0`: do not fill the cache with whole layers, front to back, when the context is created |
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
