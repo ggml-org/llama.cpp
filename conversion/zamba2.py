@@ -56,9 +56,14 @@ class Zamba2Model(Mamba2Model):
             r"(?:self_attn\.(linear_[qkv]_adapter_list)|feed_forward\.(gate_up_proj_adapter_list))"
             r"\.(\d+)\.([01])\.weight"
         )
+        self._adapter_names: set[str] = set()
+        source_names: dict[str, str] = {}
         for tname in list(self.model_tensors.keys()):
-            m = adapter_pattern.match(tname)
+            m = adapter_pattern.fullmatch(tname)
+            if m is None and "adapter" in tname.lower():
+                raise ValueError(f"Unrecognized Zamba2 adapter tensor: {tname}")
             if m:
+                self._adapter_names.add(tname)
                 layer_idx = int(m.group(1))
                 adapter_type = m.group(2) or m.group(3)
                 visit_idx = int(m.group(4))
@@ -66,6 +71,9 @@ class Zamba2Model(Mamba2Model):
                 # Only cache from source layers (avoid duplicates from weight ties)
                 if layer_idx in self._shared_block_src:
                     key = f"{layer_idx}.{adapter_type}.{visit_idx}.{seq_idx}"
+                    if key in source_names:
+                        raise ValueError(f"Duplicate Zamba2 adapter slot {key}: {source_names[key]} and {tname}")
+                    source_names[key] = tname
                     self._adapter_cache[key] = self.model_tensors[tname]()
 
     def _get_adapter_contribution(self, src_layer: int, adapter_type: str, visit_idx: int) -> Tensor | None:
@@ -144,7 +152,7 @@ class Zamba2Model(Mamba2Model):
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # Skip adapter weights - they are pre-merged into shared weights below
-        if "adapter" in name.lower():
+        if name in self._adapter_names:
             return
 
         # Shared transformer tensors: duplicate to all hybrid layers using this block,
