@@ -21,6 +21,7 @@ from safetensors.torch import save_file
 
 from conversion.base import LazyTorchTensor, gguf
 from conversion.deepseek import DeepseekV2Model
+from conversion.dory2 import Dory2Model
 from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
@@ -892,6 +893,115 @@ class TestInkling2PackedConversion(unittest.TestCase):
                 tensor = model.gguf_writer.tensors[0][f"blk.{layer}.ffn_gate_up_exps.weight"].tensor
                 with self.assertRaisesRegex(ValueError, r"w13_weight.*expert [01]"):
                     self.written_bytes(tensor, path / "tensor.bin")
+
+
+class TestDory2PerMatrixConversion(unittest.TestCase):
+    """Conversion of per-matrix quantized Dory 2.0 checkpoints (config "per_tensor_quantization").
+
+    quantization_allocation.json gives each tensor a format:
+    - NVFP4: two 4-bit E2M1 codes per byte, one E4M3 scale per 16 weights, times a per-tensor scale (weight_scale_2)
+    - MXFP8: one E4M3 byte per weight, one power-of-two scale per 32 weights, stored as the exponent byte (2^(byte - 127))
+    - BF16: plain weights
+
+    What the tests pin:
+    - NVFP4 is written natively with its per-tensor scale and decodes to the checkpoint values
+    - MXFP8 is written as BF16 with exactly the checkpoint values; --fp8-as-q8 stores it as Q8_0 instead
+    - the allocation must match the checkpoint and the output type must be BF16
+    """
+
+    E2M1_VALUES = [0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6]
+    NVFP4, MXFP8, PLAIN = "model.layers.0.mixer.q_proj.weight", "model.layers.0.mixer.out_proj.weight", "model.layers.0.mixer.k_proj.weight"
+
+    def checkpoint(self):
+        """Returns the checkpoint tensors, the allocation and the decoded weights."""
+        n_row, n_col = 4, 128
+        index = torch.arange(n_row * n_col).reshape(n_row, n_col)
+        codes = ((index * 7 + index // n_col) % 16).to(torch.uint8)
+        block_scales = (torch.arange(n_row * (n_col // 16)).reshape(n_row, n_col // 16) % 126 + 1).to(torch.uint8).view(torch.float8_e4m3fn)
+        tensor_scale = torch.tensor(3.0e-4)
+        fp8 = ((index * 13 + index // n_col) % 256).to(torch.uint8)
+        fp8[(fp8 & 127) == 127] = 126  # 0x7f and 0xff are NaN in E4M3
+        fp8 = fp8.view(torch.float8_e4m3fn)
+        exponents = (torch.arange(n_row * (n_col // 32)).reshape(n_row, n_col // 32) % 7 + 120).to(torch.uint8)
+        plain = torch.linspace(-1, 1, n_row * n_col).reshape(n_row, n_col).to(torch.bfloat16)
+        tensors = {
+            self.NVFP4: codes[:, ::2] | (codes[:, 1::2] << 4),  # low nibble first
+            self.NVFP4 + "_scale": block_scales,
+            self.NVFP4 + "_scale_2": tensor_scale,
+            self.MXFP8: fp8,
+            self.MXFP8 + "_scale": exponents,
+            self.PLAIN: plain,
+        }
+        decoded = {
+            self.NVFP4: torch.tensor(self.E2M1_VALUES)[codes.long()] * block_scales.float().repeat_interleave(16, -1),
+            self.MXFP8: fp8.float() * torch.exp2(exponents.float() - 127).repeat_interleave(32, -1),
+            self.PLAIN: plain.float(),
+        }
+        return tensors, {self.NVFP4: "NVFP4", self.MXFP8: "MXFP8", self.PLAIN: "BF16"}, decoded, tensor_scale
+
+    @staticmethod
+    def written_bytes(tensor, path):
+        """Streams a tensor to a file like the GGUF writer does and returns the bytes."""
+        with path.open("wb") as f:
+            tensor.tofile(f)
+        return path.read_bytes()
+
+    def converter(self, path, tensors, formats, ftype=gguf.LlamaFileType.MOSTLY_BF16, eager=False, fp8_as_q8=False):
+        hp = {"model_type": "dory2", "architectures": ["Dory2ForCausalLM"], "num_hidden_layers": 1,
+              "per_tensor_quantization": {"version": 1, "allocation": "quantization_allocation.json"}}
+        (path / "config.json").write_text(json.dumps(hp))
+        (path / "quantization_allocation.json").write_text(json.dumps({"formats": formats}))
+        save_file(tensors, path / "model.safetensors")
+        return Dory2Model(path, ftype, path / "unused.gguf", hparams=hp, eager=eager, fp8_as_q8=fp8_as_q8)
+
+    def test_exact_conversion(self):
+        """NVFP4 stays NVFP4 with its per-tensor scale; MXFP8 and BF16 are written as BF16 with the checkpoint values."""
+        tensors, formats, decoded, tensor_scale = self.checkpoint()
+        for eager in (False, True):
+            with self.subTest(eager=eager), tempfile.TemporaryDirectory() as directory:
+                model = self.converter(Path(directory), tensors, formats, eager=eager)
+                model.prepare_tensors()
+                infos = model.gguf_writer.tensors[0]
+                names = {name: model._gguf_name(name) for name in formats}
+                self.assertEqual(infos.keys(), set(names.values()) | {names[self.NVFP4].replace(".weight", ".scale")})
+                nvfp4 = infos[names[self.NVFP4]]
+                self.assertEqual(nvfp4.dtype, gguf.GGMLQuantizationType.NVFP4)
+                raw = np.frombuffer(self.written_bytes(nvfp4.tensor, Path(directory) / "tensor.bin"), dtype=np.uint8).reshape(4, 128 // 64 * 36)
+                np.testing.assert_array_equal(gguf.dequantize(raw, gguf.GGMLQuantizationType.NVFP4), decoded[self.NVFP4].numpy())
+                scale = infos[names[self.NVFP4].replace(".weight", ".scale")]
+                self.assertEqual(scale.dtype, gguf.GGMLQuantizationType.F32)
+                np.testing.assert_array_equal(np.asarray(scale.tensor, dtype=np.float32).reshape(-1), [tensor_scale.item()])
+                for name in (self.MXFP8, self.PLAIN):
+                    info = infos[names[name]]
+                    self.assertEqual(info.dtype, gguf.GGMLQuantizationType.BF16)
+                    stored = np.frombuffer(self.written_bytes(info.tensor, Path(directory) / "tensor.bin"), dtype=np.uint16).reshape(4, 128)
+                    np.testing.assert_array_equal((stored.astype(np.uint32) << 16).view(np.float32), decoded[name].numpy())
+
+    def test_fp8_as_q8(self):
+        """--fp8-as-q8 stores the MXFP8 matrices as Q8_0 and leaves NVFP4 and BF16 alone."""
+        tensors, formats, _, _ = self.checkpoint()
+        with tempfile.TemporaryDirectory() as directory:
+            model = self.converter(Path(directory), tensors, formats, fp8_as_q8=True)
+            model.prepare_tensors()
+            infos = model.gguf_writer.tensors[0]
+            self.assertEqual(infos[model._gguf_name(self.MXFP8)].dtype, gguf.GGMLQuantizationType.Q8_0)
+            self.assertEqual(infos[model._gguf_name(self.NVFP4)].dtype, gguf.GGMLQuantizationType.NVFP4)
+            self.assertEqual(infos[model._gguf_name(self.PLAIN)].dtype, gguf.GGMLQuantizationType.BF16)
+
+    def test_errors(self):
+        """Rejects other output types, an allocation that does not match the checkpoint and unknown formats."""
+        tensors, formats, _, _ = self.checkpoint()
+        cases = (
+            ({"ftype": gguf.LlamaFileType.MOSTLY_F16}, formats, tensors, "--outtype bf16"),
+            ({}, {k: v for k, v in formats.items() if k != self.PLAIN}, tensors, "does not match"),
+            ({}, formats | {self.PLAIN: "Q4"}, tensors, "Unsupported format"),
+            ({}, formats | {self.MXFP8: "NVFP4"}, tensors, "unexpected storage"),
+        )
+        for kwargs, case_formats, case_tensors, message in cases:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                model = self.converter(Path(directory), case_tensors, case_formats, **kwargs)
+                with self.assertRaisesRegex(ValueError, message):
+                    model.prepare_tensors()
 
 
 class TestInkling2TextNames(unittest.TestCase):
