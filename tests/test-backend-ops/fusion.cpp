@@ -1231,6 +1231,7 @@ struct test_short_conv : public test_case {
     const bool    res;
     const int64_t K; // the conv width
     const bool    in_place;
+    const bool    overwrite_order;
 
     std::vector<ggml_tensor *> verify;
 
@@ -1243,12 +1244,12 @@ struct test_short_conv : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR8(C, Ts, S, H, n_slots, res, K, in_place);
+        return VARS_TO_STR8(C, Ts, S, H, n_slots, res, K, in_place) + (overwrite_order ? ",overwrite_order=1" : "");
     }
 
     test_short_conv(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t H = 0, int64_t n_slots = 0, bool res = false, int64_t K = 4,
-            bool in_place = false)
-        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place) {}
+            bool in_place = false, bool overwrite_order = false)
+        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), overwrite_order(overwrite_order) {}
 
     // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
@@ -1296,7 +1297,12 @@ struct test_short_conv : public test_case {
         } else {
             const int64_t kw = std::min(Ts, n_slots);
             // the slot order {n_slots - 1, ..., 0} is shared by all the convs of a graph, so it comes before the conv
-            ggml_tensor * order = ggml_argsort(ctx, ggml_arange(ctx, 0.0f, (float) n_slots, 1.0f), GGML_SORT_ORDER_DESC);
+            ggml_tensor * range = ggml_arange(ctx, 0.0f, (float) n_slots, 1.0f);
+            ggml_tensor * order = ggml_argsort(ctx, range, GGML_SORT_ORDER_DESC);
+            if (overwrite_order) {
+                // The view still aliases the descending sort, but SET_ROWS must use the copied indices.
+                order = ggml_cpy(ctx, ggml_argsort(ctx, range, GGML_SORT_ORDER_ASC), order);
+            }
             if (gf) {
                 ggml_build_forward_expand(gf, order);
             }
@@ -4381,6 +4387,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
         test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
     }
+    test_cases.emplace_back(new test_short_conv(256, 4, 1, 0, 4, false, 4, false, true));
     // past read in place from the state cell
     for (int64_t H : { 0, 8 }) {
         for (int64_t Ts : { 1, 3, 33 }) {

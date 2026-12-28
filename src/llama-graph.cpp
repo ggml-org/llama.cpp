@@ -4683,7 +4683,7 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // the first conv layer of each device builds the slot order {K-1, ..., 0} for all of them, and each takes its tail
+    // conv layers with the same state buffer type share the slot order {K-1, ..., 0} and each takes its tail
     // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
     // argsort gives exact indices, a cast from F32 can truncate to the wrong slot if the backend math is not exact
     ggml_tensor *& s_slot_rev = inp->slot_orders[ggml_backend_buffer_get_type(s->buffer)];

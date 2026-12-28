@@ -943,7 +943,7 @@ static int try_fuse_short_conv(ggml_backend_sycl_context & ctx, ggml_cgraph * cg
         }
 
         // the slot order {n_slots - 1, ..., 0}, computed once for all the convs, and its last kw entries
-        const ggml_tensor * srt = ord->view_src;
+        const ggml_tensor * srt = ord->src[0];
         const ggml_tensor * ar  = srt->op == GGML_OP_ARGSORT ? srt->src[0] : nullptr;
         if (!ar || ar->op != GGML_OP_ARANGE || ggml_get_op_params_i32(srt, 0) != GGML_SORT_ORDER_DESC ||
             ggml_get_op_params_f32(ar, 0) != 0.0f || ggml_get_op_params_f32(ar, 2) != 1.0f) {
