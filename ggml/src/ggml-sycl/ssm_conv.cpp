@@ -306,7 +306,7 @@ inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
     GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
 
     const int src_stride_inner = ncs;
-    const int src_stride_seq   = ncs * d_inner;
+    const int src_stride_seq   = src0->nb[2] / sizeof(float);
     const int dst_stride_token = d_inner;
     const int dst_stride_seq   = d_inner * n_t;
 
