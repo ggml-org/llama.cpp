@@ -222,6 +222,11 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
+#ifdef _WIN32
+        } else if (device->uma && device->vendor_id == VK_VENDOR_ID_NVIDIA) {
+            // On RTX Spark, the first compatible fallback is GPU-only system memory.
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal, {}});
+#endif
         } else if (device->uma) {
             // On UMA, prefer host-visible memory so direct tensor borrowing works.
             // If unavailable, fall back to device-local memory.

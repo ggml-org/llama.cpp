@@ -20,6 +20,7 @@ void ggml_cl_load_kernels_concat(ggml_backend_opencl_context * backend_ctx) {
         CL_CHECK((backend_ctx->concat.kernel_concat_b4 = clCreateKernel(prog, "kernel_concat_b4", &err), err));
         CL_CHECK((backend_ctx->concat.kernel_concat_b8 = clCreateKernel(prog, "kernel_concat_b8", &err), err));
         CL_CHECK((backend_ctx->concat.kernel_concat_b4_pack = clCreateKernel(prog, "kernel_concat_b4_pack", &err), err));
+        CL_CHECK((backend_ctx->concat.kernel_concat_b4_t = clCreateKernel(prog, "kernel_concat_b4_t", &err), err));
         CL_CHECK(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -75,6 +76,39 @@ void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, const ggml
     GGML_ASSERT(dim >= 0 && dim <= 3);
 
     int nth = MIN(64, ne0);
+
+    // GGML_OPENCL_CONCAT_T=0 keeps the generic kernel for the transposed-source case.
+    static const bool concat_t_on = []{
+        const char * e = getenv("GGML_OPENCL_CONCAT_T");
+        return !(e && e[0] && atoi(e) == 0);
+    }();
+    if (concat_t_on && dim == 0 && ggml_type_size(dst->type) == 4 && ne3 == 1 && ne03 == 1 &&
+        src1->ne[3] == 1 && nb11 == 4 && nb10 != 4 && ne00 <= 64 && ne01 == ne1 && src1->ne[1] == ne1 &&
+        ne02 == ne2 && src1->ne[2] == ne2 && src1->ne[0] >= 64) {
+        cl_kernel kt = backend_ctx->concat.kernel_concat_b4_t;
+        const int ne10 = src1->ne[0];
+        CL_CHECK(clSetKernelArg(kt,  0, sizeof(cl_mem),   &extra0->data_device));
+        CL_CHECK(clSetKernelArg(kt,  1, sizeof(cl_ulong), &offset0));
+        CL_CHECK(clSetKernelArg(kt,  2, sizeof(cl_mem),   &extra1->data_device));
+        CL_CHECK(clSetKernelArg(kt,  3, sizeof(cl_ulong), &offset1));
+        CL_CHECK(clSetKernelArg(kt,  4, sizeof(cl_mem),   &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kt,  5, sizeof(cl_ulong), &offsetd));
+        CL_CHECK(clSetKernelArg(kt,  6, sizeof(int),      &ne00));
+        CL_CHECK(clSetKernelArg(kt,  7, sizeof(int),      &ne1));
+        CL_CHECK(clSetKernelArg(kt,  8, sizeof(int),      &ne10));
+        CL_CHECK(clSetKernelArg(kt,  9, sizeof(cl_ulong), &nb00));
+        CL_CHECK(clSetKernelArg(kt, 10, sizeof(cl_ulong), &nb01));
+        CL_CHECK(clSetKernelArg(kt, 11, sizeof(cl_ulong), &nb02));
+        CL_CHECK(clSetKernelArg(kt, 12, sizeof(cl_ulong), &nb10));
+        CL_CHECK(clSetKernelArg(kt, 13, sizeof(cl_ulong), &nb12));
+        CL_CHECK(clSetKernelArg(kt, 14, sizeof(cl_ulong), &nb0));
+        CL_CHECK(clSetKernelArg(kt, 15, sizeof(cl_ulong), &nb1));
+        CL_CHECK(clSetKernelArg(kt, 16, sizeof(cl_ulong), &nb2));
+        size_t lws[3] = { 64, 4, 1 };
+        size_t gws[3] = { (size_t)CEIL_DIV(ne1, 64) * 64, (size_t)CEIL_DIV(ne10, 64) * 4, (size_t)ne2 };
+        backend_ctx->enqueue_ndrange_kernel(kt, 3, gws, lws, dst);
+        return;
+    }
 
     const size_t ts = ggml_type_size(dst->type);
     // the pack kernel copies 4-byte elements, so it is only valid for those.

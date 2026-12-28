@@ -13,9 +13,11 @@
 		account: HfAccount;
 		/** Locks the account while something uses it, e.g. a share on its way. */
 		disabled?: boolean;
+		/** The app's own way to sign out, when more than the account is signed out. */
+		onSignOut?: () => void;
 	}
 
-	let { account, disabled = false }: Props = $props();
+	let { account, disabled = false, onSignOut = () => account.signOut() }: Props = $props();
 
 	let token = $state('');
 	let tokenError = $state<string | null>(null);
@@ -56,9 +58,7 @@
 				Signed in as <span class="font-medium">{user.name}</span>
 			</span>
 
-			<Button {disabled} onclick={() => account.signOut()} size="sm" variant="ghost">
-				Sign out
-			</Button>
+			<Button {disabled} onclick={onSignOut} size="sm" variant="ghost">Sign out</Button>
 		</div>
 
 		{#if account.isReadOnly}

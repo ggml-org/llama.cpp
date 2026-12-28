@@ -110,7 +110,8 @@ OutputVector translate_pad(const NodeContext & context) {
     // count and the NPU compiler needs an upper bound for every dimension, so it keeps the padding of the op params.
     const int dyn = context.get_op_dynamic_dim();
     const int axis = dyn >= 0 ? static_cast<int>(pads_end.size()) - 1 - dyn : -1;
-    if (axis >= 0 && pads_end[axis] != 0 && context.has_input("self_kq_mask") && !context.is_static()) {
+    if (axis >= 0 && pads_end[axis] != 0 && context.get_op_case() == 1 && context.has_input("self_kq_mask") &&
+        !context.is_static()) {
         auto mask = context.get_input("self_kq_mask");
         auto mask_len = get_dimensions(std::make_shared<ov::op::v3::ShapeOf>(mask),
                                        {static_cast<int>(mask.get_partial_shape().rank().get_length()) - 1});

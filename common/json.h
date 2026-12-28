@@ -268,7 +268,7 @@ class common_json {
     // a plain value gives itself once, same as the backing library
     class iterator {
       public:
-        using iterator_category = std::forward_iterator_tag;
+        using iterator_category = std::bidirectional_iterator_tag;
         using value_type        = common_json;
         using difference_type   = std::ptrdiff_t;
         using pointer           = common_json *;
@@ -276,12 +276,18 @@ class common_json {
 
         iterator(common_json * node, size_t idx) : node(node), idx(idx) {}
 
-        common_json & operator*() const;
-        common_json & value()     const { return **this; }
-        std::string   key()       const;
+        common_json & operator*()  const;
+        common_json * operator->() const { return &**this; }
+        common_json & value()      const { return **this; }
+        std::string   key()        const;
 
         iterator & operator++() {
             idx++;
+            return *this;
+        }
+
+        iterator & operator--() {
+            idx--;
             return *this;
         }
 
@@ -295,6 +301,11 @@ class common_json {
 
     iterator begin() const;
     iterator end()   const;
+
+    using reverse_iterator = std::reverse_iterator<iterator>;
+
+    reverse_iterator rbegin() const { return reverse_iterator(end()); }
+    reverse_iterator rend()   const { return reverse_iterator(begin()); }
 
     // allows: for (const auto & [key, val] : obj.items())
     class items_view {

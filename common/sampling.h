@@ -106,6 +106,11 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
 
+// put the logits that can be in the top k into out as candidates in token order, with p = 0
+// llama_sampler_top_k gives the same result on out as on all logits, also when logits are equal
+// returns false if k < 1, k > 128 or k >= n_vocab, or if a logit is NaN
+bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & out);
+
 // print the sampler chain into a string
 std::string common_sampler_print(const struct common_sampler * gsmpl);
 

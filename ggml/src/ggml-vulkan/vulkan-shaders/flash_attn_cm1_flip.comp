@@ -10,6 +10,11 @@
 #extension GL_EXT_bfloat16 : enable
 #endif
 
+#if defined(FA_FP8)
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_8bit_storage : require
+#endif
+
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_vote : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
@@ -29,11 +34,26 @@ layout (binding = 2) readonly buffer VU {uvec4 data_vu[];};
 layout (binding = 2) readonly buffer VF4 {FLOAT_TYPEV4 data_vf4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 
+#if defined(FA_FP8)
+// e4m3 V feeds the MMA directly, the host passes offsets and strides in u8vec4 units
+layout (binding = 2) readonly buffer V8 {u8vec4 data_v8[];};
+#define FL_V_DIRECT data_v8
+#define FL_KV_DIV 1
+#define FL_A_TYPE floate4m3_t
+#else
+#define FL_K_DIRECT data_kf4
+#define FL_V_DIRECT data_vf4
+#define FL_KV_DIV 4
+#define FL_A_TYPE FLOAT_TYPE
+#endif
+
 const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
 // Flipped coopmat1 FA: each group of FL_SPLIT subgroups owns 16 Q rows. K/V tiles are either
 // staged once per workgroup in LDS or, with FLIP_DIRECT, loaded by each subgroup from global memory.
 // Requires gqa_ratio == 1, f16/bf16 K/V, HSK/HSV multiples of 8, Br * FL_SPLIT == row_split * 16.
+// FA_FP8: e4m3 K/V, HSK/HSV multiples of 16. Q is quantized per row, P is prescaled.
+// K is staged per workgroup (a direct e4m3 K load touches 16 rows), V is loaded with FLIP_DIRECT.
 
 // FL_SPLIT subgroups share 16 Q rows, each holds 1/FL_SPLIT of HSK and HSV and does the softmax of 16/FL_SPLIT rows
 const uint32_t FL_SPLIT = (WorkGroupSize / SubGroupSize) / (Br / 16);
@@ -55,8 +75,14 @@ const uint32_t fl_kstride = D_pad / 4 + 2;
 const uint32_t fl_vtstride = Bc / 4 + 2;
 const uint32_t fl_vtsize = FL_VT ? HSV_pad * fl_vtstride : 0;
 const uint32_t fl_kvbuf = fl_vtsize > Bc * fl_kstride ? fl_vtsize : Bc * fl_kstride;
+#if defined(FA_FP8)
+const uint32_t fl_k8stride = HSK_pad / 8 + 2;
+const uint32_t FL_K8LD = CEIL_DIV(Bc * HSK_pad / 16, WorkGroupSize);
+shared uvec2 kvshf[Bc * fl_k8stride];
+#else
 // 16 B keeps the following shared arrays 16-B aligned for coopmat load/store
 shared uvec2 kvshf[FLIP_DIRECT ? 2 : 2 * fl_kvbuf];
+#endif
 
 #if defined(ACC_TYPE_MAX)
 const uint32_t fl_sstride = Bc / 4 + 2;
@@ -68,10 +94,13 @@ shared ACC_TYPEV4 sshf[row_split * 16 * fl_sstride];
 // P and Q (the coopmat A operands) are staged through the S slab, which is idle
 // between the S read and the PV matmul. f16 K/V aliases into sshf (f32acc packs two
 // f16 rows per element, FL_PACK==2; f16acc stores natively, FL_PACK==1); bf16 keeps pshf.
+// e4m3 packs four vec4 groups per element, FL_PACK==4.
 #if !defined(BFLOAT16)
 #define FL_P_IN_SSHF 1
 #endif
-#if !defined(BFLOAT16) && !defined(ACC_TYPE_MAX)
+#if defined(FA_FP8)
+#define FL_PACK 4
+#elif !defined(BFLOAT16) && !defined(ACC_TYPE_MAX)
 #define FL_PACK 2
 #else
 #define FL_PACK 1
@@ -89,6 +118,14 @@ shared FLOAT_TYPEV4 fl_psh[FL_SPLIT > 1 ? Br * fl_pstride : 1];
 shared float fl_rowsh[FL_SPLIT > 1 ? Br : 1];
 
 // Store one vec4 (column group cfv) of the A slab.
+#if FL_PACK == 4
+void fl_store_a(const uint32_t e_base, const uint32_t cfv, const vec4 val) {
+    fe4m3vec4 q;
+    saturatedConvertEXT(q, val);
+    const u8vec4 u = floate4m3BitsToUintEXT(q);
+    sshf[e_base + cfv / 4][cfv % 4] = uintBitsToFloat(uint(u.x) | (uint(u.y) << 8) | (uint(u.z) << 16) | (uint(u.w) << 24));
+}
+#else
 void fl_store_a(const uint32_t e_base, const uint32_t cfv, const FLOAT_TYPEV4 val) {
 #if FL_PACK == 2
     const uint32_t e = e_base + cfv / 2;
@@ -101,8 +138,9 @@ void fl_store_a(const uint32_t e_base, const uint32_t cfv, const FLOAT_TYPEV4 va
     pshf[e_base + cfv] = val;
 #endif
 }
+#endif
 
-void fl_load_a(out coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a, const uint32_t e) {
+void fl_load_a(out coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a, const uint32_t e) {
 #if defined(FL_P_IN_SSHF)
     coopMatLoad(a, sshf, e, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
 #else
@@ -110,7 +148,10 @@ void fl_load_a(out coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> 
 #endif
 }
 
-#if defined(ACC_TYPE_MAX)
+#if defined(FA_FP8)
+// A stale M would saturate P, so M follows every tile.
+const float FL_TAU = 0.0;
+#elif defined(ACC_TYPE_MAX)
 const float FL_TAU = 0.0;
 #else
 const float FL_TAU = 8.0;
@@ -173,6 +214,31 @@ void fl_load_v(const uint32_t j, const uint32_t v_offset) {
         }
     }
 }
+
+#if defined(FA_FP8)
+void fl_load_k8(const uint32_t j, const uint32_t k_offset) {
+    [[unroll]] for (uint32_t l = 0; l < FL_K8LD; ++l) {
+        const uint32_t idx = l * WorkGroupSize + gl_LocalInvocationIndex;
+        if (idx < Bc * HSK_pad / 16) {
+            const uint32_t c = idx / (HSK_pad / 16);
+            const uint32_t d = idx % (HSK_pad / 16);
+            uint32_t row;
+            fl_kr[l] = fa_kv_index(j * Bc + c, row) ? data_ku[(k_offset + row * k_stride) / 4 + d] : uvec4(0);
+        }
+    }
+}
+
+void fl_store_k8() {
+    [[unroll]] for (uint32_t l = 0; l < FL_K8LD; ++l) {
+        const uint32_t idx = l * WorkGroupSize + gl_LocalInvocationIndex;
+        if (idx < Bc * HSK_pad / 16) {
+            const uint32_t a = (idx / (HSK_pad / 16)) * fl_k8stride + 2 * (idx % (HSK_pad / 16));
+            kvshf[a] = fl_kr[l].xy;
+            kvshf[a + 1] = fl_kr[l].zw;
+        }
+    }
+}
+#endif
 
 void fl_store_k() {
     [[unroll]] for (uint32_t l = 0; l < FL_KLD; ++l) {
@@ -335,7 +401,40 @@ void main() {
     const uint32_t q_offset = (iq2 * p.nb02 + iq3 * p.nb03) / 4;
 
     // Q (scaled) -> coopmat A registers, staged through this subgroup's A slab
-    coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Qa[KT];
+    coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Qa[KT];
+#if defined(FA_FP8)
+    // each row is scaled to the e4m3 range, qs restores the scores
+    const uint32_t q_row = q_offset / 4 + myrow * p.nb01 / 4 + lc * (FL_OCPL / 4);
+    float q_amax = 0.0;
+    [[unroll]] for (uint32_t d = 0; d < HSK / 16; ++d) {
+        [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
+            const vec4 qv = myrow < N ? abs(data_qv4[q_row + d * 4 + v] * p.scale) : vec4(0);
+            q_amax = max(q_amax, max(max(qv.x, qv.y), max(qv.z, qv.w)));
+        }
+    }
+    q_amax = fl_row_max(q_amax);
+    const float q_enc = q_amax > 0.0 ? E4M3_MAX / q_amax : 0.0;
+    const float qs = q_amax > 0.0 ? q_amax * (1.0 / E4M3_MAX) : 1.0;
+    const uint32_t qdt = Bc / 4;
+    [[unroll]] for (uint32_t dbase = 0; dbase < HSK_pad / 16; dbase += qdt) {
+        [[unroll]] for (uint32_t dd = 0; dd < qdt; ++dd) {
+            const uint32_t d = dbase + dd;
+            [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
+                const vec4 qv = (myrow < N && d < HSK / 16) ? data_qv4[q_row + d * 4 + v] * (p.scale * q_enc) : vec4(0);
+                if (d < HSK_pad / 16) {
+                    fl_store_a(a_base + lr * fl_astride, dd * 4 + lc * (FL_OCPL / 4) + v, qv);
+                }
+            }
+        }
+        fl_sg_barrier();
+        [[unroll]] for (uint32_t dd = 0; dd < qdt; ++dd) {
+            if (dbase + dd < HSK_pad / 16) {
+                fl_load_a(Qa[dbase + dd], a_base + dd);
+            }
+        }
+        fl_sg_barrier();
+    }
+#else
     const uint32_t qdt = fl_astride * FL_PACK / 4;
     [[unroll]] for (uint32_t dbase = 0; dbase < KT; dbase += qdt) {
         [[unroll]] for (uint32_t idx0 = 0; idx0 < 16 * qdt * 4; idx0 += SubGroupSize) {
@@ -359,6 +458,7 @@ void main() {
         }
         fl_sg_barrier();
     }
+#endif
 
     coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> Oacc[VT];
     [[unroll]] for (uint32_t t = 0; t < VT; ++t) {
@@ -385,8 +485,16 @@ void main() {
         fl_mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
 
+#if defined(FA_FP8)
+    // every subgroup takes part in the K staging barriers
+    uint32_t j = fl_next_tile(start_j);
+    if (j < end_j) {
+        fl_load_k8(j, k_offset);
+    }
+#else
     // with FL_SPLIT > 1 the loop has workgroup barriers, so all subgroups run it
     uint32_t j = (FLIP_DIRECT && FL_SPLIT == 1 && row0 >= N) ? end_j : fl_next_tile(start_j);
+#endif
     if (!FLIP_DIRECT && !FL_NOPF && j < end_j) {
         fl_load_tile(j, k_offset, v_offset);
     }
@@ -398,6 +506,14 @@ void main() {
         const uint32_t col0 = j * Bc + lc * FL_CPL;
         const uint32_t valid_cols = KV_bounds_check ? min(FL_CPL, KV - min(KV, col0)) : FL_CPL;
 
+#if defined(FA_FP8)
+        barrier();
+        fl_store_k8();
+        barrier();
+        if (jn < end_j) {
+            fl_load_k8(jn, k_offset);
+        }
+#endif
         if (!FLIP_DIRECT) {
             if (FL_NOPF) {
                 fl_load_tile(j, k_offset, v_offset);
@@ -439,12 +555,16 @@ void main() {
                 continue;
             }
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
-                coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Kb;
+                coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Kb;
+#if defined(FA_FP8)
+                coopMatLoad(Kb, kvshf, c * 16 * fl_k8stride + d * 2, fl_k8stride, gl_CooperativeMatrixLayoutColumnMajor);
+#else
                 if (FLIP_DIRECT) {
-                    coopMatLoad(Kb, data_kf4, (k_offset + (j * Bc + c * 16) * k_stride) / 4 + d * 4, k_stride / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(Kb, FL_K_DIRECT, (k_offset + (j * Bc + c * 16) * k_stride) / FL_KV_DIV + d * 4, k_stride / FL_KV_DIV, gl_CooperativeMatrixLayoutColumnMajor);
                 } else {
                     coopMatLoad(Kb, kvshf, c * 16 * fl_kstride + d * 4, fl_kstride, gl_CooperativeMatrixLayoutColumnMajor);
                 }
+#endif
                 Sacc[c] = coopMatMulAdd(Qa[dl], Kb, Sacc[c]);
             }
         }
@@ -476,6 +596,12 @@ void main() {
                 }
             }
         }
+
+#if defined(FA_FP8)
+        [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
+            s[k] *= qs;
+        }
+#endif
 
         if (LOGIT_SOFTCAP) {
             [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
@@ -549,11 +675,27 @@ void main() {
                 const bool o_empty = subgroupAll(M == NEG_FLT_MAX_OVER_2);
                 M = Mn;
                 L *= alpha;
+#if defined(FA_FP8)
+                // one alpha tile rescales every O tile in registers
+                if (!o_empty) {
+                    fl_sg_barrier();
+                    [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
+                        sshf[ss_base + lr * fl_sstride + lc * (FL_OCPL / 4) + v] = vec4(alpha);
+                    }
+                    fl_sg_barrier();
+                    coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> A;
+                    coopMatLoad(A, sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint32_t t = 0; t < VT; ++t) {
+                        Oacc[t] = Oacc[t] * A;
+                    }
+                }
+#else
                 if (!o_empty) {
                     [[unroll]] for (uint32_t t = 0; t < VT; ++t) {
                         fl_rescale(Oacc[t], ss_base, lr, lc, alpha);
                     }
                 }
+#endif
             }
 
             fl_sg_barrier();
@@ -565,12 +707,16 @@ void main() {
                     }
                 }
                 L += pv.x + pv.y + pv.z + pv.w;
+#if defined(FA_FP8)
+                fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, pv * FA_FP8_P_SCALE);
+#else
                 fl_store_a(a_base + lr * fl_astride, lc * (FL_CPL / 4) + v, FLOAT_TYPEV4(pv));
+#endif
             }
             fl_sg_barrier();
         }
 
-        coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Pa[Bc / 16];
+        coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Pa[Bc / 16];
         [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
             if (FL_SPLIT > 1) {
                 coopMatLoad(Pa[c], fl_psh, pp_base + c * 4, fl_pstride, gl_CooperativeMatrixLayoutRowMajor);
@@ -585,9 +731,9 @@ void main() {
                 continue;
             }
             [[unroll]] for (uint32_t c = 0; c < Bc / 16; ++c) {
-                coopmat<FLOAT_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Vb;
+                coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Vb;
                 if (FLIP_DIRECT) {
-                    coopMatLoad(Vb, data_vf4, (v_offset + (j * Bc + c * 16) * v_stride) / 4 + t * 4, v_stride / 4, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(Vb, FL_V_DIRECT, (v_offset + (j * Bc + c * 16) * v_stride) / FL_KV_DIV + t * 4, v_stride / FL_KV_DIV, gl_CooperativeMatrixLayoutRowMajor);
                 } else if (FL_VT) {
                     coopMatLoad(Vb, kvshf, fl_kvbuf + t * 16 * fl_vtstride + c * 4, fl_vtstride, gl_CooperativeMatrixLayoutColumnMajor);
                 } else {
@@ -635,6 +781,9 @@ void main() {
         }
         o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + iq2 * HSV + orow * p.ne1 * HSV) / 4;
     }
+#if defined(FA_FP8)
+    oscale *= FA_FP8_P_RSCALE;
+#endif
 
     [[unroll]] for (uint32_t tl = 0; tl < VT; ++tl) {
         const uint32_t t = dh * VT + tl;
