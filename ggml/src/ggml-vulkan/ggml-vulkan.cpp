@@ -20571,14 +20571,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_SIGMOID_BACK: {
             const ggml_tensor * src0 = op->src[0];
             const ggml_tensor * src1 = op->src[1];
-            // RPC support queries can contain missing source tensors.
-            // The base pipeline also needs the aligned descriptor range to fit.
-            return src0 && src1 && op->type == GGML_TYPE_F32 &&
+            return op->type == GGML_TYPE_F32 &&
                    src0->type == op->type && src1->type == op->type &&
                    ggml_are_same_shape(src0, op) && ggml_are_same_shape(src1, op) &&
-                   ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(op) &&
-                   ggml_nbytes(op) + device->properties.limits.minStorageBufferOffsetAlignment - 1 <=
-                       device->properties.limits.maxStorageBufferRange;
+                   ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(op);
         }
         case GGML_OP_SILU_BACK:
         case GGML_OP_RMS_NORM_BACK:
