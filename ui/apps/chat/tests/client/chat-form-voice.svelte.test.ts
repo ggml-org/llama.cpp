@@ -5,6 +5,7 @@
 import { modelServerProps, seedStores } from '../stories/chat/form/fixtures';
 import { deferred, FakeVoiceRecorder } from '../stories/voice/fake-voice-recorder.svelte';
 import ChatFormVoiceTestWrapper from './components/ChatFormVoiceTestWrapper.svelte';
+import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { VoiceTranscriptStatus } from '@ggml-org/llama-ui/voice';
 import { VoiceRecorderStatus } from '@ggml-org/llama-voice';
@@ -423,6 +424,25 @@ describe('recording', () => {
 });
 
 describe('dictation', () => {
+	it('replaces a backwards selection through refinement and undoes it once', async () => {
+		seed(true, VoiceInputMode.DICTATION);
+		const { editor, recorder, screen, state, type } = await renderForm();
+		const transcript = deferred<string>();
+
+		recorder.transcript = transcript.promise;
+		type(0, 'Hello Anna!');
+		editor.dispatch({ selection: { anchor: 10, head: 6 } });
+		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
+		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
+		recorder.say('jo');
+		await expect.poll(() => state.value).toBe('Hello jo!');
+		await screen.getByRole('button', { name: 'Stop recording' }).last().click();
+		transcript.resolve('Joe');
+		await expect.poll(() => state.value).toBe('Hello Joe!');
+		undo(editor);
+		await expect.poll(() => state.value).toBe('Hello Anna!');
+	});
+
 	it('writes the live text into the message, keeping what is typed around it', async () => {
 		seed(true, VoiceInputMode.DICTATION);
 
