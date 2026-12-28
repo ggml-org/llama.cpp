@@ -355,6 +355,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("cca_conv_grp") == std::string::npos;
     }
 
+    // plamo2: the input of ssm_out is far above the range of F16, which the matmul uses for F16 and quantized weights
+    if (arch == LLM_ARCH_PLAMO2) {
+        quantize &= name.find("ssm_out.weight") == std::string::npos;
+    }
+
     // do not quantize positional embeddings and token types (BERT)
     quantize &= name != LLM_TN(arch)(LLM_TENSOR_POS_EMBD,    "weight");
     quantize &= name != LLM_TN(arch)(LLM_TENSOR_TOKEN_TYPES, "weight");
