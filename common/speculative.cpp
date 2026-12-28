@@ -216,6 +216,9 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // >0 when the impl only depends on the last `swa_bound` prompt positions (0 = unbounded).
+    virtual int32_t get_swa_bound() const { return 0; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1089,10 +1092,17 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const bool is_all_swa_dflash =
+                (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                 this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) &&
+                llama_model_n_layer(model_dft) > 0 &&
+                llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
+            const bool is_swa_bounded = n_swa_dft > 1 &&
+                (is_all_swa_dflash || llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0);
             if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                GGML_ASSERT(llama_model_n_layer(model_dft) > 0 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+                LOG_DBG("%s: DFlash SWA-bounded prefill skip enabled (swa_bound=%d)\n", __func__, swa_bound);
             }
         }
 
@@ -1192,6 +1202,8 @@ public:
         backend_chains.clear();
     }
 
+    int32_t get_swa_bound() const override { return swa_bound; }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1267,12 +1279,11 @@ public:
                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
                     --start_offset;
                 }
-                if (start_offset > 0) {
-                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
-                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                    if (p_last >= 0 && p_first != p_last + 1) {
-                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-                    }
+                // Clear stale draft KV whenever a gap precedes the kept window (including when start_offset == 0 after a skipped batch).
+                const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                if (p_last >= 0 && p_first != p_last + 1) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                 }
             }
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
@@ -3628,6 +3639,23 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+int32_t common_speculative_swa_bound(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return 0;
+    }
+
+    int32_t max_bound = 0;
+    for (const auto & impl : spec->impls) {
+        const int32_t b = impl->get_swa_bound();
+        if (b <= 0) {
+            return 0;
+        }
+        max_bound = std::max(max_bound, b);
+    }
+
+    return max_bound;
 }
 
 void common_speculative_draft(common_speculative * spec) {

@@ -89,6 +89,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// returns the sliding-window bound in tokens if every speculative impl only depends
+// on the last `bound` prompt positions (0 otherwise, meaning all prompt batches must run)
+int32_t common_speculative_swa_bound(const common_speculative * spec);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
