@@ -102,8 +102,10 @@ const uint global_max_loops = (o_row + sg_count - 1) / sg_count;
 
 const uint psh_size = (p_loops * p_loop_col < omat_row * TN * p_per_loop) ? (omat_row * TN * p_per_loop) : (p_loops * p_loop_col);
 const uint psh_base = SLM_POOL_SIZE_GLOBAL_MAX * 2 + SLM_POOL_SIZE_SOFTMAX_SUM * 2 + SLM_POOL_SIZE_MAX * 2 * 2;
-#if defined(KV_QUANT)
+#if defined(KV_QUANT) && !defined(KV_ROWS)
 // Dequantized V tile, 64-half aligned for coopMatLoad.
+// The KV_ROWS path stages V in F16V4Poolsh instead, so it never touches this
+// region; allocating it would only waste shared memory against the 48 KB limit.
 const uint vsh_base = (psh_base + psh_size * 2 + 63) / 64 * 64;
 const uint vsh_size = (WorkGroupSize / SubGroupSize) * Bc * TK;
 const uint f16sh_size = vsh_base + vsh_size;

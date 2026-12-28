@@ -1831,7 +1831,9 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
         shmem_ph2_sz = shmem_lf_sz + shmem_global_max_sz;
         // Shmem of p/group max is reused with output accumulation, calculate the max size
         shmem_ph2_sz += std::max(shmem_reuse_sz, shmem_o_sz);
-        if (ggml_is_quantized(pipeline_state.v_type)) {
+        // The KV_ROWS variants stage V in the f16vec4 pool instead of the vsh
+        // region, so counting vsh here would overestimate the shmem requirement.
+        if (ggml_is_quantized(pipeline_state.v_type) && !pipeline_state.kv_rows) {
             shmem_ph2_sz += sg_per_gw * out_col_per_wg_ph2 * tk * sizeof(ggml_fp16_t) + 63 * sizeof(ggml_fp16_t);
         }
         shmem_sz = std::max(shmem_ph1_sz, shmem_ph2_sz);
