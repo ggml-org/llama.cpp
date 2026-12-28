@@ -116,6 +116,10 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_ORIN
 };
 
+// RDNA3.5: warps per block for matrices with few rows and a long K
+static constexpr int     MMVQ_RDNA3_5_WIDE_NWARPS   = 4;
+static constexpr int64_t MMVQ_RDNA3_5_WIDE_MAX_ROWS = 1024;
+
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
 #if defined(RDNA4)
     return MMVQ_PARAMETERS_RDNA4;
@@ -669,6 +673,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     }
     if (table_id == MMVQ_PARAMETERS_ORIN) {
         return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
+    }
+    // the host sets halve_iters for RDNA3.5 only, see mmvq_rdna3_5_use_wide_block
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst == 1 && !small_k && halve_iters) {
+        return MMVQ_RDNA3_5_WIDE_NWARPS;
     }
     return 1;
 }
@@ -1437,6 +1445,36 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
     return {small_k, !small_k && should_halve_iters()};
 }
 
+// A generic code object (e.g. gfx11-generic) is built with another parameter table.
+// Use the wider block only if the compiled kernel allows it.
+template <ggml_type type>
+static bool mmvq_rdna3_5_wide_fits_kernel(const int device, const int warp_size) {
+#if defined(GGML_USE_HIP)
+    static int max_threads[GGML_CUDA_MAX_DEVICES] = { 0 };
+    if (max_threads[device] == 0) {
+        cudaFuncAttributes attr = {};
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(&mul_mat_vec_q<type, 1, false, false, true>)));
+        max_threads[device] = attr.maxThreadsPerBlock;
+    }
+    return max_threads[device] == MMVQ_RDNA3_5_WIDE_NWARPS * warp_size;
+#else
+    GGML_UNUSED_VARS(device, warp_size);
+    return true;
+#endif // defined(GGML_USE_HIP)
+}
+
+// Matrices with few rows launch too few warps to keep the memory busy, so split a long K over more warps.
+template <ggml_type type>
+static bool mmvq_rdna3_5_use_wide_block(const int device, const int cc, const mmvq_parameter_table_id table_id, const int warp_size,
+        const int ncols_x, const int64_t nrows_total, const bool has_ids) {
+    if (table_id != MMVQ_PARAMETERS_RDNA3_5 || !GGML_CUDA_CC_IS_RDNA3_5(cc) || has_ids || nrows_total >= MMVQ_RDNA3_5_WIDE_MAX_ROWS) {
+        return false;
+    }
+    const int blocks_per_row_x      = ncols_x / ggml_cuda_type_traits<type>::qk;
+    const int blocks_per_iter_1warp = get_vdr_mmvq(type) * warp_size / ggml_cuda_type_traits<type>::qi;
+    return blocks_per_row_x >= MMVQ_RDNA3_5_WIDE_NWARPS * blocks_per_iter_1warp * 2 && mmvq_rdna3_5_wide_fits_kernel<type>(device, warp_size);
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -1479,7 +1517,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
         calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
     const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
     const bool small_k     = flags.first;
-    const bool halve_iters = can_halve_iters && flags.second;
+    bool       halve_iters = can_halve_iters && flags.second;
+    if constexpr (can_halve_iters) {
+        halve_iters = halve_iters || (ncols_dst == 1 && mmvq_rdna3_5_use_wide_block<type>(
+            device, cc, table_id, warp_size, ncols_x, (int64_t) nrows_x * nchannels_dst * nsamples_dst, has_ids));
+    }
 
     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     const int rpb    = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
