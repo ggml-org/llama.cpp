@@ -19,15 +19,14 @@ layout (binding = 0) readonly buffer S {S_TYPE data_s[];};
 #endif
 
 #if defined(A_TYPE_PACKED16)
-#define Q_TYPE A_TYPE_PACKED16
-#else
-#define Q_TYPE A_TYPE
+#undef A_TYPE
+#define A_TYPE A_TYPE_PACKED16
 #endif
 
 #if defined(SET_ROWS)
 #include "generic_binary_head.glsl"
 layout (binding = 1) readonly buffer C {B_TYPE data_i[];};
-layout (binding = 2) writeonly buffer Q {Q_TYPE data_q[];};
+layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
 
 #if B_SIZE == 64
 #define DATA_I_SWIZZLE .x
@@ -37,7 +36,7 @@ layout (binding = 2) writeonly buffer Q {Q_TYPE data_q[];};
 
 #else
 #include "generic_unary_head.glsl"
-layout (binding = 1) writeonly buffer Q {Q_TYPE data_q[];};
+layout (binding = 1) writeonly buffer Q {A_TYPE data_q[];};
 #endif
 
 #if defined(DATA_A_Q4_0)
@@ -233,7 +232,7 @@ void quantize(uint dst_idx, uint src_idx)
         const uint q0 = uint(int(round(x0))) & 0xFFu;
         const uint q1 = uint(int(round(x1))) & 0xFFu;
 
-        data_q[dst_idx].qs[j] = int16_t(q0 | (q1 << 8));
+        data_q[dst_idx].qs[j] = int16_t(int(q0 | (q1 << 8)));
     }
 }
 #endif
