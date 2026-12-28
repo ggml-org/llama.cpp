@@ -916,12 +916,15 @@ private:
                         throw invalid_pattern("unterminated character class");
                     }
                     i++;
+                    if (cls.empty()) {
+                        throw invalid_pattern("empty character class");
+                    }
                     cls.normalize();
                     if (is_negated) {
                         cls = cls.complement();
-                    }
-                    if (cls.empty()) {
-                        throw invalid_pattern("empty character class");
+                        if (cls.empty()) {
+                            throw unsupported_pattern("empty negated character class");
+                        }
                     }
                     if (cls.ranges.front().first >= 0xD800 && cls.ranges.back().second <= 0xDFFF) {
                         throw unsupported_pattern("surrogate code point in pattern");
