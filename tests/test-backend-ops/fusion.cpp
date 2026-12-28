@@ -2351,6 +2351,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     const int64_t head_count;
     const int64_t head_size;
+    const int64_t key_size;
     const int64_t n_seq_tokens;
     const int64_t n_seqs;
     const bool    kda;
@@ -2367,6 +2368,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         if (n_slots > 0) {
             s += "," + VAR_TO_STR(n_slots);
         }
+        if (key_size != head_size) {
+            s += "," + VAR_TO_STR(key_size);
+        }
         return s;
     }
 
@@ -2379,24 +2383,25 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0)
-        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots) {}
+            bool kda = false, int64_t n_slots = 0, int64_t key_size = 0)
+        : type(type), head_count(head_count), head_size(head_size), key_size(key_size ? key_size : head_size),
+          n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), kda(kda), n_slots(n_slots) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S_k = key_size;
         const int64_t S_v = head_size;
         const int64_t H_v = head_count;
         const int64_t H_k = head_count;
-        const int64_t D   = S_v * S_v * H_v;
+        const int64_t D   = S_k * S_v * H_v;
 
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, key_size, H_k, n_seq_tokens, n_seqs);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, key_size, H_k, n_seq_tokens, n_seqs);
         ggml_tensor * v = ggml_new_tensor_4d(ctx, type, head_size, H_v, n_seq_tokens, n_seqs);
         ggml_set_name(q, "q");
         ggml_set_name(k, "k");
         ggml_set_name(v, "v");
 
-        const int64_t g_ne0 = kda ? head_size : 1;
+        const int64_t g_ne0 = kda ? key_size : 1;
         ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, H_v, n_seq_tokens, n_seqs);
         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, H_v, n_seq_tokens, n_seqs);
         ggml_set_name(g,     "g");
@@ -2410,9 +2415,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
             ggml_set_name(s_copy,      "s_copy");
             ggml_tensor * states_all  = ggml_get_rows(ctx, state_cache, s_copy);
             ggml_tensor * states_view = ggml_view_2d(ctx, states_all, D, n_seqs, states_all->nb[1], 0);
-            state = ggml_reshape_4d(ctx, states_view, head_size, head_size, H_v, n_seqs);
+            state = ggml_reshape_4d(ctx, states_view, key_size, head_size, H_v, n_seqs);
         } else {
-            state = ggml_new_tensor_4d(ctx, type, head_size, head_size, H_v, n_seqs);
+            state = ggml_new_tensor_4d(ctx, type, key_size, head_size, H_v, n_seqs);
         }
         ggml_set_name(state, "state");
 
@@ -2468,11 +2473,12 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
+        const uint64_t S_k = key_size;
         const uint64_t S_v = head_size;
         const uint64_t H_v = head_count;
         const uint64_t T   = n_seq_tokens;
         const uint64_t B   = n_seqs;
-        return (4ull*S_v + 2ull*S_v*S_v) * H_v * T * B;
+        return (4ull*S_v + 2ull*S_k*S_v) * H_v * T * B;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -5216,6 +5222,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32, 4, 2, false, 4, 64));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

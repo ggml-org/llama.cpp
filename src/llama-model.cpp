@@ -41,6 +41,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
     switch (arch) {
         case LLM_ARCH_CLIP:
             return new llama_model_clip(params);
+        case LLM_ARCH_DORY2:
+            return new llama_model_dory2(params);
         case LLM_ARCH_LLAMA:
             return new llama_model_llama(params);
         case LLM_ARCH_LLAMA4:
@@ -2016,10 +2018,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // call the per-model loading function
         load_arch_tensors(ml);
 
-        for (int i = 0; i < n_layer_all; ++i) {
-            auto & layer = layers[i];
+        std::vector<int> first(n_layer_all, -1);
+        for (int il = 0; il < int(hparams.n_layer_all - layer_reuse.size()); ++il) {
+            auto & layer = layers[il];
+            const int i = layer_to_physical(il);
+            if (first[i] >= 0) {
+                layer = layers[first[i]];
+                continue;
+            }
+            first[i] = il;
 
-            if (hparams.has_kv(i)) {
+            if (hparams.has_kv(il)) {
                 layer.k_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_K, "k_scale", i), {1}, TENSOR_NOT_REQUIRED);
                 layer.v_cache_s = create_tensor(tn(LLM_TENSOR_ATTN_V, "v_scale", i), {1}, TENSOR_NOT_REQUIRED);
 
@@ -2953,7 +2962,7 @@ void llama_model::print_info() const {
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
-    return pimpl->dev_layer.at(il).dev;
+    return pimpl->dev_layer.at(layer_to_physical(il)).dev;
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
@@ -3002,7 +3011,7 @@ static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, con
 
 ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
     return ::select_buft(
-            *pimpl->dev_layer.at(il).buft_list,
+            *pimpl->dev_layer.at(layer_to_physical(il)).buft_list,
             [&](ggml_context * ctx) {
                 ggml_tensor * cur = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
                 ggml_tensor * layer_dir = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
@@ -3361,11 +3370,11 @@ int32_t llama_model_n_embd_nextn(const llama_model * model) {
 }
 
 int32_t llama_model_n_layer(const llama_model * model) {
-    return model->hparams.n_layer();
+    return model->n_layer_physical() - model->hparams.n_layer_nextn;
 }
 
 uint32_t llama_model_n_layer_offload(const llama_model * model) {
-    return model->hparams.n_layer_all - model->layer_reuse.size();
+    return model->n_layer_physical() - model->layer_reuse.size();
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
@@ -3445,6 +3454,7 @@ std::vector<float> llama_model_decision_calibration(const struct llama_model * m
 llama_rope_type llama_model_rope_type(const llama_model * model) {
     switch (model->arch) {
         // these models do not use RoPE
+        case LLM_ARCH_DORY2:
         case LLM_ARCH_CLIP:
         case LLM_ARCH_GPT2:
         case LLM_ARCH_GPTJ:

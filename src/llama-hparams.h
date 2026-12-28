@@ -216,6 +216,7 @@ struct llama_hparams {
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
     uint32_t ssm_householder_count = 0;
+    uint32_t ssm_state_width = 0; // total value width for rectangular recurrent states
     float    ssm_decay_min = 0.0f;
     float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
 
