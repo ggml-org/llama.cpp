@@ -2552,6 +2552,15 @@ static void test_array_methods(testing & t) {
         "b c "
     );
 
+    test_template(t, "array|selectattr with dotted attribute",
+        "{% for tool in tools|selectattr('function.name', 'equalto', 'b') %}{{ tool.id }} {% endfor %}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "a"}}}}),
+            json({{"id", 2}, {"function", {{"name", "b"}}}}),
+        })}},
+        "2 "
+    );
+
     test_template(t, "array|selectattr numeric-like with operator",
         "{% for item in items|selectattr('0', 'gt', 1) %}{{ item.1 }} {% endfor %}",
         {{"items", json::array({
@@ -2726,6 +2735,62 @@ static void test_array_methods(testing & t) {
             json({{"name", "c"}, {"age", 3}}),
         })}},
         "1 2 3 "
+    );
+
+    test_template(t, "array|map with dotted attribute",
+        "{{ tools|map(attribute='function.name')|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"function", {{"name", "b"}}}}),
+        })}},
+        "a,b"
+    );
+
+    test_template(t, "array|map with dotted attribute default",
+        "{{ tools|map(attribute='function.name', default='x')|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"function", {{"id", 1}}}}),
+            json({{"id", 1}}),
+        })}},
+        "a,x,x"
+    );
+
+    test_template(t, "array|map with dotted attribute, path continues in the default",
+        "{{ tools|map(attribute='function.name', default={'name': 'x'})|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"id", 1}}),
+        })}},
+        "a,x"
+    );
+
+    test_template(t, "array|map with dotted attribute and index",
+        "{{ arr|map(attribute='1.name')|join(',') }}",
+        {{"arr", json::array({
+            json::array({1, {{"name", "a"}}}),
+            json::array({2, {{"name", "b"}}}),
+        })}},
+        "a,b"
+    );
+
+    test_template(t, "array|sort with dotted attribute",
+        "{{ tools|sort(attribute='function.name')|map(attribute='id')|join(',') }}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "b"}}}}),
+            json({{"id", 2}, {"function", {{"name", "a"}}}}),
+        })}},
+        "2,1"
+    );
+
+    test_template(t, "array|unique with dotted attribute",
+        "{{ tools|unique(attribute='function.name')|map(attribute='id')|join(',') }}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "a"}}}}),
+            json({{"id", 2}, {"function", {{"name", "b"}}}}),
+            json({{"id", 3}, {"function", {{"name", "a"}}}}),
+        })}},
+        "1,2"
     );
 
     test_template(t, "array|map with attribute default",
