@@ -73,3 +73,6 @@ export const NEW_TO_DEPRECATED_MAP: Record<string, string> = {
 	[FAVORITE_MODELS_LOCALSTORAGE_KEY]: DEPRECATED_FAVORITE_MODELS_LOCALSTORAGE_KEY,
 	[USER_OVERRIDES_LOCALSTORAGE_KEY]: DEPRECATED_USER_OVERRIDES_LOCALSTORAGE_KEY
 };
+
+/** How long after a setting changes llama-server's ui.json is written, so a slider's drag is one write */
+export const SETTINGS_FILE_DEBOUNCE_MS = 500;

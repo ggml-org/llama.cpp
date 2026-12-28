@@ -292,6 +292,8 @@ class ModelBase:
                 assert model_part is not None
 
                 for name in model_part.keys():
+                    if name in tensor_names_from_parts:
+                        raise ValueError(f"Duplicate tensor '{name!r}' found in '{part_name!r}'")
                     tensor_names_from_parts.add(name)
                     if is_safetensors:
                         data: gguf.utility.LocalTensor = model_part[name]
@@ -2331,6 +2333,9 @@ class TextModel(ModelBase):
             res = "gemma4"
         if chkhsh == "0a766d034107bc736a3f2dc4968fd62e54a3570f1454443e0c5a4cc6bd7941ed":
             # ref: https://huggingface.co/XHToken/Spark-X2.5-1.7B
+            res = "spark2_5"
+        if chkhsh == "3fff3583541d5cb4a8f02bd0f569c2dc526e363a8a6c1e1bf08e0254a5cf0ab7":
+            # ref: https://huggingface.co/compactintelligence-ai/Terminus-1
             res = "spark2_5"
         if chkhsh == "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a":
             # ref: https://huggingface.co/IFM/K2-Horizon-0.9B

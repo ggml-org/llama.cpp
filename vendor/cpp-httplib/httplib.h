@@ -8,8 +8,8 @@
 #ifndef CPPHTTPLIB_HTTPLIB_H
 #define CPPHTTPLIB_HTTPLIB_H
 
-#define CPPHTTPLIB_VERSION "0.71.0"
-#define CPPHTTPLIB_VERSION_NUM "0x004700"
+#define CPPHTTPLIB_VERSION "0.72.0"
+#define CPPHTTPLIB_VERSION_NUM "0x004800"
 
 #ifdef _WIN32
 #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
@@ -2177,6 +2177,7 @@ void default_socket_options(socket_t sock);
 
 bool set_socket_opt(socket_t sock, int level, int optname, int optval);
 
+// Empty for a status code it doesn't know
 const char *status_message(int status);
 
 std::string to_string(Error error);

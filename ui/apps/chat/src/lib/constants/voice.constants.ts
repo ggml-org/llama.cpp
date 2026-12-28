@@ -121,13 +121,12 @@ export const VOICE_LANGUAGE_CODES = [
 	'zh'
 ] as const;
 
-/** What the menu beside the chat form's microphone says. */
+/** What the microphone context menu says. */
 export const VOICE_MENU_TEXT = {
 	ALWAYS_DICTATE: 'Always dictate',
 	AUTO_LANGUAGE: 'Auto',
 	LANGUAGE: 'Language',
-	MICROPHONE: 'Microphone',
-	TRIGGER: 'Voice options'
+	MICROPHONE: 'Microphone'
 } as const;
 
 /** What a voice message attachment is called, in place of its file name. */

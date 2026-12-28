@@ -64,27 +64,27 @@ layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
-shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+shared vec3 temp[SUBGROUP_SIZE];
 
 // This does a reduction across groups of LANES_PER_COLUMN
-FLOAT_TYPE reduce_add_shmem(FLOAT_TYPE partial) {
+vec3 reduce_add_shmem(vec3 partial) {
     const uint lane = gl_SubgroupInvocationID;
     temp[lane] = partial;
     barrier();
     [[unroll]] for (uint s = LANES_PER_COLUMN / 2u; s > 0; s >>= 1u) {
-        FLOAT_TYPE other = temp[lane ^ s];
+        vec3 other = temp[lane ^ s];
         barrier();
         temp[lane] += other;
         barrier();
     }
-    const FLOAT_TYPE result = temp[lane];
+    const vec3 result = temp[lane];
     barrier();
     return result;
 }
 #endif
 
 // clusterSize for subgroupClusteredAdd must be a compile-time constant; branch on spec constant
-FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
+vec3 reduce_partial(vec3 partial) {
     switch (LANES_PER_COLUMN) {
         case 1u:
             return partial;
@@ -109,6 +109,33 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
             return subgroupAdd(partial);
 #else
             return reduce_add_shmem(partial);
+#endif
+    }
+}
+
+FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
+    switch (LANES_PER_COLUMN) {
+        case 1u:
+            return partial;
+#if USE_SUBGROUP_CLUSTERED
+        case 2u:
+            return subgroupClusteredAdd(partial, 2u);
+        case 4u:
+            return subgroupClusteredAdd(partial, 4u);
+        case 8u:
+            return subgroupClusteredAdd(partial, 8u);
+        case 16u:
+            return subgroupClusteredAdd(partial, 16u);
+        case 32u:
+            return subgroupClusteredAdd(partial, 32u);
+        case 64u:
+            return subgroupClusteredAdd(partial, 64u);
+#endif
+        default:
+#if USE_SUBGROUP_ADD
+            return subgroupAdd(partial);
+#else
+            return reduce_add_shmem(vec3(partial, 0.0, 0.0)).x;
 #endif
     }
 }
@@ -219,20 +246,21 @@ void main() {
 
         const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
 
-        FLOAT_TYPE kv_shard = 0.0;
+        // The new state is g*s + k*delta, so the attention output sum(q * new state) is
+        // sum(g*s*q) + delta * sum(k*q). This way one reduction computes all sums of a token.
+        vec3 sums = vec3(0.0);
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
+            s_shard[r] *= g_exp[r];
+            sums += vec3(s_shard[r] * k_reg[r], s_shard[r] * q_reg[r], k_reg[r] * q_reg[r]);
         }
-        FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+        sums = reduce_partial(sums);
 
-        FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+        const FLOAT_TYPE delta_col = (v_val - sums.x) * beta_val;
+        const FLOAT_TYPE attn_col = sums.y + delta_col * sums.z;
 
-        FLOAT_TYPE attn_partial = 0.0;
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
-            attn_partial += s_shard[r] * q_reg[r];
+            s_shard[r] += k_reg[r] * delta_col;
         }
-        FLOAT_TYPE attn_col = reduce_partial(attn_partial);
 
         if (lane == 0) {
             data_dst[attn_off + col] = attn_col * scale;

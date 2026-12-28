@@ -11,7 +11,7 @@ namespace ggml {
 namespace op {
 
 // GGML cumsum computes prefix sum along dim 0 (the innermost/fastest dimension).
-// In OV layout the dims are reversed: ggml [ne0, ne1, ne2, ne3] → OV [ne3, ne2, ne1, ne0],
+// In OV layout the dims are reversed: ggml [ne0, ne1, ne2, ne3] -> OV [ne3, ne2, ne1, ne0],
 // so ggml dim 0 maps to OV axis 3 (last axis).
 OutputVector translate_cumsum(const NodeContext & context) {
     num_inputs_check(context, 1, 1);

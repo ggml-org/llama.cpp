@@ -12,21 +12,24 @@ void ggml_cl_load_kernels_ssm_scan(ggml_backend_opencl_context * backend_ctx) {
 #else
     const std::string kernel_src = read_file("ssm_scan.cl");
 #endif
-    cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+    cl_program prog = nullptr;
 
-    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32 = clCreateKernel(prog, "kernel_ssm_scan_f32", &err), err));
-    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d128 = clCreateKernel(prog, "kernel_ssm_scan_f32_mamba2_d128", &err), err));
-    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d256 = clCreateKernel(prog, "kernel_ssm_scan_f32_mamba2_d256", &err), err));
+    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 3, "kernel_ssm_scan_f32", &err), err));
+    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d128 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_ssm_scan_f32_mamba2_d128", &err), err));
+    CL_CHECK((backend_ctx->ssm_scan.kernel_ssm_scan_f32_mamba2_d256 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_ssm_scan_f32_mamba2_d256", &err), err));
 
     // SSM_R=4 variant of the d128 scan: four dim rows per workgroup, so the (group, token)
     // B/C loads are issued once instead of once per row. Own program because the row count is
     // a compile-time constant. Non-fatal: the one-row kernel remains. Needs head_dim % 4 == 0.
     {
-        const std::string opts_r4 = compile_opts +
+        std::string opts_r4 = compile_opts +
             " -DSSM_R=4 -DSSM_KNAME=kernel_ssm_scan_f32_mamba2_d128_r4";
+        if (backend_ctx->split_kernel_programs) {
+            opts_r4 += " -DGGML_CL_ONLY=1";
+        }
         cl_int err_r4 = CL_SUCCESS;
-        cl_program prog_r4 = build_program_from_source_ex(
-            backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts_r4,
+        cl_program prog_r4 = build_program_from_source(
+            backend_ctx, kernel_src.c_str(), opts_r4,
             /*fatal=*/false, "ssm_scan_r4");
         if (prog_r4) {
             cl_kernel k = clCreateKernel(prog_r4, "kernel_ssm_scan_f32_mamba2_d128_r4", &err_r4);
@@ -52,11 +55,13 @@ void ggml_cl_load_kernels_ssm_scan(ggml_backend_opencl_context * backend_ctx) {
         }
         size_t subgroup_size = 0;
 #if CL_TARGET_OPENCL_VERSION >= 210
-        const size_t local_work_size[] = { 64, 1 };
-        const cl_int subgroup_err = clGetKernelSubGroupInfo(*kernels[i], backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
-                sizeof(local_work_size), local_work_size, sizeof(subgroup_size), &subgroup_size, nullptr);
-        if (subgroup_err != CL_SUCCESS) {
-            subgroup_size = 0;
+        if (backend_ctx->get_kernel_sub_group_info) {
+            const size_t local_work_size[] = { 64, 1 };
+            const cl_int subgroup_err = backend_ctx->get_kernel_sub_group_info(*kernels[i], backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
+                    sizeof(local_work_size), local_work_size, sizeof(subgroup_size), &subgroup_size, nullptr);
+            if (subgroup_err != CL_SUCCESS) {
+                subgroup_size = 0;
+            }
         }
 #endif
         // The specialized kernels reduce over one 64-lane subgroup.
@@ -65,7 +70,9 @@ void ggml_cl_load_kernels_ssm_scan(ggml_backend_opencl_context * backend_ctx) {
             *kernels[i] = nullptr;
         }
     }
-    CL_CHECK(clReleaseProgram(prog));
+    if (prog) {
+        CL_CHECK(clReleaseProgram(prog));
+    }
     GGML_LOG_CONT(".");
 }
 

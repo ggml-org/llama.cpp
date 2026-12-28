@@ -1,6 +1,8 @@
 #include "outprod.hpp"
 #include "convert.hpp"
 
+#include <algorithm>
+
 void ggml_sycl_op_out_prod(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
     const ggml_tensor *src0 = dst->src[0];
@@ -71,7 +73,11 @@ void ggml_sycl_op_out_prod(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     // Handle transposition of src1
     const bool src1_T = ggml_is_transposed(src1);
     const oneapi::mkl::transpose src1_op = src1_T ? oneapi::mkl::transpose::nontrans : oneapi::mkl::transpose::trans;
-    const int64_t ldb = (src1_T ? nb10 : nb11) / sizeof(float);
+    int64_t ldb = (src1_T ? nb10 : nb11) / sizeof(float);
+    // with one column or one row the strides of src1 do not show whether it is transposed, but oneMKL still checks ldb
+    if ((src1_T ? ne10 : ne11) == 1) {
+        ldb = std::max(ldb, src1_T ? ne11 : ne10);
+    }
 
     const int64_t r2 = ne2 / ne02;
     const int64_t r3 = ne3 / ne03;

@@ -718,6 +718,7 @@ class MODEL_ARCH(IntEnum):
     GLM4             = auto()
     GLM4_MOE         = auto()
     GLM_DSA          = auto()
+    GLM_LOOP         = auto()
     GLM5_NEXT        = auto()
     BITNET           = auto()
     T5               = auto()
@@ -914,6 +915,8 @@ class MODEL_TENSOR(IntEnum):
     MOE_LATENT_UP        = auto() # nemotron 3 super
     FFN_POST_CONV        = auto()
     FFN_RES_QUERY        = auto()
+    LOOP_GATE_0          = auto()
+    LOOP_GATE_1          = auto()
     LOOP_MSG_QUERY       = auto()
     LOOP_Q_CTRL_DOWN     = auto()
     LOOP_Q_CTRL_GAIN     = auto()
@@ -1765,6 +1768,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.GLM4:             "glm4",
     MODEL_ARCH.GLM4_MOE:         "glm4moe",
     MODEL_ARCH.GLM_DSA:          "glm-dsa",
+    MODEL_ARCH.GLM_LOOP:         "glm-loop",
     MODEL_ARCH.GLM5_NEXT:        "glm5-next",
     MODEL_ARCH.BITNET:           "bitnet",
     MODEL_ARCH.T5:               "t5",
@@ -1962,6 +1966,8 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.MOE_LATENT_UP:             "blk.{bid}.ffn_latent_up",        # nemotron 3 super
     MODEL_TENSOR.FFN_POST_CONV:             "blk.{bid}.ffn_post_conv",
     MODEL_TENSOR.FFN_RES_QUERY:             "blk.{bid}.ffn_res_query",
+    MODEL_TENSOR.LOOP_GATE_0:               "loop_gate_0",
+    MODEL_TENSOR.LOOP_GATE_1:               "loop_gate_1",
     MODEL_TENSOR.LOOP_MSG_QUERY:            "blk.{bid}.loop_msg_query",
     MODEL_TENSOR.LOOP_Q_CTRL_DOWN:          "blk.{bid}.loop_q_ctrl_down",
     MODEL_TENSOR.LOOP_Q_CTRL_GAIN:          "blk.{bid}.loop_q_ctrl_gain",
@@ -7706,6 +7712,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.OUTPUT_NORM,
     ],
 }
+
+MODEL_TENSORS[MODEL_ARCH.GLM_LOOP] = [
+    *MODEL_TENSORS[MODEL_ARCH.GLM_DSA],
+    MODEL_TENSOR.LOOP_GATE_0,
+    MODEL_TENSOR.LOOP_GATE_1,
+]
 
 # tensors that will not be serialized
 MODEL_TENSOR_SKIP: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {

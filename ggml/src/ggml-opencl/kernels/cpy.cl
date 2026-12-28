@@ -382,3 +382,120 @@ kernel void kernel_cpy_f32_i32(
         cpy_dst_next(&di, get_local_size(0), ne0, ne1, ne2);
     }
 }
+
+// f32 -> q8_0/q4_0 with the same rounding as set_rows.cl. One work item per block of 32; source block n is dst block n (both contiguous, see supports_op).
+// d and qs have separate pointers and strides, so the same kernel writes the AoS layout and the SoA layout made by set_tensor.
+#define QK8_0 32
+#define QK4_0 32
+
+static inline void cpy_quantize_q8_0_block(global const float * x, global char * qs, global half * d_out) {
+    float amax = 0.0f;
+    for (int j = 0; j < QK8_0; j++) {
+        amax = fmax(amax, fabs(x[j]));
+    }
+
+    const float d  = amax / 127.0f;
+    const float id = (d != 0.0f) ? 127.0f / amax : 0.0f;
+
+    vstore_half(d, 0, d_out);
+
+    for (int j = 0; j < QK8_0; j++) {
+        qs[j] = (char)((int)round(x[j] * id));
+    }
+}
+
+static inline void cpy_quantize_q4_0_block(global const float * x, global uchar * qs, global half * d_out) {
+    float max  = 0.0f;
+    float amax = 0.0f;
+    for (int j = 0; j < QK4_0; j++) {
+        const float v = x[j];
+        const float a = fabs(v);
+        if (a > amax) {
+            amax = a;
+            max  = v;
+        }
+    }
+
+    const float d  = max / -8.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+
+    vstore_half(d, 0, d_out);
+
+    for (int j = 0; j < QK4_0/2; j++) {
+        const int i0 = clamp((int)(x[j]           * id + 8.5f), 0, 15);
+        const int i1 = clamp((int)(x[j + QK4_0/2] * id + 8.5f), 0, 15);
+        qs[j] = (uchar)i0 | ((uchar)i1 << 4);
+    }
+}
+
+kernel void kernel_cpy_f32_q8_0(
+        global float * src0,
+        ulong offset0,
+        global char * dst_q,
+        ulong offset_q,
+        global char * dst_d,
+        ulong offset_d,
+        ulong q_stride,
+        ulong d_stride,
+        ulong blk_off,
+        int ne00,
+        int ne01,
+        int ne02,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03
+) {
+    src0  = (global float *) ((global char *) src0 + offset0);
+    dst_q = dst_q + offset_q;
+    dst_d = dst_d + offset_d;
+
+    const ulong i01 = get_group_id(0);
+    const ulong i02 = get_group_id(1);
+    const ulong i03 = get_group_id(2);
+
+    const int   nblk = ne00 / QK8_0;
+    const ulong blk0 = blk_off + ((i03 * ne02 + i02) * ne01 + i01) * nblk;
+
+    global const float * src_row = (global const float *) ((global char *) src0 + i01*nb01 + i02*nb02 + i03*nb03);
+
+    for (int ib = get_local_id(0); ib < nblk; ib += get_local_size(0)) {
+        const ulong b = blk0 + ib;
+        cpy_quantize_q8_0_block(src_row + ib*QK8_0, dst_q + b*q_stride, (global half *) (dst_d + b*d_stride));
+    }
+}
+
+kernel void kernel_cpy_f32_q4_0(
+        global float * src0,
+        ulong offset0,
+        global uchar * dst_q,
+        ulong offset_q,
+        global uchar * dst_d,
+        ulong offset_d,
+        ulong q_stride,
+        ulong d_stride,
+        ulong blk_off,
+        int ne00,
+        int ne01,
+        int ne02,
+        ulong nb01,
+        ulong nb02,
+        ulong nb03
+) {
+    src0  = (global float *) ((global char *) src0 + offset0);
+    dst_q = dst_q + offset_q;
+    dst_d = dst_d + offset_d;
+
+    const ulong i01 = get_group_id(0);
+    const ulong i02 = get_group_id(1);
+    const ulong i03 = get_group_id(2);
+
+    const int   nblk = ne00 / QK4_0;
+    const ulong blk0 = blk_off + ((i03 * ne02 + i02) * ne01 + i01) * nblk;
+
+    global const float * src_row = (global const float *) ((global char *) src0 + i01*nb01 + i02*nb02 + i03*nb03);
+
+    for (int ib = get_local_id(0); ib < nblk; ib += get_local_size(0)) {
+        const ulong b = blk0 + ib;
+        cpy_quantize_q4_0_block(src_row + ib*QK4_0, dst_q + b*q_stride, (global half *) (dst_d + b*d_stride));
+    }
+}

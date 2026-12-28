@@ -13,6 +13,21 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer decodeBufF3
    readonly vec4 block;
 };
 
+// u8vec4 block of 4 elements like decodeBufF32, the f8 matmul uses the single-element decode above
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufFA_F8_E4M3 {
+   readonly u8vec4 block;
+};
+
+float16_t dequantFuncFA_F8_E4M3(const in decodeBufFA_F8_E4M3 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    return e4m3_to_f16(bl.block[coordInBlock[1]]);
+}
+
+f16vec4 dequantFuncFA_F8_E4M3_v(const in decodeBufFA_F8_E4M3 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    return e4m3_to_f16(pack32(bl.block));
+}
+
 float16_t dequantFuncF32(const in decodeBufF32 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 {
     const vec4 v = bl.block;
@@ -1422,7 +1437,7 @@ layout(buffer_reference, std430, buffer_reference_align = 1) buffer decodeBufF8_
 
 float16_t dequantFuncF8_E4M3(const in decodeBufF8_E4M3 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 {
-    return float16_t(e4m3_to_fp32(bl.block));
+    return e4m3_to_f16(bl.block);
 }
 #endif
 

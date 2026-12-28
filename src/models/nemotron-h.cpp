@@ -9,6 +9,10 @@ void llama_model_nemotron_h::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
     ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
 
+    if (hparams.ssm_n_group == 0) {
+        throw std::runtime_error("ssm_n_group must be > 0");
+    }
+
     // A layer is recurrent IFF the n_head_kv value is set to 0 and
     // the n_ff value is set to 0. Appended MTP blocks are dense (non-recurrent)
     for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {

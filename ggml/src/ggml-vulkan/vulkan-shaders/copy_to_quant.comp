@@ -306,6 +306,24 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
+#if defined(DATA_A_F8_E4M3) && defined(USE_NATIVE_FP8) && defined(SET_ROWS)
+// aliased view of Q for native e4m3 stores; there is no floate4m3 -> bits bitcast
+layout (binding = 2) writeonly buffer QF8 { floate4m3_t data_qf8[]; };
+#endif
+
+#if defined(DATA_A_F8_E4M3)
+void quantize(uint dst_idx, uint src_idx)
+{
+#if defined(USE_NATIVE_FP8) && defined(SET_ROWS)
+    floate4m3_t q;
+    saturatedConvertEXT(q, S_TO_FLOAT(data_s[src_idx]));
+    data_qf8[dst_idx] = q;
+#else
+    data_q[dst_idx] = A_TYPE(fp32_to_e4m3_bits(S_TO_FLOAT(data_s[src_idx])));
+#endif
+}
+#endif
+
 #if defined(SET_ROWS)
 
 void main() {

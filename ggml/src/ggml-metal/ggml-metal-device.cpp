@@ -995,6 +995,31 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     return res;
 }
 
+// matrix loads require 16-byte aligned addresses for float and 8-byte aligned addresses for half and bfloat
+// ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
+static bool ggml_metal_mul_mm_is_aligned(const ggml_tensor * t) {
+    size_t align = 1;
+
+    switch (t->type) {
+        case GGML_TYPE_F32:  align = 16; break;
+        case GGML_TYPE_F16:  align = 8;  break;
+        case GGML_TYPE_BF16: align = 8;  break;
+        default: break;
+    }
+
+    if ((uintptr_t) t->data % align != 0) {
+        return false;
+    }
+
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] > 1 && t->nb[i] % align != 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];
@@ -1002,7 +1027,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const ggml_type tsrc0 = op->src[0]->type;
     const ggml_type tsrc1 = op->src[1]->type;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+    const bool bc_inp = op->src[0]->ne[0] % 32 != 0 ||
+        !ggml_metal_mul_mm_is_aligned(op->src[0]) ||
+        !ggml_metal_mul_mm_is_aligned(op->src[1]);
 
     constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
     constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
@@ -1387,7 +1414,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
 
-    const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+    const bool bc_inp = op->src[0]->ne[0] % 32 != 0 ||
+        !ggml_metal_mul_mm_is_aligned(op->src[0]) ||
+        !ggml_metal_mul_mm_is_aligned(op->src[1]);
 
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
 

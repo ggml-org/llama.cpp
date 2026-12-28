@@ -11,6 +11,7 @@
  */
 
 import {
+	DEFAULT_REASONING_EFFORT,
 	MODEL_PROPS_CACHE,
 	REASONING_EFFORT_BASE_LEVELS,
 	REASONING_EFFORT_BUDGET_LEVELS,
@@ -257,7 +258,10 @@ export class ModelPropsManager {
 
 		const levels: string[] = props?.chat_template_caps?.reasoning_effort_levels ?? [];
 
-		return levels.filter((level): level is ReasoningEffort => level in REASONING_EFFORT_LABELS);
+		return levels.filter(
+			(level): level is ReasoningEffort =>
+				level !== ReasoningEffort.DEFAULT && level in REASONING_EFFORT_LABELS
+		);
 	}
 
 	/** Reasoning menu of the model: the template levels, or the token budget levels. */
@@ -288,11 +292,18 @@ export class ModelPropsManager {
 		return this.getModelModalities(modelId)?.vision ?? false;
 	}
 
-	/** The effort as the model's menu offers it, DEFAULT when the menu lacks it. */
+	/** Resolve to a level in the model's menu, never the removed Default option. */
 	resolveReasoningEffort(modelId: string, effort: ReasoningEffort): ReasoningEffort {
-		return this.getReasoningLevels(modelId).some((level) => level.value === effort)
-			? effort
-			: ReasoningEffort.DEFAULT;
+		const levels = this.getReasoningLevels(modelId);
+
+		if (levels.some((level) => level.value === effort)) return effort;
+
+		const fallback =
+			levels.find((level) => level.value === DEFAULT_REASONING_EFFORT) ??
+			levels.find((level) => level.value !== ReasoningEffort.OFF) ??
+			levels[0];
+
+		return (fallback?.value as ReasoningEffort | undefined) ?? ReasoningEffort.OFF;
 	}
 
 	/**

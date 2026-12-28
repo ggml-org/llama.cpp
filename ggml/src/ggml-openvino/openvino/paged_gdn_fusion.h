@@ -22,9 +22,15 @@ struct PagedGdnGroup {
 bool paged_gdn_enabled(const GgmlOvDecoder & decoder);
 std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph);
 
-// Runs the reset and the s_copy row moves of the paged banks on the device before the inference, so that the state of
-// every sequence is in its cell and the op reads and writes row head + s
-void prepare_paged_gdn_banks(const GgmlOvDecoder & decoder);
+struct PagedGdnBanks {
+    std::vector<std::string> names;
+    bool shared_row_map = false;
+};
+
+PagedGdnBanks get_paged_gdn_banks(const GgmlOvDecoder & decoder,
+                                  const std::vector<std::string> & inputs,
+                                  const std::vector<std::string> & outputs);
+void prepare_paged_gdn_banks(const GgmlOvDecoder & decoder, const std::vector<std::string> & banks);
 
 class PagedGdnFusion {
 public:

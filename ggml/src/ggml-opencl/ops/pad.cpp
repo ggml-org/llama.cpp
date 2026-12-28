@@ -2,6 +2,9 @@
 #include "../ops.h"
 
 void ggml_cl_load_kernels_pad(ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->kernels_loaded_pad) {
+        return;
+    }
     cl_int err;
     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
     // pad
@@ -17,13 +20,25 @@ void ggml_cl_load_kernels_pad(ggml_backend_opencl_context * backend_ctx) {
             cl_program prog =
                 build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
             CL_CHECK((backend_ctx->pad.kernel_pad = clCreateKernel(prog, "kernel_pad", &err), err));
+            backend_ctx->pad.kernel_pad_reflect_1d = clCreateKernel(prog, "kernel_pad_reflect_1d", &err);
+#ifndef GGML_OPENCL_EMBED_KERNELS
+            // Older external pad.cl files only provide kernel_pad.
+            if (err == CL_INVALID_KERNEL_NAME) {
+                GGML_LOG_WARN("ggml_opencl: update pad.cl to enable PAD_REFLECT_1D.\n");
+            } else
+#endif
+            {
+                CL_CHECK(err);
+            }
             CL_CHECK(clReleaseProgram(prog));
             GGML_LOG_CONT(".");
         } else {
             GGML_LOG_WARN("ggml_opencl: pad kernel source not found or empty. Pad operations will not be available.\n");
             backend_ctx->pad.kernel_pad = nullptr;
+            backend_ctx->pad.kernel_pad_reflect_1d = nullptr;
         }
     }
+    backend_ctx->kernels_loaded_pad = true;
 }
 
 void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -119,4 +134,29 @@ void ggml_cl_pad(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor *
     }
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
+}
+
+void ggml_cl_pad_reflect_1d(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst) {
+    auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+    const auto * extra0 = (const ggml_tensor_extra_cl *) src0->extra;
+    const auto * extrad = (const ggml_tensor_extra_cl *) dst->extra;
+    GGML_ASSERT(extra0 && extrad);
+
+    const cl_ulong offset0 = extra0->offset + src0->view_offs;
+    const cl_ulong offsetd = extrad->offset + dst->view_offs;
+    const cl_ulong src_width = src0->ne[0];
+    const cl_ulong dst_width = dst->ne[0];
+    const cl_ulong left = ggml_get_op_params_i32(dst, 0);
+    cl_kernel kernel = backend_ctx->pad.kernel_pad_reflect_1d;
+
+    CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),   &extra0->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong), &offset0));
+    CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),   &extrad->data_device));
+    CL_CHECK(clSetKernelArg(kernel, 3, sizeof(cl_ulong), &offsetd));
+    CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_ulong), &src_width));
+    CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &dst_width));
+    CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_ulong), &left));
+
+    size_t global_work_size[] = { (size_t) ggml_nelements(dst) };
+    backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, nullptr, dst);
 }
