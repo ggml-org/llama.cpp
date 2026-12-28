@@ -518,6 +518,7 @@ static struct llama_sampler_i llama_sampler_empty_i = {
     /* .copy_state        = */ nullptr,
 };
 
+// the name must start with '?': common_sampler_init uses this to find the samplers that do nothing
 struct llama_sampler * llama_sampler_init_empty(const char * name) {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_empty_i,

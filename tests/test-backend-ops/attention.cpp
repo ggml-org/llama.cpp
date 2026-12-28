@@ -1551,6 +1551,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_rope(type, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
     }
 
+    // q8_0 K/V decode at head size 128: a partial 256-key tile, one key past a tile, key splits, 1, 15 and 16 rows per KV head
+    for (int kv : { 1, 257, 4097, 20001, }) {
+        for (int nr2 : { 1, 3, 16, }) {
+            for (bool sinks : { false, true, }) {
+                const int nb = nr2 == 3 ? 5 : 1;
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {nr2, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32,
+                                                                GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+        }
+    }
+
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
     for (int kv : { 1024, 2048, }) {
@@ -1678,6 +1689,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // FP8 cache, dense cache layout, long prefill over the dequant-KV path
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
 
+    // F16 decode in the cache layout: 4 to 32 query heads per KV head, sinks, no mask, 2 sequences
+    for (int nr2 : { 4, 12, 16, 32, }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 32 / nr2, {nr2, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {5, 1}, 2048, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 8192, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 8192, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+
     for (int hs : {32, 64, 96, 128, 192, 256, 512}) {
         for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
             test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, type_K, GGML_TYPE_F8_E4M3));
@@ -1763,6 +1783,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // flash attention over a list of K/V rows per slice (unified KV cache)
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 1, 4096, 256, 1, 2, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 4096, 1024, 64, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_BF16));

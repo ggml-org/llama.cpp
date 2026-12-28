@@ -74,6 +74,10 @@ extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
+extern int g_ggml_sycl_dense_esimd_max_cols;
+extern int64_t g_ggml_sycl_dense_esimd_min_weights;
+extern int g_ggml_sycl_dense_esimd_gm;
+extern int g_ggml_sycl_dense_esimd_kranges;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;
@@ -147,6 +151,8 @@ extern int g_ggml_sycl_dynamic_precision;
 // GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: the XMX type an F32 src1 request may run on instead of f32
 // (TF32, or BF16 which also allows tf32). F32 (default): none. F16: src1 requests are ignored.
 extern int g_ggml_sycl_dynamic_required_precision;
+// GGML_SYCL_GDN_CHUNKED: XMX chunked gated delta net for long prompts (1, default) or the recurrent kernel (0)
+extern int g_ggml_sycl_gdn_chunked;
 
 // [TAG_GGML_PREC] src1 precision request of the MUL_MAT/MUL_MAT_ID op dst
 static inline int32_t ggml_sycl_src1_prec(const ggml_tensor * dst) {
@@ -298,10 +304,11 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
     }
 }
 
-// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2
+// the DPAS shapes and 2D block loads used by the XMX kernel are those of Xe2/Xe3
 static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
     return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
-           arch == gpu_arch::intel_gpu_lnl_m;
+           arch == gpu_arch::intel_gpu_lnl_m   || arch == gpu_arch::intel_gpu_ptl_h   ||
+           arch == gpu_arch::intel_gpu_ptl_u   || arch == gpu_arch::intel_gpu_wcl;
 }
 
 // fewest columns for which the XMX kernel is faster than the other kernels
@@ -378,6 +385,8 @@ struct sycl_device_info {
     sycl_hw_info hw_info;
     optimize_feature opt_feature;
     bool    usm_system_support; // support for USM system allocations
+    int     gdn_xmx_combo;      // XMX combination of the chunked gated delta net, -1: recurrent kernel
+    bool    gdn_fused_core;     // the chunked gated delta net uses the Xe2 fused GEMM core (ESIMD)
 #ifdef GGML_SYCL_GRAPH
     bool    graph_support;        // command graphs can be recorded and replayed
     bool    graph_update_support; // a finalized command graph can be updated
@@ -482,6 +491,9 @@ void * ggml_sycl_malloc_device(size_t size, sycl::queue &q,
 void ggml_sycl_free_device(void *ptr, sycl::queue &q);
 
 void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> streams={});
+
+// dst[i] = sum of row i of x, x is contiguous
+void sum_rows_f32_sycl(const float * x, float * dst, const int ncols, const int nrows, queue_ptr stream);
 
 struct mmid_row_mapping {
     int32_t i1;

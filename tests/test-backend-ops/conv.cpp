@@ -43,17 +43,42 @@ struct test_pool2d : public test_case {
     }
 };
 
-struct test_pool2d_masked_view : public test_case {
+struct test_pool2d_fractional_padding : public test_case {
+    const std::array<int64_t, 4> ne_input;
+    const float p0;
+    const float p1;
+
+    test_pool2d_fractional_padding(std::array<int64_t, 4> ne_input, float p0, float p1)
+        : ne_input(ne_input), p0(p0), p1(p1) {}
+
     std::string vars() override {
-        return "pool_type=max,type_input=f32,ne_input=[8,2,2,2],masked_view=1";
+        return "pool_type=max,type_input=f32," + VARS_TO_STR3(ne_input, p0, p1);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 8, 2, 2, 3);
-        ggml_tensor * input = ggml_view_4d(ctx, storage, 8, 2, 2, 2,
+        ggml_tensor * input = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_input.data());
+        ggml_set_param(input);
+        ggml_tensor * out = ggml_pool_2d(ctx, input, GGML_OP_POOL_MAX, 128, 1, 128, 1, p0, p1);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+struct test_pool2d_masked_view : public test_case {
+    const int block;
+
+    test_pool2d_masked_view(int block = 4) : block(block) {}
+
+    std::string vars() override {
+        return "pool_type=max,type_input=f32,ne_input=[" + std::to_string(2*block) + ",2,2,2],masked_view=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2*block, 2, 2, 3);
+        ggml_tensor * input = ggml_view_4d(ctx, storage, 2*block, 2, 2, 2,
                 storage->nb[1], storage->nb[2], storage->nb[3], storage->nb[3]);
         ggml_set_name(input, "input");
-        return ggml_pool_2d(ctx, input, GGML_OP_POOL_MAX, 4, 1, 4, 1, 0, 0);
+        return ggml_pool_2d(ctx, input, GGML_OP_POOL_MAX, block, 1, block, 1, 0, 0);
     }
 
     double err(const float * a, const float * b, size_t n) override {
@@ -72,9 +97,9 @@ struct test_pool2d_masked_view : public test_case {
         const std::vector<float> prefix(input->view_offs / sizeof(float), 42.0f);
         ggml_backend_tensor_set(input->view_src, prefix.data(), 0, prefix.size()*sizeof(float));
         std::vector<float> scores(ggml_nelements(input), -std::numeric_limits<float>::infinity());
-        for (size_t row = 0; row < scores.size() / 8; ++row) {
-            scores[8*row + 4] = -3.0f - row;
-            scores[8*row + 6] = -2.0f - row;
+        for (size_t row = 0; row < scores.size() / (2*block); ++row) {
+            scores[2*block*row + block] = -3.0f - row;
+            scores[2*block*row + 2*block - 2] = -2.0f - row;
         }
         ggml_backend_tensor_set(input, scores.data(), 0, scores.size()*sizeof(float));
     }
@@ -108,6 +133,58 @@ struct test_pool1d : public test_case {
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+
+struct test_pool1d_offset_view : public test_case {
+    const ggml_op_pool pool_type;
+
+    explicit test_pool1d_offset_view(ggml_op_pool pool_type) : pool_type(pool_type) {}
+
+    std::string vars() override {
+        return VARS_TO_STR1(pool_type) + ",type_input=f32,ne_input=[12,2,2,2],offset_view=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * storage = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 12, 2, 2, 3);
+        ggml_tensor * input = ggml_view_4d(ctx, storage, 12, 2, 2, 2,
+                storage->nb[1], storage->nb[2], storage->nb[3], storage->nb[3]);
+        ggml_set_name(input, "input");
+
+        if (pool_type == GGML_OP_POOL_MAX) {
+            return ggml_pool_1d(ctx, input, pool_type, 4, 4, 0);
+        }
+        return ggml_pool_1d(ctx, input, pool_type, 3, 2, 5);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (pool_type == GGML_OP_POOL_AVG) {
+            return test_case::err(a, b, n);
+        }
+        const float masked = -std::numeric_limits<float>::max();
+        for (size_t i = 0; i < n; ++i) {
+            if (a[i] != b[i] && !(a[i] <= masked && b[i] <= masked)) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * input = ggml_get_tensor(ctx, "input");
+        const std::vector<float> prefix(input->view_offs / sizeof(float), 42.0f);
+        ggml_backend_tensor_set(input->view_src, prefix.data(), 0, prefix.size()*sizeof(float));
+        std::vector<float> values(ggml_nelements(input));
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (pool_type == GGML_OP_POOL_MAX && i % 12 < 4) {
+                values[i] = -std::numeric_limits<float>::infinity();
+            } else {
+                values[i] = -1.0f - float(i);
+            }
+        }
+        ggml_backend_tensor_set(input, values.data(), 0, values.size()*sizeof(float));
     }
 };
 
@@ -560,6 +637,11 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F32, {48, 48, 768, 1}, 3, 3, 3, 3, 0, 0));
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {21, 15, 2, 1}, 3, 3, 3, 3, 0, 0));
     test_cases.emplace_back(new test_pool2d_masked_view());
+    test_cases.emplace_back(new test_pool2d_masked_view(128));
+    test_cases.emplace_back(new test_pool2d_fractional_padding({255, 3, 2, 2}, 0.5f, 0.0f));
+    test_cases.emplace_back(new test_pool2d_fractional_padding({256, 3, 2, 2}, 0.0f, 0.5f));
+    test_cases.emplace_back(new test_pool2d_fractional_padding({255, 3, 2, 2}, 0.5f, 0.5f));
+    test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {259, 5, 3, 2}, 128, 1, 128, 1, 0, 0));
     test_cases.emplace_back(new test_pool2d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 10, 3, 1}));
 
     for (ggml_type type_input : {GGML_TYPE_F32}) {
@@ -606,6 +688,14 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_AVG, GGML_TYPE_F16, {10, 3, 2, 1}, 3, 2, 1));
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_MAX, GGML_TYPE_F16, {10, 3, 2, 1}, 3, 2, 1));
+    test_cases.emplace_back(new test_pool1d_offset_view(GGML_OP_POOL_MAX));
+    test_cases.emplace_back(new test_pool1d_offset_view(GGML_OP_POOL_AVG));
+    // Wide MAX windows with partial and completely padded output positions.
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {263, 3, 2, 1}, 255, 128, 256));
+    test_cases.emplace_back(new test_pool1d(GGML_OP_POOL_MAX, GGML_TYPE_F32, {263, 3, 2, 1}, 257, 129, 269));
 
 #if 0
     // >4GB im2col destination. Too slow to run by default.

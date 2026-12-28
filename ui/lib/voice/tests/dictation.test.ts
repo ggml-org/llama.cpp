@@ -28,6 +28,24 @@ function field(value = '', caret = value.length) {
 }
 
 describe('createDictation', () => {
+	it('preserves Markdown around a selection', async () => {
+		const { dictation, state } = field('**Anna**');
+		dictation.begin({ at: 2, to: 6 });
+		await dictation.finish({ liveText: null, transcript: Promise.resolve('Joe') });
+		expect(state.value).toBe('**Joe**');
+	});
+
+	it('restores a cancelled selection and keeps edits around it', () => {
+		const { dictation, state, type } = field('Hello Anna!');
+		dictation.begin({ at: 6, to: 10 });
+		dictation.write('');
+		expect(state.value).toBe('Hello Anna!');
+		dictation.write('Joe');
+		type('Oh, Hello Joe!');
+		dictation.cancel();
+		expect(state.value).toBe('Oh, Hello Anna!');
+	});
+
 	it('writes at the caret, keeping the text around it', () => {
 		const { dictation, state } = field('Dear Ana, thanks', 9);
 

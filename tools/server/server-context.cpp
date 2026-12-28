@@ -1424,6 +1424,13 @@ private:
             }
         }
 
+        // the prompt cache grows up to --cache-ram after the load, --moe-cache-fit leaves this RAM free
+        // without a limit it is counted with the default one
+        if (params_base.moe_cache_fit) {
+            const int32_t cache_ram_mib = params_base.cache_ram_mib < 0 ? common_params().cache_ram_mib : params_base.cache_ram_mib;
+            params_base.moe_cache_fit_ram = (size_t) cache_ram_mib*1024*1024;
+        }
+
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
         // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
         params_base.speculative.draft.ctx_paired = true;
@@ -2270,6 +2277,7 @@ private:
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        slot.prompt.last_user_end = task.params.message_spans.last_user_message_end();
         for (const auto & span : task.params.message_spans.spans) {
             if (span.role == COMMON_CHAT_ROLE_USER) {
                 slot.prompt.n_system = (int32_t) span.pos;

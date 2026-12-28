@@ -121,3 +121,19 @@ def test_llama_service_restart_and_options(router):
 
     _service("stop")
     assert _service("status", check=False).returncode == 1
+
+
+def test_llama_serve_without_model_runs_the_service(router):
+    proc = subprocess.Popen([LLAMA, "serve"])
+    try:
+        deadline = time.monotonic() + 60
+        while _service("status", check=False).returncode != 0:
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.2)
+        assert f"pid {proc.pid}" in _service("status").stdout
+        _service("stop")
+        assert proc.wait(timeout=30) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
