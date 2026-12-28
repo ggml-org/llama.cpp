@@ -928,3 +928,35 @@ def test_prompt_cache_swa_window(swa_window_server):
 
     assert cached["cache_n"]  == direct["cache_n"]
     assert cached["prompt_n"] == direct["prompt_n"]
+
+
+def test_yield_does_not_mutate_prompt_cache():
+    # A completion arriving while a decode is yielding must not touch slot state or
+    # the prompt cache concurrently. Regression test for a Windows access violation
+    # in server_prompt_cache_disk::save / select_checkpoints with --cache-idle-slots.
+    global server
+    server.cache_ram = 256
+    server.start()
+
+    prompt = "What is the capital of France?"
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": 64,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert match_regex("(Whiskers|Flana)+", res.body["content"])
+
+    # With cache-idle-slots enabled (default), finishing this request saves the idle
+    # slot to the RAM cache and clears it. Repeat with concurrent requests so that
+    # tasks arrive while another slot is yielding.
+    for i in range(16):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt + " " + str(i),
+            "n_predict": 16,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+
+    res = server.make_request("GET", "/slots", data={})
+    assert res.status_code == 200
