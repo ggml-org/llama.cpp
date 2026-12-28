@@ -673,6 +673,20 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         if (!effort.empty()) {
             oai_body["reasoning_effort"] = effort;
         }
+
+        if (output_config.contains("format") && !output_config.at("format").is_null()) {
+            const json & format = output_config.at("format");
+            if (!format.is_object() || json_value(format, "type", std::string()) != "json_schema") {
+                throw std::invalid_argument("'output_config.format.type' must be 'json_schema'");
+            }
+            if (!format.contains("schema") || !format.at("schema").is_object()) {
+                throw std::invalid_argument("'output_config.format.schema' must be an object");
+            }
+            oai_body["response_format"] = {
+                {"type", "json_schema"},
+                {"json_schema", {{"schema", format.at("schema")}}},
+            };
+        }
     }
 
     // Handle Anthropic-specific metadata param

@@ -885,6 +885,54 @@ def test_anthropic_output_config_effort():
     assert n_output_config == n_kwargs
 
 
+def test_anthropic_output_config_format():
+    server.start()
+    schema = {
+        "type": "object",
+        "properties": {"city": {"type": "string", "enum": ["Paris"]}},
+        "required": ["city"],
+        "additionalProperties": False,
+    }
+    res = server.make_request("POST", "/v1/messages", data={
+        "model": "test",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "output_config": {"format": {"type": "json_schema", "schema": schema}},
+    })
+
+    assert res.status_code == 200, res.body
+    assert json.loads(res.body["content"][0]["text"]) == {"city": "Paris"}
+
+
+def test_anthropic_null_output_config_format():
+    server.start()
+    res = server.make_request("POST", "/v1/messages", data={
+        "model": "test",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "output_config": {"format": None},
+    })
+
+    assert res.status_code == 200, res.body
+
+
+@pytest.mark.parametrize("output_format, field", [
+    ({"type": "json_schema"}, "schema"),
+    ({"type": "unknown"}, "type"),
+])
+def test_anthropic_invalid_output_config_format(output_format, field):
+    server.start()
+    res = server.make_request("POST", "/v1/messages", data={
+        "model": "test",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "output_config": {"format": output_format},
+    })
+
+    assert res.status_code == 400, res.body
+    assert f"output_config.format.{field}" in res.body["error"]["message"]
+
+
 def test_anthropic_metadata():
     """Test metadata parameter"""
     server.start()
