@@ -353,8 +353,7 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
                                           size_t n_parts,
                                           bool add_special);
 
-// same as mtmd_tokenize_from_parts(), but protected_ranges[i] lists [start, end) byte ranges of text part i
-// where control and unknown tokens stay plain text (special parsing stays on for the rest of the part)
+// same as mtmd_tokenize_from_parts(), but protected_ranges[i] lists [start, end) byte ranges of text part i where control and unknown tokens stay plain text (special parsing stays on for the rest of the part)
 // protected_ranges may be null, or an entry may be empty, to keep the default behavior for that part
 MTMD_API int32_t mtmd_tokenize_from_parts_protected(const mtmd_context * ctx,
                                           mtmd_input_chunks * output,
