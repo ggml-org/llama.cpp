@@ -4594,6 +4594,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             CREATE_MMQ_SMALL_N(GGML_TYPE_IQ2_S,  iq2_s);
             CREATE_MMQ_SMALL_N(GGML_TYPE_IQ3_XXS, iq3_xxs);
 #undef CREATE_MMQ_SMALL_N
+            ggml_vk_create_pipeline2(device, device->pipeline_mul_mmq_small_n_q8_0_align4[i], "mul_mmq_small_n_q8_0_align4" + suffix, mul_mmq_small_n_q8_0_cm2_len, mul_mmq_small_n_q8_0_cm2_data, "main", 4, sizeof(vk_mul_mmq_small_n_push_constants), {(uint32_t)mul_mmq_small_n_rows, cols, 1}, { cols, wg_size, 4 }, 1, true, true, 32);
         }
     }
 
@@ -9851,7 +9852,12 @@ vk_pipeline ggml_vk_mul_mat_small_k_pipeline(const vk_device & device, const ggm
 }
 
 vk_pipeline ggml_vk_mul_mmq_small_n_pipeline(const vk_device & device, const ggml_tensor * dst) {
-    return device->pipeline_mul_mmq_small_n[dst->src[0]->type][dst->src[1]->ne[1] <= 8 ? 0 : 1];
+    const ggml_tensor * src0 = dst->src[0];
+    const uint32_t i = dst->src[1]->ne[1] <= 8 ? 0 : 1;
+    if (src0->type == GGML_TYPE_Q8_0 && ggml_row_size(src0->type, src0->ne[0]) % 8 != 0) {
+        return device->pipeline_mul_mmq_small_n_q8_0_align4[i];
+    }
+    return device->pipeline_mul_mmq_small_n[src0->type][i];
 }
 
 // The quantizer stores the values of B in the order in which the matmul loads those of A. A load of A has two words of 4 values, for
@@ -9883,9 +9889,11 @@ static int64_t ggml_vk_mul_mmq_small_n_min_rows(const vk_device & device) {
 static bool ggml_vk_can_use_mul_mmq_small_n(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+    // The shader works with blocks of 256 values. The last one can overlap the one before it, if the rows are aligned to 4 bytes.
+    const bool k_ok = src0->ne[0] % 256 == 0 || (src0->ne[0] > 256 && ggml_row_size(src0->type, src0->ne[0]) % 4 == 0);
     return ggml_vk_mul_mmq_small_n_pipeline(device, dst) != nullptr &&
         src1->ne[1] >= mul_mmq_small_n_min_cols && src1->ne[1] <= mul_mmq_small_n_max_cols &&
-        src0->ne[1] >= ggml_vk_mul_mmq_small_n_min_rows(device) && src0->ne[0] % 256 == 0 &&
+        src0->ne[1] >= ggml_vk_mul_mmq_small_n_min_rows(device) && k_ok &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && (!dst->src[2] || ggml_is_contiguous(dst->src[2])) &&
         ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
@@ -9909,7 +9917,8 @@ static void ggml_vk_mul_mmq_small_n(ggml_backend_vk_context * ctx, vk_context& s
     }
 
     // 256 values of a column take 288 bytes
-    const uint64_t y_sz = (uint64_t)ROUNDUP_POW2(n, cols) * (k / 256) * 288;
+    const uint32_t blocks = CEIL_DIV(k, 256);
+    const uint64_t y_sz = (uint64_t)ROUNDUP_POW2(n, cols) * blocks * 288;
     if (ctx->prealloc_size_y < y_sz) {
         ctx->prealloc_size_y = y_sz;
         ggml_vk_preallocate_buffers(ctx, subctx);
@@ -9925,7 +9934,7 @@ static void ggml_vk_mul_mmq_small_n(ggml_backend_vk_context * ctx, vk_context& s
             ggml_vk_sync_buffers(ctx, subctx);
         }
         // a workgroup quantizes 8 times 256 values
-        const uint32_t groups   = CEIL_DIV(n * (k / 256), 8);
+        const uint32_t groups   = CEIL_DIV(n * blocks, 8);
         const uint32_t groups_x = std::min(groups, ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
         const vk_quantize_mmq_small_n_push_constants pc = { n, k };
         ggml_vk_dispatch_pipeline(ctx, subctx, to_quant, { ggml_vk_tensor_subbuffer(ctx, src1), d_y }, pc, { groups_x, CEIL_DIV(groups, groups_x), 1 });

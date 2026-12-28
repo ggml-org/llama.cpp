@@ -1545,8 +1545,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                               GGML_TYPE_MXFP4, GGML_TYPE_Q2_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_IQ1_S,
                               GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS }) {
         for (int n : { 4, 8, 9, 16 }) {
-            for (int k : { 256, 512, 768, 1024, 1280, 5120 }) {
-                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1025, n, k, { 1, 1 }, { 1, 1 }));
+            // not a multiple of 256 for the types with smaller blocks
+            for (int k : { 256, 320, 512, 768, 1024, 1152, 1280, 2112, 5120 }) {
+                if (k % ggml_blck_size(type_a) == 0) {
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1025, n, k, { 1, 1 }, { 1, 1 }));
+                }
             }
         }
     }

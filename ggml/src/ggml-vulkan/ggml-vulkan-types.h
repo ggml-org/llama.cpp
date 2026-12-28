@@ -1112,6 +1112,7 @@ struct vk_device_struct {
     vk_mat_vec_input_pipelines pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
     vk_mat_vec_input_pipelines pipeline_mul_mat_small_k_vec4[GGML_TYPE_COUNT];
     vk_pipeline pipeline_mul_mmq_small_n[GGML_TYPE_COUNT][2]; // tiles of 8 and 16 columns
+    vk_pipeline pipeline_mul_mmq_small_n_q8_0_align4[2];      // for rows that are only aligned to 4 bytes
     vk_pipeline pipeline_quantize_mmq_small_n[2][3]; // [tile width][pair bit]
     // [n][src 0=fp32,1=fp16,2=bf16][dst 0=fp32,1=bf16]
     vk_pipeline pipeline_fwht[num_fwht_pipelines][3][2];

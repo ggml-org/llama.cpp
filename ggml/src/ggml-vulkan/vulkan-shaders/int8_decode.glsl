@@ -159,7 +159,9 @@ uvec2 load64(const uint block, const uint offset, const uint var) {
 #define A_ADDR decode_buf_a
 #define BK_BYTES (BLOCK_BYTES * 8 / BLOCK_GROUPS)   // for the BK = 256 values of a load in mul_mmq_small_n_cm2.comp
 
-struct block_a { uint8_t bytes[BK_BYTES]; };
+const uint BLOCK_K = BLOCK_GROUPS * 32;
+// The address of a row is a multiple of the size of a block. A load goes past the end of this struct when BK is several blocks.
+struct block_a { uint8_t bytes[BLOCK_BYTES]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer decode_buf_a { block_a data; };
 
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer buf64 { uint64_t v[256]; };
@@ -168,7 +170,8 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer buf
 
 // coopMatLoadTensorNV starts at a multiple of 16 bytes, and the block of BK values is this many bytes after that. The
 // shader sets it for each block.
-#if BK_BYTES % 16 != 0
+#if BK_BYTES % 16 != 0 || BLOCK_GROUPS < 8
+#define HAS_MISALIGN
 uint a_misalign;
 #else
 const uint a_misalign = 0;
@@ -313,6 +316,11 @@ float block_scale_a(const uint block) { return half_to_float(load16(block, 208, 
 #elif defined(DATA_A_Q8_0)
 // fp16 scale, 32 int8 values
 uvec2 decode_a(const A_ADDR a, const uint group, const uint pair) {
+#if defined(DECODE_IN_CALLBACK)
+    if (ROW_ALIGN < 8) {
+        return uvec2(load32(a, group * BLOCK_BYTES + 2, pair * 8), load32(a, group * BLOCK_BYTES + 6, pair * 8));
+    }
+#endif
     return load64(a, group * BLOCK_BYTES + 2, pair * 8);
 }
 
