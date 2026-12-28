@@ -24,7 +24,6 @@ import json
 import re
 from pathlib import Path
 import tempfile
-import traceback
 import unittest
 
 import torch
@@ -228,7 +227,7 @@ class TestZamba2AdapterValidation(unittest.TestCase):
         tensors = _minimal_tensors()
         # Add all valid adapters first
         for atype in ("linear_q_adapter_list", "linear_k_adapter_list",
-                       "linear_v_adapter_list", "gate_up_proj_adapter_list"):
+                      "linear_v_adapter_list", "gate_up_proj_adapter_list"):
             tensors.update(_make_adapter_pair(_SRC_LAYER, atype, 0))
         # Add malformed tensor with trailing .extra
         malformed = (
@@ -261,7 +260,7 @@ class TestZamba2AdapterValidation(unittest.TestCase):
         hp["layers_block_type"] = ["mamba", "mamba", "hybrid", "mamba", "mamba", "hybrid"]
         tensors_2h = _minimal_tensors(hp)
         for atype in ("linear_q_adapter_list", "linear_k_adapter_list",
-                       "linear_v_adapter_list", "gate_up_proj_adapter_list"):
+                      "linear_v_adapter_list", "gate_up_proj_adapter_list"):
             for visit in range(2):
                 tensors_2h.update(_make_adapter_pair(_SRC_LAYER, atype, visit))
         # This should succeed (second hybrid layer uses tied weights from layer 2)
@@ -273,7 +272,7 @@ class TestZamba2AdapterValidation(unittest.TestCase):
         tensors = _minimal_tensors()
         # Add adapters in reverse visit order
         for atype in ("linear_q_adapter_list", "linear_k_adapter_list",
-                       "linear_v_adapter_list", "gate_up_proj_adapter_list"):
+                      "linear_v_adapter_list", "gate_up_proj_adapter_list"):
             # Up first, then down (reversed seq order)
             tensors[_adapter_name(_SRC_LAYER, atype, 0, 1)] = torch.randn(16, 4)
             tensors[_adapter_name(_SRC_LAYER, atype, 0, 0)] = torch.randn(4, 16)
@@ -289,7 +288,7 @@ class TestZamba2AdapterValidation(unittest.TestCase):
         tensors = _minimal_tensors(hp)
         for src_layer in [1, 3]:
             for atype in ("linear_q_adapter_list", "linear_k_adapter_list",
-                           "linear_v_adapter_list", "gate_up_proj_adapter_list"):
+                          "linear_v_adapter_list", "gate_up_proj_adapter_list"):
                 tensors.update(_make_adapter_pair(src_layer, atype, 0))
         model = _build_model(tensors, hp)
         # Both source layers should have cached adapters
@@ -300,7 +299,7 @@ class TestZamba2AdapterValidation(unittest.TestCase):
         """Verify _adapter_names tracks all recognized adapter tensor names."""
         tensors = _minimal_tensors()
         for atype in ("linear_q_adapter_list", "linear_k_adapter_list",
-                       "linear_v_adapter_list", "gate_up_proj_adapter_list"):
+                      "linear_v_adapter_list", "gate_up_proj_adapter_list"):
             tensors.update(_make_adapter_pair(_SRC_LAYER, atype, 0))
         model = _build_model(tensors)
         self.assertEqual(len(model._adapter_names), 8)
@@ -311,7 +310,7 @@ class TestZamba2AdapterValidation(unittest.TestCase):
         """Verify modify_tensors returns nothing for recognized adapter names."""
         tensors = _minimal_tensors()
         for atype in ("linear_q_adapter_list", "linear_k_adapter_list",
-                       "linear_v_adapter_list", "gate_up_proj_adapter_list"):
+                      "linear_v_adapter_list", "gate_up_proj_adapter_list"):
             tensors.update(_make_adapter_pair(_SRC_LAYER, atype, 0))
         model = _build_model(tensors)
         adapter_name = _adapter_name(_SRC_LAYER, "linear_q_adapter_list", 0, 0)
