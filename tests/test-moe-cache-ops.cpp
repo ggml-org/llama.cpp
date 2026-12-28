@@ -451,7 +451,7 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
 // share_q: if not 0, the assign leaves this share of the misses to the host, in 1/65536, with n_zero slots for them after the cached ones
 static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches,
-        uint32_t share_q, int n_zero) {
+        uint32_t share_q, int n_zero, bool fused_book = false) {
     const bool share    = share_q > 0;
     const int n_planes  = share ? 5 : 4;
     const int n_class   = 8;
@@ -527,7 +527,8 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
 
         // the assign takes the lists from the last book op of the cache, so the two are computed in order
         ggml_tensor * args[] = { rd.ids, c.map, c.lru_last, c.crf, c.last_use, c.clock, decay, c.carry };
-        rd.slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, n_planes, 1, 1, args, share ? 8 : 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+        rd.slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, n_planes, 1, 1, args, share ? 8 : 7, nullptr, 1,
+                const_cast<char *>(fused_book ? "ggml_internal_cache_assign_book" : "ggml_internal_cache_assign"));
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
@@ -547,12 +548,14 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         }
         ggml_build_forward_expand(gf, filled);
 
-        ggml_tensor * book_args[] = { rd.slots, c.crf, c.last_use, c.clock, decay };
-        c.lru_last = ggml_custom_inplace(ctx, c.lru_last, book_args, 5, nullptr, 1, const_cast<char *>("ggml_internal_cache_book"));
-        c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
-        c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
-        c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
-        ggml_build_forward_expand(gf, c.lru_last);
+        if (!fused_book) {
+            ggml_tensor * book_args[] = { rd.slots, c.crf, c.last_use, c.clock, decay };
+            c.lru_last = ggml_custom_inplace(ctx, c.lru_last, book_args, 5, nullptr, 1, const_cast<char *>("ggml_internal_cache_book"));
+            c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
+            c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+            c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+            ggml_build_forward_expand(gf, c.lru_last);
+        }
 
         // the rows of the selected experts by their slots in the result of the copies, every other round through a reshape of it
         if (r % 2 == 1) {
@@ -571,6 +574,23 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
     }
 
     if (!supported(backend, gf)) {
+        if (fused_book) {
+            const round & rd0 = rounds[0];
+            const cache & c0 = caches[rd0.ic];
+            ggml_tensor * p_args[] = { rd0.ids, c0.map, c0.lru, c0.crf, c0.last_use, c0.clock, decay, c0.carry };
+            ggml_tensor * probe = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, n_planes, 1, 1, p_args, share ? 8 : 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
+            probe->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd0.il;
+            probe->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+            probe->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+            if (share) {
+                probe->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) share_q;
+                probe->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
+            }
+            if (ggml_backend_supports_op(backend, probe)) {
+                err = "ggml_internal_cache_assign_book not supported on device supporting ggml_internal_cache_assign";
+                return TEST_FAIL;
+            }
+        }
         return TEST_NOT_SUPPORTED;
     }
 
@@ -1183,6 +1203,111 @@ static test_result test_host_large(ggml_backend_dev_t dev, std::string & err) {
     return decode(32, 4) && decode(64, 4) ? TEST_OK : TEST_FAIL;
 }
 
+// 32 queued rounds sharing 1 set of 3 asymmetric banks (bank 0 large, banks 1-2 tiny), exercising cross-round slot reuse and immediate reads after join
+static test_result test_fill_asymmetric(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+    const int n_rounds   = 32;
+    const int n_slots    = 12;
+    const int n_src      = 24;
+    const int n_fill     = 4;
+    const int64_t ne_b[3][3] = {
+        { 4096, 16, n_slots },
+        { 8,     1, n_slots },
+        { 8,     1, n_slots },
+    };
+
+    ggml_context_ptr ctx_ptr = make_context(1024);
+    ggml_context * ctx = ctx_ptr.get();
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+
+    ggml_tensor * banks[3];
+    for (int b = 0; b < 3; b++) {
+        banks[b] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne_b[b][0], ne_b[b][1], ne_b[b][2]);
+    }
+
+    struct round {
+        ggml_tensor * fills_in;
+        ggml_tensor * outs[3];
+        std::vector<ggml_tensor *> fills;
+    };
+    std::vector<round> rounds(n_rounds);
+
+    for (int r = 0; r < n_rounds; r++) {
+        round & rd = rounds[r];
+        rd.fills_in = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_fill, 2);
+        ggml_tensor * cur = rd.fills_in;
+        for (int b = 0; b < 3; b++) {
+            cur = ggml_custom_inplace(ctx, cur, &banks[b], 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+            set_host(cur, nullptr);
+            cur->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+            rd.fills.push_back(cur);
+        }
+        ggml_build_forward_expand(gf, cur);
+        ggml_tensor * dst_idx = ggml_view_1d(ctx, cur, n_fill, 0);
+        for (int b = 0; b < 3; b++) {
+            rd.outs[b] = ggml_get_rows(ctx, ggml_reshape_2d(ctx, banks[b], ne_b[b][0]*ne_b[b][1], n_slots), dst_idx);
+            ggml_build_forward_expand(gf, rd.outs[b]);
+        }
+    }
+
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    std::vector<float *> hosts(3, nullptr);
+    host_memory hm[3];
+    for (int b = 0; b < 3; b++) {
+        const size_t n_per = ne_b[b][0] * ne_b[b][1];
+        hosts[b] = (float *) hm[b].alloc(dev, n_src * n_per * sizeof(float));
+        for (size_t i = 0; i < (size_t) n_src * n_per; i++) {
+            hosts[b][i] = (float) (b * 1000000 + (int) (i % 999983));
+        }
+    }
+    for (int r = 0; r < n_rounds; r++) {
+        for (int b = 0; b < 3; b++) {
+            set_host(rounds[r].fills[b], hosts[b]);
+        }
+    }
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+
+    for (int b = 0; b < 3; b++) {
+        std::vector<float> poison(ne_b[b][0] * ne_b[b][1] * n_slots, -12345.0f);
+        set_tensor(banks[b], poison);
+    }
+
+    bool ok = true;
+    std::default_random_engine rng(12345);
+    for (int run = 0; run < 5 && ok; run++) {
+        std::vector<std::vector<int32_t>> lists(n_rounds);
+        for (int r = 0; r < n_rounds; r++) {
+            std::vector<int32_t> list(2 * n_fill);
+            for (int k = 0; k < n_fill; k++) {
+                list[k]          = (r + k) % n_slots;
+                list[n_fill + k] = (int32_t) (rng() % n_src);
+            }
+            lists[r] = list;
+            set_tensor(rounds[r].fills_in, list);
+        }
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        for (int r = 0; r < n_rounds && ok; r++) {
+            for (int b = 0; b < 3 && ok; b++) {
+                const size_t n_per = ne_b[b][0] * ne_b[b][1];
+                std::vector<float> ref(n_fill * n_per);
+                for (int k = 0; k < n_fill; k++) {
+                    const float * src = hosts[b] + lists[r][n_fill + k] * n_per;
+                    std::copy(src, src + n_per, ref.begin() + k * n_per);
+                }
+                ok = ok && check(err, "asym run " + std::to_string(run) + " r" + std::to_string(r) + " b" + std::to_string(b), rounds[r].outs[b], ref);
+            }
+        }
+    }
+    return ok ? TEST_OK : TEST_FAIL;
+}
+
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -1197,14 +1322,14 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
-static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0, bool fused_book = false) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
-    const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
+    const std::string name = std::string(fused_book ? "cache_fused: " : "cache: ") + "n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
         ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches) +
         (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero);
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, fused_book);
     } };
 }
 
@@ -1250,6 +1375,7 @@ int main(void) {
         fill_case(GGML_TYPE_F32,  { 3, 5, 9 },   2, 16, 9),
         fill_case(GGML_TYPE_Q4_0, { 64, 6, 9 },  2, 16, 6),
         fill_case(GGML_TYPE_Q8_0, { 32, 3, 9 },  2, 16, 6),
+        { "fill_asymmetric_32r_3b", test_fill_asymmetric },
 
         cache_case(16,  2, 12, 4, 1),
         cache_case(16,  2, 12, 4, 3),
@@ -1268,6 +1394,18 @@ int main(void) {
         cache_case(300, 1, 16, 8, 2, 1, 1, 0.9f,  2), // fewer slots for the host than experts per token
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
+
+        // fused assign+book via distinct op id ggml_internal_cache_assign_book
+        cache_case(16,  2, 12, 4, 1, 1, 1, 0.0f,  0, true),
+        cache_case(16,  2, 12, 4, 3, 1, 1, 0.0f,  0, true),
+        cache_case(64,  3, 24, 8, 1, 3, 1, 0.0f,  0, true),
+        cache_case(64,  1, 40, 8, 4, 2, 1, 0.0f,  0, true),
+        cache_case(300, 1, 70, 8, 8, 3, 1, 0.0f,  0, true),
+        cache_case(8,   2, 8,  4, 4, 1, 1, 0.0f,  0, true),
+        cache_case(64,  2, 24, 8, 1, 3, 2, 0.0f,  0, true),
+        cache_case(16,  2, 12, 4, 1, 1, 1, 0.5f,  4, true),
+        cache_case(64,  3, 24, 8, 1, 3, 1, 0.25f, 8, true),
+        cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8, true),
 
         host_case(64,   8,  true),
         host_case(301,  5,  true),

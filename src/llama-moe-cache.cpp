@@ -1953,10 +1953,10 @@ struct llama_moe_cache::impl {
     // the slots of the cached experts (-1 for the others) and the slots of the copied experts (-1 for the others)
     // share: once the cache is full, the device leaves the CPU share of the misses to the host as moe_cache_lru::plan does: they get zero slots,
     //        are in neither of the two planes of slots, and one more plane has these experts, -1 for the others
-    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false) const {
+    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false, bool fused_book = false) const {
         ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay, g.dev.carry };
         ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), share ? 5 : 4, 1, 1, args, share ? 8 : 7, nullptr, 1,
-            const_cast<char *>("ggml_internal_cache_assign"));
+            const_cast<char *>(fused_book ? "ggml_internal_cache_assign_book" : "ggml_internal_cache_assign"));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
@@ -3425,6 +3425,17 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
 }
 
+bool llama_moe_cache::can_lookup_in_graph(const llm_graph_context & g, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
+    if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
+        return false;
+    }
+    const int32_t ig = pimpl->layers[il].ig;
+    if (ig < 0 || !pimpl->lookup_in_graph(g, ig)) {
+        return false;
+    }
+    return pimpl->get_slot_map(il, n_tokens, n_expert_used, false) != nullptr;
+}
+
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
@@ -3492,10 +3503,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens));
         }
 
+        static const bool env_fuse_book = []() {
+            const char * s = getenv("LLAMA_MOE_CACHE_FUSE_BOOK");
+            return s != nullptr && atoi(s) != 0;
+        }();
+        bool fuse_book = env_fuse_book;
         // looped layers share the cache entries of the layer that owns their experts
         const int32_t key_il = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
         // the device looks up the slots and copies the missing experts from host memory: no split, the host does not read the selected experts
-        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share);
+        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share, fuse_book);
+        if (fuse_book && !ggml_backend_supports_op(pimpl->backend(il), assign)) {
+            fuse_book = false;
+            assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share, false);
+        }
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return skip();
         }
@@ -3515,18 +3535,24 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
         ggml_build_forward_expand(g.gf, filled);
 
-        ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], key_il, assign);
-        ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
-        ggml_build_forward_expand(g.gf, book);
+        if (!fuse_book) {
+            ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], key_il, assign);
+            ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
+            ggml_build_forward_expand(g.gf, book);
+        }
 
         auto plane = [&](ggml_tensor * lookup, int k) {
             return ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), k*lookup->nb[1]);
         };
 
+        static const bool env_early_single_pass = []() {
+            const char * s = getenv("LLAMA_MOE_CACHE_EARLY_SINGLE_PASS");
+            return s != nullptr && atoi(s) != 0;
+        }();
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        const bool two_pass = !layer.biases && g.loras->empty() && !(layer.early && env_early_single_pass);
 
         llama_moe_cache_lookup res;
         res.il    = il;

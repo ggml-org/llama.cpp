@@ -20,6 +20,7 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
+    bool          early = false;     // true when routing and lookup were scheduled ahead of attention/recurrence
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -75,6 +76,9 @@ public:
     void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
+
+    // true if layer il will run in-graph MoE cache lookup for this ubatch (not host slot-map fallback)
+    bool can_lookup_in_graph(const llm_graph_context & g, int32_t il, int64_t n_tokens, int64_t n_expert_used) const;
 
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
