@@ -335,6 +335,7 @@ struct llama_layer {
     struct ggml_tensor * attn_v_gate   = nullptr;
     struct ggml_tensor * attn_v_gate_b = nullptr;
     struct ggml_tensor * attn_v_exps   = nullptr;
+    struct ggml_tensor * attn_v_residual = nullptr;
 
     // relative position bias
     struct ggml_tensor * attn_rel_b       = nullptr;

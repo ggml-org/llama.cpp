@@ -17,6 +17,16 @@ void llama_model_glm4_moe::load_arch_hparams(llama_model_loader & ml) {
         hparams.expert_gating_func =  LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID;
     }
 
+    ml.get_key(LLM_KV_ATTENTION_VALUE_RESIDUAL, hparams.attn_value_residual, false);
+    if (hparams.attn_value_residual) {
+        if (hparams.n_layer_nextn > 0) {
+            throw std::runtime_error("glm4moe.attention.value_residual is unsupported with glm4moe.nextn_predict_layers > 0");
+        }
+        if (hparams.n_layer() < 2) {
+            throw std::runtime_error("glm4moe.attention.value_residual requires at least 2 layers");
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 46: type = LLM_TYPE_106B_A12B; break; // GLM-4.5-Air
         case 48: type = LLM_TYPE_102B_A12B; break; // Solar Open
@@ -52,6 +62,15 @@ void llama_model_glm4_moe::load_arch_tensors(llama_model_loader & ml) {
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), { n_embd }, flags);
 
+        if (hparams.attn_value_residual) {
+            for (const auto tensor : { LLM_TENSOR_ATTN_V, LLM_TENSOR_ATTN_QKV }) {
+                const std::string name = tn(tensor, "bias", i).str();
+                if (ml.has_tensor(name.c_str())) {
+                    throw std::runtime_error(format("tensor '%s' is unsupported with value residual attention", name.c_str()));
+                }
+            }
+        }
+
         // GLM-style attention with bias terms
         create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, flags);
 
@@ -62,6 +81,13 @@ void llama_model_glm4_moe::load_arch_tensors(llama_model_loader & ml) {
             tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED | flags);
         layer.attn_k_norm = create_tensor(
             tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, TENSOR_NOT_REQUIRED | flags);
+
+        if (hparams.attn_value_residual && i > 0) {
+            layer.attn_v_residual = create_tensor(tn(LLM_TENSOR_ATTN_V_RESIDUAL, "weight", i), { 1 }, 0);
+            if (layer.attn_v_residual->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("tensor '%s' must be F32", ggml_get_name(layer.attn_v_residual)));
+            }
+        }
 
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, flags);
 
@@ -301,6 +327,7 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     // NextN layers are processed by graph_mtp.
+    ggml_tensor * v_first = nullptr;
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
 
@@ -329,6 +356,15 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
 
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
+            if (hparams.attn_value_residual) {
+                if (il == 0) {
+                    v_first = ggml_is_contiguous(Vcur) ? Vcur : ggml_cont(ctx0, Vcur);
+                } else {
+                    ggml_tensor * lambda = model.layers[il].attn_v_residual;
+                    ggml_tensor * complement = ggml_scale_bias(ctx0, lambda, -1.0f, 1.0f);
+                    Vcur = ggml_add(ctx0, ggml_mul(ctx0, Vcur, lambda), ggml_mul(ctx0, v_first, complement));
+                }
+            }
             cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,

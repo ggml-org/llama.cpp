@@ -286,6 +286,7 @@ struct llama_hparams {
 
     float    f_attn_value_scale = 0.0f;
 
+    bool attn_value_residual = false;
     bool causal_attn   = true;
     bool use_alibi     = false;
     bool attn_soft_cap = false;
