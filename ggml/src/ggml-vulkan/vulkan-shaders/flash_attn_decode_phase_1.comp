@@ -188,7 +188,7 @@ void main() {
             const uint ksh_offset = (row_idx * TK + sh_chunk_r * TK * p_per_loop) / 4 + sh_chunk_c;
 #ifdef KV_ROWS
             const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
-            F16V4Poolsh.F16V4sh[ksh_offset] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
+            F16V4Poolsh.F16V4sh[ksh_offset] = kr >= 0 ? KV_LOAD4(k_head_base + uint(kr) * (k_dim / 4) + col_idx) : f16vec4(0.0f);
 #else
             F16V4Poolsh.F16V4sh[ksh_offset] = KV_LOAD4(k_offset);
 #endif
@@ -208,7 +208,7 @@ void main() {
                     k_offset = min(k_offset, k_seq_boundary);
 #ifdef KV_ROWS
                     const int kr = kv_row(kv_rows_base, p_idx * p_reduce + row_idx);
-                    kv4_temp[idx] = kr >= 0 ? data_kv4[k_head_base + uint(kr) * k_dim / 4 + col_idx] : f16vec4(0.0f);
+                    kv4_temp[idx] = kr >= 0 ? KV_LOAD4(k_head_base + uint(kr) * (k_dim / 4) + col_idx) : f16vec4(0.0f);
 #else
                     kv4_temp[idx] = KV_LOAD4(k_offset);
 #endif
@@ -242,7 +242,7 @@ void main() {
                             const uint ksh_temp_offset = sg * TM * TK / 4 + idx * SubGroupSize + lane;
 #ifdef KV_ROWS
                             const int kr = kv_row(kv_rows_base, k_base_row + row_idx);
-                            f16vec4 kv4_temp = kr >= 0 ? data_kv4[k_head_base + uint(kr) * p.nbk1 / 4 + loop * TK / 4 + col_idx] : f16vec4(0.0f);
+                            f16vec4 kv4_temp = kr >= 0 ? KV_LOAD4(k_head_base + uint(kr) * (k_dim / 4) + loop * TK / 4 + col_idx) : f16vec4(0.0f);
 #else
                             f16vec4 kv4_temp = (k_base_row + row_idx) < p.nek1 ? KV_LOAD4(k_temp_offset) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
