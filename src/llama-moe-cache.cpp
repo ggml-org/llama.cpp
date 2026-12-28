@@ -1096,6 +1096,7 @@ struct llama_moe_cache::impl {
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
+        size_t tokens = 0;
     };
 
     static constexpr int64_t max_batch = 32;
@@ -2973,8 +2974,9 @@ struct llama_moe_cache::impl {
             if (n == 0) {
                 return;
             }
-            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
-                name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+            const std::string per_token = st.tokens > 0 ? format(", %.1f MiB per token", st.bytes/1024.0/1024.0/st.tokens) : "";
+            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB%s\n",
+                name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0, per_token.c_str());
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
@@ -3253,6 +3255,11 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
     return true;
+}
+
+void llama_moe_cache::count_tokens(uint32_t n_tokens) {
+    // the same split as the lookups: up to max_in_graph tokens is a small ubatch
+    (n_tokens <= impl::max_in_graph ? pimpl->stats_small : pimpl->stats_large).tokens += n_tokens;
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
