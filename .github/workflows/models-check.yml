@@ -102,27 +102,16 @@ jobs:
           hf_bucket: ggml-org/cache
           save: true
 
-      # - name: Generate models
-      #   id: generate_models
-      #   run: |
-      #     rm -rf build-ci-models && mkdir -p build-ci-models
-      #     ./build/bin/test-llama-archs -o build-ci-models
-
-      # TODO: add for backends as they adopt the fusion debug API
-      # - name: Test fusion
-      #   id: test_fusion
-      #   run: |
-      #     ./build/bin/test-fusion --models build-ci-models --device CUDA0 --check tests/fusion/CUDA.csv
-
-      # TODO: temporary, remove once tests/fusion/CUDA.csv is recorded
-      - name: Record fusion baseline
-        id: record_fusion
+      - name: Generate models
+        id: generate_models
         run: |
           rm -rf build-ci-models && mkdir -p build-ci-models
           ./build/bin/test-llama-archs -o build-ci-models
-          ./build/bin/test-fusion --models build-ci-models --device CUDA0 --record CUDA.csv || echo "record exit code: $?"
-          cat CUDA.csv
-          ./build/bin/test-fusion --models build-ci-models --device CUDA0 --check CUDA.csv
+
+      - name: Test fusion
+        id: test_fusion
+        run: |
+          ./build/bin/test-fusion --models build-ci-models --device CUDA0 --check tests/fusion/CUDA.csv
 
       - name: Test archs
         id: test_archs
