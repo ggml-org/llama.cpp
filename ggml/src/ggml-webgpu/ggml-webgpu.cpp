@@ -5678,7 +5678,8 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                               src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                               op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
                               s_v <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup &&
-                              ggml_are_same_stride(src0, src1);
+                              ggml_are_same_stride(src0, src1) &&
+                              ((const int32_t *) op->op_params)[3] == 0; // the ragged layout (op param 3) is not implemented
             }
             break;
         case GGML_OP_CLAMP:

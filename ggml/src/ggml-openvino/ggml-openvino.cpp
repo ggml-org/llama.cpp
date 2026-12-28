@@ -3185,6 +3185,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (op->type == GGML_TYPE_BF16) {
             return {false, "SSM_CONV with BF16 type is not supported"};
         }
+        if (((const int32_t *) op->op_params)[3] != 0) {
+            return {false, "GATED_DELTA_NET with the ragged layout is not supported"};
+        }
         break;
     }
     case GGML_OP_GATED_DELTA_NET: {

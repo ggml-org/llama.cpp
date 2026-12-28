@@ -12,16 +12,16 @@
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
-    const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
-    int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33,
+        const int * q_slices_ptr, const int n_slices) {
+    const half2 * GGML_CUDA_RESTRICT mask     = mask_ptr;
+    int         * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
+    const int   * GGML_CUDA_RESTRICT q_slices = q_slices_ptr;
 
     const int ne31     = gridDim.x;
     const int tid      = threadIdx.x;
     const int sequence = blockIdx.y;
     const int jt       = blockIdx.x;
-
-    mask += fastmodulo(sequence, ne33)*s33 + jt*ncols1*s31;
 
     __shared__ int buf_iw[WARP_SIZE];
     if (tid < WARP_SIZE) {
@@ -30,13 +30,37 @@ static __global__ void flash_attn_mask_to_KV_max(
     ggml_cuda_pdl_sync();
     __syncthreads();
 
-    int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
+    // the columns of this tile and their slice
+    int col0   = jt*ncols1;
+    int n_cols = ncols1;
+    int slice  = sequence;
+    if (q_slices != nullptr) {
+        // length aware kv_rows: q_slices has the first column and the column count of each slice
+        int jt_slice = jt;
+
+        n_cols = 0;
+        for (slice = 0; slice < n_slices; ++slice) {
+            const int n      = q_slices[2*slice + 1];
+            const int ntiles = (n + ncols1 - 1) / ncols1;
+            if (jt_slice < ntiles) {
+                col0   = q_slices[2*slice] + jt_slice*ncols1;
+                n_cols = min(ncols1, n - jt_slice*ncols1);
+                break;
+            }
+            jt_slice -= ntiles;
+        }
+    }
+
+    mask += fastmodulo(sequence, ne33)*s33 + col0*s31;
+
+    // a tile without columns skips all of K/V
+    int KV_max_sj = n_cols > 0 ? (ne30 - 1) * FATTN_KQ_STRIDE : -FATTN_KQ_STRIDE;
     for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
         int all_inf = 1;
 
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
-            const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
+            const float2 tmp = __half22float2(mask[(q_slices != nullptr ? min(j, n_cols - 1) : j)*s31 + KV_max_sj/2 + tid]);
             all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
         }
 
@@ -64,15 +88,24 @@ static __global__ void flash_attn_mask_to_KV_max(
     }
 
     KV_max[sequence*ne31 + jt] = KV_max_sj;
+
+    if (q_slices != nullptr) {
+        int * q_tile = KV_max + ne31 + 3*jt;
+
+        q_tile[0] = col0;
+        q_tile[1] = n_cols;
+        q_tile[2] = slice;
+    }
 }
 
 template <int ncols1>
-void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33) {
-    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33);
+void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33,
+                                 const int * q_slices, int n_slices) {
+    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, params, mask, KV_max, iter_k, s31, ne33, s33, q_slices, n_slices);
 }
 
 #define DECL_FATTN_MASK(ncols1) \
-    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t)
+    template void launch_fattn_mask_to_KV_max<ncols1>(const ggml_cuda_kernel_launch_params &, const half2 *, int *, int, int64_t, uint3, int64_t, const int *, int)
 
 DECL_FATTN_MASK(1);
 DECL_FATTN_MASK(2);
@@ -485,11 +518,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * Q = dst->src[0];
 
+    // length aware kv_rows: the q columns of a slice, the largest count of the slices
+    const int64_t n_cols = dst->src[8] ? ggml_get_op_params_i32(dst, 5) : Q->ne[1];
+
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        if (!(has_wide_sparse && n_cols > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -497,20 +533,20 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 #endif // !defined(GGML_USE_MUSA)
 
     if constexpr (ncols2 <= 8) {
-        if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
+        if (turing_mma_available(cc) && n_cols <= 8/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
     }
 
     if constexpr (ncols2 <= 16) {
-        if (Q->ne[1] <= 16/ncols2) {
+        if (n_cols <= 16/ncols2) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
     }
 
-    if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
+    if (n_cols <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
             (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2, type_K, type_V>(ctx, dst);
         return;
@@ -950,6 +986,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // with kv_rows the kernel iterates over the mask columns
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
 
+    // length aware kv_rows (src[8]): only the MMA kernel reads the table of the tiles, the mask scan that makes it
+    // needs a padded mask without a head dimension
+    const bool ragged_rows = dst->src[8] != nullptr;
+    if (ragged_rows && (ggml_flash_attn_ext_has_bias(dst) || !mask || mask->ne[2] != 1 || n_kv % FATTN_KQ_STRIDE != 0)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
 
@@ -1080,7 +1123,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
-        if (vec_rows) {
+        if (vec_rows && !ragged_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;

@@ -572,6 +572,11 @@ static bool htp_kparams_solve_gated_delta_net(
     const struct ggml_tensor * dst     = op;
     const bool replay = pend_k != nullptr;
 
+    // the ragged layout (op param 3) is not implemented
+    if (ggml_get_op_params_i32(op, 3) != 0) {
+        return false;
+    }
+
     auto is_act_type = [](ggml_type t) {
         return t == GGML_TYPE_F32 || t == GGML_TYPE_F16;
     };

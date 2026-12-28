@@ -2033,6 +2033,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                 if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
                     return false;
                 }
+                // the ragged layout (op param 3) is not implemented
+                if (ggml_get_op_params_i32(op, 3) != 0) {
+                    return false;
+                }
                 const int64_t S_v = op->src[2]->ne[0];
                 return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
             }
