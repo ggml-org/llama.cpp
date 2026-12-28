@@ -1,5 +1,15 @@
 export { ModelCapability, ModelDraftSidecar, ModelModality } from '@ggml-org/llama-ui/models';
 
+/** How the model selector names a model. */
+export enum ModelNameStyle {
+	/** Organization, quantization and draft badges, tags and aliases too. */
+	DETAILED = 'detailed',
+	/** The full identifier, as llama-server lists it. */
+	RAW = 'raw',
+	/** The model's name, its parameters, quantization and drafts in the list. */
+	SHORT = 'short'
+}
+
 /**
  * Non-draft sidecar file types. A sidecar is any auxiliary GGUF file
  * accompanying the main model weights.

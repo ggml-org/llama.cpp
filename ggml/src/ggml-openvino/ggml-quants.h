@@ -29,7 +29,6 @@ OvWeight process_weight_tensor(
     const ggml_tensor * tensor,
     const void * data,                 // Source data pointer (may differ from tensor->data)
     void * output_base_ptr = nullptr,  // Base pointer for output buffers (or nullptr for internal allocation)
-    bool use_bias = false);            // Use an exact f16 zero point (vs. a rounded integer one);
-                                       // always used for for_gather_matmul (3D MoE expert) weights
-                                       // regardless of this flag, and also settable explicitly for
-                                       // test-backend-ops.
+    bool use_bias = false);            // Use an exact f16 zero point (vs. a rounded integer one).
+                                       // MoE expert weights that are not requantized always use one.
+                                       // Also settable explicitly for test-backend-ops.

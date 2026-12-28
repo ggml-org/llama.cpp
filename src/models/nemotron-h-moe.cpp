@@ -7,6 +7,18 @@ std::unique_ptr<llm_graph_context> llama_model_nemotron_h_moe::build_arch_graph(
     return std::make_unique<graph>(params);
 }
 
+llama_memory_i * llama_model_nemotron_h_moe::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        memory_layers layers;
+        layers.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+
+        return create_memory_attn(params, cparams, layers);
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 // MTP draft head for Nemotron-H MoE
 llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {

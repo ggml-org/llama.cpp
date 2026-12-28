@@ -195,8 +195,11 @@ class ToolsStore {
 		} catch (err) {
 			this._error = err instanceof Error ? err.message : String(err);
 
-			// 403 from /tools means the server was started without --tools
-			if (err instanceof ApiError && err.status === HTTP_STATUS.FORBIDDEN) {
+			// 403 or 404 from /tools: the server runs without its tools, so it is not asked again
+			if (
+				err instanceof ApiError &&
+				(err.status === HTTP_STATUS.FORBIDDEN || err.status === HTTP_STATUS.NOT_FOUND)
+			) {
 				this._toolsEndpointUnreachable = true;
 				console.info('[ToolsStore] Server tools are disabled on the server');
 			} else {

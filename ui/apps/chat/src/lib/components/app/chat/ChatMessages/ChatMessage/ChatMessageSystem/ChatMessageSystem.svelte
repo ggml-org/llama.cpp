@@ -6,7 +6,6 @@
 	import { INPUT_CLASSES } from '#lib/constants/index.ts';
 	import { getChatMessageEditContext } from '#lib/contexts/index.ts';
 	import { KeyboardKey } from '#lib/enums/index.ts';
-	import { settingsStore } from '#lib/stores/index.ts';
 	import { autoResizeTextarea, isIMEComposing } from '#lib/utils/index.ts';
 
 	interface Props {
@@ -37,7 +36,6 @@
 	let contentHeight = $state(0);
 
 	const MAX_HEIGHT = 200; // pixels
-	const currentConfig = settingsStore.config;
 
 	let showExpandButton = $derived(contentHeight > MAX_HEIGHT);
 
@@ -137,18 +135,9 @@
 								? `max-height: ${MAX_HEIGHT}px;`
 								: 'max-height: none;'}
 						>
-							{#if currentConfig.renderUserContentAsMarkdown}
-								<div bind:this={messageElement} class={isExpanded ? 'cursor-text' : ''}>
-									<MarkdownContent class="markdown-system-content" content={message.content} />
-								</div>
-							{:else}
-								<span
-									bind:this={messageElement}
-									class="text-md whitespace-pre-wrap {isExpanded ? 'cursor-text' : ''}"
-								>
-									{message.content}
-								</span>
-							{/if}
+							<div bind:this={messageElement} class={isExpanded ? 'cursor-text' : ''}>
+								<MarkdownContent class="markdown-system-content" content={message.content} />
+							</div>
 
 							{#if !isExpanded && showExpandButton}
 								<div

@@ -6,7 +6,7 @@ import {
 	encodeFileLinkPath,
 	fileMentionLinkRe,
 	getMentionBadgeIconPaths,
-	getMentionBadgeLabel,
+	getMentionBadgeTitle,
 	MENTION_BADGE_FILE_ICON_PATHS,
 	MENTION_BADGE_FOLDER_ICON_PATHS,
 	splitMentionSegments
@@ -86,26 +86,20 @@ describe('getMentionBadgeIconPaths', () => {
 	});
 });
 
-describe('getMentionBadgeLabel', () => {
-	it('returns the name by default', () => {
-		expect(getMentionBadgeLabel('bar', '/Users/foo/bar/', false)).toBe('bar');
-	});
-
-	it('renders the decoded full path without the trailing separator', () => {
-		expect(getMentionBadgeLabel('bar', '/Users/foo/bar/', true)).toBe('/Users/foo/bar');
-		expect(getMentionBadgeLabel('shot', '/Users/foo/Screenshot%20(1).png', true)).toBe(
+describe('getMentionBadgeTitle', () => {
+	it('gives the decoded full path without the trailing separator', () => {
+		expect(getMentionBadgeTitle('/Users/foo/bar/')).toBe('/Users/foo/bar');
+		expect(getMentionBadgeTitle('/Users/foo/Screenshot%20(1).png')).toBe(
 			'/Users/foo/Screenshot (1).png'
 		);
 	});
 
 	it('abbreviates a known home prefix to a tilde', () => {
-		expect(getMentionBadgeLabel('main.rs', '/home/user/src/main.rs', true, '/home/user')).toBe(
-			'~/src/main.rs'
-		);
+		expect(getMentionBadgeTitle('/home/user/src/main.rs', '/home/user')).toBe('~/src/main.rs');
 	});
 
-	it('falls back to the name when the decoded path is empty', () => {
-		expect(getMentionBadgeLabel('root', '/', true)).toBe('root');
+	it('keeps the path when the decoded one is empty', () => {
+		expect(getMentionBadgeTitle('/')).toBe('/');
 	});
 });
 

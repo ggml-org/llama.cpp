@@ -15,7 +15,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <openvino/core/except.hpp>
 #include <openvino/core/node.hpp>
@@ -104,6 +103,71 @@ void extract_mxfp4_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov
     });
 }
 
+// Converts MXFP4 blocks to i4 with one f16 scale per block (see ggml_openvino_mxfp4_experts_as_i4). A block is its
+// E8M0 scale times the levels {0, +-1, +-2, +-3, +-4, +-6, +-8, +-12} / 2, which 16 evenly spaced i4 levels cannot
+// all hold. The i4 step is max / k for the level of largest magnitude, with the k and sign of the lowest squared
+// error; these 10 candidates come within 4% of the error of a fine search on gpt-oss-20b.
+void extract_mxfp4_as_i4_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    GGML_ASSERT(weights_arr.get_element_type() == ov::element::i4);
+    static constexpr int8_t levels[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static constexpr float divisors[] = {6.0f, 6.5f, 7.0f, 7.5f, 8.0f};
+
+    const auto * data = static_cast<const uint8_t *>(tensor->data);
+    auto * weights = static_cast<uint8_t *>(weights_arr.data());
+    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
+
+    ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
+        const uint8_t * block = data + i * MXFP4_BLOCK_BYTES;
+        const uint8_t * qs = block + sizeof(uint8_t);
+        int count[16] = {};
+        for (size_t j = 0; j < MXFP4_BLOCK_QS_SIZE; ++j) {
+            count[qs[j] & 0x0F]++;
+            count[qs[j] >> 4]++;
+        }
+        int max = 0;
+        for (int c = 0; c < 16; ++c) {
+            if (count[c] > 0 && std::abs(levels[c]) > std::abs(max)) {
+                max = levels[c];
+            }
+        }
+        auto quantize = [](int level, float step) {
+            return std::clamp(static_cast<int>(std::nearbyint(level / step)), -8, 7);
+        };
+        float step = 0.0f;
+        float best_err = INFINITY;
+        for (float k : divisors) {
+            for (float sign : {1.0f, -1.0f}) {
+                if (max == 0) {
+                    continue;
+                }
+                // the scale is stored in f16, so the error is that of the f16 step
+                const float s = static_cast<float>(ov::float16(sign * std::abs(max) / k));
+                float err = 0.0f;
+                for (int c = 0; c < 16; ++c) {
+                    const float e = levels[c] - quantize(levels[c], s) * s;
+                    err += count[c] * e * e;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    step = s;
+                }
+            }
+        }
+        // the levels are twice the MXFP4 values, so the E8M0 scale is halved as in GGML_E8M0_TO_FP32_HALF
+        scales[i] = ov::float16(std::ldexp(step, static_cast<int>(block[0]) - 128));
+        auto code = [&](uint8_t nibble) {
+            return static_cast<uint8_t>((step == 0.0f ? 0 : quantize(levels[nibble], step)) & 0x0F);
+        };
+        // ggml keeps element j in the low and element j + 16 in the high nibble of byte j; OpenVINO keeps
+        // elements 2m and 2m + 1 in byte m, low nibble first
+        uint8_t * dst = weights + i * MXFP4_BLOCK_QS_SIZE;
+        for (size_t j = 0; j < MXFP4_BLOCK_QS_SIZE; j += 2) {
+            dst[j / 2] = code(qs[j] & 0x0F) | (code(qs[j + 1] & 0x0F) << 4);
+            dst[8 + j / 2] = code(qs[j] >> 4) | (code(qs[j + 1] >> 4) << 4);
+        }
+    });
+}
+
 // Extracts (weight, scales) from 2-bit tensors loaded as u2 (see ggml_openvino_u2_group_size). Layout: |16 bit scale|group x 2 bit codes|, code j at bits [2*(j%4), +1] of byte j/4.
 // OpenVINO packs u2 the same way, so the codes are copied as they are, in the {0,1,2,3} encoding; make_int2_weights subtracts the scalar zero point of 1.
 // scales_arr may hold one scale per several blocks (see q2_0_is_group_128); the first block's scale is kept.
@@ -145,44 +209,26 @@ bool q2_0_is_group_128(const ggml_tensor * tensor, const void * data) {
     return equal.load();
 }
 
-// Extracts (weight, scales, zp) from Q4_0 tensors.
+// Extracts (weight, scales) from Q4_0 tensors.
 // Data layout is: |16 bit scale|32 x 4bit weights|.
-// When zp_arr is empty (symmetric), weights are stored as signed i4 (value - 8).
-void extract_q4_0_data(const ggml_tensor * tensor,
-                       ov::Tensor & weights_arr,
-                       ov::Tensor & scales_arr,
-                       ov::Tensor & zp_arr) {
+// Weights are stored as signed i4 (value - 8).
+void extract_q4_0_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    OPENVINO_ASSERT(weights_arr.get_element_type() == ov::element::i4, "Q4_0 weights are extracted as i4");
     const uint64_t bytes_per_block = 18;  // 2 bytes scale, 32x0.5 byte weights
 
     auto * data = static_cast<uint8_t *>(tensor->data);
     auto * weights = static_cast<uint8_t *>(weights_arr.data());
     auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
 
-    bool is_symmetric = (weights_arr.get_element_type() == ov::element::i4);  // Signed i4 path
-
-    if (!is_symmetric) {
-        auto * zp = static_cast<uint8_t *>(zp_arr.data());
-        ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
-            scales[i] = ov::float16::from_bits(*((uint16_t *) (data + i * bytes_per_block)));
-            // Pack two 4-bit zero points per byte
-            if (i % 2 == 0) {
-                zp[i / 2] = 8;          // Lower nibble
-            } else {
-                zp[i / 2] |= (8 << 4);  // Upper nibble
-            }
-            unpack_32_4(data + i * bytes_per_block + 2, weights + i * 16);
-        });
-    } else {
-        // Symmetric: unpack as u4 then convert to i4 by subtracting 8 (XOR each nibble)
-        ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
-            scales[i] = ov::float16::from_bits(*((uint16_t *) (data + i * bytes_per_block)));
-            unpack_32_4(data + i * bytes_per_block + 2, weights + i * 16);
-            // Convert u4 to i4: subtract 8 from each nibble. XOR 0x88 flips each nibble by 8.
-            for (int j = 0; j < 16; ++j) {
-                weights[i * 16 + j] ^= 0x88;
-            }
-        });
-    }
+    // Unpack as u4 then convert to i4 by subtracting 8 (XOR each nibble)
+    ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
+        scales[i] = ov::float16::from_bits(*((uint16_t *) (data + i * bytes_per_block)));
+        unpack_32_4(data + i * bytes_per_block + 2, weights + i * 16);
+        // Convert u4 to i4: subtract 8 from each nibble. XOR 0x88 flips each nibble by 8.
+        for (int j = 0; j < 16; ++j) {
+            weights[i * 16 + j] ^= 0x88;
+        }
+    });
 }
 
 // Extracts (weight, scales, zp) from Q4_1 tensors.
@@ -221,7 +267,8 @@ void extract_q4_1_data(const ggml_tensor * tensor,
                     static_cast<float>(ov::float16::from_bits(*((uint16_t *) (data + i * bytes_per_block + 2))));
                 scales[i] = ov::float16(scale);
                 // zp = -min / scale (bias = min, so zp = -bias/scale), in the u4 range
-                const uint8_t zp_val = (scale != 0.0f) ? (uint8_t) std::clamp(std::lround(-min / scale), 0L, 15L) : 0;
+                const uint8_t zp_val =
+                    (scale != 0.0f) ? (uint8_t) std::lround(std::clamp(-min / scale, 0.0f, 15.0f)) : 0;
                 packed |= (i % 2 == 0) ? zp_val : (uint8_t) (zp_val << 4);
                 unpack_32_4(data + i * bytes_per_block + 4, weights + i * 16);
             }
@@ -265,7 +312,7 @@ void extract_q5_0_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov:
 // Extracts (weight, scales, zp) from Q5_1 tensors.
 // Data layout is: |16 bit scale|16 bit min|32 bit qh (5th bits)|32 x 4bit low nibbles|.
 // Reconstructed quant q in [0,31]: q = (low nibble) | (qh_bit << 4). Dequant: w*d + m.
-// Weights are stored as u8 (5-bit values do not fit u4), matching make_int8_weights.
+// Weights are stored as u8 (5-bit values do not fit u4).
 void extract_q5_1_data(const ggml_tensor * tensor,
                        ov::Tensor & weights_arr,
                        ov::Tensor & scales_arr,
@@ -318,19 +365,17 @@ void extract_q5_1_data(const ggml_tensor * tensor,
             float min = static_cast<float>(ov::float16::from_bits(read_u16(block + 2)));
             scales[i] = ov::float16(scale);
             // zp = -min / scale (dequant: (w - zp) * s == w*s + min)
-            zp[i] = (scale != 0.0f) ? (uint8_t) std::clamp(std::lround(-min / scale), 0L, 255L) : 0;
+            zp[i] = (scale != 0.0f) ? (uint8_t) std::lround(std::clamp(-min / scale, 0.0f, 255.0f)) : 0;
             unpack_block(block, weights + i * qk);
         });
     }
 }
 
-// Extracts (weight, scales, zp) from Q8_0 tensors.
+// Extracts (weight, scales) from Q8_0 tensors.
 // Data layout is: |16 bit scale|32 x 8bit weights|.
-// When zp_arr is empty (symmetric), weights are stored as signed i8 directly.
-void extract_q8_0_data(const ggml_tensor * tensor,
-                       ov::Tensor & weights_arr,
-                       ov::Tensor & scales_arr,
-                       ov::Tensor & zp_arr) {
+// Weights are stored as signed i8 directly.
+void extract_q8_0_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    OPENVINO_ASSERT(weights_arr.get_element_type() == ov::element::i8, "Q8_0 weights are extracted as i8");
     const uint64_t weights_per_block = 32;
     const uint64_t bytes_per_block = 34;  // 2 bytes scale, 32x1 byte weights
 
@@ -338,29 +383,12 @@ void extract_q8_0_data(const ggml_tensor * tensor,
     auto * weights = static_cast<uint8_t *>(weights_arr.data());
     auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
 
-    bool is_symmetric = (weights_arr.get_element_type() == ov::element::i8);  // Signed i8 path
-
-    if (!is_symmetric) {
-        auto * zp = static_cast<uint8_t *>(zp_arr.data());
-        ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
-            uint8_t * block_data = data + i * bytes_per_block;
-            scales[i] = ov::float16::from_bits(*(uint16_t *) block_data);
-            zp[i] = 128;
-            for (size_t j = 0; j < weights_per_block; ++j) {
-                uint8_t x = block_data[j + 2];
-                x ^= 1 << 7;  // Convert int8 to uint8 by flipping sign bit
-                weights[i * weights_per_block + j] = x;
-            }
-        });
-    } else {
-        // Symmetric: store original int8 values directly (no unsigned bias)
-        ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
-            uint8_t * block_data = data + i * bytes_per_block;
-            scales[i] = ov::float16::from_bits(*(uint16_t *) block_data);
-            // Copy int8 weights as-is (the tensor element type is i8)
-            memcpy(weights + i * weights_per_block, block_data + 2, weights_per_block);
-        });
-    }
+    ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
+        uint8_t * block_data = data + i * bytes_per_block;
+        scales[i] = ov::float16::from_bits(*(uint16_t *) block_data);
+        // Copy int8 weights as-is (the tensor element type is i8)
+        memcpy(weights + i * weights_per_block, block_data + 2, weights_per_block);
+    });
 }
 
 void unpack_256_4(const uint8_t * data, uint8_t * dst) {
@@ -438,7 +466,7 @@ void extract_q4_k_data(const ggml_tensor * tensor,
             } else {
                 // zp = min / scale (since bias = -min and zp = -bias/scale)
                 uint8_t zp_val = (scale_vals[j] != 0.0f) ?
-                                     (uint8_t) std::clamp(std::lround(min_vals[j] / scale_vals[j]), 0L, 15L) :
+                                     (uint8_t) std::lround(std::clamp(min_vals[j] / scale_vals[j], 0.0f, 15.0f)) :
                                      0;
                 // Pack two 4-bit zero points per byte
                 size_t idx = i * 8 + j;
@@ -453,10 +481,9 @@ void extract_q4_k_data(const ggml_tensor * tensor,
     });
 }
 
-void extract_q6_k_data(const ggml_tensor * tensor,
-                       ov::Tensor & weights_arr,
-                       ov::Tensor & scales_arr,
-                       ov::Tensor & zp_arr) {
+// Q6_K weights are stored as signed i8 (q - 32), with one scale per 16 weights.
+void extract_q6_k_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov::Tensor & scales_arr) {
+    OPENVINO_ASSERT(weights_arr.get_element_type() == ov::element::i8, "Q6_K weights are extracted as i8");
     const uint64_t bytes_per_block = 128 + 64 + 16 + 2;
     const uint64_t n_super_block = tensor->nb[3] / bytes_per_block;
 
@@ -464,61 +491,31 @@ void extract_q6_k_data(const ggml_tensor * tensor,
     auto * weights = static_cast<uint8_t *>(weights_arr.data());
     auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
 
-    bool is_symmetric = (weights_arr.get_element_type() == ov::element::i8);  // Signed i8 path
-
-    if (!is_symmetric) {
-        auto * zp = static_cast<uint8_t *>(zp_arr.data());
-        ov::parallel_for(n_super_block, [&](size_t i) {
-            uint8_t * block_data = data + i * bytes_per_block;
-            float scale_factor = static_cast<float>(ov::float16::from_bits(*((uint16_t *) block_data + 104)));
-            for (size_t j = 0; j < 16; j++) {
-                scales[j + i * 16] =
-                    ov::float16(scale_factor * static_cast<float>(*((int8_t *) (block_data + 128 + 64 + j))));
-                zp[j + i * 16] = 32;
-            }
-            uint8_t * ql = block_data;
-            uint8_t * qh = block_data + 128;
-            for (int64_t j = 0; j < 32; ++j) {
-                weights[i * 256 + j] = (ql[j] & 0xF) | (((qh[j] >> 0) & 3) << 4);
-                weights[i * 256 + j + 32] = (ql[32 + j] & 0xF) | (((qh[j] >> 2) & 3) << 4);
-                weights[i * 256 + j + 64] = (ql[j] >> 4) | (((qh[j] >> 4) & 3) << 4);
-                weights[i * 256 + j + 96] = (ql[32 + j] >> 4) | (((qh[j] >> 6) & 3) << 4);
-                weights[i * 256 + j + 128] = (ql[64 + j] & 0xF) | (((qh[32 + j] >> 0) & 3) << 4);
-                weights[i * 256 + j + 160] = (ql[96 + j] & 0xF) | (((qh[32 + j] >> 2) & 3) << 4);
-                weights[i * 256 + j + 192] = (ql[64 + j] >> 4) | (((qh[32 + j] >> 4) & 3) << 4);
-                weights[i * 256 + j + 224] = (ql[96 + j] >> 4) | (((qh[32 + j] >> 6) & 3) << 4);
-            }
-        });
-    } else {
-        // Symmetric: subtract 32 from each weight to store as signed i8
-        ov::parallel_for(n_super_block, [&](size_t i) {
-            uint8_t * block_data = data + i * bytes_per_block;
-            float scale_factor = static_cast<float>(ov::float16::from_bits(*((uint16_t *) block_data + 104)));
-            for (size_t j = 0; j < 16; j++) {
-                scales[j + i * 16] =
-                    ov::float16(scale_factor * static_cast<float>(*((int8_t *) (block_data + 128 + 64 + j))));
-            }
-            uint8_t * ql = block_data;
-            uint8_t * qh = block_data + 128;
-            auto * signed_weights = reinterpret_cast<int8_t *>(weights);
-            for (int64_t j = 0; j < 32; ++j) {
-                signed_weights[i * 256 + j] = static_cast<int8_t>((ql[j] & 0xF) | (((qh[j] >> 0) & 3) << 4)) - 32;
-                signed_weights[i * 256 + j + 32] =
-                    static_cast<int8_t>((ql[32 + j] & 0xF) | (((qh[j] >> 2) & 3) << 4)) - 32;
-                signed_weights[i * 256 + j + 64] = static_cast<int8_t>((ql[j] >> 4) | (((qh[j] >> 4) & 3) << 4)) - 32;
-                signed_weights[i * 256 + j + 96] =
-                    static_cast<int8_t>((ql[32 + j] >> 4) | (((qh[j] >> 6) & 3) << 4)) - 32;
-                signed_weights[i * 256 + j + 128] =
-                    static_cast<int8_t>((ql[64 + j] & 0xF) | (((qh[32 + j] >> 0) & 3) << 4)) - 32;
-                signed_weights[i * 256 + j + 160] =
-                    static_cast<int8_t>((ql[96 + j] & 0xF) | (((qh[32 + j] >> 2) & 3) << 4)) - 32;
-                signed_weights[i * 256 + j + 192] =
-                    static_cast<int8_t>((ql[64 + j] >> 4) | (((qh[32 + j] >> 4) & 3) << 4)) - 32;
-                signed_weights[i * 256 + j + 224] =
-                    static_cast<int8_t>((ql[96 + j] >> 4) | (((qh[32 + j] >> 6) & 3) << 4)) - 32;
-            }
-        });
-    }
+    ov::parallel_for(n_super_block, [&](size_t i) {
+        uint8_t * block_data = data + i * bytes_per_block;
+        float scale_factor = static_cast<float>(ov::float16::from_bits(*((uint16_t *) block_data + 104)));
+        for (size_t j = 0; j < 16; j++) {
+            scales[j + i * 16] =
+                ov::float16(scale_factor * static_cast<float>(*((int8_t *) (block_data + 128 + 64 + j))));
+        }
+        uint8_t * ql = block_data;
+        uint8_t * qh = block_data + 128;
+        auto * signed_weights = reinterpret_cast<int8_t *>(weights);
+        for (int64_t j = 0; j < 32; ++j) {
+            signed_weights[i * 256 + j] = static_cast<int8_t>((ql[j] & 0xF) | (((qh[j] >> 0) & 3) << 4)) - 32;
+            signed_weights[i * 256 + j + 32] = static_cast<int8_t>((ql[32 + j] & 0xF) | (((qh[j] >> 2) & 3) << 4)) - 32;
+            signed_weights[i * 256 + j + 64] = static_cast<int8_t>((ql[j] >> 4) | (((qh[j] >> 4) & 3) << 4)) - 32;
+            signed_weights[i * 256 + j + 96] = static_cast<int8_t>((ql[32 + j] >> 4) | (((qh[j] >> 6) & 3) << 4)) - 32;
+            signed_weights[i * 256 + j + 128] =
+                static_cast<int8_t>((ql[64 + j] & 0xF) | (((qh[32 + j] >> 0) & 3) << 4)) - 32;
+            signed_weights[i * 256 + j + 160] =
+                static_cast<int8_t>((ql[96 + j] & 0xF) | (((qh[32 + j] >> 2) & 3) << 4)) - 32;
+            signed_weights[i * 256 + j + 192] =
+                static_cast<int8_t>((ql[64 + j] >> 4) | (((qh[32 + j] >> 4) & 3) << 4)) - 32;
+            signed_weights[i * 256 + j + 224] =
+                static_cast<int8_t>((ql[96 + j] >> 4) | (((qh[32 + j] >> 6) & 3) << 4)) - 32;
+        }
+    });
 }
 
 inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
@@ -584,8 +581,8 @@ void extract_q5_k_data(const ggml_tensor * tensor,
                 bias_f16[i * 8 + is + 1] = ov::float16(-m2);
             } else {
                 // zp = min / scale (since bias = -min and zp = -bias/scale)
-                zp_u8[i * 8 + is] = (d1 != 0.0f) ? (uint8_t) std::round(m1 / d1) : 0;
-                zp_u8[i * 8 + is + 1] = (d2 != 0.0f) ? (uint8_t) std::round(m2 / d2) : 0;
+                zp_u8[i * 8 + is] = (d1 != 0.0f) ? (uint8_t) std::lround(std::clamp(m1 / d1, 0.0f, 255.0f)) : 0;
+                zp_u8[i * 8 + is + 1] = (d2 != 0.0f) ? (uint8_t) std::lround(std::clamp(m2 / d2, 0.0f, 255.0f)) : 0;
             }
 
             // Extract weights for first 32 elements (matching deq formula exactly)
@@ -773,19 +770,21 @@ void extract_iq3_s_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov
 
 // TODO Reorder for make_intX_weights
 
-// If for_gather_matmul is true, weight may be N-D (e.g. 3D MoE expert weights [n_expert, rows, cols]).
-// The dequantization chain below is built as usual but left in f16 (no final Convert to f32) --
-// ov::pass::MarkDequantization (registered in translate_session.cpp) marks the chain so it survives
-// model-build-time ConstantFolding. mul_mat_id.cpp constructs ov::op::internal::GatherMatmul directly
-// on top of the resulting f16 chain.
-ov::Output<ov::Node> make_int8_weights(ov::Tensor & weight,
-                                       ov::Tensor & scales,
-                                       ov::Tensor & zp,
-                                       size_t group_size = GGML_QUANTIZATION_GROUP_SIZE,
-                                       bool use_bias = false,
-                                       bool for_gather_matmul = false) {
+// Dequantization chain of i4/u4/i8/u8 weights, grouped along the last axis: w * s for signed (symmetric) weights, else (w - zp) * s.
+// With use_bias, zp holds the exact f16 bias of each group and is changed in place to the zero point -bias / s. The chain keeps the Convert->Subtract->Multiply form, so the compressed FullyConnected and GatherMatmulCompressed still fuse it.
+// With for_gather_matmul, weight may be N-D (e.g. 3D MoE experts [n_expert, rows, cols]) and the chain stays in f16 for the GatherMatmul of mul_mat_id.cpp. ov::pass::MarkDequantization (openvino/pass_registry/common.cpp) keeps it from constant folding.
+ov::Output<ov::Node> make_int_weights(ov::Tensor & weight,
+                                      ov::Tensor & scales,
+                                      ov::Tensor & zp,
+                                      size_t group_size = GGML_QUANTIZATION_GROUP_SIZE,
+                                      bool use_bias = false,
+                                      bool for_gather_matmul = false) {
+    const ov::element::Type weight_type = weight.get_element_type();
+    OPENVINO_ASSERT(weight_type == ov::element::i4 || weight_type == ov::element::u4 ||
+                        weight_type == ov::element::i8 || weight_type == ov::element::u8,
+                    "Unexpected quantized weight type ", weight_type);
+    const bool is_signed = weight_type == ov::element::i4 || weight_type == ov::element::i8;  // Symmetric: no ZP
     ov::Shape orig_shape = weight.get_shape();
-    bool is_signed = (weight.get_element_type() == ov::element::i8);  // Symmetric: signed weights, no ZP
 
     // Expand dimensions for scales and zp/bias
     auto scale_shape = scales.get_shape();
@@ -813,171 +812,46 @@ ov::Output<ov::Node> make_int8_weights(ov::Tensor & weight,
 
     auto scales_f16 = std::make_shared<ov::op::v0::Constant>(scales);
 
+    auto weights_node = std::make_shared<ov::op::v0::Constant>(weight_type, packed_shape,
+                                                               static_cast<uint8_t *>(weight.data()), nullptr);
+    weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
+    auto weights_f16 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f16);
+
     ov::Output<ov::Node> result;
     if (is_signed) {
         // Signed path: q * s (no zero point subtraction needed)
-        auto weights_node = std::make_shared<ov::op::v0::Constant>(ov::element::i8, packed_shape,
-                                                                   static_cast<uint8_t *>(weight.data()), nullptr);
-        weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
-        auto weights_f16 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f16);
-        auto mul = std::make_shared<ov::op::v1::Multiply>(weights_f16, scales_f16, ov::op::AutoBroadcastType::NUMPY);
-        result = mul;
-    } else {
-        // Unsigned path
-        auto weights_node = std::make_shared<ov::op::v0::Constant>(ov::element::u8, packed_shape,
-                                                                   static_cast<uint8_t *>(weight.data()), nullptr);
-        weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
-        auto weights_f16 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f16);
-
-        if (use_bias && zp.get_size() > 0) {
-            // Accurate dequant in the FUSABLE zero-point form: (w - zp) * s, where the zero
-            // point is an exact f16 value zp = -bias/scale (the zp tensor holds bias values
-            // coming in). Algebraically equal to w*s + bias, but unlike an Add(bias) graph this
-            // matches CompressedWeightsBlock's pattern (Constant->Convert->Subtract->Multiply),
-            // so for_gather_matmul weights still fuse into GatherMatmulCompressed. Also avoids
-            // the round(min/scale) error of an integer zero point. Convert bias -> zero-point IN
-            // PLACE in the (possibly buffer-backed) zp tensor to avoid a duplicate allocation.
-            auto * bias_zp_data = zp.data<ov::float16>();
-            const auto * scale_data = scales.data<ov::float16>();
-            const size_t n = zp.get_size();
-            for (size_t i = 0; i < n; i++) {
-                float s = static_cast<float>(scale_data[i]);
-                float b = static_cast<float>(bias_zp_data[i]);
-                bias_zp_data[i] = ov::float16(s != 0.0f ? -b / s : 0.0f);
-            }
-            auto zero_point_f16 = std::make_shared<ov::op::v0::Constant>(zp);
-            auto w_zp =
-                std::make_shared<ov::op::v1::Subtract>(weights_f16, zero_point_f16, ov::op::AutoBroadcastType::NUMPY);
-            result = std::make_shared<ov::op::v1::Multiply>(w_zp, scales_f16, ov::op::AutoBroadcastType::NUMPY);
-        } else {
-            // Zero point path: (w - zp) * s
-            auto zero_point = std::make_shared<ov::op::v0::Constant>(zp);
-            float zp_value;
-            if (ov::op::util::get_single_value(zero_point, zp_value)) {
-                zero_point = ov::op::v0::Constant::create(zero_point->get_element_type(), {}, {zp_value});
-            }
-            auto zero_point_f16 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f16);
-            auto w_zp =
-                std::make_shared<ov::op::v1::Subtract>(weights_f16, zero_point_f16, ov::op::AutoBroadcastType::NUMPY);
-            auto mul = std::make_shared<ov::op::v1::Multiply>(w_zp, scales_f16, ov::op::AutoBroadcastType::NUMPY);
-            result = mul;
+        result = std::make_shared<ov::op::v1::Multiply>(weights_f16, scales_f16, ov::op::AutoBroadcastType::NUMPY);
+    } else if (use_bias && zp.get_size() > 0) {
+        // Exact zero point, made in place (zp may be backed by the weight buffer)
+        auto * bias_zp_data = zp.data<ov::float16>();
+        const auto * scale_data = scales.data<ov::float16>();
+        const size_t n = zp.get_size();
+        for (size_t i = 0; i < n; i++) {
+            float s = static_cast<float>(scale_data[i]);
+            float b = static_cast<float>(bias_zp_data[i]);
+            bias_zp_data[i] = ov::float16(s != 0.0f ? -b / s : 0.0f);
         }
+        auto zero_point_f16 = std::make_shared<ov::op::v0::Constant>(zp);
+        auto w_zp =
+            std::make_shared<ov::op::v1::Subtract>(weights_f16, zero_point_f16, ov::op::AutoBroadcastType::NUMPY);
+        result = std::make_shared<ov::op::v1::Multiply>(w_zp, scales_f16, ov::op::AutoBroadcastType::NUMPY);
+    } else {
+        // Zero point path: (w - zp) * s
+        auto zero_point = std::make_shared<ov::op::v0::Constant>(zp);
+        float zp_value;
+        if (ov::op::util::get_single_value(zero_point, zp_value)) {
+            zero_point = ov::op::v0::Constant::create(zero_point->get_element_type(), {}, {zp_value});
+        }
+        auto zero_point_f16 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f16);
+        auto w_zp =
+            std::make_shared<ov::op::v1::Subtract>(weights_f16, zero_point_f16, ov::op::AutoBroadcastType::NUMPY);
+        result = std::make_shared<ov::op::v1::Multiply>(w_zp, scales_f16, ov::op::AutoBroadcastType::NUMPY);
     }
 
     if (packed_shape.size() != orig_shape.size()) {
         // If not requantized channel-wise case, reshape back to original shape
         auto final_shape =
             std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{orig_shape.size()}, orig_shape);
-        auto reshaped = std::make_shared<ov::op::v1::Reshape>(result, final_shape, false);
-        result = reshaped;
-    }
-
-    if (for_gather_matmul) {
-        return result;
-    }
-    return std::make_shared<ov::op::v0::Convert>(result, ov::element::f32);
-}
-
-// If for_gather_matmul is true, the weight tensor may be N-D (e.g. 3D MoE expert weights
-// [n_expert, rows, cols]). The dequantization chain (Convert->[Subtract]->Multiply) is built as
-// usual but left in f16 (no final Convert to f32) -- ov::pass::MarkDequantization (registered in
-// translate_session.cpp) marks the chain so it survives model-build-time ConstantFolding -- see
-// make_int8_weights.cpp/make_int4_weights.cpp. mul_mat_id.cpp constructs ov::op::internal::GatherMatmul
-// directly from the resulting f16 dequant chain.
-//
-// When use_bias is true (explicitly, or implicitly because for_gather_matmul is true), the zp
-// tensor is expected to hold an exact f16 bias value (rather than a rounded integer zero point);
-// it is converted in place into an exact zero_point = -bias/scale and consumed via Subtract, not
-// Add, so the chain still matches OpenVINO's Convert->Subtract->Multiply decompression pattern.
-// See make_int8_weights for the meaning of for_gather_matmul.
-ov::Output<ov::Node> make_int4_weights(ov::Tensor & weight,
-                                       ov::Tensor & scales,
-                                       ov::Tensor & zp,
-                                       size_t group_size = GGML_QUANTIZATION_GROUP_SIZE,
-                                       bool use_bias = false,
-                                       bool for_gather_matmul = false) {
-    ov::Shape orig_weight_shape = weight.get_shape();
-    bool is_signed = (weight.get_element_type() == ov::element::i4);  // Symmetric: signed weights, no ZP
-
-    // Expand dimensions for scales and zp/bias
-    ov::Shape scale_shape = scales.get_shape();
-
-    // Create INT4 weight tensor. Group the innermost (last) dimension: for 2D weights
-    // [rows, cols] this yields [rows, cols/group_size, group_size]; for 3D MoE experts
-    // [n_expert, rows, cols] this yields [n_expert, rows, cols/group_size, group_size].
-    ov::Shape packed_shape = orig_weight_shape;
-    packed_shape.back() /= group_size;
-    packed_shape.push_back(group_size);
-    const size_t group_dim = packed_shape.size() - 2;
-
-    if (packed_shape[group_dim] == 1) {
-        // Requantized channel-wise case
-        packed_shape.erase(packed_shape.begin() + group_dim);
-    } else {
-        scale_shape.push_back(1);
-        scales.set_shape(scale_shape);
-        if (!is_signed && zp.get_size() > 0) {
-            auto zp_shape = zp.get_shape();
-            zp_shape.push_back(1);
-            zp.set_shape(zp_shape);
-        }
-    }
-
-    auto scales_f16 = std::make_shared<ov::op::v0::Constant>(scales);
-
-    ov::Output<ov::Node> result;
-    if (is_signed) {
-        // Signed path: q * s (no zero point subtraction needed)
-        auto weights_node = std::make_shared<ov::op::v0::Constant>(ov::element::i4, packed_shape,
-                                                                   static_cast<uint8_t *>(weight.data()), nullptr);
-        weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
-        auto weights_f16 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f16);
-        auto mul = std::make_shared<ov::op::v1::Multiply>(weights_f16, scales_f16, ov::op::AutoBroadcastType::NUMPY);
-        result = mul;
-    } else {
-        // Unsigned path
-        auto weights_node = std::make_shared<ov::op::v0::Constant>(ov::element::u4, packed_shape,
-                                                                   static_cast<uint8_t *>(weight.data()), nullptr);
-        weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
-        auto weights_f16 = std::make_shared<ov::op::v0::Convert>(weights_node, ov::element::f16);
-
-        if (use_bias && zp.get_size() > 0) {
-            // Accurate dequant in the FUSABLE zero-point form: (w - zp) * s with an exact f16
-            // zp = -bias/scale. Equivalent to w*s + bias but matches CompressedWeightsBlock's
-            // pattern so for_gather_matmul weights still fuse into GatherMatmulCompressed, and
-            // avoids the round(min/scale) error of an integer zp. Convert bias -> zero-point IN
-            // PLACE in the (possibly buffer-backed) zp tensor to avoid a duplicate allocation.
-            auto * bias_zp_data = zp.data<ov::float16>();
-            const auto * scale_data = scales.data<ov::float16>();
-            const size_t n = zp.get_size();
-            for (size_t i = 0; i < n; i++) {
-                float s = static_cast<float>(scale_data[i]);
-                float b = static_cast<float>(bias_zp_data[i]);
-                bias_zp_data[i] = ov::float16(s != 0.0f ? -b / s : 0.0f);
-            }
-            auto zero_points_f16 = std::make_shared<ov::op::v0::Constant>(zp);
-            auto w_zp =
-                std::make_shared<ov::op::v1::Subtract>(weights_f16, zero_points_f16, ov::op::AutoBroadcastType::NUMPY);
-            result = std::make_shared<ov::op::v1::Multiply>(w_zp, scales_f16, ov::op::AutoBroadcastType::NUMPY);
-        } else {
-            // Zero point path: (w - zp) * s
-            auto zero_points_node = std::make_shared<ov::op::v0::Constant>(zp);
-            float zp_value;
-            if (ov::op::util::get_single_value(zero_points_node, zp_value)) {
-                zero_points_node = ov::op::v0::Constant::create(zero_points_node->get_element_type(), {}, {zp_value});
-            }
-            auto zero_points_f16 = std::make_shared<ov::op::v0::Convert>(zero_points_node, ov::element::f16);
-            auto w_zp =
-                std::make_shared<ov::op::v1::Subtract>(weights_f16, zero_points_f16, ov::op::AutoBroadcastType::NUMPY);
-            auto mul = std::make_shared<ov::op::v1::Multiply>(w_zp, scales_f16, ov::op::AutoBroadcastType::NUMPY);
-            result = mul;
-        }
-    }
-
-    if (packed_shape.size() != orig_weight_shape.size()) {
-        // If not requantized channel-wise case, reshape back to original shape
-        auto final_shape = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{orig_weight_shape.size()},
-                                                                  orig_weight_shape);
         auto reshaped = std::make_shared<ov::op::v1::Reshape>(result, final_shape, false);
         result = reshaped;
     }
@@ -1108,103 +982,59 @@ ov::Output<ov::Node> make_mxfp4_moe_packed_weights(ov::Tensor & weight) {
 void quantize_q4_0(const float * x,
                    ov::Tensor & weights_arr,
                    ov::Tensor & scales_arr,
-                   ov::Tensor & zp_arr,
                    int64_t k,
                    int64_t qk,
                    int64_t block_offset = 0) {
     assert(k % qk == 0);
     const int nb = k / qk;
 
+    OPENVINO_ASSERT(weights_arr.get_element_type() == ov::element::i4, "Q4_0 requantization writes i4 weights");
     auto * weights = static_cast<uint8_t *>(weights_arr.data());
     auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
-    bool is_symmetric = (weights_arr.get_element_type() == ov::element::i4);  // Signed i4 path
 
-    if (!is_symmetric) {
-        auto * zp = static_cast<uint8_t *>(zp_arr.data());
-        for (int i = 0; i < nb; i++) {
-            // Destination block index. Chunks are emitted in increasing order, so the
-            // even-block assignment always precedes the odd-block OR of the same zp byte.
-            const int64_t gi = block_offset + i;
-            float amax = 0.0f;
-            float max = 0.0f;
-            for (int j = 0; j < qk; j++) {
-                const float v = x[i * qk + j];
-                if (amax < fabsf(v)) {
-                    amax = fabsf(v);
-                    max = v;
-                }
-            }
-            const float d = max / -8;
-            if (d == 0) {
-                scales[gi] = ov::float16(1.0f);
-                if (gi % 2 == 0) {
-                    zp[gi / 2] = 8;
-                } else {
-                    zp[gi / 2] |= (8 << 4);
-                }
-                memset(weights + gi * qk / 2, 8 | (8 << 4), qk / 2);
-                continue;
-            }
-            const float id = 1.0f / d;
-            scales[gi] = ov::float16(d);
-            if (gi % 2 == 0) {
-                zp[gi / 2] = 8;
-            } else {
-                zp[gi / 2] |= (8 << 4);
-            }
-            for (int j = 0; j < qk / 2; ++j) {
-                const float x0 = x[i * qk + 2 * j] * id;
-                const float x1 = x[i * qk + 2 * j + 1] * id;
-                const uint8_t xi0 = MIN(15, (int8_t) (x0 + 8.5f));
-                const uint8_t xi1 = MIN(15, (int8_t) (x1 + 8.5f));
-                weights[gi * qk / 2 + j] = xi0 | (xi1 << 4);
+    // Symmetric: produce signed i4 values in [-8, 7]
+    for (int i = 0; i < nb; i++) {
+        const int64_t gi = block_offset + i;
+        float amax = 0.0f;
+        float max = 0.0f;
+        for (int j = 0; j < qk; j++) {
+            const float v = x[i * qk + j];
+            if (amax < fabsf(v)) {
+                amax = fabsf(v);
+                max = v;
             }
         }
-    } else {
-        // Symmetric: produce signed i4 values in [-8, 7]
-        for (int i = 0; i < nb; i++) {
-            const int64_t gi = block_offset + i;
-            float amax = 0.0f;
-            float max = 0.0f;
-            for (int j = 0; j < qk; j++) {
-                const float v = x[i * qk + j];
-                if (amax < fabsf(v)) {
-                    amax = fabsf(v);
-                    max = v;
-                }
-            }
-            const float d = max / -8;
-            if (d == 0) {
-                scales[gi] = ov::float16(1.0f);
-                // i4 value 0 packed: 0x00
-                memset(weights + gi * qk / 2, 0, qk / 2);
-                continue;
-            }
-            const float id = 1.0f / d;
-            scales[gi] = ov::float16(d);
-            for (int j = 0; j < qk / 2; ++j) {
-                const float x0 = x[i * qk + 2 * j] * id;
-                const float x1 = x[i * qk + 2 * j + 1] * id;
-                // Signed i4: range [-8, 7]. Quantize as round(x*id), then pack as 4-bit two's complement.
-                int8_t si0 = (int8_t) std::max(-8, std::min(7, (int) roundf(x0)));
-                int8_t si1 = (int8_t) std::max(-8, std::min(7, (int) roundf(x1)));
-                weights[gi * qk / 2 + j] = (si0 & 0x0F) | ((si1 & 0x0F) << 4);
-            }
+        const float d = max / -8;
+        if (d == 0) {
+            scales[gi] = ov::float16(1.0f);
+            // i4 value 0 packed: 0x00
+            memset(weights + gi * qk / 2, 0, qk / 2);
+            continue;
+        }
+        const float id = 1.0f / d;
+        scales[gi] = ov::float16(d);
+        for (int j = 0; j < qk / 2; ++j) {
+            const float x0 = x[i * qk + 2 * j] * id;
+            const float x1 = x[i * qk + 2 * j + 1] * id;
+            // Signed i4: range [-8, 7]. Quantize as round(x*id), then pack as 4-bit two's complement.
+            int8_t si0 = (int8_t) std::max(-8, std::min(7, (int) roundf(x0)));
+            int8_t si1 = (int8_t) std::max(-8, std::min(7, (int) roundf(x1)));
+            weights[gi * qk / 2 + j] = (si0 & 0x0F) | ((si1 & 0x0F) << 4);
         }
     }
 }
 
 // Asymmetric u4 quantization with a per-group scale and zero point.
 //
-// Unlike quantize_q4_0's unsigned branch, which pins the zero point to 8 and is therefore
-// symmetric, this keeps a real per-group zero point, so a group whose values are not centred on
-// zero does not waste half its range.
+// Unlike quantize_q4_0, which is symmetric, this keeps a real per-group zero point, so a group whose values are not
+// centred on zero does not waste half its range. block_offset is the index of the first block of x in the outputs.
 void quantize_q4_1_asym(const float * x,
                         ov::Tensor & weights_arr,
                         ov::Tensor & scales_arr,
                         ov::Tensor & zp_arr,
                         int64_t k,
-                        int64_t qk) {
+                        int64_t qk,
+                        int64_t block_offset = 0) {
     assert(k % qk == 0);
     const int nb = k / qk;
 
@@ -1212,9 +1042,8 @@ void quantize_q4_1_asym(const float * x,
     auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
     auto * zp = static_cast<uint8_t *>(zp_arr.data());
 
-    // u4 zero points are packed two per byte, low nibble first, indexed by group -- the same
-    // convention as the unsigned branch of quantize_q4_0.
-    auto store_zp = [zp](int i, uint8_t v) {
+    // u4 zero points are packed two per byte, low nibble first, indexed by group.
+    auto store_zp = [zp](int64_t i, uint8_t v) {
         if (i % 2 == 0) {
             zp[i / 2] = v & 0x0F;
         } else {
@@ -1223,6 +1052,7 @@ void quantize_q4_1_asym(const float * x,
     };
 
     for (int i = 0; i < nb; i++) {
+        const int64_t gi = block_offset + i;
         float vmin = x[i * qk];
         float vmax = x[i * qk];
         for (int j = 1; j < qk; j++) {
@@ -1237,24 +1067,24 @@ void quantize_q4_1_asym(const float * x,
 
         const float d = (vmax - vmin) / 15.0f;
         if (d == 0.0f) {
-            scales[i] = ov::float16(1.0f);
-            store_zp(i, 0);
-            memset(weights + i * qk / 2, 0, qk / 2);
+            scales[gi] = ov::float16(1.0f);
+            store_zp(gi, 0);
+            memset(weights + gi * qk / 2, 0, qk / 2);
             continue;
         }
         const float id = 1.0f / d;
 
         // The zero point is itself a 4-bit integer, so round it and dequantize as (q - zq) * d.
         const int zq = std::max(0, std::min(15, (int) lroundf(-vmin * id)));
-        scales[i] = ov::float16(d);
-        store_zp(i, (uint8_t) zq);
+        scales[gi] = ov::float16(d);
+        store_zp(gi, (uint8_t) zq);
 
         for (int j = 0; j < qk / 2; ++j) {
             const float x0 = x[i * qk + 2 * j] * id;
             const float x1 = x[i * qk + 2 * j + 1] * id;
             const uint8_t q0 = (uint8_t) std::max(0, std::min(15, (int) lroundf(x0) + zq));
             const uint8_t q1 = (uint8_t) std::max(0, std::min(15, (int) lroundf(x1) + zq));
-            weights[i * qk / 2 + j] = (uint8_t) (q0 | (q1 << 4));
+            weights[gi * qk / 2 + j] = (uint8_t) (q0 | (q1 << 4));
         }
     }
 }
@@ -1262,7 +1092,6 @@ void quantize_q4_1_asym(const float * x,
 void quantize_q8_0(const float * x,
                    ov::Tensor & weights_arr,
                    ov::Tensor & scales_arr,
-                   ov::Tensor & zp_arr,
                    int64_t k,
                    int64_t qk,
                    int64_t block_offset = 0) {
@@ -1271,84 +1100,24 @@ void quantize_q8_0(const float * x,
 
     // block_offset lets a caller quantize a chunk of blocks into the right place in the
     // output buffers (used for streaming requant). x points at this chunk's first block;
-    // outputs are advanced by block_offset blocks. Q8 has one scale/zp per block (no
-    // nibble packing), so any block boundary is safe.
-    auto * weights = static_cast<uint8_t *>(weights_arr.data()) + block_offset * qk;
+    // outputs are advanced by block_offset blocks.
+    OPENVINO_ASSERT(weights_arr.get_element_type() == ov::element::i8, "Q8_0 requantization writes i8 weights");
+    auto * weights = static_cast<int8_t *>(weights_arr.data()) + block_offset * qk;
     auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>() + block_offset;
-    bool is_symmetric = (weights_arr.get_element_type() == ov::element::i8);  // Signed i8 path
 
-    if (!is_symmetric) {
-        auto * zp = static_cast<uint8_t *>(zp_arr.data()) + block_offset;
-        for (int i = 0; i < nb; i++) {
-            float amax = 0.0f;
-            for (int j = 0; j < qk; j++) {
-                const float v = x[i * qk + j];
-                amax = std::max(amax, fabsf(v));
-            }
-            const float d = amax / 127.0f;
-            const float id = d ? 1.0f / d : 0.0f;
-            scales[i] = ov::float16(d);
-            zp[i] = 128;
-            for (int j = 0; j < qk; ++j) {
-                const float x0 = x[i * qk + j] * id;
-                const int8_t xi0 = roundf(x0);
-                weights[i * qk + j] = (uint8_t) (xi0 + 128);
-            }
-        }
-    } else {
-        // Symmetric: store signed int8 values directly
-        auto * signed_weights = reinterpret_cast<int8_t *>(weights);
-        for (int i = 0; i < nb; i++) {
-            float amax = 0.0f;
-            for (int j = 0; j < qk; j++) {
-                const float v = x[i * qk + j];
-                amax = std::max(amax, fabsf(v));
-            }
-            const float d = amax / 127.0f;
-            const float id = d ? 1.0f / d : 0.0f;
-            scales[i] = ov::float16(d);
-            for (int j = 0; j < qk; ++j) {
-                const float x0 = x[i * qk + j] * id;
-                signed_weights[i * qk + j] = (int8_t) roundf(x0);
-            }
-        }
-    }
-}
-
-void quantize_q8_1(const float * x,
-                   ov::Tensor & weights_arr,
-                   ov::Tensor & scales_arr,
-                   ov::Tensor & zp_arr,
-                   int64_t k,
-                   int64_t qk,
-                   int64_t block_offset = 0) {
-    assert(k % qk == 0);
-    const int nb = k / qk;
-
-    // See quantize_q8_0: block_offset places this chunk's output at the right block.
-    auto * weights = static_cast<uint8_t *>(weights_arr.data()) + block_offset * qk;
-    auto * scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>() + block_offset;
-    auto * zp = static_cast<uint8_t *>(zp_arr.data()) + block_offset;
+    // Symmetric: store signed int8 values directly
     for (int i = 0; i < nb; i++) {
-        float min = std::numeric_limits<float>::max();
-        float max = std::numeric_limits<float>::lowest();
-
+        float amax = 0.0f;
         for (int j = 0; j < qk; j++) {
             const float v = x[i * qk + j];
-            min = std::min(v, min);
-            max = std::max(v, max);
+            amax = std::max(amax, fabsf(v));
         }
-
-        const float d = (max - min) / ((1 << 8) - 1);
+        const float d = amax / 127.0f;
         const float id = d ? 1.0f / d : 0.0f;
         scales[i] = ov::float16(d);
-        // zp = -min / scale (Q8_1 is asymmetric)
-        zp[i] = (d != 0.0f) ? (uint8_t) std::round(-min / d) : 0;
-
         for (int j = 0; j < qk; ++j) {
-            const float x0 = (x[i * qk + j] - min) * id;
-            const uint8_t xi0 = roundf(x0);
-            weights[i * qk + j] = xi0;
+            const float x0 = x[i * qk + j] * id;
+            weights[i * qk + j] = (int8_t) roundf(x0);
         }
     }
 }
@@ -1368,7 +1137,8 @@ static std::shared_ptr<ov::Node> round_zero_points(ov::Tensor bias, ov::Tensor s
         for (size_t i = 2 * pair; i < std::min(2 * pair + 2, n); i++) {
             const float scale = static_cast<float>(s[i]);
             const float bias_i = static_cast<float>(b[i]);
-            const long zp_val = scale != 0.0f ? std::clamp(std::lround(-bias_i / scale), 0L, zp_max) : 0;
+            const long zp_val =
+                scale != 0.0f ? std::lround(std::clamp(-bias_i / scale, 0.0f, static_cast<float>(zp_max))) : 0;
             e[i] = bias_i + static_cast<float>(zp_val) * scale;
             if (is_u4) {
                 packed |= (i % 2 == 0) ? (uint8_t) zp_val : (uint8_t) (zp_val << 4);
@@ -1408,7 +1178,7 @@ static std::shared_ptr<ov::Node> round_zero_points(ov::Tensor bias, ov::Tensor s
 // Extract quantized weights from tensor and create weight subgraph
 // If weights/scales/zp are provided (non-empty), uses them as output buffers
 // Otherwise allocates new ov::Tensors internally
-// Returns the weight node (make_int4_weights or make_int8_weights result)
+// Returns the weight node (make_int_weights result)
 std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
                                                     const void * data,  // Source data pointer (may differ from tensor->data)
                                                     ov::Tensor & weights,
@@ -1421,6 +1191,14 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
     // Create a temporary tensor for extraction functions that read from tensor->data
     ggml_tensor temp_tensor = *tensor;
     temp_tensor.data = const_cast<void *>(data);
+
+    if (ggml_openvino_mxfp4_experts_as_i4(tensor)) {
+        extract_mxfp4_as_i4_data(&temp_tensor, weights, scales);
+        ov::Tensor no_zp;
+        auto result = make_int_weights(weights, scales, no_zp, MXFP4_BLOCK_SIZE, false, true).get_node_shared_ptr();
+        result->set_friendly_name(tensor->name);
+        return result;
+    }
 
     if (tensor->type == GGML_TYPE_MXFP4) {
         extract_mxfp4_data(&temp_tensor, weights, scales);
@@ -1484,7 +1262,7 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
     // Extract quantized data
     switch (tensor->type) {
     case GGML_TYPE_Q4_0:
-        extract_q4_0_data(&temp_tensor, weights, scales, zp);
+        extract_q4_0_data(&temp_tensor, weights, scales);
         break;
     case GGML_TYPE_Q4_1:
         extract_q4_1_data(&temp_tensor, weights, scales, bias, extract_bias);
@@ -1499,10 +1277,10 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
         extract_q5_1_data(&temp_tensor, weights, scales, bias, extract_bias);
         break;
     case GGML_TYPE_Q8_0:
-        extract_q8_0_data(&temp_tensor, weights, scales, zp);
+        extract_q8_0_data(&temp_tensor, weights, scales);
         break;
     case GGML_TYPE_Q6_K:
-        extract_q6_k_data(&temp_tensor, weights, scales, zp);
+        extract_q6_k_data(&temp_tensor, weights, scales);
         break;
     case GGML_TYPE_Q5_K:
         extract_q5_k_data(&temp_tensor, weights, scales, bias, extract_bias);
@@ -1532,14 +1310,8 @@ std::shared_ptr<ov::Node> extract_quantized_weights(const ggml_tensor * tensor,
 
     // Create the OpenVINO weight subgraph. 3D expert weights (MoE) are routed through the
     // GatherMatmul-oriented path: dequantized in f16, with constant folding disabled on the chain.
-    ov::Output<ov::Node> weight_node;
-    if (is_u4) {
-        weight_node = make_int4_weights(weights, scales, zp, weights_per_block, use_bias, for_gather_matmul);
-    } else {
-        weight_node = make_int8_weights(weights, scales, zp, weights_per_block, use_bias, for_gather_matmul);
-    }
-
-    auto result = weight_node.get_node_shared_ptr();
+    auto result =
+        make_int_weights(weights, scales, zp, weights_per_block, use_bias, for_gather_matmul).get_node_shared_ptr();
     result->set_friendly_name(tensor->name);
     if (zp_correction) {
         result->get_rt_info()[GGML_OV_ZP_CORRECTION] = correction;
@@ -1557,92 +1329,48 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
                                                 ov::Tensor & weights,
                                                 ov::Tensor & scales,
                                                 ov::Tensor & zp) {
-    int64_t n_elements = ggml_nelements(tensor);
-    const int64_t ne0 = tensor->ne[0];                 // elements per row
-    const int64_t n_rows = n_elements / ne0;
+    const int64_t ne0 = tensor->ne[0];  // elements per row
+    const int64_t n_rows = ggml_nelements(tensor) / ne0;
     const auto * type_traits = ggml_get_type_traits(tensor->type);
     const size_t src_row_bytes = ggml_row_size(tensor->type, ne0);
 
-    bool is_u4 = (requant_type == ExtraQuantType::Q4_0_C || requant_type == ExtraQuantType::Q4_0_128 ||
-                  requant_type == ExtraQuantType::Q4_0_64 || requant_type == ExtraQuantType::Q4_1_64);
+    // A target block must not cross a row. Channel-wise types use block_size == ne0, F16 has no blocks.
+    OPENVINO_ASSERT(block_size == 0 || ne0 % block_size == 0, "Requant block size ", block_size,
+                    " does not divide the row size ", ne0, " of ", tensor->name);
 
-    // Streaming dequant: instead of materializing the full n_elements F32 array (e.g. ~1 GB
-    // for token_embd), dequantize a chunk of complete rows into a small scratch and
-    // quantize/convert it straight into the output buffers, capping the transient F32
-    // footprint at CHUNK_ROWS*ne0 floats, with identical output.
-    //
-    // Only valid (and only used) when the target block size divides a row (channel-wise _C
-    // uses block_size == ne0) so no target block straddles a row boundary. The u4 (Q4_0)
-    // path packs two weights per byte and ORs zp nibbles in pairs, but both are indexed by
-    // an absolute block index and chunks are emitted in increasing order, so whole-row
-    // chunks stay byte-aligned and the even-block write always precedes the odd-block OR.
-    // Q4_1_64 (asymmetric u4) has no chunked quantizer, so it always takes the full path.
-    const bool stream_requant = requant_type != ExtraQuantType::Q4_1_64 &&
-                                !(block_size > 0 && ne0 % block_size != 0);
+    // Dequantize chunks of whole rows into a small scratch and quantize them straight into the output buffers, so the
+    // tensor is never held in f32 as a whole. Serial on purpose: running this loop on the thread pool slowed down later
+    // inference on CPU and GPU.
+    const int64_t chunk_rows = std::min<int64_t>(n_rows, 256);
+    std::vector<float> scratch(chunk_rows * ne0);
+    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+        const int64_t elems = std::min(chunk_rows, n_rows - r0) * ne0;
+        type_traits->to_float(static_cast<const uint8_t *>(data) + r0 * src_row_bytes, scratch.data(), elems);
 
-    if (!stream_requant) {
-        // Full materialization (original behavior): dequantize the whole tensor to F32,
-        // then convert/quantize in one call.
-        std::vector<float> weights_f32(n_elements);
-        type_traits->to_float(data, weights_f32.data(), n_elements);
         if (requant_type == ExtraQuantType::F16) {
-            ggml_get_type_traits(GGML_TYPE_F16)->from_float_ref(weights_f32.data(), weights.data(), n_elements);
-            auto result = std::make_shared<ov::op::v0::Constant>(weights);
-            result->set_friendly_name(tensor->name);
-            return result;
+            // 2 bytes per element
+            auto * dst = static_cast<uint8_t *>(weights.data()) + (r0 * ne0) * sizeof(uint16_t);
+            ggml_get_type_traits(GGML_TYPE_F16)->from_float_ref(scratch.data(), dst, elems);
+            continue;
         }
+        const int64_t block_offset = (r0 * ne0) / block_size;
         if (requant_type == ExtraQuantType::Q4_1_64) {
-            quantize_q4_1_asym(weights_f32.data(), weights, scales, zp, n_elements, block_size);
-        } else if (is_u4) {
-            quantize_q4_0(weights_f32.data(), weights, scales, zp, n_elements, block_size);
-        } else if (requant_type == ExtraQuantType::Q8_1_C) {
-            quantize_q8_1(weights_f32.data(), weights, scales, zp, n_elements, block_size);
+            quantize_q4_1_asym(scratch.data(), weights, scales, zp, elems, block_size, block_offset);
+        } else if (requant_type == ExtraQuantType::Q8_0_C) {
+            quantize_q8_0(scratch.data(), weights, scales, elems, block_size, block_offset);
         } else {
-            quantize_q8_0(weights_f32.data(), weights, scales, zp, n_elements, block_size);
+            quantize_q4_0(scratch.data(), weights, scales, elems, block_size, block_offset);
         }
-    } else {
-        // Streaming path for Q8_0_C / Q8_1_C / F16 (covers token_embd, output.weight,
-        // and per-layer Q6_K/Q5_K requant — the large transient cases).
-        const int64_t CHUNK_ROWS = std::min<int64_t>(n_rows, 256);
-        std::vector<float> scratch(CHUNK_ROWS * ne0);
-        // F16 destination: 2 bytes/element, advanced per chunk by r0*ne0 elements.
-        auto * f16_base = static_cast<uint8_t *>(weights.data());
-        for (int64_t r0 = 0; r0 < n_rows; r0 += CHUNK_ROWS) {
-            const int64_t rows = std::min(CHUNK_ROWS, n_rows - r0);
-            const int64_t elems = rows * ne0;
-            const auto * src = static_cast<const uint8_t *>(data) + r0 * src_row_bytes;
-            type_traits->to_float(src, scratch.data(), elems);
+    }
 
-            if (requant_type == ExtraQuantType::F16) {
-                ggml_get_type_traits(GGML_TYPE_F16)
-                    ->from_float_ref(scratch.data(), f16_base + (r0 * ne0) * sizeof(uint16_t), elems);
-            } else {
-                const int64_t block_offset = (r0 * ne0) / block_size;
-                if (is_u4) {
-                    quantize_q4_0(scratch.data(), weights, scales, zp, elems, block_size, block_offset);
-                } else if (requant_type == ExtraQuantType::Q8_1_C) {
-                    quantize_q8_1(scratch.data(), weights, scales, zp, elems, block_size, block_offset);
-                } else {
-                    quantize_q8_0(scratch.data(), weights, scales, zp, elems, block_size, block_offset);
-                }
-            }
-        }
-        if (requant_type == ExtraQuantType::F16) {
-            auto result = std::make_shared<ov::op::v0::Constant>(weights);
-            result->set_friendly_name(tensor->name);
-            return result;
-        }
+    if (requant_type == ExtraQuantType::F16) {
+        auto result = std::make_shared<ov::op::v0::Constant>(weights);
+        result->set_friendly_name(tensor->name);
+        return result;
     }
 
     // Create the OpenVINO weight subgraph
-    ov::Output<ov::Node> weight_node;
-    if (is_u4) {
-        weight_node = make_int4_weights(weights, scales, zp, block_size);
-    } else {
-        weight_node = make_int8_weights(weights, scales, zp, block_size);
-    }
-
-    auto result = weight_node.get_node_shared_ptr();
+    auto result = make_int_weights(weights, scales, zp, block_size).get_node_shared_ptr();
     result->set_friendly_name(tensor->name);
     return result;
 }
@@ -1704,7 +1432,8 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // tensors are handled by requantize_to_buffers and keep an integer zero point.
     const bool zp_is_f16 = !layout.is_requant && (use_bias || ggml_openvino_use_exact_zero_point(tensor));
 
-    const bool is_3d_mxfp4_moe = tensor->type == GGML_TYPE_MXFP4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1);
+    const bool is_mxfp4 = tensor->type == GGML_TYPE_MXFP4 && !ggml_openvino_mxfp4_experts_as_i4(tensor);
+    const bool is_3d_mxfp4_moe = is_mxfp4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1);
     if (is_3d_mxfp4_moe && !ggml_openvino_mxfp4_gather_matmul_enabled()) {
         ov::Shape packed_shape = {static_cast<size_t>(tensor->ne[3]),
                                   static_cast<size_t>(tensor->ne[2]),
@@ -1752,7 +1481,7 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // Create weight/scale/zp tensors - shared between both paths
     // For symmetric quantization, use signed types (i4/i8) and no ZP tensor
     ov::element::Type weight_type;
-    if (tensor->type == GGML_TYPE_MXFP4) {
+    if (is_mxfp4) {
         weight_type = ov::element::f4e2m1;
     } else if (layout.is_u2) {
         weight_type = ov::element::u2;
@@ -1765,9 +1494,8 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // A merged Q2_0 tensor needs half the scales the layout reserves.
     scale_shape.back() /= q2_0_is_group_128(tensor, data) ? 128 : layout.weights_per_block;
 
-    const ov::element::Type scale_type = tensor->type == GGML_TYPE_MXFP4 ?
-                                             (tensor->ne[2] > 1 ? ov::element::f32 : ov::element::f8e8m0) :
-                                             ov::element::f16;
+    const ov::element::Type scale_type =
+        is_mxfp4 ? (tensor->ne[2] > 1 ? ov::element::f32 : ov::element::f8e8m0) : ov::element::f16;
     ov::element::Type zp_type = layout.is_u4 ? ov::element::u4 : ov::element::u8;
     if (zp_is_f16) {
         zp_type = ov::element::f16;

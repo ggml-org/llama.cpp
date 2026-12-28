@@ -83,7 +83,8 @@
 	--button-secondary-background-hover: var(--surface-muted);
 	--button-tertiary-background: var(--action-quiet);
 	--button-tertiary-background-hover: var(--action-quiet-hover);
-	--button-tertiary-border: var(--surface-muted);
+	/* just lighter than the quiet fill, so the key reads as large as a solid one beside it */
+	--button-tertiary-border: color-mix(in oklch, var(--fg-default) 11%, transparent);
 	--button-secondary-border: color-mix(in oklch, var(--line-default) 20%, transparent);
 	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 10%, transparent);
 	/* the dark danger badge does not change on hover */

@@ -96,6 +96,28 @@ void llama_model_minimax_m3::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_memory_i * llama_model_minimax_m3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // only sparse (MSA) layers carry an indexer key cache
+    llama_kv_cache::layer_filter_cb filter_idx =
+        [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+    return new llama_kv_cache_msa(
+            *this,
+            params.no_alloc,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            hparams.swa_type,
+            nullptr,
+            filter_idx,
+            nullptr);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_minimax_m3::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

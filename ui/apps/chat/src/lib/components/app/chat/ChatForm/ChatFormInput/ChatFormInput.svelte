@@ -43,10 +43,8 @@
 
 	let livePreview = $derived(settingsStore.config[SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW] === true);
 
-	// Rendered mention badges label paths by these, so the blocks render again on a change
-	let renderKey = $derived(
-		`${settingsStore.config[SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS]}|${toolsStore.serverHome ?? ''}`
-	);
+	// Rendered mention badges show paths by the server's home, so the blocks render again on a change
+	let renderKey = $derived(toolsStore.serverHome ?? '');
 
 	// The editor's content height, mirrored onto this wrapper as a length and reported to the
 	// form, which picks its rows by it

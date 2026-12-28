@@ -450,12 +450,15 @@ __kernel void flash_attn_f32_q8_0_q1_vec(
         const ACC_TYPE scale_prev = native_exp(m_i - m_new);
         const ACC_TYPE p          = native_exp(score - m_new);
 
-        int idx = 0;
-        for (int dv = tid_sg; dv < DV_VEC; dv += Q1_WG_SIZE, ++idx) {
-            const int block_idx = dv / 8;
-            const int lane      = dv % 8;
-            const float4 v_v = dequant_q8_0_lane(v_row + block_idx * Q8_0_BLOCK_SIZE, lane);
-            o_acc[idx] = mad(p, v_v, o_acc[idx] * scale_prev);
+        #pragma unroll
+        for (int idx = 0; idx < Q1V_DV_PER_THREAD; ++idx) {
+            const int dv = tid_sg + idx * Q1_WG_SIZE;
+            if (dv < DV_VEC) {
+                const int block_idx = dv / 8;
+                const int lane      = dv % 8;
+                const float4 v_v = dequant_q8_0_lane(v_row + block_idx * Q8_0_BLOCK_SIZE, lane);
+                o_acc[idx] = mad(p, v_v, o_acc[idx] * scale_prev);
+            }
         }
         l_i = l_i * scale_prev + p;
         m_i = m_new;
@@ -470,9 +473,12 @@ __kernel void flash_attn_f32_q8_0_q1_vec(
         sg_l[sgid] = l_i;
     }
     {
-        int idx = 0;
-        for (int dv = tid_sg; dv < DV_VEC; dv += Q1_WG_SIZE, ++idx) {
-            sg_o[sgid][dv] = o_acc[idx];
+        #pragma unroll
+        for (int idx = 0; idx < Q1V_DV_PER_THREAD; ++idx) {
+            const int dv = tid_sg + idx * Q1_WG_SIZE;
+            if (dv < DV_VEC) {
+                sg_o[sgid][dv] = o_acc[idx];
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);

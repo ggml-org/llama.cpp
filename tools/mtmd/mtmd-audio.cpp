@@ -994,6 +994,12 @@ bool mtmd_audio_preprocessor_qwen3tts_spk::process(const float *                
         return false;
     }
 
+    // the dilated convs of the encoder reflect pad up to 4 frames, the clip must be longer than that
+    if (out.n_len <= 4) {
+        LOG_ERR("%s: audio too short (%d frames, need at least 5)\n", __func__, (int) out.n_len);
+        return false;
+    }
+
     output.push_back(std::move(out));
     return true;
 }

@@ -142,6 +142,22 @@ bool string::is_lowercase() const {
     return true;
 }
 
+bool string::is_alphanumeric() const {
+    // FIXME: ASCII only, python also accepts unicode letters and digits
+    if (empty()) {
+        return false;
+    }
+    for (const auto & part : parts) {
+        for (char c : part.val) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (!std::isalpha(uc) && !std::isdigit(uc)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void string::mark_input_based_on(const string & other) {
     const uint32_t mark = other.common_mark();
     for (auto & part : parts) {

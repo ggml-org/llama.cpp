@@ -61,7 +61,7 @@
 />
 
 <button
-	class="flex w-full flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed px-6 py-4 text-center transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {isDragOver
+	class="flex min-h-28 w-full flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed px-6 py-4 text-center transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {isDragOver
 		? 'border-primary bg-accent'
 		: 'border-border hover:border-muted-foreground/50 hover:bg-muted/50'}"
 	onclick={() => input?.click()}

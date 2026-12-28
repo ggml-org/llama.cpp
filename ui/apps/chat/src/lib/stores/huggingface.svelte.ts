@@ -2,8 +2,8 @@
  * huggingFace - the Hugging Face account Llama Chat is signed in with
  *
  * The account, its sign-in and the upload of a trace live in @ggml-org/llama-huggingface;
- * this file says who the app is. One sign-in serves sharing and the Hub's MCP server: it starts
- * in the share dialog or on that server's card, and either shows the account once there is one.
+ * this file says who the app is. The sign-in is in the share dialog, and the Hub's MCP server uses
+ * it too when it has no sign-in of its own.
  */
 
 import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
@@ -38,20 +38,43 @@ export const huggingFace = new HfAccount({
 	storagePrefix: STORAGE_APP_NAME
 });
 
+let signOutListeners: (() => Promise<void>)[] = [];
+
+/**
+ * Hear the user sign out of Hugging Face, to end what else is signed in with it. Returns the
+ * function that stops. An account signed out because the Hub refused its token is not heard.
+ */
+export function onHuggingFaceSignOut(listener: () => Promise<void>): () => void {
+	signOutListeners.push(listener);
+
+	return () => {
+		signOutListeners = signOutListeners.filter((other) => other !== listener);
+	};
+}
+
+/** Signs out of Hugging Face as a whole: the account, and what listens for it. */
+export async function signOutOfHuggingFace(): Promise<void> {
+	huggingFace.signOut();
+
+	await Promise.all(signOutListeners.map((listener) => listener()));
+}
+
+/** Whether the Search Hugging Face models setting is on. */
+export function isHuggingFaceModelSearchOn(): boolean {
+	return Boolean(settingsStore.getConfig(SETTINGS_KEYS.SEARCH_HUGGING_FACE_MODELS));
+}
+
 /**
  * Whether Llama Chat reads from the Hugging Face Hub API: model details and avatars, and
- * Discover. The Hub's MCP server turns it on: it is the Hugging Face MCP server, so the Hub is
- * used while that server is added and on, and MCP is on.
+ * Discover. The Search Hugging Face models setting turns it on, and so does the Hub's MCP server
+ * while it is added and on, and MCP is on.
  */
 export function isHuggingFaceHubOn(): boolean {
 	return (
-		toolsStore.isSourceEnabled(ToolSource.MCP) && savedHubServers().some((server) => server.enabled)
+		isHuggingFaceModelSearchOn() ||
+		(toolsStore.isSourceEnabled(ToolSource.MCP) &&
+			savedHubServers().some((server) => server.enabled))
 	);
-}
-
-/** Whether the Hub's MCP server is among the saved MCP servers, on or not. */
-export function hasHuggingFaceHubServer(): boolean {
-	return savedHubServers().length > 0;
 }
 
 // asked for every model avatar: the saved servers are parsed once per change

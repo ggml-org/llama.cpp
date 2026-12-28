@@ -64,6 +64,7 @@ export {
 	ModelCapability,
 	ModelDraftSidecar,
 	ModelModality,
+	ModelNameStyle,
 	ModelSelectableFileKind
 } from './model.enums';
 

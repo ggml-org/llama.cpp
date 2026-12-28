@@ -121,23 +121,43 @@ it('carries a favorited model to the favorites block with the quants it has', as
 	expect(screen.getByText(/beta\s+8B/).elements().length).toBe(1);
 });
 
-/** A router listing entry carrying only the meta context. */
-function entry(model: string, nCtxTrain: number): ApiModelDataEntry {
+/** A listing entry of an unloaded model. */
+function entry(model: string, fields: Partial<ApiModelDataEntry>): ApiModelDataEntry {
 	return {
 		created: 0,
 		id: model,
 		in_cache: false,
-		meta: { n_ctx_train: nCtxTrain },
 		object: 'model',
 		owned_by: 'llamacpp',
 		path: `/models/${model}`,
-		status: { value: ServerModelStatus.UNLOADED }
+		status: { value: ServerModelStatus.UNLOADED },
+		...fields
 	};
 }
 
 it('sorts by the meta context of a listing without the router field', async () => {
-	// a listing that skips the router's GGUF read reports the trained context
-	// only as meta.n_ctx_train, so the option mapping falls back to it
+	mockRouterFetch([
+		entry('org/alpha-8b:Q4_K_M', { meta: { n_ctx: 8192 } }),
+		entry('org/beta-8b:Q4_K_M', { meta: { n_ctx: 131072 } }),
+		entry('org/gamma-8b:Q4_K_M', { meta: { n_ctx: 32768 } })
+	]);
+
+	const screen = render(ModelsManagerWrapper);
+
+	await modelsStore.fetch(true);
+
+	await expect.element(screen.getByText(/gamma\s+8B/)).toBeVisible();
+
+	await screen.getByTitle('Sort by context, lowest first').click();
+
+	const names = rowNames(screen.container).join(' | ');
+
+	expect(names.indexOf('alpha')).toBeLessThan(names.indexOf('gamma'));
+	expect(names.indexOf('gamma')).toBeLessThan(names.indexOf('beta'));
+});
+
+/** Answers the router endpoints with the given listing entries. */
+function mockRouterFetch(entries: ApiModelDataEntry[]) {
 	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
 		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 
@@ -161,25 +181,28 @@ it('sorts by the meta context of a listing without the router field', async () =
 		}
 
 		if (/\/v1\/models|\/models\b/.test(url)) {
-			return new Response(
-				JSON.stringify({
-					data: [
-						entry('org/alpha-8b:Q4_K_M', 8192),
-						entry('org/beta-8b:Q4_K_M', 131072),
-						entry('org/gamma-8b:Q4_K_M', 32768)
-					],
-					object: 'list'
-				}),
-				{ headers: { 'Content-Type': 'application/json' }, status: 200 }
-			);
+			return new Response(JSON.stringify({ data: entries, object: 'list' }), {
+				headers: { 'Content-Type': 'application/json' },
+				status: 200
+			});
 		}
 
 		throw new Error(`unexpected fetch in the test: ${url}`);
 	});
+}
+
+it('sorts by the usable context the router lists and shows an unconfigured one as an upper bound', async () => {
+	mockRouterFetch([
+		entry('org/alpha-8b:Q4_K_M', { context_length: 8192, meta: { n_ctx_train: 262144 } }),
+		entry('org/beta-8b:Q4_K_M', { context_length: 131072 }),
+		entry('org/gamma-8b:Q4_K_M', {
+			context_length: 32768,
+			status: { preset: '[gamma]\nctx-size = 32768\n', value: ServerModelStatus.UNLOADED }
+		})
+	]);
 
 	const screen = render(ModelsManagerWrapper);
 
-	// the fetch maps the listing into options, the meta context fills in
 	await modelsStore.fetch(true);
 
 	await expect.element(screen.getByText(/gamma\s+8B/)).toBeVisible();
@@ -190,6 +213,9 @@ it('sorts by the meta context of a listing without the router field', async () =
 
 	expect(names.indexOf('alpha')).toBeLessThan(names.indexOf('gamma'));
 	expect(names.indexOf('gamma')).toBeLessThan(names.indexOf('beta'));
+
+	await expect.element(screen.getByText('up to 131,072 tokens')).toBeInTheDocument();
+	await expect.element(screen.getByText('32,768 tokens', { exact: true })).toBeInTheDocument();
 });
 
 it('re-sorts when the Hub details arrive after the sort was clicked', async () => {

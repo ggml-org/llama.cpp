@@ -41,9 +41,6 @@
 	import { keymap, placeholder as placeholderExt } from '@codemirror/view';
 	import { tags } from '@lezer/highlight';
 	import { DialogCodePreview, DialogMermaidPreview } from '#lib/components/app/index.ts';
-	import { ColorMode } from '#lib/enums/index.ts';
-	import { loadHighlightTheme } from '#lib/utils/index.ts';
-	import { mode } from 'mode-watcher';
 	import { onDestroy, onMount, untrack } from 'svelte';
 
 	interface Props {
@@ -264,10 +261,6 @@
 		() => [editingWidgets, livePreview, renderKey],
 		() => reconfigure(previewCompartment, previewExtension())
 	);
-
-	$effect(() => {
-		loadHighlightTheme(mode.current === ColorMode.DARK);
-	});
 
 	/** The editor's content element, once mounted (e.g. to follow its height). */
 	export function getContentDOM(): HTMLElement | undefined {

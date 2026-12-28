@@ -57,9 +57,7 @@ __kernel void kernel_gemv_moe_q5_k_f32_ns(
     uint sgid = get_local_id(1);
     uint slid = get_sub_group_local_id();
 
-    if (i01 >= ne01) {
-        return;
-    }
+    const bool row_valid = i01 < (uint)ne01;
 
     // i20 runs over n_tokens x n_expert_used; src1 has ne11 = 1 (shared) or ne20 rows per token
     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
@@ -70,7 +68,7 @@ __kernel void kernel_gemv_moe_q5_k_f32_ns(
     }
 
     int num_superblocks = ne00 / QK_K;
-    int num_subblocks = ne00 / 32;
+    const uint num_subblocks = row_valid ? ne00 / 32 : 0;
     int scales_per_row = num_superblocks * K_SCALE_SIZE;
 
     // Expert offsets in the transposed noshuffle layout
@@ -159,7 +157,7 @@ __kernel void kernel_gemv_moe_q5_k_f32_ns(
     if (sgid == 0) sum += reduceLM[SIMDGROUP_WIDTH * 2 + slid];
 
     // 1 output per thread in subgroup 0
-    if (sgid == 0) {
+    if (sgid == 0 && row_valid) {
         dst = dst + (offsetd >> 2);
         dst[i01 + i20 * ne01] = sum;
     }

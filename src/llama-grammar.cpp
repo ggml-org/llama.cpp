@@ -1371,6 +1371,10 @@ static bool llama_grammar_reject_step(
         }
     }
 
+    if (next.empty()) {
+        return false;
+    }
+
     const auto * stack_pos_after = llama_grammar_match_char(stack_pos, 0).second;
 
     // update top of stack to next element, if any

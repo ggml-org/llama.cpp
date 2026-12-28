@@ -323,6 +323,7 @@ struct mtmd_model_loader {
                         if (hparams.minicpmv_version == 0) {
                             hparams.minicpmv_version = 2; // default to 2 if not set
                         }
+                        hparams.set_warmup_uhd(hparams.patch_size * std::max(1, hparams.n_merge));
                     } break;
                 case PROJECTOR_TYPE_MINICPMV4_6:
                 case PROJECTOR_TYPE_MINICPMV4_7:
@@ -337,6 +338,9 @@ struct mtmd_model_loader {
                         // no padding: the reference stretches the refined image to the target size
                         hparams.image_pad_ov = PAD_NONE;
                         hparams.image_pad_rf = PAD_NONE;
+
+                        // same align as get_slice_align() of the preprocessor
+                        hparams.set_warmup_uhd(hparams.patch_size * (model.proj_type == PROJECTOR_TYPE_MINICPM_OCR_1_0 ? hparams.n_merge : 4));
 
                         // borrow wa_layer_indexes for vit_merger insertion point
                         std::vector<int> wa_layer_indexes_vec;
@@ -508,8 +512,15 @@ struct mtmd_model_loader {
                             if (n_tokens_per_side * patch_size > std::sqrt(std::numeric_limits<int>::max())) {
                                 throw std::runtime_error("Pixtral preprocessing image size is too large");
                             }
-                            hparams.image_resize_pad         = PAD_NONE;
-                            hparams.image_floor_before_align = true;
+                            hparams.image_resize_pad = PAD_NONE;
+                            std::string algo;
+                            get_string(KEY_IMAGE_RESIZE_ALGO, algo, false);
+                            if (algo == "bicubic_opencv") {
+                                hparams.image_resize_algo = static_cast<resize_algo>(RESIZE_ALGO_BICUBIC | RESIZE_ALGO_FLAG_OPENCV);
+                                hparams.image_round_half_even = true;
+                            } else {
+                                hparams.image_floor_before_align = true;
+                            }
                             hparams.set_limit_image_tokens(0, n_tokens_per_side * n_tokens_per_side);
                         } else {
                             hparams.set_limit_image_tokens(8, 1024);
@@ -579,13 +590,13 @@ struct mtmd_model_loader {
                         if (min_pixels > 0 && max_pixels > 0) {
                             hparams.image_min_pixels = min_pixels;
                             hparams.image_max_pixels = max_pixels;
-                            hparams.warmup_image_size = static_cast<int>(std::sqrt(max_pixels));
                         } else {
                             hparams.set_limit_image_tokens(2, 4096);
                         }
                         if (model.proj_type == PROJECTOR_TYPE_KIMIK31) {
                             hparams.set_default_max_tokens(46*46);
                         }
+                        hparams.set_warmup_kimik25();
                     } break;
                 case PROJECTOR_TYPE_DEEPSEEK4V:
                     {
@@ -870,13 +881,18 @@ struct mtmd_model_loader {
                         hparams.set_default_max_tokens(32*32);
                     } break;
                 case PROJECTOR_TYPE_MUSE_GLIMMER:
+                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                     {
                         hparams.n_merge = 2; // pixel-shuffle downsample after the ViT
                         hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
                         hparams.rope_theta = 10000.0f;
                         hparams.muse_glimmer_patch_temporal = 2;
                         hparams.muse_glimmer_sparse_factor  = 4; // 3 sparse layers + 1 global, repeating
-                        get_u32(KEY_SPATIAL_MERGE_SIZE,  hparams.n_merge,             false);
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        const bool is_1_5 = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+                        hparams.video_pool_factor      = is_1_5 ? 2 : 1;
+                        hparams.video_max_frame_tokens = is_1_5 ? 256 : 144;
+                        hparams.video_max_frames       = is_1_5 ? 600 : 96;
                         hparams.set_limit_image_tokens(1, 4096);
                         hparams.set_default_max_tokens(32*32);
                     } break;
@@ -2293,6 +2309,7 @@ struct mtmd_model_loader {
                     model.mm_2_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"), false);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     // 3-linear MLP: fc -> erf-GELU -> proj -> erf-GELU -> vision_proj (into LLM residual dim)
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -4980,9 +4997,9 @@ int mtmd_model::image_max_tokens() const {
     return hparams.image_max_pixels / patch_area;
 }
 
-int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
-    const int n_total = n_output_tokens(img);
+    const int n_total = n_output_tokens(img, is_video);
     const auto & proj = proj_type;
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
@@ -4999,6 +5016,11 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                return img->nx() / (params.patch_size * eff_ds);
+            }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
@@ -5018,7 +5040,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
     return n_total;
 }
 
-int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
     const auto & proj = proj_type;
     switch (proj) {
@@ -5036,6 +5058,11 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                return img->ny() / (params.patch_size * eff_ds);
+            }
         case PROJECTOR_TYPE_LFM3VL:
             return (img->ny() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
@@ -5067,7 +5094,7 @@ int64_t mtmd_graph_fish_rt_a::n_tokens(int64_t n_rows) {
     return n_rows + 2 * std::max<int64_t>(0, n_blocks - 1);
 }
 
-int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
+int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const {
     const auto & params = hparams;
 
     // for models with fixed size image, the input image is already pre-processed and resized to square
@@ -5143,6 +5170,13 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_GLM5V:
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
+                const int x_patch = img->nx() / (params.patch_size * eff_ds);
+                const int y_patch = img->ny() / (params.patch_size * eff_ds);
+                n_patches = x_patch * y_patch;
+            } break;
         case PROJECTOR_TYPE_LFM3VL:
             {
                 // dynamic size (2 conv, so double patch size)
@@ -5507,6 +5541,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_MINIMAX_M3:
             return mm_merger_fc2_b->ne[0];
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
         case PROJECTOR_TYPE_INKLING2V:
             return mm_2_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
@@ -5654,6 +5689,8 @@ int mtmd_model::n_temporal_merge() const {
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_LFM3VL:
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
         case PROJECTOR_TYPE_NEMOTRON_OMNI:
         case PROJECTOR_TYPE_LING3VL:
             return 2;

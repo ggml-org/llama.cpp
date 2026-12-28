@@ -1,8 +1,18 @@
 #include "parsers.h"
 
-common_chat_params common_chat_params_init_gigachat_v3(
+namespace {
+
+struct gigachat_v3_dialect final : common_chat_dialect {
+    const char * name() const override { return "GigaChatV3"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params gigachat_v3_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
 
     common_chat_params data;
 
@@ -72,4 +82,16 @@ common_chat_params common_chat_params_init_gigachat_v3(
         };
     }
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gigachat_v3(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    if (src.find("<|role_sep|>") != std::string::npos &&
+        src.find("<|message_sep|>") != std::string::npos &&
+        src.find("<|function_call|>") == std::string::npos) {
+        return std::make_unique<gigachat_v3_dialect>();
+    }
+    return nullptr;
 }

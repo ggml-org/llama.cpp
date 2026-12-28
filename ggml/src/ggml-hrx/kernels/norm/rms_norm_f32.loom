@@ -1,0 +1,354 @@
+// Rows can be strided. The elements in a row must be contiguous.
+//
+// ggml_rms_norm_f32 is the generic kernel: one workgroup for each row, and each load reads one element.
+// ggml_rms_norm_f32_rows is for short rows: one workgroup does several rows, and each lane loads vec4 values that can become global_load_b128.
+// ggml_rms_norm_f32_wg is for long rows: one workgroup for each row, with vec4 loads.
+
+// Only ggml_rms_norm_f32_rows uses these.
+config.decl @ggml.rms_norm.lanes : %value: index where [range(%value, 16, 64)]
+config.decl @ggml.rms_norm.vecs : %value: index where [range(%value, 1, 8)]
+
+config.decl @ggml.norm.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+
+target.decl @ggml_wave64
+
+func.def inline @ggml_hrx_rms_norm_load(%src: buffer, %span: index, %base: index, %col: index, %ne0: index, %use: i1) -> (vector<4xf32>) {
+  %c3 = index.constant 3 : index
+  %zero = index.constant 0 : offset
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %view = buffer.view %src[%zero] : buffer -> view<[%span]xf32>
+  %v = scf.if %use -> (vector<4xf32>) {
+    %in_row = index.cmp ult, %col, %ne0 : index
+    %w = scf.if %in_row -> (vector<4xf32>) {
+      %idx = index.add %base, %col : index
+      %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
+      %last = index.add %off, %c3 : index
+      %ok = index.cmp ult, %last, %span : index
+      %x = scf.if %ok -> (vector<4xf32>) {
+        %l = vector.load %view[%off] : view<[%span]xf32> -> vector<4xf32>
+        scf.yield %l : vector<4xf32>
+      } else {
+        scf.yield %zero4 : vector<4xf32>
+      }
+      scf.yield %x : vector<4xf32>
+    } else {
+      scf.yield %zero4 : vector<4xf32>
+    }
+    scf.yield %w : vector<4xf32>
+  } else {
+    scf.yield %zero4 : vector<4xf32>
+  }
+  func.return %v : vector<4xf32>
+}
+
+func.def inline @ggml_hrx_rms_norm_store(%dst: buffer, %span: index, %base: index, %col: index, %ne0: index, %use: i1, %v: vector<4xf32>, %scale: vector<4xf32>) {
+  %c3 = index.constant 3 : index
+  %zero = index.constant 0 : offset
+  %view = buffer.view %dst[%zero] : buffer -> view<[%span]xf32>
+  scf.if %use {
+    %in_row = index.cmp ult, %col, %ne0 : index
+    scf.if %in_row {
+      %idx = index.add %base, %col : index
+      %off = index.assume %idx [range(%idx, 0, 2147483640)] : index
+      %last = index.add %off, %c3 : index
+      %ok = index.cmp ult, %last, %span : index
+      scf.if %ok {
+        %y = vector.mulf %v, %scale : vector<4xf32>
+        vector.store %y, %view[%off] : vector<4xf32>, view<[%span]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+func.def inline @ggml_hrx_rms_norm_sq(%acc: f32, %v: vector<4xf32>) -> (f32) {
+  %sq = vector.mulf %v, %v : vector<4xf32>
+  %r = vector.reduce<addf> %sq, %acc : vector<4xf32>, f32
+  func.return %r : f32
+}
+
+kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32_rows") @ggml_rms_norm_f32_rows(%groups: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%rows_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %dst_span_in: index, %eps_bits: index, %src: buffer, %dst: buffer) {
+  // The caller checks these ranges. ne0 must be a multiple of 4.
+  %rows = index.assume %rows_in [range(%rows_in, 1, 2147483647)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 4, 2147483644)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483647)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 1, 2147483647)] : index
+  %lanes = config.get @ggml.rms_norm.lanes : index
+  %vecs = config.get @ggml.rms_norm.vecs : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  %group = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %rows_per_group = index.div %wg_size, %lanes : index
+  %group_row0 = index.mul %group, %rows_per_group : index
+  %local_row = index.div %item, %lanes : index
+  %lane = index.rem %item, %lanes : index
+  %row_raw = index.add %group_row0, %local_row : index
+  %row = index.assume %row_raw [range(%row_raw, 0, 2147483646)] : index
+  %row_ok = index.cmp ult, %row, %rows : index
+
+  %i1 = index.rem %row, %ne1 : index
+  %t0 = index.div %row, %ne1 : index
+  %i2 = index.rem %t0, %ne2 : index
+  %i3 = index.div %t0, %ne2 : index
+  %so1 = index.mul %i1, %s1 : index
+  %so2 = index.mul %i2, %s2 : index
+  %so3 = index.mul %i3, %s3 : index
+  %so12 = index.add %so1, %so2 : index
+  %src_base = index.add %so12, %so3 : index
+  %do1 = index.mul %i1, %d1 : index
+  %do2 = index.mul %i2, %d2 : index
+  %do3 = index.mul %i3, %d3 : index
+  %do12 = index.add %do1, %do2 : index
+  %dst_base = index.add %do12, %do3 : index
+
+  %lane_col = index.mul %lane, %c4 : index
+  %step = index.mul %lanes, %c4 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %bank0 = vector.splatf 0.0 : vector<8x4xf32>
+  %partial, %bank = scf.for %k = [%c0 to %vecs step %c1](%acc = %c0_f32 : f32, %bank_in = %bank0 : vector<8x4xf32>) -> (f32, vector<8x4xf32>) unroll {
+    %k_col = index.mul %k, %step : index
+    %col = index.add %lane_col, %k_col : index
+    %v = func.call @ggml_hrx_rms_norm_load(%src, %src_span, %src_base, %col, %ne0, %row_ok) : (buffer, index, index, index, index, i1) -> (vector<4xf32>)
+    %next = func.call @ggml_hrx_rms_norm_sq(%acc, %v) : (f32, vector<4xf32>) -> (f32)
+    %next_bank = vector.insert %v into %bank_in[%k] : vector<4xf32>, vector<8x4xf32>
+    scf.yield %next, %next_bank : f32, vector<8x4xf32>
+  }
+
+  // All lanes must join the cluster reduce. Lanes past the last row add zeros.
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %lanes_16 = index.cmp eq, %lanes, %c16 : index
+  %lanes_32 = index.cmp eq, %lanes, %c32 : index
+  %sum = scf.if %lanes_16 -> (f32) {
+    %s16 = kernel.subgroup.reduce<addf> %partial {cluster_size = 16} : f32
+    scf.yield %s16 : f32
+  } else {
+    %s_wide = scf.if %lanes_32 -> (f32) {
+      %s32 = kernel.subgroup.reduce<addf> %partial {cluster_size = 32} : f32
+      scf.yield %s32 : f32
+    } else {
+      %s64 = kernel.subgroup.reduce<addf> %partial : f32
+      scf.yield %s64 : f32
+    }
+    scf.yield %s_wide : f32
+  }
+
+  %eps_i32 = index.cast %eps_bits : index to i32
+  %eps_vec = vector.from_elements %eps_i32 : vector<1xi32>
+  %eps_fvec = vector.bitcast %eps_vec : vector<1xi32> to vector<1xf32>
+  %eps = vector.extract %eps_fvec[0] : vector<1xf32> -> f32
+  %ne0_i32 = index.cast %ne0 : index to i32
+  %ne0_f32 = scalar.sitofp %ne0_i32 : i32 to f32
+  %c1_f32 = scalar.constant 1.0 : f32
+  %mean = scalar.divf %sum, %ne0_f32 : f32
+  %biased = scalar.addf %mean, %eps : f32
+  %root = scalar.sqrtf %biased : f32
+  %scale = scalar.divf %c1_f32, %root : f32
+  %scale4 = vector.splat %scale : vector<4xf32>
+
+  // Each lane writes only the values that it read. Thus dst can alias src.
+  scf.for %k = [%c0 to %vecs step %c1] unroll {
+    %k_col = index.mul %k, %step : index
+    %col = index.add %lane_col, %k_col : index
+    %v = vector.extract %bank[%k] : vector<8x4xf32> -> vector<4xf32>
+    func.call @ggml_hrx_rms_norm_store(%dst, %dst_span, %dst_base, %col, %ne0, %row_ok, %v, %scale4) : (buffer, index, index, index, index, i1, vector<4xf32>, vector<4xf32>)
+  }
+  kernel.return
+}
+
+kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32") @ggml_rms_norm_f32(%rows: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%rows_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %dst_span_in: index, %eps_bits: index, %src: buffer, %dst: buffer) {
+  // supports_rms_norm checks these ranges.
+  %rows = index.assume %rows_in [range(%rows_in, 1, 2147483647)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 1, 2147483647)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483647)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 1, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 1, 2147483647)] : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  %row = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %zero = index.constant 0 : offset
+  %src_view = buffer.view %src[%zero] : buffer -> view<[%src_span]xf32>
+  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%dst_span]xf32>
+
+  %i1 = index.rem %row, %ne1 : index
+  %t0 = index.div %row, %ne1 : index
+  %i2 = index.rem %t0, %ne2 : index
+  %i3 = index.div %t0, %ne2 : index
+  %so1 = index.mul %i1, %s1 : index
+  %so2 = index.mul %i2, %s2 : index
+  %so3 = index.mul %i3, %s3 : index
+  %so12 = index.add %so1, %so2 : index
+  %src_base = index.add %so12, %so3 : index
+  %do1 = index.mul %i1, %d1 : index
+  %do2 = index.mul %i2, %d2 : index
+  %do3 = index.mul %i3, %d3 : index
+  %do12 = index.add %do1, %do2 : index
+  %dst_base = index.add %do12, %do3 : index
+
+  %c0_f32 = scalar.constant 0.0 : f32
+  %partial = scf.for %c = [%item to %ne0 step %wg_size](%acc = %c0_f32 : f32) -> (f32) {
+    %src_idx = index.add %src_base, %c : index
+    %src_off = index.assume %src_idx [range(%src_idx, 0, 2147483646)] : index
+    %src_ok = index.cmp ult, %src_off, %src_span : index
+    %next = scf.if %src_ok -> (f32) {
+      %x = view.load %src_view[%src_off] : view<[%src_span]xf32> -> f32
+      %xx = scalar.mulf %x, %x : f32
+      %sum = scalar.addf %acc, %xx : f32
+      scf.yield %sum : f32
+    } else {
+      scf.yield %acc : f32
+    }
+    scf.yield %next : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %partial : f32
+
+  %eps_i32 = index.cast %eps_bits : index to i32
+  %eps_vec = vector.from_elements %eps_i32 : vector<1xi32>
+  %eps_fvec = vector.bitcast %eps_vec : vector<1xi32> to vector<1xf32>
+  %eps = vector.extract %eps_fvec[0] : vector<1xf32> -> f32
+
+  %ne0_i32 = index.cast %ne0 : index to i32
+  %ne0_f32 = scalar.sitofp %ne0_i32 : i32 to f32
+  %c1_f32 = scalar.constant 1.0 : f32
+  %mean = scalar.divf %sum, %ne0_f32 : f32
+  %biased = scalar.addf %mean, %eps : f32
+  %root = scalar.sqrtf %biased : f32
+  %scale = scalar.divf %c1_f32, %root : f32
+
+  // Each work item writes only the elements that it read. Thus dst can alias src.
+  scf.for %c = [%item to %ne0 step %wg_size] {
+    %src_idx = index.add %src_base, %c : index
+    %src_off = index.assume %src_idx [range(%src_idx, 0, 2147483646)] : index
+    %dst_idx = index.add %dst_base, %c : index
+    %dst_off = index.assume %dst_idx [range(%dst_idx, 0, 2147483646)] : index
+    %src_ok = index.cmp ult, %src_off, %src_span : index
+    scf.if %src_ok {
+      %dst_ok = index.cmp ult, %dst_off, %dst_span : index
+      scf.if %dst_ok {
+        %x = view.load %src_view[%src_off] : view<[%src_span]xf32> -> f32
+        %y = scalar.mulf %x, %scale : f32
+        view.store %y, %dst_view[%dst_off] : f32, view<[%dst_span]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+// One workgroup for each row. All loads are issued before the first use. ne0 must be a multiple of 4 and at most 4 * vecs * wg_size.
+kernel.def target(@ggml_wave64) export("ggml_rms_norm_f32_wg") @ggml_rms_norm_f32_wg(%rows: index) {
+  %one = index.constant 1 : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%wg_size, %one, %one) : index
+} launch(%rows_in: index, %ne0_in: index, %ne1_in: index, %ne2_in: index, %s1_in: index, %s2_in: index, %s3_in: index, %src_span_in: index, %d1_in: index, %d2_in: index, %d3_in: index, %dst_span_in: index, %eps_bits: index, %src: buffer, %dst: buffer) {
+  %rows = index.assume %rows_in [range(%rows_in, 1, 2147483647)] : index
+  %ne0 = index.assume %ne0_in [range(%ne0_in, 4, 2147483644)] : index
+  %ne1 = index.assume %ne1_in [range(%ne1_in, 1, 2147483647)] : index
+  %ne2 = index.assume %ne2_in [range(%ne2_in, 1, 2147483647)] : index
+  %s1 = index.assume %s1_in [range(%s1_in, 0, 2147483647)] : index
+  %s2 = index.assume %s2_in [range(%s2_in, 0, 2147483647)] : index
+  %s3 = index.assume %s3_in [range(%s3_in, 0, 2147483647)] : index
+  %src_span = index.assume %src_span_in [range(%src_span_in, 4, 2147483647)] : index
+  %d1 = index.assume %d1_in [range(%d1_in, 0, 2147483647)] : index
+  %d2 = index.assume %d2_in [range(%d2_in, 0, 2147483647)] : index
+  %d3 = index.assume %d3_in [range(%d3_in, 0, 2147483647)] : index
+  %dst_span = index.assume %dst_span_in [range(%dst_span_in, 4, 2147483647)] : index
+  %vecs = config.get @ggml.rms_norm.vecs : index
+  %wg_size = config.get @ggml.norm.wg_size : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %zero_off = index.constant 0 : offset
+  %zero4 = vector.splatf 0.0 : vector<4xf32>
+  %row = kernel.workgroup.id<x> : index
+  %item = kernel.workitem.id<x> : index
+  %src_view = buffer.view %src[%zero_off] : buffer -> view<[%src_span]xf32>
+  %dst_view = buffer.view %dst[%zero_off] : buffer -> view<[%dst_span]xf32>
+  %i1 = index.rem %row, %ne1 : index
+  %t0 = index.div %row, %ne1 : index
+  %i2 = index.rem %t0, %ne2 : index
+  %i3 = index.div %t0, %ne2 : index
+  %so1 = index.mul %i1, %s1 : index
+  %so2 = index.mul %i2, %s2 : index
+  %so3 = index.mul %i3, %s3 : index
+  %so12 = index.add %so1, %so2 : index
+  %src_base = index.add %so12, %so3 : index
+  %do1 = index.mul %i1, %d1 : index
+  %do2 = index.mul %i2, %d2 : index
+  %do3 = index.mul %i3, %d3 : index
+  %do12 = index.add %do1, %do2 : index
+  %dst_base = index.add %do12, %do3 : index
+  %last_col = index.sub %ne0, %c4 : index
+  %src_lim = index.sub %src_span, %c4 : index
+  %dst_lim = index.sub %dst_span, %c4 : index
+  %lane_col = index.mul %item, %c4 : index
+  %step = index.mul %wg_size, %c4 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %bank0 = vector.splatf 0.0 : vector<8x4xf32>
+  %partial, %bank = scf.for %k = [%c0 to %vecs step %c1](%acc = %c0_f32 : f32, %bank_in = %bank0 : vector<8x4xf32>) -> (f32, vector<8x4xf32>) unroll {
+    %k_col = index.mul %k, %step : index
+    %col = index.add %lane_col, %k_col : index
+    %in_row = index.cmp ult, %col, %ne0 : index
+    %m = index.min %col, %last_col : index
+    %ay = index.add %src_base, %m : index
+    %ax = index.min %ay, %src_lim : index
+    %a = index.assume %ax [range(%ax, 0, 2147483640)] : index
+    %r = vector.load %src_view[%a] : view<[%src_span]xf32> -> vector<4xf32>
+    %v = scf.select %in_row, %r, %zero4 : vector<4xf32>
+    %next = func.call @ggml_hrx_rms_norm_sq(%acc, %v) : (f32, vector<4xf32>) -> (f32)
+    %next_bank = vector.insert %v into %bank_in[%k] : vector<4xf32>, vector<8x4xf32>
+    scf.yield %next, %next_bank : f32, vector<8x4xf32>
+  }
+  %sum = kernel.workgroup.reduce<addf> %partial : f32
+  %eps_i32 = index.cast %eps_bits : index to i32
+  %eps_vec = vector.from_elements %eps_i32 : vector<1xi32>
+  %eps_fvec = vector.bitcast %eps_vec : vector<1xi32> to vector<1xf32>
+  %eps = vector.extract %eps_fvec[0] : vector<1xf32> -> f32
+  %ne0_i32 = index.cast %ne0 : index to i32
+  %ne0_f32 = scalar.sitofp %ne0_i32 : i32 to f32
+  %c1_f32 = scalar.constant 1.0 : f32
+  %mean = scalar.divf %sum, %ne0_f32 : f32
+  %biased = scalar.addf %mean, %eps : f32
+  %root = scalar.sqrtf %biased : f32
+  %scale = scalar.divf %c1_f32, %root : f32
+  %scale4 = vector.splat %scale : vector<4xf32>
+  scf.for %k = [%c0 to %vecs step %c1] unroll {
+    %k_col = index.mul %k, %step : index
+    %col = index.add %lane_col, %k_col : index
+    %in_row = index.cmp ult, %col, %ne0 : index
+    %v = vector.extract %bank[%k] : vector<8x4xf32> -> vector<4xf32>
+    %y = vector.mulf %v, %scale4 : vector<4xf32>
+    %by = index.add %dst_base, %col : index
+    %bx = index.min %by, %dst_lim : index
+    %b = index.assume %bx [range(%bx, 0, 2147483640)] : index
+    scf.if %in_row {
+      vector.store %y, %dst_view[%b] : vector<4xf32>, view<[%dst_span]xf32>
+    }
+  }
+  kernel.return
+}

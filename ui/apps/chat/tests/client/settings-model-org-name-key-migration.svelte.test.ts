@@ -3,11 +3,7 @@
 // over, while a config that already set the new key keeps its own value. The
 // legacy key is removed so it does not stay orphaned in localStorage.
 
-import {
-	CONFIG_LOCALSTORAGE_KEY,
-	SETTING_CONFIG_DEFAULT,
-	SETTINGS_KEYS
-} from '#lib/constants/index.ts';
+import { CONFIG_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
 import { MigrationService } from '#lib/services/migration.service.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -38,17 +34,17 @@ describe('showModelOrgNameInTrigger rename', () => {
 
 	it('carries an enabled trigger over to the selector-wide key', async () => {
 		await seedConfig({ showModelOrgNameInTrigger: true });
-		expect(settingsStore.config.showModelOrgName).toBe(true);
+		expect(persisted().showModelOrgName).toBe(true);
 	});
 
 	it('carries a disabled trigger over to the selector-wide key', async () => {
 		await seedConfig({ showModelOrgNameInTrigger: false });
-		expect(settingsStore.config.showModelOrgName).toBe(false);
+		expect(persisted().showModelOrgName).toBe(false);
 	});
 
 	it('keeps an explicit user preference over the legacy key', async () => {
 		await seedConfig({ showModelOrgName: false, showModelOrgNameInTrigger: true });
-		expect(settingsStore.config.showModelOrgName).toBe(false);
+		expect(persisted().showModelOrgName).toBe(false);
 	});
 
 	it('drops the legacy key from the persisted config', async () => {
@@ -56,10 +52,8 @@ describe('showModelOrgNameInTrigger rename', () => {
 		expect(persisted().showModelOrgNameInTrigger).toBeUndefined();
 	});
 
-	it('leaves the selector-wide key on its default when nothing is stored', async () => {
+	it('leaves the selector-wide key unset when nothing is stored', async () => {
 		await seedConfig({});
-		expect(settingsStore.config.showModelOrgName).toBe(
-			SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.SHOW_MODEL_ORG_NAME]
-		);
+		expect(persisted().showModelOrgName).toBeUndefined();
 	});
 });

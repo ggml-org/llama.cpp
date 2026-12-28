@@ -173,6 +173,7 @@ export { default as ChatFormActionsAdd } from './ChatForm/ChatFormActions/ChatFo
  * setting for the microphone on empty input is on.
  */
 export { default as ChatFormActionRecord } from './ChatForm/ChatFormActions/ChatFormActionRecord.svelte';
+export { default as ChatFormActionVoiceMenu } from './ChatForm/ChatFormActions/ChatFormActionVoiceMenu.svelte';
 
 /**
  * The actions row while the chat form records: cancel, the live waveform and the

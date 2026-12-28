@@ -1332,6 +1332,9 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
     const int    rounds  = (bpr + KS_MAX - 1) / KS_MAX;
     const int    ks      = (bpr + rounds - 1) / rounds;
     stream->submit([&](sycl::handler & cgh) {
+        // TODO: This deprecated form of parallel_for is used due to bug. Review if still needed.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
                          sycl::ext::oneapi::experimental::properties{
                              sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, FUSED>()> },
@@ -1341,6 +1344,7 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
                                                                    (int) it.get_local_id(0), ks);
                          });
     });
+#pragma clang diagnostic pop
 }
 
 template <typename HW, typename T, int NC, bool FUSED>

@@ -216,13 +216,13 @@ def test_conversation_text():
         events = recv_until(ws, "response.done")
 
     types = [ev["type"] for ev in events]
-    n_deltas = types.count("response.output_text.delta")
-    assert n_deltas == 8
+    deltas = [ev["delta"] for ev in events if ev["type"] == "response.output_text.delta"]
+    assert deltas and all(delta and "\ufffd" not in delta for delta in deltas)
     assert types == [
         "response.created",
         "response.output_item.added",
         "response.content_part.added",
-        *["response.output_text.delta"] * n_deltas,
+        *["response.output_text.delta"] * len(deltas),
         "response.output_text.done",
         "response.content_part.done",
         "response.output_item.done",
@@ -232,7 +232,8 @@ def test_conversation_text():
     assert response["status"] == "completed"
     assert response["id"] == events[0]["response"]["id"]
     assert response["usage"]["output_tokens"] == 8
-    text = "".join(ev["delta"] for ev in events if ev["type"] == "response.output_text.delta")
+    text = "".join(deltas)
+    assert events[types.index("response.output_text.done")]["text"] == text
     assert response["output"][0]["role"] == "assistant"
     assert response["output"][0]["content"] == [{"type": "output_text", "text": text}]
 

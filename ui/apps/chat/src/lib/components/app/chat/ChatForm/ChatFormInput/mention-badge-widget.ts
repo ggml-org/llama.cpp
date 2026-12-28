@@ -5,14 +5,13 @@
 import type { EditorState, Range } from '@codemirror/state';
 import { Decoration, WidgetType } from '@codemirror/view';
 import { codeRanges } from '#lib/components/app/content/MarkdownEditor/markdown-syntax.ts';
-import { SETTINGS_KEYS, UI_DATA_ATTRS } from '#lib/constants/index.ts';
-import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
+import { UI_DATA_ATTRS } from '#lib/constants/index.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import {
 	decodeFileLinkPath,
 	fileMentionLinkRe,
 	getMentionBadgeIconPaths,
-	getMentionBadgeLabel,
+	getMentionBadgeTitle,
 	MENTION_BADGE_CLASSNAME,
 	MENTION_BADGE_ICON_CLASSNAME,
 	MENTION_BADGE_SVG_ATTRIBUTES
@@ -22,7 +21,7 @@ const MENTION_RE = new RegExp(fileMentionLinkRe().source, 'g');
 
 class MentionBadgeWidget extends WidgetType {
 	readonly decodedPath: string;
-	readonly label: string;
+	readonly title: string;
 
 	constructor(
 		readonly name: string,
@@ -30,23 +29,18 @@ class MentionBadgeWidget extends WidgetType {
 	) {
 		super();
 		this.decodedPath = decodeFileLinkPath(path);
-		this.label = getMentionBadgeLabel(
-			name,
-			this.decodedPath,
-			settingsStore.getConfig(SETTINGS_KEYS.SHOW_FULL_PATH_IN_MENTIONS),
-			toolsStore.serverHome
-		);
+		this.title = getMentionBadgeTitle(this.decodedPath, toolsStore.serverHome);
 	}
 
-	// the label follows the mention settings, so a changed setting redraws the badge
+	// the hover text follows the server's home, so a changed home redraws the badge
 	eq(other: MentionBadgeWidget) {
-		return other.path === this.path && other.label === this.label;
+		return other.path === this.path && other.title === this.title;
 	}
 
 	toDOM() {
 		const badge = document.createElement('span');
 
-		badge.title = this.decodedPath;
+		badge.title = this.title;
 		badge.setAttribute(UI_DATA_ATTRS.MENTION_PATH, this.decodedPath);
 		badge.className = `${MENTION_BADGE_CLASSNAME} align-middle`;
 
@@ -70,7 +64,7 @@ class MentionBadgeWidget extends WidgetType {
 		const label = document.createElement('span');
 
 		label.classList.add('shrink-0', 'truncate');
-		label.textContent = this.label;
+		label.textContent = this.name;
 
 		badge.append(svg, label);
 

@@ -3,6 +3,7 @@
 
 # type: ignore[reportUnusedImport]
 
+import signal
 import subprocess
 import os
 import http.client
@@ -89,6 +90,7 @@ class ServerProcess:
     model_draft_hf_repo: str | None = None
     n_threads: int | None = None
     n_gpu_layer: int | None = None
+    no_op_offload: bool = False
     n_batch: int | None = None
     n_ubatch: int | None = None
     n_ctx: int | None = None
@@ -134,6 +136,7 @@ class ServerProcess:
     reasoning: Literal['on', 'off', 'auto'] | None = None
     chat_template: str | None = None
     chat_template_file: str | None = None
+    prompt_hints: Literal['on', 'off'] | None = None
     chat_input_special: bool | None = None
     json_schema: str | None = None
     server_path: str | None = None
@@ -142,8 +145,12 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    cache_disk: str | None = None
+    cache_disk_max_size: int | None = None
+    cache_disk_min_tokens: int | None = None
     override_kv: str | None = None
     no_cache_idle_slots: bool = False
+    no_kv_unified_preempt: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
     ui_mcp_proxy_allow_private_urls: bool = False
@@ -158,8 +165,8 @@ class ServerProcess:
     cors_origins: str | None = None
     cors_credentials: bool | None = None
     llama_cache: str | None = None
+    llama_home: str | None = None  # where the service keeps its files
     service_sock: str | None = None
-    config_dir: str | None = None  # where the service keeps its lock file
     share_console: bool = False  # Windows: console control events only reach a server on the console of the tests
     # keep the process running after the test, a later start() with the same config uses it again
     # set per test by conftest.py from the reuse_server / fresh_server markers
@@ -187,10 +194,9 @@ class ServerProcess:
             env["LLAMA_CACHE"] = self.llama_cache
         elif "LLAMA_CACHE" not in os.environ:
             env["LLAMA_CACHE"] = "tmp"
-        if self.config_dir is not None:
-            os.makedirs(self.config_dir, exist_ok=True)
-            env["XDG_CONFIG_HOME"] = os.path.abspath(self.config_dir)
-            env["APPDATA"] = os.path.abspath(self.config_dir)
+        if self.llama_home is not None:
+            os.makedirs(self.llama_home, exist_ok=True)
+            env["LLAMA_HOME"] = os.path.abspath(self.llama_home)
         if self.external_server:
             print(f"[external_server]: Assuming external server running on {self.server_host}:{self.server_port}")
             return
@@ -245,8 +251,10 @@ class ServerProcess:
             server_args.extend(["--ubatch-size", self.n_ubatch])
         if self.n_threads:
             server_args.extend(["--threads", self.n_threads])
-        if self.n_gpu_layer:
+        if self.n_gpu_layer is not None:
             server_args.extend(["--n-gpu-layers", self.n_gpu_layer])
+        if self.no_op_offload:
+            server_args.append("--no-op-offload")
         if self.server_continuous_batching:
             server_args.append("--cont-batching")
         if self.server_embeddings:
@@ -331,6 +339,8 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
+        if self.prompt_hints:
+            server_args.extend(["--prompt-hints", self.prompt_hints])
         if self.chat_input_special is not None:
             server_args.append("--chat-input-special" if self.chat_input_special else "--no-chat-input-special")
         if self.json_schema:
@@ -345,10 +355,18 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.cache_disk is not None:
+            server_args.extend(["--cache-disk", self.cache_disk])
+        if self.cache_disk_max_size is not None:
+            server_args.extend(["--cache-disk-max-size", self.cache_disk_max_size])
+        if self.cache_disk_min_tokens is not None:
+            server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
+        if self.no_kv_unified_preempt:
+            server_args.append("--no-kv-unified-preempt")
         if self.ui_mcp_proxy:
             server_args.append("--ui-mcp-proxy")
         if self.ui_mcp_proxy_allow_private_urls:
@@ -444,7 +462,7 @@ class ServerProcess:
             self.process = None
             return
         if self.process:
-            terminate_process(self.process)
+            terminate_process(self.process, ctrl_break=self.share_console)
             self.process = None
         if hasattr(self, '_log') and self._log != sys.stdout:
             self._log.close()
@@ -663,9 +681,13 @@ class SharedServer:
 shared_server: SharedServer | None = None
 
 
-def terminate_process(process: subprocess.Popen) -> None:
+def terminate_process(process: subprocess.Popen, ctrl_break: bool = False) -> None:
     print(f"Stopping server with pid={process.pid}")
-    process.terminate()
+    # terminate() kills the process on Windows, the console event lets the server shut down cleanly
+    if sys.platform == "win32" and ctrl_break:
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        process.terminate()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -698,6 +720,8 @@ TINY_DECISION_MODELS = {
     "vllm-decision2":          "ggml-org-dev/tiny-Decision-2.0-Kai-0.6B-for-testing-GGUF:Q4_0",
     "granite-switch":          "ggml-org-dev/tiny-granite-switch-4.1-8b-for-testing-GGUF:Q4_0",
     "clef":                    "ggml-org-dev/tiny-clef-for-testing-GGUF:Q4_0",
+    "clef-omni":               "ggml-org-dev/tiny-clef-omni-for-testing-GGUF:Q4_0",
+    "nemotron-decision":       "ggml-org-dev/tiny-nemotron-decision-for-testing-GGUF:Q4_0",
     "openbmb-minicpm-ocr-jev": "ggml-org-dev/tiny-MiniCPM-OCR-Jev-for-testing-GGUF:Q4_0",
 }
 

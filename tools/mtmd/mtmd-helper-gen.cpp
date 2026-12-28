@@ -621,6 +621,93 @@ static pockettts_pack_settings pockettts_pack(const char * variant) {
     return it->second;
 }
 
+// token ids of the pieces the reference splits on, see split_into_best_sentences().
+// the leading token is dropped, it is the tokenizer's dummy prefix
+// a mark is skipped if the vocab has no piece for it, else an unknown character would split too
+static std::vector<llama_token> pockettts_punct_ids(const llama_vocab * vocab, const std::vector<std::string> & marks) {
+    std::vector<llama_token> out;
+    std::vector<llama_token> ids(8);
+    std::string piece(16, '\0');
+    for (const auto & mark : marks) {
+        const int n = llama_tokenize(vocab, mark.c_str(), (int32_t) mark.size(), ids.data(), (int32_t) ids.size(), false, false);
+        if (n != 2) {
+            continue;
+        }
+        const int len = llama_token_to_piece(vocab, ids[1], piece.data(), (int32_t) piece.size(), 0, false);
+        if (len == (int) mark.size() && piece.compare(0, len, mark) == 0) {
+            out.push_back(ids[1]);
+        }
+    }
+    return out;
+}
+
+// cut after runs of boundary tokens, so punctuation stays with the sentence it ends
+static std::vector<std::vector<llama_token>> pockettts_split_on(const std::vector<llama_token> & ids,
+                                                                const std::vector<llama_token> & boundary) {
+    std::vector<std::vector<llama_token>> out;
+    size_t start = 0;
+    bool prev_was_boundary = false;
+    for (size_t i = 0; i < ids.size(); i++) {
+        const bool is_boundary = std::find(boundary.begin(), boundary.end(), ids[i]) != boundary.end();
+        if (!is_boundary && prev_was_boundary) {
+            out.emplace_back(ids.begin() + start, ids.begin() + i);
+            start = i;
+        }
+        prev_was_boundary = is_boundary;
+    }
+    out.emplace_back(ids.begin() + start, ids.end());
+    return out;
+}
+
+std::vector<std::vector<llama_token>> mtmd_helper_pockettts_split_chunks(const llama_vocab * vocab, const std::vector<llama_token> & ids,
+                                                                         int max_chunk_tokens) {
+    if ((int) ids.size() <= max_chunk_tokens) {
+        return { ids };
+    }
+    // UTF-8: CJK full stop, exclamation and question marks, Devanagari danda, Arabic question mark
+    const std::vector<llama_token> eos_punct = pockettts_punct_ids(vocab, { ".", "!", "...", "?", "\xe3\x80\x82", "\xef\xbc\x81", "\xef\xbc\x9f", "\xe0\xa5\xa4", "\xd8\x9f" });
+    const std::vector<llama_token> mid_punct = pockettts_punct_ids(vocab, { ",", ";", ":" });
+
+    // oversized sentences are split again on weaker punctuation, else words get skipped
+    std::vector<std::vector<llama_token>> segments;
+    for (auto & seg : pockettts_split_on(ids, eos_punct)) {
+        if ((int) seg.size() <= max_chunk_tokens) {
+            segments.push_back(std::move(seg));
+            continue;
+        }
+        auto sub = pockettts_split_on(seg, mid_punct);
+        if (sub.size() > 1) {
+            for (auto & s : sub) {
+                segments.push_back(std::move(s));
+            }
+        } else {
+            segments.push_back(std::move(seg));
+        }
+    }
+
+    std::vector<std::vector<llama_token>> out;
+    for (auto & seg : segments) {
+        if (seg.empty()) {
+            continue;
+        }
+        if (!out.empty() && (int) (out.back().size() + seg.size()) <= max_chunk_tokens) {
+            out.back().insert(out.back().end(), seg.begin(), seg.end());
+        } else {
+            out.push_back(std::move(seg));
+        }
+    }
+    if (out.empty()) {
+        out.push_back(ids);
+    }
+    for (const auto & c : out) {
+        if ((int) c.size() > max_chunk_tokens) {
+            LOG_WRN("mtmd_helper_gen_audio: chunk of %zu tokens exceeds the %d token budget, "
+                    "generation may skip words\n", c.size(), max_chunk_tokens);
+        }
+    }
+    return out;
+}
+
 // pocket-tts: the backbone emits no token, the flow net turns each hidden state into a latent
 // the end-of-speech head also lives in the mmproj
 class pockettts_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
@@ -685,7 +772,7 @@ public:
 
         // long inputs degrade badly, so each chunk restarts from the voice conditioning
         // see split_into_best_sentences() in the reference
-        chunks = split_chunks(ids);
+        chunks = mtmd_helper_pockettts_split_chunks(vocab, ids, max_chunk_tokens);
         chunk_idx = 0;
         if (chunks.size() > 1) {
             LOG_INF("mtmd_helper_gen_audio: %d tokens split into %zu chunks\n", n_ids, chunks.size());
@@ -894,82 +981,6 @@ private:
         dst.insert(dst.end(),
                    tok_embd.begin() + (size_t) t * n_embd,
                    tok_embd.begin() + (size_t) (t + 1) * n_embd);
-    }
-
-    // token ids of the pieces the reference splits on, see split_into_best_sentences().
-    // the leading token is dropped, it is the tokenizer's dummy prefix
-    std::vector<llama_token> punct_ids(const char * s) const {
-        std::vector<llama_token> ids(16);
-        const int n = llama_tokenize(vocab, s, (int32_t) strlen(s), ids.data(), (int32_t) ids.size(), false, false);
-        if (n <= 1) {
-            return {};
-        }
-        return std::vector<llama_token>(ids.begin() + 1, ids.begin() + n);
-    }
-
-    // cut after runs of boundary tokens, so punctuation stays with the sentence it ends
-    static std::vector<std::vector<llama_token>> split_on(const std::vector<llama_token> & ids,
-                                                          const std::vector<llama_token> & boundary) {
-        std::vector<std::vector<llama_token>> out;
-        size_t start = 0;
-        bool prev_was_boundary = false;
-        for (size_t i = 0; i < ids.size(); i++) {
-            const bool is_boundary = std::find(boundary.begin(), boundary.end(), ids[i]) != boundary.end();
-            if (!is_boundary && prev_was_boundary) {
-                out.emplace_back(ids.begin() + start, ids.begin() + i);
-                start = i;
-            }
-            prev_was_boundary = is_boundary;
-        }
-        out.emplace_back(ids.begin() + start, ids.end());
-        return out;
-    }
-
-    std::vector<std::vector<llama_token>> split_chunks(const std::vector<llama_token> & ids) const {
-        if ((int) ids.size() <= max_chunk_tokens) {
-            return { ids };
-        }
-        const std::vector<llama_token> eos_punct = punct_ids(".!...?");
-        const std::vector<llama_token> mid_punct = punct_ids(",;:");
-
-        // oversized sentences are split again on weaker punctuation, else words get skipped
-        std::vector<std::vector<llama_token>> segments;
-        for (auto & seg : split_on(ids, eos_punct)) {
-            if ((int) seg.size() <= max_chunk_tokens) {
-                segments.push_back(std::move(seg));
-                continue;
-            }
-            auto sub = split_on(seg, mid_punct);
-            if (sub.size() > 1) {
-                for (auto & s : sub) {
-                    segments.push_back(std::move(s));
-                }
-            } else {
-                segments.push_back(std::move(seg));
-            }
-        }
-
-        std::vector<std::vector<llama_token>> out;
-        for (auto & seg : segments) {
-            if (seg.empty()) {
-                continue;
-            }
-            if (!out.empty() && (int) (out.back().size() + seg.size()) <= max_chunk_tokens) {
-                out.back().insert(out.back().end(), seg.begin(), seg.end());
-            } else {
-                out.push_back(std::move(seg));
-            }
-        }
-        if (out.empty()) {
-            out.push_back(ids);
-        }
-        for (const auto & c : out) {
-            if ((int) c.size() > max_chunk_tokens) {
-                LOG_WRN("mtmd_helper_gen_audio: chunk of %zu tokens exceeds the %d token budget, "
-                        "generation may skip words\n", c.size(), max_chunk_tokens);
-            }
-        }
-        return out;
     }
 
     // _estimate_max_gen_len() plus the per-chunk tail guess, both in frames

@@ -338,16 +338,6 @@ div.markdown-user-content :global(table) {
 	line-height: 1.3;
 }
 
-.full-height-code-blocks :global(.code-block-wrapper) {
-	max-height: none;
-}
-
-.full-height-code-blocks :global(.code-block-scroll-container),
-.full-height-code-blocks :global(.streaming-code-scroll-container) {
-	max-height: none;
-	overflow-y: visible;
-}
-
 .markdown-content :global(.code-block-header) {
 	display: flex;
 	justify-content: space-between;
@@ -723,17 +713,6 @@ div.markdown-user-content :global(table) {
 	align-items: safe center;
 	justify-content: safe center;
 	padding: 3rem 1rem 1rem;
-}
-
-.full-height-code-blocks :global(.mermaid-block-wrapper),
-.full-height-code-blocks :global(.svg-block-wrapper) {
-	max-height: none;
-}
-
-.full-height-code-blocks :global(.mermaid-scroll-container),
-.full-height-code-blocks :global(.svg-scroll-container) {
-	max-height: none;
-	overflow-y: visible;
 }
 
 /* Diagram block uses same header styling as code blocks. The header floats over

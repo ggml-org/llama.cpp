@@ -18,6 +18,7 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -106,7 +107,9 @@ kernel void kernel_soft_max_4_f16(
         pdst4[i00] /= sum;
     }
 }
+#endif // GGML_CL_ONLY == 1
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2
 // Same as kernel_soft_max_4_f16, but leaves exp(x - max) in dst and writes the row sum to psums.
 // The decomposed flash attention applies 1/sum to the KQV result, which is much smaller than P.
 #ifdef ADRENO_GPU
@@ -204,7 +207,9 @@ kernel void kernel_fa_decompose_soft_max_4_f16(
         sums[(i03*get_num_groups(1) + i02)*get_num_groups(0) + i01] = sum;
     }
 }
+#endif // GGML_CL_ONLY == 2
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3
 // out[:, n, h] *= 1/sums[h*ne1 + n], out is [dv, ne1, n_head] contiguous.
 kernel void kernel_fa_decompose_scale_rows_f32(
         global char * dst,
@@ -228,7 +233,9 @@ kernel void kernel_fa_decompose_scale_rows_f32(
         row[i] *= r;
     }
 }
+#endif // GGML_CL_ONLY == 3
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 4
 // Merge the P8 block maxima and sums into F32 block scales and row sums.
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
@@ -304,3 +311,4 @@ kernel void kernel_fa_p8_fixup(
         psums[row] = sum;
     }
 }
+#endif // GGML_CL_ONLY == 4
