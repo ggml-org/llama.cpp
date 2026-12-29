@@ -1362,6 +1362,28 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#ifdef GGML_USE_LLAMAFILE_SVE_F16_F32
+// Keep the sgemm stack arguments out of the fallback dot product loop.
+static NOINLINE bool ggml_compute_forward_mul_mat_sve_llamafile(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const int64_t m = src0->ne[1];
+    const int64_t n = src1->ne[1];
+    const int64_t k = src0->ne[0];
+
+    if (m < 4 || n < 8 || k < 4 || (params->nth > 1 && k < 384) ||
+            !ggml_is_matrix(src0) || !ggml_is_matrix(src1) ||
+            !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    return llamafile_sgemm(params, m, n, k, src0->data, k, src1->data, k, dst->data, m,
+                           src0->type, src1->type, dst->type);
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1414,17 +1436,11 @@ void ggml_compute_forward_mul_mat(
     //   compute by src0 rows
 
 #ifdef GGML_USE_LLAMAFILE_SVE_F16_F32
-    // Small jobs can spend more time at barriers than in the matrix multiply.
-    if (!params->use_ref && dst->op == GGML_OP_MUL_MAT && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
-            ne11 >= 8 && ne01 >= 4 && ne00 >= 4 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
-            (nth == 1 || (ne01/12 >= nth && ne00 >= 384)) &&
-            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
-        if (llamafile_sgemm(params, ne01, ne11, ne00, src0->data, nb01/sizeof(ggml_fp16_t),
-                            src1->data, nb11/sizeof(float), dst->data, nb1/sizeof(float),
-                            src0->type, src1->type, dst->type)) {
-            ggml_compute_forward_mul_mat_scale(params, dst);
-            return;
-        }
+    if (!params->use_ref && dst->op == GGML_OP_MUL_MAT && dst->type == GGML_TYPE_F32 &&
+            src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
+            ggml_compute_forward_mul_mat_sve_llamafile(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
     }
 #endif
 

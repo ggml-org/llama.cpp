@@ -580,34 +580,28 @@ class tinyBLAS {
 #if VECTOR_REGISTERS == 32
         if (m % 16 == 0 && (m/16 >= params->nth)) {
             const int64_t SIZE_N = BLOCK_SIZE<6>(n);
-            mnpack<4, 6, 4>(m, n, SIZE_N, 12);
-            return true;
+            return mnpack<4, 6, 4>(m, n, SIZE_N, 12);
         }
         if (m % 8 == 0 ) {
             const int64_t SIZE_N = BLOCK_SIZE<6>(n);
-            mnpack<4, 6, 2>(m, n, SIZE_N, 12);
-            return true;
+            return mnpack<4, 6, 2>(m, n, SIZE_N, 12);
         }
         if (m % 4 == 0) {
             const int64_t SIZE_N = BLOCK_SIZE<6>(n);
-            mnpack<4, 6, 1>(m, n, SIZE_N, 12);
-            return true;
+            return mnpack<4, 6, 1>(m, n, SIZE_N, 12);
         }
 #else  // VECTOR_REGISTERS == 16
         if (m % 16 == 0 && (m/16 >= params->nth)) {
             const int64_t SIZE_N = BLOCK_SIZE<3>(n);
-            mnpack<4, 3, 4>(m, n, SIZE_N, 24);
-            return true;
+            return mnpack<4, 3, 4>(m, n, SIZE_N, 24);
         }
         if (m % 8 == 0 ) {
             const int64_t SIZE_N = BLOCK_SIZE<3>(n);
-            mnpack<4, 3, 2>(m, n, SIZE_N, 24);
-            return true;
+            return mnpack<4, 3, 2>(m, n, SIZE_N, 24);
         }
         if (m % 4 == 0) {
             const int64_t SIZE_N = BLOCK_SIZE<3>(n);
-            mnpack<4, 3, 1>(m, n, SIZE_N, 24);
-            return true;
+            return mnpack<4, 3, 1>(m, n, SIZE_N, 24);
         }
 #endif
         return false;
@@ -615,7 +609,7 @@ class tinyBLAS {
 
   private:
     template <int RM, int RN, int BM>
-    inline void mnpack(int64_t m, int64_t n, int64_t SIZE_N, int64_t BN) {
+    inline bool mnpack(int64_t m, int64_t n, int64_t SIZE_N, int64_t BN) {
         if (SIZE_N == RN) {
             return gemm<RM, RN, BM>(m, n, BN);
         }
@@ -677,7 +671,7 @@ class tinyBLAS {
     }
 
     template <int RM, int RN, int BM>
-    NOINLINE void gemm(int64_t m, int64_t n, int64_t BN) {
+    NOINLINE bool gemm(int64_t m, int64_t n, int64_t BN) {
         GGML_ASSERT(m % (RM * BM) == 0);
         const int64_t ytiles = m / (RM * BM);
         const int64_t xtiles = (n + RN -1) / RN;
@@ -688,6 +682,15 @@ class tinyBLAS {
         const int64_t SIZE_BN = xtiles % NB_BN == 0 ? xtiles / NB_BN : xtiles / NB_BN + 1;
         const int64_t jj_BN = (NB_BN - (NB_BN * SIZE_BN - xtiles));
         const int64_t nb_job = ytiles * NB_BN;
+
+#if defined(__ARM_FEATURE_SVE) && defined(__ARM_NEON)
+        if constexpr (std::is_same_v<TA, ggml_fp16_t> && std::is_same_v<TB, float>) {
+            // A single column group needs more rows per thread to amortize the barriers.
+            if (params->nth > 1 && (NB_BN == 1 ? m/16 < params->nth : nb_job < params->nth)) {
+                return false;
+            }
+        }
+#endif
 
         if (params->ith == 0) {
             GGML_ASSERT( jj_BN * SIZE_BN + (NB_BN - jj_BN) * (SIZE_BN - 1) == xtiles);
@@ -725,7 +728,7 @@ class tinyBLAS {
         }
 
         ggml_barrier(params->threadpool);
-        return;
+        return true;
     }
 
     const ggml_compute_params * params;
