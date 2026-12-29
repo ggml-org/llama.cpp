@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,11 @@
 constexpr size_t   MONGRELKV_HEADER_BYTES      = 20u;
 constexpr size_t   MONGRELKV_V1_DESC_BYTES     = 22u;
 constexpr size_t   MONGRELKV_V2_DESC_BYTES     = 24u;
+constexpr size_t   MONGRELKV_HYBRID_ENVELOPE_BYTES   = 152u;
+constexpr size_t   MONGRELKV_CHSP_FIXED_HEADER_BYTES = 58u;
+constexpr size_t   MONGRELKV_MHSP_FIXED_HEADER_BYTES = 76u;
+constexpr size_t   MONGRELKV_MHSP_LAYER_ROW_BYTES    = 16u;
+constexpr size_t   MONGRELKV_MHSP_INDEXER_RING_ENTRIES = 64u;
 constexpr size_t   MONGRELKV_MAX_BLOB_BYTES    = 256u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_MAX_DECODED_BYTES = 512u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_MAX_LAYERS        = 64u;
@@ -26,6 +32,12 @@ constexpr size_t   MONGRELKV_DEFAULT_CACHE_ENTRIES = 128u;
 constexpr size_t   MONGRELKV_MAX_CACHE_BYTES       =
         sizeof(size_t) >= 8 ? (size_t) (16ULL * 1024ULL * 1024ULL * 1024ULL)
                             : (size_t) (1024ULL * 1024ULL * 1024ULL);
+
+enum mongrelkv_page_format : uint8_t {
+    MONGRELKV_FORMAT_MKKV = 0, // Bolt / pure-attention MKKV v1/v2
+    MONGRELKV_FORMAT_CHSP = 1, // Cascade 3 (nemotron_h_moe) CHSP v1/v2
+    MONGRELKV_FORMAT_MHSP = 2, // Qwen4 (qwen4exp) MHSP v1/v2
+};
 
 enum mongrelkv_scope : uint8_t {
     MONGRELKV_SCOPE_FULL_0_23     = 0,
@@ -43,6 +55,26 @@ enum mongrelkv_quant : uint8_t {
     MONGRELKV_QUANT_INT8_G32 = 2,
     MONGRELKV_QUANT_INT4_G32 = 3,
 };
+
+enum mongrelkv_hybrid_kv_type : uint8_t {
+    MONGRELKV_HYBRID_KV_F16  = 0,
+    MONGRELKV_HYBRID_KV_Q8_0 = 1,
+};
+
+enum mongrelkv_hybrid_rec_quant : uint8_t {
+    MONGRELKV_REC_FP32     = 0, // wire version 1, flags 0x0000
+    MONGRELKV_REC_INT8_G32 = 1, // wire version 2, flags 0x0002
+    MONGRELKV_REC_BF16     = 2, // wire version 2, flags 0x0004
+};
+
+constexpr uint8_t MONGRELKV_MHSP_LAYER_GDN = 1u;
+constexpr uint8_t MONGRELKV_MHSP_LAYER_QSA = 2u;
+constexpr uint8_t MONGRELKV_MHSP_LAYER_MTP = 3u;
+
+constexpr uint8_t MONGRELKV_MHSP_PRESENCE_KV      = 0x01u;
+constexpr uint8_t MONGRELKV_MHSP_PRESENCE_INDEXER = 0x02u;
+constexpr uint8_t MONGRELKV_MHSP_PRESENCE_GDN     = 0x04u;
+constexpr uint8_t MONGRELKV_MHSP_PRESENCE_CONV    = 0x08u;
 
 struct mongrelkv_layer_view {
     uint16_t        layer_id     = 0;
@@ -72,6 +104,160 @@ struct mongrelkv_parsed {
     std::vector<mongrelkv_layer_view> layers;
 };
 
+struct mongrelkv_hybrid_envelope {
+    uint8_t                    magic[4]              = {0, 0, 0, 0};
+    uint16_t                   version               = 0;
+    uint16_t                   flags                 = 0;
+    uint32_t                   header_bytes          = 0;
+    uint32_t                   payload_bytes         = 0;
+    uint32_t                   n_pos                 = 0;
+    uint32_t                   tmax                  = 0;
+    std::array<uint8_t, 32>    model_fingerprint     = {};
+    std::array<uint8_t, 32>    tokenizer_fingerprint = {};
+    std::array<uint8_t, 32>    adapter_fingerprint   = {};
+    std::array<uint8_t, 32>    prefix_token_sha256   = {};
+    mongrelkv_hybrid_rec_quant rec_quant             = MONGRELKV_REC_FP32;
+};
+
+struct mongrelkv_chsp_header {
+    uint32_t                 hidden            = 0;
+    uint32_t                 n_mamba           = 0;
+    uint32_t                 n_attn            = 0;
+    uint32_t                 n_heads           = 0;
+    uint32_t                 n_kv_heads        = 0;
+    uint32_t                 head_dim          = 0;
+    uint32_t                 rope_dim          = 0;
+    uint32_t                 ssm_conv_kernel   = 0;
+    uint32_t                 ssm_inner_size    = 0;
+    uint32_t                 ssm_n_groups      = 0;
+    uint32_t                 ssm_state_size    = 0;
+    uint32_t                 ssm_n_heads       = 0;
+    uint32_t                 ssm_head_dim      = 0;
+    mongrelkv_hybrid_kv_type kv_type           = MONGRELKV_HYBRID_KV_F16;
+    uint8_t                  last_hidden_valid = 1;
+    std::string              position_contract;
+    std::string              layer_pattern;
+};
+
+struct mongrelkv_chsp_mamba_view {
+    const uint8_t * conv_bytes = nullptr;
+    size_t          conv_len   = 0;
+    size_t          conv_elems = 0;
+    const uint8_t * ssm_bytes  = nullptr;
+    size_t          ssm_len    = 0;
+    size_t          ssm_elems  = 0;
+};
+
+struct mongrelkv_chsp_attn_view {
+    const uint8_t * k_bytes = nullptr;
+    const uint8_t * v_bytes = nullptr;
+    size_t          kv_len  = 0;
+};
+
+struct mongrelkv_chsp_parsed {
+    mongrelkv_hybrid_envelope             envelope;
+    mongrelkv_chsp_header                 header;
+    std::vector<mongrelkv_chsp_mamba_view> mamba_layers;
+    std::vector<mongrelkv_chsp_attn_view>  attn_layers;
+    const uint8_t *                       last_hidden_bytes = nullptr;
+    size_t                                last_hidden_elems = 0;
+    size_t                                expanded_bytes    = 0;
+};
+
+struct mongrelkv_chsp_encode_input {
+    mongrelkv_hybrid_envelope          envelope;
+    mongrelkv_chsp_header              header;
+    mongrelkv_hybrid_rec_quant         rec_quant = MONGRELKV_REC_FP32;
+    std::vector<std::vector<float>>    mamba_conv_f32;
+    std::vector<std::vector<float>>    mamba_ssm_f32;
+    std::vector<std::vector<float>>    attn_k_f32;
+    std::vector<std::vector<float>>    attn_v_f32;
+    std::vector<float>                 last_hidden_f32;
+};
+
+struct mongrelkv_mhsp_header {
+    uint32_t                 hidden          = 0;
+    uint32_t                 n_layers        = 0;
+    uint32_t                 n_qsa           = 0;
+    uint32_t                 n_gdn           = 0;
+    uint32_t                 n_kv_heads      = 0;
+    uint32_t                 head_dim        = 0;
+    uint32_t                 idx_hd          = 0;
+    uint32_t                 idx_kpool       = 0;
+    uint32_t                 ple_index       = 0;
+    uint32_t                 hc              = 0;
+    uint32_t                 gdn_nk          = 0;
+    uint32_t                 gdn_nv          = 0;
+    uint32_t                 gdn_dk          = 0;
+    uint32_t                 gdn_dv          = 0;
+    uint32_t                 gdn_dconv       = 0;
+    uint32_t                 ple_conv_k      = 0;
+    uint32_t                 ple_ngram       = 0;
+    uint32_t                 vocab           = 0;
+    mongrelkv_hybrid_kv_type kv_type         = MONGRELKV_HYBRID_KV_F16;
+    uint8_t                  has_mtp         = 0;
+    uint8_t                  enable_thinking = 0;
+    uint8_t                  reserved        = 0;
+};
+
+struct mongrelkv_mhsp_layer_row {
+    uint16_t layer_id    = 0;
+    uint8_t  layer_type  = 0;
+    uint8_t  presence    = 0;
+    uint32_t pool_stride = 1;
+    uint32_t n_pool      = 0;
+    uint32_t reserved    = 0;
+};
+
+struct mongrelkv_mhsp_layer_view {
+    mongrelkv_mhsp_layer_row row;
+    const uint8_t *          k_bytes      = nullptr;
+    const uint8_t *          v_bytes      = nullptr;
+    size_t                   kv_len       = 0;
+    const uint8_t *          idx_ring_bytes   = nullptr;
+    size_t                   idx_ring_elems   = 0;
+    const uint8_t *          idx_pooled_bytes = nullptr;
+    size_t                   idx_pooled_elems = 0;
+    const uint8_t *          gdn_conv_bytes   = nullptr;
+    size_t                   gdn_conv_elems   = 0;
+    const uint8_t *          gdn_state_bytes  = nullptr;
+    size_t                   gdn_state_len    = 0;
+    size_t                   gdn_state_elems  = 0;
+};
+
+struct mongrelkv_mhsp_parsed {
+    mongrelkv_hybrid_envelope              envelope;
+    mongrelkv_mhsp_header                  header;
+    std::vector<mongrelkv_mhsp_layer_view> layers;
+    const uint8_t *                        ple_conv_bytes     = nullptr;
+    size_t                                 ple_conv_elems     = 0;
+    const uint8_t *                        tok_hist_bytes     = nullptr;
+    size_t                                 tok_hist_len       = 0;
+    const uint8_t *                        last_h_nextn_bytes = nullptr;
+    size_t                                 last_h_nextn_elems = 0;
+    size_t                                 expanded_bytes     = 0;
+};
+
+struct mongrelkv_mhsp_layer_encode_input {
+    mongrelkv_mhsp_layer_row row;
+    std::vector<float>       k_f32;
+    std::vector<float>       v_f32;
+    std::vector<float>       idx_ring_f32;
+    std::vector<float>       idx_pooled_f32;
+    std::vector<float>       gdn_conv_f32;
+    std::vector<float>       gdn_state_f32; // canonical HF head order [nv, dv, dk]
+};
+
+struct mongrelkv_mhsp_encode_input {
+    mongrelkv_hybrid_envelope                   envelope;
+    mongrelkv_mhsp_header                       header;
+    mongrelkv_hybrid_rec_quant                  rec_quant = MONGRELKV_REC_INT8_G32;
+    std::vector<mongrelkv_mhsp_layer_encode_input> layers;
+    std::vector<float>                          ple_conv_f32;
+    std::vector<int32_t>                        tok_hist;
+    std::vector<float>                          last_h_nextn_f32;
+};
+
 struct mongrelkv_layer_encode_input {
     uint16_t        layer_id  = 0;
     uint16_t        head_dim  = 0;
@@ -80,32 +266,62 @@ struct mongrelkv_layer_encode_input {
     const float *   v_f32     = nullptr;
 };
 
+struct mongrelkv_page_summary {
+    mongrelkv_page_format format        = MONGRELKV_FORMAT_MKKV;
+    uint8_t               scope_id      = 0;
+    uint16_t              n_kv_heads    = 0;
+    uint32_t              n_tokens      = 0;
+    uint16_t              n_layers      = 0;
+    bool                  has_local     = false;
+    bool                  has_recurrent = false;
+    size_t                decoded_bytes = 0;
+};
+
 struct mongrelkv_stored_page {
-    std::string          tenant_id;
-    std::string          handle;
-    std::string          sha256;
-    std::vector<uint8_t> blob;
+    std::string           tenant_id;
+    std::string           handle;
+    std::string           sha256;
+    std::vector<uint8_t>  blob;
     std::shared_ptr<void> inline_lease; // optional RAII in-flight byte lease for inline mongrel_kv_v2_b64 pages
-    uint8_t              scope_id    = 0;
-    uint16_t             n_kv_heads  = 0;
-    uint32_t             n_tokens    = 0;
-    uint16_t             n_layers    = 0;
-    bool                 has_local   = false;
+    mongrelkv_page_format format        = MONGRELKV_FORMAT_MKKV;
+    uint8_t               scope_id      = 0;
+    uint16_t              n_kv_heads    = 0;
+    uint32_t              n_tokens      = 0;
+    uint16_t              n_layers      = 0;
+    bool                  has_local     = false;
+    bool                  has_recurrent = false;
 };
 
 struct mongrelkv_inject_stats {
     uint32_t n_tokens   = 0;
     uint32_t n_layers   = 0;
     double   dequant_ms = 0.0; // dequantization + RoPE rebasing only (non-overlapping with inject_ms)
-    double   inject_ms  = 0.0; // context synchronization + KV memory write only
+    double   inject_ms  = 0.0; // context synchronization + KV/hybrid memory write only
 };
 
+const char * mongrelkv_format_name(mongrelkv_page_format fmt);
+bool   mongrelkv_detect_format(const uint8_t * data, size_t len, mongrelkv_page_format & out);
 bool   mongrelkv_is_global_layer(uint16_t layer_id);
+bool   mongrelkv_is_global_layer(const struct llama_model * model, int32_t layer_id);
 bool   mongrelkv_scope_has_local(uint8_t scope_id);
 bool   mongrelkv_validate_handle(const std::string & handle);
 bool   mongrelkv_validate_tenant(const std::string & tenant);
+void   mongrelkv_get_model_layers(
+        const struct llama_model * model,
+        std::vector<uint16_t> & out_attn_layers,
+        std::vector<uint16_t> & out_recr_layers);
 bool   mongrelkv_model_is_compatible(const struct llama_model * model);
+std::string mongrelkv_model_format_name(const struct llama_model * model, llama_memory_t mem);
 size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed);
+
+// Validate any MKKV / CHSP / MHSP blob against a loaded model and memory backend (fail closed).
+bool mongrelkv_validate_blob_for_model(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const uint8_t * blob,
+        size_t blob_len,
+        mongrelkv_page_summary & out_summary,
+        std::string & err);
 
 // Strictly parse a non-negative base-10 byte-budget env var (e.g. LLAMA_MONGRELKV_CACHE_BYTES).
 // Rejects leading signs ('-','+'), whitespace, trailing suffixes ("100MB"), zero, or overflow
@@ -117,6 +333,54 @@ float    mongrelkv_bf16_to_f32(uint16_t bits);
 uint16_t mongrelkv_f32_to_bf16_bits(float val);
 float    mongrelkv_f16_to_f32(uint16_t bits);
 uint16_t mongrelkv_f32_to_f16_bits(float val);
+
+// Group-32 symmetric quantization helpers matching Mindfall / student.py exact math.
+bool mongrelkv_quantize_group32_inplace(
+        float * data,
+        size_t total_elems,
+        uint32_t head_dim,
+        int bits,
+        std::string & err);
+
+bool mongrelkv_encode_recurrent_state(
+        const float * src,
+        size_t n_elems,
+        mongrelkv_hybrid_rec_quant quant,
+        std::vector<uint8_t> & out,
+        std::string & err);
+
+bool mongrelkv_decode_recurrent_state(
+        const uint8_t * data,
+        size_t len,
+        size_t n_elems,
+        mongrelkv_hybrid_rec_quant quant,
+        std::vector<float> & out,
+        std::string & err);
+
+// Permute Qwen4 GDN recurrent state V-heads between HF-grouped [qh*(nv/nk)+v] and
+// GGUF-tiled [v*nk+qh] order (exact inverse pair; identity when nv == nk).
+bool mongrelkv_gdn_permute_v_heads(
+        const float * src,
+        float * dst,
+        uint32_t gdn_nk,
+        uint32_t gdn_nv,
+        uint32_t gdn_dk,
+        uint32_t gdn_dv,
+        bool hf_to_gguf,
+        std::string & err);
+
+// Permute Qwen4 GDN conv_state V-channels [gdn_dconv-1, 2*nk*dk + nv*dv] between
+// HF-grouped [qh*(nv/nk)+v] and GGUF-tiled [v*nk+qh] order while preserving Q/K verbatim.
+bool mongrelkv_gdn_permute_conv_v_channels(
+        const float * src,
+        float * dst,
+        uint32_t gdn_dconv,
+        uint32_t gdn_nk,
+        uint32_t gdn_nv,
+        uint32_t gdn_dk,
+        uint32_t gdn_dv,
+        bool hf_to_gguf,
+        std::string & err);
 
 // Strict fail-closed parser for MongrelKV v1 and v2 binary blobs.
 bool mongrelkv_parse(
@@ -138,6 +402,38 @@ bool mongrelkv_dequant_layer(
 // Validate all numeric values in a parsed blob (finiteness across all layers).
 bool mongrelkv_validate_numeric(
         const mongrelkv_parsed & parsed,
+        std::string & err);
+
+// Strict fail-closed CHSP v1/v2 (Cascade 3) parser, validator, and encoder.
+bool mongrelkv_chsp_parse(
+        const uint8_t * data,
+        size_t len,
+        mongrelkv_chsp_parsed & out,
+        std::string & err);
+
+bool mongrelkv_chsp_validate_numeric(
+        const mongrelkv_chsp_parsed & parsed,
+        std::string & err);
+
+bool mongrelkv_chsp_encode(
+        const mongrelkv_chsp_encode_input & inp,
+        std::vector<uint8_t> & out_blob,
+        std::string & err);
+
+// Strict fail-closed MHSP v1/v2 (Qwen4) parser, validator, and encoder.
+bool mongrelkv_mhsp_parse(
+        const uint8_t * data,
+        size_t len,
+        mongrelkv_mhsp_parsed & out,
+        std::string & err);
+
+bool mongrelkv_mhsp_validate_numeric(
+        const mongrelkv_mhsp_parsed & parsed,
+        std::string & err);
+
+bool mongrelkv_mhsp_encode(
+        const mongrelkv_mhsp_encode_input & inp,
+        std::vector<uint8_t> & out_blob,
         std::string & err);
 
 // Apply RoPE position shift by delta_pos in FP64 -> FP32 matching ggml_rope_ext:
@@ -171,10 +467,9 @@ bool mongrelkv_encode_v2(
         std::vector<uint8_t> & out_blob,
         std::string & err);
 
-// Decode, rebase (when pos_offset > 0), and inject a position-0-normalized (pos_base == 0)
-// MongrelKV v1/v2 blob into a llama_context's memory for seq_id at positions
-// [pos_offset, pos_offset + n_tokens).
-// Sets *out_kv_full = true (when provided) if injection failed transiently due to KV cache pressure.
+// Decode, rebase (when pos_offset > 0 on MKKV global-only), and inject a MongrelKV
+// (MKKV v1/v2, CHSP v1/v2, or MHSP v1/v2) blob into a llama_context's memory for seq_id.
+// Sets *out_kv_full = true (when provided) if injection failed transiently due to KV/state cache pressure.
 bool mongrelkv_inject_into_context(
         const struct llama_model * model,
         struct llama_context * ctx,
@@ -186,7 +481,24 @@ bool mongrelkv_inject_into_context(
         std::string & err,
         bool * out_kv_full = nullptr);
 
-// Thread-safe, bounded, namespace-partitioned in-memory store for resident MongrelKV pages.
+// Extract a live sequence's state from ctx and encode into the model's canonical page format:
+//   - Bolt / pure-attention -> MKKV v2 (presets: "l23q8_restq4", "bf16", "int8", "int4")
+//   - Cascade 3 hybrid      -> CHSP v1/v2 (presets: "chsp_k8v4_l5k4v8", "chsp_k8v4_l5k4v8_rec8", "chsp_v1", "chsp_v2_int8", "chsp_v2_bf16")
+//   - Qwen4 hybrid          -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16")
+// prefix_tokens must be supplied (len == n_tokens) for MHSP (PLE + prefix_token_sha256).
+bool mongrelkv_extract_from_context(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        std::vector<uint8_t> & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err);
+
+// Thread-safe, bounded, namespace-partitioned in-memory store for resident MongrelKV pages
+// (supports MKKV v1/v2, CHSP v1/v2, and MHSP v1/v2).
 // Note: tenant_id partitions handles into logical namespaces within a trusted single-service
 // deployment; llama-server's API key authorizes access to the service rather than binding
 // independent per-tenant authentication principals.
@@ -196,7 +508,7 @@ public:
             size_t max_bytes   = MONGRELKV_DEFAULT_CACHE_BYTES,
             size_t max_entries = MONGRELKV_DEFAULT_CACHE_ENTRIES);
 
-    // Put a validated MongrelKV blob for tenant_id.
+    // Put a validated MongrelKV / CHSP / MHSP blob for tenant_id.
     // Returns HTTP status code:
     //   200: stored (or idempotent duplicate with matching SHA-256)
     //   400: malformed handle/tenant/blob/non-finite/oversized

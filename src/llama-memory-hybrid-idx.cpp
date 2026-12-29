@@ -309,12 +309,251 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
     }
 
     get_mem_attn()->state_clear(seq_id);
-    get_mem_recr()->seq_rm(seq_id, -1, -1);
+    get_mem_recr()->clear_seq_state(seq_id);
 
     if (mem_idx) {
         mem_idx->state_clear(seq_id);
         mem_idx_stale_set(seq_id, 0);
     }
+}
+
+bool llama_memory_hybrid_idx::supports_sparse_kv() const {
+    return supports_hybrid_state();
+}
+
+bool llama_memory_hybrid_idx::supports_hybrid_state() const {
+    if (!llama_memory_hybrid::supports_hybrid_state()) {
+        return false;
+    }
+    if (!mem_idx) {
+        return true;
+    }
+    const auto & hp = get_hparams();
+    if (hp.indexer_kpool == 0 || hp.indexer_kpool_row != 2 || hp.indexer_head_size == 0) {
+        return false;
+    }
+    if (!mem_idx->supports_sparse_idx(hp.indexer_head_size, hp.indexer_kpool)) {
+        return false;
+    }
+    // Indexer cache must mirror attention cache geometry 1:1
+    if (mem_idx->get_size()      != get_mem_attn()->get_size() ||
+        mem_idx->get_n_stream()  != get_mem_attn()->get_n_stream() ||
+        mem_idx->get_n_seq_max() != get_mem_attn()->get_n_seq_max()) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx::has_idx_cache() const {
+    return mem_idx != nullptr;
+}
+
+int32_t llama_memory_hybrid_idx::seq_extract_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * layers,
+        uint32_t n_layers) const {
+    if (!supports_hybrid_state()) {
+        return -1;
+    }
+    return get_mem_attn()->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens, layers, n_layers,
+            nullptr, 0, /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+}
+
+int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_hybrid_state_view * state) {
+    if (!mem_idx) {
+        return llama_memory_hybrid::seq_inject_hybrid_state(seq_id, pos_offset, n_tokens, state);
+    }
+    if (!supports_hybrid_state() || !state || n_tokens == 0 || pos_offset < 0) {
+        return -1;
+    }
+    if (seq_id < 0 || (uint32_t) seq_id >= LLAMA_MAX_SEQ) {
+        return -1;
+    }
+    if (!state->idx_layers || state->n_idx_layers != mem_idx->get_n_layers()) {
+        LLAMA_LOG_ERROR("%s: hybrid_idx memory requires all %u idx_layers (got %u)\n",
+                __func__, mem_idx->get_n_layers(), state->n_idx_layers);
+        return -1;
+    }
+
+    const auto & hp = get_hparams();
+
+    // Phase 1: full preflight validation across ALL THREE sub-caches BEFORE any mutation.
+    {
+        const int32_t rc = get_mem_attn()->validate_sparse_inject_ex(seq_id, pos_offset, n_tokens,
+                state->kv_layers, state->n_kv_layers,
+                state->tok_hist, state->n_tok_hist,
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    {
+        const int32_t rc = get_mem_recr()->validate_hybrid_inject(seq_id, pos_offset, n_tokens,
+                state->recr_layers, state->n_recr_layers);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    bool all_pooled = false;
+    {
+        const int32_t rc = mem_idx->validate_sparse_idx_inject(seq_id, pos_offset, n_tokens,
+                state->idx_layers, state->n_idx_layers,
+                hp.indexer_head_size, hp.indexer_kpool, &all_pooled);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    // Phase 2: atomic commit with RAII rollback dropping seq_id across all 3 sub-caches on error.
+    bool committed = false;
+    struct hybrid_idx_rollback_guard {
+        llama_memory_hybrid_idx * self;
+        llama_seq_id              seq_id;
+        bool                    & committed;
+        ~hybrid_idx_rollback_guard() {
+            if (!committed) {
+                self->state_drop(seq_id);
+            }
+        }
+    } guard { this, seq_id, committed };
+
+    llama_kv_cache::slot_info sinfo_attn;
+    {
+        const int32_t rc = get_mem_attn()->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
+                state->kv_layers, state->n_kv_layers,
+                state->tok_hist, state->n_tok_hist,
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    {
+        const int32_t rc = mem_idx->seq_inject_sparse_idx_with_sinfo(seq_id, pos_offset, n_tokens,
+                state->idx_layers, state->n_idx_layers,
+                hp.indexer_head_size, hp.indexer_kpool,
+                hp.n_pos_per_embd(), state->tok_hist, sinfo_attn);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    {
+        const int32_t rc = get_mem_recr()->seq_inject_hybrid(seq_id, pos_offset, n_tokens,
+                state->recr_layers, state->n_recr_layers);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    // Rebuild k-pool layout for seq_id from the newly injected cells, then mark pools clean iff
+    // pre-computed pooled keys were supplied (or fewer than kpool tokens exist).
+    mem_idx_stale[seq_id] = 0;
+    kpool_layout_update();
+    if (all_pooled || n_tokens < get_kpool()) {
+        mem_idx_stale[seq_id] = POS_CLEAN;
+    } else {
+        mem_idx_stale[seq_id] = 0;
+    }
+
+    committed = true;
+    return 0;
+}
+
+int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_hybrid_state_mut_view * state) const {
+    if (!mem_idx) {
+        return llama_memory_hybrid::seq_extract_hybrid_state(seq_id, pos_start, n_tokens, state);
+    }
+    if (!supports_hybrid_state() || !state || n_tokens == 0 || pos_start < 0) {
+        return -1;
+    }
+    if (seq_id < 0 || (uint32_t) seq_id >= LLAMA_MAX_SEQ) {
+        return -1;
+    }
+    if ((state->kv_layers == nullptr && state->n_kv_layers != 0) ||
+        (state->kv_layers != nullptr && state->n_kv_layers == 0)) {
+        return -1;
+    }
+    if ((state->recr_layers == nullptr && state->n_recr_layers != 0) ||
+        (state->recr_layers != nullptr && state->n_recr_layers == 0)) {
+        return -1;
+    }
+    if ((state->idx_layers == nullptr && state->n_idx_layers != 0) ||
+        (state->idx_layers != nullptr && state->n_idx_layers == 0)) {
+        return -1;
+    }
+    if ((state->tok_hist == nullptr && state->n_tok_hist != 0) ||
+        (state->tok_hist != nullptr && state->n_tok_hist != n_tokens)) {
+        return -1;
+    }
+    if (state->n_kv_layers == 0 && state->n_recr_layers == 0 &&
+        state->n_idx_layers == 0 && state->tok_hist == nullptr) {
+        return -1;
+    }
+
+    const auto & hp = get_hparams();
+
+    // Phase 1: preflight across all requested sub-caches before mutating any caller output buffer.
+    if (state->n_kv_layers > 0 || state->tok_hist != nullptr) {
+        const int32_t rc = get_mem_attn()->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
+                state->kv_layers, state->n_kv_layers,
+                state->tok_hist, state->n_tok_hist,
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, nullptr);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (state->n_recr_layers > 0) {
+        const int32_t rc = get_mem_recr()->validate_hybrid_extract(seq_id, pos_start, n_tokens,
+                state->recr_layers, state->n_recr_layers, nullptr);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (state->n_idx_layers > 0) {
+        const int32_t rc = mem_idx->validate_sparse_idx_extract(seq_id, pos_start, n_tokens,
+                state->idx_layers, state->n_idx_layers,
+                hp.indexer_head_size, hp.indexer_kpool, mem_idx_stale[seq_id], nullptr);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    // Phase 2: extract requested buffers.
+    if (state->n_kv_layers > 0 || state->tok_hist != nullptr) {
+        const int32_t rc = get_mem_attn()->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens,
+                state->kv_layers, state->n_kv_layers,
+                state->tok_hist, state->n_tok_hist,
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (state->n_recr_layers > 0) {
+        const int32_t rc = get_mem_recr()->seq_extract_hybrid(seq_id, pos_start, n_tokens,
+                state->recr_layers, state->n_recr_layers);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (state->n_idx_layers > 0) {
+        const int32_t rc = mem_idx->seq_extract_sparse_idx(seq_id, pos_start, n_tokens,
+                state->idx_layers, state->n_idx_layers,
+                hp.indexer_head_size, hp.indexer_kpool, mem_idx_stale[seq_id]);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    return 0;
 }
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {

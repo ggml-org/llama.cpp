@@ -5617,6 +5617,64 @@ int32_t llama_memory_seq_extract_sparse_kv(
     }
 }
 
+bool llama_memory_supports_hybrid_state(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    try {
+        return mem->supports_hybrid_state();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool llama_memory_has_idx_cache(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    try {
+        return mem->has_idx_cache();
+    } catch (...) {
+        return false;
+    }
+}
+
+int32_t llama_memory_seq_inject_hybrid_state(
+        llama_memory_t                         mem,
+        llama_seq_id                           seq_id,
+        llama_pos                              pos_offset,
+        uint32_t                               n_tokens,
+        const struct llama_hybrid_state_view * state) {
+    if (!mem) {
+        return -1;
+    }
+
+    try {
+        return mem->seq_inject_hybrid_state(seq_id, pos_offset, n_tokens, state);
+    } catch (...) {
+        return -1;
+    }
+}
+
+int32_t llama_memory_seq_extract_hybrid_state(
+        llama_memory_t                             mem,
+        llama_seq_id                               seq_id,
+        llama_pos                                  pos_start,
+        uint32_t                                   n_tokens,
+        const struct llama_hybrid_state_mut_view * state) {
+    if (!mem) {
+        return -1;
+    }
+
+    try {
+        return mem->seq_extract_hybrid_state(seq_id, pos_start, n_tokens, state);
+    } catch (...) {
+        return -1;
+    }
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.

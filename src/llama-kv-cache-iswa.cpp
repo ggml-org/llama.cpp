@@ -268,16 +268,25 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
 }
 
 bool llama_kv_cache_iswa::supports_sparse_kv() const {
-    return kv_base->supports_sparse_kv() && kv_swa->supports_sparse_kv();
+    return supports_sparse_kv_ex(/*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
 }
 
-int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
+bool llama_kv_cache_iswa::supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_tok_hist) const {
+    return kv_base->supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist) &&
+           kv_swa ->supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist);
+}
+
+int32_t llama_kv_cache_iswa::validate_sparse_inject_ex(
         llama_seq_id seq_id,
         llama_pos pos_offset,
         uint32_t n_tokens,
         const llama_kv_layer_view * layers,
-        uint32_t n_layers) {
-    if (!supports_sparse_kv() || !layers || n_layers == 0 || n_tokens == 0 || pos_offset < 0) {
+        uint32_t n_layers,
+        const llama_token * tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist) const {
+    if (!supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist) || !layers || n_layers == 0 || n_tokens == 0 || pos_offset < 0) {
         return -1;
     }
     if (!kv_base->is_valid_sparse_seq_id(seq_id) || !kv_swa->is_valid_sparse_seq_id(seq_id)) {
@@ -323,52 +332,95 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
         return -1;
     }
 
-    // Preflight-validate both sub-cache requests completely BEFORE mutating either sub-cache
-    // so validation and capacity failures leave existing sequence state intact.
     {
-        const int32_t vrc = kv_base->validate_sparse_inject(seq_id, pos_offset, n_tokens,
-                base_layers.data(), (uint32_t) base_layers.size());
+        const int32_t vrc = kv_base->validate_sparse_inject_ex(seq_id, pos_offset, n_tokens,
+                base_layers.data(), (uint32_t) base_layers.size(),
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
         if (vrc != 0) {
             return vrc;
         }
     }
     if (!swa_layers.empty()) {
-        const int32_t vrc = kv_swa->validate_sparse_inject(seq_id, pos_offset, n_tokens,
-                swa_layers.data(), (uint32_t) swa_layers.size());
+        const int32_t vrc = kv_swa->validate_sparse_inject_ex(seq_id, pos_offset, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size(),
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
         if (vrc != 0) {
             return vrc;
+        }
+    }
+
+    return 0;
+}
+
+int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * layers,
+        uint32_t n_layers) {
+    return seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens, layers, n_layers,
+            nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
+}
+
+int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * layers,
+        uint32_t n_layers,
+        const llama_token * tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist) {
+    const int32_t vrc = validate_sparse_inject_ex(seq_id, pos_offset, n_tokens, layers, n_layers,
+            tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    std::vector<llama_kv_layer_view> base_layers;
+    std::vector<llama_kv_layer_view> swa_layers;
+    base_layers.reserve(n_layers);
+    swa_layers.reserve(n_layers);
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const uint32_t il = layers[i].layer_idx;
+        if (kv_base->owns_layer(il)) {
+            base_layers.push_back(layers[i]);
+        } else {
+            swa_layers.push_back(layers[i]);
         }
     }
 
     // Replacement begins here: any failure or exception clears both sub-caches for seq_id.
     bool committed = false;
     struct iswa_rollback_guard {
-        llama_kv_cache * base;
-        llama_kv_cache * swa;
-        llama_seq_id     seq_id;
-        bool           & committed;
+        llama_kv_cache_iswa * self;
+        llama_seq_id          seq_id;
+        bool                & committed;
         ~iswa_rollback_guard() {
             if (!committed) {
-                base->seq_rm(seq_id, -1, -1);
-                swa ->seq_rm(seq_id, -1, -1);
+                self->state_clear(seq_id);
             }
         }
-    } guard { kv_base.get(), kv_swa.get(), seq_id, committed };
+    } guard { this, seq_id, committed };
 
     kv_base->seq_rm(seq_id, -1, -1);
     kv_swa ->seq_rm(seq_id, -1, -1);
 
     {
-        const int32_t rc = kv_base->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens,
-                base_layers.data(), (uint32_t) base_layers.size());
+        const int32_t rc = kv_base->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
+                base_layers.data(), (uint32_t) base_layers.size(),
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr);
         if (rc != 0) {
             return rc;
         }
     }
 
     if (!swa_layers.empty()) {
-        const int32_t rc = kv_swa->seq_inject_sparse_kv(seq_id, pos_offset, n_tokens,
-                swa_layers.data(), (uint32_t) swa_layers.size());
+        const int32_t rc = kv_swa->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size(),
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr);
         if (rc != 0) {
             return rc;
         }
@@ -378,13 +430,27 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
     return 0;
 }
 
-int32_t llama_kv_cache_iswa::seq_extract_sparse_kv(
+int32_t llama_kv_cache_iswa::validate_sparse_extract_ex(
         llama_seq_id seq_id,
         llama_pos pos_start,
         uint32_t n_tokens,
         const llama_kv_layer_mut_view * layers,
-        uint32_t n_layers) const {
-    if (!supports_sparse_kv() || !layers || n_layers == 0 || n_tokens == 0 || pos_start < 0) {
+        uint32_t n_layers,
+        llama_token * out_tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist) const {
+    if (!supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist) || n_tokens == 0 || pos_start < 0) {
+        return -1;
+    }
+    if ((layers == nullptr && n_layers != 0) || (layers != nullptr && n_layers == 0)) {
+        return -1;
+    }
+    if ((out_tok_hist != nullptr && n_tok_hist != n_tokens) ||
+        (out_tok_hist == nullptr && n_tok_hist != 0)) {
+        return -1;
+    }
+    if (n_layers == 0 && out_tok_hist == nullptr) {
         return -1;
     }
     if (!kv_base->is_valid_sparse_seq_id(seq_id) || !kv_swa->is_valid_sparse_seq_id(seq_id)) {
@@ -412,38 +478,90 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv(
     }
 
     // Preflight-validate both sub-caches before mutating any caller output buffer.
-    if (!base_layers.empty()) {
-        const int32_t vrc = kv_base->validate_sparse_extract(seq_id, pos_start, n_tokens,
-                base_layers.data(), (uint32_t) base_layers.size());
+    if (!base_layers.empty() || out_tok_hist != nullptr) {
+        const int32_t vrc = kv_base->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
+                base_layers.empty() ? nullptr : base_layers.data(), (uint32_t) base_layers.size(),
+                out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr);
         if (vrc != 0) {
             return vrc;
         }
     }
     if (!swa_layers.empty()) {
-        const int32_t vrc = kv_swa->validate_sparse_extract(seq_id, pos_start, n_tokens,
-                swa_layers.data(), (uint32_t) swa_layers.size());
+        const int32_t vrc = kv_swa->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size(),
+                nullptr, 0, allow_mrope_1d, allow_ple_tok_hist, nullptr);
         if (vrc != 0) {
             return vrc;
         }
     }
 
-    if (!base_layers.empty()) {
-        const int32_t rc = kv_base->seq_extract_sparse_kv(seq_id, pos_start, n_tokens,
-                base_layers.data(), (uint32_t) base_layers.size());
+    return 0;
+}
+
+int32_t llama_kv_cache_iswa::seq_extract_sparse_kv(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * layers,
+        uint32_t n_layers) const {
+    return seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens, layers, n_layers,
+            nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
+}
+
+int32_t llama_kv_cache_iswa::seq_extract_sparse_kv_ex(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * layers,
+        uint32_t n_layers,
+        llama_token * out_tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist) const {
+    const int32_t vrc = validate_sparse_extract_ex(seq_id, pos_start, n_tokens, layers, n_layers,
+            out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    std::vector<llama_kv_layer_mut_view> base_layers;
+    std::vector<llama_kv_layer_mut_view> swa_layers;
+    base_layers.reserve(n_layers);
+    swa_layers.reserve(n_layers);
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const uint32_t il = layers[i].layer_idx;
+        if (kv_base->owns_layer(il)) {
+            base_layers.push_back(layers[i]);
+        } else {
+            swa_layers.push_back(layers[i]);
+        }
+    }
+
+    if (!base_layers.empty() || out_tok_hist != nullptr) {
+        const int32_t rc = kv_base->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens,
+                base_layers.empty() ? nullptr : base_layers.data(), (uint32_t) base_layers.size(),
+                out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
         if (rc != 0) {
             return rc;
         }
     }
 
     if (!swa_layers.empty()) {
-        const int32_t rc = kv_swa->seq_extract_sparse_kv(seq_id, pos_start, n_tokens,
-                swa_layers.data(), (uint32_t) swa_layers.size());
+        const int32_t rc = kv_swa->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens,
+                swa_layers.data(), (uint32_t) swa_layers.size(),
+                nullptr, 0, allow_mrope_1d, allow_ple_tok_hist);
         if (rc != 0) {
             return rc;
         }
     }
 
     return 0;
+}
+
+void llama_kv_cache_iswa::state_clear(llama_seq_id seq_id) {
+    kv_base->state_clear(seq_id);
+    kv_swa ->state_clear(seq_id);
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {

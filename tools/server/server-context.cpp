@@ -1181,62 +1181,18 @@ public:
     mongrelkv_page_store    mkkv_store;
     mongrelkv_inline_budget mkkv_inline_budget;
 
-    bool validate_mongrelkv_for_model(const mongrelkv_parsed & parsed, std::string & err) const {
-        if (!model_tgt) {
-            err = "model not loaded";
-            return false;
-        }
-        uint32_t n_model_global = 0;
-        uint32_t n_model_swa    = 0;
-        const int32_t n_layer   = llama_model_n_layer(model_tgt);
-        for (int32_t il = 0; il < n_layer; ++il) {
-            if (!llama_model_has_kv_layer(model_tgt, il)) {
-                continue;
-            }
-            if (llama_model_is_swa_layer(model_tgt, il)) {
-                ++n_model_swa;
-            } else {
-                ++n_model_global;
-            }
-        }
-        uint32_t n_page_global = 0;
-        uint32_t n_page_swa    = 0;
-        for (const auto & lv : parsed.layers) {
-            const int32_t il = static_cast<int32_t>(lv.layer_id);
-            if (!llama_model_has_kv_layer(model_tgt, il)) {
-                err = "MongrelKV layer " + std::to_string(il) + " does not own KV cache in loaded model";
-                return false;
-            }
-            const bool model_is_global = !llama_model_is_swa_layer(model_tgt, il);
-            if (model_is_global != lv.is_global) {
-                err = "MongrelKV layer " + std::to_string(il) + " global/SWA kind mismatches loaded model";
-                return false;
-            }
-            if (parsed.n_kv_heads != llama_model_n_head_kv_layer(model_tgt, il) ||
-                lv.head_dim != llama_model_n_embd_head_k_layer(model_tgt, il)) {
-                err = "MongrelKV layer " + std::to_string(il) + " head geometry mismatches loaded model";
-                return false;
-            }
-            if (model_is_global) {
-                ++n_page_global;
-            } else {
-                ++n_page_swa;
-            }
-        }
-        if ((n_page_global != 0 && n_page_global != n_model_global) ||
-            (n_page_swa    != 0 && n_page_swa    != n_model_swa)) {
-            err = "MongrelKV page must cover all layers of each targeted global/SWA KV sub-cache";
-            return false;
-        }
-        if (n_page_global == 0) {
-            err = "MongrelKV SWA-only pages are unsupported; global KV layers are required";
-            return false;
-        }
-        if (mongrelkv_decoded_bytes(parsed) > MONGRELKV_MAX_DECODED_BYTES) {
-            err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
-            return false;
-        }
-        return true;
+    bool validate_mongrelkv_blob_for_model(
+            const uint8_t * blob,
+            size_t blob_len,
+            mongrelkv_page_summary & out_summary,
+            std::string & err) const {
+        return mongrelkv_validate_blob_for_model(
+                model_tgt,
+                ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr,
+                blob,
+                blob_len,
+                out_summary,
+                err);
     }
 
     bool has_draft_context() const {
@@ -5898,6 +5854,16 @@ server_context_meta server_context::get_meta() const {
         }
     }
 
+    std::vector<uint16_t> mkkv_attn_layers;
+    std::vector<uint16_t> mkkv_recr_layers;
+    mongrelkv_get_model_layers(impl->model_tgt, mkkv_attn_layers, mkkv_recr_layers);
+    llama_memory_t mkkv_mem = impl->ctx_tgt ? llama_get_memory(impl->ctx_tgt) : nullptr;
+    const bool mkkv_ok = mongrelkv_model_is_compatible(impl->model_tgt)
+                         && impl->ctx_dft == nullptr
+                         && llama_memory_supports_sparse_kv(mkkv_mem);
+    const bool mkkv_hybrid = mkkv_ok && llama_memory_supports_hybrid_state(mkkv_mem);
+    std::string mkkv_fmt = mkkv_ok ? mongrelkv_model_format_name(impl->model_tgt, mkkv_mem) : std::string();
+
     return server_context_meta {
         /* build_info              */ std::string(llama_build_info()),
         /* model_name              */ impl->model_name,
@@ -5912,9 +5878,11 @@ server_context_meta server_context::get_meta() const {
         /* has_cap_chat            */ impl->has_cap_chat(),
         /* has_cap_tts             */ impl->has_cap_tts(),
         /* has_audio_stream        */ impl->mtmd_cap.audio_stream,
-        /* supports_mongrel_kv     */ mongrelkv_model_is_compatible(impl->model_tgt)
-                                      && impl->ctx_dft == nullptr
-                                      && llama_memory_supports_sparse_kv(llama_get_memory(impl->ctx_tgt)),
+        /* supports_mongrel_kv     */ mkkv_ok,
+        /* supports_mongrel_kv_hybrid */ mkkv_hybrid,
+        /* mongrel_kv_format       */ std::move(mkkv_fmt),
+        /* mongrel_kv_attn_layers  */ std::move(mkkv_attn_layers),
+        /* mongrel_kv_recr_layers  */ std::move(mkkv_recr_layers),
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
@@ -6112,8 +6080,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     res->error(format_error_response("resident MongrelKV page handle not found for tenant", ERROR_TYPE_NOT_FOUND));
                     return res;
                 }
-                if (req_mkkv_pos_offset > 0 && req_mkkv_page->has_local) {
-                    res->error(format_error_response("non-zero mongrel_kv_pos_offset is unsupported for scopes with local SWA layers", ERROR_TYPE_INVALID_REQUEST));
+                if (req_mkkv_pos_offset > 0 && (req_mkkv_page->has_local || req_mkkv_page->has_recurrent)) {
+                    res->error(format_error_response("non-zero mongrel_kv_pos_offset is unsupported for local-SWA or hybrid recurrent pages", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
             } else {
@@ -6141,29 +6109,44 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     res->error(format_error_response("in-flight inline MongrelKV memory budget exceeded; retry later or pre-stage via /v1/mongrelkv/pages", ERROR_TYPE_UNAVAILABLE));
                     return res;
                 }
-                mongrelkv_parsed parsed;
+                mongrelkv_page_summary summary;
                 std::string merr;
-                if (!mongrelkv_parse(blob.data(), blob.size(), parsed, merr) ||
-                    !ctx_server.validate_mongrelkv_for_model(parsed, merr) ||
-                    !mongrelkv_validate_numeric(parsed, merr)) {
+                if (!ctx_server.validate_mongrelkv_blob_for_model(blob.data(), blob.size(), summary, merr)) {
                     res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                if (req_mkkv_pos_offset > 0 && mongrelkv_scope_has_local(parsed.scope_id)) {
-                    res->error(format_error_response("non-zero mongrel_kv_pos_offset is unsupported for scopes with local SWA layers", ERROR_TYPE_INVALID_REQUEST));
+                bool num_ok = false;
+                if (summary.format == MONGRELKV_FORMAT_MKKV) {
+                    mongrelkv_parsed p;
+                    num_ok = mongrelkv_parse(blob.data(), blob.size(), p, merr) && mongrelkv_validate_numeric(p, merr);
+                } else if (summary.format == MONGRELKV_FORMAT_CHSP) {
+                    mongrelkv_chsp_parsed p;
+                    num_ok = mongrelkv_chsp_parse(blob.data(), blob.size(), p, merr) && mongrelkv_chsp_validate_numeric(p, merr);
+                } else {
+                    mongrelkv_mhsp_parsed p;
+                    num_ok = mongrelkv_mhsp_parse(blob.data(), blob.size(), p, merr) && mongrelkv_mhsp_validate_numeric(p, merr);
+                }
+                if (!num_ok) {
+                    res->error(format_error_response(merr.empty() ? "invalid MongrelKV numeric payload" : merr, ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (req_mkkv_pos_offset > 0 && (summary.has_local || summary.has_recurrent)) {
+                    res->error(format_error_response("non-zero mongrel_kv_pos_offset is unsupported for local-SWA or hybrid recurrent pages", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
                 auto page = std::make_shared<mongrelkv_stored_page>();
-                page->tenant_id    = eff_tenant;
-                page->sha256       = hash_sha256_hex(blob.data(), blob.size());
-                page->scope_id     = parsed.scope_id;
-                page->n_kv_heads   = parsed.n_kv_heads;
-                page->n_tokens     = parsed.n_tokens;
-                page->n_layers     = parsed.n_layers;
-                page->has_local    = mongrelkv_scope_has_local(parsed.scope_id);
-                page->blob         = std::move(blob);
-                page->inline_lease = std::move(inline_lease);
-                req_mkkv_page      = std::move(page);
+                page->tenant_id     = eff_tenant;
+                page->sha256        = hash_sha256_hex(blob.data(), blob.size());
+                page->format        = summary.format;
+                page->scope_id      = summary.scope_id;
+                page->n_kv_heads    = summary.n_kv_heads;
+                page->n_tokens      = summary.n_tokens;
+                page->n_layers      = summary.n_layers;
+                page->has_local     = summary.has_local;
+                page->has_recurrent = summary.has_recurrent;
+                page->blob          = std::move(blob);
+                page->inline_lease  = std::move(inline_lease);
+                req_mkkv_page       = std::move(page);
             }
         }
     }
@@ -6597,10 +6580,23 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         }
     }
     if (meta.supports_mongrel_kv) {
+        props["supports_mongrel_kv"]            = true;
         props["supports_mongrel_kv_v2"]         = true;
+        props["supports_mongrel_kv_hybrid"]     = meta.supports_mongrel_kv_hybrid;
         props["supports_mongrel_kv_page_cache"] = true;
         props["supports_mongrel_kv_binary_put"] = true;
         props["supports_mongrel_kv_kv_min_pos"] = true;
+        props["mongrel_kv_format"]              = meta.mongrel_kv_format;
+        json attn_arr = json::array();
+        for (uint16_t il : meta.mongrel_kv_attn_layers) {
+            attn_arr.push_back(static_cast<int>(il));
+        }
+        json recr_arr = json::array();
+        for (uint16_t il : meta.mongrel_kv_recr_layers) {
+            recr_arr.push_back(static_cast<int>(il));
+        }
+        props["mongrel_kv_attn_layers"]         = std::move(attn_arr);
+        props["mongrel_kv_recr_layers"]         = std::move(recr_arr);
     }
 
     return props;
@@ -6665,10 +6661,13 @@ void server_routes::init_routes() {
 
         json health = {{"status", "ok"}};
         if (this->meta && this->meta->supports_mongrel_kv) {
+            health["supports_mongrel_kv"]            = true;
             health["supports_mongrel_kv_v2"]         = true;
+            health["supports_mongrel_kv_hybrid"]     = this->meta->supports_mongrel_kv_hybrid;
             health["supports_mongrel_kv_page_cache"] = true;
             health["supports_mongrel_kv_binary_put"] = true;
             health["supports_mongrel_kv_kv_min_pos"] = true;
+            health["mongrel_kv_format"]              = this->meta->mongrel_kv_format;
         }
         res->ok(health);
         return res;
@@ -6780,10 +6779,9 @@ void server_routes::init_routes() {
         }
 
         // Validate wire & model geometry before admitting into store (put() runs numeric validation once)
-        mongrelkv_parsed parsed;
+        mongrelkv_page_summary summary;
         std::string merr;
-        if (!mongrelkv_parse(blob.data(), blob.size(), parsed, merr) ||
-            !ctx_server.validate_mongrelkv_for_model(parsed, merr)) {
+        if (!ctx_server.validate_mongrelkv_blob_for_model(blob.data(), blob.size(), summary, merr)) {
             res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
@@ -6805,6 +6803,7 @@ void server_routes::init_routes() {
             {"stored",      true},
             {"page_handle", stored->handle},
             {"sha256",      stored->sha256},
+            {"format",      mongrelkv_format_name(stored->format)},
             {"n_tokens",    stored->n_tokens},
             {"n_layers",    stored->n_layers},
             {"bytes",       stored->blob.size()},

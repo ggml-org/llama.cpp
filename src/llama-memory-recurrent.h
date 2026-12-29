@@ -132,6 +132,40 @@ public:
     std::vector<ggml_tensor *> spgb_l;
 
 private:
+    friend class llama_memory_hybrid;
+    friend class llama_memory_hybrid_iswa;
+    friend class llama_memory_hybrid_idx;
+
+    bool supports_hybrid_recurrent() const;
+    uint32_t get_n_layers() const;
+    bool owns_layer(uint32_t il) const;
+    int32_t validate_hybrid_inject(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_recurrent_layer_view * req_layers,
+            uint32_t n_layers) const;
+    int32_t seq_inject_hybrid(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_recurrent_layer_view * req_layers,
+            uint32_t n_layers);
+    int32_t validate_hybrid_extract(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_recurrent_layer_mut_view * req_layers,
+            uint32_t n_layers,
+            uint32_t * out_data_row = nullptr) const;
+    int32_t seq_extract_hybrid(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_recurrent_layer_mut_view * req_layers,
+            uint32_t n_layers) const;
+    void clear_seq_state(llama_seq_id seq_id);
+
     //const llama_model & model;
     const llama_hparams & hparams;
 

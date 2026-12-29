@@ -636,6 +636,24 @@ extern "C" {
     LLAMA_API uint32_t llama_model_n_embd_head_k_layer(const struct llama_model * model, int32_t il);
     LLAMA_API bool     llama_model_is_swa_layer       (const struct llama_model * model, int32_t il);
     LLAMA_API bool     llama_model_has_kv_layer       (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_recurrent_layer (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_ple_layer       (const struct llama_model * model, int32_t il);
+
+    // Hybrid / recurrent / QSA indexer / PLE metadata helpers (returns 0 / false when absent or null)
+    LLAMA_API uint32_t llama_model_n_embd_r           (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_n_embd_s           (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ple_conv_state_size(const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_d_conv         (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_d_inner        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_d_state        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_dt_rank        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ssm_n_group        (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_indexer_head_size  (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_indexer_kpool      (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_hc_mult            (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ple_ngram_size     (const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_ple_conv_kernel    (const struct llama_model * model);
+    LLAMA_API bool     llama_model_has_ple            (const struct llama_model * model);
 
     // Query effective runtime RoPE parameters for layer `il` on `ctx` (incorporating context overrides).
     // If out_factors is non-null and the layer uses per-pair frequency factors, writes them into
@@ -953,6 +971,102 @@ extern "C" {
             uint32_t                               n_tokens,
             const struct llama_kv_layer_mut_view * layers,
             uint32_t                               n_layers);
+
+    // External hybrid (attention KV + recurrent SSM/GDN + optional QSA indexer + optional PLE token history)
+    // state injection / extraction.
+    struct llama_recurrent_layer_view {
+        uint32_t      layer_idx;
+        uint32_t      r_elems; // == llama_model_n_embd_r
+        uint32_t      s_elems; // == llama_model_n_embd_s
+        uint32_t      p_elems; // == llama_model_ple_conv_state_size if is_ple_layer, else 0
+        const float * r_f32;   // canonical [d_conv - 1, conv_dim] row-major (invariant to rs_replay)
+        const float * s_f32;   // Mamba2: [n_head, head_dim, d_state]; GDN: [num_v_heads (GGUF-tiled), dv, dk]
+        const float * p_f32;   // canonical [(ple_conv_k - 1) * ple_ngram, hc * n_embd] iff is_ple_layer, else NULL
+    };
+
+    struct llama_recurrent_layer_mut_view {
+        uint32_t layer_idx;
+        uint32_t r_elems;
+        uint32_t s_elems;
+        uint32_t p_elems;
+        float  * r_f32;
+        float  * s_f32;
+        float  * p_f32;
+    };
+
+    struct llama_idx_layer_view {
+        uint32_t      layer_idx;
+        uint32_t      idx_dim;    // == llama_model_indexer_head_size
+        uint32_t      kpool;      // == llama_model_indexer_kpool
+        uint32_t      n_pool;     // == n_tokens / kpool (if pooled_f32 != NULL, else 0)
+        const float * k_raw_f32;  // optional [n_tokens * idx_dim]
+        const float * ring_f32;   // optional [64 * idx_dim] (MHSP trailing ring: entry (pos & 63); used when k_raw_f32 == NULL)
+        const float * pooled_f32; // optional [n_pool * idx_dim] (if non-NULL, skips re-pooling; if NULL, k_raw_f32 required)
+    };
+
+    struct llama_idx_layer_mut_view {
+        uint32_t layer_idx;
+        uint32_t idx_dim;
+        uint32_t kpool;
+        uint32_t n_pool;
+        float  * k_raw_f32;
+        float  * ring_f32;
+        float  * pooled_f32;
+    };
+
+    struct llama_hybrid_state_view {
+        const struct llama_kv_layer_view        * kv_layers;
+        uint32_t                                  n_kv_layers;
+        const struct llama_recurrent_layer_view * recr_layers;
+        uint32_t                                  n_recr_layers;
+        const struct llama_idx_layer_view       * idx_layers;    // required iff llama_memory_has_idx_cache(mem)
+        uint32_t                                  n_idx_layers;
+        const llama_token                       * tok_hist;      // required (== n_tokens) iff llama_model_has_ple(model)
+        uint32_t                                  n_tok_hist;
+    };
+
+    struct llama_hybrid_state_mut_view {
+        const struct llama_kv_layer_mut_view        * kv_layers;
+        uint32_t                                      n_kv_layers;
+        const struct llama_recurrent_layer_mut_view * recr_layers;
+        uint32_t                                      n_recr_layers;
+        const struct llama_idx_layer_mut_view       * idx_layers;
+        uint32_t                                      n_idx_layers;
+        llama_token                                 * tok_hist;  // optional output [n_tokens]
+        uint32_t                                      n_tok_hist;
+    };
+
+    // Check if the memory is a hybrid memory that supports atomic hybrid state import/export
+    LLAMA_API bool llama_memory_supports_hybrid_state(llama_memory_t mem);
+
+    // Check if the memory carries an allocated QSA indexer cache (e.g. qwen4exp)
+    LLAMA_API bool llama_memory_has_idx_cache(llama_memory_t mem);
+
+    // Atomically replace seq_id's hybrid memory state (attention KV + recurrent SSM/GDN + optional QSA indexer
+    // + optional PLE token history) at positions [pos_offset, pos_offset + n_tokens).
+    // - Strictly requires pos_offset == 0 whenever recurrent layers are present.
+    // - Runs full preflight validation across all sub-caches before mutating any state; validation and capacity
+    //   failures preserve existing state, and unexpected post-allocation errors roll back seq_id across all sub-caches.
+    // Returns 0 on success, -2 if KV or recurrent cells cannot be allocated, or -1 on other errors.
+    LLAMA_API int32_t llama_memory_seq_inject_hybrid_state(
+            llama_memory_t                         mem,
+            llama_seq_id                           seq_id,
+            llama_pos                              pos_offset,
+            uint32_t                               n_tokens,
+            const struct llama_hybrid_state_view * state);
+
+    // Extract stored hybrid memory state for seq_id at positions [pos_start, pos_start + n_tokens) into
+    // caller-owned f32 / token buffers.
+    // - Strictly requires pos_start == 0 whenever recurrent layers are requested, and requires exact tail
+    //   position match (pos_start + n_tokens - 1) with no uncommitted rs_replay pending tokens.
+    // - Runs full preflight validation before mutating any caller output buffer.
+    // Returns 0 on success, negative on error.
+    LLAMA_API int32_t llama_memory_seq_extract_hybrid_state(
+            llama_memory_t                             mem,
+            llama_seq_id                               seq_id,
+            llama_pos                                  pos_start,
+            uint32_t                                   n_tokens,
+            const struct llama_hybrid_state_mut_view * state);
 
     //
     // State / sessions

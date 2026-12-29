@@ -193,6 +193,37 @@ struct llama_memory_i {
         GGML_UNUSED(n_layers);
         return -1;
     }
+
+    //
+    // external hybrid state injection / extraction
+    //
+
+    virtual bool supports_hybrid_state() const { return false; }
+    virtual bool has_idx_cache()         const { return false; }
+
+    virtual int32_t seq_inject_hybrid_state(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_hybrid_state_view * state) {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(pos_offset);
+        GGML_UNUSED(n_tokens);
+        GGML_UNUSED(state);
+        return -1;
+    }
+
+    virtual int32_t seq_extract_hybrid_state(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_hybrid_state_mut_view * state) const {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(pos_start);
+        GGML_UNUSED(n_tokens);
+        GGML_UNUSED(state);
+        return -1;
+    }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

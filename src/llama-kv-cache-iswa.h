@@ -107,6 +107,56 @@ public:
     llama_kv_cache * get_swa () const;
 
 private:
+    friend class llama_memory_hybrid_iswa;
+
+    bool supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_tok_hist) const;
+
+    int32_t validate_sparse_inject_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * layers,
+            uint32_t n_layers,
+            const llama_token * tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+
+    int32_t seq_inject_sparse_kv_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * layers,
+            uint32_t n_layers,
+            const llama_token * tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist);
+
+    int32_t validate_sparse_extract_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * layers,
+            uint32_t n_layers,
+            llama_token * out_tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+
+    int32_t seq_extract_sparse_kv_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * layers,
+            uint32_t n_layers,
+            llama_token * out_tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+
+    void state_clear(llama_seq_id seq_id);
+
     const bool unified;
 
     std::unique_ptr<llama_kv_cache> kv_base;

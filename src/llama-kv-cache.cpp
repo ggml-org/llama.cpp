@@ -2796,6 +2796,10 @@ static bool kv_type_supports_sparse_f32_roundtrip(ggml_type type, uint32_t n_col
 }
 
 bool llama_kv_cache::supports_sparse_kv() const {
+    return supports_sparse_kv_ex(/*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
+}
+
+bool llama_kv_cache::supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_tok_hist) const {
     if (other != nullptr || layers.empty() || kv_file != nullptr || ctxs_bufs.no_alloc || hparams.is_mla()) {
         return false;
     }
@@ -2805,8 +2809,16 @@ bool llama_kv_cache::supports_sparse_kv() const {
     if (n_rot_k != 0 || n_rot_v != 0) {
         return false;
     }
-    if (hparams.n_pos_per_embd() != 1 || has_cell_ext()) {
+    if (hparams.n_pos_per_embd() != 1 && !allow_mrope_1d) {
         return false;
+    }
+    if (has_cell_ext()) {
+        if (hparams.ple_n_heads > 0 && !allow_ple_tok_hist) {
+            return false;
+        }
+        if (hparams.n_pos_per_embd() > 1 && !allow_mrope_1d) {
+            return false;
+        }
     }
     if (v_trans && ggml_is_quantized(type_v())) {
         return false;
@@ -2843,7 +2855,21 @@ int32_t llama_kv_cache::validate_sparse_inject(
         uint32_t n_tokens,
         const llama_kv_layer_view * req_layers,
         uint32_t n_layers) const {
-    if (!supports_sparse_kv()) {
+    return validate_sparse_inject_ex(seq_id, pos_offset, n_tokens, req_layers, n_layers,
+            nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
+}
+
+int32_t llama_kv_cache::validate_sparse_inject_ex(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * req_layers,
+        uint32_t n_layers,
+        const llama_token * tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist) const {
+    if (!supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist)) {
         LLAMA_LOG_ERROR("%s: KV cache configuration does not support sparse KV injection\n", __func__);
         return -1;
     }
@@ -2861,6 +2887,23 @@ int32_t llama_kv_cache::validate_sparse_inject(
     }
     if ((int64_t) pos_offset + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
         LLAMA_LOG_ERROR("%s: position range overflow\n", __func__);
+        return -1;
+    }
+    if (hparams.ple_n_heads > 0) {
+        if (!allow_ple_tok_hist || !tok_hist || n_tok_hist != n_tokens) {
+            LLAMA_LOG_ERROR("%s: PLE model requires tok_hist with n_tok_hist == n_tokens (%u)\n", __func__, n_tokens);
+            return -1;
+        }
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (tok_hist[i] < 0) {
+                LLAMA_LOG_ERROR("%s: invalid negative token id %d in tok_hist[%u]\n", __func__, tok_hist[i], i);
+                return -1;
+            }
+        }
+    } else if ((tok_hist != nullptr && n_tok_hist != n_tokens) ||
+               (tok_hist == nullptr && n_tok_hist != 0)) {
+        LLAMA_LOG_ERROR("%s: inconsistent tok_hist (%p) / n_tok_hist (%u) for n_tokens=%u\n",
+                __func__, (const void *) tok_hist, n_tok_hist, n_tokens);
         return -1;
     }
     if (n_layers != layers.size()) {
@@ -2961,7 +3004,23 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
         uint32_t n_tokens,
         const llama_kv_layer_view * req_layers,
         uint32_t n_layers) {
-    const int32_t vrc = validate_sparse_inject(seq_id, pos_offset, n_tokens, req_layers, n_layers);
+    return seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens, req_layers, n_layers,
+            nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false, nullptr);
+}
+
+int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * req_layers,
+        uint32_t n_layers,
+        const llama_token * tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist,
+        slot_info * out_sinfo) {
+    const int32_t vrc = validate_sparse_inject_ex(seq_id, pos_offset, n_tokens, req_layers, n_layers,
+            tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
     if (vrc != 0) {
         return vrc;
     }
@@ -3005,11 +3064,20 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
     // Clear existing sequence state and allocate cells via find_slot() + apply_ubatch()
     seq_rm(seq_id, -1, -1);
 
-    llama_batch_allocr balloc(hparams.n_pos_per_embd());
+    const uint32_t n_pos_pe = hparams.n_pos_per_embd();
+    llama_batch_allocr balloc(n_pos_pe);
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens, 1);
     ubatch.seq_id_unq[0] = seq_id;
+    if (tok_hist != nullptr) {
+        std::memcpy(ubatch.token, tok_hist, (size_t) n_tokens * sizeof(llama_token));
+    } else {
+        ubatch.token = nullptr;
+    }
     for (uint32_t i = 0; i < n_tokens; ++i) {
-        ubatch.pos[i]      = pos_offset + (llama_pos) i;
+        const llama_pos p = pos_offset + (llama_pos) i;
+        for (uint32_t sec = 0; sec < n_pos_pe; ++sec) {
+            ubatch.pos[(size_t) sec * n_tokens + i] = p;
+        }
         ubatch.n_seq_id[i] = 1;
         ubatch.seq_id[i]   = &seq_id;
     }
@@ -3105,6 +3173,9 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
         }
     }
 
+    if (out_sinfo) {
+        *out_sinfo = std::move(sinfo);
+    }
     committed = true;
     return 0;
 }
@@ -3116,7 +3187,22 @@ int32_t llama_kv_cache::validate_sparse_extract(
         const llama_kv_layer_mut_view * req_layers,
         uint32_t n_layers,
         std::vector<uint32_t> * out_pos_cells) const {
-    if (!supports_sparse_kv()) {
+    return validate_sparse_extract_ex(seq_id, pos_start, n_tokens, req_layers, n_layers,
+            nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false, out_pos_cells);
+}
+
+int32_t llama_kv_cache::validate_sparse_extract_ex(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * req_layers,
+        uint32_t n_layers,
+        llama_token * out_tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist,
+        std::vector<uint32_t> * out_pos_cells) const {
+    if (!supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist)) {
         LLAMA_LOG_ERROR("%s: KV cache configuration does not support sparse KV extraction\n", __func__);
         return -1;
     }
@@ -3128,8 +3214,21 @@ int32_t llama_kv_cache::validate_sparse_extract(
         LLAMA_LOG_ERROR("%s: invalid seq_id %d (n_seq_max=%u)\n", __func__, seq_id, n_seq_max);
         return -1;
     }
-    if (pos_start < 0 || n_tokens == 0 || !req_layers || n_layers == 0) {
+    if (pos_start < 0 || n_tokens == 0) {
         LLAMA_LOG_ERROR("%s: invalid arguments\n", __func__);
+        return -1;
+    }
+    if ((req_layers == nullptr && n_layers != 0) || (req_layers != nullptr && n_layers == 0)) {
+        LLAMA_LOG_ERROR("%s: inconsistent layers pointer and count\n", __func__);
+        return -1;
+    }
+    if ((out_tok_hist != nullptr && n_tok_hist != n_tokens) ||
+        (out_tok_hist == nullptr && n_tok_hist != 0)) {
+        LLAMA_LOG_ERROR("%s: inconsistent tok_hist output pointer and count\n", __func__);
+        return -1;
+    }
+    if (n_layers == 0 && out_tok_hist == nullptr) {
+        LLAMA_LOG_ERROR("%s: nothing requested to extract\n", __func__);
         return -1;
     }
     if ((int64_t) pos_start + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
@@ -3221,8 +3320,23 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
         uint32_t n_tokens,
         const llama_kv_layer_mut_view * req_layers,
         uint32_t n_layers) const {
+    return seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens, req_layers, n_layers,
+            nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
+}
+
+int32_t llama_kv_cache::seq_extract_sparse_kv_ex(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_kv_layer_mut_view * req_layers,
+        uint32_t n_layers,
+        llama_token * out_tok_hist,
+        uint32_t n_tok_hist,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist) const {
     std::vector<uint32_t> pos_cells;
-    const int32_t vrc = validate_sparse_extract(seq_id, pos_start, n_tokens, req_layers, n_layers, &pos_cells);
+    const int32_t vrc = validate_sparse_extract_ex(seq_id, pos_start, n_tokens, req_layers, n_layers,
+            out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, &pos_cells);
     if (vrc != 0) {
         return vrc;
     }
@@ -3236,7 +3350,7 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
         uint32_t tok_off;
     };
     std::vector<cell_run> runs;
-    {
+    if (n_layers > 0) {
         uint32_t i0 = 0;
         while (i0 < n_tokens) {
             uint32_t i1 = i0 + 1;
@@ -3297,6 +3411,559 @@ int32_t llama_kv_cache::seq_extract_sparse_kv(
                     for (uint32_t t = 0; t < rlen; ++t) {
                         lv.v_f32[(size_t) (r.tok_off + t) * n_embd_gqa + j] = v_trans_f32[t];
                     }
+                }
+            }
+        }
+    }
+
+    if (out_tok_hist != nullptr) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            out_tok_hist[i] = cells.ext_get(pos_cells[i]).tok;
+        }
+    }
+
+    return 0;
+}
+
+bool llama_kv_cache::supports_sparse_idx(uint32_t idx_dim, uint32_t kpool) const {
+    if (other != nullptr || layers.empty() || kv_file != nullptr || ctxs_bufs.no_alloc) {
+        return false;
+    }
+    if (idx_dim == 0 || kpool == 0) {
+        return false;
+    }
+    if (n_rot_k != 0 || n_rot_v != 0) {
+        return false;
+    }
+    if (hparams.indexer_kpool != kpool || hparams.indexer_kpool_row != 2 || hparams.indexer_head_size != idx_dim) {
+        return false;
+    }
+    if (!layers[0].k || ggml_needs_scale(layers[0].k->type)) {
+        return false;
+    }
+    for (const auto & kv_l : layers) {
+        if (!kv_l.k || kv_l.k_stream.empty() || !kv_l.k_stream[0] || !kv_l.k_stream[0]->data) {
+            return false;
+        }
+        if (kv_l.k_stream[0]->ne[0] != (int64_t) (2u * idx_dim)) {
+            return false;
+        }
+        if (!kv_type_supports_sparse_f32_roundtrip(kv_l.k_stream[0]->type, idx_dim)) {
+            return false;
+        }
+        if (ggml_row_size(kv_l.k_stream[0]->type, 2u * idx_dim) != 2u * ggml_row_size(kv_l.k_stream[0]->type, idx_dim)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t llama_kv_cache::validate_sparse_idx_inject(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_idx_layer_view * req_layers,
+        uint32_t n_layers,
+        uint32_t exp_idx_dim,
+        uint32_t exp_kpool,
+        bool * out_all_pooled) const {
+    if (!supports_sparse_idx(exp_idx_dim, exp_kpool)) {
+        LLAMA_LOG_ERROR("%s: indexer cache configuration does not support sparse idx injection\n", __func__);
+        return -1;
+    }
+    if (has_pending_ops()) {
+        LLAMA_LOG_ERROR("%s: cannot inject sparse idx while deferred ops are pending\n", __func__);
+        return -1;
+    }
+    if (!is_valid_sparse_seq_id(seq_id)) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, seq_id);
+        return -1;
+    }
+    if (pos_offset < 0 || n_tokens == 0 || !req_layers) {
+        LLAMA_LOG_ERROR("%s: invalid arguments (pos_offset=%d, n_tokens=%u)\n", __func__, pos_offset, n_tokens);
+        return -1;
+    }
+    if ((int64_t) pos_offset + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
+        LLAMA_LOG_ERROR("%s: position range overflow\n", __func__);
+        return -1;
+    }
+    if (n_layers != layers.size()) {
+        LLAMA_LOG_ERROR("%s: idx layer count mismatch (%u != %zu)\n", __func__, n_layers, layers.size());
+        return -1;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+    if (n_tokens > cells.size()) {
+        return -2;
+    }
+    const uint32_t free_cells = cells.size() - cells.get_used();
+    uint32_t seq_exclusive_cells = 0;
+    for (const auto & pc : cells.seq_pos_get(seq_id)) {
+        if (cells.seq_count(pc.second) == 1) {
+            ++seq_exclusive_cells;
+        }
+    }
+    if ((uint64_t) n_tokens > (uint64_t) free_cells + (uint64_t) seq_exclusive_cells) {
+        return -2;
+    }
+
+    const uint32_t exp_n_pool = n_tokens / exp_kpool;
+    bool any_pooled   = false;
+    bool any_unpooled = false;
+
+    std::unordered_set<uint32_t> seen_layers;
+    seen_layers.reserve(n_layers);
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        auto it = map_layer_ids.find((int32_t) lv.layer_idx);
+        if (it == map_layer_ids.end() || layers[it->second].il != lv.layer_idx) {
+            LLAMA_LOG_ERROR("%s: layer %u is not an indexer owner\n", __func__, lv.layer_idx);
+            return -1;
+        }
+        if (!seen_layers.insert(lv.layer_idx).second) {
+            LLAMA_LOG_ERROR("%s: duplicate idx layer %u\n", __func__, lv.layer_idx);
+            return -1;
+        }
+        if (lv.idx_dim != exp_idx_dim || lv.kpool != exp_kpool) {
+            LLAMA_LOG_ERROR("%s: idx layer %u geometry mismatch (dim=%u/%u, kpool=%u/%u)\n",
+                    __func__, lv.layer_idx, lv.idx_dim, exp_idx_dim, lv.kpool, exp_kpool);
+            return -1;
+        }
+        if ((lv.k_raw_f32 == nullptr) == (lv.ring_f32 == nullptr)) {
+            LLAMA_LOG_ERROR("%s: idx layer %u must provide exactly one of k_raw_f32 or ring_f32\n",
+                    __func__, lv.layer_idx);
+            return -1;
+        }
+        if (lv.ring_f32 != nullptr) {
+            if (exp_kpool > 64u) {
+                LLAMA_LOG_ERROR("%s: ring_f32 unsupported for kpool=%u > 64\n", __func__, exp_kpool);
+                return -1;
+            }
+            if (exp_n_pool > 0 && lv.pooled_f32 == nullptr) {
+                LLAMA_LOG_ERROR("%s: idx layer %u with ring_f32 requires pooled_f32 when n_pool=%u > 0\n",
+                        __func__, lv.layer_idx, exp_n_pool);
+                return -1;
+            }
+        }
+        if (lv.pooled_f32 != nullptr) {
+            if (lv.n_pool != exp_n_pool) {
+                LLAMA_LOG_ERROR("%s: idx layer %u n_pool mismatch (%u != %u)\n",
+                        __func__, lv.layer_idx, lv.n_pool, exp_n_pool);
+                return -1;
+            }
+            if (exp_n_pool > 0) {
+                any_pooled = true;
+            }
+        } else {
+            if (lv.n_pool != 0) {
+                LLAMA_LOG_ERROR("%s: idx layer %u has null pooled_f32 with non-zero n_pool=%u\n",
+                        __func__, lv.layer_idx, lv.n_pool);
+                return -1;
+            }
+            if (exp_n_pool > 0) {
+                any_unpooled = true;
+            }
+        }
+
+        const auto & kv_l = layers[it->second];
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+        if (!k_tensor || !k_tensor->data || k_tensor->ne[0] != (int64_t) (2u * exp_idx_dim)) {
+            return -1;
+        }
+        size_t stage_bytes = 0;
+        if (!checked_mul_size(n_tokens, ggml_row_size(k_tensor->type, 2u * exp_idx_dim), stage_bytes)) {
+            return -1;
+        }
+        if (lv.k_raw_f32 != nullptr) {
+            if (!kv_validate_f32_for_type(k_tensor->type, lv.k_raw_f32, exp_idx_dim, n_tokens)) {
+                LLAMA_LOG_ERROR("%s: non-finite or out-of-range k_raw_f32 for idx layer %u\n", __func__, lv.layer_idx);
+                return -1;
+            }
+        } else {
+            if (!kv_validate_f32_for_type(k_tensor->type, lv.ring_f32, exp_idx_dim, 64)) {
+                LLAMA_LOG_ERROR("%s: non-finite or out-of-range ring_f32 for idx layer %u\n", __func__, lv.layer_idx);
+                return -1;
+            }
+        }
+        if (lv.pooled_f32 != nullptr && exp_n_pool > 0) {
+            if (!kv_validate_f32_for_type(k_tensor->type, lv.pooled_f32, exp_idx_dim, exp_n_pool)) {
+                LLAMA_LOG_ERROR("%s: non-finite or out-of-range pooled_f32 for idx layer %u\n", __func__, lv.layer_idx);
+                return -1;
+            }
+        }
+    }
+
+    if (any_pooled && any_unpooled) {
+        LLAMA_LOG_ERROR("%s: mixed pooled_f32 presence across idx layers is unsupported\n", __func__);
+        return -1;
+    }
+
+    if (out_all_pooled) {
+        *out_all_pooled = (exp_n_pool == 0) || !any_unpooled;
+    }
+    return 0;
+}
+
+int32_t llama_kv_cache::seq_inject_sparse_idx_with_sinfo(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        const llama_idx_layer_view * req_layers,
+        uint32_t n_layers,
+        uint32_t exp_idx_dim,
+        uint32_t exp_kpool,
+        uint32_t n_pos_per_embd_parent,
+        const llama_token * tok_hist,
+        const slot_info & sinfo_in) {
+    const int32_t vrc = validate_sparse_idx_inject(seq_id, pos_offset, n_tokens, req_layers, n_layers,
+            exp_idx_dim, exp_kpool, nullptr);
+    if (vrc != 0) {
+        return vrc;
+    }
+    if (sinfo_in.empty() || sinfo_in.n_stream() != 1 || sinfo_in.idxs[0].size() != n_tokens) {
+        LLAMA_LOG_ERROR("%s: mirrored slot layout size mismatch\n", __func__);
+        return -1;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    if (sinfo_in.strm[0] != (llama_seq_id) strm) {
+        LLAMA_LOG_ERROR("%s: mirrored slot stream mismatch (%d != %u)\n", __func__, sinfo_in.strm[0], strm);
+        return -1;
+    }
+
+    // Clear seq_id first so its own cells are freed, then verify every mirrored cell is free
+    seq_rm(seq_id, -1, -1);
+
+    const auto & cells = v_cells[strm];
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const uint32_t idx = sinfo_in.idxs[0][i];
+        if (idx >= cells.size() || !cells.is_empty(idx)) {
+            LLAMA_LOG_ERROR("%s: mirrored cell %u is not free in idx cache\n", __func__, idx);
+            return -1;
+        }
+    }
+
+    const uint32_t n_pos_pe = std::max<uint32_t>(1u, n_pos_per_embd_parent);
+    llama_batch_allocr balloc(n_pos_pe);
+    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens, 1);
+    ubatch.seq_id_unq[0] = seq_id;
+    if (tok_hist != nullptr) {
+        std::memcpy(ubatch.token, tok_hist, (size_t) n_tokens * sizeof(llama_token));
+    } else {
+        ubatch.token = nullptr;
+    }
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_pos p = pos_offset + (llama_pos) i;
+        for (uint32_t sec = 0; sec < n_pos_pe; ++sec) {
+            ubatch.pos[(size_t) sec * n_tokens + i] = p;
+        }
+        ubatch.n_seq_id[i] = 1;
+        ubatch.seq_id[i]   = &seq_id;
+    }
+
+    slot_info sinfo = sinfo_in;
+    sinfo.s0 = strm;
+    sinfo.s1 = strm;
+    sinfo.strm[0] = strm;
+
+    apply_ubatch(sinfo, ubatch);
+
+    bool committed = false;
+    struct rollback_guard {
+        llama_kv_cache  * self;
+        llama_seq_id      seq_id;
+        uint32_t          strm;
+        const slot_info & sinfo;
+        bool            & committed;
+        ~rollback_guard() {
+            if (!committed) {
+                self->state_clear(seq_id, strm, sinfo);
+            }
+        }
+    } guard { this, seq_id, strm, sinfo, committed };
+
+    struct cell_run {
+        uint32_t cell_from;
+        uint32_t cell_to;
+        uint32_t tok_off;
+    };
+    std::vector<cell_run> runs;
+    runs.reserve(n_tokens);
+    {
+        const auto & idxs = sinfo.idxs[0];
+        uint32_t i0 = 0;
+        while (i0 < n_tokens) {
+            uint32_t i1 = i0 + 1;
+            while (i1 < n_tokens && idxs[i1] == idxs[i1 - 1] + 1) {
+                ++i1;
+            }
+            runs.push_back({idxs[i0], idxs[i1 - 1] + 1, i0});
+            i0 = i1;
+        }
+    }
+
+    const uint32_t exp_n_pool = n_tokens / exp_kpool;
+    const uint32_t tail_start = n_tokens > 64u ? (n_tokens - 64u) : 0u;
+    const std::vector<float> zero_half_f32(exp_idx_dim, 0.0f);
+    std::vector<uint8_t> zero_half_bytes;
+    std::vector<uint8_t> staging;
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        const auto & kv_l = layers[map_layer_ids.at((int32_t) lv.layer_idx)];
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+
+        const size_t half_bytes = ggml_row_size(k_tensor->type, exp_idx_dim);
+        const size_t row_bytes  = ggml_row_size(k_tensor->type, 2u * exp_idx_dim);
+        GGML_ASSERT(row_bytes == 2u * half_bytes);
+
+        zero_half_bytes.resize(half_bytes);
+        if (!kv_convert_from_f32(k_tensor->type, zero_half_f32.data(), zero_half_bytes.data(), exp_idx_dim, 1)) {
+            return -1;
+        }
+
+        for (const auto & r : runs) {
+            const uint32_t rlen = r.cell_to - r.cell_from;
+            staging.resize((size_t) rlen * row_bytes);
+            for (uint32_t t = 0; t < rlen; ++t) {
+                const uint32_t  tok_i   = r.tok_off + t;
+                const llama_pos p       = pos_offset + (llama_pos) tok_i;
+                uint8_t *       dst_row = staging.data() + (size_t) t * row_bytes;
+
+                if (lv.k_raw_f32 != nullptr) {
+                    if (!kv_convert_from_f32(k_tensor->type, lv.k_raw_f32 + (size_t) tok_i * exp_idx_dim,
+                                             dst_row, exp_idx_dim, 1)) {
+                        return -1;
+                    }
+                } else if (tok_i >= tail_start) {
+                    const uint32_t ring_slot = (uint32_t) p & 63u;
+                    if (!kv_convert_from_f32(k_tensor->type, lv.ring_f32 + (size_t) ring_slot * exp_idx_dim,
+                                             dst_row, exp_idx_dim, 1)) {
+                        return -1;
+                    }
+                } else {
+                    std::memcpy(dst_row, zero_half_bytes.data(), half_bytes);
+                }
+
+                if (lv.pooled_f32 != nullptr && exp_n_pool > 0 && ((tok_i + 1u) % exp_kpool == 0u)) {
+                    const uint32_t pool_idx = (tok_i + 1u) / exp_kpool - 1u;
+                    if (!kv_convert_from_f32(k_tensor->type, lv.pooled_f32 + (size_t) pool_idx * exp_idx_dim,
+                                             dst_row + half_bytes, exp_idx_dim, 1)) {
+                        return -1;
+                    }
+                } else {
+                    std::memcpy(dst_row + half_bytes, zero_half_bytes.data(), half_bytes);
+                }
+            }
+            ggml_backend_tensor_set(k_tensor, staging.data(), (size_t) r.cell_from * row_bytes, staging.size());
+        }
+    }
+
+    committed = true;
+    return 0;
+}
+
+int32_t llama_kv_cache::validate_sparse_idx_extract(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_idx_layer_mut_view * req_layers,
+        uint32_t n_layers,
+        uint32_t exp_idx_dim,
+        uint32_t exp_kpool,
+        llama_pos seq_stale_pos,
+        std::vector<uint32_t> * out_pos_cells) const {
+    if (!supports_sparse_idx(exp_idx_dim, exp_kpool)) {
+        LLAMA_LOG_ERROR("%s: indexer cache configuration does not support sparse idx extraction\n", __func__);
+        return -1;
+    }
+    if (has_pending_ops()) {
+        LLAMA_LOG_ERROR("%s: cannot extract sparse idx while deferred ops are pending\n", __func__);
+        return -1;
+    }
+    if (!is_valid_sparse_seq_id(seq_id)) {
+        return -1;
+    }
+    if (pos_start < 0 || n_tokens == 0 || !req_layers || n_layers == 0) {
+        return -1;
+    }
+    if ((int64_t) pos_start + (int64_t) n_tokens > (int64_t) std::numeric_limits<llama_pos>::max()) {
+        return -1;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+    if (n_tokens > cells.size()) {
+        return -1;
+    }
+
+    const uint32_t exp_n_pool = n_tokens / exp_kpool;
+    std::unordered_set<uint32_t> seen_layers;
+    seen_layers.reserve(n_layers);
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        auto it = map_layer_ids.find((int32_t) lv.layer_idx);
+        if (it == map_layer_ids.end() || layers[it->second].il != lv.layer_idx) {
+            return -1;
+        }
+        if (!seen_layers.insert(lv.layer_idx).second) {
+            return -1;
+        }
+        if (lv.idx_dim != exp_idx_dim || lv.kpool != exp_kpool) {
+            return -1;
+        }
+        if (!lv.k_raw_f32 && !lv.ring_f32 && !lv.pooled_f32) {
+            return -1;
+        }
+        if (lv.ring_f32 != nullptr && exp_kpool > 64u) {
+            return -1;
+        }
+        if (lv.pooled_f32 != nullptr) {
+            if (lv.n_pool != exp_n_pool) {
+                return -1;
+            }
+            if (exp_n_pool > 0) {
+                if (seq_pos_min(seq_id) != pos_start) {
+                    LLAMA_LOG_ERROR("%s: pooled idx extraction requires pos_start (%d) == seq_pos_min (%d)\n",
+                            __func__, pos_start, seq_pos_min(seq_id));
+                    return -1;
+                }
+                const llama_pos pool_end_pos = pos_start + (llama_pos) (exp_n_pool * exp_kpool);
+                if (seq_stale_pos < pool_end_pos) {
+                    LLAMA_LOG_ERROR("%s: pooled idx keys for seq_id=%d are stale from pos %d (< %d)\n",
+                            __func__, seq_id, seq_stale_pos, pool_end_pos);
+                    return -1;
+                }
+            }
+        } else if (lv.n_pool != 0) {
+            return -1;
+        }
+
+        const auto & kv_l = layers[it->second];
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+        if (!k_tensor || !k_tensor->data || k_tensor->ne[0] != (int64_t) (2u * exp_idx_dim)) {
+            return -1;
+        }
+        size_t tmp_bytes = 0;
+        if (!checked_mul_size(n_tokens, ggml_row_size(k_tensor->type, 2u * exp_idx_dim), tmp_bytes)) {
+            return -1;
+        }
+    }
+
+    std::vector<uint32_t> pos_cells(n_tokens, UINT32_MAX);
+    uint32_t found = 0;
+    for (uint32_t c = 0; c < cells.size(); ++c) {
+        if (cells.is_empty(c) || !cells.seq_has(c, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(c);
+        if (p >= pos_start && p < pos_start + (llama_pos) n_tokens) {
+            const uint32_t rel = (uint32_t) (p - pos_start);
+            if (pos_cells[rel] != UINT32_MAX) {
+                return -1;
+            }
+            pos_cells[rel] = c;
+            ++found;
+        }
+    }
+    if (found != n_tokens) {
+        return -1;
+    }
+
+    if (out_pos_cells) {
+        *out_pos_cells = std::move(pos_cells);
+    }
+    return 0;
+}
+
+int32_t llama_kv_cache::seq_extract_sparse_idx(
+        llama_seq_id seq_id,
+        llama_pos pos_start,
+        uint32_t n_tokens,
+        const llama_idx_layer_mut_view * req_layers,
+        uint32_t n_layers,
+        uint32_t exp_idx_dim,
+        uint32_t exp_kpool,
+        llama_pos seq_stale_pos) const {
+    std::vector<uint32_t> pos_cells;
+    const int32_t vrc = validate_sparse_idx_extract(seq_id, pos_start, n_tokens, req_layers, n_layers,
+            exp_idx_dim, exp_kpool, seq_stale_pos, &pos_cells);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    const uint32_t strm = seq_to_stream[seq_id];
+    const uint32_t exp_n_pool = n_tokens / exp_kpool;
+    const uint32_t tail_start = n_tokens > 64u ? (n_tokens - 64u) : 0u;
+
+    struct cell_run {
+        uint32_t cell_from;
+        uint32_t cell_to;
+        uint32_t tok_off;
+    };
+    std::vector<cell_run> runs;
+    {
+        uint32_t i0 = 0;
+        while (i0 < n_tokens) {
+            uint32_t i1 = i0 + 1;
+            while (i1 < n_tokens && pos_cells[i1] == pos_cells[i1 - 1] + 1) {
+                ++i1;
+            }
+            runs.push_back({pos_cells[i0], pos_cells[i1 - 1] + 1, i0});
+            i0 = i1;
+        }
+    }
+
+    std::vector<uint8_t> staging;
+
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        const auto & kv_l = layers[map_layer_ids.at((int32_t) lv.layer_idx)];
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+
+        const size_t half_bytes = ggml_row_size(k_tensor->type, exp_idx_dim);
+        const size_t row_bytes  = ggml_row_size(k_tensor->type, 2u * exp_idx_dim);
+        GGML_ASSERT(row_bytes == 2u * half_bytes);
+
+        if (lv.k_raw_f32 != nullptr) {
+            for (const auto & r : runs) {
+                const uint32_t rlen = r.cell_to - r.cell_from;
+                staging.resize((size_t) rlen * row_bytes);
+                ggml_backend_tensor_get(k_tensor, staging.data(), (size_t) r.cell_from * row_bytes, staging.size());
+                for (uint32_t t = 0; t < rlen; ++t) {
+                    if (!kv_convert_to_f32(k_tensor->type, staging.data() + (size_t) t * row_bytes,
+                                           lv.k_raw_f32 + (size_t) (r.tok_off + t) * exp_idx_dim, exp_idx_dim, 1)) {
+                        return -1;
+                    }
+                }
+            }
+        }
+
+        if (lv.ring_f32 != nullptr) {
+            std::memset(lv.ring_f32, 0, (size_t) 64u * exp_idx_dim * sizeof(float));
+            staging.resize(half_bytes);
+            for (uint32_t tok_i = tail_start; tok_i < n_tokens; ++tok_i) {
+                const uint32_t  cell_idx  = pos_cells[tok_i];
+                const llama_pos p         = pos_start + (llama_pos) tok_i;
+                const uint32_t  ring_slot = (uint32_t) p & 63u;
+                ggml_backend_tensor_get(k_tensor, staging.data(), (size_t) cell_idx * row_bytes, half_bytes);
+                if (!kv_convert_to_f32(k_tensor->type, staging.data(),
+                                       lv.ring_f32 + (size_t) ring_slot * exp_idx_dim, exp_idx_dim, 1)) {
+                    return -1;
+                }
+            }
+        }
+
+        if (lv.pooled_f32 != nullptr && exp_n_pool > 0) {
+            staging.resize(half_bytes);
+            for (uint32_t b = 0; b < exp_n_pool; ++b) {
+                const uint32_t rep_cell = pos_cells[(b + 1u) * exp_kpool - 1u];
+                ggml_backend_tensor_get(k_tensor, staging.data(),
+                        (size_t) rep_cell * row_bytes + half_bytes, half_bytes);
+                if (!kv_convert_to_f32(k_tensor->type, staging.data(),
+                                       lv.pooled_f32 + (size_t) b * exp_idx_dim, exp_idx_dim, 1)) {
+                    return -1;
                 }
             }
         }

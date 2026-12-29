@@ -10,6 +10,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -647,53 +648,14 @@ static int capture_from_model(
     }
     llama_batch_ext_free(batch);
 
-    // Extract fa_5_11_17_23 global layers
-    const uint16_t lids[4] = {5, 11, 17, 23};
+    // Extract canonical page (Bolt MKKV v2, Cascade 3 CHSP v1/v2, or Qwen4 MHSP v1/v2)
     const uint32_t n_tokens = static_cast<uint32_t>(tokens.size());
-    const uint16_t n_kv_heads = static_cast<uint16_t>(llama_model_n_head_kv_layer(model, 5));
-    const uint16_t head_dim   = static_cast<uint16_t>(llama_model_n_embd_head_k_layer(model, 5));
-    const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
-
-    std::vector<std::vector<float>> k_bufs(4, std::vector<float>(elems));
-    std::vector<std::vector<float>> v_bufs(4, std::vector<float>(elems));
-    std::vector<llama_kv_layer_mut_view> mviews(4);
-    for (int i = 0; i < 4; ++i) {
-        mviews[i] = {lids[i], n_kv_heads, head_dim, k_bufs[i].data(), v_bufs[i].data()};
-    }
-
-    if (llama_context_memory_update(ctx, false) < 0) {
-        std::fprintf(stderr, "llama_context_memory_update failed\n");
-        llama_free(ctx);
-        llama_model_free(model);
-        llama_backend_free();
-        return 1;
-    }
-    llama_synchronize(ctx);
-    if (llama_memory_seq_extract_sparse_kv(llama_get_memory(ctx), 0, 0, n_tokens, mviews.data(), 4) != 0) {
-        std::fprintf(stderr, "llama_memory_seq_extract_sparse_kv failed\n");
-        llama_free(ctx);
-        llama_model_free(model);
-        llama_backend_free();
-        return 1;
-    }
-
-    std::vector<mongrelkv_layer_encode_input> enc(4);
-    for (int i = 0; i < 4; ++i) {
-        mongrelkv_quant q = MONGRELKV_QUANT_INT4_G32;
-        if (quant_preset == "bf16") {
-            q = MONGRELKV_QUANT_BF16;
-        } else if (quant_preset == "int8") {
-            q = MONGRELKV_QUANT_INT8_G32;
-        } else if (quant_preset == "l23q8_restq4") {
-            q = (lids[i] == 23) ? MONGRELKV_QUANT_INT8_G32 : MONGRELKV_QUANT_INT4_G32;
-        }
-        enc[i] = {lids[i], head_dim, q, k_bufs[i].data(), v_bufs[i].data()};
-    }
-
     std::vector<uint8_t> blob;
+    mongrelkv_page_summary summary;
     std::string err;
-    if (!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, blob, err)) {
-        std::fprintf(stderr, "mongrelkv_encode_v2 failed: %s\n", err.c_str());
+    if (!mongrelkv_extract_from_context(
+            model, ctx, 0, n_tokens, quant_preset, tokens, blob, &summary, err)) {
+        std::fprintf(stderr, "mongrelkv_extract_from_context failed: %s\n", err.c_str());
         llama_free(ctx);
         llama_model_free(model);
         llama_backend_free();
@@ -707,8 +669,10 @@ static int capture_from_model(
         return 1;
     }
 
-    std::printf("{\"status\":\"ok\",\"n_tokens\":%u,\"n_layers\":4,\"n_kv_heads\":%u,\"head_dim\":%u,\"blob_bytes\":%zu,\"quant\":\"%s\",\"out_path\":\"%s\"}\n",
-                n_tokens, n_kv_heads, head_dim, blob.size(), quant_preset.c_str(), out_path.c_str());
+    const char * fmt_str = mongrelkv_format_name(summary.format);
+    std::printf("{\"status\":\"ok\",\"format\":\"%s\",\"n_tokens\":%u,\"n_layers\":%u,\"n_kv_heads\":%u,\"blob_bytes\":%zu,\"quant\":\"%s\",\"out_path\":\"%s\"}\n",
+                fmt_str, summary.n_tokens, summary.n_layers, summary.n_kv_heads, blob.size(),
+                quant_preset.empty() ? "default" : quant_preset.c_str(), out_path.c_str());
 
     llama_free(ctx);
     llama_model_free(model);
@@ -884,6 +848,515 @@ static void test_model_compat_and_slot_sched_offset() {
     CHECK(!sched.can_resume({s0, s1}, 0, 2, 300), "can_resume must block when physical mkkv_n_tokens + prompt exceeds n_ctx");
 }
 
+static void test_chsp_v1_v2_roundtrip_and_fail_closed() {
+    std::string err;
+
+    // 1. Recurrent int8_g32 codec edge cases matching student.py codec_probe
+    {
+        std::vector<float> vals(35, 0.0f);
+        for (size_t i = 0; i < 32; ++i) {
+            vals[i] = (i % 2 == 0) ? 1e-6f : -7.5e-7f;
+        }
+        vals[32] = 0.0f;
+        vals[33] = 1e-12f; // rounds to zero -> scale masked to 0
+        vals[34] = 0.0f;
+        std::vector<uint8_t> enc;
+        CHECK(mongrelkv_encode_recurrent_state(vals.data(), vals.size(), MONGRELKV_REC_INT8_G32, enc, err), err.c_str());
+        CHECK(enc.size() == 34u + 5u, "int8_g32 odd-tail byte length mismatch");
+        CHECK(enc[0] == 0x01u && enc[1] == 0x00u, "small 1e-6 group must clamp to min positive FP16 subnormal 0x0001");
+        CHECK(enc[34] == 0x00u && enc[35] == 0x00u, "tiny 1e-12 group rounding to zero must mask FP16 scale to 0");
+        std::vector<float> dec;
+        CHECK(mongrelkv_decode_recurrent_state(enc.data(), enc.size(), vals.size(), MONGRELKV_REC_INT8_G32, dec, err), err.c_str());
+        CHECK(std::fabs(dec[0] - 1e-6f) / 1e-6f < 0.05f, "small 1e-6 roundtrip relative error too large");
+        CHECK(dec[33] == 0.0f, "tiny 1e-12 must decode cleanly to 0");
+
+        // Reject negative FP16 scale, NaN/Inf scale, -128 code, and zero-scale with non-zero code
+        auto bad_neg = enc;
+        bad_neg[1] |= 0x80u;
+        CHECK(!mongrelkv_decode_recurrent_state(bad_neg.data(), bad_neg.size(), vals.size(), MONGRELKV_REC_INT8_G32, dec, err),
+              "negative FP16 scale must fail closed");
+        auto bad_inf = enc;
+        bad_inf[0] = 0x00u; bad_inf[1] = 0x7Cu;
+        CHECK(!mongrelkv_decode_recurrent_state(bad_inf.data(), bad_inf.size(), vals.size(), MONGRELKV_REC_INT8_G32, dec, err),
+              "Inf FP16 scale must fail closed");
+        auto bad_min = enc;
+        bad_min[2] = static_cast<uint8_t>(static_cast<int8_t>(-128));
+        CHECK(!mongrelkv_decode_recurrent_state(bad_min.data(), bad_min.size(), vals.size(), MONGRELKV_REC_INT8_G32, dec, err),
+              "non-canonical -128 code must fail closed");
+        auto bad_z = enc;
+        bad_z[34] = 0x00u; bad_z[35] = 0x00u; bad_z[36] = 0x01u;
+        CHECK(!mongrelkv_decode_recurrent_state(bad_z.data(), bad_z.size(), vals.size(), MONGRELKV_REC_INT8_G32, dec, err),
+              "zero scale with non-zero code must fail closed");
+    }
+
+    // 2. Full Cascade 3 CHSP v1 (FP32/F16), v2 int8_g32 (Q8_0 + chsp_k8v4_l5k4v8), and v2 bf16 roundtrips
+    const uint32_t n_pos = 4u;
+    const uint32_t hidden = 32u;
+    const uint32_t n_mamba = 2u;
+    const uint32_t n_attn = 2u;
+    const uint32_t n_kv_heads = 2u;
+    const uint32_t head_dim = 64u;
+    const uint32_t d_conv = 4u;
+    const uint32_t ssm_n_heads = 2u;
+    const uint32_t ssm_head_dim = 16u;
+    const uint32_t ssm_inner = ssm_n_heads * ssm_head_dim;
+    const uint32_t ssm_n_groups = 1u;
+    const uint32_t ssm_state = 16u;
+    const size_t   conv_el = (d_conv - 1u) * (ssm_inner + 2u * ssm_n_groups * ssm_state);
+    const size_t   ssm_el  = ssm_n_heads * ssm_head_dim * ssm_state;
+    const size_t   kv_el   = static_cast<size_t>(n_pos) * n_kv_heads * head_dim;
+
+    for (mongrelkv_hybrid_rec_quant rq : { MONGRELKV_REC_FP32, MONGRELKV_REC_INT8_G32, MONGRELKV_REC_BF16 }) {
+        mongrelkv_chsp_encode_input inp;
+        inp.rec_quant                 = rq;
+        inp.envelope.n_pos            = n_pos;
+        inp.envelope.tmax             = 64u;
+        inp.header.hidden             = hidden;
+        inp.header.n_mamba            = n_mamba;
+        inp.header.n_attn             = n_attn;
+        inp.header.n_heads            = 4u;
+        inp.header.n_kv_heads         = n_kv_heads;
+        inp.header.head_dim           = head_dim;
+        inp.header.rope_dim           = 0u; // Cascade 3 pure-NoPE
+        inp.header.ssm_conv_kernel    = d_conv;
+        inp.header.ssm_inner_size     = ssm_inner;
+        inp.header.ssm_n_groups       = ssm_n_groups;
+        inp.header.ssm_state_size     = ssm_state;
+        inp.header.ssm_n_heads        = ssm_n_heads;
+        inp.header.ssm_head_dim       = ssm_head_dim;
+        inp.header.kv_type            = (rq == MONGRELKV_REC_INT8_G32) ? MONGRELKV_HYBRID_KV_Q8_0 : MONGRELKV_HYBRID_KV_F16;
+        inp.header.last_hidden_valid  = 1u;
+        inp.header.position_contract  = "pure_nope";
+        inp.header.layer_pattern      = "M*EM*";
+
+        inp.mamba_conv_f32.assign(n_mamba, std::vector<float>(conv_el));
+        inp.mamba_ssm_f32.assign(n_mamba,  std::vector<float>(ssm_el));
+        inp.attn_k_f32.assign(n_attn,      std::vector<float>(kv_el));
+        inp.attn_v_f32.assign(n_attn,      std::vector<float>(kv_el));
+        inp.last_hidden_f32.resize(hidden);
+        for (uint32_t m = 0; m < n_mamba; ++m) {
+            for (size_t i = 0; i < conv_el; ++i) inp.mamba_conv_f32[m][i] = std::sin(static_cast<float>(m * 31 + i) * 0.07f);
+            for (size_t i = 0; i < ssm_el;  ++i) inp.mamba_ssm_f32[m][i]  = std::cos(static_cast<float>(m * 19 + i) * 0.05f) * 1.5f;
+        }
+        for (uint32_t a = 0; a < n_attn; ++a) {
+            for (size_t i = 0; i < kv_el; ++i) {
+                inp.attn_k_f32[a][i] = std::sin(static_cast<float>(a * 13 + i) * 0.09f) * 1.25f;
+                inp.attn_v_f32[a][i] = std::cos(static_cast<float>(a * 23 + i) * 0.11f) * 0.9f;
+            }
+            if (rq == MONGRELKV_REC_INT8_G32) {
+                // Exercise asymmetric chsp_k8v4_l5k4v8 quantizer (L0=K4/V8, L1=K8/V4)
+                CHECK(mongrelkv_quantize_group32_inplace(inp.attn_k_f32[a].data(), kv_el, head_dim, a == 0 ? 4 : 8, err), err.c_str());
+                CHECK(mongrelkv_quantize_group32_inplace(inp.attn_v_f32[a].data(), kv_el, head_dim, a == 0 ? 8 : 4, err), err.c_str());
+            }
+        }
+        for (size_t i = 0; i < hidden; ++i) inp.last_hidden_f32[i] = static_cast<float>(i) * 0.125f;
+
+        std::vector<uint8_t> blob;
+        CHECK(mongrelkv_chsp_encode(inp, blob, err), err.c_str());
+
+        mongrelkv_page_format fmt = MONGRELKV_FORMAT_MKKV;
+        CHECK(mongrelkv_detect_format(blob.data(), blob.size(), fmt) && fmt == MONGRELKV_FORMAT_CHSP, "CHSP magic detect failed");
+
+        mongrelkv_chsp_parsed parsed;
+        CHECK(mongrelkv_chsp_parse(blob.data(), blob.size(), parsed, err), err.c_str());
+        CHECK(mongrelkv_chsp_validate_numeric(parsed, err), err.c_str());
+        CHECK(parsed.envelope.rec_quant == rq, "CHSP rec_quant mismatch");
+        CHECK(parsed.header.layer_pattern == "M*EM*", "CHSP layer_pattern mismatch");
+
+        std::vector<float> dec_ssm;
+        CHECK(mongrelkv_decode_recurrent_state(
+                parsed.mamba_layers[0].ssm_bytes, parsed.mamba_layers[0].ssm_len,
+                parsed.mamba_layers[0].ssm_elems, parsed.envelope.rec_quant, dec_ssm, err), err.c_str());
+        float max_err = 0.0f;
+        for (size_t i = 0; i < ssm_el; ++i) {
+            max_err = std::max(max_err, std::fabs(dec_ssm[i] - inp.mamba_ssm_f32[0][i]));
+        }
+        const float tol = (rq == MONGRELKV_REC_FP32) ? 0.0f : 0.02f;
+        CHECK(max_err <= tol, "CHSP SSM roundtrip error too large");
+
+        // Store in mongrelkv_page_store and verify hybrid metadata + tenant isolation
+        if (rq == MONGRELKV_REC_INT8_G32) {
+            mongrelkv_page_store store(blob.size() * 2u, 4u);
+            std::shared_ptr<const mongrelkv_stored_page> sp;
+            CHECK(store.put("cascade_tenant", "", std::vector<uint8_t>(blob), sp, err) == 200, err.c_str());
+            CHECK(sp && sp->format == MONGRELKV_FORMAT_CHSP && sp->has_recurrent && !sp->has_local,
+                  "CHSP stored_page metadata wrong");
+            CHECK(sp->handle.rfind("chsp_", 0) == 0, "CHSP auto-handle prefix must be chsp_");
+            CHECK(store.get("other_tenant", sp->handle) == nullptr, "CHSP cross-tenant leak");
+
+            // Fail-closed mutations on CHSP blob
+            auto bad_kv = blob;
+            bad_kv[MONGRELKV_HYBRID_ENVELOPE_BYTES + 52] = 2u; // F32 rejected
+            CHECK(!mongrelkv_chsp_parse(bad_kv.data(), bad_kv.size(), parsed, err), "CHSP kv_type=2 must fail closed");
+
+            auto bad_think = blob;
+            bad_think[6] |= 0x01u; // enable_thinking bit
+            CHECK(!mongrelkv_chsp_parse(bad_think.data(), bad_think.size(), parsed, err), "CHSP enable_thinking must fail closed");
+
+            auto bad_pat = blob;
+            bad_pat[MONGRELKV_HYBRID_ENVELOPE_BYTES + 58 + inp.header.position_contract.size()] = 'Z';
+            CHECK(!mongrelkv_chsp_parse(bad_pat.data(), bad_pat.size(), parsed, err), "CHSP invalid layer_pattern must fail closed");
+
+            auto bad_pc = blob;
+            bad_pc[MONGRELKV_HYBRID_ENVELOPE_BYTES + 58] = '\0';
+            CHECK(!mongrelkv_chsp_parse(bad_pc.data(), bad_pc.size(), parsed, err), "CHSP NUL in position_contract must fail closed");
+
+            auto bad_trunc = blob;
+            bad_trunc.pop_back();
+            CHECK(!mongrelkv_chsp_parse(bad_trunc.data(), bad_trunc.size(), parsed, err), "truncated CHSP must fail closed");
+        }
+    }
+}
+
+static void test_mhsp_v1_v2_roundtrip_and_fail_closed() {
+    std::string err;
+
+    // 1. GDN V-head permutation exact invertibility (nk=4, nv=12, ratio=3 -> qh*3+v <-> v*4+qh)
+    {
+        const uint32_t nk = 4u, nv = 12u, dk = 4u, dv = 3u;
+        const size_t head_el = dk * dv;
+        std::vector<float> hf(nv * head_el), gguf(nv * head_el), back(nv * head_el);
+        for (uint32_t h = 0; h < nv; ++h) {
+            for (size_t j = 0; j < head_el; ++j) {
+                hf[h * head_el + j] = static_cast<float>(h * 100u + j);
+            }
+        }
+        CHECK(mongrelkv_gdn_permute_v_heads(hf.data(), gguf.data(), nk, nv, dk, dv, true, err), err.c_str());
+        // Verify exact mapping: HF head (qh=1, v=2) -> hf_idx=5 lands at gguf_idx=2*4+1=9
+        CHECK(gguf[9u * head_el + 0] == hf[5u * head_el + 0], "GDN V-head hf->gguf permutation index mismatch");
+        CHECK(mongrelkv_gdn_permute_v_heads(gguf.data(), back.data(), nk, nv, dk, dv, false, err), err.c_str());
+        CHECK(back == hf, "GDN V-head permutation roundtrip must be bit-exact");
+    }
+
+    // 1b. GDN conv_state V-channel permutation exact invertibility + Q/K preservation ([P0-1] regression)
+    {
+        const uint32_t dconv = 4u, nk = 2u, nv = 4u, dk = 3u, dv = 2u;
+        const size_t n_taps = dconv - 1u;
+        const size_t qk_dim = 2u * nk * dk;
+        const size_t v_dim  = nv * dv;
+        const size_t c_dim  = qk_dim + v_dim;
+        std::vector<float> hf(n_taps * c_dim), gguf(n_taps * c_dim), back(n_taps * c_dim);
+        for (size_t tap = 0; tap < n_taps; ++tap) {
+            for (size_t c = 0; c < c_dim; ++c) {
+                hf[tap * c_dim + c] = static_cast<float>(tap * 1000u + c + 1u);
+            }
+        }
+        CHECK(mongrelkv_gdn_permute_conv_v_channels(hf.data(), gguf.data(), dconv, nk, nv, dk, dv, true, err), err.c_str());
+        for (size_t tap = 0; tap < n_taps; ++tap) {
+            // Q/K channels [0..qk_dim) must be bit-exact unchanged across every tap
+            for (size_t c = 0; c < qk_dim; ++c) {
+                CHECK(gguf[tap * c_dim + c] == hf[tap * c_dim + c], "GDN conv Q/K channels must not be permuted");
+            }
+            // V-head mapping (nk=2, nv=4, ratio=2): HF head (qh=0, v=1) -> hf_idx=1 lands at gguf_idx=1*2+0=2
+            for (uint32_t j = 0; j < dv; ++j) {
+                CHECK(gguf[tap * c_dim + qk_dim + 2u * dv + j] == hf[tap * c_dim + qk_dim + 1u * dv + j],
+                      "GDN conv V-head hf->gguf permutation index mismatch");
+                CHECK(gguf[tap * c_dim + qk_dim + 1u * dv + j] == hf[tap * c_dim + qk_dim + 2u * dv + j],
+                      "GDN conv V-head hf->gguf reciprocal swap mismatch");
+            }
+        }
+        CHECK(mongrelkv_gdn_permute_conv_v_channels(gguf.data(), back.data(), dconv, nk, nv, dk, dv, false, err), err.c_str());
+        CHECK(back == hf, "GDN conv V-channel permutation roundtrip must be bit-exact");
+    }
+
+    // 1c. Exact IEEE-754 round-ties-to-even + direct FP32 division ([P1-2] regression)
+    {
+        // With amax=127.0f, FP16 scale = 127.0f/127.0f = 1.0f exact -> ties hit exact half-integers
+        std::vector<float> ties(32, 0.0f);
+        ties[0] = 127.0f;
+        ties[1] =  0.5f;  // ->  0 (even)
+        ties[2] =  1.5f;  // ->  2 (even)
+        ties[3] =  2.5f;  // ->  2 (even)
+        ties[4] = -0.5f;  // ->  0 (even)
+        ties[5] = -1.5f;  // -> -2 (even)
+        ties[6] = -2.5f;  // -> -2 (even)
+
+        std::vector<uint8_t> rec_wire;
+        CHECK(mongrelkv_encode_recurrent_state(ties.data(), ties.size(), MONGRELKV_REC_INT8_G32, rec_wire, err), err.c_str());
+        CHECK(rec_wire.size() == 34u, "Int8Group32 single block must be 34 bytes");
+        CHECK(static_cast<int8_t>(rec_wire[2 + 0]) == 127, "Int8Group32 amax tie code mismatch");
+        CHECK(static_cast<int8_t>(rec_wire[2 + 1]) ==   0, "Int8Group32 +0.5 must round to even 0");
+        CHECK(static_cast<int8_t>(rec_wire[2 + 2]) ==   2, "Int8Group32 +1.5 must round to even 2");
+        CHECK(static_cast<int8_t>(rec_wire[2 + 3]) ==   2, "Int8Group32 +2.5 must round to even 2");
+        CHECK(static_cast<int8_t>(rec_wire[2 + 4]) ==   0, "Int8Group32 -0.5 must round to even 0");
+        CHECK(static_cast<int8_t>(rec_wire[2 + 5]) ==  -2, "Int8Group32 -1.5 must round to even -2");
+        CHECK(static_cast<int8_t>(rec_wire[2 + 6]) ==  -2, "Int8Group32 -2.5 must round to even -2");
+
+        // Same half-to-even verification on CHSP Q8_0 KV encoding path
+        mongrelkv_chsp_encode_input cinp;
+        cinp.rec_quant               = MONGRELKV_REC_FP32;
+        cinp.envelope.n_pos          = 1u;
+        cinp.envelope.tmax           = 4u;
+        cinp.header.hidden           = 32u;
+        cinp.header.n_attn           = 1u;
+        cinp.header.n_mamba          = 0u;
+        cinp.header.n_heads          = 1u;
+        cinp.header.n_kv_heads       = 1u;
+        cinp.header.head_dim         = 32u;
+        cinp.header.rope_dim         = 0u;
+        cinp.header.ssm_inner_size   = 32u;
+        cinp.header.ssm_n_heads      = 1u;
+        cinp.header.ssm_head_dim     = 32u;
+        cinp.header.ssm_state_size   = 16u;
+        cinp.header.ssm_n_groups     = 1u;
+        cinp.header.ssm_conv_kernel  = 4u;
+        cinp.header.kv_type          = MONGRELKV_HYBRID_KV_Q8_0;
+        cinp.header.layer_pattern    = "*";
+        cinp.header.position_contract = "exact";
+        cinp.attn_k_f32.push_back(ties);
+        cinp.attn_v_f32.push_back(ties);
+        cinp.last_hidden_f32.assign(32u, 0.0f);
+        std::vector<uint8_t> cblob;
+        CHECK(mongrelkv_chsp_encode(cinp, cblob, err), err.c_str());
+        mongrelkv_chsp_parsed cparsed;
+        CHECK(mongrelkv_chsp_parse(cblob.data(), cblob.size(), cparsed, err), err.c_str());
+        CHECK(cparsed.attn_layers.size() == 1u && cparsed.attn_layers[0].kv_len == 34u, "CHSP Q8_0 block size mismatch");
+        const uint8_t * kb = cparsed.attn_layers[0].k_bytes;
+        CHECK(static_cast<int8_t>(kb[2 + 1]) ==  0 && static_cast<int8_t>(kb[2 + 2]) ==  2 &&
+              static_cast<int8_t>(kb[2 + 3]) ==  2 && static_cast<int8_t>(kb[2 + 4]) ==  0 &&
+              static_cast<int8_t>(kb[2 + 5]) == -2 && static_cast<int8_t>(kb[2 + 6]) == -2,
+              "CHSP Q8_0 KV encode must use round-ties-to-even");
+    }
+
+    // 2. Full Qwen4 MHSP v1 / v2 int8_g32 (mhsp_v2_k4v8_l35q8_rec8) / v2 bf16 roundtrip + fail-closed checks
+    const uint32_t n_pos      = 6u;
+    const uint32_t hidden     = 32u;
+    const uint32_t n_kv_heads = 2u;
+    const uint32_t head_dim   = 64u;
+    const uint32_t idx_hd     = 16u;
+    const uint32_t idx_kpool  = 2u;
+    const uint32_t hc         = 2u;
+    const uint32_t gdn_nk     = 2u;
+    const uint32_t gdn_nv     = 4u;
+    const uint32_t gdn_dk     = 16u;
+    const uint32_t gdn_dv     = 16u;
+    const uint32_t gdn_dconv  = 4u;
+    const uint32_t ple_conv_k = 3u;
+    const uint32_t ple_ngram  = 2u;
+    const uint32_t vocab      = 1024u;
+    const size_t   kv_el      = static_cast<size_t>(n_pos) * n_kv_heads * head_dim;
+    const size_t   conv_el    = (gdn_dconv - 1u) * (2u * gdn_nk * gdn_dk + gdn_nv * gdn_dv);
+    const size_t   state_el   = gdn_nv * gdn_dk * gdn_dv;
+    const size_t   ple_el     = (ple_conv_k - 1u) * ple_ngram * hc * hidden;
+
+    for (mongrelkv_hybrid_rec_quant rq : { MONGRELKV_REC_FP32, MONGRELKV_REC_INT8_G32, MONGRELKV_REC_BF16 }) {
+        mongrelkv_mhsp_encode_input inp;
+        inp.rec_quant               = rq;
+        inp.envelope.n_pos          = n_pos;
+        inp.envelope.tmax           = 64u;
+        inp.header.hidden           = hidden;
+        inp.header.n_layers         = 2u;
+        inp.header.n_qsa            = 1u;
+        inp.header.n_gdn            = 1u;
+        inp.header.n_kv_heads       = n_kv_heads;
+        inp.header.head_dim         = head_dim;
+        inp.header.idx_hd           = idx_hd;
+        inp.header.idx_kpool        = idx_kpool;
+        inp.header.ple_index        = 0u;
+        inp.header.hc               = hc;
+        inp.header.gdn_nk           = gdn_nk;
+        inp.header.gdn_nv           = gdn_nv;
+        inp.header.gdn_dk           = gdn_dk;
+        inp.header.gdn_dv           = gdn_dv;
+        inp.header.gdn_dconv        = gdn_dconv;
+        inp.header.ple_conv_k       = ple_conv_k;
+        inp.header.ple_ngram        = ple_ngram;
+        inp.header.vocab            = vocab;
+        inp.header.kv_type          = (rq == MONGRELKV_REC_INT8_G32) ? MONGRELKV_HYBRID_KV_Q8_0 : MONGRELKV_HYBRID_KV_F16;
+        inp.header.has_mtp          = 0u;
+        inp.header.enable_thinking  = 0u;
+        inp.header.reserved         = 0u;
+
+        inp.layers.resize(2);
+        // Layer 0: GDN
+        inp.layers[0].row = {0u, MONGRELKV_MHSP_LAYER_GDN, MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN, 1u, n_pos, 0u};
+        inp.layers[0].gdn_conv_f32.resize(conv_el);
+        inp.layers[0].gdn_state_f32.resize(state_el);
+        for (size_t i = 0; i < conv_el;  ++i) inp.layers[0].gdn_conv_f32[i]  = std::sin(static_cast<float>(i) * 0.03f);
+        for (size_t i = 0; i < state_el; ++i) inp.layers[0].gdn_state_f32[i] = std::cos(static_cast<float>(i) * 0.05f) * 2.0f;
+
+        // Layer 1: QSA + Indexer
+        const uint32_t n_pool = n_pos / idx_kpool;
+        inp.layers[1].row = {1u, MONGRELKV_MHSP_LAYER_QSA, MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, idx_kpool, n_pool, 0u};
+        inp.layers[1].k_f32.resize(kv_el);
+        inp.layers[1].v_f32.resize(kv_el);
+        for (size_t i = 0; i < kv_el; ++i) {
+            inp.layers[1].k_f32[i] = std::sin(static_cast<float>(i) * 0.07f);
+            inp.layers[1].v_f32[i] = std::cos(static_cast<float>(i) * 0.09f);
+        }
+        if (rq == MONGRELKV_REC_INT8_G32) {
+            CHECK(mongrelkv_quantize_group32_inplace(inp.layers[1].k_f32.data(), kv_el, head_dim, 4, err), err.c_str());
+            CHECK(mongrelkv_quantize_group32_inplace(inp.layers[1].v_f32.data(), kv_el, head_dim, 8, err), err.c_str());
+        }
+        inp.layers[1].idx_ring_f32.assign(MONGRELKV_MHSP_INDEXER_RING_ENTRIES * idx_hd, 0.25f);
+        inp.layers[1].idx_pooled_f32.assign(static_cast<size_t>(n_pool) * idx_hd, -0.5f);
+
+        inp.ple_conv_f32.assign(ple_el, 0.125f);
+        inp.tok_hist = {11, 22, 33, 44, 55, 66};
+        inp.last_h_nextn_f32.assign(static_cast<size_t>(hc) * hidden, 0.5f);
+
+        std::vector<uint8_t> blob;
+        CHECK(mongrelkv_mhsp_encode(inp, blob, err), err.c_str());
+
+        mongrelkv_page_format fmt = MONGRELKV_FORMAT_MKKV;
+        CHECK(mongrelkv_detect_format(blob.data(), blob.size(), fmt) && fmt == MONGRELKV_FORMAT_MHSP, "MHSP magic detect failed");
+
+        mongrelkv_mhsp_parsed parsed;
+        CHECK(mongrelkv_mhsp_parse(blob.data(), blob.size(), parsed, err), err.c_str());
+        CHECK(mongrelkv_mhsp_validate_numeric(parsed, err), err.c_str());
+        CHECK(parsed.envelope.rec_quant == rq, "MHSP rec_quant mismatch");
+
+        if (rq == MONGRELKV_REC_INT8_G32) {
+            mongrelkv_page_store store(blob.size() * 2u, 4u);
+            std::shared_ptr<const mongrelkv_stored_page> sp;
+            CHECK(store.put("qwen4_tenant", "", std::vector<uint8_t>(blob), sp, err) == 200, err.c_str());
+            CHECK(sp && sp->format == MONGRELKV_FORMAT_MHSP && sp->has_recurrent && !sp->has_local,
+                  "MHSP stored_page metadata wrong");
+            CHECK(sp->handle.rfind("mhsp_", 0) == 0, "MHSP auto-handle prefix must be mhsp_");
+
+            // Mutate prefix_token_sha256 -> must fail closed!
+            auto bad_sha = blob;
+            bad_sha[120] ^= 0xFFu;
+            CHECK(!mongrelkv_mhsp_parse(bad_sha.data(), bad_sha.size(), parsed, err), "MHSP prefix_token_sha256 mismatch must fail closed");
+
+            // Mutate enable_thinking in family header -> must fail closed!
+            auto bad_th = blob;
+            bad_th[MONGRELKV_HYBRID_ENVELOPE_BYTES + 74] = 1u;
+            CHECK(!mongrelkv_mhsp_parse(bad_th.data(), bad_th.size(), parsed, err), "MHSP header enable_thinking=1 must fail closed");
+
+            // Mutate version -> 3 -> must fail closed!
+            auto bad_v = blob;
+            bad_v[4] = 3u;
+            CHECK(!mongrelkv_mhsp_parse(bad_v.data(), bad_v.size(), parsed, err), "MHSP version=3 must fail closed");
+
+            // [P1-1] Normative MHSP-v2.md §3 & §4.1 header / presence / pool_stride fail-closed checks
+            // Header n_qsa + n_gdn != n_layers (n_qsa offset = 152 + 8)
+            {
+                auto bad = blob;
+                bad[MONGRELKV_HYBRID_ENVELOPE_BYTES + 8] = 2u; // n_qsa=2, n_gdn=1, n_layers=2
+                CHECK(!mongrelkv_mhsp_parse(bad.data(), bad.size(), parsed, err), "MHSP n_qsa + n_gdn != n_layers must fail closed");
+            }
+            // Header ple_index >= n_layers (ple_index offset = 152 + 32)
+            {
+                auto bad = blob;
+                bad[MONGRELKV_HYBRID_ENVELOPE_BYTES + 32] = 2u; // ple_index=2 == n_layers
+                CHECK(!mongrelkv_mhsp_parse(bad.data(), bad.size(), parsed, err), "MHSP ple_index >= n_layers must fail closed");
+            }
+            // Header ple_ngram > 64 (ple_ngram offset = 152 + 64)
+            {
+                auto bad = blob;
+                bad[MONGRELKV_HYBRID_ENVELOPE_BYTES + 64] = 65u;
+                CHECK(!mongrelkv_mhsp_parse(bad.data(), bad.size(), parsed, err), "MHSP ple_ngram > 64 must fail closed");
+            }
+            // GDN row with disallowed INDEXER presence bit (row 0 presence = header_bytes + 3)
+            constexpr size_t mhsp_hdr = MONGRELKV_HYBRID_ENVELOPE_BYTES + MONGRELKV_MHSP_FIXED_HEADER_BYTES;
+            {
+                auto bad = blob;
+                bad[mhsp_hdr + 3] |= MONGRELKV_MHSP_PRESENCE_INDEXER;
+                CHECK(!mongrelkv_mhsp_parse(bad.data(), bad.size(), parsed, err), "MHSP GDN layer with INDEXER bit must fail closed");
+            }
+            // QSA row with disallowed GDN presence bit (row 1 presence = header_bytes + 16 + 3)
+            {
+                auto bad = blob;
+                bad[mhsp_hdr + MONGRELKV_MHSP_LAYER_ROW_BYTES + 3] |= MONGRELKV_MHSP_PRESENCE_GDN;
+                CHECK(!mongrelkv_mhsp_parse(bad.data(), bad.size(), parsed, err), "MHSP QSA layer with GDN bit must fail closed");
+            }
+            // QSA row with INDEXER bit and pool_stride != header.idx_kpool (row 1 pool_stride = header_bytes + 16 + 4, n_pool = +8)
+            {
+                auto bad = blob;
+                const size_t r1 = mhsp_hdr + MONGRELKV_MHSP_LAYER_ROW_BYTES;
+                bad[r1 + 4] = 3u; // pool_stride=3 != idx_kpool=2
+                bad[r1 + 8] = 2u; // n_pool = 6/3 = 2 so n_pool check alone wouldn't catch it
+                CHECK(!mongrelkv_mhsp_parse(bad.data(), bad.size(), parsed, err), "MHSP indexer pool_stride != idx_kpool must fail closed");
+            }
+            // QSA row with INDEXER bit and idx_kpool = pool_stride = 65 (> 64)
+            {
+                auto bad = blob;
+                bad[MONGRELKV_HYBRID_ENVELOPE_BYTES + 28] = 65u; // idx_kpool = 65
+                const size_t r1 = mhsp_hdr + MONGRELKV_MHSP_LAYER_ROW_BYTES;
+                bad[r1 + 4] = 65u; // pool_stride = 65
+                bad[r1 + 8] = 0u;  // n_pool = 6/65 = 0
+                CHECK(!mongrelkv_mhsp_parse(bad.data(), bad.size(), parsed, err), "MHSP indexer pool_stride > 64 must fail closed");
+            }
+        }
+    }
+}
+
+static void test_conformance_fixtures_if_present() {
+    const char * env_dir = std::getenv("MONGRELKV_CONFORMANCE_DIR");
+    if (!env_dir || env_dir[0] == '\0') {
+        return;
+    }
+    const std::string base(env_dir);
+    std::string err;
+
+    const char * pos_chsp[] = {
+        "positive/chsp_v1.chsp",
+        "positive/chsp_v2_bf16.chsp",
+        "positive/chsp_v2_int8_g32.chsp",
+    };
+    for (const char * rel : pos_chsp) {
+        const auto bytes = read_file_bytes(base + "/" + rel);
+        CHECK(!bytes.empty(), (std::string("failed to read conformance fixture: ") + rel).c_str());
+        mongrelkv_chsp_parsed p;
+        CHECK(mongrelkv_chsp_parse(bytes.data(), bytes.size(), p, err), (std::string(rel) + ": " + err).c_str());
+        CHECK(mongrelkv_chsp_validate_numeric(p, err), (std::string(rel) + ": " + err).c_str());
+    }
+
+    const char * pos_mhsp[] = {
+        "positive/mhsp_v1.mhsp",
+        "positive/mhsp_v2_bf16.mhsp",
+        "positive/mhsp_v2_int8_g32.mhsp",
+    };
+    for (const char * rel : pos_mhsp) {
+        const auto bytes = read_file_bytes(base + "/" + rel);
+        CHECK(!bytes.empty(), (std::string("failed to read conformance fixture: ") + rel).c_str());
+        mongrelkv_mhsp_parsed p;
+        CHECK(mongrelkv_mhsp_parse(bytes.data(), bytes.size(), p, err), (std::string(rel) + ": " + err).c_str());
+        CHECK(mongrelkv_mhsp_validate_numeric(p, err), (std::string(rel) + ": " + err).c_str());
+    }
+
+    const char * neg_chsp[] = {
+        "negative/chsp_f32_kv_rejected.chsp",
+        "negative/chsp_invalid_layer_pattern.chsp",
+        "negative/chsp_nan_last_hidden.chsp",
+        "negative/chsp_nan_q8_scale.chsp",
+        "negative/chsp_n_pos_gt_tmax.chsp",
+        "negative/chsp_nul_position_contract.chsp",
+        "negative/chsp_ssm_inner_mismatch.chsp",
+        "negative/chsp_truncated.chsp",
+    };
+    for (const char * rel : neg_chsp) {
+        const auto bytes = read_file_bytes(base + "/" + rel);
+        CHECK(!bytes.empty(), (std::string("failed to read negative fixture: ") + rel).c_str());
+        mongrelkv_chsp_parsed p;
+        const bool ok = mongrelkv_chsp_parse(bytes.data(), bytes.size(), p, err) &&
+                        mongrelkv_chsp_validate_numeric(p, err);
+        CHECK(!ok, (std::string("negative CHSP fixture must fail closed: ") + rel).c_str());
+    }
+
+    const char * neg_mhsp[] = {
+        "negative/mhsp_bad_version.mhsp",
+        "negative/mhsp_enable_thinking_set.mhsp",
+        "negative/mhsp_nan_f16_kv.mhsp",
+        "negative/mhsp_nan_recurrent.mhsp",
+        "negative/mhsp_prefix_sha_mismatch.mhsp",
+        "negative/mhsp_truncated.mhsp",
+        "negative/mhsp_v2_neg_scale.mhsp",
+        "negative/mhsp_v2_q_min_i8.mhsp",
+        "negative/mhsp_v2_zero_scale_nonzero_q.mhsp",
+    };
+    for (const char * rel : neg_mhsp) {
+        const auto bytes = read_file_bytes(base + "/" + rel);
+        CHECK(!bytes.empty(), (std::string("failed to read negative fixture: ") + rel).c_str());
+        mongrelkv_mhsp_parsed p;
+        const bool ok = mongrelkv_mhsp_parse(bytes.data(), bytes.size(), p, err) &&
+                        mongrelkv_mhsp_validate_numeric(p, err);
+        CHECK(!ok, (std::string("negative MHSP fixture must fail closed: ") + rel).c_str());
+    }
+    std::printf("CONFORMANCE_HYBRID_FIXTURES_PASSED (6 positive + 17 negative)\n");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -898,12 +1371,12 @@ int main(int argc, char ** argv) {
         }
         if (cmd == "--capture" || cmd == "--capture-tokens") {
             if (argc < 5) {
-                std::fprintf(stderr, "usage: %s %s <model.gguf> <input> <out.mongrelkv> [--ngl N] [--quant bf16|int8|l23q8_restq4]\n", argv[0], cmd.c_str());
+                std::fprintf(stderr, "usage: %s %s <model.gguf> <input> <out.page> [--ngl N] [--quant PRESET]\n", argv[0], cmd.c_str());
                 return 2;
             }
             const bool is_toks = (cmd == "--capture-tokens");
             int32_t ngl = 99;
-            std::string quant = "l23q8_restq4";
+            std::string quant; // empty -> auto-select canonical preset per model family
             for (int i = 5; i < argc; i += 2) {
                 if (i + 1 >= argc) {
                     std::fprintf(stderr, "missing value for option: %s\n", argv[i]);
@@ -932,11 +1405,14 @@ int main(int argc, char ** argv) {
     test_encoder_edge_cases_p1_5_p2_8_p2_9();
     test_tenant_isolated_page_store();
     test_model_compat_and_slot_sched_offset();
+    test_chsp_v1_v2_roundtrip_and_fail_closed();
+    test_mhsp_v1_v2_roundtrip_and_fail_closed();
+    test_conformance_fixtures_if_present();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (7/7 test suites)\n");
+    std::printf("test-mongrelkv PASSED (10/10 test suites)\n");
     return 0;
 }

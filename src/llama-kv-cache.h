@@ -307,6 +307,9 @@ public:
 
 private:
     friend class llama_kv_cache_iswa;
+    friend class llama_memory_hybrid;
+    friend class llama_memory_hybrid_iswa;
+    friend class llama_memory_hybrid_idx;
 
     bool owns_layer(uint32_t il) const {
         const auto it = map_layer_ids.find((int32_t) il);
@@ -316,12 +319,34 @@ private:
         return seq_id >= 0 && (uint32_t) seq_id < n_seq_max && (size_t) seq_id < seq_to_stream.size();
     }
     bool has_pending_ops() const { return !sc_info.empty() || get_has_shift(); }
+    bool supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_tok_hist) const;
     int32_t validate_sparse_inject(
             llama_seq_id seq_id,
             llama_pos pos_offset,
             uint32_t n_tokens,
             const llama_kv_layer_view * req_layers,
             uint32_t n_layers) const;
+    int32_t validate_sparse_inject_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * req_layers,
+            uint32_t n_layers,
+            const llama_token * tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+    int32_t seq_inject_sparse_kv_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * req_layers,
+            uint32_t n_layers,
+            const llama_token * tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist,
+            slot_info * out_sinfo = nullptr);
     int32_t validate_sparse_extract(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -329,6 +354,67 @@ private:
             const llama_kv_layer_mut_view * req_layers,
             uint32_t n_layers,
             std::vector<uint32_t> * out_pos_cells = nullptr) const;
+    int32_t validate_sparse_extract_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * req_layers,
+            uint32_t n_layers,
+            llama_token * out_tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist,
+            std::vector<uint32_t> * out_pos_cells = nullptr) const;
+    int32_t seq_extract_sparse_kv_ex(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_kv_layer_mut_view * req_layers,
+            uint32_t n_layers,
+            llama_token * out_tok_hist,
+            uint32_t n_tok_hist,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+    bool supports_sparse_idx(uint32_t idx_dim, uint32_t kpool) const;
+    int32_t validate_sparse_idx_inject(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_idx_layer_view * req_layers,
+            uint32_t n_layers,
+            uint32_t exp_idx_dim,
+            uint32_t exp_kpool,
+            bool * out_all_pooled = nullptr) const;
+    int32_t seq_inject_sparse_idx_with_sinfo(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            const llama_idx_layer_view * req_layers,
+            uint32_t n_layers,
+            uint32_t exp_idx_dim,
+            uint32_t exp_kpool,
+            uint32_t n_pos_per_embd_parent,
+            const llama_token * tok_hist,
+            const slot_info & sinfo_in);
+    int32_t validate_sparse_idx_extract(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_idx_layer_mut_view * req_layers,
+            uint32_t n_layers,
+            uint32_t exp_idx_dim,
+            uint32_t exp_kpool,
+            llama_pos seq_stale_pos,
+            std::vector<uint32_t> * out_pos_cells = nullptr) const;
+    int32_t seq_extract_sparse_idx(
+            llama_seq_id seq_id,
+            llama_pos pos_start,
+            uint32_t n_tokens,
+            const llama_idx_layer_mut_view * req_layers,
+            uint32_t n_layers,
+            uint32_t exp_idx_dim,
+            uint32_t exp_kpool,
+            llama_pos seq_stale_pos) const;
     uint32_t get_n_layers() const { return (uint32_t) layers.size(); }
 
     const llama_model & model;
