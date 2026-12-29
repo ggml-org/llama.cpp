@@ -392,11 +392,15 @@ class ModelBase:
                 orig_shape = weight.shape
 
                 shift = torch.tensor([0, 2, 4, 6], dtype=torch.uint8).reshape((4, *(1 for _ in range(len(orig_shape)))))
+                if self.lazy:
+                    shift = LazyTorchTensor.from_eager(shift)
                 data = weight.unsqueeze(0).expand((4, *orig_shape)) >> shift
                 data = data & 3
                 data = (data.float() - 1).reshape((orig_shape[0] * 4, *orig_shape[1:]))
 
-                # The scale is inverted
+                # AutoBitLinear multiplies by the scale, BitLinear divides by it
+                if quant_config.get("linear_class") == "autobitlinear":
+                    return data * scale.float()
                 return data / scale.float()
 
             def dequant_simple(weight: Tensor, scale: Tensor, block_size: Sequence[int] | None = None) -> Tensor:
