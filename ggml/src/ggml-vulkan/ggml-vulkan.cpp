@@ -4026,7 +4026,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                                                                            const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
                 // few rows per expert: the tall s tile has fewer empty columns than the m tile
                 const auto & s = configs[0].unaligned->wg_denoms;
-                if (rows_per_expert != 0 && rows_per_expert <= 2 * s[1] && m >= s[0]) return 0;
+                if (type_b != GGML_TYPE_Q8_1 && rows_per_expert != 0 && rows_per_expert <= 2 * s[1] && m >= s[0]) return 0;
                 return selector(type_b, m, n, rows_per_expert, shader_core_count, configs);
             };
         }
