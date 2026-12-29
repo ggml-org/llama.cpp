@@ -147,11 +147,12 @@ static __device__ __forceinline__ void ggml_cuda_load_mxfp4_block(
     const uint8_t  * b   = (const uint8_t *) bq4;
     const uint32_t   rem = (uintptr_t) b & 3;
     const uint32_t * pw  = (const uint32_t *) (b - rem);
-    const uint32_t   w0  = pw[0];
-    const uint32_t   w1  = pw[1];
-    const uint32_t   w2  = pw[2];
-    const uint32_t   w3  = pw[3];
-    const uint32_t   w4  = pw[4];
+    // pw[0] contains b[0] and pw[4] contains b[16]; ggml CUDA buffers are 128-byte aligned and 4-byte padded, so all 5 reads stay in bounds.
+    const uint32_t   w0  = __ldg(pw + 0);
+    const uint32_t   w1  = __ldg(pw + 1);
+    const uint32_t   w2  = __ldg(pw + 2);
+    const uint32_t   w3  = __ldg(pw + 3);
+    const uint32_t   w4  = __ldg(pw + 4);
     e = (w0 >> (8 * rem)) & 0xFF;
     const uint32_t shift = 8 * (rem + 1);
 #if defined(GGML_USE_MUSA)
