@@ -195,6 +195,10 @@ def test_slot_erase():
     assert match_regex("(Whiskers|Flana)+", res.body["content"])
     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
 
+    # out-of-range id is rejected, not wrapped
+    res = server.make_request("POST", f"/slots/{server.n_slots}?action=erase")
+    assert res.status_code == 400
+
     # erase slot 1
     res = server.make_request("POST", "/slots/1?action=erase")
     assert res.status_code == 200
@@ -217,8 +221,8 @@ def test_slot_erase():
 # Erase remains gated on the slot's content.
 #
 
-IMG_URL_CAT = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/91_cat.png"
-IMG_URL_TRUCK = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/11_truck.png"
+IMG_URL_CAT = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/91_cat.png"
+IMG_URL_TRUCK = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/11_truck.png"
 
 
 def _get_img_base64(url: str) -> str:
@@ -785,7 +789,7 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
 @pytest.mark.parametrize("ctkd_restore", ["f16", "q8_0"])
 def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore):
     server = swa_server
-    server.model_draft_hf_repo = "ggml-org/tinygemma3-GGUF:Q8_0"  # same file as the target, already in the HF cache
+    server.model_draft_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"  # same file as the target, already in the HF cache
     server.spec_type = "draft-simple"
     server.ctkd = "f16"
     server.start()
@@ -924,3 +928,38 @@ def test_prompt_cache_swa_window(swa_window_server):
 
     assert cached["cache_n"]  == direct["cache_n"]
     assert cached["prompt_n"] == direct["prompt_n"]
+
+
+# with --swa-full the saved state holds every cell, so a restored slot can branch deeper than the window
+def test_slot_restore_swa_full_branch_beyond_window(swa_window_server):
+    server = swa_window_server
+    server.swa_full = True
+    server.cache_ram = 0
+    server.start()
+
+    common = tokenize(server, SWA_PROMPT)
+    prompt_a = common + tokenize(server, " The first ending of this story is a happy one." * 10)
+    prompt_b = common + tokenize(server, " But the second ending was different and sad." * 10)
+    assert len(prompt_a) - len(common) > 64  # the branch point is outside the SWA window of the saved state
+
+    # the live divergence is the reference: prompt_b reuses the common prefix of prompt_a
+    swa_next(server, 1, prompt_a)
+    live = swa_next(server, 1, prompt_b)
+    assert 0 < live["cache_n"] < len(prompt_b)
+
+    res = server.make_request("POST", "/slots/1?action=erase")
+    assert res.status_code == 200
+
+    swa_next(server, 1, prompt_a)
+    res = server.make_request("POST", "/slots/1?action=save", data={"filename": "swa_full_slot1.bin"})
+    assert res.status_code == 200
+    assert res.body["n_saved"] > 0
+
+    # fill the slot with an unrelated prompt, then bring the saved state back
+    swa_next(server, 1, tokenize(server, "Once upon a time " * 60))
+    res = server.make_request("POST", "/slots/1?action=restore", data={"filename": "swa_full_slot1.bin"})
+    assert res.status_code == 200
+
+    restored = swa_next(server, 1, prompt_b)
+    assert restored["cache_n"]  == live["cache_n"]
+    assert restored["prompt_n"] == live["prompt_n"]

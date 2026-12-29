@@ -58,14 +58,12 @@ struct htp_im2col_kernel_params {
     uint32_t wb;
     uint32_t nbpr;
 
-    uint32_t N;
     uint32_t IC;
     uint32_t ID, IH, IW;
     uint32_t KD, KH, KW;
     uint32_t OD, OH, OW;
     uint32_t patch_stride;
     uint32_t total_rows;
-    uint32_t rows_per_chunk;
 
     struct fastdiv_values div_OH;
     struct fastdiv_values div_OD;

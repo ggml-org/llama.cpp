@@ -1,15 +1,18 @@
 #pragma once
 
-#define HIP_DISABLE_WARP_SYNC_BUILTINS 1
+#define HIP_ENABLE_WARP_SYNC_BUILTINS 1
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
+#include <hip/hip_fp8.h>
+#include <cstdint>
 
 #ifdef GGML_USE_NCCL
 #include <rccl/rccl.h>
 #endif // GGML_USE_NCCL
 
+typedef uint64_t ggml_cuda_thread_mask_t;
 
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 #define CUBLAS_GEMM_DEFAULT_TENSOR_OP HIPBLAS_GEMM_DEFAULT
@@ -28,12 +31,7 @@
 #define CU_MEM_ALLOCATION_TYPE_PINNED hipMemAllocationTypePinned
 #define CU_MEM_LOCATION_TYPE_DEVICE hipMemLocationTypeDevice
 #define CU_MEM_ACCESS_FLAGS_PROT_READWRITE hipMemAccessFlagsProtReadWrite
-#define CU_CHECK(fn) {hipError_t err = fn; if(err != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err)); }}
-#define __shfl_sync(mask, var, laneMask, width) __shfl(var, laneMask, width)
-#define __shfl_up_sync(mask, var, laneMask, width) __shfl_up(var, laneMask, width)
-#define __shfl_xor_sync(mask, var, laneMask, width) __shfl_xor(var, laneMask, width)
-#define __all_sync(mask, var) __all(var)
-#define __any_sync(mask, var) __any(var)
+#define CU_CHECK(fn) do { hipError_t err_ = (fn); if (err_ != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err_)); } } while (0)
 #define cublasStrsmBatched hipblasStrsmBatched
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
@@ -43,6 +41,9 @@
 #define cublasHandle_t hipblasHandle_t
 #define cublasSetMathMode(handle, mode) CUBLAS_STATUS_SUCCESS
 #define cublasSetStream hipblasSetStream
+#if HIP_VERSION >= 70000000
+#define cublasSetWorkspace hipblasSetWorkspace
+#endif // HIP_VERSION >= 70000000
 #define cublasSgemm hipblasSgemm
 #define cublasSgemmBatched hipblasSgemmBatched
 #define cublasSgemmStridedBatched hipblasSgemmStridedBatched
@@ -57,7 +58,9 @@
 #define cudaDeviceProp hipDeviceProp_t
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaError_t hipError_t
+#define CUresult hipError_t
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
+#define CUDA_ERROR_OUT_OF_MEMORY hipErrorOutOfMemory
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
 #define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
 #define cudaEventCreateWithFlags hipEventCreateWithFlags
@@ -237,9 +240,9 @@
 #define RDNA2
 #endif
 
-#if defined(__gfx1010__) || defined(__gfx1012__)
+#if defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
 #define RDNA1
-#endif // defined(__gfx1010__) || defined(__gfx1012__)
+#endif // defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
 
 #if defined(RDNA4) || defined(RDNA4_M) || defined(RDNA3) || defined(RDNA2) || defined(RDNA1)
 #define RDNA // For the entire family
@@ -251,16 +254,8 @@
 
 typedef __hip_bfloat16 nv_bfloat16;
 typedef __hip_bfloat162 nv_bfloat162;
-
-#if HIP_VERSION >= 60300000
-#include <hip/hip_fp8.h>
 typedef __hip_fp8_e4m3 __nv_fp8_e4m3;
 #define FP8_AVAILABLE
-#endif // HIP_VERSION >= 60300000
-
-#if HIP_VERSION < 70000000
-#define __ballot_sync(mask, var) __ballot(var)
-#endif //HIP_VERSION < 70000000
 
 typedef int8_t int8x4_t __attribute__((ext_vector_type(4)));
 typedef uint8_t uint8x4_t __attribute__((ext_vector_type(4)));
@@ -337,4 +332,41 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 #else
     return __builtin_amdgcn_perm(hi, lo, sel);
 #endif // __has_builtin(__builtin_amdgcn_is_invocable)
+}
+
+// DPP control codes.
+#define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
+#define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]
+#define GGML_HIP_DPP_QUAD_PERM_ID    0x0e4 // quad_perm:[0,1,2,3]
+#define GGML_HIP_DPP_ROW_HALF_MIRROR 0x141 // row_half_mirror
+#define GGML_HIP_DPP_ROW_ROR_8       0x128 // row_ror:8
+#define GGML_HIP_DPP_ROW_BCAST_15    0x142 // row_bcast:15, GCN/CDNA only
+#define GGML_HIP_DPP_ROW_BCAST_31    0x143 // row_bcast:31, GCN/CDNA only
+#define GGML_HIP_DPP_ROW_SHR_1       0x111 // row_shr:1
+#define GGML_HIP_DPP_ROW_SHR_2       0x112 // row_shr:2
+#define GGML_HIP_DPP_ROW_SHR_4       0x114 // row_shr:4
+#define GGML_HIP_DPP_ROW_SHR_8       0x118 // row_shr:8
+#define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
+
+// DS swizzle mask codes.
+#define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
+
+// Lanes excluded from the DPP operation (row_mask, out-of-bounds) receive a fallback value: x, or 0 when mask_fallback_is_x is false.
+template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, typename T>
+static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
+    static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    const int fallback = mask_fallback_is_x ? value.i : 0;
+    value.i = __builtin_amdgcn_update_dpp(fallback, value.i, dpp_ctrl, row_mask, 0xf, true);
+    return value.t;
+}
+
+template <int swizzle_mask, typename T>
+static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
+    static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
+    return value.t;
 }

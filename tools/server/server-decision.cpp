@@ -1,8 +1,10 @@
 #include "server-decision.h"
 
-#include "../../src/llama-ext.h" // staging API: llama_decision_order
+#include "chat-auto-parser.h"
+#include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <stdexcept>
@@ -12,6 +14,9 @@ static const char * decision_question_type_name(server_decision_question_type ty
         case SERVER_DECISION_QUESTION_CHOICE: return "choice";
         case SERVER_DECISION_QUESTION_SCORE:  return "score";
         case SERVER_DECISION_QUESTION_NOUL:   return "noul";
+        case SERVER_DECISION_QUESTION_NUMBER: return "number";
+        case SERVER_DECISION_QUESTION_BOX:    return "box";
+        case SERVER_DECISION_QUESTION_BOXES:  return "boxes";
     }
     return "";
 }
@@ -25,6 +30,93 @@ static const size_t DECISION_H2O_MAX_STATE_TOKENS = 32000;
 
 // the recursive functions of this file walk request JSON, a deeper value would overflow the stack
 static const int RECURSIVE_LIMIT = 128;
+
+// lfm3-d1 prompt
+static const std::string D1_HEAD      = "<|startoftext|><|im_start|>user\n";
+static const std::string D1_HEADER    = "QUESTION:\n";
+static const std::string D1_ASSISTANT = "<|im_end|>\n<|im_start|>assistant\n";
+
+// lfm3-d1: a number question has at most this many values (d1 prompt.py Estimate)
+static const size_t D1_MAX_VALUES = 128;
+// lfm3-d1: a boxes question reads this many instances at most (d1 box.py INSTANCES, prompt 1)
+static const size_t D1_BOX_INSTANCES = 16;
+// lfm3-d1: the calibration tables of the typed answers (d1 calibration.json)
+static const char * const D1_CALIBRATION_TABLES[] = { "found:text", "found:number", "found:date", "found:box", "box", "estimate", "multiple", "found:boxes", "boxes" };
+
+// python bool() of a JSON value
+static bool decision_is_truthy(const json & val) {
+    return !(val.is_null() || (val.is_boolean() && !val.get<bool>()) || (val.is_number() && val.get<double>() == 0.0) ||
+        (val.is_string() && val.get<std::string>().empty()) || ((val.is_array() || val.is_object()) && val.empty()));
+}
+
+// lfm3-d1: the questions read at their own slots, with their own answer
+static bool decision_is_typed(const server_decision_question & question) {
+    return question.multiple || question.type == SERVER_DECISION_QUESTION_NUMBER || question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES;
+}
+
+// lfm3-d1: the values of a number question, d1 grid.py
+static std::vector<double> decision_grid(const server_decision_question & question) {
+    const double step = (question.high - question.low) / (question.n_values - 1);
+    std::vector<double> values;
+    for (size_t i = 0; i + 1 < question.n_values; i++) {
+        values.push_back(question.low + i * step);
+    }
+    values.push_back(question.high);
+    return values;
+}
+
+// lfm3-d1: the codes a number is read with if its values are not number tokens (d1 prompt.py grid_question)
+static server_decision_question decision_grid_question(const server_decision_question & question) {
+    server_decision_question out;
+    // a score up to 10 values, else a choice
+    out.type = question.n_values <= 10 ? SERVER_DECISION_QUESTION_SCORE : SERVER_DECISION_QUESTION_CHOICE;
+    for (size_t i = 0; i < question.n_values; i++) {
+        out.options.push_back({std::to_string(i), json()});
+    }
+    return out;
+}
+
+static server_decision_question decision_yes_no() {
+    server_decision_question out;
+    out.type    = SERVER_DECISION_QUESTION_NOUL;
+    out.options = {{"true", json()}, {"false", json()}};
+    return out;
+}
+
+// python math.isclose(a, b, abs_tol=abs_tol)
+static bool decision_is_close(double a, double b, double abs_tol) {
+    return std::fabs(a - b) <= std::max(1e-9 * std::max(std::fabs(a), std::fabs(b)), abs_tol);
+}
+
+// lfm3-d1: a box is read in the one picture of the prompt (d1 runner.py)
+static void decision_check_box_media(const std::vector<server_decision_question> & questions, const server_tokens & tokens) {
+    const bool has_box = std::any_of(questions.begin(), questions.end(), [](const server_decision_question & q) {
+        return q.type == SERVER_DECISION_QUESTION_BOX || q.type == SERVER_DECISION_QUESTION_BOXES;
+    });
+    if (!has_box) {
+        return;
+    }
+    size_t n_images = 0;
+    for (size_t i = 0; i < tokens.size(); i++) {
+        if (tokens[i] == LLAMA_TOKEN_NULL) {
+            const auto & chunk = tokens.find_chunk(i);
+            n_images += mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE;
+            i += mtmd_input_chunk_get_n_tokens(chunk.get()) - 1;
+        }
+    }
+    if (n_images != 1) {
+        throw std::invalid_argument(string_format("a box or boxes question reads exactly one picture, this request has %zu", n_images));
+    }
+}
+
+// lfm3-d1: the number of prompt positions a question is read at
+static size_t decision_n_positions(const server_decision_question & question) {
+    switch (question.type) {
+        case SERVER_DECISION_QUESTION_BOX:   return 5;
+        case SERVER_DECISION_QUESTION_BOXES: return 5 * question.n_blocks;
+        default:                             return question.multiple ? question.options.size() : 1;
+    }
+}
 
 static std::string decision_meta_str(const llama_model * model, const std::string & key) {
     char buf[256];
@@ -94,6 +186,17 @@ void server_decision_context::init(const llama_model * model) {
         bias[level] = std::strtof(val, nullptr);
     }
 
+    // lfm3-d1: "<name>" -> [raw, calibrated, raw, calibrated, ...]
+    for (const char * name : D1_CALIBRATION_TABLES) {
+        const std::vector<float> values = llama_model_decision_calibration(model, name);
+        if (values.size() % 2 != 0) {
+            throw std::runtime_error(string_format("invalid decision calibration: %s", name));
+        }
+        for (size_t j = 0; j < values.size(); j += 2) {
+            calibration[name].emplace_back(values[j], values[j + 1]);
+        }
+    }
+
     if (model_type == COMMON_DECISION_TYPE_OPENJEV) {
         // one letter per option, each must be a single token
         const std::string letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -153,7 +256,7 @@ void server_decision_context::init(const llama_model * model) {
             throw std::runtime_error("decision model has no valid max_head_tokens");
         }
         n_options_max = 255;
-    } else if (model_type == COMMON_DECISION_TYPE_CLEF) {
+    } else if (model_type == COMMON_DECISION_TYPE_CLEF || model_type == COMMON_DECISION_TYPE_CLEF_OMNI) {
         n_options_max   = 255;
         noul_true_first = true;
         choice_sorted   = true;
@@ -175,7 +278,7 @@ void server_decision_context::init(const llama_model * model) {
             throw std::runtime_error("decision model has no mask token");
         }
         n_options_max = 255;
-    } else if (model_type == COMMON_DECISION_TYPE_H2O_LIGHTNING) {
+    } else if (model_type == COMMON_DECISION_TYPE_H2O_LIGHTNING || model_type == COMMON_DECISION_TYPE_NEMOTRON_DECISION) {
         // the answer is read at the token of a label, its text is given to the template
         for (uint32_t i = 0; llama_model_decision_label(model, i) != nullptr; i++) {
             const std::string text = llama_model_decision_label(model, i);
@@ -189,10 +292,24 @@ void server_decision_context::init(const llama_model * model) {
         if (labels.empty()) {
             throw std::runtime_error("decision model has no labels");
         }
-        // the texts of the control and user-defined tokens are quoted in the input, so that they stay text
-        init_quoted_spellings(LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED, 1);
-        n_options_max   = labels.size();
-        noul_true_first = true;
+        n_options_max = labels.size();
+        if (model_type == COMMON_DECISION_TYPE_H2O_LIGHTNING) {
+            init_quoted_spellings(LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED, 1);
+            noul_true_first = true;
+        } else {
+            max_input_tokens = llama_model_n_ctx_train(model);
+            token_marker = llama_vocab_mask(vocab);
+            if (token_marker == LLAMA_TOKEN_NULL || labels.size() < 2) {
+                throw std::runtime_error("decision model requires a mask token and at least two labels");
+            }
+            const std::string state_end = decision_meta_str(model, prefix + "state_end_token_id");
+            if (!state_end.empty()) {
+                token_sep = std::stoi(state_end);
+                if (token_sep < 0 || token_sep >= llama_vocab_n_tokens(vocab) || token_sep == token_marker) {
+                    throw std::runtime_error("invalid decision state-end token");
+                }
+            }
+        }
     } else if (model_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
         // the classes come from the GGUF classifier labels, the request API is binary: [inconsistent, consistent]
         const uint32_t n_classes = llama_model_n_cls_out(model);
@@ -206,6 +323,35 @@ void server_decision_context::init(const llama_model * model) {
         throw std::runtime_error("unsupported decision model type: " + type_name);
     }
     type = model_type;
+
+    if (is_lfm3_d1()) {
+        // the template has no typed questions: they are written after the instructions of a noul question
+        server_decision_question noul;
+        noul.type         = SERVER_DECISION_QUESTION_NOUL;
+        noul.instructions = "";
+        noul.options      = {{"true", json()}, {"false", json()}};
+        const std::string lone = render(json(), {}, noul, 0, 0);
+        const size_t pos_lead = lone.rfind(D1_ASSISTANT);
+        if (!string_starts_with(lone, D1_HEAD) || pos_lead == std::string::npos) {
+            throw std::runtime_error("unexpected layout of the decision prompt");
+        }
+        d1_noul_tail = lone.substr(D1_HEAD.size());
+        d1_lead      = lone.substr(pos_lead + D1_ASSISTANT.size());
+
+        // a box edge is read in thousandths of the picture as number tokens, else on 128 codes (d1 box.py edge_grid)
+        d1_edge_grid.low      = 0.0;
+        d1_edge_grid.high     = 0.999;
+        d1_edge_grid.n_values = 1000;
+        if (!d1_number_groups(d1_edge_grid, d1_edge_groups, 1000.0)) {
+            d1_edge_grid.high     = 1.0;
+            d1_edge_grid.n_values = 128;
+            try {
+                d1_labels(decision_grid_question(d1_edge_grid), d1_edge_codes, d1_edge_groups);
+            } catch (const std::exception &) {
+                d1_edge_groups.clear();
+            }
+        }
+    }
 
     SRV_INF("decision model type: %s\n", type_name.c_str());
 }
@@ -242,10 +388,11 @@ static bool decision_is_payload(const json & val) {
     return val.is_string() || val.is_object() || val.is_array();
 }
 
-std::vector<server_decision_question> server_decision_context::parse_questions(const json & body) const {
+std::vector<server_decision_question> server_decision_context::parse_questions(const json & body, bool support_audio_input) const {
+    const bool is_nemotron = type == COMMON_DECISION_TYPE_NEMOTRON_DECISION;
     // lfm2-d1, lfm2-d1-omni, lfm3-d1 and vllm-d3 accept a null state, for example to ask about images only
     const bool null_state = type == COMMON_DECISION_TYPE_LFM2_D1 || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || type == COMMON_DECISION_TYPE_VLLM_D3 || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
-    if (!body.contains("state") || (body.at("state").is_null() && !null_state)) {
+    if (!body.contains("state") || (body.at("state").is_null() && !null_state && !is_nemotron)) {
         throw std::invalid_argument("\"state\" must be provided");
     }
     if (strict_payload && !decision_is_payload(body.at("state"))) {
@@ -257,6 +404,9 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && body.at("questions").size() != 1) {
         throw std::invalid_argument("this model answers exactly one question");
     }
+    if (is_nemotron && body.at("questions").size() > 512) {
+        throw std::invalid_argument("this model supports at most 512 questions");
+    }
 
     std::vector<server_decision_question> questions;
     for (const auto & [id, q] : body.at("questions").items()) {
@@ -266,20 +416,30 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
         if (!q.is_object()) {
             throw err("must be an object");
         }
+        if (is_nemotron) {
+            if (id.empty() || !q.contains("instructions")) {
+                throw err("a question name and instructions are required");
+            }
+            for (const auto & field : q.items()) {
+                if (field.key() != "type" && field.key() != "instructions" && field.key() != "criteria") {
+                    throw err("unsupported field: " + field.key());
+                }
+            }
+        }
         // the vllm-d3 prompt has a default question
         // h2o-lightning: the instructions can be left out, the template has a default, and the type defaults to choice
         const bool is_h2o = type == COMMON_DECISION_TYPE_H2O_LIGHTNING;
         const json instructions = q.contains("instructions") ? q.at("instructions") : (is_h2o ? json(std::string()) : json());
         // minicpm-ocr-jev answers one fixed question, the prompt is entirely in the template
         const bool is_ocr_jev = type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV;
-        if (instructions.is_null() && type != COMMON_DECISION_TYPE_VLLM_D3 && !is_h2o && !is_ocr_jev) {
+        if (instructions.is_null() && type != COMMON_DECISION_TYPE_VLLM_D3 && !is_h2o && !is_ocr_jev && !is_nemotron) {
             throw err("\"instructions\" must be provided");
         }
         if (strict_payload && (!decision_is_payload(instructions) || instructions == "")) {
             throw err("\"instructions\" must be non-empty text, an object or an array");
         }
-        if (type == COMMON_DECISION_TYPE_LFM3_D1 && decision_is_spoken(instructions)) {
-            throw err("spoken instructions need a model with audio input");
+        if (!is_nemotron && (type != COMMON_DECISION_TYPE_LFM3_D1_OMNI || !support_audio_input) && decision_is_spoken(instructions)) {
+            throw err("spoken instructions are only supported by lfm3-d1-omni with audio input");
         }
 
         server_decision_question question;
@@ -289,18 +449,40 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
         const std::string type_name = json_value(q, "type", std::string(is_h2o ? "choice" : ""));
         const json        criteria  = q.contains("criteria") ? q.at("criteria") : json();
 
+        // lfm3-d1: the typed questions of d1 prompt.py
+        const json multiple = q.contains("multiple") ? q.at("multiple") : json(false);
+        if (!multiple.is_boolean()) {
+            throw err("\"multiple\" must be a boolean");
+        }
+        if (multiple.get<bool>() && (type_name != "choice" || !is_lfm3_d1())) {
+            throw err("\"multiple\" is only supported for a choice question of lfm3-d1 and lfm3-d1-omni");
+        }
+        question.multiple = multiple.get<bool>();
+        if (q.contains("step") && !q.contains("range")) {
+            throw err("\"step\" needs a \"range\"");
+        }
+        if (q.contains("range") && (type_name != "number" || !is_lfm3_d1())) {
+            throw err("\"range\" is only supported for a number question of lfm3-d1 and lfm3-d1-omni");
+        }
+        if (q.contains("max") && (type_name != "boxes" || !is_lfm3_d1())) {
+            throw err("\"max\" is only supported for a boxes question of lfm3-d1 and lfm3-d1-omni");
+        }
+
         if (type_name == "choice") {
             question.type = SERVER_DECISION_QUESTION_CHOICE;
             if (!criteria.is_object() || criteria.empty()) {
                 throw err("\"criteria\" must be a non-empty object");
             }
             for (const auto & [key, description] : criteria.items()) {
+                if (is_nemotron && key.empty()) {
+                    throw err("option keys must be non-empty");
+                }
                 if (strict_payload && (key.empty() || !(description.is_null() || decision_is_payload(description)))) {
                     throw err("option keys must be non-empty, descriptions must be null, text, an object or an array");
                 }
                 question.options.push_back({key, description});
             }
-            if (strict_payload && question.options.size() < 2) {
+            if ((strict_payload || is_nemotron) && question.options.size() < 2) {
                 throw err("\"criteria\" must have at least 2 options");
             }
             if (choice_sorted) {
@@ -314,8 +496,9 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (is_h2o && (!criteria.is_array() || criteria.empty())) {
                 throw err("\"criteria\" must be a non-empty array");
             }
-            if (!is_h2o && (!criteria.is_array() || criteria.size() < 2 || criteria.size() > 10)) {
-                throw err("\"criteria\" must be an array of 2 to 10 levels");
+            const size_t max_levels = is_nemotron ? n_options_max : 10;
+            if (!is_h2o && (!criteria.is_array() || criteria.size() < 2 || criteria.size() > max_levels)) {
+                throw err(string_format("\"criteria\" must be an array of 2 to %zu levels", max_levels));
             }
             for (size_t i = 0; i < criteria.size(); i++) {
                 if (strict_payload && !decision_is_payload(criteria.at(i))) {
@@ -328,10 +511,11 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (!criteria.is_null() && !criteria.is_object()) {
                 throw err("\"criteria\" must be an object");
             }
-            if (strict_payload && criteria.is_object()) {
+            if ((strict_payload || is_nemotron) && criteria.is_object()) {
                 for (const auto & [key, description] : criteria.items()) {
-                    if ((key != "false" && key != "true") || !decision_is_payload(description)) {
-                        throw err("\"criteria\" may only describe \"false\" and \"true\" with text, an object or an array");
+                    if ((key != "false" && key != "true") || (strict_payload && !decision_is_payload(description))) {
+                        throw err(std::string("\"criteria\" may only describe \"false\" and \"true\"") +
+                                  (is_nemotron ? "" : " with text, an object or an array"));
                     }
                 }
             }
@@ -339,6 +523,8 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 json description;
                 if (criteria.is_object() && criteria.contains(key)) {
                     description = criteria.at(key);
+                } else if (is_nemotron) {
+                    description = std::string(key) == "true" ? "Yes, the condition holds." : "No, the condition does not hold.";
                 } else if (criteria.is_object() && (type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || is_h2o)) {
                     // lfm2-d1-omni and h2o-lightning also read the descriptions under "no" and "yes"
                     const char * alias = std::string(key) == "true" ? "yes" : "no";
@@ -349,8 +535,49 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (noul_true_first || (noul_criteria_order && criteria.is_object() && criteria.size() == 2 && criteria.begin().key() == "true")) {
                 std::swap(question.options[0], question.options[1]);
             }
+        } else if (type_name == "number" && is_lfm3_d1()) {
+            question.type = SERVER_DECISION_QUESTION_NUMBER;
+            if (!q.contains("range")) {
+                throw err("a number question needs a \"range\", reading a number from the state is not supported");
+            }
+            const json & range = q.at("range");
+            if (!range.is_array() || range.size() != 2 || !range[0].is_number() || !range[1].is_number()) {
+                throw err("\"range\" must be [low, high]");
+            }
+            question.low  = range[0].get<double>();
+            question.high = range[1].get<double>();
+            if (!std::isfinite(question.high - question.low) || question.low >= question.high) {
+                throw err("\"range\" must go from low to high");
+            }
+            question.n_values = D1_MAX_VALUES;
+            if (q.contains("step")) {
+                const json & step = q.at("step");
+                const double n_steps = step.is_number() ? (question.high - question.low) / step.get<double>() : 0.0;
+                // python math.isclose, a finer step is read on the maximum number of values
+                if (!step.is_number() || step.get<double>() <= 0.0 || !std::isfinite(n_steps) || std::round(n_steps) < 1.0 ||
+                    std::fabs(n_steps - std::round(n_steps)) > 1e-9 * std::max(std::fabs(n_steps), std::fabs(std::round(n_steps)))) {
+                    throw err("\"step\" must be above 0 and divide the range");
+                }
+                question.n_values = (size_t) std::min((double) D1_MAX_VALUES, std::round(n_steps) + 1.0);
+            }
+            question.unit = q.contains("unit") ? q.at("unit") : json();
+            if (!question.unit.is_null() && !question.unit.is_string()) {
+                throw err("\"unit\" must be text");
+            }
+        } else if (type_name == "box" && is_lfm3_d1()) {
+            question.type = SERVER_DECISION_QUESTION_BOX;
+        } else if (type_name == "boxes" && is_lfm3_d1()) {
+            question.type     = SERVER_DECISION_QUESTION_BOXES;
+            question.n_blocks = D1_BOX_INSTANCES;
+            if (q.contains("max")) {
+                const json & max = q.at("max");
+                if (!max.is_number_integer() || max.get<int64_t>() < 1 || max.get<int64_t>() > (int64_t) D1_BOX_INSTANCES) {
+                    throw err(string_format("\"max\" must be a whole number from 1 to %zu", D1_BOX_INSTANCES));
+                }
+                question.n_blocks = max.get<int64_t>();
+            }
         } else {
-            throw err("\"type\" must be one of: choice, score, noul");
+            throw err(is_lfm3_d1() ? "\"type\" must be one of: choice, score, noul, number, box, boxes" : "\"type\" must be one of: choice, score, noul");
         }
 
         // the classes are fixed: "0" is inconsistent, "1" is consistent
@@ -387,38 +614,120 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
 //
 
 static const size_t DECISION_MAX_IMAGES = 8;
+// lfm3-d1: the reference has no limit, this one only bounds the files decoded before the prompt is checked against the batch size
+static const size_t DECISION_MAX_MEDIA_D1 = 16;
 
 // any media, mtmd tells an audio clip or a video from an image by its content
-static void decision_load_image(const json & url, std::vector<raw_buffer> & files) {
+static void decision_load_image(const json & url, std::vector<raw_buffer> & files, size_t max_files = DECISION_MAX_IMAGES) {
     if (!url.is_string() || !string_starts_with(url.get<std::string>(), "data:")) {
         throw std::invalid_argument("media must be data URLs (data:image/..., data:audio/... or data:video/...;base64,...)");
     }
-    if (files.size() >= DECISION_MAX_IMAGES) {
-        throw std::invalid_argument(string_format("too many images, the maximum is %zu", DECISION_MAX_IMAGES));
+    if (files.size() >= max_files) {
+        throw std::invalid_argument(string_format("too many images, the maximum is %zu", max_files));
     }
     handle_media(files, url.get<std::string>(), "");
 }
 
 // audio is base64 data, as a data URL or not (OpenAI input_audio)
-static void decision_load_audio(const json & data, std::vector<raw_buffer> & files) {
+static void decision_load_audio(const json & data, std::vector<raw_buffer> & files, size_t max_files = DECISION_MAX_IMAGES) {
     if (!data.is_string() || string_starts_with(data.get<std::string>(), "http") || string_starts_with(data.get<std::string>(), "file://")) {
         throw std::invalid_argument("audio must be base64 data");
     }
-    if (files.size() >= DECISION_MAX_IMAGES) {
-        throw std::invalid_argument(string_format("too many media files, the maximum is %zu", DECISION_MAX_IMAGES));
+    if (files.size() >= max_files) {
+        throw std::invalid_argument(string_format("too many media files, the maximum is %zu", max_files));
     }
     handle_media(files, data.get<std::string>(), "");
 }
 
+// the joint head reads media grouped by kind, as the model was trained: images, then audio, then video
+std::vector<raw_buffer> decision_order_media(const std::vector<raw_buffer> & files, const mtmd_helper_init_opt & init_opt, bool allow_video) {
+    auto rank_of = [&](const raw_buffer & file) -> int {
+        mtmd_helper_media_meta meta;
+        if (mtmd_helper_get_media_meta(file.data(), file.size(), init_opt, &meta) == 0) {
+            switch (meta.type) {
+                case MTMD_HELPER_MEDIA_TYPE_IMAGE: return 0;
+                case MTMD_HELPER_MEDIA_TYPE_AUDIO: return 1;
+                case MTMD_HELPER_MEDIA_TYPE_VIDEO:
+                    if (!allow_video) {
+                        throw std::invalid_argument("video input is not supported by this model");
+                    }
+                    return 2;
+                default:                           break;
+            }
+        }
+        return 3; // mtmd reports the error when the prompt is tokenized
+    };
+
+    std::vector<std::pair<int, const raw_buffer *>> ranked;
+    ranked.reserve(files.size());
+    for (const auto & file : files) {
+        ranked.emplace_back(rank_of(file), &file);
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+
+    std::vector<raw_buffer> out;
+    out.reserve(files.size());
+    for (const auto & entry : ranked) {
+        out.push_back(*entry.second);
+    }
+    return out;
+}
+
+server_decision_params server_decision_context::parse_params(const json & body) const {
+    server_decision_params params;
+    for (const char * key : {"score_readout", "abstain_below", "set_size"}) {
+        if (body.contains(key) && !body.at(key).is_null() && !is_lfm3_d1()) {
+            throw std::invalid_argument(string_format("\"%s\" is only supported by lfm3-d1 and lfm3-d1-omni", key));
+        }
+    }
+    if (body.contains("score_readout") && !body.at("score_readout").is_null()) {
+        const json & readout = body.at("score_readout");
+        if (!readout.is_string() || (readout != "mean" && readout != "median" && readout != "argmax")) {
+            throw std::invalid_argument("\"score_readout\" must be one of: mean, median, argmax");
+        }
+        params.score_readout = readout.get<std::string>();
+    }
+    if (body.contains("abstain_below") && !body.at("abstain_below").is_null()) {
+        const json & share = body.at("abstain_below");
+        if (!share.is_number() || !(share.get<double>() > 0.0 && share.get<double>() <= 1.0)) {
+            throw std::invalid_argument("\"abstain_below\" must be a share in (0, 1]");
+        }
+        params.abstain_below = share.get<double>();
+    }
+    if (body.contains("set_size") && !body.at("set_size").is_null()) {
+        const json & set_size = body.at("set_size");
+        if (!set_size.is_number_integer() || set_size.get<int64_t>() < 1) {
+            throw std::invalid_argument("\"set_size\" must be a whole number from 1");
+        }
+        params.set_size = set_size.get<int64_t>();
+    }
+    return params;
+}
+
 json server_decision_context::parse_state(const json & body, std::vector<raw_buffer> & files) const {
+    if (type == COMMON_DECISION_TYPE_NEMOTRON_DECISION) {
+        for (const auto & [key, value] : body.items()) {
+            if (key == "assets") {
+                if (!value.is_object() || !value.empty()) {
+                    throw std::invalid_argument("\"assets\" must be an empty object for text decisions");
+                }
+                continue;
+            }
+            if (key != "state" && key != "questions" && key != "model") {
+                throw std::invalid_argument("unsupported field for text decisions: " + key);
+            }
+        }
+        return body.at("state");
+    }
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && !body.at("state").is_string()) {
         throw std::invalid_argument("\"state\" must be the OCR text");
     }
-    if (body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
+    if (!can_use_videos() && body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
         throw std::invalid_argument("\"videos\" is not supported");
     }
-    // "images" is an alias of "files"
-    for (const char * key : {"files", "images"}) {
+    const size_t max_files = is_lfm3_d1() ? DECISION_MAX_MEDIA_D1 : DECISION_MAX_IMAGES;
+    // "images", "audio" and "videos" are aliases of "files", the media are then read grouped by kind
+    for (const char * key : {"files", "images", "audio", "videos"}) {
         if (!body.contains(key) || body.at(key).is_null()) {
             continue;
         }
@@ -426,7 +735,7 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
             throw std::invalid_argument(string_format("\"%s\" must be an array", key));
         }
         for (const auto & url : body.at(key)) {
-            decision_load_image(url, files);
+            decision_load_image(url, files, max_files);
         }
     }
 
@@ -453,13 +762,13 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
         for (const auto & part : msg.at("content")) {
             if (part.is_object() && json_value(part, "type", std::string()) == "image_url" && part.contains("image_url")) {
                 const json & image_url = part.at("image_url");
-                decision_load_image(image_url.is_object() && image_url.contains("url") ? image_url.at("url") : image_url, files);
+                decision_load_image(image_url.is_object() && image_url.contains("url") ? image_url.at("url") : image_url, files, max_files);
             } else if (part.is_object() && json_value(part, "type", std::string()) == "input_audio" && part.contains("input_audio")) {
                 const json input_audio = json_value(part, "input_audio", json::object());
-                decision_load_audio(input_audio.contains("data") ? input_audio.at("data") : json_value(input_audio, "url", json()), files);
-            } else if (is_lfm3_d1() && part.is_object() && json_value(part, "type", std::string()) == "video_url" && part.contains("video_url")) {
+                decision_load_audio(input_audio.contains("data") ? input_audio.at("data") : json_value(input_audio, "url", json()), files, max_files);
+            } else if ((is_lfm3_d1() || can_use_videos()) && part.is_object() && json_value(part, "type", std::string()) == "video_url" && part.contains("video_url")) {
                 const json & video_url = part.at("video_url");
-                decision_load_image(video_url.is_object() && video_url.contains("url") ? video_url.at("url") : video_url, files);
+                decision_load_image(video_url.is_object() && video_url.contains("url") ? video_url.at("url") : video_url, files, max_files);
             } else {
                 content.push_back(part);
             }
@@ -829,6 +1138,77 @@ static void decision_py_dump(std::string & out, const json & val, int indent, in
     }
 }
 
+// python str.isprintable() of a code point above ASCII, for the common characters
+static bool decision_py_is_printable(uint32_t cpt) {
+    return !(cpt <= 0xA0 || cpt == 0xAD || cpt == 0x1680 || (cpt >= 0x2000 && cpt <= 0x200F) || (cpt >= 0x2028 && cpt <= 0x202F) ||
+        (cpt >= 0x205F && cpt <= 0x206F) || cpt == 0x3000 || cpt == 0xFEFF || (cpt >= 0xFFF9 && cpt <= 0xFFFB) ||
+        (cpt >= 0xE000 && cpt <= 0xF8FF) || cpt >= 0xF0000);
+}
+
+// python repr() of a string
+static std::string decision_py_quote(const std::string & text) {
+    const char quote = text.find('\'') != std::string::npos && text.find('"') == std::string::npos ? '"' : '\'';
+    std::string out(1, quote);
+    for (size_t i = 0; i < text.size();) {
+        const size_t start = i;
+        const uint32_t c = decision_utf8_next(text, i);
+        if (c == (uint32_t) quote || c == '\\') {
+            out += std::string("\\") + (char) c;
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c < 0x20 || c == 0x7F) {
+            out += string_format("\\x%02x", c);
+        } else if (c < 0x7F || decision_py_is_printable(c)) {
+            out.append(text, start, i - start);
+        } else {
+            out += c <= 0xFF ? string_format("\\x%02x", c) : c <= 0xFFFF ? string_format("\\u%04x", c) : string_format("\\U%08x", c);
+        }
+    }
+    return out + quote;
+}
+
+// python repr() of a JSON value
+static std::string decision_py_repr(const json & val, int depth = 0) {
+    if (depth >= RECURSIVE_LIMIT) {
+        throw std::invalid_argument("JSON is nested more than " + std::to_string(RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (val.is_null()) {
+        return "None";
+    }
+    if (val.is_boolean()) {
+        return val.get<bool>() ? "True" : "False";
+    }
+    if (val.is_number_integer()) {
+        return val.dump();
+    }
+    if (val.is_number()) {
+        return decision_py_float(val.get<double>());
+    }
+    if (val.is_string()) {
+        return decision_py_quote(val.get<std::string>());
+    }
+    std::string out;
+    if (val.is_array()) {
+        for (const auto & item : val) {
+            out += (out.empty() ? "" : ", ") + decision_py_repr(item, depth + 1);
+        }
+        return "[" + out + "]";
+    }
+    for (const auto & [key, item] : val.items()) {
+        out += (out.empty() ? "" : ", ") + decision_py_quote(key) + ": " + decision_py_repr(item, depth + 1);
+    }
+    return "{" + out + "}";
+}
+
+// python str() of a JSON value
+static std::string decision_py_text(const json & val) {
+    return val.is_string() ? val.get<std::string>() : decision_py_repr(val);
+}
+
 static std::string decision_py_dumps(const json & val, int indent, const std::string & item_sep, const std::string & key_sep, bool ensure_ascii) {
     std::string out;
     decision_py_dump(out, val, indent, 0, item_sep, key_sep, ensure_ascii);
@@ -961,6 +1341,17 @@ size_t server_decision_context::n_outputs(const server_decision_question & quest
     if (type == COMMON_DECISION_TYPE_LEV && question.type == SERVER_DECISION_QUESTION_NOUL) {
         return DECISION_LEV_N_RATINGS;
     }
+    // lfm3-d1: yes and no for each option
+    if (question.multiple) {
+        return 2 * question.options.size();
+    }
+    if (question.type == SERVER_DECISION_QUESTION_NUMBER) {
+        return question.n_values;
+    }
+    // presence (yes, no), then the values of the 4 edges
+    if (question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES) {
+        return decision_n_positions(question) / 5 * (2 + 4 * d1_edge_groups.size());
+    }
     return question.options.size();
 }
 
@@ -1064,6 +1455,162 @@ void server_decision_context::d1_labels(const server_decision_question & questio
     }
 }
 
+bool server_decision_context::d1_number_groups(const server_decision_question & question, std::vector<llama_tokens> & groups, double scale) const {
+    groups.clear();
+    for (const double value : decision_grid(question)) {
+        const double n = std::nearbyint(value * scale);
+        if (!decision_is_close(n, value * scale, 1e-6) || std::fabs(n) > 1e15) {
+            groups.clear();
+            return false;
+        }
+        const std::string text = std::to_string((long long) n);
+        const auto toks = common_tokenize(vocab, text, false, false);
+        if (toks.size() != 1) {
+            groups.clear();
+            return false;
+        }
+        llama_tokens group = {toks[0]};
+        const auto toks_space = common_tokenize(vocab, " " + text, false, false);
+        if (toks_space.size() == 1 && toks_space[0] != toks[0]) {
+            group.push_back(toks_space[0]);
+        }
+        groups.push_back(group);
+    }
+    return true;
+}
+
+void server_decision_context::d1_readout(const server_decision_question & question, bool has_media, std::vector<llama_tokens> & groups, std::vector<int32_t> & offsets) const {
+    std::vector<std::string> texts;
+    groups.clear();
+    offsets.clear();
+    if (question.type == SERVER_DECISION_QUESTION_NUMBER) {
+        if (!d1_number_groups(question, groups)) {
+            d1_labels(decision_grid_question(question), texts, groups);
+        }
+        offsets.assign(groups.size(), 0);
+        return;
+    }
+    if (!decision_is_typed(question)) {
+        d1_labels(question, texts, groups);
+        offsets.assign(groups.size(), 0);
+        return;
+    }
+
+    // the other typed answers are read at the colon of each slot, after the assistant header
+    std::vector<size_t> slot_ends;
+    const std::string text = d1_typed_text(question, has_media, &slot_ends);
+    const size_t pos_tail = text.rfind(D1_ASSISTANT);
+    const std::string tail = text.substr(pos_tail);
+    const llama_tokens toks = common_tokenize(vocab, tail, false, true);
+    std::vector<size_t> ends; // the end of each token in tail
+    std::string pieces;
+    for (const llama_token tok : toks) {
+        pieces += common_token_to_piece(vocab, tok, true);
+        ends.push_back(pieces.size());
+    }
+    if (pieces != tail) {
+        throw std::runtime_error("unexpected tokens of the decision prompt");
+    }
+
+    std::vector<llama_tokens> yes_no;
+    d1_labels(decision_yes_no(), texts, yes_no);
+    for (size_t i = 0; i < slot_ends.size(); i++) {
+        // the token of the colon, the rest of it is whitespace
+        const size_t pos = slot_ends[i] - pos_tail;
+        const size_t j = std::upper_bound(ends.begin(), ends.end(), pos - 1) - ends.begin();
+        if (j >= toks.size() || tail[pos - 1] != ':' || tail.find_first_not_of(" \t\n", pos) < ends[j]) {
+            throw std::runtime_error("unexpected tokens of the decision prompt");
+        }
+        // a box reads its presence, then its 4 edges
+        const bool is_edge = (question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES) && i % 5 != 0;
+        const auto & slot_groups = is_edge ? d1_edge_groups : yes_no;
+        groups.insert(groups.end(), slot_groups.begin(), slot_groups.end());
+        offsets.insert(offsets.end(), slot_groups.size(), (int32_t) j - (int32_t) (toks.size() - 1));
+    }
+}
+
+std::string server_decision_context::d1_typed_text(const server_decision_question & question, bool has_media, std::vector<size_t> * slot_ends) const {
+    // text from the request: no special tokens, no media markers if the prompt has media
+    auto user = [&](const json & val) {
+        std::string text = decision_py_text(val);
+        if (has_media) {
+            string_replace_all(text, get_media_marker(), " ");
+        }
+        return d1_break(text);
+    };
+    // after the assistant header, one line per slot: "<name>:"
+    auto with_slots = [&](std::string text, const std::vector<std::string> & names) {
+        text += D1_ASSISTANT + d1_lead;
+        for (size_t i = 0; i < names.size(); i++) {
+            text += (i > 0 ? "\n" : "") + names[i] + ":";
+            if (slot_ends != nullptr) {
+                slot_ends->push_back(text.size());
+            }
+        }
+        return text;
+    };
+    if (slot_ends != nullptr) {
+        slot_ends->clear();
+    }
+
+    if (question.type == SERVER_DECISION_QUESTION_NUMBER) {
+        const std::string low  = string_format("%g", question.low);
+        const std::string high = string_format("%g", question.high);
+        const std::string step = string_format("%g", (question.high - question.low) / (question.n_values - 1));
+        const std::string unit = question.unit.is_null() ? "" : " " + user(question.unit);
+        std::vector<llama_tokens> groups;
+        if (d1_number_groups(question, groups)) {
+            return "\n\nEstimate from " + low + " to " + high + unit + ", in steps of " + step + ". Reply with the number only." + D1_ASSISTANT + d1_lead;
+        }
+        std::vector<std::string> codes;
+        d1_labels(decision_grid_question(question), codes, groups);
+        return "\n\nEstimate from " + low + " to " + high + unit + " on " + std::to_string(question.n_values) + " equally spaced values, step " + step + ": " +
+            codes.front() + " is " + low + ", " + codes.back() + " is " + high + ". Reply with the code only." + D1_ASSISTANT + d1_lead;
+    }
+
+    if (question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES) {
+        if (d1_edge_groups.empty()) {
+            throw std::invalid_argument("this model does not support box questions");
+        }
+        static const char * edges[] = { "top", "bottom", "left", "right" };
+        const std::string legend = d1_edge_codes.empty() ?
+            "Each edge is a number from 0 to 999, in thousandths of the picture: top and bottom from its top edge, left and right from its left edge." :
+            string_format("Each edge is a code on a %zu-value scale: %s is 0 (top or left), %s is 1 (bottom or right). Values are equally spaced.",
+                d1_edge_codes.size(), d1_edge_codes.front().c_str(), d1_edge_codes.back().c_str());
+        if (question.type == SERVER_DECISION_QUESTION_BOX) {
+            return with_slots("\n\nPresence is yes or no. " + legend + " Reply with yes or no at present, then one " + (d1_edge_codes.empty() ? "number" : "code") + " at top, bottom, left and right.",
+                { "present", edges[0], edges[1], edges[2], edges[3] });
+        }
+        std::vector<std::string> names;
+        for (size_t k = 1; k <= question.n_blocks; k++) {
+            names.push_back("present " + std::to_string(k));
+            for (const char * edge : edges) {
+                names.push_back(std::string(edge) + " " + std::to_string(k));
+            }
+        }
+        std::string text = with_slots(string_format("\n\nEvery one of them, %zu at most, in reading order (left edge, then top). Present k is yes when there are at least k. ", D1_BOX_INSTANCES) +
+            legend + " Reply with yes or no at each present, then its top, bottom, left and right.", names);
+        // fewer blocks than trained: the last colon is read with the newline a next block would follow, if they are one token
+        const llama_tokens toks = common_tokenize(vocab, text.substr(text.rfind(D1_ASSISTANT)) + "\n", false, true);
+        const std::string last = common_token_to_piece(vocab, toks.back(), true);
+        if (question.n_blocks < D1_BOX_INSTANCES && last.rfind(':') != std::string::npos && last.find_first_not_of(" \t\n", last.rfind(':') + 1) == std::string::npos) {
+            text += "\n";
+        }
+        return text;
+    }
+
+    GGML_ASSERT(question.multiple);
+    std::string lines;
+    std::vector<std::string> names;
+    for (const auto & opt : question.options) {
+        const std::string name = user(json(opt.key).dump_safe());
+        // python: the description, or the name if it is empty
+        lines += (lines.empty() ? "" : "\n") + name + ": " + user(decision_is_truthy(opt.description) ? opt.description : json(opt.key));
+        names.push_back(name);
+    }
+    return with_slots("\n\nOptions:\n" + lines + "\n\nReply with yes or no for each option.", names);
+}
+
 json server_decision_context::render_options(const server_decision_question & question, size_t variant) const {
     const size_t n_options = question.options.size();
 
@@ -1105,6 +1652,18 @@ std::string server_decision_context::render(
         size_t variant,
         size_t n_images,
         bool is_audio) const {
+    // lfm3-d1: the template writes the prompt up to the instructions of a typed question, the rest is written here
+    if (is_lfm3_d1() && decision_is_typed(question)) {
+        server_decision_question noul = decision_yes_no();
+        noul.instructions = question.instructions;
+        const std::string head = render(state, questions, noul, variant, n_images, is_audio);
+        if (!string_ends_with(head, d1_noul_tail)) {
+            throw std::runtime_error("unexpected layout of the decision prompt");
+        }
+        const bool has_media = n_images > 0 || decision_is_spoken(question.instructions);
+        return head.substr(0, head.size() - d1_noul_tail.size()) + d1_typed_text(question, has_media);
+    }
+
     // the template is given raw JSON values, it serializes the ones that are not strings
     // h2o-lightning: the template is given texts
     json inp = type == COMMON_DECISION_TYPE_H2O_LIGHTNING ? render_h2o(state, question) : json{
@@ -1155,6 +1714,18 @@ std::string server_decision_context::render(
         inp["instructions"] = "";
     }
     if (is_lfm3_d1()) {
+        // the d1 prompt writes the values of a question with python str()
+        if (!is_spoken && !inp["instructions"].is_string()) {
+            inp["instructions"] = decision_py_text(inp["instructions"]);
+        }
+        for (auto & opt : inp["options"]) {
+            const json & desc = opt["description"];
+            // a choice option without a description is written with its key
+            const bool keep = desc.is_string() || desc.is_null() || (question.type == SERVER_DECISION_QUESTION_CHOICE && !decision_is_truthy(desc));
+            if (!keep) {
+                opt["description"] = decision_py_text(desc);
+            }
+        }
         inp = decision_escape(inp, [this](const std::string & text) { return d1_break(text); });
     }
 
@@ -1205,6 +1776,10 @@ void server_decision_context::fill_task(
         fill_task_d1omni(state, questions, question, variant, files, mctx, init_opt, task);
         return;
     }
+    if (type == COMMON_DECISION_TYPE_NEMOTRON_DECISION) {
+        fill_task_nemotron(state, question, task);
+        return;
+    }
 
     const std::string prompt = render(state, questions, question, variant, files.size());
 
@@ -1217,7 +1792,7 @@ void server_decision_context::fill_task(
     std::vector<raw_buffer> media = files;
     if (decision_is_spoken(question.instructions)) {
         const json audio = json_value(question.instructions, "input_audio", json::object());
-        decision_load_audio(audio.contains("data") ? audio.at("data") : json(), media);
+        decision_load_audio(audio.contains("data") ? audio.at("data") : json(), media, is_lfm3_d1() ? DECISION_MAX_MEDIA_D1 : DECISION_MAX_IMAGES);
     }
 
     if (type == COMMON_DECISION_TYPE_OPENJEV || type == COMMON_DECISION_TYPE_GRANITE_SWITCH || type == COMMON_DECISION_TYPE_LEV || type == COMMON_DECISION_TYPE_NIMBLE || type == COMMON_DECISION_TYPE_PPLX_DECIDER || type == COMMON_DECISION_TYPE_VLLM_D3 ||
@@ -1225,10 +1800,11 @@ void server_decision_context::fill_task(
         // lev reads the ratings of a noul question at its first labels, not at the digits
         task.decision.labels.assign(labels.begin(), labels.begin() + n_outputs(question));
     }
+    // lfm3-d1: the position of each output from the last token
+    std::vector<int32_t> offsets;
     if (type == COMMON_DECISION_TYPE_LFM2_D1 || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
-        std::vector<std::string>  texts;
         std::vector<llama_tokens> groups;
-        d1_labels(question, texts, groups);
+        d1_readout(question, !media.empty(), groups, offsets);
         for (const auto & group : groups) {
             task.decision.labels.insert(task.decision.labels.end(), group.begin(), group.end());
             task.decision.label_groups.push_back(group.size());
@@ -1236,13 +1812,29 @@ void server_decision_context::fill_task(
         // the short convs of lfm3 d1 have no memory to separate the sequences of a batch
         task.decision.no_batching = is_lfm3_d1();
     }
+    auto set_label_pos = [&]() {
+        if (is_lfm3_d1()) {
+            for (const int32_t offset : offsets) {
+                task.decision.label_pos.push_back(task.tokens.size() - 1 + offset);
+            }
+            decision_check_box_media({ question }, task.tokens);
+        }
+    };
     if (type == COMMON_DECISION_TYPE_OPENJEV || type == COMMON_DECISION_TYPE_LEV || type == COMMON_DECISION_TYPE_NIMBLE || type == COMMON_DECISION_TYPE_PPLX_DECIDER || type == COMMON_DECISION_TYPE_VLLM_D3 || type == COMMON_DECISION_TYPE_LFM2_D1 ||
         type == COMMON_DECISION_TYPE_H2O_LIGHTNING || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
         if (!media.empty()) {
-            // the d1 reference sees the frames of a video, not its soundtrack
+            // the d1 reference sees the frames of a video as stored, not its soundtrack, and resamples audio with a sinc
+            // the d3 reference decodes a video with OpenCV, which also reads the frames as stored
             mtmd_helper_init_opt opt = init_opt;
-            opt.video_params.no_soundtrack = is_lfm3_d1();
+            opt.video_params.no_soundtrack   = is_lfm3_d1();
+            opt.video_params.no_pixel_aspect = is_lfm3_d1() || can_use_videos();
+            opt.audio_resample_sinc          = is_lfm3_d1();
+            if (can_use_videos()) {
+                // d3 reads its images, then its videos, whichever field they came in
+                media = decision_order_media(media, opt, true);
+            }
             task.tokens = process_mtmd_prompt(mctx, prompt, media, opt);
+            set_label_pos();
             return;
         }
     }
@@ -1263,6 +1855,60 @@ void server_decision_context::fill_task(
         }
         task.decision.pointer = tokens.size() - 1;
     }
+    task.tokens = server_tokens(tokens, false);
+    set_label_pos();
+}
+
+void server_decision_context::fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const {
+    json options = json::array();
+    for (size_t i = 0; i < question.options.size(); ++i) {
+        const auto & opt = question.options[i];
+        options.push_back(json{{"code", label_texts[i]}, {"label", opt.key}, {"meaning", opt.description}});
+    }
+    llama_tokens tokens;
+    const auto append_part = [&](const char * part_name, std::string content) {
+        // Transformers removes its private marking characters from user input.
+        constexpr const char * control_token_start = "\xF3\xB0\x80\x80"; // U+F0000
+        constexpr const char * control_token_end   = "\xF3\xB0\x80\x81"; // U+F0001
+        string_replace_all(content, control_token_start, "");
+        string_replace_all(content, control_token_end, "");
+        autoparser::generation_params inputs;
+        inputs.extra_context = {{"decision_content", std::move(content)}, {"decision_part", part_name}};
+        const auto prompt = common_chat_template_direct_apply(*tmpl, inputs);
+        for (const auto & part : prompt.parts) {
+            for (const auto id : common_tokenize(vocab, part.text, false, true)) {
+                if (part.is_input() && (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                    // Encode this spelling separately to preserve the trained BPE boundaries on both sides.
+                    const auto plain = common_tokenize(vocab, llama_vocab_get_text(vocab, id), false, false);
+                    tokens.insert(tokens.end(), plain.begin(), plain.end());
+                } else {
+                    tokens.push_back(id);
+                }
+            }
+        }
+    };
+
+    auto prefix = decision_py_dumps(json{{"state", state}}, -1, ", ", ": ", false);
+    auto suffix = decision_py_dumps(json{{"question", question.instructions}, {"options", std::move(options)}}, -1, ", ", ": ", false);
+    prefix.pop_back();          // leave the outer JSON object open
+    suffix.replace(0, 1, ", ");
+    if (token_sep == LLAMA_TOKEN_NULL) {
+        append_part("full", prefix + suffix);
+    } else {
+        append_part("state", std::move(prefix));
+        tokens.push_back(token_sep);
+        append_part("question", std::move(suffix));
+        if (std::count(tokens.begin(), tokens.end(), token_sep) != 1) {
+            throw std::runtime_error("decision prompt requires a single state-end token");
+        }
+    }
+    if (tokens.empty() || tokens.back() != token_marker || std::count(tokens.begin(), tokens.end(), token_marker) != 1) {
+        throw std::runtime_error("decision prompt requires a single trailing mask token");
+    }
+    if (tokens.size() > max_input_tokens) {
+        throw std::invalid_argument(string_format("decision prompt exceeds the model limit of %zu tokens", max_input_tokens));
+    }
+    task.decision.labels.assign(labels.begin(), labels.begin() + question.options.size());
     task.tokens = server_tokens(tokens, false);
 }
 
@@ -1446,6 +2092,169 @@ void server_decision_context::fill_task_d1omni(
     }
 }
 
+std::vector<size_t> server_decision_set_tokens(const std::vector<server_task> & tasks) {
+    std::vector<size_t> n_tokens = { 0 };
+    for (const auto & task : tasks) {
+        size_t n_state = 0;
+        int32_t last = 0;
+        for (const int32_t scope : task.decision.attn_scope) {
+            if (scope == 0) {
+                n_state++;
+                continue;
+            }
+            if (scope != last) {
+                n_tokens.push_back(0);
+                last = scope;
+            }
+            n_tokens.back()++;
+        }
+        n_tokens[0] = n_state;
+    }
+    return n_tokens;
+}
+
+// lfm3-d1 packs the questions of a state as d1 attention.py pack_set does
+std::vector<size_t> server_decision_context::split_sets(const std::vector<server_decision_question> & questions, const server_decision_params & params, const std::vector<size_t> & n_tokens, size_t n_ubatch) const {
+    if (!is_lfm3_d1()) {
+        return {};
+    }
+    // the logits of a prompt are kept for at most COMMON_DECISION_LFM3_D1_MAX_OUTPUTS positions
+    auto n_max_positions = [&](size_t set_size) {
+        size_t n_max = 0;
+        for (size_t i = 0; i < questions.size(); i += set_size) {
+            size_t n = 0;
+            for (size_t j = i; j < std::min(questions.size(), i + set_size); j++) {
+                n += decision_n_positions(questions[j]);
+            }
+            n_max = std::max(n_max, n);
+        }
+        return n_max;
+    };
+    auto fits_ubatch = [&](size_t set_size) {
+        for (size_t i = 0; i < questions.size() && !n_tokens.empty(); i += set_size) {
+            size_t n = n_tokens[0];
+            for (size_t j = i; j < std::min(questions.size(), i + set_size); j++) {
+                n += n_tokens[j + 1];
+            }
+            if (n > n_ubatch) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // the largest set size that fits, so that the answers are the ones of the reference with this set size
+    size_t set_size = params.set_size > 0 ? params.set_size : COMMON_DECISION_LFM3_D1_SET_SIZE;
+    while (set_size > 1 && n_max_positions(set_size) > COMMON_DECISION_LFM3_D1_MAX_OUTPUTS) {
+        if (params.set_size > 0) {
+            throw std::invalid_argument(string_format("the questions of a set are read at more than %d positions, use a smaller \"set_size\"", COMMON_DECISION_LFM3_D1_MAX_OUTPUTS));
+        }
+        set_size--;
+    }
+    while (params.set_size == 0 && set_size > 1 && !fits_ubatch(set_size)) {
+        set_size--;
+    }
+
+    std::vector<size_t> ends;
+    for (size_t i = set_size; i < questions.size(); i += set_size) {
+        ends.push_back(i);
+    }
+    ends.push_back(questions.size());
+    return ends;
+}
+
+void server_decision_context::fill_task_set(
+        const json & state,
+        const std::vector<server_decision_question> & questions,
+        const std::vector<raw_buffer> & files,
+        mtmd_context * mctx,
+        const mtmd_helper_init_opt & init_opt,
+        server_task & task) const {
+    GGML_ASSERT(!questions.empty());
+
+    std::string head = D1_HEAD;
+    for (size_t i = 0; i < files.size(); i++) {
+        head += get_media_marker();
+    }
+    auto suffix = [&](const server_decision_question & question) {
+        const std::string lone = render(json(), questions, question, 0, files.size());
+        if (!string_starts_with(lone, head)) {
+            throw std::runtime_error("unexpected layout of the decision prompt");
+        }
+        return lone.substr(head.size());
+    };
+
+    mtmd_helper_init_opt opt = init_opt;
+    opt.audio_resample_sinc = true;
+
+    // the first question is its lone prompt
+    fill_task(state, questions, questions[0], 0, files, mctx, init_opt, task);
+    // its tokens, LLAMA_TOKEN_NULL at the positions of a spoken question's clip
+    llama_tokens first = common_tokenize(vocab, suffix(questions[0]), false, true);
+    if (decision_is_spoken(questions[0].instructions)) {
+        std::vector<raw_buffer> audio;
+        const json input_audio = json_value(questions[0].instructions, "input_audio", json::object());
+        decision_load_audio(input_audio.contains("data") ? input_audio.at("data") : json(), audio, DECISION_MAX_MEDIA_D1);
+        const server_tokens tokens = process_mtmd_prompt(mctx, suffix(questions[0]), audio, opt);
+        first.clear();
+        for (size_t i = 0; i < tokens.size(); i++) {
+            first.push_back(tokens[i]);
+        }
+    }
+    // the group of the first question must be the end of its prompt, the tokenizer must not merge across it
+    const size_t n_first = first.size();
+    if (n_first >= task.tokens.size()) {
+        throw std::runtime_error("unexpected layout of the decision prompt");
+    }
+    for (size_t i = 0; i < n_first; i++) {
+        if (task.tokens[task.tokens.size() - n_first + i] != first[i]) {
+            throw std::runtime_error("unexpected layout of the decision prompt");
+        }
+    }
+    task.decision.attn_scope.assign(task.tokens.size(), 0);
+    std::fill(task.decision.attn_scope.end() - n_first, task.decision.attn_scope.end(), 1);
+
+    for (size_t k = 1; k < questions.size(); k++) {
+        const std::string text = (state.is_null() ? "" : D1_HEADER) + suffix(questions[k]);
+        const bool is_spoken = decision_is_spoken(questions[k].instructions);
+        const size_t n_before = task.tokens.size();
+        if (is_spoken) {
+            // the clip of a spoken question is heard where its text would be
+            std::vector<raw_buffer> audio;
+            const json input_audio = json_value(questions[k].instructions, "input_audio", json::object());
+            decision_load_audio(input_audio.contains("data") ? input_audio.at("data") : json(), audio, DECISION_MAX_MEDIA_D1);
+            const server_tokens tokens = process_mtmd_prompt(mctx, text, audio, opt);
+            if (!task.tokens.has_mtmd) {
+                task.tokens = server_tokens(task.tokens.get_text_tokens(), true);
+            }
+            for (size_t i = 0; i < tokens.size();) {
+                if (tokens[i] != LLAMA_TOKEN_NULL) {
+                    task.tokens.push_back(tokens[i++]);
+                    continue;
+                }
+                const auto & chunk = tokens.find_chunk(i);
+                task.tokens.push_back(chunk.get());
+                i += mtmd_input_chunk_get_n_tokens(chunk.get());
+            }
+        } else {
+            for (const llama_token token : common_tokenize(vocab, text, false, true)) {
+                task.tokens.push_back(token);
+            }
+        }
+        task.decision.attn_scope.resize(task.tokens.size(), k + 1);
+        GGML_ASSERT(task.tokens.size() > n_before);
+
+        std::vector<llama_tokens> groups;
+        std::vector<int32_t>      offsets;
+        d1_readout(questions[k], !files.empty() || is_spoken, groups, offsets);
+        for (size_t i = 0; i < groups.size(); i++) {
+            task.decision.labels.insert(task.decision.labels.end(), groups[i].begin(), groups[i].end());
+            task.decision.label_groups.push_back(groups[i].size());
+            task.decision.label_pos.push_back(task.tokens.size() - 1 + offsets[i]);
+        }
+    }
+    decision_check_box_media(questions, task.tokens);
+}
+
 //
 // joint prompt (clef)
 //
@@ -1487,11 +2296,15 @@ void server_decision_context::fill_task_joint(
     };
     inp = decision_replace_text(decision_sort_keys(inp), CLEF_MARKER, "<<clef ");
 
-    // the template puts one media marker per image
+    // the model reads media grouped by kind: images, then audio, then video
+    // clef-omni: mtmd lays out a video as Qwen3-VL does, the model was trained with the layout of the Qwen3-Omni processor
+    const std::vector<raw_buffer> media = decision_order_media(files, init_opt, type != COMMON_DECISION_TYPE_CLEF_OMNI);
+
+    // the template puts one media marker per file
     json images = json::array();
-    if (!files.empty()) {
+    if (!media.empty()) {
         inp = decision_replace_text(inp, get_media_marker(), " ");
-        for (size_t i = 0; i < files.size(); i++) {
+        for (size_t i = 0; i < media.size(); i++) {
             images.push_back(get_media_marker());
         }
     }
@@ -1513,7 +2326,7 @@ void server_decision_context::fill_task_joint(
     size_t i_piece = 0;
 
     task.tokens = server_tokens(llama_tokens(), false);
-    if (!files.empty()) {
+    if (!media.empty()) {
         // the text before the images is tokenized with them, a vision token separates the pieces anyway
         std::string head;
         while (i_piece < pieces.size() && head.find(get_media_marker()) == std::string::npos) {
@@ -1522,46 +2335,61 @@ void server_decision_context::fill_task_joint(
         if (head.find(get_media_marker()) == std::string::npos || head.find(CLEF_MARKER) != std::string::npos) {
             throw invalid;
         }
-        task.tokens = process_mtmd_prompt(mctx, head, files, init_opt);
-        task.decision.order.resize(task.tokens.size(), LLAMA_DECISION_ORDER_NONE);
+        task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
+        task.decision.span.resize(task.tokens.size(), 0);
     }
 
     size_t i_question = 0;
+    size_t n_scores   = 0;
     for (; i_piece < pieces.size(); i_piece++) {
         std::string piece = pieces[i_piece];
-        int32_t order = LLAMA_DECISION_ORDER_NONE;
+        int32_t type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
         if (string_starts_with(piece, CLEF_MARK_QUESTION)) {
             piece = piece.substr(CLEF_MARK_QUESTION.size());
             if (i_question >= questions.size()) {
                 throw invalid;
             }
             switch (questions[i_question++].type) {
-                case SERVER_DECISION_QUESTION_NOUL:   order = LLAMA_DECISION_ORDER_QUESTION_NOUL;   break;
-                case SERVER_DECISION_QUESTION_CHOICE: order = LLAMA_DECISION_ORDER_QUESTION_CHOICE; break;
-                case SERVER_DECISION_QUESTION_SCORE:  order = LLAMA_DECISION_ORDER_QUESTION_SCORE;  break;
+                case SERVER_DECISION_QUESTION_NOUL:   type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
+                case SERVER_DECISION_QUESTION_CHOICE: type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
+                case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
+                case SERVER_DECISION_QUESTION_NUMBER:
+                case SERVER_DECISION_QUESTION_BOX:
+                case SERVER_DECISION_QUESTION_BOXES:  throw invalid;
             }
         } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
             piece = piece.substr(CLEF_MARK_OPTION.size());
-            order = LLAMA_DECISION_ORDER_OPTION;
-            task.decision.n_scores++;
+            type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
+            n_scores++;
         }
 
         const llama_tokens piece_tokens = common_tokenize(vocab, piece, false, true);
-        if (order != LLAMA_DECISION_ORDER_NONE && piece_tokens.empty()) {
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
             throw std::invalid_argument("the instructions and the options of a question must not be empty");
         }
         for (const llama_token token : piece_tokens) {
             task.tokens.push_back(token);
         }
-        task.decision.order.resize(task.tokens.size(), order);
+
+        // each question and each option is one span
+        int32_t span = 0;
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT) {
+            task.decision.span_types.push_back(type);
+            span = task.decision.span_types.size();
+        }
+        task.decision.span.resize(task.tokens.size(), span);
     }
 
     size_t n_options = 0;
     for (const auto & question : questions) {
         n_options += question.options.size();
     }
-    if (i_question != questions.size() || (size_t) task.decision.n_scores != n_options) {
+    if (i_question != questions.size() || n_scores != n_options) {
         throw invalid;
+    }
+    if (n_spans_max > 0 && task.decision.span_types.size() > n_spans_max) {
+        throw std::invalid_argument(string_format("too many questions and options (%zu), the maximum is %u",
+            task.decision.span_types.size(), n_spans_max));
     }
 }
 
@@ -1644,14 +2472,269 @@ double server_decision_context::get_decision_confidence(server_decision_question
         case SERVER_DECISION_QUESTION_CHOICE: return decision_confidence_choice(probs);
         case SERVER_DECISION_QUESTION_SCORE:  return decision_confidence_score(probs);
         case SERVER_DECISION_QUESTION_NOUL:   break;
+        case SERVER_DECISION_QUESTION_NUMBER:
+        case SERVER_DECISION_QUESTION_BOX:
+        case SERVER_DECISION_QUESTION_BOXES:  break;
     }
     throw std::runtime_error("no confidence for this question type");
 }
 
-json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media) const {
+// lfm3-d1: value through increasing knots, linear between them, flat past the ends (d1 calibration.py)
+static double decision_through(const std::vector<std::pair<double, double>> & knots, double value) {
+    if (knots.empty()) {
+        return value;
+    }
+    const size_t i = std::lower_bound(knots.begin(), knots.end(), value, [](const auto & knot, double v) { return knot.first < v; }) - knots.begin();
+    if (i == 0) {
+        return knots.front().second;
+    }
+    if (i == knots.size()) {
+        return knots.back().second;
+    }
+    const auto & [a, pa] = knots[i - 1];
+    const auto & [b, pb] = knots[i];
+    return pa + (value - a) * (pb - pa) / (b - a);
+}
+
+// lfm3-d1: a box is [top, bottom, left, right] in fractions of the picture (d1 box.py)
+using decision_box = std::array<double, 4>;
+
+static std::vector<double> decision_softmax(const float * scores, size_t n) {
+    const double s_max = *std::max_element(scores, scores + n);
+    std::vector<double> probs(n);
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        probs[i] = std::exp((double) scores[i] - s_max);
+        sum += probs[i];
+    }
+    for (double & p : probs) {
+        p /= sum;
+    }
+    return probs;
+}
+
+// two edges of one axis, crossed ones become one bin about their middle
+static std::pair<double, double> decision_box_ordered(double a, double b, double step) {
+    if (a < b) {
+        return { a, b };
+    }
+    const double half   = step / 2;
+    const double middle = std::min(1 - half, std::max(half, (a + b) / 2));
+    return { middle - half, middle + half };
+}
+
+static decision_box decision_box_rectangle(const decision_box & edges, double step) {
+    const auto [top, bottom] = decision_box_ordered(edges[0], edges[1], step);
+    const auto [left, right] = decision_box_ordered(edges[2], edges[3], step);
+    return { top, bottom, left, right };
+}
+
+static double decision_box_iou(const decision_box & a, const decision_box & b) {
+    const double overlap = std::max(0.0, std::min(a[1], b[1]) - std::max(a[0], b[0])) * std::max(0.0, std::min(a[3], b[3]) - std::max(a[2], b[2]));
+    return overlap / ((a[1] - a[0]) * (a[3] - a[2]) + (b[1] - b[0]) * (b[3] - b[2]) - overlap);
+}
+
+// the share of boxes drawn from the edge distributions that overlap the box, IoU >= 0.5
+// the draws are the first 512 points of the Halton sequence in 4 dimensions
+static double decision_box_confidence(const std::array<std::vector<double>, 4> & edges, const decision_box & box, const std::vector<double> & values, double step) {
+    static const size_t n_draws = 512;
+    std::array<std::vector<double>, 4> cdfs;
+    for (size_t k = 0; k < 4; k++) {
+        double mass = 0.0;
+        for (const double p : edges[k]) {
+            mass += p;
+            cdfs[k].push_back(mass);
+        }
+    }
+    size_t hits = 0;
+    for (size_t i = 1; i <= n_draws; i++) {
+        decision_box drawn;
+        const int bases[4] = { 2, 3, 5, 7 };
+        for (size_t k = 0; k < 4; k++) {
+            double u = 0.0;
+            double scale = 1.0;
+            for (size_t j = i; j > 0; j /= bases[k]) {
+                scale /= bases[k];
+                u += (j % bases[k]) * scale;
+            }
+            const size_t at = std::lower_bound(cdfs[k].begin(), cdfs[k].end(), u) - cdfs[k].begin();
+            drawn[k] = values[std::min(values.size() - 1, at)];
+        }
+        hits += decision_box_iou(decision_box_rectangle(drawn, step), box) >= 0.5;
+    }
+    return (double) hits / n_draws;
+}
+
+static json decision_box_json(const decision_box & box) {
+    return json{
+        {"top",    box[0]},
+        {"bottom", box[1]},
+        {"left",   box[2]},
+        {"right",  box[3]},
+    };
+}
+
+// lfm3-d1: the option of a choice that says the answerer does not know (d1 api.py abstain_option), -1 if none
+static int decision_abstain_option(const server_decision_question & question, std::string (*text_of)(const json &)) {
+    static const std::vector<std::string> idk_texts = { "i don't know", "i do not know", "i don't know the answer", "i do not know the answer" };
+    for (size_t i = 0; i < question.options.size(); i++) {
+        const json & desc = question.options[i].description;
+        std::string text = decision_py_rstrip(decision_py_lstrip(decision_is_truthy(desc) ? text_of(desc) : question.options[i].key));
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+        string_replace_all(text, "\xE2\x80\x99", "'");
+        while (!text.empty() && (text.back() == '.' || text.back() == '!')) {
+            text.pop_back();
+        }
+        if (std::find(idk_texts.begin(), idk_texts.end(), text) != idk_texts.end()) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+json server_decision_context::format_answer(const server_decision_question & question, const std::vector<std::vector<float>> & scores, bool has_media, const server_decision_params & params) const {
     const size_t n = n_outputs(question);
     if (scores.size() != n_variants(question)) {
         throw std::runtime_error("decision result does not match the number of variants");
+    }
+
+    // lfm3-d1: a typed answer is read without temperature, then through its calibration table (d1 api.py)
+    if (decision_is_typed(question)) {
+        const auto & s = scores[0];
+        if (s.size() != n) {
+            throw std::runtime_error("decision result does not match the number of options");
+        }
+        if (std::any_of(s.begin(), s.end(), [](float v) { return std::isnan(v) || v == INFINITY; })) {
+            throw std::runtime_error("the model could not evaluate the decision");
+        }
+        auto get_table = [&](const std::string & name) {
+            const auto it = calibration.find(name);
+            return it == calibration.end() ? std::vector<std::pair<double, double>>() : it->second;
+        };
+
+        if (question.type == SERVER_DECISION_QUESTION_BOX || question.type == SERVER_DECISION_QUESTION_BOXES) {
+            const server_decision_question & grid = d1_edge_grid;
+            const std::vector<double> values = decision_grid(grid);
+            const double step = (grid.high - grid.low) / (grid.n_values - 1);
+
+            // each block is the presence (yes, no), then the distributions of the 4 edges
+            const size_t n_block = 2 + 4 * grid.n_values;
+            auto read_block = [&](size_t b, std::array<std::vector<double>, 4> & edges, decision_box & box) {
+                for (size_t k = 0; k < 4; k++) {
+                    edges[k] = decision_softmax(s.data() + b * n_block + 2 + k * grid.n_values, grid.n_values);
+                    double mass = 0.0;
+                    box[k] = values.back();
+                    for (size_t i = 0; i < grid.n_values; i++) {
+                        mass += edges[k][i];
+                        if (mass >= 0.5) {
+                            box[k] = values[i];
+                            break;
+                        }
+                    }
+                }
+                box = decision_box_rectangle(box, step);
+            };
+            auto p_present = [&](size_t b) {
+                return decision_softmax(s.data() + b * n_block, 2)[0];
+            };
+
+            std::array<std::vector<double>, 4> edges;
+            decision_box box;
+            if (question.type == SERVER_DECISION_QUESTION_BOX) {
+                const double found = decision_through(get_table("found:box"), p_present(0));
+                if (found < 0.5) {
+                    return json{{"type", "box"}, {"box", nullptr}, {"found", found}, {"confidence", 0.0}};
+                }
+                read_block(0, edges, box);
+                return json{
+                    {"type",       "box"},
+                    {"box",        decision_box_json(box)},
+                    {"found",      found},
+                    {"confidence", decision_through(get_table("box"), decision_box_confidence(edges, box, values, step))},
+                };
+            }
+
+            // block k is present if there are at least k instances, so the presence does not increase
+            const auto table_found = get_table("found:boxes");
+            const auto table_conf  = get_table("boxes");
+            json presence = json::array();
+            std::vector<std::pair<decision_box, json>> found_boxes;
+            double below = 1.0;
+            bool is_cut = false;
+            for (size_t b = 0; b < question.n_blocks; b++) {
+                below = std::min(below, decision_through(table_found, p_present(b)));
+                presence.push_back(below);
+                is_cut = is_cut || below < 0.5;
+                if (!is_cut) {
+                    read_block(b, edges, box);
+                    found_boxes.emplace_back(box, json{
+                        {"box",        decision_box_json(box)},
+                        {"found",      below},
+                        {"confidence", decision_through(table_conf, decision_box_confidence(edges, box, values, step))},
+                    });
+                }
+            }
+            // in reading order: left edge, then top
+            std::stable_sort(found_boxes.begin(), found_boxes.end(), [](const auto & a, const auto & b) {
+                return std::make_pair(a.first[2], a.first[0]) < std::make_pair(b.first[2], b.first[0]);
+            });
+            json boxes = json::array();
+            for (const auto & item : found_boxes) {
+                boxes.push_back(item.second);
+            }
+            return json{
+                {"type",     "boxes"},
+                {"boxes",    boxes},
+                {"count",    found_boxes.size()},
+                {"at_least", !found_boxes.empty() && found_boxes.size() == question.n_blocks},
+                {"presence", presence},
+            };
+        }
+
+        if (question.multiple) {
+            const auto table = get_table("multiple");
+            json choices       = json::array();
+            json probabilities = json::object();
+            for (size_t i = 0; i < question.options.size(); i++) {
+                const double p = decision_through(table, 1.0 / (1.0 + std::exp((double) s[2 * i + 1] - s[2 * i])));
+                if (p >= 0.5) {
+                    choices.push_back(question.options[i].key);
+                }
+                probabilities[question.options[i].key] = p;
+            }
+            return json{
+                {"type",          "choice"},
+                {"choices",       choices},
+                {"probabilities", probabilities},
+            };
+        }
+
+        // the quantiles are read at the levels the table gives (d1 grid.py)
+        auto table = get_table("estimate");
+        for (auto & knot : table) {
+            std::swap(knot.first, knot.second);
+        }
+        const std::vector<double> probs  = decision_softmax(s.data(), n);
+        const std::vector<double> values = decision_grid(question);
+        const double levels[3] = { decision_through(table, 0.1), decision_through(table, 0.5), decision_through(table, 0.9) };
+        double quantiles[3] = { values.back(), values.back(), values.back() };
+        bool   is_set[3]    = { false, false, false };
+        double mass = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            mass += probs[i];
+            for (size_t k = 0; k < 3; k++) {
+                if (!is_set[k] && mass >= levels[k]) {
+                    quantiles[k] = values[i];
+                    is_set[k]    = true;
+                }
+            }
+        }
+        return json{
+            {"type",     "number"},
+            {"number",   quantiles[1]},
+            {"interval", json::array({quantiles[0], quantiles[2]})},
+            {"unit",     question.unit},
+        };
     }
 
     // softmax over the outputs of each variant, then the average of the variants
@@ -1716,10 +2799,25 @@ json server_decision_context::format_answer(const server_decision_question & que
     }
 
     if (question.type == SERVER_DECISION_QUESTION_CHOICE) {
-        const size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
+        size_t best = std::max_element(probs.begin(), probs.end()) - probs.begin();
+        // lfm3-d1: the "I don't know" option if the best other option has less than abstain_below of their mass (d1 api.py choice_index)
+        const int abstain = params.abstain_below > 0.0 ? decision_abstain_option(question, decision_py_text) : -1;
+        if (abstain >= 0) {
+            double total = 0.0;
+            double p_max = 0.0;
+            for (size_t i = 0; i < n; i++) {
+                if ((int) i != abstain) {
+                    total += probs[i];
+                    p_max  = std::max(p_max, probs[i]);
+                }
+            }
+            if (total <= 0.0 || p_max < params.abstain_below * total) {
+                best = abstain;
+            }
+        }
         answer["choice"]        = question.options[best].key;
         answer["probabilities"] = probabilities;
-        answer["confidence"]    = get_decision_confidence(question.type, probs);
+        answer["confidence"]    = abstain >= 0 ? probs[best] : get_decision_confidence(question.type, probs);
     } else {
         double expected = 0.0;
         json legend = json::object();
@@ -1728,8 +2826,8 @@ json server_decision_context::format_answer(const server_decision_question & que
             const json & description = question.options[i].description;
             legend[question.options[i].key] = canonical_legend && !description.is_string() ? json(decision_sort_keys(description).dump()) : description;
         }
-        // lfm3-d1: the median level, the first whose cumulative probability reaches one half (d1 api.py)
-        if (is_lfm3_d1()) {
+        // lfm3-d1: by default the median level, the first whose cumulative probability reaches one half (d1 api.py score_level)
+        if (is_lfm3_d1() && params.score_readout == "median") {
             double mass = 0.0;
             size_t level = n - 1;
             for (size_t i = 0; i < n && mass < 0.5; i++) {
@@ -1737,6 +2835,8 @@ json server_decision_context::format_answer(const server_decision_question & que
                 level = i;
             }
             expected = (double) level;
+        } else if (is_lfm3_d1() && params.score_readout == "argmax") {
+            expected = (double) (std::max_element(probs.begin(), probs.end()) - probs.begin());
         }
         answer["score"]         = expected;
         answer["legend"]        = legend;

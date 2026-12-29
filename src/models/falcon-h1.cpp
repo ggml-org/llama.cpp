@@ -105,6 +105,15 @@ void llama_model_falcon_h1::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_model::memory_layers llama_model_falcon_h1::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+
+    res.attn = [](uint32_t) { return true; };
+    res.recr = [](uint32_t) { return true; };
+
+    return res;
+}
+
 llama_rope_params llama_model_falcon_h1::get_rope_params(const llama_cparams & cparams, int il) const {
     auto res = llama_model::get_rope_params(cparams, il);
 
@@ -155,7 +164,7 @@ llama_model_falcon_h1::graph::graph(const llm_graph_params & params) :
         cb(Vcur, "Vcur-post-rope", il);
 
         ggml_tensor * attn_out = build_attn(inp->get_attn(),
-                                    model.layers[il].wo, NULL, model.layers[il].wo_s,
+                                    model.layers[il].wo, NULL,
                                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         cb(attn_out, "attn_out", il);
 
@@ -183,9 +192,9 @@ llama_model_falcon_h1::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
-                model.layers[il].ffn_up, model.layers[il].ffn_up_b, NULL,
-                model.layers[il].ffn_gate, model.layers[il].ffn_gate_b, NULL,
-                model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
+                model.layers[il].ffn_up, model.layers[il].ffn_up_b,
+                model.layers[il].ffn_gate, model.layers[il].ffn_gate_b,
+                model.layers[il].ffn_down, model.layers[il].ffn_down_b,
                 NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
@@ -205,7 +214,7 @@ llama_model_falcon_h1::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

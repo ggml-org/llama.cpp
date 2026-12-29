@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -93,6 +94,48 @@ class Mistral3Model(TextModel):
 
     def write(self):
         self.impl.write()
+
+
+@ModelBase.register("NemotronForDecision")
+@ModelBase.example("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16")
+class NemotronForDecision(Mistral3Model.Ministral3Model):
+    model_arch = gguf.MODEL_ARCH.MISTRAL3
+
+    def set_gguf_parameters(self):
+        config = json.loads((self.dir_model / "decision.json").read_text(encoding="utf-8"))
+        self.hparams["is_causal"] = False
+        self.hparams["max_position_embeddings"] = min(self.hparams["max_position_embeddings"], config["max_input_tokens"])
+        super().set_gguf_parameters()
+        labels = config["labels"]
+        if config["max_questions"] != 512:
+            raise ValueError("Nemotron Decision expects a limit of 512 questions per request")
+        if labels["score"] != labels["choice"] or labels["noul"] != labels["choice"][:2] or config["noul_options"] != ["false", "true"]:
+            raise ValueError("Nemotron Decision requires shared option codes and false/true boolean order")
+        self.gguf_writer.add_decision_type(gguf.DecisionType.NEMOTRON_DECISION)
+        if (state_end := config.get("state_end_token_id")) is not None:
+            self.gguf_writer.add_decision_state_end_token_id(state_end)
+        self.gguf_writer.add_decision_labels(labels["choice"][:config["max_candidates_per_read"]])
+        for name, temperature in config["temperature"].items():
+            self.gguf_writer.add_decision_temperature(name, temperature)
+
+    def get_vocab_base(self):
+        tokens, types, pre = super().get_vocab_base()
+        config = json.loads((self.dir_model / "tokenizer_config.json").read_text(encoding="utf-8"))
+        for control in config["chat_control_tokens"]:
+            types[tokens.index(control)] = gguf.TokenType.CONTROL
+        return tokens, types, pre
+
+    def set_vocab(self):
+        super().set_vocab()
+        template = (self.dir_model / "decision_template.jinja").read_text(encoding="utf-8")
+        self.gguf_writer.add_chat_template([{"name": "systemone", "template": template}])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None):
+        if name.startswith("encoder."):
+            name = "model." + name.removeprefix("encoder.")
+        elif name == "diffusion_head.weight":
+            name = "lm_head.weight"
+        yield from super().modify_tensors(data_torch, name, bid)
 
 
 @ModelBase.register("VoxtralRealtimeForConditionalGeneration")

@@ -20,6 +20,13 @@ if (NOT ZENDNN_ROOT OR ZENDNN_ROOT STREQUAL "" OR ZENDNN_ROOT STREQUAL "OFF")
 
     include(ExternalProject)
 
+    # zendnn-2026-WW51, 2026-12-16; override with -DGGML_ZENDNN_GIT_REPOSITORY/_GIT_TAG if needed
+    set(GGML_ZENDNN_GIT_REPOSITORY "https://github.com/amd/ZenDNN.git"
+        CACHE STRING "ggml: ZenDNN git repository to download and build")
+    set(GGML_ZENDNN_GIT_TAG "62f6f54928b58ffea2bcda7a798b764a1f237cae"
+        CACHE STRING "ggml: ZenDNN git commit/tag to download and build")
+    message(STATUS "ZenDNN source: ${GGML_ZENDNN_GIT_REPOSITORY} @ ${GGML_ZENDNN_GIT_TAG}")
+
     set(ZENDNN_PREFIX      ${CMAKE_BINARY_DIR}/_deps/zendnn-prefix)
     set(ZENDNN_SOURCE_DIR  ${ZENDNN_PREFIX}/src/zendnn)
     set(ZENDNN_BUILD_DIR   ${ZENDNN_PREFIX}/build)
@@ -27,8 +34,8 @@ if (NOT ZENDNN_ROOT OR ZENDNN_ROOT STREQUAL "" OR ZENDNN_ROOT STREQUAL "OFF")
 
     ExternalProject_Add(
         zendnn
-        GIT_REPOSITORY https://github.com/amd/ZenDNN.git
-        GIT_TAG 1f399a75cc0993778374a51bea49b64a57879595    # ZenDNN-2026-WW28
+        GIT_REPOSITORY ${GGML_ZENDNN_GIT_REPOSITORY}
+        GIT_TAG        ${GGML_ZENDNN_GIT_TAG}
         PREFIX      ${ZENDNN_PREFIX}
         SOURCE_DIR  ${ZENDNN_SOURCE_DIR}
         BINARY_DIR  ${ZENDNN_BUILD_DIR}
@@ -43,8 +50,7 @@ if (NOT ZENDNN_ROOT OR ZENDNN_ROOT STREQUAL "" OR ZENDNN_ROOT STREQUAL "OFF")
             -DZENDNNL_LIB_BUILD_ARCHIVE=${ZENDNN_ARCHIVE_LIB}
             -DZENDNNL_LIB_BUILD_SHARED=${ZENDNN_SHARED_LIB}
             -DZENDNNL_DEPENDS_AOCLDLP=ON
-            -DZENDNNL_DEPENDS_ONEDNN=ON
-            -DZENDNNL_DEPENDS_LIBXSMM=ON
+            -DZENDNNL_DEPENDS_ONEDNN=OFF
         BUILD_COMMAND   ${CMAKE_COMMAND} --build ${ZENDNN_BUILD_DIR} --target zendnnl
         INSTALL_COMMAND ${CMAKE_COMMAND} --build ${ZENDNN_BUILD_DIR} --target install
         BUILD_ALWAYS OFF
@@ -65,27 +71,34 @@ target_include_directories(ggml-zendnn PRIVATE
     ${ZENDNN_ROOT}/zendnnl/include
     ${ZENDNN_ROOT}/deps/json/include
     ${ZENDNN_ROOT}/deps/aoclutils/include
-    ${ZENDNN_ROOT}/deps/aocldlp/include
-    ${ZENDNN_ROOT}/deps/onednn/include
-    ${ZENDNN_ROOT}/deps/libxsmm/include)
+    ${ZENDNN_ROOT}/deps/aocldlp/include)
 
 if (ZENDNN_SHARED_LIB)
     target_link_directories(ggml-zendnn PRIVATE ${ZENDNN_ROOT}/zendnnl/lib)
     target_link_libraries(ggml-zendnn PRIVATE zendnnl)
 elseif (ZENDNN_ARCHIVE_LIB)
+    # AOCL-DLP registers its kernels in static constructors, so link the whole archive
     target_link_libraries(ggml-zendnn PRIVATE
         ${ZENDNN_ROOT}/zendnnl/lib/libzendnnl_archive.a
         ${ZENDNN_ROOT}/deps/aoclutils/${CMAKE_INSTALL_LIBDIR}/libaoclutils.a
         ${ZENDNN_ROOT}/deps/aoclutils/${CMAKE_INSTALL_LIBDIR}/libau_cpuid.a
-        ${ZENDNN_ROOT}/deps/aocldlp/lib/libaocl-dlp.a
-        ${ZENDNN_ROOT}/deps/onednn/${CMAKE_INSTALL_LIBDIR}/libdnnl.a
-        ${ZENDNN_ROOT}/deps/libxsmm/lib/libxsmm.a
-        ${ZENDNN_ROOT}/deps/libxsmm/lib/libxsmmext.a
-        ${ZENDNN_ROOT}/deps/libxsmm/lib/libxsmmnoblas.a)
+        -Wl,--whole-archive,${ZENDNN_ROOT}/deps/aocldlp/lib/libaocl-dlp.a,--no-whole-archive)
+endif()
+
+# a custom ZenDNN install can still have oneDNN
+if (EXISTS ${ZENDNN_ROOT}/deps/onednn)
+    target_include_directories(ggml-zendnn PRIVATE ${ZENDNN_ROOT}/deps/onednn/include)
+    if (ZENDNN_ARCHIVE_LIB)
+        target_link_libraries(ggml-zendnn PRIVATE ${ZENDNN_ROOT}/deps/onednn/${CMAKE_INSTALL_LIBDIR}/libdnnl.a)
+    endif()
 endif()
 
 target_link_libraries(ggml-zendnn PRIVATE m pthread)
 
+# ZenDNN runs on OpenMP, also when ggml is built without it
 if (GGML_OPENMP_ENABLED)
     target_link_libraries(ggml-zendnn PRIVATE ${GGML_OPENMP_TARGET_CXX})
+else()
+    find_package(OpenMP REQUIRED)
+    target_link_libraries(ggml-zendnn PRIVATE OpenMP::OpenMP_CXX)
 endif()

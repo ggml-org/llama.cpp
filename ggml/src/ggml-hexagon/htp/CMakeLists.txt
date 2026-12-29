@@ -19,9 +19,13 @@ add_library(${HTP_LIB} SHARED
     htp_iface_skel.c
     work-queue.c
     dma-queue.c
+    dma-proxy.c
     hmx-queue.c
-    htp-dcache.c
+    htp-tensor.c
     matmul-ops.c
+    matmul-hmx-w8a8.c
+    matmul-hmx-f16.c
+    matmul-hvx.c
     flash-attn-ops.c
     gated-delta-net-ops.c
     binary-ops.c
@@ -36,9 +40,11 @@ add_library(${HTP_LIB} SHARED
     gather-rows.c
     repeat-ops.c
     ssm-conv.c
+    ssm-scan-ops.c
     cumsum-ops.c
     top-k-mask-ops.c
     fill-ops.c
+    timestep-ops.c
     concat-ops.c
     diag-ops.c
     solve-tri-ops.c
@@ -46,6 +52,7 @@ add_library(${HTP_LIB} SHARED
     argsort-ops.c
     im2col-ops.c
     conv2d-ops.c
+    conv2d-dw-ops.c
     roll-ops.c
     pool-ops.c
     upscale-ops.c

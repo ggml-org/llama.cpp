@@ -259,7 +259,13 @@ class LoraTorchTensor:
                     torch.cat([b._lora_B for b in args[0]], dim),
                 )
             else:
-                raise NotImplementedError
+                # [B0 @ A0 ; B1 @ A1] = block_diag(B0, B1) @ [A0 ; A1]
+                # llama.cpp scales by alpha / rank with rank from B, so scale each B to keep its own alpha / rank
+                rank = sum(t._rank for t in args[0])
+                return LoraTorchTensor(
+                    torch.cat([t._lora_A for t in args[0]], dim),
+                    torch.block_diag(*(t._lora_B.float() * (rank / t._rank) for t in args[0])),
+                )
         elif func is torch.split:
             assert len(args) and len(args) >= 2
             tensor, split_size = args[0], args[1]
@@ -443,7 +449,8 @@ if __name__ == '__main__':
                     # the invocation string includes the "<|start_of_turn|>"
                     # token, but the adapters themselves were trained to
                     # activate _after_ that first token, so we drop it here.
-                    alora_invocation_tokens = tokenizer(invocation_string)["input_ids"][1:]  # ty: ignore[call-non-callable]
+                    assert tokenizer is not None
+                    alora_invocation_tokens = tokenizer(invocation_string)["input_ids"][1:]
                 if alora_invocation_tokens:
                     logger.debug("GGUF KV: %s = %s", gguf.Keys.Adapter.ALORA_INVOCATION_TOKENS, alora_invocation_tokens)
                     self.gguf_writer.add_key_value(

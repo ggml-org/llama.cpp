@@ -62,6 +62,7 @@ fn calc_softmax_term(kv_idx: u32, slope: f32, has_bias: bool, apply_mask: bool) 
 
 @compute @workgroup_size(WG_SIZE)
 fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
     @builtin(subgroup_id) subgroup_id: u32,
     @builtin(subgroup_size) subgroup_size: u32,
@@ -83,11 +84,15 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
     let dst2_stride = HEAD_DIM_V * params.n_heads;
     let dst3_stride = dst2_stride * params.seq_len_q;
 
-    let iwg = wg_id.x % params.nwg;
-    let base_wg_id = wg_id.x / params.nwg;
+    let wg_idx = wg_id.y * num_wg.x + wg_id.x;
+    let iwg = wg_idx % params.nwg;
+    let base_wg_id = wg_idx / params.nwg;
 
     // batch index
     let batch_idx = base_wg_id / wg_per_batch;
+    if (batch_idx >= params.n_batches) {
+        return;
+    }
     let q_batch_offset = params.offset_q + batch_idx * params.stride_q3;
     let k_batch_offset = params.offset_k + batch_idx * params.stride_k3;
     let v_batch_offset = params.offset_v + batch_idx * params.stride_v3;
@@ -107,7 +112,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 
 #ifdef MASK
     // mask offset
-    let mask_global_offset = params.offset_mask + batch_idx * params.stride_mask3 + q_row_start * params.seq_len_kv;
+    let mask_global_offset = params.offset_mask + (batch_idx % params.mask_ne3) * params.stride_mask3 + (head_idx % params.mask_ne2) * params.stride_mask2 + q_row_start * params.seq_len_kv;
 #endif
 
     let head = f32(head_idx);
@@ -128,8 +133,9 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
 #ifdef BLK
         let q_blk = q_row_start;
         let kv_blk = kv_tile / KV_TILE;
-        let blk_batch = select(0u, batch_idx, params.stride_mask3 > 0u);
-        let blk_idx = params.blk_base + (blk_batch * params.blk_nblk1 + q_blk) * params.blk_nblk0 + kv_blk;
+        let blk_batch = batch_idx % params.mask_ne3;
+        let blk_head = head_idx % params.mask_ne2;
+        let blk_idx = params.blk_base + ((blk_batch * params.mask_ne2 + blk_head) * params.blk_nblk1 + q_blk) * params.blk_nblk0 + kv_blk;
         let blk_state_local = blk[blk_idx];
 #else
         let blk_state_local = 1u;

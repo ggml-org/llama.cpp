@@ -41,13 +41,14 @@ void quantize_q2_0(device const float * src, device block_q2_0 & dst) {
     }
 }
 
-void quantize_q4_0(device const float * src, device block_q4_0 & dst) {
+template<typename T>
+void quantize_q4_0(device const T * src, device block_q4_0 & dst) {
 #pragma METAL fp math_mode(safe)
     float amax = 0.0f; // absolute max
     float max  = 0.0f;
 
     for (int j = 0; j < QK4_0; j++) {
-        const float v = src[j];
+        const float v = (float) src[j];
         if (amax < fabs(v)) {
             amax = fabs(v);
             max  = v;
@@ -60,8 +61,8 @@ void quantize_q4_0(device const float * src, device block_q4_0 & dst) {
     dst.d = d;
 
     for (int j = 0; j < QK4_0/2; ++j) {
-        const float x0 = src[0       + j]*id;
-        const float x1 = src[QK4_0/2 + j]*id;
+        const float x0 = (float) src[0       + j]*id;
+        const float x1 = (float) src[QK4_0/2 + j]*id;
 
         const uint8_t xi0 = MIN(15, (int8_t)(x0 + 8.5f));
         const uint8_t xi1 = MIN(15, (int8_t)(x1 + 8.5f));
@@ -71,13 +72,14 @@ void quantize_q4_0(device const float * src, device block_q4_0 & dst) {
     }
 }
 
-void quantize_q4_1(device const float * src, device block_q4_1 & dst) {
+template<typename T>
+void quantize_q4_1(device const T * src, device block_q4_1 & dst) {
 #pragma METAL fp math_mode(safe)
     float min = FLT_MAX;
     float max = -FLT_MAX;
 
     for (int j = 0; j < QK4_1; j++) {
-        const float v = src[j];
+        const float v = (float) src[j];
         if (min > v) min = v;
         if (max < v) max = v;
     }
@@ -89,8 +91,8 @@ void quantize_q4_1(device const float * src, device block_q4_1 & dst) {
     dst.m = min;
 
     for (int j = 0; j < QK4_1/2; ++j) {
-        const float x0 = (src[0       + j] - min)*id;
-        const float x1 = (src[QK4_1/2 + j] - min)*id;
+        const float x0 = ((float) src[0       + j] - min)*id;
+        const float x1 = ((float) src[QK4_1/2 + j] - min)*id;
 
         const uint8_t xi0 = MIN(15, (int8_t)(x0 + 0.5f));
         const uint8_t xi1 = MIN(15, (int8_t)(x1 + 0.5f));
@@ -100,13 +102,14 @@ void quantize_q4_1(device const float * src, device block_q4_1 & dst) {
     }
 }
 
-void quantize_q5_0(device const float * src, device block_q5_0 & dst) {
+template<typename T>
+void quantize_q5_0(device const T * src, device block_q5_0 & dst) {
 #pragma METAL fp math_mode(safe)
     float amax = 0.0f; // absolute max
     float max  = 0.0f;
 
     for (int j = 0; j < QK5_0; j++) {
-        const float v = src[j];
+        const float v = (float) src[j];
         if (amax < fabs(v)) {
             amax = fabs(v);
             max  = v;
@@ -120,8 +123,8 @@ void quantize_q5_0(device const float * src, device block_q5_0 & dst) {
 
     uint32_t qh = 0;
     for (int j = 0; j < QK5_0/2; ++j) {
-        const float x0 = src[0       + j]*id;
-        const float x1 = src[QK5_0/2 + j]*id;
+        const float x0 = (float) src[0       + j]*id;
+        const float x1 = (float) src[QK5_0/2 + j]*id;
 
         const uint8_t xi0 = MIN(31, (int8_t)(x0 + 16.5f));
         const uint8_t xi1 = MIN(31, (int8_t)(x1 + 16.5f));
@@ -138,13 +141,14 @@ void quantize_q5_0(device const float * src, device block_q5_0 & dst) {
     }
 }
 
-void quantize_q5_1(device const float * src, device block_q5_1 & dst) {
+template<typename T>
+void quantize_q5_1(device const T * src, device block_q5_1 & dst) {
 #pragma METAL fp math_mode(safe)
-    float max = src[0];
-    float min = src[0];
+    float max = (float) src[0];
+    float min = (float) src[0];
 
     for (int j = 1; j < QK5_1; j++) {
-        const float v = src[j];
+        const float v = (float) src[j];
         min = v < min ? v : min;
         max = v > max ? v : max;
     }
@@ -157,8 +161,8 @@ void quantize_q5_1(device const float * src, device block_q5_1 & dst) {
 
     uint32_t qh = 0;
     for (int j = 0; j < QK5_1/2; ++j) {
-        const float x0 = (src[0       + j] - min)*id;
-        const float x1 = (src[QK5_1/2 + j] - min)*id;
+        const float x0 = ((float) src[0       + j] - min)*id;
+        const float x1 = ((float) src[QK5_1/2 + j] - min)*id;
 
         const uint8_t xi0 = (uint8_t)(x0 + 0.5f);
         const uint8_t xi1 = (uint8_t)(x1 + 0.5f);
@@ -175,12 +179,13 @@ void quantize_q5_1(device const float * src, device block_q5_1 & dst) {
     }
 }
 
-void quantize_q8_0(device const float * src, device block_q8_0 & dst) {
+template<typename T>
+void quantize_q8_0(device const T * src, device block_q8_0 & dst) {
 #pragma METAL fp math_mode(safe)
     float amax = 0.0f; // absolute max
 
     for (int j = 0; j < QK8_0; j++) {
-        const float v = src[j];
+        const float v = (float) src[j];
         amax = MAX(amax, fabs(v));
     }
 
@@ -190,19 +195,20 @@ void quantize_q8_0(device const float * src, device block_q8_0 & dst) {
     dst.d = d;
 
     for (int j = 0; j < QK8_0; ++j) {
-        const float x0 = src[j]*id;
+        const float x0 = (float) src[j]*id;
 
         dst.qs[j] = round(x0);
     }
 }
 
-void quantize_iq4_nl(device const float * src, device block_iq4_nl & dst) {
+template<typename T>
+void quantize_iq4_nl(device const T * src, device block_iq4_nl & dst) {
 #pragma METAL fp math_mode(safe)
     float amax = 0.0f; // absolute max
     float max  = 0.0f;
 
     for (int j = 0; j < QK4_NL; j++) {
-        const float v = src[j];
+        const float v = (float) src[j];
         if (amax < fabs(v)) {
             amax = fabs(v);
             max  = v;
@@ -214,8 +220,8 @@ void quantize_iq4_nl(device const float * src, device block_iq4_nl & dst) {
 
     float sumqx = 0, sumq2 = 0;
     for (int j = 0; j < QK4_NL/2; ++j) {
-        const float x0 = src[0        + j]*id;
-        const float x1 = src[QK4_NL/2 + j]*id;
+        const float x0 = (float) src[0        + j]*id;
+        const float x1 = (float) src[QK4_NL/2 + j]*id;
 
         const uint8_t xi0 = best_index_int8(16, kvalues_iq4nl_f, x0);
         const uint8_t xi1 = best_index_int8(16, kvalues_iq4nl_f, x1);
@@ -224,9 +230,9 @@ void quantize_iq4_nl(device const float * src, device block_iq4_nl & dst) {
 
         const float v0 = kvalues_iq4nl_f[xi0];
         const float v1 = kvalues_iq4nl_f[xi1];
-        const float w0 = src[0        + j]*src[0        + j];
-        const float w1 = src[QK4_NL/2 + j]*src[QK4_NL/2 + j];
-        sumqx += w0*v0*src[j] + w1*v1*src[QK4_NL/2 + j];
+        const float w0 = (float) src[0        + j]*(float) src[0        + j];
+        const float w1 = (float) src[QK4_NL/2 + j]*(float) src[QK4_NL/2 + j];
+        sumqx += w0*v0*(float) src[j] + w1*v1*(float) src[QK4_NL/2 + j];
         sumq2 += w0*v0*v0 + w1*v1*v1;
 
     }

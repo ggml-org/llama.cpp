@@ -3,7 +3,7 @@
 // Chatterbox generation graphs: flow encoder, cfm estimator, s3 tokenizer and hift vocoder
 
 // x [C, T]: y = W x + b with torch Linear weights stored as [in, out]
-ggml_tensor * clip_graph_chatterbox_base::cbx_linear(ggml_tensor * w, ggml_tensor * b, ggml_tensor * x) const {
+ggml_tensor * mtmd_graph_chatterbox_base::cbx_linear(ggml_tensor * w, ggml_tensor * b, ggml_tensor * x) const {
     ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
     if (b) {
         y = ggml_add(ctx0, y, b);
@@ -12,18 +12,11 @@ ggml_tensor * clip_graph_chatterbox_base::cbx_linear(ggml_tensor * w, ggml_tenso
 }
 
 // conv1d over time with asymmetric zero padding: x [C, T] -> [OC, T_out], kernel [K, IC, OC]
-ggml_tensor * clip_graph_chatterbox_base::cbx_conv1d(ggml_tensor * k, ggml_tensor * b, ggml_tensor * x,
+ggml_tensor * mtmd_graph_chatterbox_base::cbx_conv1d(ggml_tensor * k, ggml_tensor * b, ggml_tensor * x,
                                                      int stride, int pad_l, int pad_r) const {
     ggml_tensor * xt = ggml_cont(ctx0, ggml_transpose(ctx0, x)); // [T, C]
-    if (pad_l > 0) {
-        ggml_tensor * z = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, pad_l, xt->ne[1]);
-        z = ggml_scale(ctx0, z, 0.0f);
-        xt = ggml_concat(ctx0, z, xt, 0);
-    }
-    if (pad_r > 0) {
-        ggml_tensor * z = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, pad_r, xt->ne[1]);
-        z = ggml_scale(ctx0, z, 0.0f);
-        xt = ggml_concat(ctx0, xt, z, 0);
+    if (pad_l > 0 || pad_r > 0) {
+        xt = ggml_pad_ext(ctx0, xt, pad_l, pad_r, 0, 0, 0, 0, 0, 0);
     }
     ggml_tensor * y = ggml_conv_1d(ctx0, k, xt, stride, 0, 1); // [T_out, OC]
     y = ggml_cont(ctx0, ggml_transpose(ctx0, y));              // [OC, T_out]
@@ -34,7 +27,7 @@ ggml_tensor * clip_graph_chatterbox_base::cbx_conv1d(ggml_tensor * k, ggml_tenso
 }
 
 // x [C, T] -> symmetric-padded dilated conv -> [OC, T]
-ggml_tensor * clip_graph_chatterbox_base::cbx_conv1d_dil(ggml_tensor * k, ggml_tensor * b, ggml_tensor * x,
+ggml_tensor * mtmd_graph_chatterbox_base::cbx_conv1d_dil(ggml_tensor * k, ggml_tensor * b, ggml_tensor * x,
                                                          int pad, int dil) const {
     ggml_tensor * xt = ggml_cont(ctx0, ggml_transpose(ctx0, x));
     ggml_tensor * y = ggml_conv_1d(ctx0, k, xt, 1, pad, dil);
@@ -49,9 +42,7 @@ ggml_tensor * clip_graph_chatterbox_base::cbx_conv1d_dil(ggml_tensor * k, ggml_t
 // same buffer walk as the espnet rel_shift: pad one column, drop the first row, keep the first T columns
 static ggml_tensor * cbx_rel_shift(ggml_context * ctx0, ggml_tensor * bd, int T) {
     const int H = (int) bd->ne[2];
-    ggml_tensor * z = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, T, H);
-    z = ggml_scale(ctx0, z, 0.0f);
-    ggml_tensor * p = ggml_cont(ctx0, ggml_concat(ctx0, z, bd, 0));           // [2T, T, H]
+    ggml_tensor * p = ggml_pad_ext(ctx0, bd, 1, 0, 0, 0, 0, 0, 0, 0);          // [2T, T, H]
     p = ggml_reshape_3d(ctx0, p, T, 2 * T, H);                                // [T, 2T, H]
     p = ggml_view_3d(ctx0, p, T, 2 * T - 1, H, p->nb[1], p->nb[2], p->nb[1]); // drop first row
     p = ggml_cont(ctx0, p);
@@ -61,7 +52,7 @@ static ggml_tensor * cbx_rel_shift(ggml_context * ctx0, ggml_tensor * bd, int T)
 }
 
 // espnet rel-pos self attention block, pre-norm, x [512, T], pos [512, 2T-1]
-ggml_tensor * clip_graph_chatterbox::enc_layer(const clip_chatterbox::enc_layer & l, ggml_tensor * x,
+ggml_tensor * mtmd_graph_chatterbox::enc_layer(const mtmd_chatterbox::enc_layer & l, ggml_tensor * x,
                                                ggml_tensor * pos, int T) {
     const int n_head = 8;
     const int d_head = 64;
@@ -121,14 +112,14 @@ static ggml_tensor * cbx_mish(ggml_context * ctx0, ggml_tensor * x) {
 }
 
 // causal block: conv k3 left-padded, layer norm over channels, mish; x [C, T]
-ggml_tensor * clip_graph_chatterbox::causal_block(const clip_chatterbox::causal_block & b, ggml_tensor * x) {
+ggml_tensor * mtmd_graph_chatterbox::causal_block(const mtmd_chatterbox::causal_block & b, ggml_tensor * x) {
     x = cbx_conv1d(b.conv_w, b.conv_b, x, 1, (int) b.conv_w->ne[0] - 1, 0);
     x = build_norm(x, b.norm_w, b.norm_b, NORM_TYPE_NORMAL, 1e-5f, -1);
     return cbx_mish(ctx0, x);
 }
 
 // resnet block with time conditioning; x [C, T], temb [1024]
-ggml_tensor * clip_graph_chatterbox::resnet(const clip_chatterbox::resnet & r, ggml_tensor * x, ggml_tensor * temb) {
+ggml_tensor * mtmd_graph_chatterbox::resnet(const mtmd_chatterbox::resnet & r, ggml_tensor * x, ggml_tensor * temb) {
     ggml_tensor * h = causal_block(r.block1, x);
     ggml_tensor * tproj = cbx_linear(r.mlp_w, r.mlp_b, cbx_mish(ctx0, temb));
     h = ggml_add(ctx0, h, tproj); // broadcast [256, 1] over T
@@ -138,7 +129,7 @@ ggml_tensor * clip_graph_chatterbox::resnet(const clip_chatterbox::resnet & r, g
 }
 
 // diffusers-style transformer block, full attention; x [256, T]
-ggml_tensor * clip_graph_chatterbox::tfm_block(const clip_chatterbox::tfm_block & b, ggml_tensor * x) {
+ggml_tensor * mtmd_graph_chatterbox::tfm_block(const mtmd_chatterbox::tfm_block & b, ggml_tensor * x) {
     const int n_head = 8;
     const int d_head = 64;
     const int T = (int) x->ne[1];
@@ -157,7 +148,7 @@ ggml_tensor * clip_graph_chatterbox::tfm_block(const clip_chatterbox::tfm_block 
 }
 
 // one estimator evaluation; x_noise, mu, cond [80, T], spks [80], temb [1024]
-ggml_tensor * clip_graph_chatterbox::estimator(ggml_tensor * x_noise, ggml_tensor * mu, ggml_tensor * spks,
+ggml_tensor * mtmd_graph_chatterbox::estimator(ggml_tensor * x_noise, ggml_tensor * mu, ggml_tensor * spks,
                                                ggml_tensor * cond, ggml_tensor * temb, int T) {
     const auto & c = model.cbx;
 
@@ -199,7 +190,7 @@ ggml_tensor * clip_graph_chatterbox::estimator(ggml_tensor * x_noise, ggml_tenso
 }
 
 // s3 tokenizer encoder: log-mel [T, 128] -> fsq code [8, T / 4], rounded to base 3 tokens on the host
-ggml_cgraph * clip_graph_chatterbox::build_s3tok(int T) {
+ggml_cgraph * mtmd_graph_chatterbox::build_s3tok(int T) {
     const auto & c = model.cbx;
     const int n_head = 20;
     const int d_head = 64;
@@ -261,14 +252,14 @@ ggml_cgraph * clip_graph_chatterbox::build_s3tok(int T) {
     return gf;
 }
 
-ggml_cgraph * clip_graph_chatterbox::build() {
-    if (gen_process == CLIP_GEN_PROCESS_TTS_VOCODE) {
+ggml_cgraph * mtmd_graph_chatterbox::build() {
+    if (gen_process == MTMD_SUBCTX_GEN_PROCESS_TTS_VOCODE) {
         return build_vocoder(vocode_n_mel, vocode_n_stft);
     }
-    if (gen_process == CLIP_GEN_PROCESS_TOKENIZE) {
+    if (gen_process == MTMD_SUBCTX_GEN_PROCESS_TOKENIZE) {
         return build_s3tok(img.nx());
     }
-    if (gen_process != CLIP_GEN_PROCESS_TTS) {
+    if (gen_process != MTMD_SUBCTX_GEN_PROCESS_TTS) {
         // load-time buffer sizing path
         ggml_tensor * inp = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
         ggml_set_name(inp, "inp_stub");
@@ -325,9 +316,7 @@ ggml_cgraph * clip_graph_chatterbox::build() {
     {
         ggml_tensor * xt = ggml_cont(ctx0, ggml_transpose(ctx0, x));            // [T1, 512]
         xt = ggml_interpolate(ctx0, xt, 2 * T1, 512, 1, 1, GGML_SCALE_MODE_NEAREST);
-        ggml_tensor * z = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 4, 512);
-        z = ggml_scale(ctx0, z, 0.0f);
-        xt = ggml_concat(ctx0, z, xt, 0);
+        xt = ggml_pad_ext(ctx0, xt, 4, 0, 0, 0, 0, 0, 0, 0);
         ggml_tensor * y = ggml_conv_1d(ctx0, c.up_conv_w, xt, 1, 0, 1);
         x = ggml_cont(ctx0, ggml_transpose(ctx0, y));                            // [512, T2]
         x = ggml_add(ctx0, x, c.up_conv_b);
@@ -355,7 +344,7 @@ ggml_cgraph * clip_graph_chatterbox::build() {
     const bool meanflow = c.time_embed_mixer_w != nullptr;
     const int n_steps = meanflow ? 2 : 10;
 
-    // span points, same schedule as the host side sinusoid fill in clip.cpp
+    // span points, same schedule as the host side sinusoid fill in mtmd-subcontext.cpp
     float span[11];
     for (int i = 0; i <= n_steps; i++) {
         const float u = (float) i / n_steps;
@@ -391,9 +380,7 @@ ggml_cgraph * clip_graph_chatterbox::build() {
     ggml_tensor * pf = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 80, n_prompt_mel);
     ggml_set_name(pf, "inp_prompt_feat");
     ggml_set_input(pf);
-    ggml_tensor * zc = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 80, T2 - n_prompt_mel);
-    zc = ggml_scale(ctx0, zc, 0.0f);
-    ggml_tensor * cond = ggml_concat(ctx0, pf, zc, 1); // [80, T2]
+    ggml_tensor * cond = ggml_pad_ext(ctx0, pf, 0, 0, 0, T2 - n_prompt_mel, 0, 0, 0, 0); // [80, T2]
     // raw 192-dim campplus x-vector, normalized then through the flow speaker affine
     ggml_tensor * xvec = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 192);
     ggml_set_name(xvec, "inp_xvec");
@@ -454,7 +441,7 @@ static ggml_tensor * cbx_snake(ggml_context * ctx0, ggml_tensor * x, ggml_tensor
 }
 
 // hifigan-snake resblock; kernels with dilations 1/3/5 on convs1, 1 on convs2
-ggml_tensor * clip_graph_chatterbox::hift_resblock(const clip_chatterbox::hift_res & r, ggml_tensor * x) {
+ggml_tensor * mtmd_graph_chatterbox::hift_resblock(const mtmd_chatterbox::hift_res & r, ggml_tensor * x) {
     static const int dil[3] = {1, 3, 5};
     for (size_t j = 0; j < r.units.size(); j++) {
         const auto & u = r.units[j];
@@ -471,7 +458,7 @@ ggml_tensor * clip_graph_chatterbox::hift_resblock(const clip_chatterbox::hift_r
 }
 
 // mel [80, T] + source stft [18, T_stft] -> conv_post output [18, T_stft2]
-ggml_cgraph * clip_graph_chatterbox::build_vocoder(int n_mel, int n_stft) {
+ggml_cgraph * mtmd_graph_chatterbox::build_vocoder(int n_mel, int n_stft) {
     const auto & c = model.cbx;
 
     ggml_tensor * mel = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 80, n_mel);

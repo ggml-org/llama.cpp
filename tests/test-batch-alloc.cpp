@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "../src/llama-batch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-hparams.h"
 #include "../src/llama-memory.h"
@@ -443,6 +444,37 @@ static void test_content_types(testing & t) {
 static void test_mixed(testing & t) {
     llama_vocab vocab;
 
+    t.test("tensor_rows", [&](testing & t) {
+        batch_builder bb;
+        ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+        auto * src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 64);
+        auto * dst = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 4);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        for (int pass = 0; pass < 2; ++pass) {
+            bb.b.clear();
+            const float rows[] = { 10.0f + pass, 11, 20, 21, 30, 31, 40, 41 };
+            ggml_backend_tensor_set(src, rows, 0, sizeof(rows));
+            for (int i = 0; i < 4; ++i) {
+                t.assert_equal(i, llama_batch_ext_add_embd_tensor(&bb.b, i%2, src, i, 1));
+                const llama_pos pos = i/2;
+                bb.b.set_token_pos(i, &pos);
+            }
+            t.assert_equal(-1, llama_batch_ext_add_embd_tensor(&bb.b, 0, src, 0, 64));
+            ggml_backend_tensor_memset(src, 0, 0, sizeof(rows));
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            llama_ubatch ub = ba.split_equal(4, false, 0);
+            t.assert_equal(4u, ub.n_tokens);
+            ub.set_input_embd(dst);
+            float out[8];
+            ggml_backend_tensor_get(dst, out, 0, sizeof(out));
+            const int order[] = { 0, 2, 1, 3 };
+            for (int i = 0; i < 8; ++i) {
+                t.assert_equal(rows[2*order[i/2] + i%2], out[i]);
+            }
+        }
+    });
+
     t.test("rejected_unless_allowed", [&](testing & t) {
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
         bb.add_tok(3, 0, 0, false);
@@ -723,6 +755,81 @@ static void test_split(testing & t) {
     });
 }
 
+static void test_spans(testing & t) {
+    llama_vocab vocab;
+
+    t.test("spans_types_and_ranges", [&](testing & t) {
+        batch_builder bb;
+        const int32_t spans[] = { 5, 5, 2, 2, 2, 0, 9 };
+        for (int i = 0; i < 7; ++i) {
+            t.assert_true(bb.b.set_span(bb.add(i, {0}, true), spans[i]));
+        }
+        t.assert_true(bb.b.set_span_type(2, 4));
+        t.assert_true(bb.b.set_attn_scope(6, 3));
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_true(ba.has_spans());
+
+        const llama_ubatch ub = ba.split_simple(8);
+        const auto res = llama_ubatch_get_spans(ub);
+        t.assert_equal(3u, (uint32_t) res.size());
+
+        const int32_t expected[3][4] = { { 5, 0, 0, 2 }, { 2, 4, 2, 5 }, { 9, 0, 6, 7 } }; // id, type, start, end
+        for (size_t i = 0; i < res.size(); ++i) {
+            t.assert_equal(expected[i][0], res[i].id);
+            t.assert_equal(expected[i][1], res[i].type);
+            t.assert_equal(expected[i][2], res[i].start);
+            t.assert_equal(expected[i][3], res[i].end);
+        }
+        t.assert_equal(0, ub.attn_scope[0]);
+        t.assert_equal(3, ub.attn_scope[6]);
+    });
+
+    t.test("no_span", [&](testing & t) {
+        batch_builder bb;
+        bb.add(0, {0}, true);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_true(!ba.has_spans());
+
+        const llama_ubatch ub = ba.split_simple(8);
+        t.assert_true(ub.span == nullptr && ub.attn_scope == nullptr);
+        t.assert_true(llama_ubatch_get_spans(ub).empty());
+    });
+
+    t.test("rejects_span_in_two_runs", [&](testing & t) {
+        batch_builder bb;
+        const int32_t spans[] = { 1, 2, 1 };
+        for (int i = 0; i < 3; ++i) {
+            bb.b.set_span(bb.add(i, {0}, true), spans[i]);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(!ba.init(bb.b, vocab, false));
+    });
+
+    t.test("rejects_span_over_two_sequences", [&](testing & t) {
+        batch_builder bb;
+        bb.b.set_span(bb.add(0, {0}, true), 1);
+        bb.b.set_span(bb.add(0, {1}, true), 1);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(!ba.init(bb.b, vocab, false));
+    });
+
+    t.test("rejects_invalid_args", [&](testing & t) {
+        batch_builder bb;
+        const int32_t idx = bb.add(0, {0}, true);
+        t.assert_true(!bb.b.set_span(idx + 1, 1));
+        t.assert_true(!bb.b.set_span(idx, -1));
+        t.assert_true(!bb.b.set_span_type(0, 0));
+        t.assert_true(!bb.b.set_span_type(1, 5));
+        t.assert_true(!bb.b.set_attn_scope(idx, -1));
+    });
+}
+
 static void test_keep_tail(testing & t) {
     llama_vocab vocab;
 
@@ -910,7 +1017,7 @@ static void test_mrope(testing & t) {
         auto try_pos = [&](llama_pos p0) {
             batch_builder bb(n_embd, &mem, 4, n_pos);
 
-            const llama_pos pos[n_pos] = { p0, 1, 1, 0 };
+            const llama_pos pos[] = { p0, 1, 1, 0 };
             bb.add_embd(pos, {0}, true);
 
             return ba.init(bb.b, vocab, false);
@@ -978,7 +1085,9 @@ static void test_compat(testing & t) {
         mem.ranges[0] = {0, 9};
 
         llama_token token[3] = { 5, 6, 7 };
-        llama_batch lb = llama_batch_get_one(token, 3);
+        llama_batch lb = {};
+        lb.n_tokens = 3;
+        lb.token    = token;
 
         batch_builder bb(2, &mem, 4, 1, /*n_vocab*/ 100);
         llama_batch_compat::init(bb.b, lb);
@@ -999,7 +1108,9 @@ static void test_compat(testing & t) {
 
     t.test("auto_pos_starts_at_zero_without_memory", [&](testing & t) {
         llama_token token[2] = { 5, 6 };
-        llama_batch lb = llama_batch_get_one(token, 2);
+        llama_batch lb = {};
+        lb.n_tokens = 2;
+        lb.token    = token;
 
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
         llama_batch_compat::init(bb.b, lb);
@@ -1196,6 +1307,7 @@ int main(int argc, char ** argv) {
     t.test("mixed",          test_mixed);
     t.test("compat",         test_compat);
     t.test("split",          test_split);
+    t.test("spans",          test_spans);
     t.test("keep_tail",      test_keep_tail);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);

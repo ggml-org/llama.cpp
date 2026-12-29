@@ -48,7 +48,6 @@ examples:
             - all-globs-to-all-files:
                 - '!tools/server/**'
                 - '!tools/mtmd/**'
-                - '!tools/ui/**'
 testing:
     - changed-files:
         - any-glob-to-any-file:
@@ -72,7 +71,7 @@ android:
 server/ui:
     - changed-files:
         - any-glob-to-any-file:
-            - tools/ui/**
+            - ui/**
 server:
     - changed-files:
         - any-glob-to-any-file:
@@ -99,6 +98,13 @@ model:
     - changed-files:
         - any-glob-to-any-file:
             - src/models/**
+moe-cache:
+    - changed-files:
+        - any-glob-to-any-file:
+            - src/llama-moe-cache.*
+            - scripts/moe-cache-tune.py
+            - docs/moe-cache.md
+            - tests/test-moe-cache-ops.cpp
 nix:
     - changed-files:
         - any-glob-to-any-file:
@@ -140,3 +146,9 @@ OpenVINO:
             - ggml/include/ggml-openvino.h
             - ggml/src/ggml-openvino/**
             - docs/backend/OPENVINO.md
+HRX:
+    - changed-files:
+        - any-glob-to-any-file:
+            - ggml/include/ggml-hrx.h
+            - ggml/src/ggml-hrx/**
+            - docs/backend/HRX.md

@@ -28,7 +28,9 @@ void llama_model_grovemoe::load_arch_tensors(llama_model_loader &) {
 
     GGML_ASSERT(n_expert > 0 && "n_expert must be > 0 for GROVEMOE");
     GGML_ASSERT(n_expert_used > 0 && "n_expert_used must be > 0 for GROVEMOE");
-    GGML_ASSERT(hparams.n_group_experts > 0 && "n_group_experts must be > 0 for GROVEMOE");
+    if (hparams.n_group_experts == 0 || n_expert % hparams.n_group_experts != 0) {
+        throw std::runtime_error("n_group_experts must be > 0 and divide n_expert for GROVEMOE");
+    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -112,7 +114,7 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :
             cb(Vcur, "Vcur", il);
 
             cur = build_attn(inp_attn,
-                    model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
+                    model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
         }
 
@@ -145,16 +147,19 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :
                 il,
                 probs);
         cb(moe_out, "ffn_moe_out", il);
+
+        // the adjugate experts take the same input as the experts above, not their output
+        ggml_tensor * moe_inp = cur;
         cur = moe_out;
 
         // TODO: Only do the expert selection and weights once
-        moe_out = build_moe_ffn(cur,
+        moe_out = build_moe_ffn(moe_inp,
                     nullptr,
                     model.layers[il].ffn_up_chexps,
                     model.layers[il].ffn_gate_chexps,
                     model.layers[il].ffn_down_chexps,
                     nullptr,
-                    n_chunk_expert, n_expert_used > n_chunk_expert ? n_chunk_expert : n_expert_used,
+                    n_chunk_expert, n_expert_used,
                     LLM_FFN_SILU, true,
                     hparams.expert_weights_scale,
                     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
@@ -182,7 +187,7 @@ llama_model_grovemoe::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

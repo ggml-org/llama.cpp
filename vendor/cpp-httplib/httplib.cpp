@@ -88,6 +88,127 @@ std::string Result::read_all() {
 
 } // namespace stream
 
+namespace detail {
+
+SSEParser::SSEParser(std::string last_event_id, EventHandler on_event,
+                            IdHandler on_id, RetryHandler on_retry,
+                            size_t max_event_length)
+    : on_event_(std::move(on_event)), on_id_(std::move(on_id)),
+      on_retry_(std::move(on_retry)), max_event_length_(max_event_length) {
+  msg_.id = std::move(last_event_id);
+}
+
+bool SSEParser::parse(const char *buf, size_t n,
+                             const std::function<bool()> &interrupted) {
+  // What is left in the buffer has no line ending
+  auto search_pos = buffer_.size();
+  buffer_.append(buf, n);
+
+  // A line ends with \r\n, \n or \r per the SSE spec
+  auto is_eol = [](char c) { return c == '\r' || c == '\n'; };
+  const auto *begin = buffer_.data();
+  const auto *end = begin + buffer_.size();
+  size_t line_start = 0;
+
+  for (auto p = std::find_if(begin + search_pos, end, is_eol); p != end;
+       p = std::find_if(p + 1, end, is_eol)) {
+    auto eol_pos = static_cast<size_t>(p - begin);
+    auto line = buffer_.substr(line_start, eol_pos - line_start);
+    line_start = eol_pos + 1;
+
+    // The \n of a \r\n may arrive in a later chunk than its \r
+    auto is_lf_of_crlf = after_cr_ && line.empty() && *p == '\n';
+    after_cr_ = *p == '\r';
+    if (is_lf_of_crlf) { continue; }
+
+    // A UTF-8 BOM at the start of the stream is ignored per the SSE spec
+    if (first_line_) {
+      first_line_ = false;
+      if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) { line.erase(0, 3); }
+    }
+
+    parse_line(line);
+
+    // Only between events, so that none is lost after its id was reported
+    if (line.empty() && interrupted && interrupted()) {
+      buffer_.clear();
+      return true;
+    }
+  }
+
+  // Keep unprocessed data in buffer
+  buffer_.erase(0, line_start);
+
+  return max_event_length_ == 0 ||
+         buffer_.size() + msg_.data.size() <= max_event_length_;
+}
+
+void SSEParser::parse_line(const std::string &line) {
+  // Blank line signals end of event
+  if (line.empty()) {
+    // The id counts for Last-Event-ID even for an event that has no data. An
+    // empty id clears it.
+    if (has_id_ && on_id_) { on_id_(msg_.id); }
+
+    // An event without a data field is not dispatched
+    if (has_data_ && on_event_) { on_event_(msg_); }
+
+    // The last event ID stays for the events that follow
+    msg_.event = "message";
+    msg_.data.clear();
+    has_data_ = false;
+    has_id_ = false;
+    return;
+  }
+
+  // Lines starting with ':' are comments (ignored)
+  if (line[0] == ':') { return; }
+
+  // Find the colon separator
+  auto colon_pos = line.find(':');
+  auto field = line.substr(0, colon_pos);
+  std::string value;
+
+  // Value starts after colon, skip optional single space
+  if (colon_pos != std::string::npos && colon_pos + 1 < line.size()) {
+    auto value_start = colon_pos + 1;
+    if (line[value_start] == ' ') { value_start++; }
+    value = line.substr(value_start);
+  }
+
+  // Handle known fields
+  if (field == "event") {
+    // An empty event type is dispatched as "message" per the SSE spec
+    msg_.event = value.empty() ? std::string("message") : std::move(value);
+  } else if (field == "data") {
+    // Multiple data lines are concatenated with newlines
+    if (has_data_) { msg_.data += "\n"; }
+    msg_.data += value;
+    has_data_ = true;
+  } else if (field == "id") {
+    // An id that cannot be sent back as Last-Event-ID is ignored, including one
+    // that makes the header line longer than this library's server accepts.
+    // Empty id is valid (clears the last event ID)
+    constexpr auto line_overhead = str_len("Last-Event-ID: \r\n");
+    if (fields::is_field_value(value) &&
+        value.size() + line_overhead <= CPPHTTPLIB_HEADER_MAX_LENGTH) {
+      msg_.id = value;
+      has_id_ = true;
+    }
+  } else if (field == "retry") {
+    // Parse retry interval in milliseconds
+    // Per the SSE spec, a value that is not all ASCII digits is ignored.
+    if (is_numeric(value)) {
+      int v = 0;
+      auto res = from_chars(value.data(), value.data() + value.size(), v);
+      if (res.ec == std::errc{} && on_retry_) { on_retry_(v); }
+    }
+  }
+  // Unknown fields are ignored per SSE spec
+}
+
+} // namespace detail
+
 namespace sse {
 
 // SSEMessage implementations
@@ -159,72 +280,34 @@ void SSEClient::start() {
 }
 
 void SSEClient::start_async() {
+  std::lock_guard<std::mutex> lock(async_thread_mutex_);
   running_.store(true);
   async_thread_ = std::thread([this]() { run_event_loop(); });
 }
 
 void SSEClient::stop() {
-  running_.store(false);
+  std::thread worker;
+  {
+    std::lock_guard<std::mutex> lock(async_thread_mutex_);
+    running_.store(false);
+    // A callback cannot join its own thread.
+    if (async_thread_.get_id() != std::this_thread::get_id()) {
+      worker = std::move(async_thread_);
+    }
+  }
   client_.stop(); // Cancel any pending operations
-  if (async_thread_.joinable()) { async_thread_.join(); }
-}
-
-bool SSEClient::parse_sse_line(const std::string &line, SSEMessage &msg,
-                                      int &retry_ms, bool &has_data,
-                                      bool &has_id) {
-  // Blank line signals end of event
-  if (line.empty()) { return true; }
-
-  // Lines starting with ':' are comments (ignored)
-  if (line[0] == ':') { return false; }
-
-  // Find the colon separator
-  auto colon_pos = line.find(':');
-  auto field = line.substr(0, colon_pos);
-  std::string value;
-
-  // Value starts after colon, skip optional single space
-  if (colon_pos != std::string::npos && colon_pos + 1 < line.size()) {
-    auto value_start = colon_pos + 1;
-    if (line[value_start] == ' ') { value_start++; }
-    value = line.substr(value_start);
-  }
-
-  // Handle known fields
-  if (field == "event") {
-    // An empty event type is dispatched as "message" per the SSE spec
-    msg.event = value.empty() ? std::string("message") : std::move(value);
-  } else if (field == "data") {
-    // Multiple data lines are concatenated with newlines
-    if (has_data) { msg.data += "\n"; }
-    msg.data += value;
-    has_data = true;
-  } else if (field == "id") {
-    // An id that cannot be sent back as Last-Event-ID is ignored. Empty id is
-    // valid (clears the last event ID)
-    if (detail::fields::is_field_value(value)) {
-      msg.id = value;
-      has_id = true;
-    }
-  } else if (field == "retry") {
-    // Parse retry interval in milliseconds
-    // Per the SSE spec, a value that is not all ASCII digits is ignored.
-    if (detail::is_numeric(value)) {
-      int v = 0;
-      auto res =
-          detail::from_chars(value.data(), value.data() + value.size(), v);
-      if (res.ec == std::errc{}) { retry_ms = v; }
-    }
-  }
-  // Unknown fields are ignored per SSE spec
-
-  return false;
+  // Without the lock, since a callback may be calling stop() too.
+  if (worker.joinable()) { worker.join(); }
 }
 
 void SSEClient::run_event_loop() {
   auto reconnect_count = 0;
 
-  while (running_.load()) {
+  for (;;) {
+    // Before the check, so that a stop() after it ends the request
+    auto stop_count = client_.cli_->stop_count_.load();
+    if (!running_.load()) { break; }
+
     // Build headers, including Last-Event-ID if we have one
     Headers request_headers;
     {
@@ -237,18 +320,17 @@ void SSEClient::run_event_loop() {
 
     // Open streaming connection. An event stream has no end, so each event is
     // bounded instead of the whole body.
-    auto handle = client_.open_stream("GET", path_, {}, request_headers);
+    auto handle =
+        client_.cli_->open_stream_("GET", path_, request_headers, stop_count);
     handle.body_reader_.payload_max_length = 0;
-    // stop() ends a read that is waiting for the next event
-    if (handle.stream_) {
-      handle.stream_->set_read_interrupt([this] { return !running_.load(); });
-    }
+    auto interrupted = [this] { return !running_.load(); };
+    if (handle.stream_) { handle.stream_->set_read_interrupt(interrupted); }
     stream::Result result{std::move(handle)};
 
     // Connection error handling
     if (!result) {
       connected_.store(false);
-      if (on_error_) { on_error_(result.error()); }
+      if (running_.load() && on_error_) { on_error_(result.error()); }
 
       if (!should_reconnect(reconnect_count)) { break; }
       wait_for_reconnect();
@@ -281,72 +363,17 @@ void SSEClient::run_event_loop() {
     if (on_open_) { on_open_(); }
 
     // Event receiving loop
-    std::string buffer;
-    SSEMessage current_msg;
-    auto has_data = false;
-    auto has_id = false;
-    auto first_line = true;
-    auto after_cr = false;
+    detail::SSEParser parser(
+        last_event_id(), [this](const SSEMessage &msg) { dispatch_event(msg); },
+        [this](const std::string &id) {
+          std::lock_guard<std::mutex> lock(last_event_id_mutex_);
+          last_event_id_ = id;
+        },
+        [this](int retry_ms) { reconnect_interval_ms_ = retry_ms; });
     auto event_too_long = false;
 
     while (running_.load() && result.next()) {
-      // What is left in the buffer has no line ending
-      auto search_pos = buffer.size();
-      buffer.append(result.data(), result.size());
-
-      // Process complete lines in the buffer. A line ends with \r\n, \n or \r
-      // per the SSE spec
-      size_t line_start = 0;
-      size_t eol_pos;
-
-      while ((eol_pos = buffer.find_first_of("\r\n", search_pos)) !=
-             std::string::npos) {
-        auto line = buffer.substr(line_start, eol_pos - line_start);
-        line_start = eol_pos + 1;
-        search_pos = line_start;
-
-        // The \n of a \r\n may arrive in a later chunk than its \r
-        auto is_lf_of_crlf =
-            after_cr && line.empty() && buffer[eol_pos] == '\n';
-        after_cr = buffer[eol_pos] == '\r';
-        if (is_lf_of_crlf) { continue; }
-
-        // A UTF-8 BOM at the start of the stream is ignored per the SSE spec
-        if (first_line) {
-          first_line = false;
-          if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) { line.erase(0, 3); }
-        }
-
-        // Parse the line and check if event is complete
-        auto event_complete = parse_sse_line(
-            line, current_msg, reconnect_interval_ms_, has_data, has_id);
-
-        if (event_complete) {
-          // Update last_event_id for reconnection, even for an event that
-          // has no data. An empty id clears it.
-          if (has_id) {
-            std::lock_guard<std::mutex> lock(last_event_id_mutex_);
-            last_event_id_ = current_msg.id;
-          }
-
-          // An event without a data field is not dispatched
-          if (has_data) { dispatch_event(current_msg); }
-
-          // Reset the message for the next event either way
-          current_msg.clear();
-          has_data = false;
-          has_id = false;
-        }
-      }
-
-      // Keep unprocessed data in buffer
-      buffer.erase(0, line_start);
-
-      // Neither an event nor a line still waiting for its end may grow
-      // without bound. 0 means no limit.
-      if (CPPHTTPLIB_SSE_MAX_EVENT_LENGTH > 0 &&
-          buffer.size() + current_msg.data.size() >
-              CPPHTTPLIB_SSE_MAX_EVENT_LENGTH) {
+      if (!parser.parse(result.data(), result.size(), interrupted)) {
         if (on_error_) { on_error_(Error::ExceedMaxPayloadSize); }
         event_too_long = true;
         break;
@@ -443,11 +470,13 @@ bool set_sni(session_t session, const char *hostname, bool verify_hostname);
 TlsError connect(session_t session);
 TlsError accept(session_t session);
 
-// Handshake with timeout (blocking until timeout)
+// Handshake with timeout (blocking until timeout, or until interrupted)
 bool connect_nonblocking(session_t session, socket_t sock, time_t timeout_sec,
-                         time_t timeout_usec, TlsError *err);
+                         time_t timeout_usec, TlsError *err,
+                         const std::function<bool()> &interrupted = nullptr);
 bool accept_nonblocking(session_t session, socket_t sock, time_t timeout_sec,
-                        time_t timeout_usec, TlsError *err);
+                        time_t timeout_usec, TlsError *err,
+                        const std::function<bool()> &interrupted = nullptr);
 
 // I/O (non-blocking capable)
 ssize_t read(session_t session, void *buf, size_t len, TlsError &err);
@@ -455,8 +484,10 @@ ssize_t write(session_t session, const void *buf, size_t len, TlsError &err);
 int pending(const_session_t session);
 void shutdown(session_t session, bool graceful);
 
-// Connection state
+// Connection state. A session that failed with a Fatal error counts as
+// closed, and the overload taking err reports that error in it.
 bool is_peer_closed(session_t session, socket_t sock);
+bool is_peer_closed(session_t session, socket_t sock, TlsError &err);
 
 // Certificate verification
 cert_t get_peer_cert(const_session_t session);
@@ -602,8 +633,15 @@ std::string compute_etag(const FileStat &fs,
 
 // Format time_t as HTTP-date (RFC 9110 Section 5.6.7): "Sun, 06 Nov 1994
 // 08:49:37 GMT" This implementation is defensive: it validates `mtime`, checks
-// return values from `gmtime_r`/`gmtime_s`, and ensures `strftime` succeeds.
+// return values from `gmtime_r`/`gmtime_s`, and bounds-checks the result.
 std::string file_mtime_to_http_date(time_t mtime) {
+  // Not strftime: %a and %b follow LC_TIME.
+  static const char *const day_names[] = {"Sun", "Mon", "Tue", "Wed",
+                                          "Thu", "Fri", "Sat"};
+  static const char *const month_names[] = {"Jan", "Feb", "Mar", "Apr",
+                                            "May", "Jun", "Jul", "Aug",
+                                            "Sep", "Oct", "Nov", "Dec"};
+
   if (mtime < 0) { return std::string(); }
 
   struct tm tm_buf;
@@ -612,12 +650,23 @@ std::string file_mtime_to_http_date(time_t mtime) {
 #else
   if (gmtime_r(&mtime, &tm_buf) == nullptr) { return std::string(); }
 #endif
-  char buf[64];
-  if (strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf) == 0) {
+
+  if (tm_buf.tm_wday < 0 || tm_buf.tm_wday > 6 || tm_buf.tm_mon < 0 ||
+      tm_buf.tm_mon > 11) {
     return std::string();
   }
 
-  return std::string(buf);
+  char buf[64];
+  auto len = snprintf(buf, sizeof(buf), "%s, %02d %s %04lld %02d:%02d:%02d GMT",
+                      day_names[tm_buf.tm_wday], tm_buf.tm_mday,
+                      month_names[tm_buf.tm_mon],
+                      static_cast<long long>(tm_buf.tm_year) + 1900,
+                      tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+  if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) {
+    return std::string();
+  }
+
+  return std::string(buf, static_cast<size_t>(len));
 }
 
 // Parse HTTP-date (RFC 9110 Section 5.6.7) to time_t. Returns -1 on failure.
@@ -926,67 +975,59 @@ void fill_random_bytes(unsigned char *out, size_t n) {
 bool write_websocket_frame(Stream &strm, ws::Opcode opcode,
                                   const char *data, size_t len, bool fin,
                                   bool mask) {
-  // First byte: FIN + opcode
-  uint8_t header[2];
-  header[0] = static_cast<uint8_t>((fin ? 0x80 : 0x00) |
-                                   (static_cast<uint8_t>(opcode) & 0x0F));
-
-  // Second byte: MASK + payload length
+  // The header (FIN + opcode, MASK + length, the extended length, the mask
+  // key: 14 bytes at most) goes out in one write with the payload's first
+  // chunk, so that under TCP_NODELAY a small frame is one segment, not three.
+  uint8_t header[14];
+  size_t header_len = 0;
+  header[header_len++] = static_cast<uint8_t>(
+      (fin ? 0x80 : 0x00) | (static_cast<uint8_t>(opcode) & 0x0F));
+  uint8_t mask_bit = mask ? 0x80 : 0x00;
   if (len < 126) {
-    header[1] = static_cast<uint8_t>(len);
-    if (mask) { header[1] |= 0x80; }
-    if (!write_data(strm, reinterpret_cast<char *>(header), 2)) {
-      return false;
-    }
+    header[header_len++] = static_cast<uint8_t>(len) | mask_bit;
   } else if (len <= 0xFFFF) {
-    header[1] = 126;
-    if (mask) { header[1] |= 0x80; }
-    if (!write_data(strm, reinterpret_cast<char *>(header), 2)) {
-      return false;
-    }
-    uint8_t ext[2];
-    ext[0] = static_cast<uint8_t>((len >> 8) & 0xFF);
-    ext[1] = static_cast<uint8_t>(len & 0xFF);
-    if (!write_data(strm, reinterpret_cast<char *>(ext), 2)) { return false; }
+    header[header_len++] = 126 | mask_bit;
+    header[header_len++] = static_cast<uint8_t>((len >> 8) & 0xFF);
+    header[header_len++] = static_cast<uint8_t>(len & 0xFF);
   } else {
-    header[1] = 127;
-    if (mask) { header[1] |= 0x80; }
-    if (!write_data(strm, reinterpret_cast<char *>(header), 2)) {
-      return false;
-    }
-    uint8_t ext[8];
+    header[header_len++] = 127 | mask_bit;
     for (int i = 7; i >= 0; i--) {
-      ext[7 - i] =
+      header[header_len++] =
           static_cast<uint8_t>((static_cast<uint64_t>(len) >> (i * 8)) & 0xFF);
     }
-    if (!write_data(strm, reinterpret_cast<char *>(ext), 8)) { return false; }
   }
-
+  uint8_t mask_key[4] = {0};
   if (mask) {
-    // Generate random mask key
-    uint8_t mask_key[4];
     fill_random_bytes(mask_key, sizeof(mask_key));
-    if (!write_data(strm, reinterpret_cast<char *>(mask_key), 4)) {
-      return false;
-    }
-
-    // Write masked payload in chunks
-    const size_t chunk_size = 4096;
-    std::vector<char> buf((std::min)(len, chunk_size));
-    for (size_t offset = 0; offset < len; offset += chunk_size) {
-      size_t n = (std::min)(chunk_size, len - offset);
-      for (size_t i = 0; i < n; i++) {
-        buf[i] =
-            data[offset + i] ^ static_cast<char>(mask_key[(offset + i) % 4]);
-      }
-      if (!write_data(strm, buf.data(), n)) { return false; }
-    }
-  } else {
-    if (len > 0) {
-      if (!write_data(strm, data, len)) { return false; }
-    }
+    std::copy(mask_key, mask_key + 4, header + header_len);
+    header_len += 4;
   }
 
+  // `n` bytes of the payload from `offset`, masked if they are to be, at `out`
+  auto put = [&](char *out, size_t offset, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+      out[i] = mask ? data[offset + i] ^
+                          static_cast<char>(mask_key[(offset + i) % 4])
+                    : data[offset + i];
+    }
+  };
+
+  const size_t chunk_size = 4096;
+  size_t first = (std::min)(len, chunk_size);
+  std::vector<char> buf(header_len + first);
+  std::copy(header, header + header_len, buf.begin());
+  put(buf.data() + header_len, 0, first);
+  if (!write_data(strm, buf.data(), buf.size())) { return false; }
+
+  // The rest, masked a chunk at a time, or else as it is
+  if (!mask) {
+    return first == len || write_data(strm, data + first, len - first);
+  }
+  for (size_t offset = first; offset < len; offset += chunk_size) {
+    size_t n = (std::min)(chunk_size, len - offset);
+    put(buf.data(), offset, n);
+    if (!write_data(strm, buf.data(), n)) { return false; }
+  }
   return true;
 }
 
@@ -995,122 +1036,141 @@ bool write_websocket_frame(Stream &strm, ws::Opcode opcode,
 namespace ws {
 namespace impl {
 
-// Read exactly `size` bytes. Stream::read may return less than asked for -- it
-// hands back whatever its buffer already holds -- so every multi-byte field has
-// to loop. Reading a 2-byte header with a single read() fails whenever the
-// header straddles the read buffer's boundary.
-//
-// Timeout is reported only when nothing at all was consumed. Once a byte has
-// been taken the stream sits mid-field and cannot be resumed, so a timeout
-// there is a failure like any other. (When read() fails it always records why,
+void FrameReader::reset() {
+  have_ = 0;
+  need_ = 2;
+  sized_ = false;
+  len_ = 0;
+  payload_.clear();
+}
+
+// Stream::read may return less than asked for -- it hands back whatever its
+// buffer already holds -- so each part of the frame is read in a loop, a byte
+// at a time if that is how it comes. (When read() fails it always records why,
 // so the error belongs to this call and not to an earlier one.)
-FrameRead read_exact(Stream &strm, void *buf, size_t size) {
-  auto p = static_cast<char *>(buf);
-  size_t total = 0;
-  while (total < size) {
-    auto n = strm.read(p + total, size - total);
-    if (n <= 0) {
-      auto timed_out = total == 0 && strm.get_error() == Error::Timeout;
-      return timed_out ? FrameRead::Timeout : FrameRead::Fail;
+FrameRead FrameReader::read(Stream &strm, Opcode &opcode,
+                                   std::string &payload, bool &fin,
+                                   bool expect_masked, size_t max_len) {
+  // A timeout keeps what was read; anything else ends the frame
+  auto stopped = [&]() {
+    if (strm.get_error() == Error::Timeout) { return FrameRead::Timeout; }
+    reset();
+    return FrameRead::Fail;
+  };
+  auto reject = [&](FrameRead r) {
+    reset();
+    return r;
+  };
+
+  while (have_ < need_) {
+    auto n = strm.read(reinterpret_cast<char *>(head_) + have_, need_ - have_);
+    if (n <= 0) { return stopped(); }
+    have_ += static_cast<size_t>(n);
+    if (have_ < 2 || need_ > 2) { continue; }
+
+    // RSV1, RSV2, RSV3 must be 0 when no extension is negotiated
+    if (head_[0] & 0x70) { return reject(FrameRead::ProtocolError); }
+    // RFC 6455 Section 5.5: control frames MUST NOT be fragmented and
+    // MUST have a payload length of 125 bytes or less
+    auto len7 = head_[1] & 0x7F;
+    if ((head_[0] & 0x08) && (!(head_[0] & 0x80) || len7 > 125)) {
+      return reject(FrameRead::ProtocolError);
     }
-    total += static_cast<size_t>(n);
+    auto masked = (head_[1] & 0x80) != 0;
+    if (masked != expect_masked) { return reject(FrameRead::ProtocolError); }
+    // The extended length and the mask key follow
+    need_ = 2 + (len7 == 126 ? 2 : len7 == 127 ? 8 : 0) + (masked ? 4 : 0);
   }
+
+  if (!sized_) {
+    uint64_t len = head_[1] & 0x7F;
+    if (len == 126) {
+      len = (static_cast<uint64_t>(head_[2]) << 8) | head_[3];
+    } else if (len == 127) {
+      // RFC 6455 Section 5.2: the most significant bit MUST be 0
+      if (head_[2] & 0x80) { return reject(FrameRead::ProtocolError); }
+      len = 0;
+      for (size_t i = 2; i < 10; i++) {
+        len = (len << 8) | head_[i];
+      }
+    }
+    // A max_len of 0 means no limit, as payload_max_length does, and a length
+    // size_t cannot hold (32-bit builds) is refused either way.
+    if ((max_len > 0 && len > max_len) || !detail::fits_in_size_t(len)) {
+      return reject(FrameRead::TooBig);
+    }
+    len_ = static_cast<size_t>(len);
+    sized_ = true;
+  }
+
+  // Grow the payload only as it arrives, since a header alone can announce
+  // max_len bytes that never come.
+  while (payload_.size() < len_) {
+    auto offset = payload_.size();
+    auto n = (std::min)(len_ - offset, CPPHTTPLIB_RECV_BUFSIZ);
+    payload_.resize(offset + n);
+    auto got = strm.read(&payload_[offset], n);
+    if (got <= 0) {
+      payload_.resize(offset);
+      return stopped();
+    }
+    payload_.resize(offset + static_cast<size_t>(got));
+  }
+
+  if (head_[1] & 0x80) {
+    const auto *mask_key = head_ + need_ - 4;
+    for (size_t i = 0; i < payload_.size(); i++) {
+      payload_[i] ^= static_cast<char>(mask_key[i % 4]);
+    }
+  }
+  fin = (head_[0] & 0x80) != 0;
+  opcode = static_cast<Opcode>(head_[0] & 0x0F);
+  payload = std::move(payload_);
+  reset();
   return FrameRead::Ok;
 }
 
 FrameRead read_websocket_frame(Stream &strm, Opcode &opcode,
                                       std::string &payload, bool &fin,
                                       bool expect_masked, size_t max_len) {
-  // Read first 2 bytes. This is the only read that may report a timeout: it
-  // sits on a frame boundary, where nothing has been consumed yet.
-  uint8_t header[2];
-  FrameRead first = read_exact(strm, header, 2);
-  if (first != FrameRead::Ok) { return first; }
-
-  fin = (header[0] & 0x80) != 0;
-
-  // RSV1, RSV2, RSV3 must be 0 when no extension is negotiated
-  if (header[0] & 0x70) { return FrameRead::Fail; }
-
-  opcode = static_cast<Opcode>(header[0] & 0x0F);
-  bool masked = (header[1] & 0x80) != 0;
-  uint64_t payload_len = header[1] & 0x7F;
-
-  // RFC 6455 Section 5.5: control frames MUST NOT be fragmented and
-  // MUST have a payload length of 125 bytes or less
-  bool is_control = (static_cast<uint8_t>(opcode) & 0x08) != 0;
-  if (is_control) {
-    if (!fin) { return FrameRead::Fail; }
-    if (payload_len > 125) { return FrameRead::Fail; }
-  }
-
-  if (masked != expect_masked) { return FrameRead::Fail; }
-
-  // Extended payload length
-  if (payload_len == 126) {
-    uint8_t ext[2];
-    if (read_exact(strm, ext, 2) != FrameRead::Ok) { return FrameRead::Fail; }
-    payload_len = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
-  } else if (payload_len == 127) {
-    uint8_t ext[8];
-    if (read_exact(strm, ext, 8) != FrameRead::Ok) { return FrameRead::Fail; }
-    // RFC 6455 Section 5.2: the most significant bit MUST be 0
-    if (ext[0] & 0x80) { return FrameRead::Fail; }
-    payload_len = 0;
-    for (int i = 0; i < 8; i++) {
-      payload_len = (payload_len << 8) | ext[i];
-    }
-  }
-
-  // A max_len of 0 means no limit, as payload_max_length does, and a length
-  // size_t cannot hold (32-bit builds) is refused either way.
-  if ((max_len > 0 && payload_len > max_len) ||
-      !detail::fits_in_size_t(payload_len)) {
-    return FrameRead::Fail;
-  }
-
-  // Read mask key if present
-  uint8_t mask_key[4] = {0};
-  if (masked) {
-    if (read_exact(strm, mask_key, 4) != FrameRead::Ok) {
-      return FrameRead::Fail;
-    }
-  }
-
-  // Grow the payload only as it arrives, since a header alone can announce
-  // max_len bytes that never come.
-  payload.clear();
-  auto len = static_cast<size_t>(payload_len);
-  while (payload.size() < len) {
-    auto offset = payload.size();
-    auto n = (std::min)(len - offset, CPPHTTPLIB_RECV_BUFSIZ);
-    payload.resize(offset + n);
-    if (read_exact(strm, &payload[offset], n) != FrameRead::Ok) {
-      return FrameRead::Fail;
-    }
-  }
-
-  // Unmask if needed
-  if (masked) {
-    for (size_t i = 0; i < payload.size(); i++) {
-      payload[i] ^= static_cast<char>(mask_key[i % 4]);
-    }
-  }
-
-  return FrameRead::Ok;
+  FrameReader reader;
+  auto r = reader.read(strm, opcode, payload, fin, expect_masked, max_len);
+  return r == FrameRead::Timeout && reader.begun() ? FrameRead::Fail : r;
 }
 
 // RFC 6455 §5.5.1, §7.4: a Close payload is empty, or a status code that may
 // be sent followed by a UTF-8 reason.
+// The status code a Close payload of at least 2 bytes starts with
+uint16_t close_code(const std::string &payload) {
+  return static_cast<uint16_t>((static_cast<uint8_t>(payload[0]) << 8) |
+                               static_cast<uint8_t>(payload[1]));
+}
+
 bool is_valid_close_payload(const std::string &payload) {
   if (payload.empty()) { return true; }
   if (payload.size() < 2) { return false; }
-  auto code = (static_cast<uint8_t>(payload[0]) << 8) |
-              static_cast<uint8_t>(payload[1]);
+  auto code = close_code(payload);
   auto may_be_sent = (1000 <= code && code <= 1003) ||
                      (1007 <= code && code <= 1014) ||
                      (3000 <= code && code <= 4999);
   return may_be_sent && is_valid_utf8(payload.substr(2));
+}
+
+// The payload of a Close with this status and reason. The reason is cut to fit
+// a control frame (RFC 6455 Section 5.5), back to a whole UTF-8 character, and
+// a code that may not be sent, such as NoStatus, goes without a payload.
+std::string close_payload(CloseStatus status,
+                                 const std::string &reason = std::string()) {
+  auto code = static_cast<uint16_t>(status);
+  std::string payload{static_cast<char>(code >> 8),
+                      static_cast<char>(code & 0xff)};
+  auto short_reason = reason.substr(0, 123);
+  while (!short_reason.empty() && !is_valid_utf8(short_reason)) {
+    short_reason.pop_back();
+  }
+  payload += short_reason;
+  if (!is_valid_close_payload(payload)) { payload.clear(); }
+  return payload;
 }
 
 } // namespace impl
@@ -1147,9 +1207,35 @@ bool is_valid_path(const std::string &path) {
 
 bool canonicalize_path(const char *path, std::string &resolved) {
 #if defined(_WIN32)
-  char buf[_MAX_PATH];
-  if (_fullpath(buf, path, _MAX_PATH) == nullptr) { return false; }
-  resolved = buf;
+  // Resolve junctions and symlinks, as realpath() does
+  auto wpath = u8string_to_wstring(path);
+  if (wpath.empty()) { return false; }
+
+  CREATEFILE2_EXTENDED_PARAMETERS params{};
+  params.dwSize = sizeof(params);
+  params.dwFileFlags = FILE_FLAG_BACKUP_SEMANTICS; // Needed to open a directory
+  auto h = ::CreateFile2(wpath.c_str(), 0,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         OPEN_EXISTING, &params);
+  if (h == INVALID_HANDLE_VALUE) { return false; }
+  auto guard = scope_exit([&]() { ::CloseHandle(h); });
+
+  std::wstring wbuf(MAX_PATH, L'\0');
+  auto len = ::GetFinalPathNameByHandleW(
+      h, &wbuf[0], static_cast<DWORD>(wbuf.size()), FILE_NAME_NORMALIZED);
+  if (len >= wbuf.size()) {
+    wbuf.resize(len);
+    len = ::GetFinalPathNameByHandleW(
+        h, &wbuf[0], static_cast<DWORD>(wbuf.size()), FILE_NAME_NORMALIZED);
+  }
+  if (len == 0 || len >= wbuf.size()) { return false; }
+
+  auto n = ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(len),
+                                 nullptr, 0, nullptr, nullptr);
+  if (n <= 0) { return false; }
+  resolved.assign(static_cast<size_t>(n), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(len),
+                        &resolved[0], n, nullptr, nullptr);
 #elif defined(PATH_MAX)
   char buf[PATH_MAX];
   if (realpath(path, buf) == nullptr) { return false; }
@@ -1177,7 +1263,7 @@ bool is_path_within_base(const std::string &resolved_path,
 FileStat::FileStat(const std::string &path) {
 #if defined(_WIN32)
   auto wpath = u8string_to_wstring(path.c_str());
-  ret_ = _wstat(wpath.c_str(), &st_);
+  ret_ = _wstat64(wpath.c_str(), &st_);
 #else
   ret_ = stat(path.c_str(), &st_);
 #endif
@@ -1882,78 +1968,78 @@ ssize_t select_write(socket_t sock, time_t sec, time_t usec) {
   return select_impl(sock, POLLOUT, sec, usec);
 }
 
-// The point sec and usec from now, for select_until(). A negative sec never
-// comes, as a negative timeout waits forever in select_impl().
+// The point sec and usec from now, for select_until(). A negative sec, or one
+// past what the clock reaches, never comes.
 std::chrono::steady_clock::time_point deadline_after(time_t sec,
                                                             time_t usec) {
-  if (sec < 0) { return (std::chrono::steady_clock::time_point::max)(); }
-  return std::chrono::steady_clock::now() + std::chrono::seconds(sec) +
-         std::chrono::microseconds(usec);
-}
-
-// Waits only for the time left until deadline, so that all the waits of one
-// TLS handshake come out of a single timeout.
-ssize_t select_until(socket_t sock, short events,
-                            std::chrono::steady_clock::time_point deadline) {
-  if (deadline == (std::chrono::steady_clock::time_point::max)()) {
-    return select_impl(sock, events, -1, 0);
+  auto now = std::chrono::steady_clock::now();
+  auto never = (std::chrono::steady_clock::time_point::max)();
+  if (sec < 0 ||
+      sec >= std::chrono::duration_cast<std::chrono::seconds>(never - now)
+                 .count()) {
+    return never;
   }
-  auto left = std::chrono::duration_cast<std::chrono::microseconds>(
-                  deadline - std::chrono::steady_clock::now())
-                  .count();
-  if (left <= 0) { return 0; }
-  return select_impl(sock, events, static_cast<time_t>(left / 1000000),
-                     static_cast<time_t>(left % 1000000));
+  return now + std::chrono::seconds(sec) + std::chrono::microseconds(usec);
 }
 
-// select_read(), but waits in slices and gives up once interrupted() returns
-// true. A local shutdown() would not wake the wait on Windows.
-ssize_t
-select_read_interruptible(socket_t sock, time_t sec, time_t usec,
-                          const std::function<bool()> &interrupted) {
-  if (!interrupted) { return select_read(sock, sec, usec); }
-
-  const auto slice = std::chrono::microseconds(100000);
-  auto deadline = deadline_after(sec, usec);
-  while (!interrupted()) {
-    auto left = std::chrono::duration_cast<std::chrono::microseconds>(
-        deadline - std::chrono::steady_clock::now());
-    auto last = left < slice;
-    // poll() takes whole milliseconds, so round the last wait up to keep it
-    // from ending before the deadline.
-    auto wait_usec = last ? (std::max)((left.count() + 999) / 1000 * 1000,
-                                       static_cast<decltype(left.count())>(0))
-                          : slice.count();
-    auto ret = select_impl(sock, POLLIN, 0, static_cast<time_t>(wait_usec));
+// poll() on fds, but waits only for the time left until deadline, so that all
+// the waits of one TLS handshake or one connect come out of a single timeout.
+// With interrupted, it waits in slices and gives up once interrupted() returns
+// true, as a local shutdown() would not wake the wait on Windows.
+ssize_t poll_until(struct pollfd *fds, nfds_t nfds,
+                          std::chrono::steady_clock::time_point deadline,
+                          const std::function<bool()> &interrupted = nullptr) {
+  assert(nfds > 0); // WSAPoll() fails on an empty set
+  const auto never = (std::chrono::steady_clock::time_point::max)();
+  const auto slice_msec = 100;
+  while (!(interrupted && interrupted())) {
+    auto timeout = -1;
+    auto last = true;
+    if (deadline != never) {
+      auto left_usec = std::chrono::duration_cast<std::chrono::microseconds>(
+                           deadline - std::chrono::steady_clock::now())
+                           .count();
+      // poll() takes whole milliseconds, so round up to keep the wait from
+      // ending before the deadline
+      auto left_msec =
+          (std::max)((left_usec + 999) / 1000, decltype(left_usec){0});
+      last = left_msec <= INT_MAX;
+      timeout = last ? static_cast<int>(left_msec) : INT_MAX;
+    }
+    if (interrupted && (timeout < 0 || timeout > slice_msec)) {
+      timeout = slice_msec;
+      last = false;
+    }
+    auto ret = handle_EINTR([&]() { return poll_wrapper(fds, nfds, timeout); });
     if (ret != 0 || last) { return ret; }
   }
   return 0;
 }
 
-Error wait_until_socket_is_ready(socket_t sock, time_t sec,
-                                        time_t usec) {
-  struct pollfd pfd_read;
-  pfd_read.fd = sock;
-  pfd_read.events = POLLIN | POLLOUT;
-  pfd_read.revents = 0;
+ssize_t
+select_until(socket_t sock, short events,
+             std::chrono::steady_clock::time_point deadline,
+             const std::function<bool()> &interrupted = nullptr) {
+  struct pollfd pfd;
+  pfd.fd = sock;
+  pfd.events = events;
+  pfd.revents = 0;
+  return poll_until(&pfd, 1, deadline, interrupted);
+}
 
-  auto timeout = static_cast<int>(sec * 1000 + usec / 1000);
+// select_impl(), but waits in slices and gives up once interrupted() returns
+// true
+ssize_t select_interruptible(socket_t sock, short events, time_t sec,
+                                    time_t usec,
+                                    const std::function<bool()> &interrupted) {
+  if (!interrupted) { return select_impl(sock, events, sec, usec); }
+  return select_until(sock, events, deadline_after(sec, usec), interrupted);
+}
 
-  auto poll_res =
-      handle_EINTR([&]() { return poll_wrapper(&pfd_read, 1, timeout); });
-
-  if (poll_res == 0) { return Error::ConnectionTimeout; }
-
-  if (poll_res > 0 && pfd_read.revents & (POLLIN | POLLOUT)) {
-    auto error = 0;
-    socklen_t len = sizeof(error);
-    auto res = getsockopt(sock, SOL_SOCKET, SO_ERROR,
-                          reinterpret_cast<char *>(&error), &len);
-    auto successful = res >= 0 && !error;
-    return successful ? Error::Success : Error::Connection;
-  }
-
-  return Error::Connection;
+ssize_t
+select_read_interruptible(socket_t sock, time_t sec, time_t usec,
+                          const std::function<bool()> &interrupted) {
+  return select_interruptible(sock, POLLIN, sec, usec, interrupted);
 }
 
 bool is_socket_alive(socket_t sock) {
@@ -1997,6 +2083,10 @@ public:
   // question that was answered a moment ago. Consumed by that read.
   void set_readable_hint() { readable_hint_ = true; }
 
+  // Frees the read buffer of an idle stream until its next read. Nothing may
+  // be buffered.
+  void release_buffer();
+
 private:
   bool ensure_readable();
 
@@ -2020,63 +2110,59 @@ private:
   static const size_t read_buff_size_ = 1024l * 4;
 };
 
-bool keep_alive(const std::atomic<socket_t> &svr_sock, socket_t sock,
-                       time_t keep_alive_timeout_sec) {
+// Waits on the thread for the next request. 0 when keep_waiting() ended the
+// wait, negative on a stop, a timeout or an error.
+template <typename F>
+ssize_t keep_alive_while(const std::atomic<socket_t> &svr_sock,
+                                socket_t sock, time_t keep_alive_timeout_sec,
+                                F keep_waiting) {
   using namespace std::chrono;
 
   const auto interval_usec =
       CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND;
 
   // Avoid expensive `steady_clock::now()` call for the first time
-  if (select_read(sock, 0, interval_usec) > 0) { return true; }
+  if (select_read(sock, 0, interval_usec) > 0) { return 1; }
 
   const auto start = steady_clock::now() - microseconds{interval_usec};
   const auto timeout = seconds{keep_alive_timeout_sec};
 
   while (true) {
-    if (svr_sock == INVALID_SOCKET) {
-      break; // Server socket is closed
-    }
-
+    if (svr_sock == INVALID_SOCKET) { return -1; }
+    if (!keep_waiting()) { return 0; }
     auto val = select_read(sock, 0, interval_usec);
-    if (val < 0) {
-      break; // Ssocket error
-    } else if (val == 0) {
-      if (steady_clock::now() - start > timeout) {
-        break; // Timeout
-      }
-    } else {
-      return true; // Ready for read
-    }
+    if (val != 0) { return val; }
+    if (steady_clock::now() - start > timeout) { return -1; }
   }
-
-  return false;
 }
 
-// `has_buffered_request` reports whether the connection's stream already holds
-// bytes of the next request. A client may pipeline its requests (RFC 9112
-// 9.3.2), so reading one request can pull the start of the next one into the
-// stream's buffer; that request must be served without waiting for the socket
-// to become readable again, since its bytes are no longer on the socket.
-// `callback` is told whether keep_alive() has just seen the socket go readable.
-template <typename P, typename T>
-bool process_server_socket_core(const std::atomic<socket_t> &svr_sock,
-                                       socket_t sock,
+bool keep_alive(const std::atomic<socket_t> &svr_sock, socket_t sock,
+                       time_t keep_alive_timeout_sec) {
+  return keep_alive_while(svr_sock, sock, keep_alive_timeout_sec,
+                          [] { return true; }) > 0;
+}
+
+// Serves the requests of one connection while they come. A client may
+// pipeline its requests (RFC 9112 9.3.2), so reading one request can pull the
+// start of the next one into the stream's buffer; that request must be served
+// without waiting for the socket to become readable again, since its bytes are
+// no longer on the socket. Otherwise `wait_for_next_request` waits for the
+// socket, and returning false ends the loop. `served` counts the requests
+// served on this connection so far.
+template <typename S, typename W, typename T>
+bool process_server_socket_core(S &strm, size_t &served,
                                        size_t keep_alive_max_count,
-                                       time_t keep_alive_timeout_sec,
-                                       P has_buffered_request, T callback) {
+                                       W wait_for_next_request, T callback) {
   auto ret = false;
   // A keep_alive_max_count of 0 sets no limit.
-  for (size_t served = 0;
-       keep_alive_max_count == 0 || served < keep_alive_max_count; served++) {
-    auto socket_readable = false;
-    if (!has_buffered_request()) {
-      if (!keep_alive(svr_sock, sock, keep_alive_timeout_sec)) { break; }
-      socket_readable = true;
+  for (; keep_alive_max_count == 0 || served < keep_alive_max_count; served++) {
+    if (!strm.is_readable()) {
+      if (!wait_for_next_request()) { break; }
+      strm.set_readable_hint();
     }
     auto close_connection = served + 1 == keep_alive_max_count;
     auto connection_closed = false;
-    ret = callback(socket_readable, close_connection, connection_closed);
+    ret = callback(strm, close_connection, connection_closed);
     if (!ret || connection_closed) { break; }
   }
   return ret;
@@ -2093,14 +2179,11 @@ process_server_socket(const std::atomic<socket_t> &svr_sock, socket_t sock,
   // the next, pipelined request.
   SocketStream strm(sock, read_timeout_sec, read_timeout_usec,
                     write_timeout_sec, write_timeout_usec);
+  size_t served = 0;
   return process_server_socket_core(
-      svr_sock, sock, keep_alive_max_count, keep_alive_timeout_sec,
-      [&]() { return strm.is_readable(); },
-      [&](bool socket_readable, bool close_connection,
-          bool &connection_closed) {
-        if (socket_readable) { strm.set_readable_hint(); }
-        return callback(strm, close_connection, connection_closed);
-      });
+      strm, served, keep_alive_max_count,
+      [&]() { return keep_alive(svr_sock, sock, keep_alive_timeout_sec); },
+      callback);
 }
 
 bool process_client_socket(
@@ -2127,8 +2210,10 @@ int shutdown_socket(socket_t sock) noexcept {
 // the final shutdown+close. Closing with unread data in the receive queue
 // (or bytes arriving after the receive side is closed) makes the stack send
 // an abortive RST instead of a graceful FIN, which can make the peer see the
-// response as a failed read even though it was fully written.
-void drain_and_close_socket(socket_t sock) noexcept {
+// response as a failed read even though it was fully written. With a
+// `wait_msec` of 0, it reads once, without waiting.
+void drain_and_close_socket(socket_t sock,
+                                   time_t wait_msec = 100) noexcept {
 #ifdef _WIN32
   shutdown(sock, SD_SEND);
 #else
@@ -2138,19 +2223,21 @@ void drain_and_close_socket(socket_t sock) noexcept {
   char buf[CPPHTTPLIB_RECV_BUFSIZ];
   size_t total = 0;
   const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(100); // bound #1
+                        std::chrono::milliseconds(wait_msec); // bound #1
+  auto usec_left = [&]() {
+    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    return static_cast<time_t>(
+        (std::max)(left, std::chrono::microseconds::rep(0)));
+  };
 
-  while (total < size_t(1024u * 1024u)) { // bound #2
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            deadline - std::chrono::steady_clock::now())
-            .count();
-    if (remaining <= 0) { break; }
-    if (select_read(sock, 0, static_cast<time_t>(remaining)) <= 0) { break; }
+  do {
+    if (select_read(sock, 0, usec_left()) <= 0) { break; }
     const auto n = read_socket(sock, buf, sizeof(buf), CPPHTTPLIB_RECV_FLAGS);
     if (n <= 0) { break; }
     total += static_cast<size_t>(n);
-  }
+  } while (total < size_t(1024u * 1024u) && usec_left() > 0); // bound #2
 
   shutdown_socket(sock);
   close_socket(sock);
@@ -2175,20 +2262,88 @@ unescape_abstract_namespace_unix_domain(const std::string &s) {
   return s;
 }
 
+#if defined(CPPHTTPLIB_USE_NON_BLOCKING_GETADDRINFO) && defined(_WIN32)
+// Nodes of the lists getaddrinfo_with_timeout() returns. Free them with
+// freeaddrinfo_with_timeout(), never ::freeaddrinfo().
+struct addrinfo_node {
+  struct addrinfo ai;
+  struct sockaddr_storage addr;
+};
+
+// Frees a list from getaddrinfo_with_timeout()
+void freeaddrinfo_with_timeout(struct addrinfo *res) {
+  while (res) {
+    auto next = res->ai_next;
+    delete reinterpret_cast<addrinfo_node *>(res);
+    res = next;
+  }
+}
+
+// Copies an addrinfo or ADDRINFOEXW list. No caller asks for AI_CANONNAME, so
+// ai_canonname stays null.
+template <typename T>
+int copy_addrinfo_list(const T *src, struct addrinfo **res) {
+  struct addrinfo *head = nullptr;
+  auto tail = &head;
+  for (auto p = src; p; p = p->ai_next) {
+    if (!p->ai_addr || p->ai_addrlen > sizeof(sockaddr_storage)) { continue; }
+
+    auto node = new (std::nothrow) addrinfo_node();
+    if (!node) {
+      freeaddrinfo_with_timeout(head);
+      return EAI_MEMORY;
+    }
+    node->ai.ai_flags = p->ai_flags;
+    node->ai.ai_family = p->ai_family;
+    node->ai.ai_socktype = p->ai_socktype;
+    node->ai.ai_protocol = p->ai_protocol;
+    node->ai.ai_addrlen = p->ai_addrlen;
+    node->ai.ai_addr = reinterpret_cast<struct sockaddr *>(&node->addr);
+    memcpy(&node->addr, p->ai_addr, p->ai_addrlen);
+
+    *tail = &node->ai;
+    tail = &node->ai.ai_next;
+  }
+  if (!head) { return EAI_NONAME; }
+  *res = head;
+  return 0;
+}
+#else
+// Frees a list from getaddrinfo_with_timeout()
+void freeaddrinfo_with_timeout(struct addrinfo *res) {
+  if (res) { freeaddrinfo(res); }
+}
+#endif
+
 int getaddrinfo_with_timeout(const char *node, const char *service,
                                     const struct addrinfo *hints,
                                     struct addrinfo **res, time_t timeout_sec) {
 #ifdef CPPHTTPLIB_USE_NON_BLOCKING_GETADDRINFO
   if (timeout_sec <= 0) {
     // No timeout specified, use standard getaddrinfo
+#ifdef _WIN32
+    // Copied like the GetAddrInfoExW() list below, so that
+    // freeaddrinfo_with_timeout() can free every list from here
+    struct addrinfo *result = nullptr;
+    auto ret = getaddrinfo(node, service, hints, &result);
+    if (ret) { return ret; }
+    ret = copy_addrinfo_list(result, res);
+    freeaddrinfo(result);
+    return ret;
+#else
     return getaddrinfo(node, service, hints, res);
+#endif
   }
 
 #ifdef _WIN32
   // Windows-specific implementation using GetAddrInfoEx with overlapped I/O
+  auto wnode = u8string_to_wstring(node);
+  auto wservice = u8string_to_wstring(service);
+
   OVERLAPPED overlapped = {};
   HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!event) { return EAI_FAIL; }
+  auto event_guard = scope_exit([&] { ::CloseHandle(event); });
 
   overlapped.hEvent = event;
 
@@ -2203,37 +2358,33 @@ int getaddrinfo_with_timeout(const char *node, const char *service,
     hints_ex.ai_protocol = hints->ai_protocol;
   }
 
-  auto wnode = u8string_to_wstring(node);
-  auto wservice = u8string_to_wstring(service);
-
-  auto ret = ::GetAddrInfoExW(wnode.data(), wservice.data(), NS_DNS, nullptr,
-                              hints ? &hints_ex : nullptr, &result_addrinfo,
-                              nullptr, &overlapped, nullptr, &cancel_handle);
+  // Keep a null node or service null: an empty node name would return every
+  // address of this host instead of the loopback (or wildcard) address.
+  auto ret = ::GetAddrInfoExW(
+      node ? wnode.c_str() : nullptr, service ? wservice.c_str() : nullptr,
+      NS_DNS, nullptr, hints ? &hints_ex : nullptr, &result_addrinfo, nullptr,
+      &overlapped, nullptr, &cancel_handle);
 
   if (ret == WSA_IO_PENDING) {
-    auto wait_result =
-        ::WaitForSingleObject(event, static_cast<DWORD>(timeout_sec * 1000));
-    if (wait_result == WAIT_TIMEOUT) {
+    const auto max_timeout_sec = static_cast<time_t>((INFINITE - 1) / 1000);
+    auto timeout_ms = timeout_sec > max_timeout_sec
+                          ? INFINITE - 1
+                          : static_cast<DWORD>(timeout_sec) * 1000;
+    auto wait_result = ::WaitForSingleObject(event, timeout_ms);
+    if (wait_result == WAIT_OBJECT_0) {
+      ret = ::GetAddrInfoExOverlappedResult(&overlapped);
+    } else {
       if (cancel_handle) { ::GetAddrInfoExCancel(&cancel_handle); }
-      ::CloseHandle(event);
-      return EAI_AGAIN;
-    }
-
-    DWORD bytes_returned;
-    if (!::GetOverlappedResult((HANDLE)INVALID_SOCKET, &overlapped,
-                               &bytes_returned, FALSE)) {
-      ::CloseHandle(event);
-      return ::WSAGetLastError();
+      // The lookup may also have completed just before the cancel. Either
+      // way, wait for it to signal, as it writes to overlapped and
+      // result_addrinfo until then. A result it still returned is freed below.
+      ::WaitForSingleObject(event, INFINITE);
+      ret = (wait_result == WAIT_TIMEOUT) ? EAI_AGAIN : EAI_FAIL;
     }
   }
 
-  ::CloseHandle(event);
-
-  if (ret == NO_ERROR || ret == WSA_IO_PENDING) {
-    *res = reinterpret_cast<struct addrinfo *>(result_addrinfo);
-    return 0;
-  }
-
+  if (ret == NO_ERROR) { ret = copy_addrinfo_list(result_addrinfo, res); }
+  if (result_addrinfo) { ::FreeAddrInfoExW(result_addrinfo); }
   return ret;
 #elif TARGET_OS_MAC && defined(__clang__)
   if (!node) { return EAI_NONAME; }
@@ -2507,11 +2658,92 @@ int getaddrinfo_with_timeout(const char *node, const char *service,
 #endif
 }
 
-template <typename BindOrConnect>
-socket_t create_socket(const std::string &host, const std::string &ip, int port,
-                       int address_family, int socket_flags, bool tcp_nodelay,
-                       bool ipv6_v6only, SocketOptions socket_options,
-                       BindOrConnect bind_or_connect, time_t timeout_sec = 0) {
+// A socket for ai, with the options every bind or connect wants first
+socket_t create_socket_for(const struct addrinfo &ai, bool tcp_nodelay,
+                                  bool ipv6_v6only,
+                                  const SocketOptions &socket_options) {
+#if !defined(_WIN32) || defined(CPPHTTPLIB_HAVE_AFUNIX_H)
+  if (ai.ai_family == AF_UNIX) {
+#ifdef SOCK_CLOEXEC
+    auto sock =
+        socket(ai.ai_family, ai.ai_socktype | SOCK_CLOEXEC, ai.ai_protocol);
+#else
+    auto sock = socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+#endif
+    if (sock == INVALID_SOCKET) { return INVALID_SOCKET; }
+
+#ifndef SOCK_CLOEXEC
+#ifndef _WIN32
+    fcntl(sock, F_SETFD, FD_CLOEXEC);
+#endif
+#endif
+
+    if (socket_options) { socket_options(sock); }
+
+#ifdef _WIN32
+    // Setting SO_REUSEADDR seems not to work well with AF_UNIX on windows, so
+    // remove the option.
+    set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 0);
+#endif
+    return sock;
+  }
+#endif
+
+#ifdef _WIN32
+  auto sock = WSASocketW(ai.ai_family, ai.ai_socktype, ai.ai_protocol, nullptr,
+                         0, WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED);
+  /**
+   * Since the WSA_FLAG_NO_HANDLE_INHERIT is only supported on Windows 7 SP1
+   * and above the socket creation fails on older Windows Systems.
+   *
+   * Let's try to create a socket the old way in this case.
+   *
+   * Reference:
+   * https://docs.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasocketa
+   *
+   * WSA_FLAG_NO_HANDLE_INHERIT:
+   * This flag is supported on Windows 7 with SP1, Windows Server 2008 R2 with
+   * SP1, and later
+   *
+   */
+  if (sock == INVALID_SOCKET) {
+    sock = socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+  }
+#else
+
+#ifdef SOCK_CLOEXEC
+  auto sock =
+      socket(ai.ai_family, ai.ai_socktype | SOCK_CLOEXEC, ai.ai_protocol);
+#else
+  auto sock = socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol);
+#endif
+
+#endif
+  if (sock == INVALID_SOCKET) { return INVALID_SOCKET; }
+
+#if !defined _WIN32 && !defined SOCK_CLOEXEC
+  if (fcntl(sock, F_SETFD, FD_CLOEXEC) == -1) {
+    close_socket(sock);
+    return INVALID_SOCKET;
+  }
+#endif
+
+  if (tcp_nodelay) { set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1); }
+
+  if (ai.ai_family == AF_INET6) {
+    set_socket_opt(sock, IPPROTO_IPV6, IPV6_V6ONLY, ipv6_v6only ? 1 : 0);
+  }
+
+  if (socket_options) { socket_options(sock); }
+
+  return sock;
+}
+
+// Resolves host (or ip) and hands the addresses to open()
+template <typename Open>
+socket_t open_socket(const std::string &host, const std::string &ip, int port,
+                     int address_family, int socket_flags, Open open,
+                     time_t timeout_sec = 0) {
   // Get address info
   const char *node = nullptr;
   struct addrinfo hints;
@@ -2537,45 +2769,17 @@ socket_t create_socket(const std::string &host, const std::string &ip, int port,
     const auto addrlen = host.length();
     if (addrlen > sizeof(sockaddr_un::sun_path)) { return INVALID_SOCKET; }
 
-#ifdef SOCK_CLOEXEC
-    auto sock = socket(hints.ai_family, hints.ai_socktype | SOCK_CLOEXEC,
-                       hints.ai_protocol);
-#else
-    auto sock = socket(hints.ai_family, hints.ai_socktype, hints.ai_protocol);
-#endif
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
 
-    if (sock != INVALID_SOCKET) {
-      sockaddr_un addr{};
-      addr.sun_family = AF_UNIX;
+    auto unescaped_host = unescape_abstract_namespace_unix_domain(host);
+    std::copy(unescaped_host.begin(), unescaped_host.end(), addr.sun_path);
 
-      auto unescaped_host = unescape_abstract_namespace_unix_domain(host);
-      std::copy(unescaped_host.begin(), unescaped_host.end(), addr.sun_path);
+    hints.ai_addr = reinterpret_cast<sockaddr *>(&addr);
+    hints.ai_addrlen =
+        static_cast<socklen_t>(sizeof(addr) - sizeof(addr.sun_path) + addrlen);
 
-      hints.ai_addr = reinterpret_cast<sockaddr *>(&addr);
-      hints.ai_addrlen = static_cast<socklen_t>(
-          sizeof(addr) - sizeof(addr.sun_path) + addrlen);
-
-#ifndef SOCK_CLOEXEC
-#ifndef _WIN32
-      fcntl(sock, F_SETFD, FD_CLOEXEC);
-#endif
-#endif
-
-      if (socket_options) { socket_options(sock); }
-
-#ifdef _WIN32
-      // Setting SO_REUSEADDR seems not to work well with AF_UNIX on windows, so
-      // remove the option.
-      set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 0);
-#endif
-
-      bool dummy;
-      if (!bind_or_connect(sock, hints, dummy)) {
-        close_socket(sock);
-        sock = INVALID_SOCKET;
-      }
-    }
-    return sock;
+    return open(&hints);
   }
 #endif
 
@@ -2588,68 +2792,28 @@ socket_t create_socket(const std::string &host, const std::string &ip, int port,
 #endif
     return INVALID_SOCKET;
   }
-  auto se = detail::scope_exit([&] { freeaddrinfo(result); });
+  auto se = detail::scope_exit([&] { freeaddrinfo_with_timeout(result); });
 
-  for (auto rp = result; rp; rp = rp->ai_next) {
-    // Create a socket
-#ifdef _WIN32
-    auto sock =
-        WSASocketW(rp->ai_family, rp->ai_socktype, rp->ai_protocol, nullptr, 0,
-                   WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED);
-    /**
-     * Since the WSA_FLAG_NO_HANDLE_INHERIT is only supported on Windows 7 SP1
-     * and above the socket creation fails on older Windows Systems.
-     *
-     * Let's try to create a socket the old way in this case.
-     *
-     * Reference:
-     * https://docs.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasocketa
-     *
-     * WSA_FLAG_NO_HANDLE_INHERIT:
-     * This flag is supported on Windows 7 with SP1, Windows Server 2008 R2 with
-     * SP1, and later
-     *
-     */
-    if (sock == INVALID_SOCKET) {
-      sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    }
-#else
+  return open(result);
+}
 
-#ifdef SOCK_CLOEXEC
-    auto sock =
-        socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC, rp->ai_protocol);
-#else
-    auto sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-#endif
-
-#endif
-    if (sock == INVALID_SOCKET) { continue; }
-
-#if !defined _WIN32 && !defined SOCK_CLOEXEC
-    if (fcntl(sock, F_SETFD, FD_CLOEXEC) == -1) {
-      close_socket(sock);
-      continue;
-    }
-#endif
-
-    if (tcp_nodelay) { set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1); }
-
-    if (rp->ai_family == AF_INET6) {
-      set_socket_opt(sock, IPPROTO_IPV6, IPV6_V6ONLY, ipv6_v6only ? 1 : 0);
-    }
-
-    if (socket_options) { socket_options(sock); }
-
-    // bind or connect
-    auto quit = false;
-    if (bind_or_connect(sock, *rp, quit)) { return sock; }
-
-    close_socket(sock);
-
-    if (quit) { break; }
-  }
-
-  return INVALID_SOCKET;
+// The first address that bind_or_connect() succeeds on
+template <typename BindOrConnect>
+socket_t create_socket(const std::string &host, const std::string &ip, int port,
+                       int address_family, int socket_flags, bool tcp_nodelay,
+                       bool ipv6_v6only, SocketOptions socket_options,
+                       BindOrConnect bind_or_connect) {
+  return open_socket(host, ip, port, address_family, socket_flags,
+                     [&](const struct addrinfo *list) -> socket_t {
+                       for (auto rp = list; rp; rp = rp->ai_next) {
+                         auto sock = create_socket_for(
+                             *rp, tcp_nodelay, ipv6_v6only, socket_options);
+                         if (sock == INVALID_SOCKET) { continue; }
+                         if (bind_or_connect(sock, *rp)) { return sock; }
+                         close_socket(sock);
+                       }
+                       return INVALID_SOCKET;
+                     });
 }
 
 void set_nonblocking(socket_t sock, bool nonblocking) {
@@ -2701,6 +2865,351 @@ bool is_accept_transient_error() {
 #endif
 }
 
+socket_t accept_socket(socket_t svr_sock) {
+#if defined _WIN32
+  // sockets connected via WASAccept inherit flags NO_HANDLE_INHERIT,
+  // OVERLAPPED
+  return WSAAccept(svr_sock, nullptr, nullptr, nullptr, 0);
+#elif defined SOCK_CLOEXEC
+  return accept4(svr_sock, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+  return accept(svr_sock, nullptr, nullptr);
+#endif
+}
+
+bool is_would_block_error() {
+#ifdef _WIN32
+  return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+bool create_socket_pair(socket_t sv[2]) {
+#ifdef _WIN32
+  auto listener = create_socket(
+      std::string(), "127.0.0.1", 0, AF_INET, 0, false, false, nullptr,
+      [](socket_t sock, const struct addrinfo &ai) {
+        return ::bind(sock, ai.ai_addr, static_cast<int>(ai.ai_addrlen)) == 0 &&
+               ::listen(sock, 1) == 0;
+      });
+  if (listener == INVALID_SOCKET) { return false; }
+
+  socket_t a = INVALID_SOCKET;
+  socket_t b = INVALID_SOCKET;
+  sockaddr_in addr{};
+  auto addr_len = static_cast<int>(sizeof(addr));
+  if (::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_len) ==
+      0) {
+    a = create_socket(std::string(), "127.0.0.1", ntohs(addr.sin_port), AF_INET,
+                      0, true, false, nullptr,
+                      [](socket_t sock, const struct addrinfo &ai) {
+                        return ::connect(sock, ai.ai_addr,
+                                         static_cast<int>(ai.ai_addrlen)) == 0;
+                      });
+    // Unlike accept(), this keeps the listener's no-inherit flag.
+    if (a != INVALID_SOCKET) {
+      b = WSAAccept(listener, nullptr, nullptr, nullptr, 0);
+    }
+  }
+  close_socket(listener);
+
+  // Any local process could connect while the listener was open, so make sure
+  // that the connection we accepted is the one we made.
+  if (b != INVALID_SOCKET) {
+    sockaddr_in local{}, peer{};
+    auto local_len = static_cast<int>(sizeof(local));
+    auto peer_len = static_cast<int>(sizeof(peer));
+    if (::getsockname(a, reinterpret_cast<sockaddr *>(&local), &local_len) !=
+            0 ||
+        ::getpeername(b, reinterpret_cast<sockaddr *>(&peer), &peer_len) != 0 ||
+        local.sin_port != peer.sin_port ||
+        local.sin_addr.s_addr != peer.sin_addr.s_addr) {
+      close_socket(b);
+      b = INVALID_SOCKET;
+    }
+  }
+
+  if (b == INVALID_SOCKET) {
+    if (a != INVALID_SOCKET) { close_socket(a); }
+    return false;
+  }
+  // wake() writes to sv[1], so that is the end with TCP_NODELAY.
+  sv[0] = b;
+  sv[1] = a;
+  return true;
+#else
+#ifdef SOCK_CLOEXEC
+  return ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0;
+#else
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { return false; }
+  fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+  fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+  return true;
+#endif
+#endif
+}
+
+PollerWaker::~PollerWaker() {
+  if (pair_fd_ != INVALID_SOCKET) { close_socket(pair_fd_); }
+  if (fd_ != INVALID_SOCKET) { close_socket(fd_); }
+}
+
+bool PollerWaker::open() {
+  // wake() must not block its caller, and drain() must not block the poller.
+#ifdef __linux__
+  fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  return fd_ != INVALID_SOCKET;
+#else
+  socket_t sv[2];
+  if (!create_socket_pair(sv)) { return false; }
+  fd_ = sv[0];
+  pair_fd_ = sv[1];
+  set_nonblocking(fd_, true);
+  set_nonblocking(pair_fd_, true);
+  return true;
+#endif
+}
+
+void PollerWaker::wake() noexcept {
+  if (pending_.exchange(true)) { return; }
+#ifdef __linux__
+  const uint64_t one = 1;
+  auto r = write(fd_, &one, sizeof(one));
+  (void)r;
+#else
+  const char c = 1;
+  send_socket(pair_fd_, &c, 1, CPPHTTPLIB_SEND_FLAGS);
+#endif
+}
+
+void PollerWaker::drain() noexcept {
+  // While pending_ is set, at most one wake is unread, and one read takes it.
+#ifdef __linux__
+  uint64_t count;
+  auto r = read(fd_, &count, sizeof(count));
+  (void)r;
+#else
+  char buf[64];
+  read_socket(fd_, buf, sizeof(buf), CPPHTTPLIB_RECV_FLAGS);
+#endif
+  // Only after the read: cleared before it, a wake() in between would be read
+  // here and leave pending_ set with nothing to read. One skipped during the
+  // read is fine, as the caller checks what it was woken for afterwards.
+  pending_ = false;
+}
+
+std::unique_ptr<Poller> PollPoller::create() {
+  std::unique_ptr<PollPoller> poller(new PollPoller());
+  if (!poller->waker_.open()) { return nullptr; }
+
+  struct pollfd pfd;
+  pfd.fd = poller->waker_.fd();
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  poller->fds_.push_back(pfd);
+  poller->tokens_.push_back(0);
+  return std::unique_ptr<Poller>(poller.release());
+}
+
+bool PollPoller::arm(socket_t fd, Token token) {
+  assert(index_.find(fd) == index_.end());
+
+  struct pollfd pfd;
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  index_[fd] = fds_.size();
+  fds_.push_back(pfd);
+  tokens_.push_back(token);
+  return true;
+}
+
+void PollPoller::disarm(socket_t fd) {
+  auto it = index_.find(fd);
+  if (it != index_.end()) { remove_at(it->second); }
+}
+
+// Fills the hole with the last entry, so that arm() and disarm() are O(1).
+void PollPoller::remove_at(size_t index) {
+  assert(index > 0 && index < fds_.size());
+  auto last = fds_.size() - 1;
+  index_.erase(fds_[index].fd);
+  if (index != last) {
+    fds_[index] = fds_[last];
+    tokens_[index] = tokens_[last];
+    index_[fds_[index].fd] = index;
+  }
+  fds_.pop_back();
+  tokens_.pop_back();
+}
+
+bool PollPoller::wait(int timeout_ms, std::vector<Token> &ready) {
+  ready.clear();
+
+  auto n = handle_EINTR([&]() {
+    return poll_wrapper(fds_.data(), static_cast<nfds_t>(fds_.size()),
+                        timeout_ms);
+  });
+  if (n <= 0) { return false; }
+
+  auto woken = fds_[0].revents != 0;
+  if (woken) {
+    n--;
+    waker_.drain();
+  }
+
+  // Walk backwards: remove_at() moves the last entry, already seen, into the
+  // freed slot.
+  for (auto i = fds_.size(); n > 0 && i-- > 1;) {
+    auto revents = fds_[i].revents;
+    if (revents == 0) { continue; }
+    n--;
+    assert(!(revents & POLLNVAL)); // closed while armed
+    if (!(revents & POLLNVAL)) { ready.push_back(tokens_[i]); }
+    remove_at(i);
+  }
+  return woken;
+}
+
+#ifdef __linux__
+std::unique_ptr<Poller> EpollPoller::create() {
+  std::unique_ptr<EpollPoller> poller(new EpollPoller());
+  poller->epfd_ = epoll_create1(EPOLL_CLOEXEC);
+  if (poller->epfd_ < 0 || !poller->waker_.open()) { return nullptr; }
+
+  epoll_event ev{};
+  ev.events = EPOLLIN; // level-triggered: it stays readable until drained
+  ev.data.u64 = poller->waker_.token();
+  if (epoll_ctl(poller->epfd_, EPOLL_CTL_ADD, poller->waker_.fd(), &ev) != 0) {
+    return nullptr;
+  }
+  poller->events_.resize(256);
+  return std::unique_ptr<Poller>(poller.release());
+}
+
+EpollPoller::~EpollPoller() {
+  if (epfd_ >= 0) { close(epfd_); }
+}
+
+bool EpollPoller::arm(socket_t fd, Token token) {
+  epoll_event ev{};
+  ev.events = EPOLLIN | EPOLLONESHOT;
+  ev.data.u64 = token;
+  // A delivered descriptor stays registered, only disabled, so modify it.
+  // One that was closed in between, or never armed, has to be added.
+  return epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ev) == 0 ||
+         (errno == ENOENT && epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) == 0);
+}
+
+void EpollPoller::disarm(socket_t fd) {
+  epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
+}
+
+bool EpollPoller::wait(int timeout_ms, std::vector<Token> &ready) {
+  ready.clear();
+  auto n = handle_EINTR([&]() {
+    return epoll_wait(epfd_, events_.data(), static_cast<int>(events_.size()),
+                      timeout_ms);
+  });
+
+  auto woken = false;
+  for (auto i = 0; i < n; i++) {
+    auto token = static_cast<Token>(events_[static_cast<size_t>(i)].data.u64);
+    if (token == waker_.token()) {
+      woken = true;
+      waker_.drain();
+    } else {
+      ready.push_back(token);
+    }
+  }
+  return woken;
+}
+#endif
+
+#ifdef CPPHTTPLIB_KQUEUE_POLLER
+std::unique_ptr<Poller> KqueuePoller::create() {
+  std::unique_ptr<KqueuePoller> poller(new KqueuePoller());
+  poller->kq_ = kqueue();
+  if (poller->kq_ < 0) { return nullptr; }
+  fcntl(poller->kq_, F_SETFD, FD_CLOEXEC);
+  if (!poller->waker_.open()) { return nullptr; }
+
+  // Level-triggered: it stays readable until drained.
+  struct kevent ev;
+  EV_SET(&ev, poller->waker_.fd(), EVFILT_READ, EV_ADD, 0, 0,
+         reinterpret_cast<void *>(poller->waker_.token()));
+  if (kevent(poller->kq_, &ev, 1, nullptr, 0, nullptr) != 0) { return nullptr; }
+  poller->events_.resize(256);
+  return std::unique_ptr<Poller>(poller.release());
+}
+
+KqueuePoller::~KqueuePoller() {
+  if (kq_ >= 0) { close(kq_); }
+}
+
+bool KqueuePoller::arm(socket_t fd, Token token) {
+  // EV_ONESHOT deletes the event once it is delivered.
+  struct kevent ev;
+  EV_SET(&ev, fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0,
+         reinterpret_cast<void *>(token));
+  return kevent(kq_, &ev, 1, nullptr, 0, nullptr) == 0;
+}
+
+void KqueuePoller::disarm(socket_t fd) {
+  struct kevent ev;
+  EV_SET(&ev, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+  kevent(kq_, &ev, 1, nullptr, 0, nullptr);
+}
+
+bool KqueuePoller::wait(int timeout_ms, std::vector<Token> &ready) {
+  ready.clear();
+  struct timespec ts;
+  ts.tv_sec = timeout_ms / 1000;
+  ts.tv_nsec = static_cast<long>(timeout_ms % 1000) * 1000000;
+  auto n = handle_EINTR([&]() {
+    return kevent(kq_, nullptr, 0, events_.data(),
+                  static_cast<int>(events_.size()),
+                  timeout_ms < 0 ? nullptr : &ts);
+  });
+
+  auto woken = false;
+  for (auto i = 0; i < n; i++) {
+    auto token = reinterpret_cast<Token>(events_[static_cast<size_t>(i)].udata);
+    if (token == waker_.token()) {
+      woken = true;
+      waker_.drain();
+    } else {
+      ready.push_back(token);
+    }
+  }
+  return woken;
+}
+#endif
+
+std::unique_ptr<Poller> make_poller() {
+#if defined(__linux__)
+  auto poller = EpollPoller::create();
+  if (poller) { return poller; }
+#elif defined(CPPHTTPLIB_KQUEUE_POLLER)
+  auto poller = KqueuePoller::create();
+  if (poller) { return poller; }
+#endif
+  return PollPoller::create();
+}
+
+int poll_timeout_until(std::chrono::steady_clock::time_point deadline,
+                              std::chrono::steady_clock::time_point now) {
+  using namespace std::chrono;
+  if (deadline == (steady_clock::time_point::max)()) { return -1; }
+  if (deadline <= now) { return 0; }
+  const auto left = deadline - now;
+  auto msec = duration_cast<milliseconds>(left);
+  if (msec < left) { msec += milliseconds(1); }
+  const auto cap = milliseconds((std::numeric_limits<int>::max)());
+  return static_cast<int>((std::min)(msec, cap).count());
+}
+
 bool bind_ip_address(socket_t sock, const std::string &host) {
   struct addrinfo hints;
   struct addrinfo *result;
@@ -2714,7 +3223,7 @@ bool bind_ip_address(socket_t sock, const std::string &host) {
     return false;
   }
 
-  auto se = detail::scope_exit([&] { freeaddrinfo(result); });
+  auto se = detail::scope_exit([&] { freeaddrinfo_with_timeout(result); });
 
   auto ret = false;
   for (auto rp = result; rp; rp = rp->ai_next) {
@@ -2770,63 +3279,170 @@ std::string if2ip(int address_family, const std::string &ifn) {
 }
 #endif
 
-socket_t create_client_socket(
-    const std::string &host, const std::string &ip, int port,
-    int address_family, bool tcp_nodelay, bool ipv6_v6only,
-    SocketOptions socket_options, time_t connection_timeout_sec,
-    time_t connection_timeout_usec, time_t read_timeout_sec,
-    time_t read_timeout_usec, time_t write_timeout_sec,
-    time_t write_timeout_usec, const std::string &intf, Error &error) {
-  auto sock = create_socket(
-      host, ip, port, address_family, 0, tcp_nodelay, ipv6_v6only,
-      std::move(socket_options),
-      [&](socket_t sock2, struct addrinfo &ai, bool &quit) -> bool {
-        if (!intf.empty()) {
+// The addresses of list with their families interleaved, starting with the
+// first one's (RFC 8305 section 4)
+std::vector<const struct addrinfo *>
+interleave_address_families(const struct addrinfo *list) {
+  std::vector<const struct addrinfo *> first;
+  std::vector<const struct addrinfo *> other;
+  for (auto rp = list; rp; rp = rp->ai_next) {
+    (rp->ai_family == list->ai_family ? first : other).push_back(rp);
+  }
+
+  std::vector<const struct addrinfo *> addrs;
+  for (size_t i = 0; i < first.size() || i < other.size(); i++) {
+    if (i < first.size()) { addrs.push_back(first[i]); }
+    if (i < other.size()) { addrs.push_back(other[i]); }
+  }
+  return addrs;
+}
+
+// Connects to one of addrs as RFC 8305 does: an address starts once an attempt
+// fails or the latest one has been connecting for the attempt delay, the first
+// to connect wins, and one timeout bounds them all. Returns a non-blocking
+// socket.
+socket_t
+connect_to_any(const std::vector<const struct addrinfo *> &addrs,
+               bool tcp_nodelay, bool ipv6_v6only,
+               const SocketOptions &socket_options, const std::string &bind_ip,
+               time_t timeout_sec, time_t timeout_usec,
+               const std::function<bool()> &interrupted, Error &error) {
+  using clock = std::chrono::steady_clock;
+  const auto delay =
+      std::chrono::milliseconds(CPPHTTPLIB_CONNECTION_ATTEMPT_DELAY_MSECOND);
+  const auto deadline = deadline_after(timeout_sec, timeout_usec);
+
+  auto next = size_t{0};
+  auto next_start = clock::now();
+  std::vector<struct pollfd> pending;
+  auto se = detail::scope_exit([&] {
+    for (const auto &pfd : pending) {
+      close_socket(pfd.fd);
+    }
+  });
+
+  // The socket if it connects at once; otherwise it fails or joins pending
+  auto start = [&](const struct addrinfo &ai) -> socket_t {
+    auto sock = create_socket_for(ai, tcp_nodelay, ipv6_v6only, socket_options);
+    if (sock == INVALID_SOCKET) { return INVALID_SOCKET; }
+
+    if (!bind_ip.empty() && !bind_ip_address(sock, bind_ip)) {
+      error = Error::BindIPAddress;
+      close_socket(sock);
+      return INVALID_SOCKET;
+    }
+
+    set_nonblocking(sock, true);
+    if (::connect(sock, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen)) ==
+        0) {
+      return sock;
+    }
+    if (is_connection_error()) {
+      error = Error::Connection;
+      close_socket(sock);
+      return INVALID_SOCKET;
+    }
+
+    struct pollfd pfd;
+    pfd.fd = sock;
+    pfd.events = POLLIN | POLLOUT;
+    pfd.revents = 0;
+    pending.push_back(pfd);
+    next_start = clock::now() + delay;
+    return INVALID_SOCKET;
+  };
+
+  for (;;) {
+    if (next < addrs.size() &&
+        (pending.empty() || clock::now() >= next_start)) {
+      auto sock = start(*addrs[next++]);
+      if (sock != INVALID_SOCKET) { return sock; }
+      continue;
+    }
+    if (pending.empty()) { return INVALID_SOCKET; }
+
+    auto wake =
+        next < addrs.size() ? (std::min)(next_start, deadline) : deadline;
+    auto ret = poll_until(pending.data(), static_cast<nfds_t>(pending.size()),
+                          wake, interrupted);
+    if (ret < 0) {
+      error = Error::Connection;
+      return INVALID_SOCKET;
+    }
+    if (ret == 0) {
+      if (interrupted && interrupted()) {
+        error = Error::Canceled;
+        return INVALID_SOCKET;
+      }
+      if (clock::now() >= deadline) {
+        error = Error::ConnectionTimeout;
+        return INVALID_SOCKET;
+      }
+      continue;
+    }
+
+    for (auto it = pending.begin(); it != pending.end();) {
+      if (!it->revents) {
+        ++it;
+        continue;
+      }
+      auto sock = it->fd;
+      it = pending.erase(it);
+
+      // A failed connect reports its error here, whatever events poll()
+      // returned
+      auto err = 0;
+      socklen_t len = sizeof(err);
+      if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&err),
+                     &len) >= 0 &&
+          !err) {
+        return sock;
+      }
+      close_socket(sock);
+      error = Error::Connection;
+      next_start = clock::now();
+    }
+  }
+}
+
+socket_t
+create_client_socket(const std::string &host, const std::string &ip, int port,
+                     int address_family, bool tcp_nodelay, bool ipv6_v6only,
+                     SocketOptions socket_options,
+                     time_t connection_timeout_sec,
+                     time_t connection_timeout_usec, time_t read_timeout_sec,
+                     time_t read_timeout_usec, time_t write_timeout_sec,
+                     time_t write_timeout_usec, const std::string &intf,
+                     Error &error, const std::function<bool()> &interrupted) {
+  std::string bind_ip;
+  if (!intf.empty()) {
 #ifdef USE_IF2IP
-          auto ip_from_if = if2ip(address_family, intf);
-          if (ip_from_if.empty()) { ip_from_if = intf; }
-          if (!bind_ip_address(sock2, ip_from_if)) {
-            error = Error::BindIPAddress;
-            return false;
-          }
+    bind_ip = if2ip(address_family, intf);
+    if (bind_ip.empty()) { bind_ip = intf; }
 #endif
-        }
+  }
 
-        set_nonblocking(sock2, true);
-
-        auto ret =
-            ::connect(sock2, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen));
-
-        if (ret < 0) {
-          if (is_connection_error()) {
-            error = Error::Connection;
-            return false;
-          }
-          error = wait_until_socket_is_ready(sock2, connection_timeout_sec,
-                                             connection_timeout_usec);
-          if (error != Error::Success) {
-            if (error == Error::ConnectionTimeout) { quit = true; }
-            return false;
-          }
-        }
-
-        set_nonblocking(sock2, false);
-        set_socket_opt_time(sock2, SOL_SOCKET, SO_RCVTIMEO, read_timeout_sec,
-                            read_timeout_usec);
-        set_socket_opt_time(sock2, SOL_SOCKET, SO_SNDTIMEO, write_timeout_sec,
-                            write_timeout_usec);
-
-        error = Error::Success;
-        return true;
+  auto sock = open_socket(
+      host, ip, port, address_family, 0,
+      [&](const struct addrinfo *list) {
+        return connect_to_any(interleave_address_families(list), tcp_nodelay,
+                              ipv6_v6only, socket_options, bind_ip,
+                              connection_timeout_sec, connection_timeout_usec,
+                              interrupted, error);
       },
       connection_timeout_sec); // Pass DNS timeout
 
-  if (sock != INVALID_SOCKET) {
-    error = Error::Success;
-  } else {
+  if (sock == INVALID_SOCKET) {
     if (error == Error::Success) { error = Error::Connection; }
+    return INVALID_SOCKET;
   }
 
+  set_nonblocking(sock, false);
+  set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO, read_timeout_sec,
+                      read_timeout_usec);
+  set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO, write_timeout_sec,
+                      write_timeout_usec);
+  error = Error::Success;
   return sock;
 }
 
@@ -2929,7 +3545,7 @@ find_content_type(const std::string &path,
       {"mpeg", "video/mpeg"},
       {"webm", "video/webm"},
 
-      {"mp3", "audio/mp3"},
+      {"mp3", "audio/mpeg"},
       {"mpga", "audio/mpeg"},
       {"weba", "audio/webm"},
       {"wav", "audio/wave"},
@@ -3070,6 +3686,28 @@ bool parse_quality(const char *b, const char *e, std::string &token,
   return !invalid;
 }
 
+// Content codings are case-insensitive (RFC 9110 8.4.1). Matching them
+// case-sensitively would make a response labeled e.g. "GZIP" look like an
+// unknown coding, and its payload would be handed back still compressed.
+// "x-gzip" is the same coding under its older name, which a recipient should
+// treat as "gzip" (RFC 9110 8.4.1.3).
+bool is_gzip_encoding(const std::string &encoding) {
+  return case_ignore::equal(encoding, "gzip") ||
+         case_ignore::equal(encoding, "x-gzip");
+}
+
+bool is_zlib_encoding(const std::string &encoding) {
+  return is_gzip_encoding(encoding) || case_ignore::equal(encoding, "deflate");
+}
+
+bool is_brotli_encoding(const std::string &encoding) {
+  return case_ignore::equal(encoding, "br");
+}
+
+bool is_zstd_encoding(const std::string &encoding) {
+  return case_ignore::equal(encoding, "zstd");
+}
+
 EncodingType encoding_type(const Request &req,
                                   const std::string &content_type) {
   if (!can_compress_content_type(content_type)) { return EncodingType::None; }
@@ -3100,15 +3738,15 @@ EncodingType encoding_type(const Request &req,
 
     EncodingType type = EncodingType::None;
 #ifdef CPPHTTPLIB_BROTLI_SUPPORT
-    if (case_ignore::equal(name, "br")) { type = EncodingType::Brotli; }
+    if (is_brotli_encoding(name)) { type = EncodingType::Brotli; }
 #endif
 #ifdef CPPHTTPLIB_ZLIB_SUPPORT
-    if (type == EncodingType::None && case_ignore::equal(name, "gzip")) {
+    if (type == EncodingType::None && is_gzip_encoding(name)) {
       type = EncodingType::Gzip;
     }
 #endif
 #ifdef CPPHTTPLIB_ZSTD_SUPPORT
-    if (type == EncodingType::None && case_ignore::equal(name, "zstd")) {
+    if (type == EncodingType::None && is_zstd_encoding(name)) {
       type = EncodingType::Zstd;
     }
 #endif
@@ -3247,9 +3885,16 @@ gzip_decompressor::~gzip_decompressor() { inflateEnd(&strm_); }
 
 bool gzip_decompressor::is_valid() const { return is_valid_; }
 
+bool gzip_decompressor::is_finished() const {
+  // A lone ID1 byte can still be the start of an incomplete next member.
+  return state_ == State::MemberEnded || state_ == State::Ignoring;
+}
+
 bool gzip_decompressor::decompress(const char *data, size_t data_length,
                                           Callback callback) {
   assert(is_valid_);
+
+  if (state_ == State::Ignoring) { return true; }
 
   auto ret = Z_OK;
 
@@ -3269,6 +3914,37 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
       strm_.avail_out = static_cast<uInt>(buff.size());
       strm_.next_out = reinterpret_cast<Bytef *>(buff.data());
 
+      if (state_ != State::Inflating) {
+        static const Bytef id[] = {0x1f, 0x8b};
+        auto i = state_ == State::MemberEnded ? 0 : 1;
+        if (*strm_.next_in != id[i]) {
+          state_ = State::Ignoring;
+          return true;
+        }
+        strm_.next_in++;
+        strm_.avail_in--;
+        if (i == 0) {
+          state_ = State::SawId1;
+          continue;
+        }
+
+        // The ID bytes may have come split across calls, so feed them from id
+        inflateReset(&strm_);
+        auto next_in = strm_.next_in;
+        auto avail_in = strm_.avail_in;
+        strm_.next_in = const_cast<Bytef *>(id);
+        strm_.avail_in = sizeof(id);
+        ret = inflate(&strm_, Z_NO_FLUSH);
+        strm_.next_in = next_in;
+        strm_.avail_in = avail_in;
+        state_ = State::Inflating;
+        if (ret != Z_OK) {
+          inflateEnd(&strm_);
+          return false;
+        }
+        continue;
+      }
+
       ret = inflate(&strm_, Z_NO_FLUSH);
 
       assert(ret != Z_STREAM_ERROR);
@@ -3280,6 +3956,11 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
 
       if (!callback(buff.data(), buff.size() - strm_.avail_out)) {
         return false;
+      }
+
+      if (ret == Z_STREAM_END) {
+        state_ = State::MemberEnded;
+        ret = Z_OK;
       }
     }
 
@@ -3294,6 +3975,9 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
 #ifdef CPPHTTPLIB_BROTLI_SUPPORT
 brotli_compressor::brotli_compressor() {
   state_ = BrotliEncoderCreateInstance(nullptr, nullptr, nullptr);
+  // The library default, 11, is meant for compressing ahead of time. 5 is
+  // about as fast as gzip and still smaller.
+  BrotliEncoderSetParameter(state_, BROTLI_PARAM_QUALITY, 5);
 }
 
 brotli_compressor::~brotli_compressor() {
@@ -3344,6 +4028,10 @@ brotli_decompressor::~brotli_decompressor() {
 
 bool brotli_decompressor::is_valid() const { return decoder_s; }
 
+bool brotli_decompressor::is_finished() const {
+  return decoder_r == BROTLI_DECODER_RESULT_SUCCESS;
+}
+
 bool brotli_decompressor::decompress(const char *data,
                                             size_t data_length,
                                             Callback callback) {
@@ -3380,7 +4068,7 @@ bool brotli_decompressor::decompress(const char *data,
 #ifdef CPPHTTPLIB_ZSTD_SUPPORT
 zstd_compressor::zstd_compressor() {
   ctx_ = ZSTD_createCCtx();
-  ZSTD_CCtx_setParameter(ctx_, ZSTD_c_compressionLevel, ZSTD_fast);
+  ZSTD_CCtx_setParameter(ctx_, ZSTD_c_compressionLevel, 1);
 }
 
 zstd_compressor::~zstd_compressor() { ZSTD_freeCCtx(ctx_); }
@@ -3414,6 +4102,8 @@ zstd_decompressor::~zstd_decompressor() { ZSTD_freeDCtx(ctx_); }
 
 bool zstd_decompressor::is_valid() const { return ctx_ != nullptr; }
 
+bool zstd_decompressor::is_finished() const { return is_finished_; }
+
 bool zstd_decompressor::decompress(const char *data, size_t data_length,
                                           Callback callback) {
   std::array<char, CPPHTTPLIB_COMPRESSION_BUFSIZ> buff{};
@@ -3424,6 +4114,7 @@ bool zstd_decompressor::decompress(const char *data, size_t data_length,
     size_t const remaining = ZSTD_decompressStream(ctx_, &output, &input);
 
     if (ZSTD_isError(remaining)) { return false; }
+    is_finished_ = remaining == 0;
 
     if (!callback(buff.data(), output.pos)) { return false; }
   }
@@ -3431,22 +4122,6 @@ bool zstd_decompressor::decompress(const char *data, size_t data_length,
   return true;
 }
 #endif
-
-// Content codings are case-insensitive (RFC 9110 8.4.1). Matching them
-// case-sensitively would make a response labeled e.g. "GZIP" look like an
-// unknown coding, and its payload would be handed back still compressed.
-bool is_zlib_encoding(const std::string &encoding) {
-  return case_ignore::equal(encoding, "gzip") ||
-         case_ignore::equal(encoding, "deflate");
-}
-
-bool is_brotli_encoding(const std::string &encoding) {
-  return case_ignore::equal(encoding, "br");
-}
-
-bool is_zstd_encoding(const std::string &encoding) {
-  return case_ignore::equal(encoding, "zstd");
-}
 
 // Returns true if the content coding is one cpp-httplib is able to decompress
 // when the corresponding support is compiled in.
@@ -3592,7 +4267,8 @@ void erase_invalid_fields(Headers &headers) {
   }
 }
 
-bool read_headers(Stream &strm, Headers &headers) {
+bool read_headers(Stream &strm, Headers &headers,
+                         size_t max_field_length) {
   const auto bufsiz = 2048;
   char buf[bufsiz];
   stream_line_reader line_reader(strm, buf, bufsiz);
@@ -3617,7 +4293,7 @@ bool read_headers(Stream &strm, Headers &headers) {
 #endif
     }
 
-    if (line_reader.size() > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
+    if (line_reader.size() > max_field_length) { return false; }
 
     // Check header count limit
     if (header_count >= CPPHTTPLIB_HEADER_MAX_COUNT) { return false; }
@@ -3702,7 +4378,7 @@ bool read_response_head(Stream &strm, int &status, Headers &headers) {
   if (!parse_status_line(line_reader.ptr(), version, status, reason)) {
     return true;
   }
-  return read_headers(strm, headers);
+  return read_headers(strm, headers, CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH);
 }
 
 bool
@@ -3775,8 +4451,7 @@ enum class ReadContentResult {
 };
 
 ReadContentResult read_content_with_length(
-    Stream &strm, size_t len, DownloadProgress progress,
-    ContentReceiverWithProgress out,
+    Stream &strm, size_t len, ContentReceiverWithProgress out,
     size_t payload_max_length = (std::numeric_limits<size_t>::max)()) {
   char buf[CPPHTTPLIB_RECV_BUFSIZ];
 
@@ -3806,13 +4481,16 @@ ReadContentResult read_content_with_length(
       return ReadContentResult::Error;
     }
     r += static_cast<size_t>(n);
-
-    if (progress) {
-      if (!progress(r, len)) { return ReadContentResult::Error; }
-    }
   }
 
   return ReadContentResult::Success;
+}
+
+// A payload_max_length of 0 means no limit.
+bool exceeds_payload_max_length(size_t size, size_t n,
+                                       size_t payload_max_length) {
+  return payload_max_length > 0 &&
+         (size > payload_max_length || n > payload_max_length - size);
 }
 
 ReadContentResult
@@ -3825,10 +4503,8 @@ read_content_without_length(Stream &strm, size_t payload_max_length,
     if (n == 0) { return ReadContentResult::Success; }
     if (n < 0) { return ReadContentResult::Error; }
 
-    // Check if adding this data would exceed the payload limit
-    if (payload_max_length > 0 &&
-        (r > payload_max_length ||
-         payload_max_length - r < static_cast<size_t>(n))) {
+    if (exceeds_payload_max_length(r, static_cast<size_t>(n),
+                                   payload_max_length)) {
       return ReadContentResult::PayloadTooLarge;
     }
 
@@ -3863,9 +4539,8 @@ ReadContentResult read_content_chunked(Stream &strm, T &x,
       return ReadContentResult::Success;
     }
 
-    if (payload_max_length > 0 &&
-        (total_len > payload_max_length ||
-         payload_max_length - total_len < static_cast<size_t>(n))) {
+    if (exceeds_payload_max_length(total_len, static_cast<size_t>(n),
+                                   payload_max_length)) {
       return ReadContentResult::PayloadTooLarge;
     }
 
@@ -3927,6 +4602,16 @@ bool has_conflicting_content_length(const Headers &headers) {
          get_header_value_u64(headers, "Content-Length", 0, 0) > 0;
 }
 
+// For a response, a connection closed early is a read error too
+Error response_read_error(const Stream &strm) {
+  return strm.get_error() == Error::Timeout ? Error::Timeout : Error::Read;
+}
+
+// A wait cut short by the read interrupt is no timeout
+Error wait_readable_error(const std::function<bool()> &interrupted) {
+  return interrupted && interrupted() ? Error::Read : Error::Timeout;
+}
+
 template <typename T, typename U>
 bool prepare_content_receiver(T &x, int &status,
                               ContentReceiverWithProgress receiver,
@@ -3951,15 +4636,16 @@ bool prepare_content_receiver(T &x, int &status,
     if (decompressor) {
       if (decompressor->is_valid()) {
         size_t decompressed_size = 0;
+        auto received = false;
         ContentReceiverWithProgress out = [&](const char *buf, size_t n,
                                               size_t off, size_t len) {
+          if (n > 0) { received = true; }
           return decompressor->decompress(
               buf, n, [&](const char *buf2, size_t n2) {
                 // Guard against zip-bomb: check
                 // decompressed size against limit.
-                if (payload_max_length > 0 &&
-                    (decompressed_size >= payload_max_length ||
-                     n2 > payload_max_length - decompressed_size)) {
+                if (exceeds_payload_max_length(decompressed_size, n2,
+                                               payload_max_length)) {
                   exceed_payload_max_length = true;
                   return false;
                 }
@@ -3967,7 +4653,12 @@ bool prepare_content_receiver(T &x, int &status,
                 return receiver(buf2, n2, off, len);
               });
         };
-        return callback(std::move(out));
+        if (!callback(std::move(out))) { return false; }
+        if (received && !decompressor->is_finished()) {
+          status = StatusCode::BadRequest_400;
+          return false;
+        }
+        return true;
       } else {
         status = StatusCode::InternalServerError_500;
         return false;
@@ -3984,12 +4675,26 @@ bool prepare_content_receiver(T &x, int &status,
 
 template <typename T>
 bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
-                  DownloadProgress progress,
-                  ContentReceiverWithProgress receiver, bool decompress) {
+                  BodyProgress progress, ContentReceiverWithProgress receiver,
+                  bool decompress) {
   bool exceed_payload_max_length = false;
   return prepare_content_receiver(
       x, status, std::move(receiver), decompress, payload_max_length,
-      exceed_payload_max_length, [&](const ContentReceiverWithProgress &out) {
+      exceed_payload_max_length,
+      [&](const ContentReceiverWithProgress &receive) {
+        // Count the body as it arrives, before it is decoded.
+        auto total = size_t{0};
+        auto current = size_t{0};
+        ContentReceiverWithProgress counted;
+        if (progress) {
+          counted = [&](const char *buf, size_t n, size_t off, size_t len) {
+            if (!receive(buf, n, off, len)) { return false; }
+            current += n;
+            return progress(current, total);
+          };
+        }
+        const auto &out = progress ? counted : receive;
+
         auto ret = true;
         // Note: exceed_payload_max_length may also be set by the decompressor
         // wrapper in prepare_content_receiver when the decompressed payload
@@ -4025,8 +4730,9 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
           if (is_invalid_value) {
             ret = false;
           } else if (len > 0) {
-            auto result = read_content_with_length(
-                strm, len, std::move(progress), out, payload_max_length);
+            total = static_cast<size_t>(len);
+            auto result =
+                read_content_with_length(strm, len, out, payload_max_length);
             ret = (result == ReadContentResult::Success);
             if (result == ReadContentResult::PayloadTooLarge) {
               exceed_payload_max_length = true;
@@ -4057,11 +4763,16 @@ ssize_t write_request_line(Stream &strm, const std::string &method,
   return strm.write(s.data(), s.size());
 }
 
-ssize_t write_response_line(Stream &strm, int status) {
+ssize_t write_response_line(Stream &strm, int status,
+                                   const std::string &reason = std::string()) {
   std::string s = "HTTP/1.1 ";
   s += std::to_string(status);
   s += ' ';
-  s += httplib::status_message(status);
+  if (reason.empty()) {
+    s += httplib::status_message(status);
+  } else {
+    s += reason;
+  }
   s += "\r\n";
   return strm.write(s.data(), s.size());
 }
@@ -4095,16 +4806,22 @@ bool write_data(Stream &strm, const char *d, size_t l) {
   return true;
 }
 
+// Why a body ended early: a failed write is a write error, even when the
+// provider passed on sink.write()'s false.
+Error content_provider_error(bool write_ok, bool canceled) {
+  return write_ok || canceled ? Error::Canceled : Error::Write;
+}
+
 template <typename T>
-bool write_content_with_progress(Stream &strm,
-                                        const ContentProvider &content_provider,
-                                        size_t offset, size_t length,
-                                        T is_shutting_down,
-                                        const UploadProgress &upload_progress,
-                                        Error &error) {
+bool
+write_content_with_progress(Stream &strm,
+                            const ContentProvider &content_provider,
+                            size_t offset, size_t length, T is_shutting_down,
+                            const BodyProgress &progress, Error &error) {
   size_t end_offset = offset + length;
   size_t start_offset = offset;
   auto ok = true;
+  auto canceled = false;
   auto finished = false;
   DataSink data_sink;
 
@@ -4119,12 +4836,9 @@ bool write_content_with_progress(Stream &strm,
       if (write_data(strm, d, l)) {
         offset += l;
 
-        if (upload_progress && length > 0) {
-          size_t current_written = offset - start_offset;
-          if (!upload_progress(current_written, length)) {
-            ok = false;
-            return false;
-          }
+        if (progress && l > 0 && !progress(offset - start_offset, length)) {
+          ok = false;
+          canceled = true;
         }
       } else {
         ok = false;
@@ -4146,11 +4860,9 @@ bool write_content_with_progress(Stream &strm,
     if (!strm.wait_writable() || !strm.is_peer_alive()) {
       error = Error::Write;
       return false;
-    } else if (!content_provider(offset, end_offset - offset, data_sink)) {
-      error = Error::Canceled;
-      return false;
-    } else if (!ok) {
-      error = Error::Write;
+    } else if (!content_provider(offset, end_offset - offset, data_sink) ||
+               !ok) {
+      error = content_provider_error(ok, canceled);
       return false;
     }
 
@@ -4294,13 +5006,37 @@ void set_file_content_provider(Response &res,
 }
 
 template <typename T, typename U>
-bool
-write_content_chunked(Stream &strm, const ContentProvider &content_provider,
-                      const T &is_shutting_down, U &compressor, Error &error) {
-  size_t offset = 0;
+bool write_content_chunked(Stream &strm,
+                                  const ContentProvider &content_provider,
+                                  const T &is_shutting_down, U &compressor,
+                                  const BodyProgress &progress, Error &error) {
+  auto offset = size_t{0};
+  auto written = size_t{0};
   auto data_available = true;
   auto ok = true;
+  auto canceled = false;
   DataSink data_sink;
+
+  auto write_chunk = [&](const char *d, size_t l, bool last) {
+    std::string payload;
+    if (!compressor.compress(d, l, last,
+                             [&](const char *data, size_t data_len) {
+                               payload.append(data, data_len);
+                               return true;
+                             })) {
+      return false;
+    }
+    if (payload.empty()) { return true; }
+    // Emit chunked response header and footer for each chunk
+    auto chunk = from_i_to_hex(payload.size()) + "\r\n" + payload + "\r\n";
+    if (!write_data(strm, chunk.data(), chunk.size())) { return false; }
+    written += payload.size();
+    if (progress && !progress(written, 0)) {
+      canceled = true;
+      return false;
+    }
+    return true;
+  };
 
   data_sink.write = [&](const char *d, size_t l) -> bool {
     // Only done()/done_with_trailer() end a chunked body. A pass with nothing
@@ -4308,22 +5044,7 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
     // zero-length chunk is the terminator, so it must not be emitted here.
     if (ok && l > 0) {
       offset += l;
-
-      std::string payload;
-      if (compressor.compress(d, l, false,
-                              [&](const char *data, size_t data_len) {
-                                payload.append(data, data_len);
-                                return true;
-                              })) {
-        if (!payload.empty()) {
-          // Emit chunked response header and footer for each chunk
-          auto chunk =
-              from_i_to_hex(payload.size()) + "\r\n" + payload + "\r\n";
-          if (!write_data(strm, chunk.data(), chunk.size())) { ok = false; }
-        }
-      } else {
-        ok = false;
-      }
+      if (!write_chunk(d, l, false)) { ok = false; }
     }
     return ok;
   };
@@ -4335,23 +5056,9 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
 
     data_available = false;
 
-    std::string payload;
-    if (!compressor.compress(nullptr, 0, true,
-                             [&](const char *data, size_t data_len) {
-                               payload.append(data, data_len);
-                               return true;
-                             })) {
+    if (!write_chunk(nullptr, 0, true)) {
       ok = false;
       return;
-    }
-
-    if (!payload.empty()) {
-      // Emit chunked response header and footer for each chunk
-      auto chunk = from_i_to_hex(payload.size()) + "\r\n" + payload + "\r\n";
-      if (!write_data(strm, chunk.data(), chunk.size())) {
-        ok = false;
-        return;
-      }
     }
 
     constexpr const char done_marker[] = "0\r\n";
@@ -4384,11 +5091,8 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
     if (!strm.wait_writable() || !strm.is_peer_alive()) {
       error = Error::Write;
       return false;
-    } else if (!content_provider(offset, 0, data_sink)) {
-      error = Error::Canceled;
-      return false;
-    } else if (!ok) {
-      error = Error::Write;
+    } else if (!content_provider(offset, 0, data_sink) || !ok) {
+      error = content_provider_error(ok, canceled);
       return false;
     }
   }
@@ -4408,7 +5112,7 @@ bool write_content_chunked(Stream &strm,
                                   const T &is_shutting_down, U &compressor) {
   auto error = Error::Success;
   return write_content_chunked(strm, content_provider, is_shutting_down,
-                               compressor, error);
+                               compressor, nullptr, error);
 }
 
 template <typename T>
@@ -4424,10 +5128,16 @@ bool redirect(T &cli, Request &req, Response &res,
       (req.method != "GET" && req.method != "HEAD")) {
     new_req.method = "GET";
     new_req.body.clear();
-    new_req.headers.clear();
     new_req.content_length_ = 0;
     new_req.content_provider_ = nullptr;
     new_req.is_chunked_content_provider_ = false;
+    // A request changed to GET loses its content headers (RFC 9110 15.4)
+    for (const char *name :
+         {"Content-Length", "Content-Type", "Content-Encoding",
+          "Content-Language", "Content-Location", "Content-Range", "Expect",
+          "Digest", "Content-Digest", "Repr-Digest", "Last-Modified"}) {
+      new_req.headers.erase(name);
+    }
   }
 
   Response new_res;
@@ -4594,8 +5304,10 @@ void parse_disposition_params(const std::string &s, Params &params) {
         std::string val;
         divide_param_pair(b, e, key, val);
 
+        // Parameter names are case-insensitive (RFC 2045 §5.1)
         if (!key.empty()) {
-          params.emplace(trim_double_quotes_copy(key), unquote_param(val));
+          params.emplace(case_ignore::to_lower(trim_double_quotes_copy(key)),
+                         unquote_param(val));
         }
       });
 }
@@ -4771,7 +5483,7 @@ public:
 
   void set_boundary(std::string &&boundary) {
     boundary_ = std::move(boundary);
-    dash_boundary_crlf_ = dash_ + boundary_ + crlf_;
+    dash_boundary_ = dash_ + boundary_;
     crlf_dash_boundary_ = crlf_ + dash_ + boundary_;
   }
 
@@ -4790,17 +5502,17 @@ public:
     while (buf_size() > 0) {
       switch (state_) {
       case 0: { // Initial boundary
-        auto pos = buf_find(dash_boundary_crlf_);
+        auto pos = buf_find(dash_boundary_);
         if (pos == buf_size()) {
           // Not found yet: keep only a possible partial boundary at the tail so
           // that a body which never contains the boundary cannot grow the
           // buffer (and get rescanned from the start) without bound.
-          auto keep = dash_boundary_crlf_.size() - 1;
+          auto keep = dash_boundary_.size() - 1;
           if (buf_size() > keep) { buf_erase(buf_size() - keep); }
           return true;
         }
-        buf_erase(pos + dash_boundary_crlf_.size());
-        state_ = 1;
+        buf_erase(pos + dash_boundary_.size());
+        state_ = 4;
         break;
       }
       case 1: { // New entry
@@ -4813,8 +5525,9 @@ public:
         // Resume where the last call stopped looking, so that a line arriving
         // a few bytes at a time is not searched from its start each time.
         auto pos = buf_find(crlf_, header_searched_);
-        if (pos > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
         while (pos < buf_size()) {
+          if (pos > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
+
           // Empty line
           if (pos == 0) {
             if (!header_callback(file_)) {
@@ -4875,14 +5588,17 @@ public:
 
               it = params.find("filename*");
               if (it != params.end()) {
-                // RFC 5987: only UTF-8 encoding is allowed
+                // RFC 8187: UTF-8'[language]'value-chars
                 const auto &val = it->second;
-                constexpr const char utf8_prefix[] = "UTF-8''";
+                constexpr const char utf8_prefix[] = "UTF-8'";
                 constexpr size_t prefix_len = str_len(utf8_prefix);
-                if (val.size() > prefix_len &&
-                    start_with_case_ignore(val, utf8_prefix)) {
+                const auto value_pos = start_with_case_ignore(val, utf8_prefix)
+                                           ? val.find('\'', prefix_len)
+                                           : std::string::npos;
+                if (value_pos != std::string::npos &&
+                    value_pos + 1 < val.size()) {
                   file_.filename = decode_path_component(
-                      val.substr(prefix_len)); // override...
+                      val.substr(value_pos + 1)); // override...
                 } else {
                   is_valid_ = false;
                   return false;
@@ -4895,6 +5611,7 @@ public:
         }
         if (state_ != 3) {
           // The CR of the CRLF may be the last byte so far.
+          if (buf_size() > CPPHTTPLIB_HEADER_MAX_LENGTH + 1) { return false; }
           header_searched_ = buf_size() > 0 ? buf_size() - 1 : 0;
           return true;
         }
@@ -5008,7 +5725,7 @@ private:
   const std::string dash_ = "--";
   const std::string crlf_ = "\r\n";
   std::string boundary_;
-  std::string dash_boundary_crlf_;
+  std::string dash_boundary_;
   std::string crlf_dash_boundary_;
 
   size_t state_ = 0;
@@ -5347,20 +6064,26 @@ void coalesce_ranges(Ranges &ranges, size_t content_length) {
   ranges = std::move(coalesced);
 }
 
+// Only a 206 response is served as a partial representation, and only it has
+// its `req.ranges` checked by range_error(). Under any other status the Range
+// header is ignored.
+bool is_partial_content(const Request &req, const Response &res) {
+  return !req.ranges.empty() && res.status == StatusCode::PartialContent_206;
+}
+
 bool range_error(Request &req, Response &res) {
-  if (!req.ranges.empty() && 200 <= res.status && res.status < 300) {
-    if (res.body.empty() && res.content_provider_ && res.content_length_ == 0) {
+  if (is_partial_content(req, res)) {
+    if (res.body.empty() && res.owned_provider_.provider &&
+        res.content_length_ == 0) {
       req.ranges.clear();
-      if (res.status == StatusCode::PartialContent_206) {
-        res.status = StatusCode::OK_200;
-      }
+      res.status = StatusCode::OK_200;
       return false;
     }
 
     ssize_t content_len = static_cast<ssize_t>(
         res.content_length_ ? res.content_length_ : res.body.size());
 
-    std::vector<std::pair<ssize_t, ssize_t>> processed_ranges;
+    Ranges satisfiable_ranges;
     size_t overwrapping_count = 0;
 
     // NOTE: The following Range check is based on '14.2. Range' in RFC 9110
@@ -5373,7 +6096,9 @@ bool range_error(Request &req, Response &res) {
       return true;
     }
 
-    for (auto &r : req.ranges) {
+    satisfiable_ranges.reserve(req.ranges.size());
+
+    for (auto r : req.ranges) {
       auto &first_pos = r.first;
       auto &last_pos = r.second;
 
@@ -5402,24 +6127,27 @@ bool range_error(Request &req, Response &res) {
         last_pos = content_len - 1;
       }
 
-      // Range must be within content length
+      // Skip an unsatisfiable range (RFC 9110 14.1.1)
       if (!(0 <= first_pos && first_pos <= last_pos &&
             last_pos <= content_len - 1)) {
-        return true;
+        continue;
       }
 
       // Request must not have more than two overlapping ranges
-      for (const auto &processed_range : processed_ranges) {
-        if (!(last_pos < processed_range.first ||
-              first_pos > processed_range.second)) {
+      for (const auto &prev : satisfiable_ranges) {
+        if (!(last_pos < prev.first || first_pos > prev.second)) {
           overwrapping_count++;
           if (overwrapping_count > 2) { return true; }
           break; // Only count once per range
         }
       }
 
-      processed_ranges.emplace_back(first_pos, last_pos);
+      satisfiable_ranges.push_back(r);
     }
+
+    // 416 only when no range is satisfiable (RFC 9110 15.5.17)
+    if (satisfiable_ranges.empty()) { return true; }
+    req.ranges = std::move(satisfiable_ranges);
 
     // After validation, coalesce overlapping ranges as per RFC 9110
     coalesce_ranges(req.ranges, static_cast<size_t>(content_len));
@@ -5535,7 +6263,7 @@ write_multipart_ranges_data(Stream &strm, const Request &req, Response &res,
       [&](const std::string &token) { strm.write(token); },
       [&](const std::string &token) { strm.write(token); },
       [&](size_t offset, size_t length) {
-        return write_content(strm, res.content_provider_, offset, length,
+        return write_content(strm, res.owned_provider_.provider, offset, length,
                              is_shutting_down);
       });
 }
@@ -5595,75 +6323,6 @@ std::string escape_quoted_pairs(const std::string &s) {
     out += c;
   }
   return out;
-}
-
-// RFC 9110 Section 11.6.1 defines a challenge list as
-//   WWW-Authenticate = #challenge
-//   challenge        = auth-scheme [ 1*SP ( token68 / [ #auth-param ] ) ]
-//   auth-param       = token BWS "=" BWS ( token / quoted-string )
-// so a server may offer several schemes, each with its own comma-separated
-// auth-param list, in either order and either as separate field lines or
-// packed into one. Splitting on every comma would break apart a challenge's
-// own param list; splitting only on the first space would miss a Digest
-// challenge that isn't first. Split on commas that aren't inside a
-// quoted-string instead (split_unquoted), then track which scheme each
-// resulting segment belongs to: a segment whose text before "=" contains
-// whitespace (or that has no "=" at all) starts a new challenge named by its
-// leading token.
-bool parse_www_authenticate(const Response &res,
-                                   std::map<std::string, std::string> &auth,
-                                   bool is_proxy) {
-  auto auth_key = is_proxy ? "Proxy-Authenticate" : "WWW-Authenticate";
-  auto combined = get_combined_header_value(res.headers, auth_key);
-  if (combined.empty()) { return false; }
-
-  auto found_digest = false;
-  auto in_digest_challenge = false;
-  split_unquoted(
-      combined.data(), combined.data() + combined.size(), ',',
-      [&](const char *b, const char *e) {
-        std::string segment(b, e);
-        auto eq_pos = segment.find('=');
-        // BWS is allowed on both sides of "=", so the text naming the key (or,
-        // for the first segment of a challenge, "<scheme> <key>") must be
-        // trimmed before its boundaries are inspected.
-        auto key_part = trim_copy(
-            eq_pos == std::string::npos ? segment : segment.substr(0, eq_pos));
-        auto space_pos = key_part.find_last_of(" \t");
-        if (space_pos != std::string::npos || eq_pos == std::string::npos) {
-          // "<scheme>[ <key>]" starts a new challenge.
-          auto scheme_end =
-              space_pos == std::string::npos ? key_part.size() : space_pos;
-          // RFC 7616 Section 3.7: a server may offer more than one Digest
-          // challenge (e.g. SHA-256 and MD5); keep only the first so a nonce
-          // from one challenge is never paired with another's algorithm.
-          in_digest_challenge =
-              !found_digest &&
-              case_ignore::equal(key_part.substr(0, scheme_end), "Digest");
-          if (in_digest_challenge) { found_digest = true; }
-          if (space_pos == std::string::npos) {
-            // Bare scheme (or a token68), no auth-param on this segment.
-            return;
-          }
-          key_part = key_part.substr(space_pos + 1);
-        }
-
-        if (!in_digest_challenge) { return; }
-
-        auto val = trim_copy(segment.substr(eq_pos + 1));
-        auto unquoted = trim_double_quotes_copy(val);
-        if (unquoted.size() != val.size()) {
-          unquoted = unescape_quoted_pairs(unquoted);
-        }
-        auth[std::move(key_part)] = std::move(unquoted);
-      });
-
-  // RFC 7616 Section 3.3 requires realm and nonce on every Digest challenge;
-  // make_digest_authentication_header() dereferences both unconditionally, so
-  // a challenge missing either can't produce a usable Authorization header.
-  // Treat it the same as no Digest challenge at all.
-  return found_digest && auth.find("realm") != auth.end() &&
-         auth.find("nonce") != auth.end();
 }
 
 class ContentProviderAdapter {
@@ -5742,6 +6401,13 @@ bool is_request_target(const std::string &s) {
   return std::all_of(s.begin(), s.end(), is_field_vchar);
 }
 
+// RFC 9112 §4: reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
+bool is_reason_phrase(const std::string &s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) {
+    return c == '\t' || c == ' ' || is_field_vchar(c);
+  });
+}
+
 // RFC 9110 §7.2: the bytes of uri-host [ ":" port ], i.e. unreserved,
 // sub-delims, "%", ":" and the IP-literal brackets. An empty value is valid.
 bool is_host(const std::string &s) {
@@ -5755,6 +6421,29 @@ bool is_host(const std::string &s) {
 
 } // namespace fields
 
+// Sets the Content-Length or Transfer-Encoding framing the body a client
+// writes after the head of `req`. Only the library sets them: one from the
+// caller or the default headers could describe some other body.
+void set_request_framing_headers(Request &req) {
+  // A request without a body may still say that it has none.
+  auto wants_length = req.has_header("Content-Length");
+  req.headers.erase("Content-Length");
+  req.headers.erase("Transfer-Encoding");
+
+  if (!req.body.empty()) {
+    req.set_header("Content-Length", std::to_string(req.body.size()));
+  } else if (req.content_provider_) {
+    if (req.is_chunked_content_provider_) {
+      req.set_header("Transfer-Encoding", "chunked");
+    } else {
+      req.set_header("Content-Length", std::to_string(req.content_length_));
+    }
+  } else if (wants_length || req.method == "POST" || req.method == "PUT" ||
+             req.method == "PATCH") {
+    req.set_header("Content-Length", "0");
+  }
+}
+
 // Built in memory first, like ClientImpl::write_request, so a rejected header
 // never leaves a partial request on the wire.
 bool write_request_head(Stream &strm, Request &req, Error &error) {
@@ -5763,7 +6452,7 @@ bool write_request_head(Stream &strm, Request &req, Error &error) {
     error = Error::Write;
     return false;
   }
-  if (!check_and_write_headers(bstrm, req.headers, write_headers, error)) {
+  if (!check_and_write_headers(bstrm, req, write_headers, error)) {
     return false;
   }
   const auto &data = bstrm.get_buffer();
@@ -5897,11 +6586,13 @@ public:
   void set_readable_hint() { readable_hint_ = true; }
 
   // The error from the last read() or write() that failed in the TLS layer,
-  // with code Success if none did
+  // or the first Fatal one, with code Success if none did
   const tls::TlsError &tls_error() const { return tls_error_; }
 
 private:
   bool ensure_readable();
+  bool is_peer_closed() const;
+  void set_tls_error(const tls::TlsError &err) const;
 
   socket_t sock_;
   tls::session_t session_;
@@ -5913,7 +6604,8 @@ private:
   std::chrono::time_point<std::chrono::steady_clock> start_time_;
   std::function<bool()> read_interrupted_;
   bool readable_hint_ = false;
-  tls::TlsError tls_error_;
+  // Recorded by the const peer checks too
+  mutable tls::TlsError tls_error_;
 };
 
 // A TLS stream for WebSocket connections, where the receive path and the
@@ -5946,6 +6638,7 @@ public:
   socket_t socket() const override;
   time_t duration() const override;
   void set_read_timeout(time_t sec, time_t usec = 0) override;
+  void set_max_timeout(time_t msec) override;
   void set_read_interrupt(std::function<bool()> interrupted) override;
 
 private:
@@ -5953,14 +6646,13 @@ private:
 
   socket_t sock_;
   tls::session_t session_;
-  // WebSocket::close() shortens the read timeout from the closing thread
-  // while the receive thread is inside wait_readable(), so these two are read
-  // and written concurrently. The write timeouts are never mutated.
+  // May change while another thread is in wait_readable(); write timeouts don't
   std::atomic<time_t> read_timeout_sec_;
   std::atomic<time_t> read_timeout_usec_;
   time_t write_timeout_sec_;
   time_t write_timeout_usec_;
-  const std::chrono::time_point<std::chrono::steady_clock> start_time_;
+  std::atomic<time_t> max_timeout_msec_{0};
+  std::atomic<std::chrono::steady_clock::rep> start_time_;
   std::function<bool()> read_interrupted_;
 };
 
@@ -6115,14 +6807,11 @@ bool process_server_socket_ssl(
   // of a pipelined request, which keep_alive() cannot see on the socket.
   SSLSocketStream strm(sock, session, read_timeout_sec, read_timeout_usec,
                        write_timeout_sec, write_timeout_usec);
+  size_t served = 0;
   return process_server_socket_core(
-      svr_sock, sock, keep_alive_max_count, keep_alive_timeout_sec,
-      [&]() { return strm.is_readable(); },
-      [&](bool socket_readable, bool close_connection,
-          bool &connection_closed) {
-        if (socket_readable) { strm.set_readable_hint(); }
-        return callback(strm, close_connection, connection_closed);
-      });
+      strm, served, keep_alive_max_count,
+      [&]() { return keep_alive(svr_sock, sock, keep_alive_timeout_sec); },
+      callback);
 }
 
 template <typename T>
@@ -6135,6 +6824,121 @@ bool process_client_socket_ssl(
                        write_timeout_sec, write_timeout_usec, max_timeout_msec,
                        start_time);
   return callback(strm);
+}
+
+using DigestHash = std::string (*)(const std::string &);
+
+// The Digest algorithms the client implements, matched case-insensitively;
+// nullptr for any other.
+DigestHash digest_hash(const std::string &algorithm) {
+  if (case_ignore::equal(algorithm, "MD5")) { return detail::MD5; }
+  if (case_ignore::equal(algorithm, "SHA-256")) { return detail::SHA_256; }
+  if (case_ignore::equal(algorithm, "SHA-512")) { return detail::SHA_512; }
+  return nullptr;
+}
+
+// Picks auth over auth-int from the qop options a server offers, as curl does:
+// auth-int hashes req.body, which is empty when a content provider streams the
+// body. Empty when it offers neither.
+std::string select_digest_qop(const std::string &options) {
+  std::string qop;
+  split(options.data(), options.data() + options.size(), ',',
+        [&](const char *b, const char *e) {
+          std::string option(b, e);
+          if (case_ignore::equal(option, "auth")) {
+            qop = "auth";
+          } else if (qop.empty() && case_ignore::equal(option, "auth-int")) {
+            qop = "auth-int";
+          }
+        });
+  return qop;
+}
+
+// RFC 9110 Section 11.6.1 defines a challenge list as
+//   WWW-Authenticate = #challenge
+//   challenge        = auth-scheme [ 1*SP ( token68 / [ #auth-param ] ) ]
+//   auth-param       = token BWS "=" BWS ( token / quoted-string )
+// so a server may offer several schemes, each with its own comma-separated
+// auth-param list, in either order and either as separate field lines or
+// packed into one. Splitting on every comma would break apart a challenge's
+// own param list; splitting only on the first space would miss a Digest
+// challenge that isn't first. Split on commas that aren't inside a
+// quoted-string instead (split_unquoted), then track which scheme each
+// resulting segment belongs to: a segment whose text before "=" contains
+// whitespace (or that has no "=" at all) starts a new challenge named by its
+// leading token.
+bool parse_www_authenticate(const Response &res,
+                                   std::map<std::string, std::string> &auth,
+                                   bool is_proxy) {
+  auto auth_key = is_proxy ? "Proxy-Authenticate" : "WWW-Authenticate";
+  auto combined = get_combined_header_value(res.headers, auth_key);
+  if (combined.empty()) { return false; }
+
+  // RFC 7616 Section 3.7: a server may offer more than one Digest challenge
+  // (e.g. SHA-256 and MD5), and the client uses the first one it supports.
+  // A challenge whose algorithm the client doesn't implement is ignored
+  // (Section 3.3), as is one whose qop offers neither auth nor auth-int, and
+  // one without realm and nonce can't be answered. Params are collected per
+  // challenge, so a nonce from one is never paired with another's algorithm.
+  auto answerable = [](const std::map<std::string, std::string> &c) {
+    if (c.find("realm") == c.end() || c.find("nonce") == c.end()) {
+      return false;
+    }
+    auto algo_it = c.find("algorithm");
+    if (algo_it != c.end() && !digest_hash(algo_it->second)) { return false; }
+    auto qop_it = c.find("qop");
+    return qop_it == c.end() || !select_digest_qop(qop_it->second).empty();
+  };
+
+  auto found = false;
+  auto in_digest_challenge = false;
+  std::map<std::string, std::string> challenge;
+  auto take_challenge_if_answerable = [&] {
+    if (!found && in_digest_challenge && answerable(challenge)) {
+      auth = std::move(challenge);
+      found = true;
+    }
+    challenge.clear();
+  };
+
+  split_unquoted(
+      combined.data(), combined.data() + combined.size(), ',',
+      [&](const char *b, const char *e) {
+        std::string segment(b, e);
+        auto eq_pos = segment.find('=');
+        // BWS is allowed on both sides of "=", so the text naming the key (or,
+        // for the first segment of a challenge, "<scheme> <key>") must be
+        // trimmed before its boundaries are inspected.
+        auto key_part = trim_copy(
+            eq_pos == std::string::npos ? segment : segment.substr(0, eq_pos));
+        auto space_pos = key_part.find_first_of(" \t");
+        if (space_pos != std::string::npos || eq_pos == std::string::npos) {
+          // "<scheme>[ <key>]" starts a new challenge.
+          take_challenge_if_answerable();
+          auto scheme_end =
+              space_pos == std::string::npos ? key_part.size() : space_pos;
+          in_digest_challenge =
+              case_ignore::equal(key_part.substr(0, scheme_end), "Digest");
+          if (space_pos == std::string::npos) {
+            // Bare scheme (or a token68), no auth-param on this segment.
+            return;
+          }
+          key_part = trim_copy(key_part.substr(space_pos + 1));
+        }
+
+        if (!in_digest_challenge) { return; }
+
+        auto val = trim_copy(segment.substr(eq_pos + 1));
+        auto unquoted = trim_double_quotes_copy(val);
+        if (unquoted.size() != val.size()) {
+          unquoted = unescape_quoted_pairs(unquoted);
+        }
+        // auth-param names are case-insensitive (RFC 9110 Section 11.2)
+        challenge[case_ignore::to_lower(key_part)] = std::move(unquoted);
+      });
+  take_challenge_if_answerable();
+
+  return found;
 }
 
 // `uri` is req's request-target in origin form, as curl sends it, also when
@@ -6151,33 +6955,21 @@ std::pair<std::string, std::string> make_digest_authentication_header(
     nc = ss.str();
   }
 
-  std::string qop;
-  if (auth.find("qop") != auth.end()) {
-    qop = auth.at("qop");
-    if (qop.find("auth-int") != std::string::npos) {
-      qop = "auth-int";
-    } else if (qop.find("auth") != std::string::npos) {
-      qop = "auth";
-    } else {
-      qop.clear();
-    }
-  }
+  // Without qop, the RFC 2069 form is used.
+  auto qop_it = auth.find("qop");
+  auto qop =
+      qop_it == auth.end() ? std::string() : select_digest_qop(qop_it->second);
+  assert(qop_it == auth.end() || !qop.empty());
 
-  std::string algo = "MD5";
-  if (auth.find("algorithm") != auth.end()) {
-    // algorithm is an unquoted token (RFC 7616 §3.4). A server value that is
-    // not a token would otherwise be emitted verbatim and could carry commas
-    // or quotes that inject further auth-params into the header below.
-    const auto &a = auth.at("algorithm");
-    if (fields::is_token(a)) { algo = a; }
-  }
+  // Sent back as the server wrote it (RFC 7616 Section 3.4).
+  // parse_www_authenticate() accepts only one digest_hash() knows.
+  auto algo_it = auth.find("algorithm");
+  auto algo = algo_it == auth.end() ? std::string("MD5") : algo_it->second;
+  auto H = digest_hash(algo);
+  assert(H);
 
   std::string response;
   {
-    auto H = algo == "SHA-256"   ? detail::SHA_256
-             : algo == "SHA-512" ? detail::SHA_512
-                                 : detail::MD5;
-
     auto A1 = username + ":" + auth.at("realm") + ":" + password;
 
     auto A2 = req.method + ":" + uri;
@@ -6437,6 +7229,21 @@ bool load_client_ca_config(tls::ctx_t ctx,
   return ret;
 }
 
+#ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+// Schannel is skipped when a custom CA is specified, as the Windows
+// certificate store would not know about it, and when system CA trust is
+// explicitly disabled.
+bool use_windows_cert_verification(bool enabled,
+                                          const std::string &ca_cert_file_path,
+                                          const std::string &ca_cert_dir_path,
+                                          bool has_custom_store,
+                                          SystemCAMode mode) {
+  return enabled && mode != SystemCAMode::Disabled &&
+         ca_cert_file_path.empty() && ca_cert_dir_path.empty() &&
+         !has_custom_store;
+}
+#endif
+
 // Serializes the CA certificates installed in ctx as PEM, so they can be
 // loaded into another context.
 std::string ca_certs_to_pem(tls::ctx_t ctx) {
@@ -6475,13 +7282,14 @@ struct ClientTlsSessionOptions {
   // certificate verification.
   bool server_hostname_verification = true;
   std::function<SSLVerifierResponse(tls::session_t)> session_verifier;
+  // When set, ends the handshake as a timeout does once it returns true
+  std::function<bool()> interrupted;
   // When non-null, guards session creation against concurrent use of the
   // context. A WebSocketClient is not safe to use from several threads to
   // begin with, so it passes nothing.
   std::mutex *ctx_mutex = nullptr;
 #ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
-  // The caller decides whether Schannel has anything to say about this
-  // connection; see SSLClient::initialize_ssl().
+  // See use_windows_cert_verification().
   bool windows_cert_verification = false;
   // A server certificate verifier works on the backend's chain verification,
   // so the backend keeps deciding and Schannel only adds its own check.
@@ -6574,8 +7382,8 @@ bool setup_client_tls_session(
   }
 
   TlsError tls_err;
-  if (!connect_nonblocking(session, sock, timeout_sec, timeout_usec,
-                           &tls_err)) {
+  if (!connect_nonblocking(session, sock, timeout_sec, timeout_usec, &tls_err,
+                           options.interrupted)) {
     return fail_tls(tls_err.code, tls_err.backend_code);
   }
 
@@ -6656,15 +7464,16 @@ bool set_socket_opt(socket_t sock, int level, int optname, int optval) {
 }
 
 std::string get_bearer_token_auth(const Request &req) {
-  // The auth scheme is case-insensitive (RFC 9110 11.1), and a value shorter
-  // than the prefix carries no token.
+  // The auth scheme is case-insensitive (RFC 9110 11.1) and followed by 1*SP,
+  // and a value shorter than the prefix carries no token.
   constexpr const char bearer_prefix[] = "Bearer ";
   constexpr auto bearer_prefix_len = detail::str_len(bearer_prefix);
   auto value = req.get_header_value("Authorization");
   if (value.size() >= bearer_prefix_len &&
       detail::case_ignore::equal(value.substr(0, bearer_prefix_len),
                                  bearer_prefix)) {
-    return value.substr(bearer_prefix_len);
+    auto pos = value.find_first_not_of(' ', bearer_prefix_len);
+    if (pos != std::string::npos) { return value.substr(pos); }
   }
   return "";
 }
@@ -6672,7 +7481,7 @@ std::string get_bearer_token_auth(const Request &req) {
 const char *status_message(int status) {
   switch (status) {
   case StatusCode::Continue_100: return "Continue";
-  case StatusCode::SwitchingProtocol_101: return "Switching Protocol";
+  case StatusCode::SwitchingProtocol_101: return "Switching Protocols";
   case StatusCode::Processing_102: return "Processing";
   case StatusCode::EarlyHints_103: return "Early Hints";
   case StatusCode::OK_200: return "OK";
@@ -6709,7 +7518,7 @@ const char *status_message(int status) {
   case StatusCode::Gone_410: return "Gone";
   case StatusCode::LengthRequired_411: return "Length Required";
   case StatusCode::PreconditionFailed_412: return "Precondition Failed";
-  case StatusCode::PayloadTooLarge_413: return "Payload Too Large";
+  case StatusCode::PayloadTooLarge_413: return "Content Too Large";
   case StatusCode::UriTooLong_414: return "URI Too Long";
   case StatusCode::UnsupportedMediaType_415: return "Unsupported Media Type";
   case StatusCode::RangeNotSatisfiable_416: return "Range Not Satisfiable";
@@ -6740,8 +7549,8 @@ const char *status_message(int status) {
   case StatusCode::NetworkAuthenticationRequired_511:
     return "Network Authentication Required";
 
-  default:
   case StatusCode::InternalServerError_500: return "Internal Server Error";
+  default: return "";
   }
 }
 
@@ -6823,7 +7632,8 @@ void hosted_at(const std::string &hostname,
 #endif
     return;
   }
-  auto se = detail::scope_exit([&] { freeaddrinfo(result); });
+  auto se =
+      detail::scope_exit([&] { detail::freeaddrinfo_with_timeout(result); });
 
   for (auto rp = result; rp; rp = rp->ai_next) {
     const auto &addr =
@@ -7344,20 +8154,17 @@ namespace detail {
 // A response has one content source: `body`, a content provider, or a file.
 // Each content setter calls this so that the one called last wins.
 void clear_content_provider(Response &res) {
-  auto releaser = std::move(res.content_provider_resource_releaser_);
-  auto success = res.content_provider_success_;
+  auto old = std::move(res.owned_provider_);
 
   res.content_length_ = 0;
-  res.content_provider_ = nullptr;
-  res.content_provider_resource_releaser_ = nullptr;
   res.is_chunked_content_provider_ = false;
   res.is_file_content_provider_ = false;
-  res.content_provider_success_ = false;
   res.content_coding_ = EncodingType::None;
   res.file_content_path_.clear();
   res.file_content_content_type_.clear();
 
-  if (releaser) { releaser(success); }
+  // Not left to the destructor, where an exception would terminate.
+  old.release();
 }
 
 void clear_content(Response &res) {
@@ -7365,17 +8172,24 @@ void clear_content(Response &res) {
   clear_content_provider(res);
 }
 
+void replace_status(Response &res, int status) {
+  res.status = status;
+  res.reason.clear();
+}
+
 // The Content-Type of the old content goes with it.
-void set_content_type(Response &res, const std::string &content_type) {
+void set_content_type(Response &res, std::string content_type) {
   res.headers.erase("Content-Type");
-  res.set_header("Content-Type", content_type);
+  if (fields::is_field_value(content_type)) {
+    res.headers.emplace("Content-Type", std::move(content_type));
+  }
 }
 
 // `body` is public, so it can be assigned directly after a provider or a file
 // was set. It came last, so it wins.
 void prefer_assigned_body(Response &res) {
   if (!res.body.empty() &&
-      (res.content_provider_ || !res.file_content_path_.empty())) {
+      (res.owned_provider_.provider || !res.file_content_path_.empty())) {
     clear_content_provider(res);
   }
 }
@@ -7384,13 +8198,6 @@ void prefer_assigned_body(Response &res) {
 bool body_allowed_for_status(int status) {
   return status >= 200 && status != StatusCode::NoContent_204 &&
          status != StatusCode::NotModified_304;
-}
-
-// Only a 206 response is served as a partial representation. range_error()
-// validates `req.ranges` only for a 2xx status, so slicing under any other
-// status would start from an unchecked offset.
-bool is_partial_content(const Request &req, const Response &res) {
-  return !req.ranges.empty() && res.status == StatusCode::PartialContent_206;
 }
 
 // Sets the Content-Length or Transfer-Encoding framing the body that
@@ -7409,7 +8216,7 @@ void set_framing_headers(const Request &req, Response &res,
 
   if (!body_allowed_for_status(res.status)) { return; }
 
-  if (res.content_provider_) {
+  if (res.owned_provider_.provider) {
     if (res.content_length_ == 0) {
       if (res.is_chunked_content_provider_) {
         res.set_header("Transfer-Encoding", "chunked");
@@ -7489,64 +8296,59 @@ void Response::set_redirect(const std::string &url, int stat) {
 }
 
 void Response::set_content(const char *s, size_t n,
-                                  const std::string &content_type) {
+                                  std::string content_type) {
   body.assign(s, n); // Before the releaser runs; it may own `s`.
   detail::clear_content_provider(*this);
-  detail::set_content_type(*this, content_type);
+  detail::set_content_type(*this, std::move(content_type));
 }
 
-void Response::set_content(const std::string &s,
-                                  const std::string &content_type) {
-  set_content(s.data(), s.size(), content_type);
-}
-
-void Response::set_content(std::string &&s,
-                                  const std::string &content_type) {
+void Response::set_content(std::string s, std::string content_type) {
   body = std::move(s);
   detail::clear_content_provider(*this);
-  detail::set_content_type(*this, content_type);
+  detail::set_content_type(*this, std::move(content_type));
 }
 
 void Response::set_content_provider(
-    size_t in_length, const std::string &content_type, ContentProvider provider,
+    size_t in_length, std::string content_type, ContentProvider provider,
     ContentProviderResourceReleaser resource_releaser) {
   detail::clear_content(*this);
-  detail::set_content_type(*this, content_type);
+  detail::set_content_type(*this, std::move(content_type));
 
   content_length_ = in_length;
-  if (in_length > 0) { content_provider_ = std::move(provider); }
-  content_provider_resource_releaser_ = std::move(resource_releaser);
+  if (in_length > 0) { owned_provider_.provider = std::move(provider); }
+  owned_provider_.releaser = std::move(resource_releaser);
 }
 
 void Response::set_content_provider(
-    const std::string &content_type, ContentProviderWithoutLength provider,
+    std::string content_type, ContentProviderWithoutLength provider,
     ContentProviderResourceReleaser resource_releaser) {
   detail::clear_content(*this);
-  detail::set_content_type(*this, content_type);
+  detail::set_content_type(*this, std::move(content_type));
 
-  content_provider_ = detail::ContentProviderAdapter(std::move(provider));
-  content_provider_resource_releaser_ = std::move(resource_releaser);
+  owned_provider_.provider =
+      detail::ContentProviderAdapter(std::move(provider));
+  owned_provider_.releaser = std::move(resource_releaser);
 }
 
 void Response::set_chunked_content_provider(
-    const std::string &content_type, ContentProviderWithoutLength provider,
+    std::string content_type, ContentProviderWithoutLength provider,
     ContentProviderResourceReleaser resource_releaser) {
-  set_content_provider(content_type, std::move(provider),
+  set_content_provider(std::move(content_type), std::move(provider),
                        std::move(resource_releaser));
   is_chunked_content_provider_ = true;
 }
 
-void Response::set_file_content(const std::string &path,
-                                       const std::string &content_type) {
+void Response::set_file_content(std::string path,
+                                       std::string content_type) {
   detail::clear_content(*this);
   headers.erase("Content-Type");
 
-  file_content_path_ = path;
-  file_content_content_type_ = content_type;
+  file_content_path_ = std::move(path);
+  file_content_content_type_ = std::move(content_type);
 }
 
-void Response::set_file_content(const std::string &path) {
-  set_file_content(path, std::string());
+void Response::set_file_content(std::string path) {
+  set_file_content(std::move(path), std::string());
 }
 
 // Result implementation
@@ -7703,7 +8505,16 @@ bool ThreadPool::enqueue(std::function<void()> fn) {
     if (jobs_.size() > idle_thread_count_ &&
         threads_.size() + dynamic_threads_.size() < max_thread_count_) {
       cleanup_finished_threads();
-      dynamic_threads_.emplace_back(std::thread([this]() { worker(true); }));
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+      try {
+#endif
+        dynamic_threads_.emplace_back(std::thread([this]() { worker(true); }));
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+      } catch (const std::system_error &) {
+        // No thread budget left: keep the job queued for an existing worker
+        // instead of letting the exception escape the accept loop.
+      }
+#endif
     }
   }
 
@@ -7827,8 +8638,7 @@ SocketStream::SocketStream(
       read_timeout_usec_(read_timeout_usec),
       write_timeout_sec_(write_timeout_sec),
       write_timeout_usec_(write_timeout_usec),
-      max_timeout_msec_(max_timeout_msec), start_time_(start_time),
-      read_buff_(read_buff_size_, 0) {}
+      max_timeout_msec_(max_timeout_msec), start_time_(start_time) {}
 
 SocketStream::~SocketStream() = default;
 
@@ -7868,6 +8678,11 @@ const char *SocketStream::buffered_data(size_t &size) const {
   return size ? read_buff_.data() + read_buff_off_ : nullptr;
 }
 
+void SocketStream::release_buffer() {
+  assert(read_buff_off_ == read_buff_content_size_);
+  std::vector<char>().swap(read_buff_);
+}
+
 void SocketStream::consume_buffered(size_t size) {
   assert(size <= read_buff_content_size_ - read_buff_off_);
   read_buff_off_ += size;
@@ -7878,6 +8693,9 @@ bool SocketStream::is_peer_alive() const {
 }
 
 ssize_t SocketStream::read(char *ptr, size_t size) {
+  // Describe only this read: the short read timeout of the Expect:
+  // 100-continue probe must not show up in a later failure.
+  error_ = Error::Success;
 #ifdef _WIN32
   size =
       (std::min)(size, static_cast<size_t>((std::numeric_limits<int>::max)()));
@@ -7900,7 +8718,7 @@ ssize_t SocketStream::read(char *ptr, size_t size) {
   }
 
   if (!ensure_readable()) {
-    error_ = Error::Timeout;
+    error_ = wait_readable_error(read_interrupted_);
     return -1;
   }
 
@@ -7908,6 +8726,8 @@ ssize_t SocketStream::read(char *ptr, size_t size) {
   read_buff_content_size_ = 0;
 
   if (size < read_buff_size_) {
+    // Allocated on the first use, which an idle connection may never make.
+    if (read_buff_.empty()) { read_buff_.resize(read_buff_size_); }
     auto n = read_socket(sock_, read_buff_.data(), read_buff_size_,
                          CPPHTTPLIB_RECV_FLAGS);
     if (n <= 0) {
@@ -8158,14 +8978,22 @@ make_host_and_port_string_always_port(const std::string &host, int port) {
   return prepare_host_string(host) + ":" + std::to_string(port);
 }
 
+// Where a client connects for `host`, as one string: the mapped address or
+// name, or `host` itself.
+std::string
+addr_map_target(const std::map<std::string, std::string> &addr_map,
+                const std::string &host) {
+  std::string connect_host;
+  std::string ip;
+  apply_addr_map(addr_map, host, connect_host, ip);
+  return ip.empty() ? connect_host : ip;
+}
+
 // Request target of a CONNECT for `host`, with `addr_map` applied.
 std::string
 make_connect_request_target(const std::map<std::string, std::string> &addr_map,
                             const std::string &host, int port) {
-  std::string connect_host;
-  std::string ip;
-  apply_addr_map(addr_map, host, connect_host, ip);
-  return make_host_and_port_string_always_port(ip.empty() ? connect_host : ip,
+  return make_host_and_port_string_always_port(addr_map_target(addr_map, host),
                                                port);
 }
 
@@ -8367,15 +9195,17 @@ bool host_matches_no_proxy(const NormalizedTarget &target,
 }
 
 template <typename T>
-bool check_and_write_headers(Stream &strm, Headers &headers,
-                                    T header_writer, Error &error) {
-  for (const auto &h : headers) {
+bool check_and_write_headers(Stream &strm, Request &req, T header_writer,
+                                    Error &error) {
+  for (const auto &h : req.headers) {
     if (!detail::fields::is_field_valid(h.first, h.second)) {
       error = Error::InvalidHeaders;
       return false;
     }
   }
-  if (header_writer(strm, headers) <= 0) {
+  // After the check, so that an invalid value is rejected, not replaced
+  set_request_framing_headers(req);
+  if (header_writer(strm, req.headers) <= 0) {
     error = Error::Write;
     return false;
   }
@@ -8436,7 +9266,7 @@ bool SSLSocketStream::wait_readable() const {
 
 bool SSLSocketStream::wait_writable() const {
   return select_write(sock_, write_timeout_sec_, write_timeout_usec_) > 0 &&
-         !tls::is_peer_closed(session_, sock_);
+         !is_peer_closed();
 }
 
 bool SSLSocketStream::ensure_readable() {
@@ -8447,18 +9277,33 @@ bool SSLSocketStream::ensure_readable() {
   return wait_readable();
 }
 
-bool SSLSocketStream::is_peer_alive() const {
-  return !tls::is_peer_closed(session_, sock_);
+bool SSLSocketStream::is_peer_alive() const { return !is_peer_closed(); }
+
+// Once the session has failed, it is not touched again, as Mbed TLS requires
+bool SSLSocketStream::is_peer_closed() const {
+  if (tls_error_.code == tls::ErrorCode::Fatal) { return true; }
+  tls::TlsError err;
+  auto closed = tls::is_peer_closed(session_, sock_, err);
+  if (err.code == tls::ErrorCode::Fatal) { set_tls_error(err); }
+  return closed;
+}
+
+// A Fatal error ends the session, so a later failure on it is only a result of
+// that error and, with OpenSSL 4.x, carries no reason of its own
+void SSLSocketStream::set_tls_error(const tls::TlsError &err) const {
+  if (tls_error_.code != tls::ErrorCode::Fatal) { tls_error_ = err; }
 }
 
 ssize_t SSLSocketStream::read(char *ptr, size_t size) {
+  // Describe only this read, see SocketStream::read
+  error_ = Error::Success;
   if (tls::pending(session_) > 0) {
     tls::TlsError err;
     auto ret = tls::read(session_, ptr, size, err);
     if (ret == 0 || err.code == tls::ErrorCode::PeerClosed) {
       error_ = Error::ConnectionClosed;
     } else if (ret < 0) {
-      tls_error_ = err;
+      set_tls_error(err);
     }
     return ret;
   } else if (ensure_readable()) {
@@ -8482,17 +9327,18 @@ ssize_t SSLSocketStream::read(char *ptr, size_t size) {
           ret = tls::read(session_, ptr, size, err);
           if (ret >= 0) { return ret; }
         } else {
+          error_ = wait_readable_error(read_interrupted_);
           break;
         }
       }
       assert(ret < 0);
-      tls_error_ = err;
+      set_tls_error(err);
     } else if (ret == 0 || err.code == tls::ErrorCode::PeerClosed) {
       error_ = Error::ConnectionClosed;
     }
     return ret;
   } else {
-    error_ = Error::Timeout;
+    error_ = wait_readable_error(read_interrupted_);
     return -1;
   }
 }
@@ -8522,7 +9368,7 @@ ssize_t SSLSocketStream::write(const char *ptr, size_t size) {
         }
       }
       assert(ret < 0);
-      tls_error_ = err;
+      set_tls_error(err);
     }
     return ret;
   }
@@ -8573,7 +9419,7 @@ WebSocketSSLStream::WebSocketSSLStream(socket_t sock,
       read_timeout_usec_(read_timeout_usec),
       write_timeout_sec_(write_timeout_sec),
       write_timeout_usec_(write_timeout_usec),
-      start_time_(std::chrono::steady_clock::now()) {
+      start_time_(std::chrono::steady_clock::now().time_since_epoch().count()) {
   // The receive and send paths run on different threads, so each TLS call is
   // driven in non-blocking mode and readiness is awaited with select()
   // outside the session lock. Set the socket non-blocking once here; it is
@@ -8592,7 +9438,18 @@ bool WebSocketSSLStream::is_readable() const {
 }
 
 bool WebSocketSSLStream::wait_readable() const {
-  return select_read_interruptible(sock_, read_timeout_sec_, read_timeout_usec_,
+  auto max_timeout_msec = max_timeout_msec_.load();
+  if (max_timeout_msec <= 0) {
+    return select_read_interruptible(sock_, read_timeout_sec_,
+                                     read_timeout_usec_, read_interrupted_) > 0;
+  }
+
+  time_t read_timeout_sec;
+  time_t read_timeout_usec;
+  calc_actual_timeout(max_timeout_msec, duration(), read_timeout_sec_,
+                      read_timeout_usec_, read_timeout_sec, read_timeout_usec);
+
+  return select_read_interruptible(sock_, read_timeout_sec, read_timeout_usec,
                                    read_interrupted_) > 0;
 }
 
@@ -8682,10 +9539,18 @@ void WebSocketSSLStream::get_local_ip_and_port(std::string &ip,
 socket_t WebSocketSSLStream::socket() const { return sock_; }
 
 time_t WebSocketSSLStream::duration() const {
+  auto start = std::chrono::steady_clock::time_point(
+      std::chrono::steady_clock::duration(start_time_.load()));
   return static_cast<time_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - start_time_)
+          std::chrono::steady_clock::now() - start)
           .count());
+}
+
+// Start time first: a reader that sees the new bound also sees its start
+void WebSocketSSLStream::set_max_timeout(time_t msec) {
+  start_time_ = std::chrono::steady_clock::now().time_since_epoch().count();
+  max_timeout_msec_ = msec;
 }
 
 void WebSocketSSLStream::set_read_timeout(time_t sec, time_t usec) {
@@ -8705,6 +9570,280 @@ WebSocketSSLStream::set_read_interrupt(std::function<bool()> interrupted) {
  * Group 4: Server implementation
  */
 
+// A connection served across its requests. With set_keep_alive_parking(), the
+// event loop owns it while it is parked, and a worker otherwise.
+// A derived class adds the transport: the stream, and for TLS the session.
+struct Server::KeepAliveConnection {
+  KeepAliveConnection(socket_t s, Server &server);
+  // Every owner closes it before letting go, which the transport hooks need;
+  // this is only a net, which cannot reach them any more.
+  virtual ~KeepAliveConnection();
+
+  // On a worker before the first request, e.g. for a TLS handshake. False
+  // closes the connection. One that reads from the socket clears turn.readable.
+  virtual bool open() { return true; }
+  // Serves requests while they come: serve_on() with the transport's stream.
+  virtual bool serve() = 0;
+  // Before an open connection is parked. Nothing is buffered then.
+  virtual void release_buffers() {}
+  // Before the socket of an open connection is closed, e.g. to send TLS
+  // close_notify.
+  virtual void shut_down(bool /*graceful*/) {}
+
+  // On a worker. `readable` once the event loop has seen the socket readable.
+  // Afterwards turn.park tells whether it may be parked.
+  bool resume(bool readable) {
+    turn = Turn();
+    turn.readable = readable;
+    return svr.serve_guarded([this]() {
+      if (!opened) {
+        // With parking, nothing is opened for a client that has sent nothing.
+        if (!wait_in_place) {
+          if (!wait_for_next_request()) { return false; }
+          turn.readable = true;
+        }
+        detail::get_remote_ip_and_port(sock, remote_addr, remote_port);
+        detail::get_local_ip_and_port(sock, local_addr, local_port);
+        if (!open()) { return false; }
+        opened = true;
+      }
+      return serve();
+    });
+  }
+
+  // From the event loop, which must not wait for the peer.
+  void close_idle() {
+    assert(sock != INVALID_SOCKET);
+    if (opened) {
+      detail::set_nonblocking(sock, true);
+      shut_down(true);
+    }
+    detail::drain_and_close_socket(sock, 0);
+    forget_socket();
+  }
+
+  // From the worker that served it, with what resume() returned.
+  void close_served(bool ok) {
+    assert(sock != INVALID_SOCKET);
+    if (opened) {
+      shut_down(ok && !turn.websocket_upgraded);
+      detail::drain_and_close_socket(sock);
+    } else {
+      svr.close_unopened(sock);
+    }
+    forget_socket();
+  }
+
+  template <typename S>
+  bool serve_on(S &strm,
+                const std::function<void(Request &)> &setup_request = nullptr) {
+    return detail::process_server_socket_core(
+        strm, served, svr.keep_alive_max_count_,
+        [this]() { return wait_for_next_request(); },
+        [&](Stream &s, bool close_connection, bool &connection_closed) {
+          return svr.process_request(s, remote_addr, remote_port, local_addr,
+                                     local_port, close_connection,
+                                     connection_closed, setup_request,
+                                     &turn.websocket_upgraded);
+        });
+  }
+
+  bool wait_for_next_request();
+  // Once the socket is closed. Not left to the destructor: the last task may be
+  // destroyed after `svr`.
+  void forget_socket();
+
+  // A worker's time with it, from resume() until it is parked or closed.
+  struct Turn {
+    bool readable = false;
+    bool park = false;
+    bool websocket_upgraded = false;
+  };
+
+  Server &svr;
+  socket_t sock;
+  int remote_port = 0;
+  int local_port = 0;
+  bool opened = false; // by resume(), once open() has succeeded
+  // Waits for the next request on the worker, as without parking.
+  bool wait_in_place = false;
+  // Whether the last request came at once. Set by the event loop.
+  bool prompt = false;
+  Turn turn;
+  size_t served = 0;
+  std::string remote_addr;
+  std::string local_addr;
+
+  // While parked
+  std::list<std::shared_ptr<KeepAliveConnection>>::iterator parked_at;
+  std::chrono::steady_clock::time_point deadline;
+};
+
+struct Server::PlainConnection final : Server::KeepAliveConnection {
+  PlainConnection(socket_t s, Server &server)
+      : KeepAliveConnection(s, server),
+        strm(s, server.read_timeout_sec_, server.read_timeout_usec_,
+             server.write_timeout_sec_, server.write_timeout_usec_) {}
+
+  bool serve() override { return serve_on(strm); }
+  void release_buffers() override { strm.release_buffer(); }
+
+  // Kept across requests: it may hold the start of a pipelined request.
+  detail::SocketStream strm;
+};
+
+struct Server::ParkingState {
+  using Clock = std::chrono::steady_clock;
+  using Token = detail::Poller::Token;
+  using Connection = std::shared_ptr<KeepAliveConnection>;
+
+  // Made by the first listen() rather than before it, since a poller cannot be
+  // shared with a fork()ed process. Then kept for the Server's life, so that
+  // stop() can wake() it without a lock.
+  std::unique_ptr<detail::Poller> poller;
+
+  bool open_poller() {
+    if (!poller) {
+      poller = detail::make_poller();
+      poller_pid = current_pid();
+    }
+    return poller != nullptr;
+  }
+
+  static long current_pid() {
+#ifdef _WIN32
+    return 0; // no fork()
+#else
+    return static_cast<long>(getpid());
+#endif
+  }
+  std::atomic<long> poller_pid{0}; // 0 until open_poller()
+
+  // The listening socket while parking_loop() watches it. Whichever of stop()
+  // and parking_loop() takes it out of here decides who closes it, so that it
+  // is never closed while the poller still watches it.
+  std::atomic<socket_t> listen_sock{INVALID_SOCKET};
+
+  // From stop(): whether parking_loop() takes over closing `sock`.
+  bool release_listen(socket_t sock) {
+    if (!listen_sock.compare_exchange_strong(sock, INVALID_SOCKET)) {
+      return false;
+    }
+    poller->wake();
+    return true;
+  }
+
+  // From a worker: hands an idle connection back, unless the loop has ended.
+  bool give_back(Connection conn) {
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      if (!running) { return false; }
+      returned.push_back(std::move(conn));
+    }
+    poller->wake();
+    return true;
+  }
+
+  // How long a worker waits for a prompt client before it parks the connection.
+  // Windows makes it about 16 ms.
+  static std::chrono::microseconds brief_wait() {
+    return std::chrono::microseconds(1000);
+  }
+
+  std::atomic<size_t> threads{0};     // TaskQueue::max_threads()
+  std::atomic<size_t> connections{0}; // KeepAliveConnections not closed yet
+  std::atomic<size_t> tasks{0};       // in the queue or running
+  std::atomic<size_t> waiting{0};     // those in the queue
+  // Whether the queue turned down the last task, for a queue that holds none.
+  std::atomic<bool> refused{false};
+
+  bool short_of_threads() const { return refused || tasks > threads; }
+  bool has_thread_for_each() const {
+    return !refused && connections + waiting <= threads;
+  }
+
+  template <typename F> bool enqueue(TaskQueue &task_queue, F fn) {
+    tasks++;
+    waiting++;
+    auto queued = task_queue.enqueue([this, fn]() {
+      waiting--;
+      fn();
+      tasks--;
+    });
+    if (!queued) {
+      waiting--;
+      tasks--;
+    }
+    refused = !queued;
+    return queued;
+  }
+
+  // The rest belongs to parking_loop(). A parked connection's token is its
+  // address, and `parked` lists them in the order they expire.
+
+  // Closes it and returns false when the poller cannot watch it: unwatched,
+  // it would only wait for its deadline.
+  bool park(Connection conn, Clock::time_point deadline) {
+    auto &c = *conn;
+    c.deadline = deadline;
+    c.parked_at = parked.insert(parked.end(), std::move(conn));
+    if (poller->arm(c.sock, reinterpret_cast<Token>(&c))) { return true; }
+    unpark(reinterpret_cast<Token>(&c))->close_idle();
+    return false;
+  }
+
+  Connection unpark(Token token) {
+    auto &c = *reinterpret_cast<KeepAliveConnection *>(token);
+    auto conn = std::move(*c.parked_at);
+    parked.erase(c.parked_at);
+    return conn;
+  }
+
+  Clock::time_point next_deadline() const {
+    return parked.empty() ? (Clock::time_point::max)()
+                          : parked.front()->deadline;
+  }
+
+  void expire(Clock::time_point now) {
+    while (!parked.empty() && parked.front()->deadline <= now) {
+      poller->disarm(parked.front()->sock);
+      parked.front()->close_idle();
+      parked.pop_front();
+    }
+  }
+
+  // Closes them here rather than wherever the last reference goes, which may
+  // be a worker that has just given one back, or the destructor, which cannot
+  // reach the transport.
+  void close_all() {
+    std::vector<Connection> left;
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      running = false;
+      left.swap(returned);
+    }
+    for (auto &conn : parked) {
+      poller->disarm(conn->sock);
+      conn->close_idle();
+    }
+    for (auto &conn : left) {
+      conn->close_idle();
+    }
+    for (auto &conn : backlog) {
+      conn->close_idle();
+    }
+    parked.clear();
+    backlog.clear();
+  }
+
+  std::mutex mutex;
+  std::vector<Connection> returned;
+  std::atomic<bool> running{false}; // changed under `mutex`
+
+  std::list<Connection> parked;
+  std::list<Connection> backlog;
+};
+
 // HTTP server implementation
 Server::Server()
     : new_task_queue([] {
@@ -8714,6 +9853,7 @@ Server::Server()
 #ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
 #endif
+  set_keep_alive_parking(CPPHTTPLIB_KEEPALIVE_PARKING);
 }
 
 Server::~Server() = default;
@@ -8974,6 +10114,11 @@ Server &Server::set_start_handler(StartHandler handler) {
   return *this;
 }
 
+Server &Server::set_accept_handler(AcceptHandler handler) {
+  accept_handler_ = std::move(handler);
+  return *this;
+}
+
 Server &Server::set_address_family(int family) {
   address_family_ = family;
   return *this;
@@ -9049,6 +10194,14 @@ Server &Server::set_write_timeout(time_t sec, time_t usec) {
 Server &Server::set_idle_interval(time_t sec, time_t usec) {
   idle_interval_sec_ = sec;
   idle_interval_usec_ = usec;
+  idle_interval_set_ = true;
+  return *this;
+}
+
+Server &Server::set_keep_alive_parking(bool on) {
+  // Never destroyed once made: stop() may use it from another thread.
+  if (on && !parking_) { parking_.reset(new ParkingState()); }
+  keep_alive_parking_ = on;
   return *this;
 }
 
@@ -9079,6 +10232,11 @@ Server &Server::set_static_file_compression_max_length(size_t length) {
 
 Server &Server::set_websocket_max_missed_pongs(int count) {
   websocket_max_missed_pongs_ = count;
+  return *this;
+}
+
+Server &Server::set_websocket_max_message_length(size_t length) {
+  websocket_max_message_length_ = length;
   return *this;
 }
 
@@ -9130,7 +10288,8 @@ void Server::stop() noexcept {
   socket_t sock = svr_sock_.exchange(INVALID_SOCKET);
   if (sock != INVALID_SOCKET) {
     detail::shutdown_socket(sock);
-    detail::close_socket(sock);
+    auto st = parking();
+    if (!(st && st->release_listen(sock))) { detail::close_socket(sock); }
   }
   is_decommissioned = false;
 }
@@ -9226,6 +10385,9 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
   }
   detail::prefer_assigned_body(res);
 
+  // RFC 9112 6.1: an HTTP/1.0 client does not know the chunked coding.
+  if (req.version == "HTTP/1.0") { res.is_chunked_content_provider_ = false; }
+
   std::string content_type;
   std::string boundary;
   if (need_apply_ranges) { apply_ranges(req, res, content_type, boundary); }
@@ -9251,7 +10413,8 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
     res.set_header("Keep-Alive", s);
   }
 
-  if ((!res.body.empty() || res.content_length_ > 0 || res.content_provider_) &&
+  if ((!res.body.empty() || res.content_length_ > 0 ||
+       res.owned_provider_.provider) &&
       !res.has_header("Content-Type")) {
     res.set_header("Content-Type", "text/plain");
   }
@@ -9270,8 +10433,11 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
   }
 
   // Response line and headers
+  if (!detail::fields::is_reason_phrase(res.reason)) { res.reason.clear(); }
   detail::BufferStream bstrm;
-  if (!detail::write_response_line(bstrm, res.status)) { return false; }
+  if (!detail::write_response_line(bstrm, res.status, res.reason)) {
+    return false;
+  }
   if (header_writer_(bstrm, res.headers) <= 0) { return false; }
 
   // Combine a small body with the headers so the whole response leaves in a
@@ -9281,13 +10447,13 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
       req.method != "HEAD" && detail::body_allowed_for_status(res.status);
   auto body_is_separate = false;
   auto provider_done = false;
-  if (send_body && !res.body.empty() && !res.content_provider_) {
+  if (send_body && !res.body.empty() && !res.owned_provider_.provider) {
     if (res.body.size() < CPPHTTPLIB_SEND_BUFSIZ) {
       bstrm.write(res.body.data(), res.body.size());
     } else {
       body_is_separate = true;
     }
-  } else if (send_body && res.content_provider_ &&
+  } else if (send_body && res.owned_provider_.provider &&
              res.is_file_content_provider_ &&
              res.content_length_ < CPPHTTPLIB_SEND_BUFSIZ) {
     // A small file is read into the same buffer. Other providers may produce
@@ -9311,12 +10477,12 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
   }
 
   // Streaming body
-  if (send_body && res.content_provider_) {
+  if (send_body && res.owned_provider_.provider) {
     if (!provider_done &&
         !write_content_with_provider(strm, req, res, boundary, content_type)) {
       return false;
     }
-    res.content_provider_success_ = true;
+    res.owned_provider_.success = true;
   }
 
   return true;
@@ -9326,19 +10492,17 @@ bool
 Server::write_content_with_provider(Stream &strm, const Request &req,
                                     Response &res, const std::string &boundary,
                                     const std::string &content_type) {
-  auto is_shutting_down = [this]() {
-    return this->svr_sock_ == INVALID_SOCKET;
-  };
+  auto is_shutting_down = [this]() { return is_stopping(); };
 
   if (res.content_length_ > 0) {
     if (!detail::is_partial_content(req, res)) {
-      return detail::write_content(strm, res.content_provider_, 0,
+      return detail::write_content(strm, res.owned_provider_.provider, 0,
                                    res.content_length_, is_shutting_down);
     } else if (req.ranges.size() == 1) {
       auto offset_and_length = detail::get_range_offset_and_length(
           req.ranges[0], res.content_length_);
 
-      return detail::write_content(strm, res.content_provider_,
+      return detail::write_content(strm, res.owned_provider_.provider,
                                    offset_and_length.first,
                                    offset_and_length.second, is_shutting_down);
     } else {
@@ -9356,11 +10520,11 @@ Server::write_content_with_provider(Stream &strm, const Request &req,
         compressor = detail::make_unique<detail::nocompressor>();
       }
 
-      return detail::write_content_chunked(strm, res.content_provider_,
+      return detail::write_content_chunked(strm, res.owned_provider_.provider,
                                            is_shutting_down, *compressor);
     } else {
-      return detail::write_content_without_length(strm, res.content_provider_,
-                                                  is_shutting_down);
+      return detail::write_content_without_length(
+          strm, res.owned_provider_.provider, is_shutting_down);
     }
   }
 }
@@ -9388,9 +10552,8 @@ bool Server::read_content(Stream &strm, Request &req, Response &res) {
             // Limit decompressed body size to payload_max_length_ to protect
             // against "zip bomb" attacks where a small compressed payload
             // decompresses to a massive size.
-            if (payload_max_length_ > 0 &&
-                (req.body.size() >= payload_max_length_ ||
-                 n > payload_max_length_ - req.body.size())) {
+            if (detail::exceeds_payload_max_length(req.body.size(), n,
+                                                   payload_max_length_)) {
               return false;
             }
 
@@ -9457,7 +10620,10 @@ bool Server::read_content_core(
   detail::FormDataParser multipart_form_data_parser;
   ContentReceiverWithProgress out;
 
-  if (req.is_multipart_form_data()) {
+  // The Content-Type is up to the client, so the callbacks the handler passed
+  // decide how the body is read.
+  auto parse_multipart = multipart_header && req.is_multipart_form_data();
+  if (parse_multipart) {
     const auto &content_type = req.get_header_value("Content-Type");
     std::string boundary;
     if (!detail::parse_multipart_boundary(content_type, boundary)) {
@@ -9482,6 +10648,12 @@ bool Server::read_content_core(
     return true;
   }
 
+  if (!parse_multipart && !receiver) {
+    res.status = StatusCode::UnsupportedMediaType_415;
+    output_error_log(Error::MultipartParsing, &req);
+    return false;
+  }
+
   // A second read would start where the first one stopped, or in the next
   // request.
   if (req.body_read_started_) { return false; }
@@ -9503,12 +10675,10 @@ bool Server::read_content_core(
 
   req.body_consumed_ = true;
 
-  if (req.is_multipart_form_data()) {
-    if (!multipart_form_data_parser.is_valid()) {
-      res.status = StatusCode::BadRequest_400;
-      output_error_log(Error::MultipartParsing, &req);
-      return false;
-    }
+  if (parse_multipart && !multipart_form_data_parser.is_valid()) {
+    res.status = StatusCode::BadRequest_400;
+    output_error_log(Error::MultipartParsing, &req);
+    return false;
   }
 
   return true;
@@ -9548,8 +10718,10 @@ bool Server::handle_file_request(Request &req, Response &res) {
         // Relative, so "//dir" cannot name another host; "./" keeps a ':'
         // in the name from reading as a scheme.
         auto name = req.path.substr(req.path.rfind('/') + 1);
-        res.set_redirect("./" + encode_path_component(name) + "/",
-                         StatusCode::MovedPermanently_301);
+        auto location = "./" + encode_path_component(name) + "/";
+        auto query = detail::query_of(req.target);
+        if (!query.empty()) { location += "?" + query; }
+        res.set_redirect(location, StatusCode::MovedPermanently_301);
         return true;
       }
 
@@ -9618,18 +10790,23 @@ bool Server::check_if_not_modified(const Request &req, Response &res,
       auto val =
           detail::get_combined_header_value(req.headers, "If-None-Match");
 
-      // NOTE: We use exact string matching here. This works correctly
-      // because our server always generates weak ETags (W/"..."), and
-      // clients typically send back the same ETag they received.
-      // RFC 9110 Section 8.8.3.2 allows weak comparison for
-      // If-None-Match, where W/"x" and "x" would match, but this
-      // simplified implementation requires exact matches.
+      // RFC 9110 Section 13.1.2 requires the weak comparison function
+      // (Section 8.8.3.2) for If-None-Match: the W/ prefix is ignored on
+      // both sides, so "x" matches W/"x".
+      auto opaque_begin = [](const char *b, const char *e) {
+        return (e - b >= 2 && b[0] == 'W' && b[1] == '/') ? b + 2 : b;
+      };
+      auto etag_e = etag.data() + etag.size();
+      auto etag_b = opaque_begin(etag.data(), etag_e);
+
       auto ret = detail::split_find(val.data(), val.data() + val.size(), ',',
                                     [&](const char *b, const char *e) {
-                                      auto seg_len = static_cast<size_t>(e - b);
-                                      return (seg_len == 1 && *b == '*') ||
-                                             (seg_len == etag.size() &&
-                                              std::equal(b, e, etag.begin()));
+                                      if (e - b == 1 && *b == '*') {
+                                        return true;
+                                      }
+                                      b = opaque_begin(b, e);
+                                      return e - b == etag_e - etag_b &&
+                                             std::equal(b, e, etag_b);
                                     });
 
       if (ret) {
@@ -9667,9 +10844,9 @@ bool Server::check_if_range(Request &req, const std::string &etag,
         // Weak ETags are not valid for If-Range (RFC 9110 Section 13.1.5)
         return false;
       } else {
-        // HTTP-date comparison
+        // HTTP-date must exactly match Last-Modified (RFC 9110 Section 13.1.5)
         auto t = detail::parse_http_date(val);
-        return (t != static_cast<time_t>(-1) && mtime <= t);
+        return (t != static_cast<time_t>(-1) && mtime == t);
       }
     };
 
@@ -9690,7 +10867,7 @@ Server::create_server_socket(const std::string &host, int port,
   return detail::create_socket(
       host, std::string(), port, address_family_, socket_flags, tcp_nodelay_,
       ipv6_v6only_, std::move(socket_options),
-      [&](socket_t sock, struct addrinfo &ai, bool & /*quit*/) -> bool {
+      [&](socket_t sock, const struct addrinfo &ai) -> bool {
         if (::bind(sock, ai.ai_addr, static_cast<socklen_t>(ai.ai_addrlen))) {
           output_error_log(Error::BindIPAddress, nullptr);
           return false;
@@ -9752,73 +10929,10 @@ bool Server::listen_internal() {
   {
     std::unique_ptr<TaskQueue> task_queue(new_task_queue());
 
-    while (svr_sock_ != INVALID_SOCKET) {
-#ifndef _WIN32
-      if (idle_interval_sec_ > 0 || idle_interval_usec_ > 0) {
-#endif
-        auto val = detail::select_read(svr_sock_, idle_interval_sec_,
-                                       idle_interval_usec_);
-        if (val == 0) { // Timeout
-          task_queue->on_idle();
-          continue;
-        }
-#ifndef _WIN32
-      }
-#endif
-
-#if defined _WIN32
-      // sockets connected via WASAccept inherit flags NO_HANDLE_INHERIT,
-      // OVERLAPPED
-      socket_t sock = WSAAccept(svr_sock_, nullptr, nullptr, nullptr, 0);
-#elif defined SOCK_CLOEXEC
-      socket_t sock = accept4(svr_sock_, nullptr, nullptr, SOCK_CLOEXEC);
-#else
-      socket_t sock = accept(svr_sock_, nullptr, nullptr);
-#endif
-
-      if (sock == INVALID_SOCKET) {
-        // NOTE: Winsock reports failures through WSAGetLastError() and never
-        // touches the CRT errno, so the two have to be asked platform by
-        // platform rather than by testing errno here.
-        if (detail::is_accept_resource_error()) {
-          // The per-process descriptor limit or the network stack's buffer
-          // space has been reached. Try to accept new connections after a
-          // short sleep.
-          std::this_thread::sleep_for(std::chrono::microseconds{1});
-          continue;
-        } else if (detail::is_accept_transient_error()) {
-          continue;
-        }
-        // Take the descriptor out of svr_sock_ before closing it: a later
-        // stop() would otherwise shutdown()/close() a value the OS may have
-        // reused, and keep_alive() watches svr_sock_ to notice the server is
-        // gone. The exchange also settles the race with a concurrent stop(),
-        // since whichever side takes the descriptor closes it exactly once.
-        auto listen_sock = svr_sock_.exchange(INVALID_SOCKET);
-        if (listen_sock != INVALID_SOCKET) {
-          detail::close_socket(listen_sock);
-          ret = false;
-          output_error_log(Error::Connection, nullptr);
-        } else {
-          ; // The server socket was closed by user.
-        }
-        break;
-      }
-
-      detail::set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO,
-                                  read_timeout_sec_, read_timeout_usec_);
-      detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO,
-                                  write_timeout_sec_, write_timeout_usec_);
-
-      if (tcp_nodelay_) { set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1); }
-
-      if (!task_queue->enqueue(
-              [this, sock]() { process_and_close_socket(sock); })) {
-        output_error_log(Error::ResourceExhaustion, nullptr);
-        detail::shutdown_socket(sock);
-        detail::close_socket(sock);
-      }
-    }
+    auto st = keep_alive_parking_ ? parking() : nullptr;
+    ret = st && task_queue->max_threads() > 0 && st->open_poller()
+              ? parking_loop(*task_queue)
+              : accept_loop(*task_queue);
 
     task_queue->shutdown();
   }
@@ -9827,11 +10941,77 @@ bool Server::listen_internal() {
   return ret;
 }
 
+// Closes the socket and returns false when the accept handler refuses it.
+bool Server::admit_accepted_socket(socket_t sock) const {
+  detail::set_socket_opt_time(sock, SOL_SOCKET, SO_RCVTIMEO, read_timeout_sec_,
+                              read_timeout_usec_);
+  detail::set_socket_opt_time(sock, SOL_SOCKET, SO_SNDTIMEO, write_timeout_sec_,
+                              write_timeout_usec_);
+  if (tcp_nodelay_) { set_socket_opt(sock, IPPROTO_TCP, TCP_NODELAY, 1); }
+
+  // After the timeouts, so that a handler reading from the socket returns.
+  if (accept_handler_ &&
+      !serve_guarded([&]() { return accept_handler_(sock); })) {
+    detail::shutdown_socket(sock);
+    detail::close_socket(sock);
+    return false;
+  }
+  return true;
+}
+
+// Serves each connection on one worker thread for its whole life.
+bool Server::accept_loop(TaskQueue &task_queue) {
+  auto ret = true;
+  while (svr_sock_ != INVALID_SOCKET) {
+#ifndef _WIN32
+    if (idle_interval_sec_ > 0 || idle_interval_usec_ > 0) {
+#endif
+      auto val = detail::select_read(svr_sock_, idle_interval_sec_,
+                                     idle_interval_usec_);
+      if (val == 0) { // Timeout
+        task_queue.on_idle();
+        continue;
+      }
+#ifndef _WIN32
+    }
+#endif
+
+    auto sock = detail::accept_socket(svr_sock_);
+
+    if (sock == INVALID_SOCKET) {
+      // NOTE: Winsock reports failures through WSAGetLastError() and never
+      // touches the CRT errno, so the two have to be asked platform by
+      // platform rather than by testing errno here.
+      if (detail::is_accept_resource_error()) {
+        // The per-process descriptor limit or the network stack's buffer
+        // space has been reached. Try to accept new connections after a
+        // short sleep.
+        std::this_thread::sleep_for(std::chrono::microseconds{1});
+        continue;
+      } else if (detail::is_accept_transient_error()) {
+        continue;
+      }
+      if (abandon_listen_socket()) { ret = false; }
+      break;
+    }
+
+    if (!admit_accepted_socket(sock)) { continue; }
+
+    if (!task_queue.enqueue(
+            [this, sock]() { process_and_close_socket(sock); })) {
+      output_error_log(Error::ResourceExhaustion, nullptr);
+      detail::shutdown_socket(sock);
+      detail::close_socket(sock);
+    }
+  }
+  return ret;
+}
+
 #ifndef CPPHTTPLIB_NO_EXCEPTIONS
 // Call from a catch block. The response is a 500 unless the exception handler
 // sets another status. Returns whether the exception handler ran.
 bool Server::handle_exception(Request &req, Response &res) {
-  res.status = StatusCode::InternalServerError_500;
+  detail::replace_status(res, StatusCode::InternalServerError_500);
   if (!exception_handler_) { return false; }
   exception_handler_(req, res, std::current_exception());
   return true;
@@ -9914,7 +11094,7 @@ bool Server::routing(Request &req, Response &res, Stream &strm,
         if (content_reader_payload_too_large) {
           // Enforce the limit: override any status the handler may have set
           // and return false so the error path sends a plain 413 response.
-          res.status = StatusCode::PayloadTooLarge_413;
+          detail::replace_status(res, StatusCode::PayloadTooLarge_413);
           detail::clear_content(res);
           return false;
         }
@@ -10020,7 +11200,7 @@ Server::static_file_encoding(const Request &req, const Response &res,
 bool Server::apply_static_file_compression(const Request &req,
                                                   Response &res) const {
   auto type = res.content_coding_;
-  if (type == detail::EncodingType::None || !res.content_provider_) {
+  if (type == detail::EncodingType::None || !res.owned_provider_.provider) {
     return false;
   }
 
@@ -10030,7 +11210,7 @@ bool Server::apply_static_file_compression(const Request &req,
   output_pre_compression_log(req, res);
 
   std::string compressed;
-  if (!detail::compress_content_provider(res.content_provider_,
+  if (!detail::compress_content_provider(res.owned_provider_.provider,
                                          res.content_length_, *compressor,
                                          compressed)) {
     return false;
@@ -10039,7 +11219,7 @@ bool Server::apply_static_file_compression(const Request &req,
   res.body.swap(compressed);
 
   // The provider was consumed in full, so its releaser hears about a success.
-  res.content_provider_success_ = true;
+  res.owned_provider_.success = true;
   detail::clear_content_provider(res);
 
   res.set_header("Content-Encoding", detail::encoding_name(type));
@@ -10073,8 +11253,9 @@ void Server::apply_ranges(const Request &req, Response &res,
                    "multipart/byteranges; boundary=" + boundary);
   }
 
-  auto type =
-      compress_ ? detail::encoding_type(req, res) : detail::EncodingType::None;
+  auto type = compress_ && !detail::is_partial_content(req, res)
+                  ? detail::encoding_type(req, res)
+                  : detail::EncodingType::None;
 
   if (res.body.empty()) {
     if (res.content_length_ > 0 && req.ranges.size() == 1 &&
@@ -10246,7 +11427,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   }
 
   // Request headers
-  if (!detail::read_headers(strm, req.headers)) {
+  if (!detail::read_headers(strm, req.headers, CPPHTTPLIB_HEADER_MAX_LENGTH)) {
     connection_closed = true;
     res.status = StatusCode::BadRequest_400;
     output_error_log(Error::InvalidHeaders, &req);
@@ -10498,6 +11679,14 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
       connection_closed = true;
       if (websocket_upgraded) { *websocket_upgraded = true; }
+      auto stopping = [this] { return is_stopping(); };
+      ws::impl::Options options;
+      options.ping_interval_sec = websocket_ping_interval_sec_;
+      options.max_missed_pongs = websocket_max_missed_pongs_;
+      options.max_message_length = websocket_max_message_length_;
+      if (CPPHTTPLIB_WEBSOCKET_TCP_NODELAY) {
+        set_socket_opt(strm.socket(), IPPROTO_TCP, TCP_NODELAY, 1);
+      }
 
 #ifdef CPPHTTPLIB_SSL_ENABLED
       if (req.ssl) {
@@ -10509,17 +11698,14 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
             strm.socket(), const_cast<tls::session_t>(req.ssl),
             CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND, 0,
             write_timeout_sec_, write_timeout_usec_));
-        ws::WebSocket ws(std::move(ws_strm), req, true,
-                         websocket_ping_interval_sec_,
-                         websocket_max_missed_pongs_);
+        ws::WebSocket ws(std::move(ws_strm), req, true, options, stopping);
         ws_route->handler(req, ws);
         return true;
       }
 #endif
       // Use WebSocket-specific read timeout instead of HTTP timeout
       strm.set_read_timeout(CPPHTTPLIB_WEBSOCKET_SERVER_READ_TIMEOUT_SECOND, 0);
-      ws::WebSocket ws(strm, req, true, websocket_ping_interval_sec_,
-                       websocket_max_missed_pongs_);
+      ws::WebSocket ws(strm, req, true, options, stopping);
       ws_route->handler(req, ws);
       return true;
     }
@@ -10551,7 +11737,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       const auto &path = res.file_content_path_;
       auto mm = std::make_shared<detail::mmap>(path.c_str());
       if (!mm->is_open()) {
-        res.status = StatusCode::NotFound_404;
+        detail::replace_status(res, StatusCode::NotFound_404);
         output_error_log(Error::OpenFile, &req);
         file_open_error = true;
       } else {
@@ -10575,7 +11761,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       ret = write_response(strm, close_after_response, req, res);
     } else if (detail::range_error(req, res)) {
       detail::clear_content(res);
-      res.status = StatusCode::RangeNotSatisfiable_416;
+      detail::replace_status(res, StatusCode::RangeNotSatisfiable_416);
       ret = write_response(strm, close_after_response, req, res);
     } else {
       ret = write_response_with_content(strm, close_after_response, req, res);
@@ -10610,30 +11796,257 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
 bool Server::is_valid() const { return !has_invalid_registration_; }
 
+Server::KeepAliveConnection::KeepAliveConnection(socket_t s,
+                                                        Server &server)
+    : svr(server), sock(s) {
+  if (svr.parking_) { svr.parking_->connections++; }
+}
+
+Server::KeepAliveConnection::~KeepAliveConnection() {
+  if (sock != INVALID_SOCKET) {
+    // No shutdown(): in a fork()ed process, the parent still serves it.
+    detail::close_socket(sock);
+    forget_socket();
+  }
+}
+
+void Server::KeepAliveConnection::forget_socket() {
+  sock = INVALID_SOCKET;
+  if (svr.parking_) { svr.parking_->connections--; }
+}
+
+bool Server::KeepAliveConnection::wait_for_next_request() {
+  if (wait_in_place) {
+    return detail::keep_alive(svr.svr_sock_, sock, svr.keep_alive_timeout_sec_);
+  }
+  // The socket was seen readable just before this ran.
+  if (turn.readable) {
+    turn.readable = false;
+    return true;
+  }
+  // A new connection's request may have arrived before the stop.
+  if (opened && svr.is_stopping()) { return false; }
+
+  auto &st = *svr.parking_;
+  // Nobody else needs the thread, so wait as without parking. An idle one also
+  // makes way for a waiting task, in case the queue is missing threads.
+  if (st.has_thread_for_each()) {
+    auto val = detail::keep_alive_while(
+        svr.svr_sock_, sock, svr.keep_alive_timeout_sec_,
+        [&] { return st.has_thread_for_each() && st.waiting == 0; });
+    if (val != 0) { return val > 0; }
+  }
+
+  // Waiting briefly saves the way through the event loop if the next request
+  // comes at once, but another connection may need the thread.
+  auto wait = prompt && !st.short_of_threads();
+  auto usec = wait ? ParkingState::brief_wait().count() : 0;
+  turn.park = detail::select_read(sock, 0, usec) <= 0;
+  return !turn.park;
+}
+
+// Unread data would make the close an RST, which on Windows discards the alert
+// a failed TLS handshake has just sent. A stop does not wait for the peer.
+void Server::close_unopened(socket_t sock) const {
+  if (is_stopping()) {
+    detail::drain_and_close_socket(sock, 0);
+  } else {
+    detail::drain_and_close_socket(sock);
+  }
+}
+
+// Null without parking, and in a process fork()ed after the first listen():
+// what it inherits belongs to the event loop of its parent.
+Server::ParkingState *Server::parking() const {
+  auto ours = parking_ && (parking_->poller_pid == 0 ||
+                           parking_->poller_pid == ParkingState::current_pid());
+  return ours ? parking_.get() : nullptr;
+}
+
+// While parking_loop() runs, it may get the connection back instead of having
+// it closed.
 bool Server::process_and_close_socket(socket_t sock) {
-  std::string remote_addr;
-  int remote_port = 0;
-  detail::get_remote_ip_and_port(sock, remote_addr, remote_port);
+  auto conn = new_keep_alive_connection(sock);
+  auto st = parking();
+  conn->wait_in_place = !(st && st->running);
+  return serve_turn(std::move(conn), false);
+}
 
-  std::string local_addr;
-  int local_port = 0;
-  detail::get_local_ip_and_port(sock, local_addr, local_port);
+// After accept() failed for good. Takes the descriptor out of svr_sock_
+// before closing it: a later stop() would otherwise shutdown()/close() a value
+// the OS may have reused, and keep_alive() watches svr_sock_ to notice the
+// server is gone. The exchange also settles the race with a concurrent stop(),
+// since whichever side takes the descriptor closes it exactly once. Returns
+// false when stop() took it first.
+bool Server::abandon_listen_socket() {
+  auto sock = svr_sock_.exchange(INVALID_SOCKET);
+  if (sock == INVALID_SOCKET) { return false; }
+  detail::close_socket(sock);
+  output_error_log(Error::Connection, nullptr);
+  return true;
+}
 
-  bool websocket_upgraded = false;
-  auto ret = serve_guarded([&]() {
-    return detail::process_server_socket(
-        svr_sock_, sock, keep_alive_max_count_, keep_alive_timeout_sec_,
-        read_timeout_sec_, read_timeout_usec_, write_timeout_sec_,
-        write_timeout_usec_,
-        [&](Stream &strm, bool close_connection, bool &connection_closed) {
-          return process_request(strm, remote_addr, remote_port, local_addr,
-                                 local_port, close_connection,
-                                 connection_closed, nullptr,
-                                 &websocket_upgraded);
-        });
-  });
+// Like accept_loop(), but a worker may give back a connection that waits for
+// its next request, which then sits in the poller. See wait_for_next_request().
+bool Server::parking_loop(TaskQueue &task_queue) {
+  using Clock = ParkingState::Clock;
+  using Connection = ParkingState::Connection;
+  const ParkingState::Token listen_token = 0;
+  const auto never = (Clock::time_point::max)();
 
-  detail::drain_and_close_socket(sock);
+  auto &st = *parking_;
+  auto &poller = *st.poller;
+
+  std::vector<ParkingState::Token> ready;
+  poller.wait(0, ready); // drops a wake() left from an earlier stop()
+  {
+    std::lock_guard<std::mutex> guard(st.mutex);
+    st.running = true;
+  }
+  st.threads = task_queue.max_threads();
+
+  // Publish the listening socket before checking that stop() has not taken it,
+  // so that a stop() from now on leaves closing it to this loop.
+  auto listen_sock = svr_sock_.load();
+  st.listen_sock = listen_sock;
+  auto listening = listen_sock != INVALID_SOCKET && svr_sock_ == listen_sock;
+  if (listening) { detail::set_nonblocking(listen_sock, true); }
+  auto listen_rearm_at = Clock::now(); // `never` while it is armed
+  auto fatal = false;
+
+  const auto check_interval =
+      std::chrono::duration_cast<Clock::duration>(std::chrono::microseconds(
+          CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND));
+  // Never shorter than the interval keep_alive() first waits, so that a
+  // request sent right after connecting is served even with a timeout of 0.
+  const auto keep_alive =
+      (std::max)(Clock::duration(std::chrono::seconds(keep_alive_timeout_sec_)),
+                 check_interval);
+  // Only an interval the user asked for: Windows' default exists for the sake
+  // of stop(), which wake() already serves here.
+  const auto idle = std::chrono::microseconds(
+      idle_interval_set_ ? idle_interval_sec_ * 1000000 + idle_interval_usec_
+                         : 0);
+  auto next_idle = idle.count() > 0 ? Clock::now() + idle : never;
+
+  auto park = [&](Connection conn, Clock::time_point now) {
+    if (!st.park(std::move(conn), now + keep_alive)) {
+      output_error_log(Error::ResourceExhaustion, nullptr);
+    }
+  };
+  auto dispatch = [&](const Connection &conn) {
+    return st.enqueue(task_queue, [this, conn]() { serve_turn(conn, true); });
+  };
+
+  std::vector<Connection> returned;
+  while (listening && svr_sock_ == listen_sock) {
+    auto now = Clock::now();
+    if (now >= listen_rearm_at) {
+      listen_rearm_at =
+          poller.arm(listen_sock, listen_token) ? never : now + check_interval;
+    }
+
+    auto until =
+        (std::min)({st.next_deadline(), listen_rearm_at, next_idle,
+                    st.backlog.empty() ? never : now + check_interval});
+    poller.wait(detail::poll_timeout_until(until, now), ready);
+    if (svr_sock_ != listen_sock) { break; }
+    now = Clock::now();
+
+    {
+      std::lock_guard<std::mutex> guard(st.mutex);
+      returned.swap(st.returned);
+    }
+    for (auto &conn : returned) {
+      park(std::move(conn), now);
+    }
+    returned.clear();
+
+    // Connections that found the queue full go first, in their order.
+    while (!st.backlog.empty() && dispatch(st.backlog.front())) {
+      st.backlog.pop_front();
+    }
+
+    for (auto token : ready) {
+      if (token == listen_token) {
+        listen_rearm_at = now;
+        // A batch per round, so that a burst of new connections does not
+        // hold up the ones that are ready.
+        for (auto i = 0; i < 64; i++) {
+          auto sock = detail::accept_socket(listen_sock);
+          if (sock == INVALID_SOCKET) {
+            if (detail::is_would_block_error()) { break; }
+            if (detail::is_accept_resource_error()) {
+              // Out of descriptors: let the deadlines free some first.
+              listen_rearm_at = now + check_interval;
+              break;
+            }
+            if (detail::is_accept_transient_error()) { continue; }
+            fatal = svr_sock_ == listen_sock; // or stop() has shut it down
+            break;
+          }
+          // Some platforms make it non-blocking like the listening socket.
+          detail::set_nonblocking(sock, false);
+          if (!admit_accepted_socket(sock)) { continue; }
+          // Handed over at once, as by accept_loop(), since a subclass may
+          // serve the connection itself. When the queue is full, a new
+          // connection is turned away.
+          if (!st.backlog.empty() || !st.enqueue(task_queue, [this, sock]() {
+                process_and_close_socket(sock);
+              })) {
+            detail::drain_and_close_socket(sock, 0);
+            output_error_log(Error::ResourceExhaustion, nullptr);
+          }
+          if (idle.count() > 0) { next_idle = now + idle; }
+        }
+        continue;
+      }
+
+      // A connection taken in before waits for room in the queue, since closing
+      // it would lose its request. A TaskQueue gives no sign when it has room,
+      // so the backlog is retried every check_interval.
+      auto conn = st.unpark(token);
+      conn->prompt = conn->deadline - now > keep_alive - st.brief_wait();
+      if (!st.backlog.empty() || !dispatch(conn)) {
+        st.backlog.push_back(std::move(conn));
+      }
+    }
+    if (fatal) { break; }
+
+    st.expire(now);
+    if (now >= next_idle) {
+      task_queue.on_idle();
+      next_idle = now + idle;
+    }
+  }
+
+  // Before the connections, which may be many: stop() has returned already.
+  poller.disarm(listen_sock);
+  // See ParkingState::listen_sock.
+  auto handed_over = st.listen_sock.exchange(INVALID_SOCKET) == INVALID_SOCKET;
+  if (handed_over) { detail::close_socket(listen_sock); }
+
+  // A worker still serving a request closes its connection itself.
+  st.close_all();
+  return handed_over || !(fatal && abandon_listen_socket());
+}
+
+std::shared_ptr<Server::KeepAliveConnection>
+Server::new_keep_alive_connection(socket_t sock) {
+  return std::make_shared<PlainConnection>(sock, *this);
+}
+
+// Serves a connection until it ends or is to be parked. The event loop then
+// gets a parked one back if it runs; otherwise the connection is closed.
+bool Server::serve_turn(std::shared_ptr<KeepAliveConnection> conn,
+                               bool readable) {
+  auto &c = *conn;
+  auto ret = c.resume(readable);
+  if (c.turn.park) {
+    if (c.opened) { c.release_buffers(); } // it may stay idle for long
+    if (parking_->give_back(conn)) { return true; }
+  }
+  c.close_served(ret);
   return ret;
 }
 
@@ -10717,7 +12130,8 @@ socket_t ClientImpl::create_client_socket(Error &error) const {
         proxy_host_, std::string(), proxy_port_, address_family_, tcp_nodelay_,
         ipv6_v6only_, socket_options_, connection_timeout_sec_,
         connection_timeout_usec_, read_timeout_sec_, read_timeout_usec_,
-        write_timeout_sec_, write_timeout_usec_, interface_, error);
+        write_timeout_sec_, write_timeout_usec_, interface_, error,
+        stop_interrupt());
   }
 
   // Check is custom IP or hostname specified for host_
@@ -10729,7 +12143,7 @@ socket_t ClientImpl::create_client_socket(Error &error) const {
       connect_host, ip, port_, address_family_, tcp_nodelay_, ipv6_v6only_,
       socket_options_, connection_timeout_sec_, connection_timeout_usec_,
       read_timeout_sec_, read_timeout_usec_, write_timeout_sec_,
-      write_timeout_usec_, interface_, error);
+      write_timeout_usec_, interface_, error, stop_interrupt());
 }
 
 bool ClientImpl::create_and_connect_socket(Socket &socket,
@@ -10794,14 +12208,8 @@ void ClientImpl::disconnect(bool gracefully) {
 bool ClientImpl::socket_reusable() {
   if (!socket_.is_open()) { return false; }
 
-  auto is_alive = detail::is_socket_alive(socket_.sock);
-#ifdef CPPHTTPLIB_SSL_ENABLED
-  if (is_alive && is_ssl() && tls::is_peer_closed(socket_.ssl, socket_.sock)) {
-    is_alive = false;
-  }
-#endif
-  if (!is_alive) {
-    // Peer seems gone — non-graceful shutdown to avoid SIGPIPE.
+  // RFC 9112 9.2: data with no request outstanding is not a response
+  if (detail::select_read(socket_.sock, 0, 0) != 0) {
     disconnect(/*gracefully=*/false);
     return false;
   }
@@ -10811,6 +12219,34 @@ bool ClientImpl::socket_reusable() {
     return false;
   }
   return true;
+}
+
+bool ClientImpl::prepare_socket(
+    std::unique_lock<std::mutex> &guard,
+    std::chrono::time_point<std::chrono::steady_clock> start_time,
+    Response &res, bool &success, Error &error) {
+  auto stopped = stop_interrupt();
+  auto opened = true;
+  if (!stopped() && !socket_reusable()) {
+    Socket socket;
+    guard.unlock();
+    opened = ensure_socket_connection(socket, error);
+    if (opened) {
+      opened = setup_proxy_connection(socket, start_time, res, success, error);
+    } else {
+      success = false;
+    }
+    guard.lock();
+    socket_ = socket;
+  }
+
+  if (stopped()) {
+    disconnect(/*gracefully=*/false);
+    error = Error::Canceled;
+    success = false;
+    return false;
+  }
+  return opened;
 }
 
 bool ClientImpl::read_response_line(Stream &strm, const Request &req,
@@ -10839,7 +12275,10 @@ bool ClientImpl::read_response_line(Stream &strm, const Request &req,
       return false;
     }
     Headers interim_headers;
-    if (!detail::read_headers(strm, interim_headers)) { return false; }
+    if (!detail::read_headers(strm, interim_headers,
+                              CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
+      return false;
+    }
     if (!line_reader.getline()) { return false; } // next response line
 
     if (!detail::parse_status_line(line_reader.ptr(), res.version, res.status,
@@ -10852,7 +12291,7 @@ bool ClientImpl::read_response_line(Stream &strm, const Request &req,
 }
 
 bool ClientImpl::send(Request &req, Response &res, Error &error) {
-  std::lock_guard<std::recursive_mutex> request_mutex_guard(request_mutex_);
+  RequestLock request_lock(*this);
   // A same-origin redirect and a digest retry send through here again. Only
   // the call the caller made reports a failure, once, with its request.
   auto outermost = send_depth_++ == 0;
@@ -10860,12 +12299,17 @@ bool ClientImpl::send(Request &req, Response &res, Error &error) {
   if (outermost) { error = Error::Success; }
 
   auto ret = send_(req, res, error);
+#ifdef CPPHTTPLIB_SSL_ENABLED
   if (error == Error::SSLPeerCouldBeClosed_) {
     assert(!ret);
-    ret = send_(req, res, error);
+    // A peer that refused the request with a fatal alert would refuse it again
+    if (last_ssl_error_ != static_cast<int>(tls::ErrorCode::Fatal)) {
+      ret = send_(req, res, error);
+    }
     // If still failing with SSLPeerCouldBeClosed_, convert to Read error
     if (error == Error::SSLPeerCouldBeClosed_) { error = Error::Read; }
   }
+#endif
 
   // Also an answer that carries an error, such as a proxy's 407
   if (outermost && error != Error::Success) { output_error_log(error, &req); }
@@ -10883,26 +12327,16 @@ bool ClientImpl::send_(Request &req, Response &res, Error &error) {
 #endif
 
   {
-    std::lock_guard<std::mutex> guard(socket_mutex_);
+    std::unique_lock<std::mutex> guard(socket_mutex_);
 
     // Set this to false immediately - if it ever gets set to true by the end
     // of the request, we know another thread instructed us to close the
     // socket.
     socket_should_be_closed_when_request_is_done_ = false;
 
-    // A redirect or a retry sent inside a request keeps its stop()
-    if (socket_requests_in_flight_ == 0) { stop_requested_ = false; }
-
-    if (!socket_reusable()) {
-      if (!ensure_socket_connection(socket_, error)) { return false; }
-
-      {
-        auto success = true;
-        if (!setup_proxy_connection(socket_, req.start_time_, res, success,
-                                    error)) {
-          return success;
-        }
-      }
+    auto success = true;
+    if (!prepare_socket(guard, req.start_time_, res, success, error)) {
+      return success;
     }
 
     // Mark the current socket as being in use so that it cannot be closed by
@@ -10940,7 +12374,7 @@ bool ClientImpl::send_(Request &req, Response &res, Error &error) {
   });
 
   ret = process_socket(socket_, req.start_time_, [&](Stream &strm) {
-    strm.set_read_interrupt([this] { return stop_requested_.load(); });
+    strm.set_read_interrupt(stop_interrupt());
     return handle_request(strm, req, res, close_connection, error);
   });
 
@@ -10961,7 +12395,7 @@ Result ClientImpl::send_(Request &&req) {
   auto error = Error::Success;
 #ifdef CPPHTTPLIB_SSL_ENABLED
   // Hold the request lock until the Result has read this request's TLS error
-  std::lock_guard<std::recursive_mutex> request_mutex_guard(request_mutex_);
+  RequestLock request_lock(*this);
 #endif
   auto ret = send(req, *res, error);
 #ifdef CPPHTTPLIB_SSL_ENABLED
@@ -11013,13 +12447,8 @@ void ClientImpl::prepare_default_headers(Request &r, bool for_stream,
     detail::add_default_user_agent_header(r);
   }
 
-  if (!r.body.empty()) {
-    if (!ct.empty() && !r.has_header("Content-Type")) {
-      r.headers.emplace("Content-Type", ct);
-    }
-    if (!r.has_header("Content-Length")) {
-      r.headers.emplace("Content-Length", std::to_string(r.body.size()));
-    }
+  if (!r.body.empty() && !ct.empty() && !r.has_header("Content-Type")) {
+    r.headers.emplace("Content-Type", ct);
   }
 }
 
@@ -11028,50 +12457,52 @@ ClientImpl::open_stream(const std::string &method, const std::string &path,
                         const Params &params, const Headers &headers,
                         const std::string &body,
                         const std::string &content_type) {
+  return open_stream_(method,
+                      params.empty() ? path : append_query_params(path, params),
+                      headers, stop_count_, body, content_type);
+}
+
+ClientImpl::StreamHandle
+ClientImpl::open_stream_(const std::string &method, const std::string &path,
+                         const Headers &headers, size_t stop_count,
+                         const std::string &body,
+                         const std::string &content_type) {
   // Encode the target exactly like the buffered send path does, so that the
   // same `path` produces the same request line through either API.
-  auto raw_query_path =
-      params.empty() ? path : append_query_params(path, params);
-
   Request req;
   req.method = method;
-  req.path = detail::encode_request_target(raw_query_path, path_encode_);
+  req.path = detail::encode_request_target(path, path_encode_);
   req.headers = headers;
   req.body = body;
 
   prepare_default_headers(req, true, content_type);
 
-  auto handle = open_stream_(req);
+  auto handle = open_stream_(req, stop_count);
   // Like a buffered request, a stream that fails to open is reported once
   if (handle.error != Error::Success) { output_error_log(handle.error, &req); }
   return handle;
 }
 
-ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req) {
+ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req,
+                                                         size_t stop_count) {
   StreamHandle handle;
   handle.response = detail::make_unique<Response>();
   handle.error = Error::Success;
 
   handle.connection_ = detail::make_unique<ClientConnection>();
 
+  std::function<bool()> stopped;
   {
-    std::lock_guard<std::mutex> guard(socket_mutex_);
+    // A request in flight uses socket_ without holding socket_mutex_
+    RequestLock request_lock(*this, stop_count);
+    stopped = stop_interrupt();
+    std::unique_lock<std::mutex> guard(socket_mutex_);
 
-    if (!socket_reusable()) {
-      if (!ensure_socket_connection(socket_, handle.error)) {
-        handle.response.reset();
-        return handle;
-      }
-
-      {
-        auto success = true;
-        auto start_time = std::chrono::steady_clock::now();
-        if (!setup_proxy_connection(socket_, start_time, *handle.response,
-                                    success, handle.error)) {
-          if (!success) { handle.response.reset(); }
-          return handle;
-        }
-      }
+    auto success = true;
+    if (!prepare_socket(guard, std::chrono::steady_clock::now(),
+                        *handle.response, success, handle.error)) {
+      if (!success) { handle.response.reset(); }
+      return handle;
     }
 
     transfer_socket_ownership_to_handle(handle);
@@ -11097,6 +12528,11 @@ ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req) {
 
   auto &strm = *handle.stream_;
 
+  // Only for the head, as the handle may outlive this client
+  strm.set_read_interrupt(stopped);
+  auto release_interrupt =
+      detail::scope_exit([&] { strm.set_read_interrupt(nullptr); });
+
   // After connecting, as for a buffered request
   add_credential_headers(req);
 
@@ -11115,7 +12551,7 @@ ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req) {
       return handle;
     }
 
-    if (!detail::check_and_write_headers(bstrm, req.headers, header_writer_,
+    if (!detail::check_and_write_headers(bstrm, req, header_writer_,
                                          handle.error)) {
       handle.response.reset();
       return handle;
@@ -11138,8 +12574,9 @@ ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req) {
   }
 
   if (!read_response_line(strm, req, *handle.response) ||
-      !detail::read_headers(strm, handle.response->headers)) {
-    handle.error = Error::Read;
+      !detail::read_headers(strm, handle.response->headers,
+                            CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
+    handle.error = detail::response_read_error(strm);
     handle.response.reset();
     return handle;
   }
@@ -11229,21 +12666,33 @@ ssize_t ClientImpl::StreamHandle::read_with_decompression(char *buf,
   constexpr size_t kDecompressionBufferSize = 8192;
   char compressed_buf[kDecompressionBufferSize];
 
+  auto limit = body_reader_.payload_max_length;
+  auto counted = decompressed_bytes_read_;
+  if (limit == 0) {
+    // The stream is unbounded, but one read holds all it inflates at once
+    limit = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+    counted = 0;
+  }
+
   while (true) {
     auto n = detail::read_body_content(stream_, body_reader_, compressed_buf,
                                        sizeof(compressed_buf));
 
-    if (n <= 0) { return n; }
+    if (n <= 0) {
+      if (n == 0 && body_reader_.bytes_read > 0 &&
+          !decompressor_->is_finished() && !body_reader_.has_error()) {
+        body_reader_.last_error = Error::Read;
+        return -1;
+      }
+      return n;
+    }
 
     auto exceeded = false;
     bool decompress_ok = decompressor_->decompress(
         compressed_buf, static_cast<size_t>(n),
         [&](const char *data, size_t data_len) {
           decompress_buffer_.append(data, data_len);
-          auto limit = body_reader_.payload_max_length;
-          exceeded =
-              limit > 0 &&
-              decompressed_bytes_read_ + decompress_buffer_.size() > limit;
+          exceeded = limit > 0 && counted + decompress_buffer_.size() > limit;
           return !exceeded;
         });
 
@@ -11408,6 +12857,40 @@ std::string ClientImpl::proxy_target_prefix() const {
   return "http://" + detail::make_host_and_port_string(host_, port_, false);
 }
 
+// Whether the client answers the Digest challenge in `res` by sending `req`
+// again. Fills `auth` with the challenge's parameters.
+bool ClientImpl::answers_auth_challenge(
+    const Request &req, const Response &res,
+    std::map<std::string, std::string> &auth) const {
+#ifdef CPPHTTPLIB_SSL_ENABLED
+  if ((res.status != StatusCode::Unauthorized_401 &&
+       res.status != StatusCode::ProxyAuthenticationRequired_407) ||
+      req.authorization_count_ >= 5) {
+    return false;
+  }
+  auto is_proxy = res.status == StatusCode::ProxyAuthenticationRequired_407;
+
+  // Only retry when the 407 actually came from a proxy hop: plain HTTP
+  // through an enabled proxy. HTTPS via CONNECT tunnels the 407 from the
+  // origin (#2457); direct/bypassed origins have no proxy hop at all.
+  if (is_proxy && !(!is_ssl() && is_proxy_enabled_for_host(host_))) {
+    return false;
+  }
+
+  const auto &username =
+      is_proxy ? proxy_digest_auth_username_ : digest_auth_username_;
+  const auto &password =
+      is_proxy ? proxy_digest_auth_password_ : digest_auth_password_;
+  return !username.empty() && !password.empty() &&
+         detail::parse_www_authenticate(res, auth, is_proxy);
+#else
+  (void)req;
+  (void)res;
+  (void)auth;
+  return false;
+#endif
+}
+
 bool ClientImpl::handle_request(Stream &strm, Request &req,
                                        Response &res, bool close_connection,
                                        Error &error) {
@@ -11450,9 +12933,10 @@ bool ClientImpl::handle_request(Stream &strm, Request &req,
     // to do these things to the socket if another thread is using the socket.
     std::lock_guard<std::mutex> guard(socket_mutex_);
     // Also when the request asked for it (e.g. a body that was never sent,
-    // or "Connection: close"), so that a redirect or an auth retry below does
-    // not reuse the socket.
+    // or "Connection: close") or bytes follow the response (RFC 9112 9.2), so
+    // that a redirect or an auth retry below does not reuse the socket.
     if (socket_should_be_closed_when_request_is_done_ || close_connection ||
+        strm.is_readable() ||
         detail::has_header_token(res.headers, "Connection", "close") ||
         (res.version == "HTTP/1.0" && res.reason != "Connection established")) {
       disconnect(/*gracefully=*/true);
@@ -11468,40 +12952,25 @@ bool ClientImpl::handle_request(Stream &strm, Request &req,
   }
 
 #ifdef CPPHTTPLIB_SSL_ENABLED
-  if ((res.status == StatusCode::Unauthorized_401 ||
-       res.status == StatusCode::ProxyAuthenticationRequired_407) &&
-      req.authorization_count_ < 5) {
+  std::map<std::string, std::string> auth;
+  if (answers_auth_challenge(req, res, auth)) {
     auto is_proxy = res.status == StatusCode::ProxyAuthenticationRequired_407;
-
-    // Only retry when the 407 actually came from a proxy hop: plain HTTP
-    // through an enabled proxy. HTTPS via CONNECT tunnels the 407 from the
-    // origin (#2457); direct/bypassed origins have no proxy hop at all.
-    if (is_proxy && !(!is_ssl() && is_proxy_enabled_for_host(host_))) {
-      return ret;
-    }
-
     const auto &username =
         is_proxy ? proxy_digest_auth_username_ : digest_auth_username_;
     const auto &password =
         is_proxy ? proxy_digest_auth_password_ : digest_auth_password_;
 
-    if (!username.empty() && !password.empty()) {
-      std::map<std::string, std::string> auth;
-      if (detail::parse_www_authenticate(res, auth, is_proxy)) {
-        Request new_req = req;
-        new_req.authorization_count_ += 1;
-        new_req.headers.erase(is_proxy ? "Proxy-Authorization"
-                                       : "Authorization");
-        new_req.headers.insert(detail::make_digest_authentication_header(
-            req, make_request_target(req), auth, new_req.authorization_count_,
-            detail::random_string(10), username, password, is_proxy));
+    Request new_req = req;
+    new_req.authorization_count_ += 1;
+    new_req.headers.erase(is_proxy ? "Proxy-Authorization" : "Authorization");
+    new_req.headers.insert(detail::make_digest_authentication_header(
+        req, make_request_target(req), auth, new_req.authorization_count_,
+        detail::random_string(10), username, password, is_proxy));
 
-        Response new_res;
+    Response new_res;
 
-        ret = send(new_req, new_res, error);
-        if (ret) { res = std::move(new_res); }
-      }
-    }
+    ret = send(new_req, new_res, error);
+    if (ret) { res = std::move(new_res); }
   }
 #endif
 
@@ -11517,14 +12986,13 @@ bool ClientImpl::redirect(Request &req, Response &res, Error &error) {
   auto location = res.get_header_value("location");
   if (location.empty()) { return false; }
 
-  detail::UrlComponents uc;
-  if (!detail::parse_url(detail::resolve_relative_location(location, req.path),
-                         uc)) {
-    return false;
-  }
+  auto next_url = detail::resolve_relative_location(location, req.path);
 
-  // Only follow http/https redirects
-  if (!uc.scheme.empty() && uc.scheme != "http" && uc.scheme != "https") {
+  detail::UrlComponents uc;
+  if (!detail::parse_url(next_url, uc)) { return false; }
+
+  // Follow only http/https URLs and references starting with '/'
+  if (next_url[0] != '/' && uc.scheme != "http" && uc.scheme != "https") {
     return false;
   }
 
@@ -11536,14 +13004,19 @@ bool ClientImpl::redirect(Request &req, Response &res, Error &error) {
   auto next_path = std::move(uc.path);
   auto next_query = std::move(uc.query);
 
+  // An absolute URI or a network-path reference ("//host/path") names its
+  // own authority, so a missing port there is the default port of the scheme
+  // (RFC 3986 3.2.3 and 5.2.2), not the port of this client.
+  auto has_authority = !next_scheme.empty() || !next_host.empty();
+  if (next_scheme.empty()) { next_scheme = scheme; }
+
   auto next_port = port_;
   if (!port_str.empty()) {
     if (!detail::parse_port(port_str, next_port)) { return false; }
-  } else if (!next_scheme.empty()) {
+  } else if (has_authority) {
     next_port = next_scheme == "https" ? 443 : 80;
   }
 
-  if (next_scheme.empty()) { next_scheme = scheme; }
   if (next_host.empty()) { next_host = host_; }
   if (next_path.empty()) { next_path = "/"; }
   // An absolute or absolute-path location can have dot segments too.
@@ -11553,8 +13026,15 @@ bool ClientImpl::redirect(Request &req, Response &res, Error &error) {
 
   auto path = std::move(next_path) + next_query;
 
+  // Host names are case-insensitive (RFC 3986 3.2.2). A Unix socket client
+  // sends "Host: localhost", so a Location naming localhost names this client
+  // too.
+  auto is_same_host = detail::case_ignore::equal(next_host, host_) ||
+                      (address_family_ == AF_UNIX &&
+                       detail::case_ignore::equal(next_host, "localhost"));
+
   // Same host redirect - use current client
-  if (next_scheme == scheme && next_host == host_ && next_port == port_) {
+  if (next_scheme == scheme && is_same_host && next_port == port_) {
     return detail::redirect(*this, req, res, path, location, error);
   }
 
@@ -11635,7 +13115,7 @@ bool ClientImpl::create_redirect_client(
     // needed
 
     // Execute the redirect
-    return detail::redirect(redirect_client, req, res, path, location, error);
+    return send_redirect(redirect_client, req, res, path, location, error);
 #else
     // SSL not supported - set appropriate error
     error = Error::SSLConnection;
@@ -11649,8 +13129,24 @@ bool ClientImpl::create_redirect_client(
     setup_redirect_client(redirect_client);
 
     // Execute the redirect
-    return detail::redirect(redirect_client, req, res, path, location, error);
+    return send_redirect(redirect_client, req, res, path, location, error);
   }
+}
+
+bool ClientImpl::send_redirect(ClientImpl &client, Request &req,
+                                      Response &res, const std::string &path,
+                                      const std::string &location,
+                                      Error &error) {
+  auto let_stop_reach = [this](ClientImpl *redirect_client) {
+    std::lock_guard<std::mutex> guard(socket_mutex_);
+    redirect_client_ = redirect_client;
+  };
+
+  client.redirecting_call_stopped_ = stop_interrupt();
+  let_stop_reach(&client);
+  auto se = detail::scope_exit([&] { let_stop_reach(nullptr); });
+
+  return detail::redirect(client, req, res, path, location, error);
 }
 
 // New method for robust client setup (based on basic_manual_redirect.cpp
@@ -11705,6 +13201,14 @@ void ClientImpl::setup_redirect_client(ClientType &client) {
   // Copy network and socket settings
   client.addr_map_ = addr_map_;
   client.tunnel_addr_map_ = tunnel_addr_map_;
+
+  // A Unix socket client reaches every host through its own socket, as curl's
+  // --unix-socket does, unless the caller mapped that host elsewhere. The
+  // Location's host is never taken as a socket path.
+  if (address_family_ == AF_UNIX) {
+    auto &target = client.addr_map_[client.host()];
+    if (target.empty()) { target = detail::addr_map_target(addr_map_, host_); }
+  }
   client.set_address_family(address_family_);
   client.set_tcp_nodelay(tcp_nodelay_);
   client.set_ipv6_v6only(ipv6_v6only_);
@@ -11719,9 +13223,10 @@ void ClientImpl::setup_redirect_client(ClientType &client) {
   // Each new client should generate its own headers based on its target host
 }
 
-bool ClientImpl::write_content_with_provider(Stream &strm,
-                                                    const Request &req,
-                                                    Error &error) const {
+bool
+ClientImpl::write_content_with_provider(Stream &strm, const Request &req,
+                                        const detail::BodyProgress &progress,
+                                        Error &error) const {
   auto is_shutting_down = []() { return false; };
 
   if (req.is_chunked_content_provider_) {
@@ -11732,11 +13237,12 @@ bool ClientImpl::write_content_with_provider(Stream &strm,
     }
 
     return detail::write_content_chunked(strm, req.content_provider_,
-                                         is_shutting_down, *compressor, error);
+                                         is_shutting_down, *compressor,
+                                         progress, error);
   } else {
     return detail::write_content_with_progress(
         strm, req.content_provider_, 0, req.content_length_, is_shutting_down,
-        req.upload_progress, error);
+        progress, error);
   }
 }
 
@@ -11772,8 +13278,10 @@ void ClientImpl::add_credential_headers(Request &req) {
 }
 
 bool ClientImpl::write_request(Stream &strm, Request &req,
-                                      bool close_connection, Error &error,
-                                      bool skip_body, bool &rejected_locally) {
+                                      bool close_connection,
+                                      const detail::BodyProgress &progress,
+                                      Error &error, bool skip_body,
+                                      bool &rejected_locally) {
   rejected_locally = false;
 
   // Prepare additional headers
@@ -11788,22 +13296,6 @@ bool ClientImpl::write_request(Stream &strm, Request &req,
     ct_for_defaults = "text/plain";
   }
   prepare_default_headers(req, false, ct_for_defaults);
-
-  if (req.body.empty()) {
-    if (req.content_provider_) {
-      if (!req.is_chunked_content_provider_) {
-        if (!req.has_header("Content-Length")) {
-          auto length = std::to_string(req.content_length_);
-          req.set_header("Content-Length", length);
-        }
-      }
-    } else {
-      if (req.method == "POST" || req.method == "PUT" ||
-          req.method == "PATCH") {
-        req.set_header("Content-Length", "0");
-      }
-    }
-  }
 
   add_credential_headers(req);
 
@@ -11830,8 +13322,7 @@ bool ClientImpl::write_request(Stream &strm, Request &req,
       rejected_locally = true;
       return false;
     }
-    if (!detail::check_and_write_headers(bstrm, req.headers, header_writer_,
-                                         error)) {
+    if (!detail::check_and_write_headers(bstrm, req, header_writer_, error)) {
       rejected_locally = true;
       return false;
     }
@@ -11892,16 +13383,17 @@ bool ClientImpl::write_request(Stream &strm, Request &req,
   // Body
   if (skip_body) { return true; }
 
-  return write_request_body(strm, req, error);
+  return write_request_body(strm, req, progress, error);
 }
 
 bool ClientImpl::write_request_body(Stream &strm, Request &req,
+                                           const detail::BodyProgress &progress,
                                            Error &error) {
   if (req.body.empty()) {
-    return write_content_with_provider(strm, req, error);
+    return write_content_with_provider(strm, req, progress, error);
   }
 
-  if (req.upload_progress) {
+  if (progress) {
     auto body_size = req.body.size();
     size_t written = 0;
     auto data = req.body.data();
@@ -11914,7 +13406,7 @@ bool ClientImpl::write_request_body(Stream &strm, Request &req,
       }
       written += to_write;
 
-      if (!req.upload_progress(written, body_size)) {
+      if (!progress(written, body_size)) {
         error = Error::Canceled;
         return false;
       }
@@ -11948,7 +13440,8 @@ ClientImpl::send_with_content_provider_and_receiver(
   if (enc.first && !content_provider_without_length) {
     auto &compressor = enc.first;
 
-    if (content_provider) {
+    // An empty provider still needs a complete compressed stream.
+    if (content_provider && content_length > 0) {
       auto ok = true;
       auto finished = false;
       size_t offset = 0;
@@ -12016,7 +13509,6 @@ ClientImpl::send_with_content_provider_and_receiver(
       req.content_provider_ = detail::ContentProviderAdapter(
           std::move(content_provider_without_length));
       req.is_chunked_content_provider_ = true;
-      req.set_header("Transfer-Encoding", "chunked");
     } else {
       req.body.assign(body, content_length);
     }
@@ -12039,22 +13531,21 @@ Result ClientImpl::send_with_content_provider_and_receiver(
     const char *body, size_t content_length, ContentProvider content_provider,
     ContentProviderWithoutLength content_provider_without_length,
     const std::string &content_type, ContentReceiver content_receiver,
-    UploadProgress progress) {
+    ProgressHandler progress) {
   Request req;
   req.method = method;
   req.headers = headers;
   req.path = path;
-  req.upload_progress = std::move(progress);
+  req.progress_handler = std::move(progress);
   if (max_timeout_msec_ > 0) {
     req.start_time_ = std::chrono::steady_clock::now();
   }
 
   auto error = Error::Success;
 
-#ifdef CPPHTTPLIB_SSL_ENABLED
-  // Hold the request lock until the Result has read this request's TLS error
-  std::lock_guard<std::recursive_mutex> request_mutex_guard(request_mutex_);
-#endif
+  // From before the content provider runs until the Result has read this
+  // request's TLS error
+  RequestLock request_lock(*this);
   auto res = send_with_content_provider_and_receiver(
       req, body, content_length, std::move(content_provider),
       std::move(content_provider_without_length), content_type,
@@ -12099,23 +13590,44 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
   auto expect_100_continue =
       detail::has_header_token(req.headers, "Expect", "100-continue");
 
+  // One Progress for the whole exchange, so the upload numbers stay in place
+  // while the response is read.
+  Progress progress;
+  auto canceled = false;
+  auto report_progress = [&]() {
+    if (req.progress_handler(progress)) { return true; }
+    canceled = true;
+    error = Error::Canceled;
+    return false;
+  };
+
+  detail::BodyProgress upload_progress;
+  if (req.progress_handler) {
+    upload_progress = [&](size_t current, size_t total) {
+      progress.uploaded = current;
+      progress.upload_total = total;
+      return report_progress();
+    };
+  }
+
   // Send request (skip body if using Expect: 100-continue)
   auto rejected_locally = false;
   auto write_request_success =
-      write_request(strm, req, close_connection, error, expect_100_continue,
-                    rejected_locally);
+      write_request(strm, req, close_connection, upload_progress, error,
+                    expect_100_continue, rejected_locally);
 
   // A failed write normally still reads the response below, since the server
   // may have answered early (e.g. 413/414) and closed while the body was being
   // sent. A request rejected before any byte reached the socket gets no such
-  // response, and waiting for one would block until the read timeout.
-  if (rejected_locally) { return false; }
+  // response, and waiting for one would block until the read timeout. Neither
+  // does a request the progress handler canceled while its body was being sent.
+  if (rejected_locally || canceled) { return false; }
 
 #ifdef CPPHTTPLIB_SSL_ENABLED
   if (is_ssl() && !expect_100_continue) {
     auto is_proxy_enabled = is_proxy_enabled_for_host(host_);
     if (!is_proxy_enabled) {
-      if (tls::is_peer_closed(socket_.ssl, socket_.sock)) {
+      if (!strm.is_peer_alive()) {
         error = Error::SSLPeerCouldBeClosed_;
         return false;
       }
@@ -12145,7 +13657,9 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
     if (!status_line_read) {
       // No interim response within the timeout: send the body and handle the
       // response as usual.
-      if (!write_request_body(strm, req, error)) { return false; }
+      if (!write_request_body(strm, req, upload_progress, error)) {
+        return false;
+      }
       expect_100_continue = false; // Switch to normal response handling
     }
   }
@@ -12154,8 +13668,9 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
   // When using Expect: 100-continue, don't auto-skip `100 Continue` response
   if ((!status_line_read &&
        !read_response_line(strm, req, res, !expect_100_continue)) ||
-      !detail::read_headers(strm, res.headers)) {
-    if (write_request_success) { error = Error::Read; }
+      !detail::read_headers(strm, res.headers,
+                            CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
+    if (write_request_success) { error = detail::response_read_error(strm); }
     return false;
   }
 
@@ -12165,14 +13680,17 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
   if (expect_100_continue) {
     if (res.status == StatusCode::Continue_100) {
       // Server accepted, send the body
-      if (!write_request_body(strm, req, error)) { return false; }
+      if (!write_request_body(strm, req, upload_progress, error)) {
+        return false;
+      }
 
       // Read the actual response
       res.headers.clear();
       res.body.clear();
       if (!read_response_line(strm, req, res) ||
-          !detail::read_headers(strm, res.headers)) {
-        error = Error::Read;
+          !detail::read_headers(strm, res.headers,
+                                CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
+        error = detail::response_read_error(strm);
         return false;
       }
     } else {
@@ -12184,9 +13702,9 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
     }
   }
 
-  // Body
-  if ((res.status != StatusCode::NoContent_204) && req.method != "HEAD" &&
-      req.method != "CONNECT") {
+  auto process_body = res.status != StatusCode::NoContent_204 &&
+                      req.method != "HEAD" && req.method != "CONNECT";
+  if (process_body) {
     // Reject ambiguous framing (RFC 9112 §6.3). Unlike a request, a response
     // whose final transfer coding is not chunked is not ambiguous: its body
     // runs until the server closes the connection, so it is not rejected.
@@ -12201,21 +13719,28 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
         socket_should_be_closed_when_request_is_done_ = true;
       }
     }
+  }
 
-    auto redirect = follow_location_ && detail::is_redirect(res);
+  // A redirect or a challenge the client answers itself is not the response
+  // the caller asked for.
+  std::map<std::string, std::string> auth;
+  auto answered_by_client = (follow_location_ && detail::is_redirect(res)) ||
+                            answers_auth_challenge(req, res, auth);
 
-    if (req.response_handler && !redirect) {
-      if (!req.response_handler(res)) {
-        error = Error::Canceled;
-        return false;
-      }
+  if (req.response_handler && !answered_by_client) {
+    if (!req.response_handler(res)) {
+      error = Error::Canceled;
+      return false;
     }
+  }
 
+  // Body
+  if (process_body) {
     auto out =
         req.content_receiver
             ? static_cast<ContentReceiverWithProgress>(
                   [&](const char *buf, size_t n, size_t off, size_t len) {
-                    if (redirect) { return true; }
+                    if (answered_by_client) { return true; }
                     auto ret = req.content_receiver(buf, n, off, len);
                     if (!ret) { error = Error::Canceled; }
                     return ret;
@@ -12224,21 +13749,22 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
                   [&](const char *buf, size_t n, size_t /*off*/,
                       size_t /*len*/) {
                     assert(res.body.size() + n <= res.body.max_size());
-                    if (payload_max_length_ > 0 &&
-                        (res.body.size() >= payload_max_length_ ||
-                         n > payload_max_length_ - res.body.size())) {
+                    if (detail::exceeds_payload_max_length(
+                            res.body.size(), n, payload_max_length_)) {
                       return false;
                     }
                     res.body.append(buf, n);
                     return true;
                   });
 
-    auto progress = [&](size_t current, size_t total) {
-      if (!req.download_progress || redirect) { return true; }
-      auto ret = req.download_progress(current, total);
-      if (!ret) { error = Error::Canceled; }
-      return ret;
-    };
+    detail::BodyProgress download_progress;
+    if (req.progress_handler && !answered_by_client) {
+      download_progress = [&](size_t current, size_t total) {
+        progress.downloaded = current;
+        progress.download_total = total;
+        return report_progress();
+      };
+    }
 
     if (res.has_header("Content-Length")) {
       if (!req.content_receiver) {
@@ -12265,7 +13791,7 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
                             ? (std::numeric_limits<size_t>::max)()
                             : payload_max_length_;
       if (!detail::read_content(strm, res, max_length, content_status,
-                                std::move(progress), std::move(out),
+                                std::move(download_progress), std::move(out),
                                 decompress_)) {
         if (error != Error::Canceled) {
           // Tell the caller apart from a plain read failure when the body was
@@ -12281,7 +13807,7 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
           case StatusCode::InternalServerError_500:
             error = Error::Compression;
             break;
-          default: error = Error::Read; break;
+          default: error = detail::response_read_error(strm); break;
           }
         }
         return false;
@@ -12354,18 +13880,18 @@ bool ClientImpl::process_socket(
 bool ClientImpl::is_ssl() const { return false; }
 
 Result ClientImpl::Get(const std::string &path,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   return Get(path, Headers(), std::move(progress));
 }
 
 Result ClientImpl::Get(const std::string &path, const Params &params,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   return Get(path, params, Headers(), std::move(progress));
 }
 
 Result ClientImpl::Get(const std::string &path, const Params &params,
                               const Headers &headers,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   if (params.empty()) { return Get(path, headers); }
 
   std::string path_with_query = append_query_params(path, params);
@@ -12373,12 +13899,12 @@ Result ClientImpl::Get(const std::string &path, const Params &params,
 }
 
 Result ClientImpl::Get(const std::string &path, const Headers &headers,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   Request req;
   req.method = "GET";
   req.path = path;
   req.headers = headers;
-  req.download_progress = std::move(progress);
+  req.progress_handler = std::move(progress);
   if (max_timeout_msec_ > 0) {
     req.start_time_ = std::chrono::steady_clock::now();
   }
@@ -12388,14 +13914,14 @@ Result ClientImpl::Get(const std::string &path, const Headers &headers,
 
 Result ClientImpl::Get(const std::string &path,
                               ContentReceiver content_receiver,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   return Get(path, Headers(), nullptr, std::move(content_receiver),
              std::move(progress));
 }
 
 Result ClientImpl::Get(const std::string &path, const Headers &headers,
                               ContentReceiver content_receiver,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   return Get(path, headers, nullptr, std::move(content_receiver),
              std::move(progress));
 }
@@ -12403,7 +13929,7 @@ Result ClientImpl::Get(const std::string &path, const Headers &headers,
 Result ClientImpl::Get(const std::string &path,
                               ResponseHandler response_handler,
                               ContentReceiver content_receiver,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   return Get(path, Headers(), std::move(response_handler),
              std::move(content_receiver), std::move(progress));
 }
@@ -12411,7 +13937,7 @@ Result ClientImpl::Get(const std::string &path,
 Result ClientImpl::Get(const std::string &path, const Headers &headers,
                               ResponseHandler response_handler,
                               ContentReceiver content_receiver,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   Request req;
   req.method = "GET";
   req.path = path;
@@ -12422,7 +13948,7 @@ Result ClientImpl::Get(const std::string &path, const Headers &headers,
                          size_t /*offset*/, size_t /*total_length*/) {
         return content_receiver(data, data_length);
       };
-  req.download_progress = std::move(progress);
+  req.progress_handler = std::move(progress);
   if (max_timeout_msec_ > 0) {
     req.start_time_ = std::chrono::steady_clock::now();
   }
@@ -12433,7 +13959,7 @@ Result ClientImpl::Get(const std::string &path, const Headers &headers,
 Result ClientImpl::Get(const std::string &path, const Params &params,
                               const Headers &headers,
                               ContentReceiver content_receiver,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   return Get(path, params, headers, nullptr, std::move(content_receiver),
              std::move(progress));
 }
@@ -12442,7 +13968,7 @@ Result ClientImpl::Get(const std::string &path, const Params &params,
                               const Headers &headers,
                               ResponseHandler response_handler,
                               ContentReceiver content_receiver,
-                              DownloadProgress progress) {
+                              ProgressHandler progress) {
   if (params.empty()) {
     return Get(path, headers, std::move(response_handler),
                std::move(content_receiver), std::move(progress));
@@ -12482,13 +14008,13 @@ Result ClientImpl::Post(const std::string &path,
 Result ClientImpl::Post(const std::string &path, const char *body,
                                size_t content_length,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return Post(path, Headers(), body, content_length, content_type, progress);
 }
 
 Result ClientImpl::Post(const std::string &path, const std::string &body,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return Post(path, Headers(), body, content_type, progress);
 }
 
@@ -12499,7 +14025,7 @@ Result ClientImpl::Post(const std::string &path, const Params &params) {
 Result ClientImpl::Post(const std::string &path, size_t content_length,
                                ContentProvider content_provider,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return Post(path, Headers(), content_length, std::move(content_provider),
               content_type, progress);
 }
@@ -12508,7 +14034,7 @@ Result ClientImpl::Post(const std::string &path, size_t content_length,
                                ContentProvider content_provider,
                                const std::string &content_type,
                                ContentReceiver content_receiver,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return Post(path, Headers(), content_length, std::move(content_provider),
               content_type, std::move(content_receiver), progress);
 }
@@ -12516,7 +14042,7 @@ Result ClientImpl::Post(const std::string &path, size_t content_length,
 Result ClientImpl::Post(const std::string &path,
                                ContentProviderWithoutLength content_provider,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return Post(path, Headers(), std::move(content_provider), content_type,
               progress);
 }
@@ -12525,7 +14051,7 @@ Result ClientImpl::Post(const std::string &path,
                                ContentProviderWithoutLength content_provider,
                                const std::string &content_type,
                                ContentReceiver content_receiver,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return Post(path, Headers(), std::move(content_provider), content_type,
               std::move(content_receiver), progress);
 }
@@ -12538,13 +14064,13 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
 
 Result ClientImpl::Post(const std::string &path,
                                const UploadFormDataItems &items,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return Post(path, Headers(), items, progress);
 }
 
 Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                const UploadFormDataItems &items,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   const auto &boundary = detail::make_multipart_data_boundary();
   const auto &content_type =
       detail::serialize_multipart_formdata_get_content_type(boundary);
@@ -12557,7 +14083,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
 Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                const UploadFormDataItems &items,
                                const std::string &boundary,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   if (!detail::is_multipart_boundary_chars_valid(boundary)) {
     return Result{nullptr, Error::UnsupportedMultipartBoundaryChars};
   }
@@ -12573,7 +14099,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
 Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                const char *body, size_t content_length,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "POST", path, headers, body, content_length, nullptr, nullptr,
       content_type, nullptr, progress);
@@ -12582,7 +14108,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
 Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                const std::string &body,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "POST", path, headers, body.data(), body.size(), nullptr, nullptr,
       content_type, nullptr, progress);
@@ -12592,7 +14118,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                size_t content_length,
                                ContentProvider content_provider,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "POST", path, headers, nullptr, content_length,
       std::move(content_provider), nullptr, content_type, nullptr, progress);
@@ -12603,7 +14129,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                ContentProvider content_provider,
                                const std::string &content_type,
                                ContentReceiver content_receiver,
-                               DownloadProgress progress) {
+                               ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "POST", path, headers, nullptr, content_length,
       std::move(content_provider), nullptr, content_type,
@@ -12613,7 +14139,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
 Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                ContentProviderWithoutLength content_provider,
                                const std::string &content_type,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "POST", path, headers, nullptr, 0, nullptr, std::move(content_provider),
       content_type, nullptr, progress);
@@ -12623,7 +14149,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                ContentProviderWithoutLength content_provider,
                                const std::string &content_type,
                                ContentReceiver content_receiver,
-                               DownloadProgress progress) {
+                               ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "POST", path, headers, nullptr, 0, nullptr, std::move(content_provider),
       content_type, std::move(content_receiver), std::move(progress));
@@ -12632,7 +14158,7 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
 Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                const UploadFormDataItems &items,
                                const FormDataProviderItems &provider_items,
-                               UploadProgress progress) {
+                               ProgressHandler progress) {
   const auto &boundary = detail::make_multipart_data_boundary();
   const auto &content_type =
       detail::serialize_multipart_formdata_get_content_type(boundary);
@@ -12646,26 +14172,10 @@ Result ClientImpl::Post(const std::string &path, const Headers &headers,
                                const std::string &body,
                                const std::string &content_type,
                                ContentReceiver content_receiver,
-                               DownloadProgress progress) {
-  Request req;
-  req.method = "POST";
-  req.path = path;
-  req.headers = headers;
-  req.body = body;
-  req.content_receiver =
-      [content_receiver](const char *data, size_t data_length,
-                         size_t /*offset*/, size_t /*total_length*/) {
-        return content_receiver(data, data_length);
-      };
-  req.download_progress = std::move(progress);
-
-  if (max_timeout_msec_ > 0) {
-    req.start_time_ = std::chrono::steady_clock::now();
-  }
-
-  if (!content_type.empty()) { req.set_header("Content-Type", content_type); }
-
-  return send_(std::move(req));
+                               ProgressHandler progress) {
+  return send_with_content_provider_and_receiver(
+      "POST", path, headers, body.data(), body.size(), nullptr, nullptr,
+      content_type, std::move(content_receiver), std::move(progress));
 }
 
 Result ClientImpl::Put(const std::string &path) {
@@ -12679,13 +14189,13 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers) {
 Result ClientImpl::Put(const std::string &path, const char *body,
                               size_t content_length,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return Put(path, Headers(), body, content_length, content_type, progress);
 }
 
 Result ClientImpl::Put(const std::string &path, const std::string &body,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return Put(path, Headers(), body, content_type, progress);
 }
 
@@ -12696,7 +14206,7 @@ Result ClientImpl::Put(const std::string &path, const Params &params) {
 Result ClientImpl::Put(const std::string &path, size_t content_length,
                               ContentProvider content_provider,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return Put(path, Headers(), content_length, std::move(content_provider),
              content_type, progress);
 }
@@ -12705,7 +14215,7 @@ Result ClientImpl::Put(const std::string &path, size_t content_length,
                               ContentProvider content_provider,
                               const std::string &content_type,
                               ContentReceiver content_receiver,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return Put(path, Headers(), content_length, std::move(content_provider),
              content_type, std::move(content_receiver), progress);
 }
@@ -12713,7 +14223,7 @@ Result ClientImpl::Put(const std::string &path, size_t content_length,
 Result ClientImpl::Put(const std::string &path,
                               ContentProviderWithoutLength content_provider,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return Put(path, Headers(), std::move(content_provider), content_type,
              progress);
 }
@@ -12722,7 +14232,7 @@ Result ClientImpl::Put(const std::string &path,
                               ContentProviderWithoutLength content_provider,
                               const std::string &content_type,
                               ContentReceiver content_receiver,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return Put(path, Headers(), std::move(content_provider), content_type,
              std::move(content_receiver), progress);
 }
@@ -12735,13 +14245,13 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
 
 Result ClientImpl::Put(const std::string &path,
                               const UploadFormDataItems &items,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return Put(path, Headers(), items, progress);
 }
 
 Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               const UploadFormDataItems &items,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   const auto &boundary = detail::make_multipart_data_boundary();
   const auto &content_type =
       detail::serialize_multipart_formdata_get_content_type(boundary);
@@ -12754,7 +14264,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
 Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               const UploadFormDataItems &items,
                               const std::string &boundary,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   if (!detail::is_multipart_boundary_chars_valid(boundary)) {
     return Result{nullptr, Error::UnsupportedMultipartBoundaryChars};
   }
@@ -12770,7 +14280,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
 Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               const char *body, size_t content_length,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PUT", path, headers, body, content_length, nullptr, nullptr,
       content_type, nullptr, progress);
@@ -12779,7 +14289,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
 Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               const std::string &body,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PUT", path, headers, body.data(), body.size(), nullptr, nullptr,
       content_type, nullptr, progress);
@@ -12789,7 +14299,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               size_t content_length,
                               ContentProvider content_provider,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PUT", path, headers, nullptr, content_length,
       std::move(content_provider), nullptr, content_type, nullptr, progress);
@@ -12800,7 +14310,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               ContentProvider content_provider,
                               const std::string &content_type,
                               ContentReceiver content_receiver,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PUT", path, headers, nullptr, content_length,
       std::move(content_provider), nullptr, content_type,
@@ -12810,7 +14320,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
 Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               ContentProviderWithoutLength content_provider,
                               const std::string &content_type,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PUT", path, headers, nullptr, 0, nullptr, std::move(content_provider),
       content_type, nullptr, progress);
@@ -12820,7 +14330,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               ContentProviderWithoutLength content_provider,
                               const std::string &content_type,
                               ContentReceiver content_receiver,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PUT", path, headers, nullptr, 0, nullptr, std::move(content_provider),
       content_type, std::move(content_receiver), progress);
@@ -12829,7 +14339,7 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
 Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               const UploadFormDataItems &items,
                               const FormDataProviderItems &provider_items,
-                              UploadProgress progress) {
+                              ProgressHandler progress) {
   const auto &boundary = detail::make_multipart_data_boundary();
   const auto &content_type =
       detail::serialize_multipart_formdata_get_content_type(boundary);
@@ -12843,26 +14353,10 @@ Result ClientImpl::Put(const std::string &path, const Headers &headers,
                               const std::string &body,
                               const std::string &content_type,
                               ContentReceiver content_receiver,
-                              DownloadProgress progress) {
-  Request req;
-  req.method = "PUT";
-  req.path = path;
-  req.headers = headers;
-  req.body = body;
-  req.content_receiver =
-      [content_receiver](const char *data, size_t data_length,
-                         size_t /*offset*/, size_t /*total_length*/) {
-        return content_receiver(data, data_length);
-      };
-  req.download_progress = std::move(progress);
-
-  if (max_timeout_msec_ > 0) {
-    req.start_time_ = std::chrono::steady_clock::now();
-  }
-
-  if (!content_type.empty()) { req.set_header("Content-Type", content_type); }
-
-  return send_(std::move(req));
+                              ProgressHandler progress) {
+  return send_with_content_provider_and_receiver(
+      "PUT", path, headers, body.data(), body.size(), nullptr, nullptr,
+      content_type, std::move(content_receiver), std::move(progress));
 }
 
 Result ClientImpl::Patch(const std::string &path) {
@@ -12870,21 +14364,21 @@ Result ClientImpl::Patch(const std::string &path) {
 }
 
 Result ClientImpl::Patch(const std::string &path, const Headers &headers,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, headers, nullptr, 0, std::string(), progress);
 }
 
 Result ClientImpl::Patch(const std::string &path, const char *body,
                                 size_t content_length,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, Headers(), body, content_length, content_type, progress);
 }
 
 Result ClientImpl::Patch(const std::string &path,
                                 const std::string &body,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, Headers(), body, content_type, progress);
 }
 
@@ -12895,7 +14389,7 @@ Result ClientImpl::Patch(const std::string &path, const Params &params) {
 Result ClientImpl::Patch(const std::string &path, size_t content_length,
                                 ContentProvider content_provider,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, Headers(), content_length, std::move(content_provider),
                content_type, progress);
 }
@@ -12904,7 +14398,7 @@ Result ClientImpl::Patch(const std::string &path, size_t content_length,
                                 ContentProvider content_provider,
                                 const std::string &content_type,
                                 ContentReceiver content_receiver,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, Headers(), content_length, std::move(content_provider),
                content_type, std::move(content_receiver), progress);
 }
@@ -12912,7 +14406,7 @@ Result ClientImpl::Patch(const std::string &path, size_t content_length,
 Result ClientImpl::Patch(const std::string &path,
                                 ContentProviderWithoutLength content_provider,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, Headers(), std::move(content_provider), content_type,
                progress);
 }
@@ -12921,7 +14415,7 @@ Result ClientImpl::Patch(const std::string &path,
                                 ContentProviderWithoutLength content_provider,
                                 const std::string &content_type,
                                 ContentReceiver content_receiver,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, Headers(), std::move(content_provider), content_type,
                std::move(content_receiver), progress);
 }
@@ -12934,13 +14428,13 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
 
 Result ClientImpl::Patch(const std::string &path,
                                 const UploadFormDataItems &items,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return Patch(path, Headers(), items, progress);
 }
 
 Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 const UploadFormDataItems &items,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   const auto &boundary = detail::make_multipart_data_boundary();
   const auto &content_type =
       detail::serialize_multipart_formdata_get_content_type(boundary);
@@ -12953,7 +14447,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
 Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 const UploadFormDataItems &items,
                                 const std::string &boundary,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   if (!detail::is_multipart_boundary_chars_valid(boundary)) {
     return Result{nullptr, Error::UnsupportedMultipartBoundaryChars};
   }
@@ -12969,7 +14463,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
 Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 const char *body, size_t content_length,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PATCH", path, headers, body, content_length, nullptr, nullptr,
       content_type, nullptr, progress);
@@ -12978,7 +14472,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
 Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 const std::string &body,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PATCH", path, headers, body.data(), body.size(), nullptr, nullptr,
       content_type, nullptr, progress);
@@ -12988,7 +14482,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 size_t content_length,
                                 ContentProvider content_provider,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PATCH", path, headers, nullptr, content_length,
       std::move(content_provider), nullptr, content_type, nullptr, progress);
@@ -12999,7 +14493,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 ContentProvider content_provider,
                                 const std::string &content_type,
                                 ContentReceiver content_receiver,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PATCH", path, headers, nullptr, content_length,
       std::move(content_provider), nullptr, content_type,
@@ -13009,7 +14503,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
 Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 ContentProviderWithoutLength content_provider,
                                 const std::string &content_type,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PATCH", path, headers, nullptr, 0, nullptr, std::move(content_provider),
       content_type, nullptr, progress);
@@ -13019,7 +14513,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 ContentProviderWithoutLength content_provider,
                                 const std::string &content_type,
                                 ContentReceiver content_receiver,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   return send_with_content_provider_and_receiver(
       "PATCH", path, headers, nullptr, 0, nullptr, std::move(content_provider),
       content_type, std::move(content_receiver), progress);
@@ -13028,7 +14522,7 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
 Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 const UploadFormDataItems &items,
                                 const FormDataProviderItems &provider_items,
-                                UploadProgress progress) {
+                                ProgressHandler progress) {
   const auto &boundary = detail::make_multipart_data_boundary();
   const auto &content_type =
       detail::serialize_multipart_formdata_get_content_type(boundary);
@@ -13042,50 +14536,34 @@ Result ClientImpl::Patch(const std::string &path, const Headers &headers,
                                 const std::string &body,
                                 const std::string &content_type,
                                 ContentReceiver content_receiver,
-                                DownloadProgress progress) {
-  Request req;
-  req.method = "PATCH";
-  req.path = path;
-  req.headers = headers;
-  req.body = body;
-  req.content_receiver =
-      [content_receiver](const char *data, size_t data_length,
-                         size_t /*offset*/, size_t /*total_length*/) {
-        return content_receiver(data, data_length);
-      };
-  req.download_progress = std::move(progress);
-
-  if (max_timeout_msec_ > 0) {
-    req.start_time_ = std::chrono::steady_clock::now();
-  }
-
-  if (!content_type.empty()) { req.set_header("Content-Type", content_type); }
-
-  return send_(std::move(req));
+                                ProgressHandler progress) {
+  return send_with_content_provider_and_receiver(
+      "PATCH", path, headers, body.data(), body.size(), nullptr, nullptr,
+      content_type, std::move(content_receiver), std::move(progress));
 }
 
 Result ClientImpl::Delete(const std::string &path,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   return Delete(path, Headers(), std::string(), std::string(), progress);
 }
 
 Result ClientImpl::Delete(const std::string &path,
                                  const Headers &headers,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   return Delete(path, headers, std::string(), std::string(), progress);
 }
 
 Result ClientImpl::Delete(const std::string &path, const char *body,
                                  size_t content_length,
                                  const std::string &content_type,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   return Delete(path, Headers(), body, content_length, content_type, progress);
 }
 
 Result ClientImpl::Delete(const std::string &path,
                                  const std::string &body,
                                  const std::string &content_type,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   return Delete(path, Headers(), body.data(), body.size(), content_type,
                 progress);
 }
@@ -13094,19 +14572,19 @@ Result ClientImpl::Delete(const std::string &path,
                                  const Headers &headers,
                                  const std::string &body,
                                  const std::string &content_type,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   return Delete(path, headers, body.data(), body.size(), content_type,
                 progress);
 }
 
 Result ClientImpl::Delete(const std::string &path, const Params &params,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   return Delete(path, Headers(), params, progress);
 }
 
 Result ClientImpl::Delete(const std::string &path,
                                  const Headers &headers, const Params &params,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   auto query = detail::params_to_query_str(params);
   return Delete(path, headers, query, "application/x-www-form-urlencoded",
                 progress);
@@ -13116,12 +14594,12 @@ Result ClientImpl::Delete(const std::string &path,
                                  const Headers &headers, const char *body,
                                  size_t content_length,
                                  const std::string &content_type,
-                                 DownloadProgress progress) {
+                                 ProgressHandler progress) {
   Request req;
   req.method = "DELETE";
   req.headers = headers;
   req.path = path;
-  req.download_progress = std::move(progress);
+  req.progress_handler = std::move(progress);
   if (max_timeout_msec_ > 0) {
     req.start_time_ = std::chrono::steady_clock::now();
   }
@@ -13152,6 +14630,9 @@ Result ClientImpl::Options(const std::string &path,
 void ClientImpl::stop() {
   std::lock_guard<std::mutex> guard(socket_mutex_);
 
+  stop_count_++;
+  if (redirect_client_) { redirect_client_->stop(); }
+
   // If there is anything ongoing right now, the ONLY thread-safe thing we can
   // do is to shutdown_socket, so that threads using this socket suddenly
   // discover they can't read/write any more and error out. Everything else
@@ -13159,9 +14640,6 @@ void ClientImpl::stop() {
   // are not thread-safe.
   if (socket_requests_in_flight_ > 0) {
     shutdown_socket(socket_);
-    // shutdown() does not wake a read waiting in WSAPoll on Windows, so the
-    // request's reads also give up once they see this flag.
-    stop_requested_ = true;
 
     // Aside from that, we set a flag for the socket to be closed when we're
     // done.
@@ -13425,50 +14903,50 @@ bool Client::is_valid() const {
   return cli_ != nullptr && cli_->is_valid();
 }
 
-Result Client::Get(const std::string &path, DownloadProgress progress) {
+Result Client::Get(const std::string &path, ProgressHandler progress) {
   return cli_->Get(path, std::move(progress));
 }
 Result Client::Get(const std::string &path, const Headers &headers,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, headers, std::move(progress));
 }
 Result Client::Get(const std::string &path,
                           ContentReceiver content_receiver,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, std::move(content_receiver), std::move(progress));
 }
 Result Client::Get(const std::string &path, const Headers &headers,
                           ContentReceiver content_receiver,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, headers, std::move(content_receiver),
                    std::move(progress));
 }
 Result Client::Get(const std::string &path,
                           ResponseHandler response_handler,
                           ContentReceiver content_receiver,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, std::move(response_handler),
                    std::move(content_receiver), std::move(progress));
 }
 Result Client::Get(const std::string &path, const Headers &headers,
                           ResponseHandler response_handler,
                           ContentReceiver content_receiver,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, headers, std::move(response_handler),
                    std::move(content_receiver), std::move(progress));
 }
 Result Client::Get(const std::string &path, const Params &params,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, params, std::move(progress));
 }
 Result Client::Get(const std::string &path, const Params &params,
-                          const Headers &headers, DownloadProgress progress) {
+                          const Headers &headers, ProgressHandler progress) {
   return cli_->Get(path, params, headers, std::move(progress));
 }
 Result Client::Get(const std::string &path, const Params &params,
                           const Headers &headers,
                           ContentReceiver content_receiver,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, params, headers, std::move(content_receiver),
                    std::move(progress));
 }
@@ -13476,7 +14954,7 @@ Result Client::Get(const std::string &path, const Params &params,
                           const Headers &headers,
                           ResponseHandler response_handler,
                           ContentReceiver content_receiver,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Get(path, params, headers, std::move(response_handler),
                    std::move(content_receiver), std::move(progress));
 }
@@ -13493,31 +14971,31 @@ Result Client::Post(const std::string &path, const Headers &headers) {
 Result Client::Post(const std::string &path, const char *body,
                            size_t content_length,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, body, content_length, content_type, progress);
 }
 Result Client::Post(const std::string &path, const Headers &headers,
                            const char *body, size_t content_length,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, body, content_length, content_type,
                     progress);
 }
 Result Client::Post(const std::string &path, const std::string &body,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, body, content_type, progress);
 }
 Result Client::Post(const std::string &path, const Headers &headers,
                            const std::string &body,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, body, content_type, progress);
 }
 Result Client::Post(const std::string &path, size_t content_length,
                            ContentProvider content_provider,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, content_length, std::move(content_provider),
                     content_type, progress);
 }
@@ -13525,21 +15003,21 @@ Result Client::Post(const std::string &path, size_t content_length,
                            ContentProvider content_provider,
                            const std::string &content_type,
                            ContentReceiver content_receiver,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, content_length, std::move(content_provider),
                     content_type, std::move(content_receiver), progress);
 }
 Result Client::Post(const std::string &path,
                            ContentProviderWithoutLength content_provider,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, std::move(content_provider), content_type, progress);
 }
 Result Client::Post(const std::string &path,
                            ContentProviderWithoutLength content_provider,
                            const std::string &content_type,
                            ContentReceiver content_receiver,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, std::move(content_provider), content_type,
                     std::move(content_receiver), progress);
 }
@@ -13547,7 +15025,7 @@ Result Client::Post(const std::string &path, const Headers &headers,
                            size_t content_length,
                            ContentProvider content_provider,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, content_length, std::move(content_provider),
                     content_type, progress);
 }
@@ -13556,14 +15034,14 @@ Result Client::Post(const std::string &path, const Headers &headers,
                            ContentProvider content_provider,
                            const std::string &content_type,
                            ContentReceiver content_receiver,
-                           DownloadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, content_length, std::move(content_provider),
                     content_type, std::move(content_receiver), progress);
 }
 Result Client::Post(const std::string &path, const Headers &headers,
                            ContentProviderWithoutLength content_provider,
                            const std::string &content_type,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, std::move(content_provider), content_type,
                     progress);
 }
@@ -13571,7 +15049,7 @@ Result Client::Post(const std::string &path, const Headers &headers,
                            ContentProviderWithoutLength content_provider,
                            const std::string &content_type,
                            ContentReceiver content_receiver,
-                           DownloadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, std::move(content_provider), content_type,
                     std::move(content_receiver), progress);
 }
@@ -13584,31 +15062,31 @@ Result Client::Post(const std::string &path, const Headers &headers,
 }
 Result Client::Post(const std::string &path,
                            const UploadFormDataItems &items,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, items, progress);
 }
 Result Client::Post(const std::string &path, const Headers &headers,
                            const UploadFormDataItems &items,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, items, progress);
 }
 Result Client::Post(const std::string &path, const Headers &headers,
                            const UploadFormDataItems &items,
                            const std::string &boundary,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, items, boundary, progress);
 }
 Result Client::Post(const std::string &path, const Headers &headers,
                            const UploadFormDataItems &items,
                            const FormDataProviderItems &provider_items,
-                           UploadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, items, provider_items, progress);
 }
 Result Client::Post(const std::string &path, const Headers &headers,
                            const std::string &body,
                            const std::string &content_type,
                            ContentReceiver content_receiver,
-                           DownloadProgress progress) {
+                           ProgressHandler progress) {
   return cli_->Post(path, headers, body, content_type,
                     std::move(content_receiver), progress);
 }
@@ -13620,30 +15098,30 @@ Result Client::Put(const std::string &path, const Headers &headers) {
 Result Client::Put(const std::string &path, const char *body,
                           size_t content_length,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, body, content_length, content_type, progress);
 }
 Result Client::Put(const std::string &path, const Headers &headers,
                           const char *body, size_t content_length,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, body, content_length, content_type, progress);
 }
 Result Client::Put(const std::string &path, const std::string &body,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, body, content_type, progress);
 }
 Result Client::Put(const std::string &path, const Headers &headers,
                           const std::string &body,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, body, content_type, progress);
 }
 Result Client::Put(const std::string &path, size_t content_length,
                           ContentProvider content_provider,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, content_length, std::move(content_provider),
                    content_type, progress);
 }
@@ -13651,21 +15129,21 @@ Result Client::Put(const std::string &path, size_t content_length,
                           ContentProvider content_provider,
                           const std::string &content_type,
                           ContentReceiver content_receiver,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, content_length, std::move(content_provider),
                    content_type, std::move(content_receiver), progress);
 }
 Result Client::Put(const std::string &path,
                           ContentProviderWithoutLength content_provider,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, std::move(content_provider), content_type, progress);
 }
 Result Client::Put(const std::string &path,
                           ContentProviderWithoutLength content_provider,
                           const std::string &content_type,
                           ContentReceiver content_receiver,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, std::move(content_provider), content_type,
                    std::move(content_receiver), progress);
 }
@@ -13673,7 +15151,7 @@ Result Client::Put(const std::string &path, const Headers &headers,
                           size_t content_length,
                           ContentProvider content_provider,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, content_length, std::move(content_provider),
                    content_type, progress);
 }
@@ -13682,14 +15160,14 @@ Result Client::Put(const std::string &path, const Headers &headers,
                           ContentProvider content_provider,
                           const std::string &content_type,
                           ContentReceiver content_receiver,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, content_length, std::move(content_provider),
                    content_type, std::move(content_receiver), progress);
 }
 Result Client::Put(const std::string &path, const Headers &headers,
                           ContentProviderWithoutLength content_provider,
                           const std::string &content_type,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, std::move(content_provider), content_type,
                    progress);
 }
@@ -13697,7 +15175,7 @@ Result Client::Put(const std::string &path, const Headers &headers,
                           ContentProviderWithoutLength content_provider,
                           const std::string &content_type,
                           ContentReceiver content_receiver,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, std::move(content_provider), content_type,
                    std::move(content_receiver), progress);
 }
@@ -13710,31 +15188,31 @@ Result Client::Put(const std::string &path, const Headers &headers,
 }
 Result Client::Put(const std::string &path,
                           const UploadFormDataItems &items,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, items, progress);
 }
 Result Client::Put(const std::string &path, const Headers &headers,
                           const UploadFormDataItems &items,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, items, progress);
 }
 Result Client::Put(const std::string &path, const Headers &headers,
                           const UploadFormDataItems &items,
                           const std::string &boundary,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, items, boundary, progress);
 }
 Result Client::Put(const std::string &path, const Headers &headers,
                           const UploadFormDataItems &items,
                           const FormDataProviderItems &provider_items,
-                          UploadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, items, provider_items, progress);
 }
 Result Client::Put(const std::string &path, const Headers &headers,
                           const std::string &body,
                           const std::string &content_type,
                           ContentReceiver content_receiver,
-                          DownloadProgress progress) {
+                          ProgressHandler progress) {
   return cli_->Put(path, headers, body, content_type, content_receiver,
                    progress);
 }
@@ -13748,31 +15226,31 @@ Result Client::Patch(const std::string &path, const Headers &headers) {
 Result Client::Patch(const std::string &path, const char *body,
                             size_t content_length,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, body, content_length, content_type, progress);
 }
 Result Client::Patch(const std::string &path, const Headers &headers,
                             const char *body, size_t content_length,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, body, content_length, content_type,
                      progress);
 }
 Result Client::Patch(const std::string &path, const std::string &body,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, body, content_type, progress);
 }
 Result Client::Patch(const std::string &path, const Headers &headers,
                             const std::string &body,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, body, content_type, progress);
 }
 Result Client::Patch(const std::string &path, size_t content_length,
                             ContentProvider content_provider,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, content_length, std::move(content_provider),
                      content_type, progress);
 }
@@ -13780,21 +15258,21 @@ Result Client::Patch(const std::string &path, size_t content_length,
                             ContentProvider content_provider,
                             const std::string &content_type,
                             ContentReceiver content_receiver,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, content_length, std::move(content_provider),
                      content_type, std::move(content_receiver), progress);
 }
 Result Client::Patch(const std::string &path,
                             ContentProviderWithoutLength content_provider,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, std::move(content_provider), content_type, progress);
 }
 Result Client::Patch(const std::string &path,
                             ContentProviderWithoutLength content_provider,
                             const std::string &content_type,
                             ContentReceiver content_receiver,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, std::move(content_provider), content_type,
                      std::move(content_receiver), progress);
 }
@@ -13802,7 +15280,7 @@ Result Client::Patch(const std::string &path, const Headers &headers,
                             size_t content_length,
                             ContentProvider content_provider,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, content_length, std::move(content_provider),
                      content_type, progress);
 }
@@ -13811,14 +15289,14 @@ Result Client::Patch(const std::string &path, const Headers &headers,
                             ContentProvider content_provider,
                             const std::string &content_type,
                             ContentReceiver content_receiver,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, content_length, std::move(content_provider),
                      content_type, std::move(content_receiver), progress);
 }
 Result Client::Patch(const std::string &path, const Headers &headers,
                             ContentProviderWithoutLength content_provider,
                             const std::string &content_type,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, std::move(content_provider), content_type,
                      progress);
 }
@@ -13826,7 +15304,7 @@ Result Client::Patch(const std::string &path, const Headers &headers,
                             ContentProviderWithoutLength content_provider,
                             const std::string &content_type,
                             ContentReceiver content_receiver,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, std::move(content_provider), content_type,
                      std::move(content_receiver), progress);
 }
@@ -13839,73 +15317,73 @@ Result Client::Patch(const std::string &path, const Headers &headers,
 }
 Result Client::Patch(const std::string &path,
                             const UploadFormDataItems &items,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, items, progress);
 }
 Result Client::Patch(const std::string &path, const Headers &headers,
                             const UploadFormDataItems &items,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, items, progress);
 }
 Result Client::Patch(const std::string &path, const Headers &headers,
                             const UploadFormDataItems &items,
                             const std::string &boundary,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, items, boundary, progress);
 }
 Result Client::Patch(const std::string &path, const Headers &headers,
                             const UploadFormDataItems &items,
                             const FormDataProviderItems &provider_items,
-                            UploadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, items, provider_items, progress);
 }
 Result Client::Patch(const std::string &path, const Headers &headers,
                             const std::string &body,
                             const std::string &content_type,
                             ContentReceiver content_receiver,
-                            DownloadProgress progress) {
+                            ProgressHandler progress) {
   return cli_->Patch(path, headers, body, content_type, content_receiver,
                      progress);
 }
 
 Result Client::Delete(const std::string &path,
-                             DownloadProgress progress) {
+                             ProgressHandler progress) {
   return cli_->Delete(path, progress);
 }
 Result Client::Delete(const std::string &path, const Headers &headers,
-                             DownloadProgress progress) {
+                             ProgressHandler progress) {
   return cli_->Delete(path, headers, progress);
 }
 Result Client::Delete(const std::string &path, const char *body,
                              size_t content_length,
                              const std::string &content_type,
-                             DownloadProgress progress) {
+                             ProgressHandler progress) {
   return cli_->Delete(path, body, content_length, content_type, progress);
 }
 Result Client::Delete(const std::string &path, const Headers &headers,
                              const char *body, size_t content_length,
                              const std::string &content_type,
-                             DownloadProgress progress) {
+                             ProgressHandler progress) {
   return cli_->Delete(path, headers, body, content_length, content_type,
                       progress);
 }
 Result Client::Delete(const std::string &path, const std::string &body,
                              const std::string &content_type,
-                             DownloadProgress progress) {
+                             ProgressHandler progress) {
   return cli_->Delete(path, body, content_type, progress);
 }
 Result Client::Delete(const std::string &path, const Headers &headers,
                              const std::string &body,
                              const std::string &content_type,
-                             DownloadProgress progress) {
+                             ProgressHandler progress) {
   return cli_->Delete(path, headers, body, content_type, progress);
 }
 Result Client::Delete(const std::string &path, const Params &params,
-                             DownloadProgress progress) {
+                             ProgressHandler progress) {
   return cli_->Delete(path, params, progress);
 }
 Result Client::Delete(const std::string &path, const Headers &headers,
-                             const Params &params, DownloadProgress progress) {
+                             const Params &params, ProgressHandler progress) {
   return cli_->Delete(path, headers, params, progress);
 }
 
@@ -14118,7 +15596,73 @@ bool SSLServer::is_valid() const {
   return ctx_ != nullptr && Server::is_valid();
 }
 
-bool SSLServer::process_and_close_socket(socket_t sock) {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+namespace detail {
+
+// Before these, SSL_free_buffers() could free a buffer that a record whose
+// body has not arrived yet still uses (CVE-2024-4741). `version` is
+// OpenSSL_version_num().
+bool ssl_free_buffers_is_safe(unsigned long version) {
+  if (version >= 0x30400000UL) { return true; }
+  if (version >= 0x30300000UL) { return version >= 0x30300010UL; } // 3.3.1
+  if (version >= 0x30200000UL) { return version >= 0x30200020UL; } // 3.2.2
+  if (version >= 0x30100000UL) { return version >= 0x30100060UL; } // 3.1.6
+  return version >= 0x300000e0UL;                                  // 3.0.14
+}
+
+} // namespace detail
+#endif
+
+// The connection of SSLServer. The worker that opens it runs the handshake, so
+// with parking one that has not sent its ClientHello yet waits like an idle
+// connection.
+struct SSLServer::TlsConnection final : Server::KeepAliveConnection {
+  TlsConnection(socket_t s, SSLServer &server)
+      : KeepAliveConnection(s, server), ssl_svr(server) {}
+  ~TlsConnection() override { tls::free_session(session); }
+
+  bool open() override {
+    // A handshake would hold up the stop() that is under way.
+    if (ssl_svr.is_stopping()) { return false; }
+    session = ssl_svr.start_session(sock);
+    if (!session) { return false; }
+    // The handshake has read what made the socket readable, so the first
+    // request has to be waited for like any other.
+    turn.readable = false;
+    return true;
+  }
+
+  // The session, not the stream, holds what a pipelined request has left.
+  bool serve() override {
+    detail::SSLSocketStream strm(
+        sock, session, ssl_svr.read_timeout_sec_, ssl_svr.read_timeout_usec_,
+        ssl_svr.write_timeout_sec_, ssl_svr.write_timeout_usec_);
+    return serve_on(strm, [this](Request &req) { req.ssl = session; });
+  }
+
+  void release_buffers() override {
+#if defined(CPPHTTPLIB_OPENSSL_SUPPORT) && !defined(OPENSSL_IS_BORINGSSL) &&   \
+    !defined(LIBRESSL_VERSION_NUMBER)
+    // The record buffers are most of an idle session's memory, and the next
+    // read makes new ones. The library that runs decides whether that is safe.
+    static const auto safe =
+        detail::ssl_free_buffers_is_safe(OpenSSL_version_num());
+    if (safe) { SSL_free_buffers(static_cast<SSL *>(session)); }
+#endif
+  }
+
+  void shut_down(bool graceful) override { tls::shutdown(session, graceful); }
+
+  SSLServer &ssl_svr;
+  tls::session_t session = nullptr;
+};
+
+std::shared_ptr<Server::KeepAliveConnection>
+SSLServer::new_keep_alive_connection(socket_t sock) {
+  return std::make_shared<TlsConnection>(sock, *this);
+}
+
+tls::session_t SSLServer::start_session(socket_t sock) {
   using namespace tls;
 
   session_t session = nullptr;
@@ -14131,32 +15675,25 @@ bool SSLServer::process_and_close_socket(socket_t sock) {
 
   if (!session) {
     last_ssl_error_ = static_cast<int>(get_error());
-    detail::shutdown_socket(sock);
-    detail::close_socket(sock);
-    return false;
+    return nullptr;
   }
 
-  // Use scope_exit to ensure cleanup on all paths (including exceptions)
-  bool handshake_done = false;
-  bool ret = false;
-  bool websocket_upgraded = false;
+  // Frees the session on all paths but success (including exceptions)
+  auto accepted = false;
   auto cleanup = detail::scope_exit([&] {
-    if (handshake_done) { shutdown(session, !websocket_upgraded && ret); }
-    free_session(session);
-    detail::shutdown_socket(sock);
-    detail::close_socket(sock);
+    if (!accepted) { free_session(session); }
   });
 
   // Perform TLS accept handshake with timeout
   TlsError tls_err;
-  auto accepted = false;
   {
     auto handshake_left = detail::scope_exit([&] {
       std::lock_guard<std::mutex> guard(ctx_mutex_);
       if (--handshakes_in_progress_ == 0) { ctx_cv_.notify_all(); }
     });
-    accepted = accept_nonblocking(session, sock, read_timeout_sec_,
-                                  read_timeout_usec_, &tls_err);
+    accepted =
+        accept_nonblocking(session, sock, read_timeout_sec_, read_timeout_usec_,
+                           &tls_err, [this]() { return is_stopping(); });
   }
   if (!accepted) {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
@@ -14171,33 +15708,9 @@ bool SSLServer::process_and_close_socket(socket_t sock) {
 #else
     last_ssl_error_ = static_cast<int>(get_error());
 #endif
-    return false;
+    return nullptr;
   }
-
-  handshake_done = true;
-
-  std::string remote_addr;
-  int remote_port = 0;
-  detail::get_remote_ip_and_port(sock, remote_addr, remote_port);
-
-  std::string local_addr;
-  int local_port = 0;
-  detail::get_local_ip_and_port(sock, local_addr, local_port);
-
-  ret = serve_guarded([&]() {
-    return detail::process_server_socket_ssl(
-        svr_sock_, session, sock, keep_alive_max_count_,
-        keep_alive_timeout_sec_, read_timeout_sec_, read_timeout_usec_,
-        write_timeout_sec_, write_timeout_usec_,
-        [&](Stream &strm, bool close_connection, bool &connection_closed) {
-          return process_request(
-              strm, remote_addr, remote_port, local_addr, local_port,
-              close_connection, connection_closed,
-              [&](Request &req) { req.ssl = session; }, &websocket_upgraded);
-        });
-  });
-
-  return ret;
+  return session;
 }
 
 bool SSLServer::update_certs_pem(const char *cert_pem,
@@ -14272,9 +15785,9 @@ bool SSLClient::process_socket(
       write_timeout_sec_, write_timeout_usec_, max_timeout_msec_, start_time,
       [&](detail::SSLSocketStream &strm) {
         auto ret = callback(strm);
-        // A request that failed after the handshake reports Error::Read or
-        // Error::Write; keep the TLS error behind it, such as a fatal alert
-        // from the server, for Result::ssl_error() and ssl_backend_error()
+        // Keep the TLS error behind a request that failed after the handshake,
+        // such as a fatal alert from the server, for Result::ssl_error() and
+        // ssl_backend_error()
         const auto &tls_error = strm.tls_error();
         if (!ret && tls_error.code != tls::ErrorCode::Success) {
           last_ssl_error_ = static_cast<int>(tls_error.code);
@@ -14305,6 +15818,8 @@ bool SSLClient::setup_proxy_connection(
   }
 
   if (!initialize_ssl(socket, error)) {
+    shutdown_socket(socket);
+    close_socket(socket);
     success = false;
     return false;
   }
@@ -14312,8 +15827,7 @@ bool SSLClient::setup_proxy_connection(
   return true;
 }
 
-// Assumes that socket_mutex_ is locked and that there are no requests in
-// flight
+// Assumes that socket is a connection being opened, which no other thread uses
 bool SSLClient::connect_with_proxy(
     Socket &socket,
     std::chrono::time_point<std::chrono::steady_clock> start_time,
@@ -14328,6 +15842,7 @@ bool SSLClient::connect_with_proxy(
           socket.sock, read_timeout_sec_, read_timeout_usec_,
           write_timeout_sec_, write_timeout_usec_, max_timeout_msec_,
           start_time, [&](Stream &strm) {
+            strm.set_read_interrupt(stop_interrupt());
             Request req2;
             req2.method = "CONNECT";
             req2.path = connect_target;
@@ -14368,6 +15883,7 @@ bool SSLClient::connect_with_proxy(
                 socket.sock, read_timeout_sec_, read_timeout_usec_,
                 write_timeout_sec_, write_timeout_usec_, max_timeout_msec_,
                 start_time, [&](Stream &strm) {
+                  strm.set_read_interrupt(stop_interrupt());
                   Request req3;
                   req3.method = "CONNECT";
                   req3.path = connect_target;
@@ -14562,15 +16078,12 @@ bool SSLClient::initialize_ssl(Socket &socket, Error &error) {
   detail::ClientTlsSessionOptions options;
   options.server_hostname_verification = server_hostname_verification_;
   options.session_verifier = session_verifier_;
+  options.interrupted = stop_interrupt();
   options.ctx_mutex = &ctx_mutex_;
 #ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
-  // Skip Schannel when a custom CA cert is specified, as the Windows
-  // certificate store would not know about user-provided CA certificates.
-  // Also skip when system CA trust is explicitly disabled.
-  options.windows_cert_verification =
-      enable_windows_cert_verification_ &&
-      system_ca_mode_ != SystemCAMode::Disabled && ca_cert_file_path_.empty() &&
-      ca_cert_dir_path_.empty() && !custom_ca_loaded_;
+  options.windows_cert_verification = detail::use_windows_cert_verification(
+      enable_windows_cert_verification_, ca_cert_file_path_, ca_cert_dir_path_,
+      custom_ca_loaded_, system_ca_mode_);
   // Only a verifier set through set_server_certificate_verifier() is seen
   // here, not one installed with tls::set_verify_callback() directly.
   options.server_certificate_verifier_set =
@@ -14685,6 +16198,11 @@ namespace tls {
 // Helper for PeerCert construction
 PeerCert get_peer_cert_from_session(const_session_t session) {
   return PeerCert(get_peer_cert(session));
+}
+
+bool is_peer_closed(session_t session, socket_t sock) {
+  TlsError err;
+  return is_peer_closed(session, sock, err);
 }
 
 namespace impl {
@@ -15145,6 +16663,14 @@ STACK_OF(X509_NAME) *
   return ca_list;
 }
 
+// A fixed buffer would drop the entries that do not fit
+std::string x509_name_to_string(const X509_NAME *name) {
+  auto str = X509_NAME_oneline(name, nullptr, 0);
+  if (!str) { return std::string(); }
+  auto se = detail::scope_exit([&] { OPENSSL_free(str); });
+  return std::string(str);
+}
+
 void free_verify_callback(void * /*parent*/, void *ptr,
                                  CRYPTO_EX_DATA * /*ad*/, int /*idx*/,
                                  long /*argl*/, void * /*argp*/) {
@@ -15508,7 +17034,8 @@ TlsError accept(session_t session) {
 
 bool connect_nonblocking(session_t session, socket_t sock,
                                 time_t timeout_sec, time_t timeout_usec,
-                                TlsError *err) {
+                                TlsError *err,
+                                const std::function<bool()> &interrupted) {
   if (!session) {
     if (err) { err->code = ErrorCode::Fatal; }
     return false;
@@ -15533,10 +17060,14 @@ bool connect_nonblocking(session_t session, socket_t sock,
     auto ssl_err = SSL_get_error(ssl, res);
     switch (ssl_err) {
     case SSL_ERROR_WANT_READ:
-      if (detail::select_until(sock, POLLIN, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLIN, deadline, interrupted) > 0) {
+        continue;
+      }
       break;
     case SSL_ERROR_WANT_WRITE:
-      if (detail::select_until(sock, POLLOUT, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLOUT, deadline, interrupted) > 0) {
+        continue;
+      }
       break;
     default: break;
     }
@@ -15549,7 +17080,8 @@ bool connect_nonblocking(session_t session, socket_t sock,
 
 bool accept_nonblocking(session_t session, socket_t sock,
                                time_t timeout_sec, time_t timeout_usec,
-                               TlsError *err) {
+                               TlsError *err,
+                               const std::function<bool()> &interrupted) {
   if (!session) {
     if (err) { err->code = ErrorCode::Fatal; }
     return false;
@@ -15574,10 +17106,14 @@ bool accept_nonblocking(session_t session, socket_t sock,
     auto ssl_err = SSL_get_error(ssl, res);
     switch (ssl_err) {
     case SSL_ERROR_WANT_READ:
-      if (detail::select_until(sock, POLLIN, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLIN, deadline, interrupted) > 0) {
+        continue;
+      }
       break;
     case SSL_ERROR_WANT_WRITE:
-      if (detail::select_until(sock, POLLOUT, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLOUT, deadline, interrupted) > 0) {
+        continue;
+      }
       break;
     default: break;
     }
@@ -15656,7 +17192,9 @@ void shutdown(session_t session, bool graceful) {
   }
 }
 
-bool is_peer_closed(session_t session, socket_t sock) {
+bool is_peer_closed(session_t session, socket_t sock, TlsError &err) {
+  err = TlsError();
+  err.code = ErrorCode::Success;
   if (!session) return true;
 
   // Temporarily set socket to non-blocking to avoid blocking on SSL_peek
@@ -15665,11 +17203,18 @@ bool is_peer_closed(session_t session, socket_t sock) {
 
   auto ssl = static_cast<SSL *>(session);
   char buf;
+  // A stale entry in the error queue would make a would-block look Fatal
+  ERR_clear_error();
   auto ret = SSL_peek(ssl, &buf, 1);
   if (ret > 0) return false;
 
-  auto err = SSL_get_error(ssl, ret);
-  return err == SSL_ERROR_ZERO_RETURN;
+  auto ssl_err = SSL_get_error(ssl, ret);
+  if (ssl_err == SSL_ERROR_SSL) {
+    err.code = ErrorCode::Fatal;
+    err.backend_code = ERR_get_error();
+    return true;
+  }
+  return ssl_err == SSL_ERROR_ZERO_RETURN;
 }
 
 cert_t get_peer_cert(const_session_t session) {
@@ -15751,9 +17296,7 @@ std::string get_cert_issuer_name(cert_t cert) {
   auto issuer_name = X509_get_issuer_name(x509);
   if (!issuer_name) return "";
 
-  char buf[256];
-  X509_NAME_oneline(issuer_name, buf, sizeof(buf));
-  return std::string(buf);
+  return impl::x509_name_to_string(issuer_name);
 }
 
 bool get_cert_sans(cert_t cert, std::vector<SanEntry> &sans) {
@@ -15989,11 +17532,7 @@ std::vector<std::string> get_ca_names(ctx_t ctx) {
       auto x509 = X509_OBJECT_get0_X509(obj);
       if (x509) {
         auto subject = X509_get_subject_name(x509);
-        if (subject) {
-          char buf[512];
-          X509_NAME_oneline(subject, buf, sizeof(buf));
-          names.push_back(buf);
-        }
+        if (subject) { names.push_back(impl::x509_name_to_string(subject)); }
       }
     }
   }
@@ -16174,6 +17713,10 @@ struct MbedTlsSession {
 
   bool is_server = false;
 
+  // Set once a read or write fails with a Fatal error. Mbed TLS forbids using
+  // the context after that, so shutdown() sends no close_notify.
+  bool failed = false;
+
   MbedTlsSession() { mbedtls_ssl_init(&ssl); }
 
   ~MbedTlsSession() { mbedtls_ssl_free(&ssl); }
@@ -16235,6 +17778,15 @@ void fill_mbedtls_tls_error(TlsError &err, mbedtls_ssl_context &ssl,
   err.backend_code = err.code == ErrorCode::HostnameMismatch
                          ? static_cast<uint64_t>(verify_flags)
                          : static_cast<uint64_t>(-ret);
+}
+
+// Populates a TlsError from a failed read or write
+void fill_mbedtls_io_error(TlsError &err, MbedTlsSession &session,
+                                  int ret) {
+  err.code = map_mbedtls_error(ret, err.sys_errno, 0);
+  err.backend_code = static_cast<uint64_t>(-ret);
+  mbedtls_last_error() = ret;
+  if (err.code == ErrorCode::Fatal) { session.failed = true; }
 }
 
 // A TLS 1.3 NewSessionTicket (signaled by default on Mbed TLS 4.x) is a
@@ -16863,7 +18415,8 @@ TlsError accept(session_t session) {
 
 bool connect_nonblocking(session_t session, socket_t sock,
                                 time_t timeout_sec, time_t timeout_usec,
-                                TlsError *err) {
+                                TlsError *err,
+                                const std::function<bool()> &interrupted) {
   if (!session) {
     if (err) { err->code = ErrorCode::Fatal; }
     return false;
@@ -16882,9 +18435,13 @@ bool connect_nonblocking(session_t session, socket_t sock,
     // Non-fatal TLS 1.3 ticket; retry immediately.
     if (impl::mbedtls_is_session_ticket(ret)) { continue; }
     if (ret == MBEDTLS_ERR_SSL_WANT_READ) {
-      if (detail::select_until(sock, POLLIN, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLIN, deadline, interrupted) > 0) {
+        continue;
+      }
     } else if (ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
-      if (detail::select_until(sock, POLLOUT, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLOUT, deadline, interrupted) > 0) {
+        continue;
+      }
     }
 
     // TlsError or timeout
@@ -16899,13 +18456,14 @@ bool connect_nonblocking(session_t session, socket_t sock,
 
 bool accept_nonblocking(session_t session, socket_t sock,
                                time_t timeout_sec, time_t timeout_usec,
-                               TlsError *err) {
+                               TlsError *err,
+                               const std::function<bool()> &interrupted) {
   // A failed handshake leaves its SNI behind, so start without it
   impl::mbedpending_sni().clear();
 
   // Same implementation as connect for Mbed TLS
-  bool result =
-      connect_nonblocking(session, sock, timeout_sec, timeout_usec, err);
+  bool result = connect_nonblocking(session, sock, timeout_sec, timeout_usec,
+                                    err, interrupted);
 
   // After successful handshake, capture SNI from thread-local storage
   if (result && session) {
@@ -16954,9 +18512,7 @@ ssize_t read(session_t session, void *buf, size_t len, TlsError &err) {
   // 0 means EOF without close_notify, which is an error as on OpenSSL
   if (ret == 0) { ret = MBEDTLS_ERR_SSL_CONN_EOF; }
 
-  err.code = impl::map_mbedtls_error(ret, err.sys_errno, 0);
-  err.backend_code = static_cast<uint64_t>(-ret);
-  impl::mbedtls_last_error() = ret;
+  impl::fill_mbedtls_io_error(err, *msession, ret);
   // mbedTLS signals a clean close_notify via a negative error code rather
   // than 0; surface it as a clean EOF the way OpenSSL/wolfSSL do.
   if (err.code == ErrorCode::PeerClosed) { return 0; }
@@ -16987,9 +18543,7 @@ ssize_t write(session_t session, const void *buf, size_t len,
     return 0;
   }
 
-  err.code = impl::map_mbedtls_error(ret, err.sys_errno, 0);
-  err.backend_code = static_cast<uint64_t>(-ret);
-  impl::mbedtls_last_error() = ret;
+  impl::fill_mbedtls_io_error(err, *msession, ret);
   return -1;
 }
 
@@ -17005,7 +18559,7 @@ void shutdown(session_t session, bool graceful) {
   if (!session) { return; }
   auto msession = static_cast<impl::MbedTlsSession *>(session);
 
-  if (graceful) {
+  if (graceful && !msession->failed) {
     // Try to send close_notify, but don't block forever
     int ret;
     int attempts = 0;
@@ -17020,7 +18574,9 @@ void shutdown(session_t session, bool graceful) {
   }
 }
 
-bool is_peer_closed(session_t session, socket_t sock) {
+bool is_peer_closed(session_t session, socket_t sock, TlsError &err) {
+  err = TlsError();
+  err.code = ErrorCode::Success;
   if (!session || sock == INVALID_SOCKET) { return true; }
   auto msession = static_cast<impl::MbedTlsSession *>(session);
 
@@ -17053,6 +18609,12 @@ bool is_peer_closed(session_t session, socket_t sock) {
   }
   if (ret == MBEDTLS_ERR_SSL_WANT_READ) { return false; }
 
+  TlsError probe_err;
+  impl::fill_mbedtls_io_error(probe_err, *msession, ret);
+  if (probe_err.code == ErrorCode::Fatal) {
+    err = probe_err;
+    return true;
+  }
   // If we get a peer close notify or a connection reset, the peer is closed
   return ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ||
          ret == MBEDTLS_ERR_NET_CONN_RESET || ret == 0;
@@ -17708,6 +19270,26 @@ void set_wolfssl_password_cb(WOLFSSL_CTX *ctx, const char *password) {
       });
 }
 
+std::string asn1_string_to_string(WOLFSSL_ASN1_STRING *str) {
+  auto data = wolfSSL_ASN1_STRING_data(str);
+  auto len = wolfSSL_ASN1_STRING_length(str);
+  if (!data || len <= 0) { return std::string(); }
+  return std::string(reinterpret_cast<const char *>(data),
+                     static_cast<size_t>(len));
+}
+
+// With FP_ECC and HAVE_THREAD_LS, wolfSSL caches curve points per thread, and
+// each thread has to free its cache before it ends (without HAVE_THREAD_LS the
+// threads share one cache). Called wherever wolfSSL may fill the cache.
+void free_ecc_cache_at_thread_exit() {
+#if defined(FP_ECC) && defined(HAVE_THREAD_LS)
+  struct CacheReleaser {
+    ~CacheReleaser() { wc_ecc_fp_free(); }
+  };
+  static thread_local CacheReleaser releaser;
+#endif
+}
+
 } // namespace impl
 
 ctx_t create_client_context() {
@@ -17870,6 +19452,7 @@ bool set_client_cert_pem(ctx_t ctx, const char *cert, const char *key,
                                 const char *password) {
   if (!ctx || !cert || !key) { return false; }
   auto wctx = static_cast<impl::WolfSSLContext *>(ctx);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Load certificate
   int ret = wolfSSL_CTX_use_certificate_buffer(
@@ -17902,6 +19485,7 @@ bool set_client_cert_file(ctx_t ctx, const char *cert_path,
                                  const char *key_path, const char *password) {
   if (!ctx || !cert_path || !key_path) { return false; }
   auto wctx = static_cast<impl::WolfSSLContext *>(ctx);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Load certificate file
   int ret =
@@ -17995,6 +19579,7 @@ TlsError connect(session_t session) {
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
   int ret = wolfSSL_connect(wsession->ssl);
 
   if (ret == SSL_SUCCESS) {
@@ -18017,6 +19602,7 @@ TlsError accept(session_t session) {
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
   int ret = wolfSSL_accept(wsession->ssl);
 
   if (ret == SSL_SUCCESS) {
@@ -18036,13 +19622,15 @@ TlsError accept(session_t session) {
 
 bool connect_nonblocking(session_t session, socket_t sock,
                                 time_t timeout_sec, time_t timeout_usec,
-                                TlsError *err) {
+                                TlsError *err,
+                                const std::function<bool()> &interrupted) {
   if (!session) {
     if (err) { err->code = ErrorCode::Fatal; }
     return false;
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Set socket to non-blocking mode
   detail::set_nonblocking(sock, true);
@@ -18054,9 +19642,13 @@ bool connect_nonblocking(session_t session, socket_t sock,
   while ((ret = wolfSSL_connect(wsession->ssl)) != SSL_SUCCESS) {
     int ssl_error = wolfSSL_get_error(wsession->ssl, ret);
     if (ssl_error == SSL_ERROR_WANT_READ) {
-      if (detail::select_until(sock, POLLIN, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLIN, deadline, interrupted) > 0) {
+        continue;
+      }
     } else if (ssl_error == SSL_ERROR_WANT_WRITE) {
-      if (detail::select_until(sock, POLLOUT, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLOUT, deadline, interrupted) > 0) {
+        continue;
+      }
     }
 
     // Error or timeout
@@ -18075,13 +19667,15 @@ bool connect_nonblocking(session_t session, socket_t sock,
 
 bool accept_nonblocking(session_t session, socket_t sock,
                                time_t timeout_sec, time_t timeout_usec,
-                               TlsError *err) {
+                               TlsError *err,
+                               const std::function<bool()> &interrupted) {
   if (!session) {
     if (err) { err->code = ErrorCode::Fatal; }
     return false;
   }
 
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
+  impl::free_ecc_cache_at_thread_exit();
 
   // Set socket to non-blocking mode
   detail::set_nonblocking(sock, true);
@@ -18093,9 +19687,13 @@ bool accept_nonblocking(session_t session, socket_t sock,
   while ((ret = wolfSSL_accept(wsession->ssl)) != SSL_SUCCESS) {
     int ssl_error = wolfSSL_get_error(wsession->ssl, ret);
     if (ssl_error == SSL_ERROR_WANT_READ) {
-      if (detail::select_until(sock, POLLIN, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLIN, deadline, interrupted) > 0) {
+        continue;
+      }
     } else if (ssl_error == SSL_ERROR_WANT_WRITE) {
-      if (detail::select_until(sock, POLLOUT, deadline) > 0) { continue; }
+      if (detail::select_until(sock, POLLOUT, deadline, interrupted) > 0) {
+        continue;
+      }
     }
 
     // Error or timeout
@@ -18201,7 +19799,9 @@ void shutdown(session_t session, bool graceful) {
   }
 }
 
-bool is_peer_closed(session_t session, socket_t sock) {
+bool is_peer_closed(session_t session, socket_t sock, TlsError &err) {
+  err = TlsError();
+  err.code = ErrorCode::Success;
   if (!session || sock == INVALID_SOCKET) { return true; }
   auto wsession = static_cast<impl::WolfSSLSession *>(session);
 
@@ -18223,8 +19823,20 @@ bool is_peer_closed(session_t session, socket_t sock) {
   int ssl_error = wolfSSL_get_error(wsession->ssl, ret);
   if (ssl_error == SSL_ERROR_WANT_READ) { return false; }
 
-  return ssl_error == SSL_ERROR_ZERO_RETURN || ssl_error == SSL_ERROR_SYSCALL ||
-         ret == 0;
+  if (ssl_error == SSL_ERROR_ZERO_RETURN || ssl_error == SSL_ERROR_SYSCALL ||
+      ret == 0) {
+    return true;
+  }
+
+  auto sys_errno = 0;
+  if (impl::map_wolfssl_error(wsession->ssl, ssl_error, sys_errno) ==
+      ErrorCode::Fatal) {
+    err.code = ErrorCode::Fatal;
+    err.backend_code = static_cast<uint64_t>(ssl_error);
+    impl::wolfssl_last_error() = err.backend_code;
+    return true;
+  }
+  return false;
 }
 
 cert_t get_peer_cert(const_session_t session) {
@@ -18272,42 +19884,28 @@ bool verify_hostname(cert_t cert, const char *hostname) {
   auto *san_names = static_cast<WOLF_STACK_OF(WOLFSSL_GENERAL_NAME) *>(
       wolfSSL_X509_get_ext_d2i(x509, NID_subject_alt_name, nullptr, nullptr));
 
-  if (san_names) {
-    int san_count = wolfSSL_sk_num(san_names);
-    for (int i = 0; i < san_count; i++) {
-      auto *names =
-          static_cast<WOLFSSL_GENERAL_NAME *>(wolfSSL_sk_value(san_names, i));
-      if (!names) continue;
+  auto matched = false;
+  auto san_count = san_names ? wolfSSL_sk_num(san_names) : 0;
+  for (int i = 0; i < san_count && !matched; i++) {
+    auto *names =
+        static_cast<WOLFSSL_GENERAL_NAME *>(wolfSSL_sk_value(san_names, i));
+    if (!names) continue;
 
-      if (!is_ip && names->type == WOLFSSL_GEN_DNS) {
-        // DNS name
-        unsigned char *dns_name = nullptr;
-        int dns_len = wolfSSL_ASN1_STRING_to_UTF8(&dns_name, names->d.dNSName);
-        if (dns_name && dns_len > 0) {
-          std::string san_name(reinterpret_cast<char *>(dns_name),
-                               static_cast<size_t>(dns_len));
-          XFREE(dns_name, nullptr, DYNAMIC_TYPE_OPENSSL);
-          if (detail::match_hostname(san_name, host_str)) {
-            wolfSSL_sk_free(san_names);
-            return true;
-          }
-        }
-      } else if (is_ip && names->type == WOLFSSL_GEN_IPADD) {
-        // IP address: only an iPAddress SAN of the same family (4 bytes for
-        // IPv4, 16 bytes for IPv6) may authenticate the host.
-        unsigned char *ip_data = wolfSSL_ASN1_STRING_data(names->d.iPAddress);
-        auto san_ip_len = wolfSSL_ASN1_STRING_length(names->d.iPAddress);
-        if (ip_data && san_ip_len == static_cast<int>(ip_len) &&
-            memcmp(ip_data, ip_bytes, ip_len) == 0) {
-          wolfSSL_sk_free(san_names);
-          return true;
-        }
-      }
+    if (!is_ip && names->type == WOLFSSL_GEN_DNS) {
+      auto san_name = impl::asn1_string_to_string(names->d.dNSName);
+      matched = !san_name.empty() && detail::match_hostname(san_name, host_str);
+    } else if (is_ip && names->type == WOLFSSL_GEN_IPADD) {
+      // IP address: only an iPAddress SAN of the same family (4 bytes for
+      // IPv4, 16 bytes for IPv6) may authenticate the host.
+      auto ip_data = wolfSSL_ASN1_STRING_data(names->d.iPAddress);
+      auto san_ip_len = wolfSSL_ASN1_STRING_length(names->d.iPAddress);
+      matched = ip_data && san_ip_len == static_cast<int>(ip_len) &&
+                memcmp(ip_data, ip_bytes, ip_len) == 0;
     }
-    wolfSSL_sk_free(san_names);
   }
+  wolfSSL_GENERAL_NAMES_free(san_names);
 
-  return false;
+  return matched;
 }
 
 uint64_t hostname_mismatch_code() {
@@ -18368,17 +19966,10 @@ bool get_cert_sans(cert_t cert, std::vector<SanEntry> &sans) {
 
     SanEntry entry;
     switch (name->type) {
-    case WOLFSSL_GEN_DNS: {
+    case WOLFSSL_GEN_DNS:
       entry.type = SanType::DNS;
-      unsigned char *dns_name = nullptr;
-      int dns_len = wolfSSL_ASN1_STRING_to_UTF8(&dns_name, name->d.dNSName);
-      if (dns_name && dns_len > 0) {
-        entry.value = std::string(reinterpret_cast<char *>(dns_name),
-                                  static_cast<size_t>(dns_len));
-        XFREE(dns_name, nullptr, DYNAMIC_TYPE_OPENSSL);
-      }
+      entry.value = impl::asn1_string_to_string(name->d.dNSName);
       break;
-    }
     case WOLFSSL_GEN_IPADD: {
       entry.type = SanType::IP;
       unsigned char *ip_data = wolfSSL_ASN1_STRING_data(name->d.iPAddress);
@@ -18403,35 +19994,19 @@ bool get_cert_sans(cert_t cert, std::vector<SanEntry> &sans) {
     }
     case WOLFSSL_GEN_EMAIL:
       entry.type = SanType::EMAIL;
-      {
-        unsigned char *email = nullptr;
-        int email_len = wolfSSL_ASN1_STRING_to_UTF8(&email, name->d.rfc822Name);
-        if (email && email_len > 0) {
-          entry.value = std::string(reinterpret_cast<char *>(email),
-                                    static_cast<size_t>(email_len));
-          XFREE(email, nullptr, DYNAMIC_TYPE_OPENSSL);
-        }
-      }
+      entry.value = impl::asn1_string_to_string(name->d.rfc822Name);
       break;
     case WOLFSSL_GEN_URI:
       entry.type = SanType::URI;
-      {
-        unsigned char *uri = nullptr;
-        int uri_len = wolfSSL_ASN1_STRING_to_UTF8(
-            &uri, name->d.uniformResourceIdentifier);
-        if (uri && uri_len > 0) {
-          entry.value = std::string(reinterpret_cast<char *>(uri),
-                                    static_cast<size_t>(uri_len));
-          XFREE(uri, nullptr, DYNAMIC_TYPE_OPENSSL);
-        }
-      }
+      entry.value =
+          impl::asn1_string_to_string(name->d.uniformResourceIdentifier);
       break;
     default: entry.type = SanType::OTHER; break;
     }
 
     if (!entry.value.empty()) { sans.push_back(std::move(entry)); }
   }
-  wolfSSL_sk_free(san_names);
+  wolfSSL_GENERAL_NAMES_free(san_names);
   return true;
 }
 
@@ -18683,125 +20258,135 @@ bool WebSocket::send_frame(Opcode op, const char *data, size_t len,
                                   bool fin) {
   std::lock_guard<std::mutex> lock(write_mutex_);
   if (closed_) { return false; }
-  return detail::write_websocket_frame(strm_, op, data, len, fin, !is_server_);
+  // A failed write may have sent part of the frame, whose header announces the
+  // whole length, so the peer would read the next frames as the rest of it.
+  if (!detail::write_websocket_frame(strm_, op, data, len, fin, !is_server_)) {
+    closed_ = true;
+    return false;
+  }
+  return true;
+}
+
+// Sends this side's one Close frame and marks the connection closed. Returns
+// false when it already was.
+bool WebSocket::send_close(const std::string &payload) {
+  if (closed_.exchange(true)) { return false; }
+  ping_cv_.notify_all();
+  std::lock_guard<std::mutex> lock(write_mutex_);
+  detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
+                                payload.size(), true, !is_server_);
+  return true;
 }
 
 ReadResult WebSocket::read(std::string &msg) {
+  // RFC 6455 Section 7.1.7: a connection failed on the peer's error is told
+  // why with a Close frame, and nothing more is read from it.
+  auto fail_with = [&](CloseStatus status) {
+    send_close(impl::close_payload(status));
+    return Fail;
+  };
+
   // Answers a control frame; any other opcode here is a protocol error.
   // Returns false when the connection is done.
   auto handle_control = [&](Opcode op, const std::string &payload) -> bool {
     switch (op) {
-    case Opcode::Ping: {
-      std::lock_guard<std::mutex> lock(write_mutex_);
-      detail::write_websocket_frame(strm_, Opcode::Pong, payload.data(),
-                                    payload.size(), true, !is_server_);
-      return true;
-    }
+    case Opcode::Ping:
+      return send_frame(Opcode::Pong, payload.data(), payload.size());
     case Opcode::Pong: {
       std::lock_guard<std::mutex> lock(ping_mutex_);
       unacked_pings_ = 0;
       return true;
     }
-    case Opcode::Close: {
+    case Opcode::Close:
+      // The reply to a close() of our own, too
+      set_close_status(payload);
       // RFC 6455 §5.5.1: a Close is echoed back, unless its payload is
       // malformed, which is answered with a protocol error instead.
-      if (closed_.exchange(true)) { return false; }
-      auto reply = payload;
-      if (!impl::is_valid_close_payload(payload)) {
-        auto code = static_cast<uint16_t>(CloseStatus::ProtocolError);
-        reply = {static_cast<char>(code >> 8), static_cast<char>(code & 0xff)};
-      }
-      std::lock_guard<std::mutex> lock(write_mutex_);
-      detail::write_websocket_frame(strm_, Opcode::Close, reply.data(),
-                                    reply.size(), true, !is_server_);
+      send_close(impl::is_valid_close_payload(payload)
+                     ? payload
+                     : impl::close_payload(CloseStatus::ProtocolError));
       return false;
-    }
-    default: closed_ = true; return false;
+    default: fail_with(CloseStatus::ProtocolError); return false;
     }
   };
 
   std::unique_lock<std::mutex> read_lock(read_mutex_);
+  // A server going down closes the connection rather than wait on it: its
+  // listen() waits for this handler to return.
+  auto going_away = [&]() -> ReadResult {
+    read_lock.unlock();
+    close(CloseStatus::GoingAway, "server stopping");
+    return Fail;
+  };
+  // close() ends the read, even while the peer keeps sending fragments
   while (!closed_) {
     Opcode opcode;
     std::string payload;
     bool fin;
 
-    impl::FrameRead r =
-        impl::read_websocket_frame(strm_, opcode, payload, fin, is_server_,
-                                   CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH);
-    // A timeout landed on a frame boundary of an open connection: it is
-    // untouched and still usable, so hand control back without closing it.
-    // That is only useful to a caller who asked for the timeout; the
-    // compile-time default is a backstop against a peer gone quiet, and
-    // elapsing it closes the connection so a plain `while (ws.read(msg))` loop
-    // ends. A wait that a pong timeout cut short finds the connection closed.
+    // What is left of the limit (all of it between messages), but always room
+    // for a control frame, which the limit does not cover.
+    auto max_len =
+        max_message_length_ == 0
+            ? size_t(0)
+            : (std::max)(size_t(125), max_message_length_ - message_.size());
+    auto r = frames_.read(strm_, opcode, payload, fin, is_server_, max_len);
+    if (r != impl::FrameRead::Ok && server_stopping()) { return going_away(); }
+    // A timeout leaves what was read of the frame and of the message for the
+    // next read(), so the connection is still usable wherever it landed: hand
+    // control back without closing it. That is only useful to a caller who
+    // asked for the timeout; the compile-time default is a backstop against a
+    // peer gone quiet, and elapsing it closes the connection so a plain
+    // `while (ws.read(msg))` loop ends. A wait that a pong timeout cut short
+    // finds the connection closed.
     if (r == impl::FrameRead::Timeout && read_timeout_set_ && !closed_) {
       return Timeout;
+    }
+    if (r == impl::FrameRead::ProtocolError) {
+      return fail_with(CloseStatus::ProtocolError);
+    }
+    if (r == impl::FrameRead::TooBig) {
+      return fail_with(CloseStatus::MessageTooBig);
     }
     if (r != impl::FrameRead::Ok) {
       closed_ = true;
       return Fail;
     }
 
-    switch (opcode) {
-    case Opcode::Text:
-    case Opcode::Binary: {
-      auto result = opcode == Opcode::Text ? Text : Binary;
-      msg = std::move(payload);
-
-      // Handle fragmentation
-      if (!fin) {
-        while (true) {
-          Opcode cont_opcode;
-          std::string cont_payload;
-          bool cont_fin;
-          // Only what is left of the limit, but room for a control frame,
-          // which may come between the fragments.
-          auto max_len =
-              CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH == 0
-                  ? size_t(0)
-                  : (std::max)(size_t(125),
-                               CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH -
-                                   msg.size());
-          // A timeout is not reportable here: half of a fragmented message is
-          // already in `msg` and read() has no way to resume it, so it is a
-          // failure like any other. Timeouts are only ever seen on a message
-          // boundary.
-          if (impl::read_websocket_frame(strm_, cont_opcode, cont_payload,
-                                         cont_fin, is_server_,
-                                         max_len) != impl::FrameRead::Ok) {
-            closed_ = true;
-            return Fail;
-          }
-          // RFC 6455 5.4: the fragments are continuation frames, with only
-          // control frames between them.
-          if (cont_opcode != Opcode::Continuation) {
-            if (handle_control(cont_opcode, cont_payload)) { continue; }
-            return Fail;
-          }
-          msg += cont_payload;
-          if (CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH > 0 &&
-              msg.size() > CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH) {
-            closed_ = true;
-            return Fail;
-          }
-          if (cont_fin) { break; }
-        }
-      }
-      // RFC 6455 Section 5.6: text frames must contain valid UTF-8
-      if (result == Text && !impl::is_valid_utf8(msg)) {
-        // close() takes the read lock to wait for the peer's Close reply, so
-        // it must not run while this thread still holds it.
-        read_lock.unlock();
-        close(CloseStatus::InvalidPayload, "invalid UTF-8");
-        return Fail;
-      }
-      return result;
-    }
-    default:
+    auto continues = opcode == Opcode::Continuation;
+    if (opcode != Opcode::Text && opcode != Opcode::Binary && !continues) {
       if (handle_control(opcode, payload)) { continue; }
       return Fail;
     }
+    // RFC 6455 5.4: a message is a Text or Binary frame and the continuation
+    // frames after it, with only control frames between them.
+    if (continues == (message_kind_ == Fail)) {
+      return fail_with(CloseStatus::ProtocolError);
+    }
+    if (continues) {
+      message_ += payload;
+    } else {
+      message_ = std::move(payload);
+      message_kind_ = opcode == Opcode::Text ? Text : Binary;
+    }
+    if (max_message_length_ > 0 && message_.size() > max_message_length_) {
+      return fail_with(CloseStatus::MessageTooBig);
+    }
+    if (!fin) { continue; }
+
+    auto result = message_kind_;
+    msg = std::move(message_);
+    message_.clear();
+    message_kind_ = Fail;
+    // RFC 6455 Section 5.6: text frames must contain valid UTF-8
+    if (result == Text && !impl::is_valid_utf8(msg)) {
+      // close() takes the read lock to wait for the peer's Close reply, so
+      // it must not run while this thread still holds it.
+      read_lock.unlock();
+      close(CloseStatus::InvalidPayload, "invalid UTF-8");
+      return Fail;
+    }
+    return result;
   }
   return Fail;
 }
@@ -18815,27 +20400,7 @@ bool WebSocket::send(const char *data, size_t len) {
 }
 
 void WebSocket::close(CloseStatus status, const std::string &reason) {
-  if (closed_.exchange(true)) { return; }
-  ping_cv_.notify_all();
-  std::string payload;
-  auto code = static_cast<uint16_t>(status);
-  payload.push_back(static_cast<char>((code >> 8) & 0xFF));
-  payload.push_back(static_cast<char>(code & 0xFF));
-  // RFC 6455 Section 5.5: control frame payload must not exceed 125 bytes
-  // Close frame has 2-byte status code, so reason is limited to 123 bytes,
-  // cut back to a whole UTF-8 character
-  auto short_reason = reason.substr(0, 123);
-  while (!short_reason.empty() && !impl::is_valid_utf8(short_reason)) {
-    short_reason.pop_back();
-  }
-  payload += short_reason;
-  // A code that may not be sent, such as NoStatus, goes without a payload
-  if (!impl::is_valid_close_payload(payload)) { payload.clear(); }
-  {
-    std::lock_guard<std::mutex> lock(write_mutex_);
-    detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
-                                  payload.size(), true, !is_server_);
-  }
+  if (!send_close(impl::close_payload(status, reason))) { return; }
 
   // RFC 6455 Section 7.1.1: after sending a Close frame, wait for the peer's
   // Close response before closing the TCP connection.
@@ -18847,15 +20412,24 @@ void WebSocket::close(CloseStatus status, const std::string &reason) {
   std::unique_lock<std::mutex> read_lock(read_mutex_, std::try_to_lock);
   if (!read_lock.owns_lock()) { return; }
 
-  // Use a short timeout to avoid hanging if the peer doesn't respond.
+  // A max timeout turns a negative (unbounded) read timeout into 0
   strm_.set_read_timeout(CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND, 0);
+  strm_.set_max_timeout(CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND * 1000);
+  // The max timeout cuts a trickled frame short, the deadline a frame flood
+  auto deadline =
+      detail::deadline_after(CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND, 0);
 
+  // From where the last read() left the stream, inside a frame as it may be
   Opcode op;
   std::string resp;
   bool fin;
-  while (impl::read_websocket_frame(strm_, op, resp, fin, is_server_, 125) ==
-         impl::FrameRead::Ok) {
-    if (op == Opcode::Close) { break; }
+  while (std::chrono::steady_clock::now() < deadline &&
+         frames_.read(strm_, op, resp, fin, is_server_, 125) ==
+             impl::FrameRead::Ok) {
+    if (op == Opcode::Close) {
+      set_close_status(resp);
+      break;
+    }
   }
 }
 
@@ -18870,12 +20444,17 @@ WebSocket::~WebSocket() {
   strm_.set_read_interrupt(nullptr);
 }
 
+// A pong timeout ends a read() blocked on the silent peer, and so does the
+// server stopping: its listen() waits for every handler to return.
+void WebSocket::interrupt_reads() {
+  auto watches_pongs = ping_interval_sec_ > 0 && max_missed_pongs_ > 0;
+  if (!watches_pongs && !server_stopping_) { return; }
+  strm_.set_read_interrupt(
+      [this] { return pong_timed_out_.load() || server_stopping(); });
+}
+
 void WebSocket::start_heartbeat() {
   if (ping_interval_sec_ <= 0) { return; }
-  // A pong timeout ends a read() blocked on the silent peer
-  if (max_missed_pongs_ > 0) {
-    strm_.set_read_interrupt([this] { return pong_timed_out_.load(); });
-  }
   ping_thread_ = std::thread([this]() {
     std::unique_lock<std::mutex> lock(ping_mutex_);
     // The predicate keeps a spurious wakeup from sending a ping early
@@ -18891,11 +20470,7 @@ void WebSocket::start_heartbeat() {
         return;
       }
       lock.unlock();
-      if (!send_frame(Opcode::Ping, nullptr, 0)) {
-        lock.lock();
-        closed_ = true;
-        break;
-      }
+      if (!send_frame(Opcode::Ping, nullptr, 0)) { return; }
       lock.lock();
       unacked_pings_++;
     }
@@ -18905,6 +20480,25 @@ void WebSocket::start_heartbeat() {
 const Request &WebSocket::request() const { return req_; }
 
 bool WebSocket::is_open() const { return !closed_; }
+
+CloseStatus WebSocket::close_status() const { return close_status_; }
+
+std::string WebSocket::close_reason() const {
+  return close_status_ == CloseStatus::Abnormal ? std::string() : close_reason_;
+}
+
+// Called with read_mutex_ held. Only the first Close counts.
+void WebSocket::set_close_status(const std::string &payload) {
+  if (close_status_ != CloseStatus::Abnormal) { return; }
+  if (payload.empty()) {
+    close_status_ = CloseStatus::NoStatus;
+  } else if (impl::is_valid_close_payload(payload)) {
+    close_reason_ = payload.substr(2);
+    close_status_ = static_cast<CloseStatus>(impl::close_code(payload));
+  } else {
+    close_status_ = CloseStatus::ProtocolError;
+  }
+}
 
 void WebSocket::set_read_timeout(time_t sec, time_t usec) {
   // 0 waits forever here, as it does for SO_RCVTIMEO. The stream waits with
@@ -19018,8 +20612,8 @@ void WebSocketClient::shutdown_and_close() {
   }
 }
 
-// The handshakes belong to establishing the connection, so an unset read
-// timeout leaves them bounded by the connection timeout instead of forever.
+// Without a read timeout, the proxy CONNECT, TLS and upgrade handshakes are
+// bounded by the connection timeout
 std::pair<time_t, time_t> WebSocketClient::handshake_timeout() const {
   if (read_timeout_sec_ == 0 && read_timeout_usec_ == 0) {
     return {connection_timeout_sec_, connection_timeout_usec_};
@@ -19030,12 +20624,7 @@ std::pair<time_t, time_t> WebSocketClient::handshake_timeout() const {
 bool WebSocketClient::create_stream(std::unique_ptr<Stream> &strm,
                                            Error &error, int &ssl_error,
                                            uint64_t &ssl_backend_error) {
-  // A read timeout of 0 means "wait forever", the way SO_RCVTIMEO reads it.
-  // The streams wait with poll(), where 0 instead means "return immediately",
-  // so they are given the negative poll uses for an unbounded wait.
-  auto unbounded = read_timeout_sec_ == 0 && read_timeout_usec_ == 0;
-  time_t strm_read_sec = unbounded ? -1 : read_timeout_sec_;
-  time_t strm_read_usec = unbounded ? 0 : read_timeout_usec_;
+  auto timeout = handshake_timeout();
 #ifdef CPPHTTPLIB_SSL_ENABLED
   if (is_ssl_) {
     // A plain flag rather than SSLClient::load_certs()'s call_once: connect()
@@ -19052,8 +20641,13 @@ bool WebSocketClient::create_stream(std::unique_ptr<Stream> &strm,
     detail::ClientTlsSessionOptions options;
     options.server_hostname_verification = server_hostname_verification_;
     options.session_verifier = session_verifier_;
+#ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+    options.windows_cert_verification = detail::use_windows_cert_verification(
+        enable_windows_cert_verification_, ca_cert_file_path_,
+        ca_cert_dir_path_, custom_ca_loaded_, system_ca_mode_);
+    options.server_certificate_verifier_set = server_certificate_verifier_set_;
+#endif
 
-    auto timeout = handshake_timeout();
     detail::ClientTlsSessionError tls_error;
     if (!detail::setup_client_tls_session(host_, tls_ctx_, tls_session_, sock_,
                                           server_certificate_verification_,
@@ -19066,7 +20660,7 @@ bool WebSocketClient::create_stream(std::unique_ptr<Stream> &strm,
     }
 
     strm = std::unique_ptr<Stream>(new detail::WebSocketSSLStream(
-        sock_, tls_session_, strm_read_sec, strm_read_usec, write_timeout_sec_,
+        sock_, tls_session_, timeout.first, timeout.second, write_timeout_sec_,
         write_timeout_usec_));
     return true;
   }
@@ -19076,7 +20670,7 @@ bool WebSocketClient::create_stream(std::unique_ptr<Stream> &strm,
   (void)ssl_backend_error;
 #endif
   strm = std::unique_ptr<Stream>(
-      new detail::SocketStream(sock_, strm_read_sec, strm_read_usec,
+      new detail::SocketStream(sock_, timeout.first, timeout.second,
                                write_timeout_sec_, write_timeout_usec_));
   return true;
 }
@@ -19142,11 +20736,15 @@ Result WebSocketClient::connect() {
   }
   subprotocol_ = std::move(upgrade.selected_subprotocol);
 
-  ws_ = std::unique_ptr<WebSocket>(new WebSocket(std::move(strm), req, false,
-                                                 websocket_ping_interval_sec_,
-                                                 websocket_max_missed_pongs_));
-  // The stream was created with the timeout already; tell the WebSocket
-  // whether it came from the caller, so read() knows to report it as Timeout.
+  impl::Options options;
+  options.ping_interval_sec = websocket_ping_interval_sec_;
+  options.max_missed_pongs = websocket_max_missed_pongs_;
+  options.max_message_length = websocket_max_message_length_;
+  ws_ = std::unique_ptr<WebSocket>(
+      new WebSocket(std::move(strm), req, false, options));
+  // Replace the handshake timeout. The setter marks it as set by the caller, so
+  // the flag must follow.
+  ws_->set_read_timeout(read_timeout_sec_, read_timeout_usec_);
   ws_->read_timeout_set_ = read_timeout_set_;
   return Result{Error::Success, upgrade.status, std::move(upgrade.headers)};
 }
@@ -19173,6 +20771,14 @@ void WebSocketClient::close(CloseStatus status,
 
 bool WebSocketClient::is_open() const { return ws_ && ws_->is_open(); }
 
+CloseStatus WebSocketClient::close_status() const {
+  return ws_ ? ws_->close_status() : CloseStatus::Abnormal;
+}
+
+std::string WebSocketClient::close_reason() const {
+  return ws_ ? ws_->close_reason() : std::string();
+}
+
 const std::string &WebSocketClient::subprotocol() const {
   return subprotocol_;
 }
@@ -19197,6 +20803,10 @@ void WebSocketClient::set_websocket_ping_interval(time_t sec) {
 
 void WebSocketClient::set_websocket_max_missed_pongs(int count) {
   websocket_max_missed_pongs_ = count;
+}
+
+void WebSocketClient::set_websocket_max_message_length(size_t length) {
+  websocket_max_message_length_ = length;
 }
 
 void WebSocketClient::set_tcp_nodelay(bool on) { tcp_nodelay_ = on; }
@@ -19361,6 +20971,9 @@ WebSocketClient::set_ca_cert_path(const std::string &ca_cert_file_path,
 
 void
 WebSocketClient::set_server_certificate_verifier(tls::VerifyCallback verifier) {
+#ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+  server_certificate_verifier_set_ = static_cast<bool>(verifier);
+#endif
   if (tls_ctx_) { tls::set_verify_callback(tls_ctx_, std::move(verifier)); }
 }
 
@@ -19399,6 +21012,13 @@ void WebSocketClient::enable_server_hostname_verification(bool enabled) {
 void WebSocketClient::enable_system_ca(bool enabled) {
   system_ca_mode_ = enabled ? SystemCAMode::Enabled : SystemCAMode::Disabled;
 }
+
+#ifdef CPPHTTPLIB_WINDOWS_AUTOMATIC_ROOT_CERTIFICATES_UPDATE
+void
+WebSocketClient::enable_windows_certificate_verification(bool enabled) {
+  enable_windows_cert_verification_ = enabled;
+}
+#endif
 
 void
 WebSocketClient::set_proxy_digest_auth(const std::string &username,

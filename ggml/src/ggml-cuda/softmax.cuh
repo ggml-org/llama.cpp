@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 #define CUDA_SOFT_MAX_BLOCK_SIZE 1024
 

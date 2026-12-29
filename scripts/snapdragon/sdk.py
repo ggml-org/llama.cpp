@@ -1,12 +1,24 @@
 import os
 from pathlib import Path
+import runpy
+
+
+def load_hexagon_toolchain():
+    path = Path(__file__).resolve().parents[2] / "ggml/src/ggml-hexagon/toolchain.py"
+    try:
+        return runpy.run_path(str(path))
+    except OSError as err:
+        raise RuntimeError(f"Cannot load the local ggml Hexagon toolchain resolver {path}: {err}") from err
+
+
+def get_hexagon_sdk_config():
+    manifest = load_hexagon_toolchain()["load_manifest"]()
+    return dict(SDK_CONFIGS[0], repo=manifest["hexagon"]["sdk_repository"], default_version=manifest["hexagon"]["sdk_version"])
 
 
 SDK_CONFIGS = (
     {
         "name": "Hexagon SDK",
-        "repo": "snapdragon-toolchain/hexagon-sdk",
-        "default_version": "6.7.0.0",
         "parent_dir": "Hexagon_SDK",
         "archive_prefix": "hexagon-sdk-v",
         "markers": ("hexagon_sdk.json",),
@@ -27,36 +39,25 @@ def is_valid_sdk(config, target_dir):
 
 
 def get_hexagon_tools_dir(hexagon_dir):
-    tools_parent = hexagon_dir / "tools" / "HEXAGON_Tools"
-    if not tools_parent.is_dir():
-        raise RuntimeError(f"Expected Hexagon tools directory in {tools_parent}")
-    tools_dirs = [path for path in tools_parent.iterdir() if path.is_dir()]
-    if len(tools_dirs) != 1:
-        raise RuntimeError(f"Expected one Hexagon tools directory in {tools_parent}")
-    return tools_dirs[0]
+    toolchain = load_hexagon_toolchain()
+    paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows", sdk_root=hexagon_dir, tools_root="")
+    return Path(paths["HEXAGON_TOOLS_ROOT"])
 
 
-def validate_windows_sdks():
-    hexagon_config, opencl_config = SDK_CONFIGS
-    hexagon_dir = os.environ.get("HEXAGON_SDK_ROOT")
-    tools_dir = os.environ.get("HEXAGON_TOOLS_ROOT")
+def validate_windows_sdks(hex_only=False, opencl_only=False, hex_stub=False):
+    opencl_config = SDK_CONFIGS[1]
     opencl_dir = os.environ.get("OPENCL_SDK_ROOT")
     missing = []
 
-    expected_tools_dir = None
-    if not hexagon_dir or not is_valid_sdk(hexagon_config, Path(hexagon_dir)):
-        missing.append("HEXAGON_SDK_ROOT")
-    else:
-        try:
-            expected_tools_dir = get_hexagon_tools_dir(Path(hexagon_dir))
-        except RuntimeError:
-            pass
-    if not tools_dir or not expected_tools_dir or Path(tools_dir) != expected_tools_dir:
-        missing.append("HEXAGON_TOOLS_ROOT")
-    if not opencl_dir or not is_valid_sdk(opencl_config, Path(opencl_dir)):
+    paths = {}
+    if not opencl_only and not hex_stub:
+        toolchain = load_hexagon_toolchain()
+        paths = toolchain["validate_toolchain"](toolchain["load_manifest"](), target="windows")
+    if not hex_only and (not opencl_dir or not is_valid_sdk(opencl_config, Path(opencl_dir))):
         missing.append("OPENCL_SDK_ROOT")
     if missing:
         raise RuntimeError(
             f"Missing or invalid Windows SDK paths: {', '.join(missing)}. "
             "Run scripts/snapdragon/setup-sdk.py first."
         )
+    return paths

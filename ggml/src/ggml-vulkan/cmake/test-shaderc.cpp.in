@@ -1,0 +1,22 @@
+#include <shaderc/shaderc.hpp>
+
+#include <cstdio>
+
+int main() {
+    const char source[] = R"(#version 460
+@shader_extensions@
+layout(local_size_x = 1) in;
+void main() {}
+)";
+
+    shaderc::CompileOptions options;
+    options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+    shaderc::Compiler compiler;
+    auto result = compiler.CompileGlslToSpv(source, shaderc_compute_shader, "test-features.comp", options);
+    if (result.GetCompilationStatus() != shaderc_compilation_status_success) {
+        std::fputs(result.GetErrorMessage().c_str(), stderr);
+        std::fputs("Update shaderc to a version that supports all GLSL extensions required by the Vulkan backend.\n", stderr);
+        return 1;
+    }
+    return 0;
+}

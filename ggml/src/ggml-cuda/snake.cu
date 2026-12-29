@@ -1,3 +1,5 @@
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
 #include "snake.cuh"
 #include "convert.cuh"
 

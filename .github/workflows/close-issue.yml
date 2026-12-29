@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   close-issues:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     permissions:
       issues: write
       pull-requests: write

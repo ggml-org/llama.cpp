@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "acc.cuh"
 
 static __global__ void acc_f32(const float * x, const float * y, float * dst, const int64_t ne,

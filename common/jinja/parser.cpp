@@ -124,7 +124,7 @@ private:
     statement_ptr parse_jinja_expression() {
         // Consume {{ }} tokens
         expect(token::open_expression, "Expected {{");
-        auto result = parse_expression();
+        auto result = parse_expression_sequence();
         expect(token::close_expression, "Expected }}");
         return result;
     }
@@ -178,7 +178,7 @@ private:
             // bool has_caller_args = false;
             if (is(token::open_paren)) {
                 // Optional caller arguments, e.g. {% call(user) dump_users(...) %}
-                caller_args = parse_args();
+                caller_args = parse_args(false);
                 // has_caller_args = true;
             }
             auto callee = parse_primary_expression();
@@ -283,7 +283,7 @@ private:
 
     statement_ptr parse_macro_statement(size_t start_pos) {
         auto name = parse_primary_expression();
-        auto args = parse_args();
+        auto args = parse_args(false);
         expect(token::close_statement, "Expected %}");
         statements body;
         // Keep going until we hit {% endmacro
@@ -293,16 +293,40 @@ private:
         return mk_stmt<macro_statement>(start_pos, std::move(name), std::move(args), std::move(body));
     }
 
-    statement_ptr parse_expression_sequence(bool primary = false) {
+    bool is_tuple_end() const {
+        return is(token::close_expression) || is(token::close_statement) || is(token::close_paren);
+    }
+
+    statement_ptr parse_expression_sequence(bool primary = false, bool explicit_parentheses = false) {
         size_t start_pos = current;
         statements exprs;
-        exprs.push_back(primary ? parse_primary_expression() : parse_expression());
-        bool is_tuple = is(token::comma);
-        while (is(token::comma)) {
-            ++current; // consume comma
+        bool is_tuple = false;
+
+        while (true) {
+            if (!exprs.empty()) {
+                expect(token::comma, "Expected ,");
+            }
+            if (is_tuple_end()) {
+                break;
+            }
             exprs.push_back(primary ? parse_primary_expression() : parse_expression());
+            if (is(token::comma)) {
+                is_tuple = true;
+            } else {
+                break;
+            }
         }
-        return is_tuple ? mk_stmt<tuple_literal>(start_pos, std::move(exprs)) : std::move(exprs[0]);
+
+        if (!is_tuple) {
+            if (!exprs.empty()) {
+                return std::move(exprs[0]);
+            }
+            if (!explicit_parentheses) {
+                const auto & t = peek();
+                throw parser_exception("Parser Error: Expected expression (Got " + t.value + ")", source, t.pos);
+            }
+        }
+        return mk_stmt<tuple_literal>(start_pos, std::move(exprs));
     }
 
     statement_ptr parse_for_statement(size_t start_pos) {
@@ -397,11 +421,13 @@ private:
 
     statement_ptr parse_comparison_expression() {
         // NOTE: membership has same precedence as comparison
-        // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in 'banana')))
-        auto left = parse_additive_expression();
+        // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in 'apple' and 'apple' == 'b' and 'b' in 'banana')
+        statements operands;
+        std::vector<token> ops;
+        operands.push_back(parse_additive_expression());
+        size_t pos = current;
         while (true) {
             token op;
-            size_t start_pos = current;
             if (is_identifier("not") && peek(1).t == token::identifier && peek(1).value == "in") {
                 op = {token::identifier, "not in", tokens[current].pos};
                 ++current; // consume 'not'
@@ -411,9 +437,17 @@ private:
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
             } else break;
-            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_additive_expression());
+            ops.push_back(std::move(op));
+            operands.push_back(parse_additive_expression());
         }
-        return left;
+        if (ops.empty()) {
+            return std::move(operands[0]);
+        }
+        if (ops.size() == 1) {
+            return mk_stmt<binary_expression>(pos, ops[0], std::move(operands[0]), std::move(operands[1]));
+        }
+        // chained comparison, e.g. 1 <= x <= 100
+        return mk_stmt<comparison_chain_expression>(pos, std::move(operands), std::move(ops));
     }
 
     statement_ptr parse_additive_expression() {
@@ -472,7 +506,8 @@ private:
     }
 
     statement_ptr parse_unary_expression() {
-        if (is(token::unary_operator)) {
+        // a sign where an operand is expected is unary: -x, 1 + -x, x if c else -1
+        if (is(token::additive_binary_operator) && peek().value != "~") {
             depth_guard guard(*this);
             size_t start_pos = current;
             auto op = next();
@@ -500,17 +535,22 @@ private:
         return parse_call_expression(std::move(member)); // foo.x()()
     }
 
-    statements parse_args() {
+    statements parse_args(bool allow_spread = true) {
         // comma-separated arguments list
         expect(token::open_paren, "Expected (");
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
-            if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+            // unpacking: *expr or **expr
+            const auto & t = peek();
+            if (t.t == token::power_operator || (t.t == token::multiplicative_binary_operator && t.value == "*")) {
+                if (!allow_spread) {
+                    throw std::runtime_error("Unexpected token: " + t.value + " of type " + std::to_string(t.t));
+                }
                 size_t start_pos = current;
-                ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                ++current; // consume * or **
+                bool is_kwargs = t.t == token::power_operator;
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kwargs);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {
@@ -600,7 +640,7 @@ private:
             case token::identifier:
                 return mk_stmt<identifier>(start_pos, t.value);
             case token::open_paren: {
-                auto expr = parse_expression_sequence();
+                auto expr = parse_expression_sequence(false, true);
                 expect(token::close_paren, "Expected )");
                 return expr;
             }

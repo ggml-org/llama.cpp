@@ -15,7 +15,7 @@ import shlex
 import tarfile
 import tempfile
 
-from sdk import validate_windows_sdks
+from sdk import load_hexagon_toolchain, validate_windows_sdks
 
 logger = logging.getLogger("build")
 
@@ -107,7 +107,10 @@ def main():
     parser.add_argument("--preset", help="Override the CMake preset to use")
     parser.add_argument("--debug", action="store_true", help="Build in debug mode (uses -debug presets instead of -release)")
     parser.add_argument("--hex-debug", "--hexagon-debug", action="store_true", help="Enable Hexagon HTP debug output (sets GGML_HEXAGON_HTP_DEBUG=ON)")
-    parser.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
+    parser.add_argument("--stub", "--hex-stub", action="store_true", help="Build Hexagon backend in stub mode (sets GGML_HEXAGON_STUB=ON)")
+    backend_options = parser.add_mutually_exclusive_group()
+    backend_options.add_argument("--hex-only", "--hexagon-only", action="store_true", help="Only build and push ggml-hexagon and libggml-htp libraries")
+    backend_options.add_argument("--opencl-only", action="store_true", help="Build applications with OpenCL enabled and Hexagon disabled")
     parser.add_argument("--hex-arch", choices=["v73", "v75", "v79", "v81", "v85", "73", "75", "79", "81", "85"], help="Specific Hexagon DSP architecture to build with --hex-only (default: all)")
 
     # Push options
@@ -116,8 +119,8 @@ def main():
     parser.add_argument("--home-dir", help="Home directory for Linux targets when deriving the default target directory")
 
     # Toolchain options
-    parser.add_argument("--toolchain-version", default="v0.8", help="Docker toolchain image version/tag (default: v0.8)")
-    parser.add_argument("--toolchain-url", default="ghcr.io/snapdragon-toolchain", help="Docker toolchain registry URL/namespace (default: ghcr.io/snapdragon-toolchain)")
+    parser.add_argument("--toolchain-version", help="Override the Docker toolchain tag (Android/Linux defaults to the local ggml manifest)")
+    parser.add_argument("--toolchain-url", help="Override the Docker toolchain registry URL/namespace")
 
     args = parser.parse_args()
 
@@ -131,7 +134,10 @@ def main():
         args.no_docker = True
         if platform.system() != "Windows":
             logger.warning("Warning: Windows compilation is intended to run on Windows arm64 hosts.")
-        validate_windows_sdks()
+        os.environ.update(validate_windows_sdks(hex_only=args.hex_only, opencl_only=args.opencl_only, hex_stub=args.stub))
+    elif target_type in ("android", "linux") and args.no_docker and not args.opencl_only and not args.stub:
+        toolchain = load_hexagon_toolchain()
+        os.environ.update(toolchain["validate_toolchain"](toolchain["load_manifest"](), target=target_type))
 
     # Determine preset and check if it's debug
     preset = args.preset
@@ -151,7 +157,7 @@ def main():
             preset = f"arm64-linux-snapdragon-{config_type}" if target_type == "linux" else f"arm64-android-snapdragon-{config_type}"
 
     target_prefix = args.target.split(":", 1)[0]
-    suffix = "-dbg" if is_debug else ""
+    suffix = ("-stub" if args.stub else "") + ("-dbg" if is_debug else "")
 
     build_dir = args.build_dir
     if not build_dir:
@@ -193,12 +199,19 @@ def main():
         hex_arch = args.hex_arch if args.hex_arch.startswith("v") else f"v{args.hex_arch}"
 
     if args.hex_only:
-        if hex_arch:
+        if args.stub:
+            hex_targets = ["ggml-hexagon"]
+        elif hex_arch:
             hex_targets = ["ggml-hexagon", f"htp-{hex_arch}"]
         else:
             hex_targets = ["ggml-hexagon", "htp-v73", "htp-v75", "htp-v79", "htp-v81", "htp-v85"]
 
     hex_debug_arg = f"-DGGML_HEXAGON_HTP_DEBUG={'ON' if args.hex_debug else 'OFF'}"
+    hex_stub_arg = f"-DGGML_HEXAGON_STUB={'ON' if args.stub else 'OFF'}"
+    if args.hex_only:
+        hex_debug_arg += " -DGGML_OPENCL=OFF"
+    elif args.opencl_only:
+        hex_debug_arg += " -DGGML_HEXAGON=OFF -DGGML_OPENCL=ON"
 
     if args.no_docker:
         # Native/local host build
@@ -206,7 +219,7 @@ def main():
         install_prefix = os.path.join(repo_root, install_dir, "llama.cpp")
 
         # Configure
-        configure_cmd = ["cmake", f"--preset={preset}", hex_debug_arg, "-B", build_dir]
+        configure_cmd = ["cmake", f"--preset={preset}"] + shlex.split(hex_debug_arg) + [hex_stub_arg, "-B", build_dir]
         logger.info(f"+ {' '.join(configure_cmd)}")
         res = subprocess.run(configure_cmd, cwd=repo_root)
         if res.returncode != 0:
@@ -234,14 +247,18 @@ def main():
     else:
         # Docker-based build
         logger.info("Running Docker-based cross-compilation build...")
-        image_name = "arm64-linux" if target_type == "linux" else "arm64-android"
-        image = f"{args.toolchain_url}/{image_name}:{args.toolchain_version}"
+        if target_type in ("android", "linux") and not args.opencl_only and not args.stub:
+            toolchain = load_hexagon_toolchain()
+            image = toolchain["container_image"](toolchain["load_manifest"](), args.toolchain_version, args.toolchain_url, target=target_type)
+        else:
+            image_name = "arm64-android" if target_type == "android" else "arm64-linux"
+            image = f"{args.toolchain_url or 'ghcr.io/snapdragon-toolchain'}/{image_name}:{args.toolchain_version or 'v0.8'}"
 
         install_prefix_container = f"/workspace/{install_dir}/llama.cpp"
 
         target_args = f"--target {' '.join(hex_targets)} " if args.hex_only else ""
         build_sh_cmd = (
-            f"cmake --preset {preset} {hex_debug_arg} -B /workspace/{build_dir} && "
+            f"cmake --preset {preset} {hex_debug_arg} {hex_stub_arg} -B /workspace/{build_dir} && "
             f"cmake --build /workspace/{build_dir} {target_args}-j {jobs} && "
             f"cmake --install /workspace/{build_dir} --prefix {install_prefix_container}"
         )
@@ -295,10 +312,11 @@ def main():
         if args.hex_only:
             lib_dir = os.path.join(src_path, "lib")
             hex_libs = glob.glob(os.path.join(lib_dir, "libggml-hexagon*"))
-            if hex_arch:
-                hex_libs += glob.glob(os.path.join(lib_dir, f"libggml-htp-{hex_arch}*"))
-            else:
-                hex_libs += glob.glob(os.path.join(lib_dir, "libggml-htp*"))
+            if not args.stub:
+                if hex_arch:
+                    hex_libs += glob.glob(os.path.join(lib_dir, f"libggml-htp-{hex_arch}*"))
+                else:
+                    hex_libs += glob.glob(os.path.join(lib_dir, "libggml-htp*"))
 
             if args.hex_debug:
                 hex_libs += glob.glob(os.path.join(lib_dir, "*.farf"))

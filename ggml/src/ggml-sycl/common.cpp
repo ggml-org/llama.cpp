@@ -21,8 +21,14 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
+thread_local int g_sycl_current_device_id = -1;
+
 int get_current_device_id() {
-  return dpct::dev_mgr::instance().current_device_id();
+  if (g_sycl_current_device_id >= 0) {
+    return g_sycl_current_device_id;
+  }
+  g_sycl_current_device_id = static_cast<int>(dpct::dev_mgr::instance().current_device_id());
+  return g_sycl_current_device_id;
 }
 
 void* ggml_sycl_host_malloc(size_t size) try {
@@ -143,15 +149,20 @@ static void * ggml_sycl_malloc_device_impl(size_t size, sycl::queue &q, ggml_syc
     return ptr;
 }
 
+// The driver accepts device allocations beyond VRAM on these GPUs and moves the overflow to system RAM with no error.
+// TODO: remove BMG once https://github.com/intel/compute-runtime/issues/1047 is fixed
+static bool ggml_sycl_arch_overcommits_vram(gpu_arch arch) {
+    return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31 ||
+           arch == gpu_arch::intel_gpu_pvc     || arch == gpu_arch::intel_gpu_pvc_vg;
+}
+
 // caller holds g_ggml_sycl_dev_alloc_mutex
 static bool ggml_sycl_free_mem_enough(int device, size_t size, ggml_sycl_mem_type type) {
     const size_t allocated = g_ggml_sycl_dev_alloc_bytes[device];
 
-    // TODO: remove once zeMemAllocDevice refuses allocations beyond VRAM on BMG
-    // (https://github.com/intel/compute-runtime/issues/1047). Only model/split buffers are checked.
-    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
-    const bool is_bmg   = arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31;
-    const bool check    = g_ggml_sycl_bmg_vram_check && is_bmg && type == GGML_SYCL_MEM_BUFFER;
+    // Only model/split buffers are checked.
+    const bool check    = g_ggml_sycl_vram_check && type == GGML_SYCL_MEM_BUFFER &&
+                          ggml_sycl_arch_overcommits_vram(ggml_sycl_info().devices[device].hw_info.arch);
     const bool trace    = type == GGML_SYCL_MEM_BUFFER && ggml_sycl_memtrace_enabled();
     size_t free_mem = 0, total_mem = 0;
     if (check || trace) {
@@ -171,7 +182,7 @@ static bool ggml_sycl_free_mem_enough(int device, size_t size, ggml_sycl_mem_typ
         const size_t usable    = free_mem > unwritten ? free_mem - unwritten : 0;
         if (allocated + size > total_mem || size > usable) {
             GGML_LOG_ERROR("%s: SYCL%d: cannot allocate %zu MiB: %zu MiB already allocated, %zu MiB usable "
-                           "(%zu MiB free of %zu MiB), set GGML_SYCL_BMG_VRAM_CHECK=0 to disable this check\n",
+                           "(%zu MiB free of %zu MiB), set GGML_SYCL_VRAM_CHECK=0 to disable this check\n",
                            __func__, device, size >> 20, allocated >> 20, usable >> 20, free_mem >> 20, total_mem >> 20);
             return false;
         }

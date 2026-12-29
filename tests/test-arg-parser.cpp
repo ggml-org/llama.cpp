@@ -5,7 +5,10 @@
 #include "speculative.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <random>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -14,7 +17,101 @@
 #undef NDEBUG
 #include <cassert>
 
+static void test_config_and_data_dirs() {
+    namespace fs = std::filesystem;
+
+    struct env_guard {
+        std::string name;
+        std::string prev;
+        env_guard(const std::string & n) : name(n), prev(common_get_env(n)) {}
+        ~env_guard() { common_set_env(name, prev); }
+    };
+
+    std::random_device rd;
+    const fs::path root = fs::temp_directory_path() / ("llama-test-dirs-" + std::to_string(rd()));
+    fs::create_directories(root);
+    struct dir_guard {
+        fs::path path;
+        ~dir_guard() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{root};
+
+    env_guard g_xdg("XDG_CONFIG_HOME");
+    env_guard g_appdata("APPDATA");
+    env_guard g_llama_home("LLAMA_HOME");
+
+    const fs::path cfg_root = root / "cfg";
+    common_set_env("XDG_CONFIG_HOME", cfg_root.string());
+    common_set_env("APPDATA",         cfg_root.string());
+
+    // getters are pure and do not create directories or move files
+    const fs::path legacy_dir = fs_get_legacy_config_directory();
+    const fs::path new_dir    = fs_get_config_directory();
+    assert(legacy_dir == cfg_root / "llama.cpp");
+    assert(new_dir    == cfg_root / "llama");
+    assert(!fs::exists(new_dir));
+
+    // LLAMA_HOME overrides the data directory
+    const fs::path custom_home = root / "custom-home";
+    common_set_env("LLAMA_HOME", custom_home.string());
+    assert(fs_get_data_directory() == custom_home);
+    common_set_env("LLAMA_HOME", "");
+
+    auto parse_only_config = []() {
+        common_params p;
+        std::vector<std::string> argv_s = {"binary_name", "-m", "model_file.gguf"};
+        std::vector<char *> argv;
+        for (auto & s : argv_s) {
+            argv.push_back(s.data());
+        }
+        assert(common_params_parse((int) argv.size(), argv.data(), p, LLAMA_EXAMPLE_COMMON));
+        return p;
+    };
+
+    // legacy config.ini is moved to the new directory on first parse and applied
+    fs::create_directories(legacy_dir);
+    {
+        std::ofstream f(legacy_dir / "config.ini");
+        f << "threads = 77\n";
+    }
+    assert(fs_get_config_directory() == new_dir);
+    assert(fs::exists(legacy_dir / "config.ini")); // getter alone did not move it
+    {
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 77);
+        assert(!fs::exists(legacy_dir / "config.ini"));
+        assert(fs::exists(new_dir / "config.ini"));
+    }
+
+    // when both exist, the new config.ini is kept and wins
+    {
+        std::ofstream f(legacy_dir / "config.ini");
+        f << "threads = 55\n";
+    }
+    {
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 77);
+        assert(fs::exists(legacy_dir / "config.ini"));
+    }
+
+#if !defined(_WIN32)
+    // a dangling symlink at the destination is not overwritten, and legacy is still read
+    fs::remove(new_dir / "config.ini");
+    fs::create_symlink(root / "does-not-exist.ini", new_dir / "config.ini");
+    {
+        common_params p = parse_only_config();
+        assert(p.cpuparams.n_threads == 55);
+        assert(fs::is_symlink(fs::symlink_status(new_dir / "config.ini")));
+        assert(fs::exists(legacy_dir / "config.ini"));
+    }
+#endif
+}
+
 static void test(void) {
+    test_config_and_data_dirs();
+
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
@@ -96,18 +193,28 @@ static void test(void) {
         base.n_parallel = 4;
         base.n_outputs_max_per_seq = 8;
         base.n_ubatch = 512;
+        base.moe_cache_size = 1024;
+        base.moe_cache_host_size = 2048;
 
         {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_outputs_max == 4);
             assert(draft.n_outputs_max_per_seq == 1);
             assert(draft.n_ubatch == 512); // inherits the target by default
+            assert(draft.moe_cache_size == 0);
+            assert(draft.moe_cache_host_size == 0);
         }
 
         base.speculative.draft.n_ubatch = 8;
         {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_ubatch == 8);
+        }
+
+        base.moe_cache_fit = true;
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(!draft.moe_cache_fit); // the MoE cache is only used by the target context
         }
     }
 
@@ -239,11 +346,42 @@ static void test(void) {
     argv = {"binary_name", "-lm", "hello"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
+    // --ignore-eos is not supported with a grammar
+    {
+        common_params grammar_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--grammar", "root ::= \"ok\""};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_params, LLAMA_EXAMPLE_COMMON));
+
+        common_params grammar_eos_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--grammar", "root ::= \"ok\"", "--ignore-eos"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_eos_params, LLAMA_EXAMPLE_COMMON));
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
+
+    {
+        auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
+            common_params shard_params;
+            args.insert(args.begin(), {"binary_name", "-m", "model_file.gguf"});
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), shard_params, LLAMA_EXAMPLE_COMMON));
+            auto paths = shard_params.model.get_paths();
+            assert(paths.front() == "model_file.gguf");
+            return std::vector<std::string>(paths.begin() + 1, paths.end());
+        };
+        assert(parse_shards({"--shard", "a.gguf"}) == std::vector<std::string>({"a.gguf"}));
+        const std::vector<std::string> two = {"a.gguf", "b.gguf"};
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf"}) == two);
+        assert(parse_shards({"--shard", "a.gguf,b.gguf"}) == two);
+        const std::vector<std::string> three = {"a.gguf", "b.gguf", "c.gguf"};
+        assert(parse_shards({"--shard", "a.gguf,b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--ple", "p.gguf"}) == parse_shards({"--shard", "p.gguf"}));
+        assert(parse_shards({"--shard", "model_file.gguf,a.gguf,b.gguf,a.gguf"}) == two);
+    }
 
     argv = {"binary_name", "-t", "1234"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -304,6 +442,47 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
+    {
+        common_params moe_cache_params;
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "123"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+        assert(moe_cache_params.moe_cache_host_size == 123*1024*1024);
+
+        moe_cache_params = {};
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-host-mib", "123"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-host-mib", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+#if SIZE_MAX == UINT32_MAX
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "4096"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "4096"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+#endif
+    }
+
+    // --moe-cache-fit keeps the arguments that are given
+    {
+        common_params fit_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--moe-cache-fit", "-t", "4", "-ub", "256"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), fit_params, LLAMA_EXAMPLE_COMMON));
+        assert(fit_params.moe_cache_fit);
+        assert(fit_params.moe_cache_fit_keep.threads && fit_params.moe_cache_fit_keep.n_ubatch);
+        assert(!fit_params.moe_cache_fit_keep.threads_batch && !fit_params.moe_cache_fit_keep.load_mode && !fit_params.moe_cache_fit_keep.cpu_share);
+        assert(!fit_params.moe_cache_fit_keep.n_batch);
+
+        common_params lm_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "-tb", "4", "-lm", "dio", "--moe-cache-cpu-share", "0.5", "-b", "1024"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), lm_params, LLAMA_EXAMPLE_COMMON));
+        assert(!lm_params.moe_cache_fit);
+        assert(lm_params.moe_cache_fit_keep.threads_batch && lm_params.moe_cache_fit_keep.load_mode && lm_params.moe_cache_fit_keep.cpu_share);
+        assert(lm_params.moe_cache_fit_keep.n_batch);
+        assert(!lm_params.moe_cache_fit_keep.threads && !lm_params.moe_cache_fit_keep.n_ubatch);
+    }
+
     // multi-value args (CSV)
     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -312,6 +491,33 @@ static void test(void) {
     assert(params.lora_adapters[1].path == "file2,2.gguf");
     assert(params.lora_adapters[2].path == "file3\"3\".gguf");
     assert(params.lora_adapters[3].path == "file4\".gguf");
+
+    {
+        std::string ts_exact;
+        for (size_t i = 0; i < llama_max_devices(); ++i) {
+            ts_exact += (i > 0 ? "," : "") + std::to_string(i + 1);
+        }
+        common_params p_ts;
+        argv = {"binary_name", "-m", "model.gguf", "-ts", ts_exact};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_ts, LLAMA_EXAMPLE_COMMON));
+        for (size_t i = 0; i < llama_max_devices(); ++i) {
+            assert(p_ts.tensor_split[i] == static_cast<float>(i + 1));
+        }
+
+        common_params p_fitt;
+        argv = {"binary_name", "-m", "model.gguf", "-fitt", ts_exact};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
+        for (size_t i = 0; i < llama_max_devices(); ++i) {
+            assert(p_fitt.fit_params_target[i] == static_cast<size_t>(i + 1) * 1024 * 1024);
+        }
+
+        std::string ts_too_many = ts_exact + ",99";
+        argv = {"binary_name", "-m", "model.gguf", "-ts", ts_too_many};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_ts, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "-fitt", ts_too_many};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
+    }
 
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
