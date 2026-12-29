@@ -242,10 +242,11 @@ static __device__ __forceinline__ void hc_store(T * p, const float (&v)[hc_vec<T
 }
 
 // grid.x = token, grid.y = chunk of n_embd/V
-template <bool gated, typename T>
+template <bool gated, bool affine, typename T>
 static __global__ void dsv4_hc_pre_vec(
         const T * x, const T * weights, T * dst,
-        int n_embd, int hc, int64_t sx1, int64_t sx2, int64_t sw0, int64_t sw1, int64_t sw2, int64_t sd1, float scale) {
+        int n_embd, int hc, int64_t sx1, int64_t sx2, int64_t sw0, int64_t sw1, int64_t sw2, int64_t sd1, float scale,
+        const float * w_scale_in, const float * w_base, float w_scale_out, float w_bias_out) {
     constexpr int V = hc_vec<T>::n;
     ggml_cuda_pdl_lc();
     const int     i0 = (blockIdx.y * blockDim.x + threadIdx.x) * V;
@@ -270,6 +271,13 @@ static __global__ void dsv4_hc_pre_vec(
             for (int j = 0; j < V; ++j) {
                 sum[j] += xv[j] * (1.0f / (1.0f + expf(-wv[j])));
             }
+        } else if constexpr (affine) {
+            const float v  = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]) * w_scale_in[0] + w_base[ih];
+            const float wv = w_scale_out / (1.0f + expf(-v)) + w_bias_out;
+#pragma unroll
+            for (int j = 0; j < V; ++j) {
+                sum[j] += xv[j] * wv;
+            }
         } else {
             const float wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
 #pragma unroll
@@ -285,11 +293,12 @@ static __global__ void dsv4_hc_pre_vec(
     hc_store(dst + i0 + it*sd1, sum);
 }
 
-// grid.x = token*hc + stream, grid.y = chunk of n_embd/V; the identity comb only
-template <bool gated, typename T>
+// grid.x = token*hc + stream, grid.y = chunk of n_embd/V
+template <bool has_comb, bool gated, typename T>
 static __global__ void dsv4_hc_post_vec(
-        const T * x, const T * residual, const T * post, T * dst,
-        int n_embd, int hc, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1, int64_t sd1, int64_t sd2,
+        const T * x, const T * residual, const T * post, const T * comb, T * dst,
+        int n_embd, int hc, int64_t sx1, int64_t sr1, int64_t sr2, int64_t sp0, int64_t sp1,
+        int64_t sc0, int64_t sc1, int64_t sc2, int64_t sd1, int64_t sd2,
         float gate_scale_in, float gate_scale_out) {
     constexpr int V = hc_vec<T>::n;
     ggml_cuda_pdl_lc();
@@ -306,16 +315,31 @@ static __global__ void dsv4_hc_post_vec(
         p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
     }
 
-    float xv[V], rv[V], out[V];
+    float xv[V], sum[V];
     hc_load(x + i0 + it*sx1, xv);
-    hc_load(residual + i0 + idst*sr1 + it*sr2, rv);
 #pragma unroll
     for (int j = 0; j < V; ++j) {
-        float sum = xv[j] * p;
-        sum += rv[j];
-        out[j] = sum;
+        sum[j] = xv[j] * p;
     }
-    hc_store(dst + i0 + idst*sd1 + it*sd2, out);
+    if constexpr (has_comb) {
+        for (int isrc = 0; isrc < hc; ++isrc) {
+            const float c = ggml_cuda_cast<float>(comb[idst*sc0 + isrc*sc1 + it*sc2]);
+            float rv[V];
+            hc_load(residual + i0 + isrc*sr1 + it*sr2, rv);
+#pragma unroll
+            for (int j = 0; j < V; ++j) {
+                sum[j] += rv[j] * c;
+            }
+        }
+    } else {
+        float rv[V];
+        hc_load(residual + i0 + idst*sr1 + it*sr2, rv);
+#pragma unroll
+        for (int j = 0; j < V; ++j) {
+            sum[j] += rv[j];
+        }
+    }
+    hc_store(dst + i0 + idst*sd1 + it*sd2, sum);
 }
 
 static bool hc_vec_ok(int64_t n_embd, std::initializer_list<const void *> ptrs, std::initializer_list<int64_t> strides, int V) {
@@ -463,15 +487,17 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const int64_t sd0 = nbd0 / sizeof(T), sd1 = nbd1 / sizeof(T);
         const bool w_ok = gated ? (sw0 == 1 && sw1 % V == 0 && sw2 % V == 0 && (uintptr_t) weights->data % 16 == 0) : true;
         // small token counts are latency bound: the scalar kernel spreads them over more blocks
-        if (n_tokens >= 32 && !affine && sx0 == 1 && sd0 == 1 && w_ok && n_embd <= INT_MAX && hc <= INT_MAX && n_tokens <= INT_MAX &&
+        if (n_tokens >= 32 && sx0 == 1 && sd0 == 1 && w_ok && n_embd <= INT_MAX && hc <= INT_MAX && n_tokens <= INT_MAX &&
                 hc_vec_ok(n_embd, { x->data, dst->data }, { sx1, sx2, sd1 }, V)) {
             const int nv = (int) (n_embd / V);
             const int bs = std::min(nv, 256);
             const dim3 grid_v((unsigned) n_tokens, (nv + bs - 1) / bs, 1);
             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_v, dim3(bs, 1, 1), 0, ctx.stream());
-            auto kv = gated ? dsv4_hc_pre_vec<true, T> : dsv4_hc_pre_vec<false, T>;
+            auto kv = gated ? dsv4_hc_pre_vec<true, false, T> : (affine ? dsv4_hc_pre_vec<false, true, T> : dsv4_hc_pre_vec<false, false, T>);
             ggml_cuda_kernel_launch(kv, lp, (const T *) x->data, (const T *) weights->data, (T *) dst->data,
-                    (int) n_embd, (int) hc, sx1, sx2, sw0, sw1, sw2, sd1, scale);
+                    (int) n_embd, (int) hc, sx1, sx2, sw0, sw1, sw2, sd1, scale,
+                    affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
+                    affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
             return;
         }
     }
@@ -548,15 +574,18 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         const int64_t sx0 = nbx0 / sizeof(T), sx1 = nbx1 / sizeof(T);
         const int64_t sr0 = nbr0 / sizeof(T), sr1 = nbr1 / sizeof(T), sr2 = nbr2 / sizeof(T);
         const int64_t sd0 = nbd0 / sizeof(T), sd1 = nbd1 / sizeof(T), sd2 = nbd2 / sizeof(T);
-        if (n_tokens >= 32 && !comb && sx0 == 1 && sr0 == 1 && sd0 == 1 && n_embd <= INT_MAX && hc <= INT_MAX && hc * n_tokens <= INT_MAX &&
+        if (n_tokens >= 32 && sx0 == 1 && sr0 == 1 && sd0 == 1 && n_embd <= INT_MAX && hc <= INT_MAX && hc * n_tokens <= INT_MAX &&
                 hc_vec_ok(n_embd, { x->data, residual->data, dst->data }, { sx1, sr1, sr2, sd1, sd2 }, V)) {
             const int nv = (int) (n_embd / V);
             const int bs = std::min(nv, 256);
             const dim3 grid_v((unsigned) (hc * n_tokens), (nv + bs - 1) / bs, 1);
             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_v, dim3(bs, 1, 1), 0, ctx.stream());
-            auto kv = gated ? dsv4_hc_post_vec<true, T> : dsv4_hc_post_vec<false, T>;
-            ggml_cuda_kernel_launch(kv, lp, (const T *) x->data, (const T *) residual->data, (const T *) post->data, (T *) dst->data,
-                    (int) n_embd, (int) hc, sx1, sr1, sr2, nbp0 / sizeof(T), nbp1 / sizeof(T), sd1, sd2, gate_in, gate_out);
+            auto kv = comb ? (gated ? dsv4_hc_post_vec<true,  true, T> : dsv4_hc_post_vec<true,  false, T>)
+                           : (gated ? dsv4_hc_post_vec<false, true, T> : dsv4_hc_post_vec<false, false, T>);
+            ggml_cuda_kernel_launch(kv, lp, (const T *) x->data, (const T *) residual->data,
+                    (const T *) post->data, comb ? (const T *) comb->data : nullptr, (T *) dst->data,
+                    (int) n_embd, (int) hc, sx1, sr1, sr2, nbp0 / sizeof(T), nbp1 / sizeof(T),
+                    nbc0 / sizeof(T), nbc1 / sizeof(T), nbc2 / sizeof(T), sd1, sd2, gate_in, gate_out);
             return;
         }
     }
