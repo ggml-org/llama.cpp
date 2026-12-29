@@ -341,7 +341,7 @@ static value tojson(const func_args & args) {
     return res;
 }
 
-static value & get_attribute(const value & val, const value & attr, value & default_val) {
+static value & get_attribute_part(const value & val, const value & attr, value & default_val) {
     if (!attr->is_undefined()) {
         if (is_val<value_array>(val)) {
             value idx = attr;
@@ -363,6 +363,23 @@ static value & get_attribute(const value & val, const value & attr, value & defa
         }
     }
     return default_val;
+}
+
+// like in jinja2, a string attribute can be a dotted path
+// example: tools | map(attribute="function.name")
+static value get_attribute(value val, const value & attr, value & default_val) {
+    if (!is_val<value_string>(attr)) {
+        return get_attribute_part(val, attr, default_val);
+    }
+    const std::string path = attr->as_string().str();
+    size_t start = 0;
+    size_t end;
+    do {
+        end = path.find('.', start);
+        val = get_attribute_part(val, mk_val<value_string>(path.substr(start, end - start)), default_val);
+        start = end + 1;
+    } while (end != std::string::npos);
+    return val;
 }
 
 template<bool is_reject, bool lookup_attr>
@@ -1072,12 +1089,22 @@ const func_builtins & value_string_t::get_builtins() const {
         {"float", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             value val_default = args.get_kwarg_or_pos("default", 1);
-            std::string str = args.get_pos(0)->as_string().str();
-            try {
-                return mk_val<value_float>(std::stod(str));
-            } catch (...) {
-                return mk_val<value_float>(val_default->is_undefined() ? 0.0 : val_default->as_float());
+            // remove leading and trailing whitespace so the parser must use the whole string
+            const std::string str = args.get_pos(0)->as_string().strip(true, true).str();
+            // std::strtod accepts hex floats like "0x10", but python does not
+            if (str.find_first_of("xX") == std::string::npos) {
+                // strtod is used instead of stod, because stod throws on overflow and underflow
+                char * end = nullptr;
+                const double res = std::strtod(str.c_str(), &end);
+                // python rejects nan payloads like "nan(1)", strtod accepts them
+                const bool nan_payload = std::isnan(res) && str.find('(') != std::string::npos;
+                // end stays at the start when there is no number, for example an empty string
+                if (end != str.c_str() && end == str.c_str() + str.size() && !nan_payload) {
+                    return mk_val<value_float>(res);
+                }
             }
+            // jinja2 returns the default unchanged, whatever its type
+            return val_default->is_undefined() ? value(mk_val<value_float>(0.0)) : val_default;
         }},
         {"string", [](const func_args & args) -> value {
             // no-op

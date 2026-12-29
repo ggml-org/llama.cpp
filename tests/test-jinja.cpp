@@ -48,6 +48,7 @@ static void test_tts_norm_patterns(testing & t);
 static void test_tts_dict(testing & t);
 static void test_tts_template_zonos3(testing & t);
 static void test_tts_template_music3(testing & t);
+static void test_tts_template_phonon(testing & t);
 
 static void test_shared_render(testing & t);
 
@@ -106,6 +107,7 @@ int main(int argc, char *argv[]) {
     t.test("tts dict", test_tts_dict);
     t.test("tts template zonos3", test_tts_template_zonos3);
     t.test("tts template music3", test_tts_template_music3);
+    t.test("tts template phonon", test_tts_template_phonon);
     if (!g_python_mode) {
         t.test("shared render", test_shared_render);
         t.test("hasher", test_hasher);
@@ -998,10 +1000,22 @@ static void test_filters(testing & t) {
         "Hello world"
     );
 
+    test_template(t, "capitalize across concatenated string parts",
+        "{{ ('heL' ~ 'lo Wo' ~ 'rld')|capitalize }}|{{ ('' ~ 'hELLO')|capitalize }}|{{ ('a' ~ 'b' ~ 'c').capitalize() }}",
+        json::object(),
+        "Hello world|Hello|Abc"
+    );
+
     test_template(t, "title",
         "{{ 'hello world'|title }}",
         json::object(),
         "Hello World"
+    );
+
+    test_template(t, "title across concatenated string parts",
+        "{{ ('hel' ~ 'lo wo' ~ 'rld')|title }}|{{ ('hello ' ~ 'world')|title }}|{{ ('a' ~ 'b' ~ 'c').title() }}",
+        json::object(),
+        "Hello World|Hello World|Abc"
     );
 
     test_template(t, "trim",
@@ -1392,6 +1406,43 @@ static void test_filters(testing & t) {
         "{{ '3.14'|float }}",
         json::object(),
         "3.14"
+    );
+
+    test_template(t, "float from string with trailing garbage",
+        "{{ '1.5abc'|float }} {{ '12abc'|float(9.5) }} {{ '1 2'|float(9.5) }} {{ '1.5e'|float(9.5) }}",
+        json::object(),
+        "0.0 9.5 9.5 9.5"
+    );
+
+    test_template(t, "float from string with surrounding whitespace",
+        "{{ ' 1.5 '|float }} {{ '\t1.5\n'|float }} {{ '\u00A01.5'|float }} {{ '1.5\u00A0'|float }}",
+        json::object(),
+        "1.5 1.5 1.5 1.5"
+    );
+
+    test_template(t, "float from hex float string",
+        "{{ '0x1p3'|float(9.5) }} {{ '0x10'|float(9.5) }} {{ '0x1.8p3'|float(9.5) }}",
+        json::object(),
+        "9.5 9.5 9.5"
+    );
+
+    test_template(t, "float from string out of range",
+        "{{ '1e400'|float }} {{ '-1e400'|float }} {{ '1e-400'|float(9.5) }} {{ '-1e-400'|float(9.5) }}",
+        json::object(),
+        "inf -inf 0.0 -0.0"
+    );
+
+    test_template(t, "float from inf and nan string",
+        "{{ 'inf'|float }} {{ '-Infinity'|float }} {{ 'nan'|float }} "
+        "{{ 'nan(1)'|float(9.5) }} {{ 'infinityx'|float(9.5) }}",
+        json::object(),
+        "inf -inf nan 9.5 9.5"
+    );
+
+    test_template(t, "float from invalid string with non-float default",
+        "{{ 'abc'|float('x') }} {{ 'abc'|float(default='y') }} {{ 'abc'|float(9) }}",
+        json::object(),
+        "x y 9"
     );
 
     test_template(t, "default with value",
@@ -2501,6 +2552,15 @@ static void test_array_methods(testing & t) {
         "b c "
     );
 
+    test_template(t, "array|selectattr with dotted attribute",
+        "{% for tool in tools|selectattr('function.name', 'equalto', 'b') %}{{ tool.id }} {% endfor %}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "a"}}}}),
+            json({{"id", 2}, {"function", {{"name", "b"}}}}),
+        })}},
+        "2 "
+    );
+
     test_template(t, "array|selectattr numeric-like with operator",
         "{% for item in items|selectattr('0', 'gt', 1) %}{{ item.1 }} {% endfor %}",
         {{"items", json::array({
@@ -2675,6 +2735,62 @@ static void test_array_methods(testing & t) {
             json({{"name", "c"}, {"age", 3}}),
         })}},
         "1 2 3 "
+    );
+
+    test_template(t, "array|map with dotted attribute",
+        "{{ tools|map(attribute='function.name')|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"function", {{"name", "b"}}}}),
+        })}},
+        "a,b"
+    );
+
+    test_template(t, "array|map with dotted attribute default",
+        "{{ tools|map(attribute='function.name', default='x')|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"function", {{"id", 1}}}}),
+            json({{"id", 1}}),
+        })}},
+        "a,x,x"
+    );
+
+    test_template(t, "array|map with dotted attribute, path continues in the default",
+        "{{ tools|map(attribute='function.name', default={'name': 'x'})|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"id", 1}}),
+        })}},
+        "a,x"
+    );
+
+    test_template(t, "array|map with dotted attribute and index",
+        "{{ arr|map(attribute='1.name')|join(',') }}",
+        {{"arr", json::array({
+            json::array({1, {{"name", "a"}}}),
+            json::array({2, {{"name", "b"}}}),
+        })}},
+        "a,b"
+    );
+
+    test_template(t, "array|sort with dotted attribute",
+        "{{ tools|sort(attribute='function.name')|map(attribute='id')|join(',') }}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "b"}}}}),
+            json({{"id", 2}, {"function", {{"name", "a"}}}}),
+        })}},
+        "2,1"
+    );
+
+    test_template(t, "array|unique with dotted attribute",
+        "{{ tools|unique(attribute='function.name')|map(attribute='id')|join(',') }}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "a"}}}}),
+            json({{"id", 2}, {"function", {{"name", "b"}}}}),
+            json({{"id", 3}, {"function", {{"name", "a"}}}}),
+        })}},
+        "1,2"
     );
 
     test_template(t, "array|map with attribute default",
@@ -3994,6 +4110,44 @@ static void test_tts_template_music3(testing & t) {
             {"voice",    ""},
         };
         test_template(t, c[0], tmpl, vars, c[1], true);
+    }
+}
+
+static void test_tts_template_phonon(testing & t) {
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../models/templates/gradium-Phonon-tts.jinja";
+    std::ifstream fs(path, std::ios_base::binary);
+    if (!t.assert_true("template file is readable: " + path, fs.is_open())) {
+        return;
+    }
+    const std::string tmpl((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+
+    // language, text, expected prompt
+    const std::vector<std::array<std::string, 3>> cases = {
+        // sentence
+        { "ja", "\xe5\xa4\xa9\xe6\xb0\x97\xe3\x81\x8c\xe7\xa9\x8f\xe3\x82\x84\xe3\x81\x8b\xe3\x81\xa0\xe3\x81\xa3\xe3\x81\x9f\xe3\x81\xae\xe3\x81\xa7\xe3\x80\x81\xe5\xb0\x8f\xe3\x81\x95\xe3\x81\xaa\xe8\x88\xb9\xe3\x81\xa7\xe5\xb3\xb6\xe3\x81\xb8\xe8\xa1\x8c\xe3\x81\x8d\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f\xe3\x80\x82", "\xe5\xa4\xa9 \xe6\xb0\x97 \xe3\x81\x8c \xe7\xa9\x8f \xe3\x82\x84 \xe3\x81\x8b \xe3\x81\xa0 \xe3\x81\xa3 \xe3\x81\x9f \xe3\x81\xae \xe3\x81\xa7 \xe3\x80\x81 \xe5\xb0\x8f \xe3\x81\x95 \xe3\x81\xaa \xe8\x88\xb9 \xe3\x81\xa7 \xe5\xb3\xb6 \xe3\x81\xb8 \xe8\xa1\x8c \xe3\x81\x8d \xe3\x81\xbe \xe3\x81\x97 \xe3\x81\x9f \xe3\x80\x82" },
+        // a text ending on a character gets a full stop
+        { "ja", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf\xe3\x81\xa8\xe3\x81\xa6\xe3\x82\x82\xe8\x89\xaf\xe3\x81\x84\xe5\xa4\xa9\xe6\xb0\x97\xe3\x81\xa7\xe3\x81\x99\xe3\x81\xad", "\xe4\xbb\x8a \xe6\x97\xa5 \xe3\x81\xaf \xe3\x81\xa8 \xe3\x81\xa6 \xe3\x82\x82 \xe8\x89\xaf \xe3\x81\x84 \xe5\xa4\xa9 \xe6\xb0\x97 \xe3\x81\xa7 \xe3\x81\x99 \xe3\x81\xad \xe3\x80\x82" },
+        // spaces are dropped
+        { "ja", "\xe6\x9d\xb1\xe4\xba\xac \xe3\x82\xbf\xe3\x83\xaf\xe3\x83\xbc\xe3\x81\xb8\xe8\xa1\x8c\xe3\x81\x93\xe3\x81\x86\xef\xbc\x81", "\xe6\x9d\xb1 \xe4\xba\xac \xe3\x82\xbf \xe3\x83\xaf \xe3\x83\xbc \xe3\x81\xb8 \xe8\xa1\x8c \xe3\x81\x93 \xe3\x81\x86 \xef\xbc\x81" },
+        // runs of ASCII letters stay whole
+        { "ja", "\xe3\x83\xa1\xe3\x83\xbc\xe3\x83\xab\xe3\x81\xaf" "ABC\xe3\x81\xab\xe9\x80\x81\xe3\x81\xa3\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84", "\xe3\x83\xa1 \xe3\x83\xbc \xe3\x83\xab \xe3\x81\xaf ABC \xe3\x81\xab \xe9\x80\x81 \xe3\x81\xa3 \xe3\x81\xa6 \xe3\x81\x8f \xe3\x81\xa0 \xe3\x81\x95 \xe3\x81\x84 \xe3\x80\x82" },
+        // a point or comma between digits stays in the run
+        { "JA", "\xe4\xbe\xa1\xe6\xa0\xbc\xe3\x81\xaf" "2.5\xe3\x83\x89\xe3\x83\xab\xe3\x81\xa8v1,500\xe3\x81\xa7\xe3\x81\x99", "\xe4\xbe\xa1 \xe6\xa0\xbc \xe3\x81\xaf 2.5 \xe3\x83\x89 \xe3\x83\xab \xe3\x81\xa8 v1,500 \xe3\x81\xa7 \xe3\x81\x99 \xe3\x80\x82" },
+        // other languages pass through
+        { "", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf" },
+        // other languages pass through
+        { "en", "Hello there, 2.5 cats.", "Hello there, 2.5 cats." },
+    };
+    for (const auto & c : cases) {
+        // same variables as common_chat_get_tts_prompt()
+        const json vars = {
+            {"messages", json::array({{{"role", "user"}, {"content", c[1]}}})},
+            {"language", c[0]},
+            {"voice",    ""},
+        };
+        test_template(t, c[0] + ": " + c[1], tmpl, vars, c[2], true);
     }
 }
 

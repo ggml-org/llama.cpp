@@ -45,7 +45,7 @@ export { conversationsStore } from './conversations/index.svelte';
 export { groupsStore } from './groups.svelte';
 
 // HUGGING FACE ACCOUNT (sharing conversations as traces)
-export { huggingFace } from './huggingface.svelte';
+export { huggingFace, onHuggingFaceSignOut, signOutOfHuggingFace } from './huggingface.svelte';
 
 // MODELS
 export { modelsStore } from './models/index.svelte';
