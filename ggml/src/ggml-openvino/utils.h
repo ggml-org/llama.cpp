@@ -274,16 +274,18 @@ struct graph_key_hash {
     }
 };
 
-// One compiled model of a static graph: its phase, KV window, SWA window and output count.
+// One compiled model of a static graph: its phase, prefill chunk, KV window, SWA window and output count.
 struct ov_static_variant_key {
     bool prefill = false;
+    int prefill_chunk = 0;
     int attention_size = -1;
     int attention_size_swa = -1;
     int output_len = 1;
 
     bool operator<(const ov_static_variant_key & other) const {
-        return std::tie(prefill, output_len, attention_size_swa, attention_size) <
-               std::tie(other.prefill, other.output_len, other.attention_size_swa, other.attention_size);
+        return std::tie(prefill, prefill_chunk, output_len, attention_size_swa, attention_size) <
+               std::tie(other.prefill, other.prefill_chunk, other.output_len, other.attention_size_swa,
+                        other.attention_size);
     }
 
     bool operator==(const ov_static_variant_key & other) const { return !(*this < other) && !(other < *this); }

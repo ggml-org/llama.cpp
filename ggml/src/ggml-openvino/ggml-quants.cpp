@@ -1317,19 +1317,17 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
                     " does not divide the row size ", ne0, " of ", tensor->name);
 
     // Dequantize chunks of whole rows into a small scratch and quantize them straight into the output buffers, so the
-    // tensor is never held in f32 as a whole. Serial on purpose: running this loop on the thread pool slowed down later
-    // inference on CPU and GPU.
-    const int64_t chunk_rows = std::min<int64_t>(n_rows, 256);
-    std::vector<float> scratch(chunk_rows * ne0);
-    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
-        const int64_t elems = std::min(chunk_rows, n_rows - r0) * ne0;
+    // tensor is never held in f32 as a whole. Serial on CPU/GPU because using the thread pool slowed down later
+    // inference there; parallel on NPU where inference runs on dedicated hardware.
+    auto process_chunk = [&](int64_t r0, int64_t rows, std::vector<float> & scratch) {
+        const int64_t elems = rows * ne0;
         type_traits->to_float(static_cast<const uint8_t *>(data) + r0 * src_row_bytes, scratch.data(), elems);
 
         if (requant_type == ExtraQuantType::F16) {
             // 2 bytes per element
             auto * dst = static_cast<uint8_t *>(weights.data()) + (r0 * ne0) * sizeof(uint16_t);
             ggml_get_type_traits(GGML_TYPE_F16)->from_float_ref(scratch.data(), dst, elems);
-            continue;
+            return;
         }
         const int64_t block_offset = (r0 * ne0) / block_size;
         if (requant_type == ExtraQuantType::Q4_1_64) {
@@ -1338,6 +1336,36 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
             quantize_q8_0(scratch.data(), weights, scales, elems, block_size, block_offset);
         } else {
             quantize_q4_0(scratch.data(), weights, scales, elems, block_size, block_offset);
+        }
+    };
+
+    if (ggml_openvino_is_npu()) {
+        const int64_t chunk_rows = 64;
+        const size_t n_chunks = static_cast<size_t>((n_rows + chunk_rows - 1) / chunk_rows);
+        if (n_chunks > 1) {
+            ov::parallel_nt(0, [&](const size_t ithr, const size_t nthr) {
+                const size_t begin = (n_chunks * ithr) / nthr;
+                const size_t end = (n_chunks * (ithr + 1)) / nthr;
+                if (begin >= end) {
+                    return;
+                }
+                std::vector<float> scratch(static_cast<size_t>(chunk_rows * ne0));
+                for (size_t ci = begin; ci < end; ++ci) {
+                    const int64_t r0 = static_cast<int64_t>(ci) * chunk_rows;
+                    const int64_t rows = std::min(chunk_rows, n_rows - r0);
+                    process_chunk(r0, rows, scratch);
+                }
+            });
+        } else {
+            std::vector<float> scratch(static_cast<size_t>(n_rows * ne0));
+            process_chunk(0, n_rows, scratch);
+        }
+    } else {
+        const int64_t chunk_rows = std::min<int64_t>(n_rows, 256);
+        std::vector<float> scratch(chunk_rows * ne0);
+        for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+            const int64_t rows = std::min(chunk_rows, n_rows - r0);
+            process_chunk(r0, rows, scratch);
         }
     }
 
