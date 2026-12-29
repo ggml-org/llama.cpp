@@ -451,7 +451,7 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
 // share_q: if not 0, the assign leaves this share of the misses to the host, in 1/65536, with n_zero slots for them after the cached ones
 static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches,
-        uint32_t share_q, int n_zero, bool fused_book = false) {
+        uint32_t share_q, int n_zero, bool fused_book = false, bool allow_dup = false) {
     const bool share    = share_q > 0;
     const int n_planes  = share ? 5 : 4;
     const int n_class   = 8;
@@ -641,7 +641,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
                 std::vector<int32_t> token;
                 while ((int) token.size() < n_used) {
                     const int32_t e = std::min(rng() % n_expert, rng() % n_expert);
-                    if (std::find(token.begin(), token.end(), e) == token.end()) {
+                    if (allow_dup || std::find(token.begin(), token.end(), e) == token.end()) {
                         token.push_back(e);
                     }
                 }
@@ -1249,10 +1249,6 @@ static test_result test_fill_asymmetric(ggml_backend_t backend, ggml_backend_dev
         }
     }
 
-    if (!supported(backend, gf)) {
-        return TEST_NOT_SUPPORTED;
-    }
-
     std::vector<float *> hosts(3, nullptr);
     host_memory hm[3];
     for (int b = 0; b < 3; b++) {
@@ -1322,14 +1318,15 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
-static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0, bool fused_book = false) {
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0, bool fused_book = false, bool allow_dup = false) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = std::string(fused_book ? "cache_fused: " : "cache: ") + "n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
         ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches) +
-        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "");
+        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "") +
+        (allow_dup ? ", dup=1" : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, fused_book);
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, fused_book, allow_dup);
     } };
 }
 
@@ -1406,6 +1403,10 @@ int main(void) {
         cache_case(16,  2, 12, 4, 1, 1, 1, 0.5f,  4, true),
         cache_case(64,  3, 24, 8, 1, 3, 1, 0.25f, 8, true),
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8, true),
+
+        // duplicate expert IDs within a token (guards s_slot[e] = map[e] race)
+        cache_case(8,   2, 8,  4, 4, 1, 1, 0.0f,  0, false, true),
+        cache_case(8,   2, 8,  4, 4, 1, 1, 0.0f,  0, true,  true),
 
         host_case(64,   8,  true),
         host_case(301,  5,  true),

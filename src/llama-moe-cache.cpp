@@ -3503,6 +3503,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens));
         }
 
+        // LLAMA_MOE_CACHE_FUSE_BOOK=1 fuses LRU bookkeeping into cache_assign (see docs/moe-cache.md)
         static const bool env_fuse_book = []() {
             const char * s = getenv("LLAMA_MOE_CACHE_FUSE_BOOK");
             return s != nullptr && atoi(s) != 0;
@@ -3545,6 +3546,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             return ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), k*lookup->nb[1]);
         };
 
+        // LLAMA_MOE_CACHE_EARLY_SINGLE_PASS=1 skips the two-pass split on early-routed layers (see docs/moe-cache.md)
         static const bool env_early_single_pass = []() {
             const char * s = getenv("LLAMA_MOE_CACHE_EARLY_SINGLE_PASS");
             return s != nullptr && atoi(s) != 0;

@@ -966,15 +966,11 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     CUDA_CHECK(cudaGetLastError());
 
     // a node that writes to the arguments waits for the copy, not for the function
-#if defined(GGML_USE_HIP)
-    as.event_call = cache_hip_acquire_event(as, side);
-    CUDA_CHECK(cudaEventRecord(as.event_call, side));
-#else
+    // keep a dedicated event on HIP as well so later pool acquisitions cannot clobber it
     if (as.event_call == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&as.event_call, cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventRecord(as.event_call, side));
-#endif
 
 #if CUDART_VERSION >= 13040
     // cudaLaunchHostFunc_v2 needs a CUDA 13.1 driver (cuLaunchHostFunc_v13010), and the driver can be older than the toolkit
@@ -1071,6 +1067,9 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 #endif // GGML_CUDA_INTERNAL_CACHE_OPS
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+    if (event_call != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(event_call));
+    }
 #if defined(GGML_USE_HIP)
     for (cudaEvent_t ev : hip_events) {
         CUDA_CHECK(cudaEventDestroy(ev));
@@ -1081,9 +1080,6 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
 #else
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
-    }
-    if (event_call != nullptr) {
-        CUDA_CHECK(cudaEventDestroy(event_call));
     }
 #endif
     for (cudaStream_t stream : streams) {

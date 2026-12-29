@@ -1631,35 +1631,35 @@ void common_moe_cache_fit(common_params & params) {
     }
 
     // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA/ROCm)
-    bool cuda      = true;
-    bool igpu      = false;
-    bool ram_dev   = false; // a device cache is in the RAM
-    bool mmap_auto = true;
+    bool pinned_backend = true;
+    bool igpu           = false;
+    bool ram_dev        = false; // a device cache is in the RAM
+    bool mmap_auto      = true;
     for (ggml_backend_dev_t dev : m.devs) {
         ggml_backend_dev_props props;
         ggml_backend_dev_get_props(dev, &props);
-        mmap_auto = mmap_auto && props.caps.mmap_support;
+        mmap_auto      = mmap_auto && props.caps.mmap_support;
         const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
-        cuda      = cuda && (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0);
-        igpu      = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
-        ram_dev   = ram_dev || shares_ram(dev);
+        pinned_backend = pinned_backend && (strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0);
+        igpu           = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        ram_dev        = ram_dev || shares_ram(dev);
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute) + m.dft_host;
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
     if (!keep.load_mode) {
-        if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
+        if (pinned_backend && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
             // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
             params.load_mode = 2*ram_need + 4096*MiB <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
             line_load = string_format("%s (%" PRId64 " MiB of host weights in pinned memory, %" PRId64 " MiB of RAM available)",
                 llama_load_mode_name(params.load_mode), host_model/MiB, ram_avail/MiB);
         } else {
             line_load = string_format("%s (%s)", llama_load_mode_name(params.load_mode),
-                !cuda ? "pinned host experts only help the CUDA/ROCm backend" :
+                !pinned_backend ? "pinned host experts only help the CUDA/ROCm backend" :
                 params.no_host ? "--no-host" : "the host weights + 4096 MiB do not fit in the available RAM");
         }
     }
-    const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
+    const bool pinned = pinned_backend && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
         params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
     // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the

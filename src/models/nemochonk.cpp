@@ -250,6 +250,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    // LLAMA_MOE_CACHE_EARLY_ROUTE=1 routes and starts cache_fill before attention/recurrence (see docs/moe-cache.md)
     static const bool early_route = []() {
         const char * s = getenv("LLAMA_MOE_CACHE_EARLY_ROUTE");
         return s != nullptr && atoi(s) != 0;
@@ -261,7 +262,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
 
-        // NemoChonk computes the exact router input (shortcut) before attention/recurrence. When in-graph MoE cache lookup is active, build the full fused router subgraph and start cache_fill ahead of build_gdp/build_mqa so missed-expert reads overlap with attention/recurrence and the shared expert FFN.
+        // NemoChonk computes the router input (shortcut) before attention/recurrence.
+        // Route and start cache_fill ahead of build_gdp/build_mqa so missed-expert reads overlap.
         llm_moe_router_result early_router;
         llama_moe_cache_lookup early_cache;
         bool has_early_cache = false;
