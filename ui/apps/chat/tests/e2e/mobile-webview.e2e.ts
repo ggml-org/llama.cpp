@@ -8,9 +8,11 @@ test('a mobile WebView opts into edge-to-edge controls', async ({ page }) => {
 	await mockLlamaServer(page);
 	await page.goto('/');
 
+	const greeting = page.getByRole('heading', { name: 'Hello there' });
 	const menu = page.getByRole('button', { name: 'Expand navigation' }).last();
 	const form = page.locator('.chat-screen > .sidebar-reveal-pin-bottom');
 
+	await expect(greeting).toBeVisible();
 	await expect(menu).toHaveCSS('width', '40px');
 	await expect(form).toHaveCSS('left', '8px');
 
@@ -21,6 +23,8 @@ test('a mobile WebView opts into edge-to-edge controls', async ({ page }) => {
 		root.setAttribute('data-mobile-webview', '');
 	});
 
+	await expect(greeting).toHaveCount(0);
+	await expect(form).toHaveAttribute('data-chat-form-lifted');
 	await expect(menu).toHaveCSS('top', '48px');
 	await expect(menu).toHaveCSS('width', '44px');
 	await expect(form).toHaveCSS('left', '16px');
@@ -44,11 +48,34 @@ test('a mobile WebView opts into edge-to-edge controls', async ({ page }) => {
 	await expect(form).toHaveCSS('bottom', '24px');
 
 	await page.evaluate(() => document.documentElement.removeAttribute('data-mobile-webview'));
+	await expect(greeting).toBeVisible();
 	await expect(menu).toHaveCSS('width', '40px');
 	await expect(form).toHaveCSS('left', '8px');
 });
 
-test('the WebView composer combines model, effort and context only on mobile', async ({ page }) => {
+test('phone layouts disable default tooltips and keep the attachment action available', async ({
+	page
+}) => {
+	await mockLlamaServer(page);
+	await page.goto('/');
+
+	const add = page.locator('.file-upload-button');
+	const trigger = page.locator('[data-tooltip-trigger]:has(.file-upload-button)');
+
+	await expect(trigger).toHaveAttribute('data-disabled');
+	await trigger.focus();
+	await expect(page.locator('[data-slot="tooltip-content"]')).toHaveCount(0);
+	await page.evaluate(() => document.documentElement.setAttribute('data-mobile-webview', ''));
+	await expect(trigger).toHaveAttribute('data-disabled');
+	await add.tap();
+	await expect(page.getByRole('dialog')).toBeVisible();
+	await page.keyboard.press('Escape');
+	await page.setViewportSize({ height: 768, width: 1024 });
+	await add.hover();
+	await expect(page.locator('[data-slot="tooltip-content"]')).toBeVisible();
+});
+
+test('the mobile WebView keeps effort and context inside the model sheet', async ({ page }) => {
 	await mockLlamaServer(page, {
 		modelProps: {
 			default_generation_settings: { n_ctx: 32768 },
@@ -67,7 +94,9 @@ test('the WebView composer combines model, effort and context only on mobile', a
 	await page.evaluate(() => document.documentElement.setAttribute('data-mobile-webview', ''));
 	await expect(effort).toHaveCount(0);
 	await expect(send).toHaveCount(0);
-	await expect(picker).toContainText('Medium');
+	await expect(picker).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+	await expect(picker).toHaveCSS('box-shadow', 'none');
+	await expect(picker).not.toContainText('Medium');
 	await picker.tap();
 
 	const sheet = page.getByRole('dialog', { name: 'Select model' });
@@ -81,7 +110,9 @@ test('the WebView composer combines model, effort and context only on mobile', a
 	await expect(page.getByRole('dialog', { name: 'All models' })).toBeVisible();
 	await page.getByRole('button', { exact: true, name: 'Back' }).tap();
 	await sheet.getByRole('button', { exact: true, name: 'Close' }).tap();
-	await expect(picker).toContainText('Low');
+	await expect(sheet).toBeHidden();
+	await expect(picker).not.toContainText('Low');
+	await expect(picker).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
 	await page.getByRole('textbox', { name: 'Type a message...' }).fill('Hello');
 	await expect(send).toBeEnabled();
 	await page.setViewportSize({ height: 640, width: 320 });
@@ -93,7 +124,7 @@ test('the WebView composer combines model, effort and context only on mobile', a
 	await expect(effort).toHaveCount(0);
 	await page.evaluate(() => document.documentElement.removeAttribute('data-mobile-webview'));
 	await expect(effort).toHaveText('Low');
-	await expect(picker).not.toContainText('Low');
+	await expect(picker).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
 });
 
 test('the mobile picker keeps tool permission confirmation when server tools are on', async ({
@@ -119,7 +150,7 @@ test('the mobile picker keeps tool permission confirmation when server tools are
 	);
 	await page.goto('/');
 	await page.evaluate(() => document.documentElement.setAttribute('data-mobile-webview', ''));
-	await page.getByRole('button', { name: /gemma.*Medium/i }).tap();
+	await page.getByRole('button', { name: /gemma/i }).tap();
 
 	const sheet = page.getByRole('dialog', { name: 'Select model' });
 	const mode = sheet.getByRole('button', { name: /Tool permissions/ });

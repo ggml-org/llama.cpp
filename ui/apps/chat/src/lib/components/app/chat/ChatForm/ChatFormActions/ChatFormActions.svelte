@@ -256,7 +256,7 @@
 			class="flex items-center gap-0.5 md:gap-1.5"
 		>
 			<!-- The WebView shows context in the picker. Other phones use the top corner. -->
-			{#if hasContext && !deviceStore.isMobile}
+			{#if hasContext && (!deviceStore.isMobile || deviceStore.isMobileWebView)}
 				<ChatFormContextGauge />
 			{/if}
 

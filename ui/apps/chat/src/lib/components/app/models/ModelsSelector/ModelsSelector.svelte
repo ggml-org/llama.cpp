@@ -5,7 +5,6 @@
 	import { Loader2 } from '@lucide/svelte';
 	import {
 		ChatFormActionReasoning,
-		ChatFormContextGauge,
 		ModelId,
 		ModelsSelectorDropdown,
 		ModelsSelectorSheet
@@ -63,19 +62,17 @@
 
 	// a phone opens the picker in a drawer, a desktop keeps the anchored dropdown
 	let isMobile = $derived(deviceStore.isMobile);
-	const combined = $derived(deviceStore.isMobileWebView && showReasoning);
+	const reasoningInSheet = $derived(deviceStore.isMobileWebView && showReasoning);
 
-	// clear means no fill and no blur at rest, so it shows the colour behind it; in a phone's chat
-	// form the trigger is a key like the + beside it
 	const triggerClass = $derived(
 		buttonVariants({
 			class: [
 				CHAT_FORM_CONTROL_TEXT_CLASS,
 				MODEL_TRIGGER_PADDING_CLASS,
-				combined && 'min-w-0 shrink',
+				deviceStore.isMobileWebView && triggerVariant === 'ghost' && 'min-w-0 shrink',
 				triggerVariant !== 'ghost'
 					? undefined
-					: isMobile
+					: isMobile && !deviceStore.isMobileWebView
 						? CHAT_FORM_KEY_SURFACE_CLASS
 						: MODEL_TRIGGER_CLEAR_CLASS
 			],
@@ -288,13 +285,7 @@
 </script>
 
 {#snippet selectorTriggerInner()}
-	{#if isMobile && showContext && !triggerLoading}
-		<ChatFormContextGauge fill />
-	{/if}
-
-	<span
-		class={['relative flex min-w-0 items-center gap-0.5', !combined && MODEL_TRIGGER_CONTENT_CLASS]}
-	>
+	<span class="{MODEL_TRIGGER_CONTENT_CLASS} flex min-w-0 items-center gap-0.5">
 		{#if selectedOption}
 			<ModelId
 				class="min-w-0 overflow-hidden"
@@ -309,10 +300,6 @@
 			<span class="min-w-0 font-medium">Select model</span>
 		{/if}
 	</span>
-
-	{#if combined}
-		<ChatFormActionReasoning variant="label" />
-	{/if}
 
 	{#if triggerLoading}
 		<ModelLoadHighlight percent={triggerLoadPercent} />
@@ -362,7 +349,7 @@
 		{@render selectorTriggerInner()}
 	</button>
 
-	{#if !combined}
+	{#if !reasoningInSheet}
 		{@render reasoningTrigger()}
 	{/if}
 
@@ -385,7 +372,7 @@
 		searchTerm={ms.searchTerm}
 		{showContext}
 		{showPermissionMode}
-		showReasoning={combined}
+		showReasoning={reasoningInSheet}
 		unavailableModel={ms.isCurrentModelInCache ? null : displayModel}
 	/>
 {:else if ms.isMultiModel}

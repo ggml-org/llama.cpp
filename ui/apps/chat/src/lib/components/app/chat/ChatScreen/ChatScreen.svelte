@@ -420,7 +420,9 @@
 		]}
 		data-chat-form-lifted={isFormLifted || undefined}
 	>
-		<ChatScreenGreeting faded={uiStore.isComposerExpanded} isEmpty={isFormLifted} />
+		{#if !deviceStore.isMobileWebView}
+			<ChatScreenGreeting faded={uiStore.isComposerExpanded} isEmpty={isFormLifted} />
+		{/if}
 
 		<ChatScreenServerError />
 

@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { colorLevelTextClass } from './context-gauge';
 	import ContextGaugeDial from './ContextGaugeDial.svelte';
 	import ContextGaugePanel from './ContextGaugePanel.svelte';
 	import { gaugePopup, gaugePopupToggle } from './gauge-popup.svelte';
@@ -18,10 +17,9 @@
 		class?: string;
 		/** Draws the dial as the icon of a phone's corner key, matching the menu key's glyph. */
 		corner?: boolean;
-		fill?: boolean;
 	}
 
-	let { class: className = '', corner = false, fill = false }: Props = $props();
+	let { class: className = '', corner = false }: Props = $props();
 
 	const gauge = useContextGauge();
 
@@ -70,20 +68,8 @@
 	/>
 {/snippet}
 
-<!-- a phone's tap opens the drawer the chat form renders; elsewhere a click opens the popover -->
-{#if fill}
-	<span
-		aria-hidden="true"
-		class="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit] {colorLevelTextClass(
-			gauge.colorLevel
-		)}"
-	>
-		<span
-			style:width="{gauge.contextPercent ?? 0}%"
-			class="block h-full bg-current opacity-15 transition-[width] duration-300 ease-out motion-reduce:transition-none"
-		></span>
-	</span>
-{:else if deviceStore.isMobile}
+<!-- The WebView uses the sheet for context. Keep monitoring usage without a dial. -->
+{#if deviceStore.isMobile}
 	{#if corner}
 		<!-- a phone's corner key, the same glass key as the menu key across from it -->
 		<GlassKey
@@ -95,7 +81,7 @@
 		>
 			{@render dial('key')}
 		</GlassKey>
-	{:else}
+	{:else if !deviceStore.isMobileWebView}
 		<button
 			aria-expanded={gaugePopup.open}
 			aria-haspopup="dialog"
