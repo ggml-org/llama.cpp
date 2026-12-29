@@ -17,6 +17,14 @@
 //   rows, with one subgroup per expert slot.
 // Each dot product gets its weight scale (ggml_mul_mat_ext) and per-expert bias (ADD_ID, gpt-oss) first. With nb02 == 0
 // there are no ids, and the one dense matrix is expert 0.
+#if defined(INT8_B)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
+#define NEEDS_IQ1S_GRID_GPU
+#define KVALUES_IQ4NL_I8
+#define KVALUES_IQ4NL_PAIRS
+#endif
 #include "types.glsl"
 
 layout(constant_id = 0) const uint K = 2048;
@@ -75,7 +83,9 @@ float glu(const float g, const float u) {
 
 // The weights, their biases and scales: those of the gate, or of the down projection for the sum, then those of the up
 // projection. The sum doesn't use the latter, and gate+up doesn't use the routing weights.
-#if defined(DATA_B_BF16)
+#if defined(INT8_B)
+layout(binding = 0) readonly buffer B { block_q8_1_x4 data_b[]; };
+#elif defined(DATA_B_BF16)
 layout(binding = 0) readonly buffer B { u16vec4 data_b4[]; };
 vec4 load_b4(const uint i) { return bf16_to_fp32(uvec4(data_b4[i])); }
 #else
@@ -128,6 +138,9 @@ float wscale(const bool up, const int expert, const uint row) {
     return up ? data_scale1[i] : data_scale0[i];
 }
 
+#if defined(INT8_B)
+#include "mul_mat_vec_moe_dot_int8.glsl"
+#else
 // Instantiate a dot product for each weight binding, so each subgroup reads a fixed binding.
 #define data_a data_a0
 #define data_a_v4 data_a0_v4
@@ -165,6 +178,7 @@ float wscale(const bool up, const int expert, const uint row) {
 #undef data_a_packed32
 #undef data_a_packed16
 #undef data_a
+#endif
 
 shared float part_sh[NSG][MAX_ROWS];
 

@@ -5278,8 +5278,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,     1, 64, 768, {16, 4}));
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,     1, 64, 768, { 0, 1}));
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU_OAI, 2, 64, 512, {16, 4, true}));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,     8, 64, 768, {16, 4}));
         test_cases.emplace_back(new test_moe_down_sum(type, 16, 8, 64, 512));
         test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 768, 1, 2));
+        test_cases.emplace_back(new test_moe_down_sum(type, 16, 8, 64, 512, 0, 8));
         if (ggml_blck_size(type) <= 64) {
             test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 64, 448, {16, 4}));
             test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 1856));

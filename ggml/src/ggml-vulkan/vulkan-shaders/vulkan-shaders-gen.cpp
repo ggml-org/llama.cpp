@@ -556,6 +556,9 @@ void process_shaders() {
                 }
             }
         }
+        if (tname == "q2_k" || tname == "q3_k" || tname == "q4_k" || tname == "q5_k" || tname == "q6_k" || tname == "iq4_xs" || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_")) {
+            string_to_spv("mul_mat_vec_moe_" + tname + "_q8_1", "mul_mat_vec_moe.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"INT8_B", "1"}}));
+        }
 
         auto const &dmmv_spv = [&](const std::string& b_sfx, const std::string& d_sfx, const std::string& sub_sfx,
                                    const std::map<std::string, std::string>& b_dict, bool id, const std::string& variant_suffix) {

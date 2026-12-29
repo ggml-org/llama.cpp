@@ -977,7 +977,10 @@ const int8_t kvalues_iq4nl_const[16] = {
     int8_t(1), int8_t(13), int8_t(25), int8_t(38), int8_t(53), int8_t(69), int8_t(89), int8_t(113)
 };
 
-#ifdef KVALUES_IQ4NL_I8
+#if defined(KVALUES_IQ4NL_PAIRS)
+// The two values of each byte of weights
+shared uint16_t kvalues_iq4nl[256];
+#elif defined(KVALUES_IQ4NL_I8)
 shared int8_t kvalues_iq4nl[16];
 #else
 shared FLOAT_TYPE kvalues_iq4nl[16];
@@ -989,7 +992,9 @@ void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
     for (uint i = gl_LocalInvocationIndex.x; i < kvalues_iq4nl.length(); i += wgsize.x) {
-#ifdef KVALUES_IQ4NL_I8
+#if defined(KVALUES_IQ4NL_PAIRS)
+        kvalues_iq4nl[i] = pack16(u8vec2(i8vec2(kvalues_iq4nl_const[i % 16], kvalues_iq4nl_const[i / 16])));
+#elif defined(KVALUES_IQ4NL_I8)
         kvalues_iq4nl[i] = kvalues_iq4nl_const[i];
 #else
         kvalues_iq4nl[i] = FLOAT_TYPE(kvalues_iq4nl_const[i]);
@@ -1000,12 +1005,20 @@ void init_iq_shmem(uvec3 wgsize)
 
 #ifdef KVALUES_IQ4NL_I8
 i32vec2 iq4nl_to_i8x8(uint32_t vui) {
+#if defined(KVALUES_IQ4NL_PAIRS)
+    const u8vec4 i = unpack8(vui);
+    // The low and high values of the bytes 0 and 2, and of 1 and 3
+    const uint x02 = pack32(u16vec2(kvalues_iq4nl[i.x], kvalues_iq4nl[i.z]));
+    const uint x13 = pack32(u16vec2(kvalues_iq4nl[i.y], kvalues_iq4nl[i.w]));
+    return i32vec2((x02 & 0x00FF00FF) | ((x13 & 0x00FF00FF) << 8), ((x02 >> 8) & 0x00FF00FF) | (x13 & 0xFF00FF00));
+#else
     const u8vec4 i0 = unpack8( vui       & 0x0F0F0F0F);
     const u8vec4 i1 = unpack8((vui >> 4) & 0x0F0F0F0F);
 
     return i32vec2(
         pack32(i8vec4(kvalues_iq4nl[i0.x], kvalues_iq4nl[i0.y], kvalues_iq4nl[i0.z], kvalues_iq4nl[i0.w])),
         pack32(i8vec4(kvalues_iq4nl[i1.x], kvalues_iq4nl[i1.y], kvalues_iq4nl[i1.z], kvalues_iq4nl[i1.w])));
+#endif
 }
 #endif
 #endif
