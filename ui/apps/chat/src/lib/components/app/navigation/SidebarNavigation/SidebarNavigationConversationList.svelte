@@ -94,7 +94,13 @@
 	let conversationTree = $derived(buildConversationTree(conversations));
 
 	// beside group sections it holds the chats in none of them
-	let recentLabel = $derived(groupsStore.groups.length > 0 ? 'Ungrouped' : 'Recent conversations');
+	let recentLabel = $derived(
+		groupsStore.groups.length > 0
+			? 'Ungrouped'
+			: deviceStore.isMobileWebView
+				? 'Recents'
+				: 'Recent conversations'
+	);
 
 	// Every group is a section of its own, between Pinned and Recent. A pinned
 	// chat stays in Pinned; any other chat in a group shows in its section only,

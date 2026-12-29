@@ -13,7 +13,7 @@
 import { DEFAULT_MOBILE_BREAKPOINT, MEDIA_QUERIES } from '#lib/constants/index.ts';
 import { TitlebarLayout } from '#lib/enums/index.ts';
 import { browser } from '$app/env';
-import { MediaQuery } from 'svelte/reactivity';
+import { createSubscriber, MediaQuery } from 'svelte/reactivity';
 
 /**
  * iOS UA token detection.
@@ -35,6 +35,7 @@ const UA_PATTERNS = {
 	SAFARI: /Safari/,
 	WEBVIEW_IOS: /CriOS|FxiOS|EdgiOS|GSA/
 } as const;
+const MOBILE_WEBVIEW_ATTRIBUTE = 'data-mobile-webview';
 
 class DeviceStore {
 	/** macOS, iOS or iPadOS, where shortcuts take Cmd instead of Ctrl. */
@@ -68,6 +69,14 @@ class DeviceStore {
 
 	private mobile = new MediaQuery(`max-width: ${DEFAULT_MOBILE_BREAKPOINT - 1}px`);
 
+	private readonly subscribeWebView = createSubscriber((update) => {
+		const observer = new MutationObserver(update);
+
+		observer.observe(document.documentElement, { attributeFilter: [MOBILE_WEBVIEW_ATTRIBUTE] });
+
+		return () => observer.disconnect();
+	});
+
 	/** Installed on a desktop, from Safari on macOS, a Chromium browser or any browser showing the
 	 *  window controls overlay: the app runs in a window of its own, which holds the window buttons. */
 	get isDesktopWebApp(): boolean {
@@ -79,6 +88,15 @@ class DeviceStore {
 
 	get isMobile(): boolean {
 		return this.mobile.current;
+	}
+
+	/** A mobile wrapper can opt in independently of the browser engine. */
+	get isMobileWebView(): boolean {
+		if (!browser || !this.isMobile) return false;
+
+		this.subscribeWebView();
+
+		return document.documentElement.hasAttribute(MOBILE_WEBVIEW_ATTRIBUTE);
 	}
 
 	/** A finger is the main pointer, so typing uses the on-screen keyboard. */

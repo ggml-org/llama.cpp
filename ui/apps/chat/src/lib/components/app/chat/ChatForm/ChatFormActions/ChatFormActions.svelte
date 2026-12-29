@@ -63,6 +63,7 @@
 		};
 		showAddButton?: boolean;
 		showModelSelector?: boolean;
+		showPermissionMode?: boolean;
 		/** Draws the context gauge and model selector here; off when the form shows them below. */
 		showModelControls?: boolean;
 		/** The chat's working directory, which the + menu names. */
@@ -105,6 +106,7 @@
 		showAddButton = true,
 		showModelControls = true,
 		showModelSelector = true,
+		showPermissionMode = false,
 		voice,
 		workingDirectory = null
 	}: Props = $props();
@@ -149,6 +151,7 @@
 	);
 
 	const showContextGauge = useShowContextGauge();
+	const hasContext = $derived(showContextGauge.current || !!contextStatsStore.activeModelId);
 
 	setChatFormActionsContext({
 		get disabled() {
@@ -243,6 +246,7 @@
 	     distance apart, as their visible edges show it -->
 	{#if showModelControls}
 		<div
+			class:min-w-0={deviceStore.isMobileWebView}
 			in:fade={{
 				delay: CHAT_FORM_CONTROLS_FADE_MS + CHAT_FORM_CONTROLS_GROW_MS,
 				duration: CHAT_FORM_CONTROLS_FADE_MS,
@@ -251,18 +255,20 @@
 			out:fade={{ duration: CHAT_FORM_CONTROLS_FADE_MS, easing: cubicInOut }}
 			class="flex items-center gap-0.5 md:gap-1.5"
 		>
-			<!-- a phone shows the gauge pinned to the chat screen's top right instead -->
-			{#if (showContextGauge.current || contextStatsStore.activeModelId) && !deviceStore.isMobile}
+			<!-- The WebView shows context in the picker. Other phones use the top corner. -->
+			{#if hasContext && !deviceStore.isMobile}
 				<ChatFormContextGauge />
 			{/if}
 
 			{#if showModelSelector}
 				<!-- the model selector and its reasoning trigger -->
-				<div class="flex items-center gap-0">
+				<div class="flex min-w-0 items-center gap-0">
 					<ModelsSelector
 						bind:this={selectorModelRef}
 						{disabled}
 						forceForegroundText
+						showContext={deviceStore.isMobileWebView && hasContext}
+						{showPermissionMode}
 						showReasoning
 						useGlobalSelection
 					/>
@@ -332,7 +338,7 @@
 				class="size-icon-md fill-muted-foreground stroke-muted-foreground group-hover:fill-destructive group-hover:stroke-destructive hover:fill-destructive hover:stroke-destructive"
 			/>
 		</Button>
-	{:else}
+	{:else if !deviceStore.isMobileWebView || canSend || isSendWaiting}
 		<ChatFormActionSubmit
 			canSend={canSend && (showModelSelector ? hasModelSelected && isSelectedModelInCache : true)}
 			{disabled}

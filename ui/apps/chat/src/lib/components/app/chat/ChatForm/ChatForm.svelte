@@ -255,9 +255,12 @@
 				backgroundTasksStore.tasks.length > 0)
 	);
 	let rowExpanded = $derived((!agentRowHidden && rowHasAgentItems) || Boolean(systemMessageChip));
+	const rowHeight = $derived(
+		deviceStore.isMobileWebView && !rowExpanded ? CHAT_FORM_PLAIN_GAP_PX : CHAT_FORM_ROW_HEIGHT_PX
+	);
 	// how far the card rests below its place in plain chat: down into the agent row's room, to a
 	// small gap above the row's bottom, so the page's layout (and the messages) never change
-	let cardDrop = $derived(rowExpanded ? 0 : CHAT_FORM_ROW_HEIGHT_PX - CHAT_FORM_PLAIN_GAP_PX);
+	let cardDrop = $derived(rowExpanded ? 0 : rowHeight - CHAT_FORM_PLAIN_GAP_PX);
 	// the agent controls under the card fade together: in once the room has opened, out before it
 	// closes; hidden, they take no focus
 	let agentItem = $derived({
@@ -274,6 +277,9 @@
 	// ChatScreenMobileHeader), and a new chat, which has no header yet, in the + menu
 	// the mode is for llama-server's own tools: without them, MCP servers' calls ask as in Auto
 	let showPermissionMode = $derived(conversationsStore.preferences.areServerToolsOn());
+	let permissionInPicker = $derived(
+		deviceStore.isMobileWebView && isModelSelectorShown && !agentRowHidden && showPermissionMode
+	);
 	let showWorkingDirectoryChip = $derived(showWorkingDirectory && !deviceStore.isMobile);
 	let isWorkingDirectoryInAddMenu = $derived(
 		showWorkingDirectory && (!deviceStore.isMobile || !conversationsStore.activeConversation)
@@ -1176,6 +1182,7 @@
 						{showAddButton}
 						showModelControls={modelControlsInForm}
 						showModelSelector={isModelSelectorShown}
+						showPermissionMode={permissionInPicker}
 						voice={{
 							action: voice.label,
 							hint: voice.hint,
@@ -1227,8 +1234,8 @@
 			]}
 		>
 			<div
-				style:height={rowExpanded ? undefined : `${CHAT_FORM_ROW_HEIGHT_PX}px`}
-				style:min-height="{CHAT_FORM_ROW_HEIGHT_PX}px"
+				style:height={rowExpanded ? undefined : `${rowHeight}px`}
+				style:min-height="{rowHeight}px"
 				class="flex w-full flex-wrap items-center gap-x-1 gap-y-1 px-1 pt-1.5"
 			>
 				<!-- every control here is the same 24px key with the same text, centred on one line: the
@@ -1266,7 +1273,7 @@
 				<!-- across from the folder: the approvals with llama-server's tools on, the model
 				     and its context; all of them fade in and out together -->
 				<div {...agentItem} class="ml-auto flex items-center gap-0.5">
-					{#if showPermissionMode}
+					{#if showPermissionMode && !permissionInPicker}
 						<ChatFormPermissionMode {disabled} />
 					{/if}
 

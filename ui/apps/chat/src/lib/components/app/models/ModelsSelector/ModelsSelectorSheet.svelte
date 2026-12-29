@@ -21,6 +21,9 @@
 	import { SHEET_CONTENT_CLASS } from '@ggml-org/llama-ui/constants';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import { Check, Info, Loader2, Mic, MicOff, MoreHorizontal, PowerOff } from '@lucide/svelte';
+	import ChatFormActionReasoning from '#lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActionReasoning.svelte';
+	import ContextGaugePanel from '#lib/components/app/chat/ChatForm/ChatFormContextGauge/ContextGaugePanel.svelte';
+	import ChatFormPermissionMode from '#lib/components/app/chat/ChatForm/ChatFormPermissionMode/ChatFormPermissionMode.svelte';
 	import { DialogConfirmDictationUnlink } from '#lib/components/app/dialogs/index.ts';
 	import DropdownMenuActions from '#lib/components/app/navigation/DropdownMenuActions.svelte';
 	import {
@@ -51,6 +54,7 @@
 	interface Props {
 		/** The chat's model, marked among the rows. */
 		activeId?: string | null;
+		disabled?: boolean;
 		emptyMessage?: string;
 		/** Favorite models, after the loaded ones on the All models page. */
 		favoriteItems?: ModelItem[];
@@ -72,12 +76,16 @@
 		/** The few models the sheet opens with: the chat's, the dictation's, and those in reach. */
 		quickItems?: ModelItem[];
 		searchTerm?: string;
+		showContext?: boolean;
+		showPermissionMode?: boolean;
+		showReasoning?: boolean;
 		/** The chat's model when the server no longer lists it, shown as not available. */
 		unavailableModel?: string | null;
 	}
 
 	let {
 		activeId = null,
+		disabled = false,
 		emptyMessage = MODELS_SHEET_TEXT.EMPTY,
 		favoriteItems = [],
 		groups = { available: [] },
@@ -92,6 +100,9 @@
 		open = $bindable(false),
 		quickItems = [],
 		searchTerm = '',
+		showContext = false,
+		showPermissionMode = false,
+		showReasoning = false,
 		unavailableModel = null
 	}: Props = $props();
 
@@ -409,11 +420,25 @@
 					<p class="px-4 text-body-sm text-muted-foreground">{emptyMessage}</p>
 				{/if}
 
+				{#if showReasoning}
+					<ChatFormActionReasoning variant="list" />
+				{/if}
+
+				{#if showPermissionMode}
+					<ChatFormPermissionMode {disabled} variant="list" />
+				{/if}
+
 				<InsetList>
 					<InsetListRow chevron onclick={openAllModels}>
 						<span class="flex-1">{MODELS_SHEET_TEXT.ALL_MODELS}</span>
 					</InsetListRow>
 				</InsetList>
+
+				{#if showContext}
+					<InsetList class="pt-4" title="Context">
+						<ContextGaugePanel inDrawer />
+					</InsetList>
+				{/if}
 			{/if}
 		</SheetPages>
 

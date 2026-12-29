@@ -357,7 +357,7 @@
 >
 	<!-- a phone pins the gauge to the top right, across from the menu toggle; like the toggle,
 		     it steps aside while the expanded chat form covers the screen and its collapse key -->
-	{#if deviceStore.isMobile && showContextGauge.current && !uiStore.isComposerExpanded}
+	{#if deviceStore.isMobile && !deviceStore.isMobileWebView && showContextGauge.current && !uiStore.isComposerExpanded}
 		<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 			<ChatFormContextGauge
 				class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20"

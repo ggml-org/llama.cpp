@@ -1,9 +1,11 @@
 <script lang="ts">
+	import { InsetList, InsetListRow } from '@ggml-org/llama-ui/app/sheets';
 	import * as AlertDialog from '@ggml-org/llama-ui/ui/alert-dialog';
 	import { Button, buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
-	import { Check, TriangleAlert } from '@lucide/svelte';
+	import { Check, ShieldCheck, TriangleAlert } from '@lucide/svelte';
+	import { CollapsibleSection } from '#lib/components/app/index.ts';
 	import {
 		BYPASS_CONFIRMATION_PHRASE,
 		CHAT_FORM_CONTROL_TEXT_CLASS,
@@ -18,9 +20,10 @@
 	interface Props {
 		class?: string;
 		disabled?: boolean;
+		variant?: 'menu' | 'list';
 	}
 
-	let { class: className = '', disabled = false }: Props = $props();
+	let { class: className = '', disabled = false, variant = 'menu' }: Props = $props();
 
 	const mode = $derived(permissionsStore.mode);
 	const modeUi = $derived(TOOL_PERMISSION_MODE_UI[mode]);
@@ -51,42 +54,98 @@
 	}
 </script>
 
-<!-- just the mode's name, muted while it is the default: it stands out once changed -->
-<DropdownMenu.Root>
-	<DropdownMenu.Trigger
-		aria-label={TEXT.TITLE}
-		class={[
-			buttonVariants({ class: CHAT_FORM_CONTROL_TEXT_CLASS, size: 'xs', variant: 'ghost' }),
-			mode === ToolPermissionMode.AUTO && 'text-muted-foreground',
-			className
-		]}
-		{disabled}
-	>
-		{modeUi.shortLabel ?? modeUi.label}
+{#snippet optionText(option: ToolPermissionMode)}
+	{@const ui = TOOL_PERMISSION_MODE_UI[option]}
+	<span class="flex min-w-0 flex-1 flex-col">
+		<span>{ui.label}</span>
 
-		<!-- every call runs unasked: a warning after the name, not a red one -->
-		{#if mode === ToolPermissionMode.BYPASS}
-			<TriangleAlert class="size-icon-sm text-fg-warning" />
-		{/if}
-	</DropdownMenu.Trigger>
+		<span
+			class={[
+				'text-caption',
+				(variant === 'menu' || option !== ToolPermissionMode.BYPASS) && 'text-muted-foreground'
+			]}
+		>
+			{ui.description}
+		</span>
+	</span>
+{/snippet}
 
-	<DropdownMenu.Content align="end" class="w-64">
-		{#each TOOL_PERMISSION_MODES as option (option)}
-			{@const ui = TOOL_PERMISSION_MODE_UI[option]}
+<!-- the phone row, laid out as an InsetListRow: the icon outside the body, the mode at its end -->
+{#snippet listHeader()}
+	<ShieldCheck class="{ICON_CLASS_DEFAULT} shrink-0 text-muted-foreground" />
 
-			<DropdownMenu.Item class="items-start rounded-md" onSelect={() => select(option)}>
-				<!-- left of the title, on its line; kept in place unchecked so the titles line up -->
-				<Check class={[ICON_CLASS_DEFAULT, 'mt-0.5 shrink-0', option !== mode && 'invisible']} />
+	<span class="inset-list-row-body">
+		<span class="flex-1">{TEXT.TITLE}</span>
 
-				<span class="flex min-w-0 flex-1 flex-col">
-					<span>{ui.label}</span>
+		<span class="flex items-center gap-1.5 text-muted-foreground">
+			{modeUi.label}
 
-					<span class="text-caption text-muted-foreground">{ui.description}</span>
-				</span>
-			</DropdownMenu.Item>
-		{/each}
-	</DropdownMenu.Content>
-</DropdownMenu.Root>
+			{#if mode === ToolPermissionMode.BYPASS}
+				<TriangleAlert class="size-icon-sm text-fg-warning" />
+			{/if}
+		</span>
+	</span>
+{/snippet}
+
+{#if variant === 'list'}
+	<InsetList>
+		<CollapsibleSection defaultOpen={false} trigger={listHeader} triggerClass="inset-list-row">
+			{#each TOOL_PERMISSION_MODES as option (option)}
+				<InsetListRow
+					aria-pressed={option === mode}
+					bodyClass="border-t!"
+					class={option === ToolPermissionMode.BYPASS && 'text-destructive'}
+					{disabled}
+					onclick={() => select(option)}
+				>
+					{#snippet leading()}
+						<Check
+							class={[
+								ICON_CLASS_DEFAULT,
+								'shrink-0',
+								option !== ToolPermissionMode.BYPASS && 'text-(--action-primary)',
+								option !== mode && 'invisible'
+							]}
+						/>
+					{/snippet}
+
+					{@render optionText(option)}
+				</InsetListRow>
+			{/each}
+		</CollapsibleSection>
+	</InsetList>
+{:else}
+	<!-- just the mode's name, muted while it is the default: it stands out once changed -->
+	<DropdownMenu.Root>
+		<DropdownMenu.Trigger
+			aria-label={TEXT.TITLE}
+			class={[
+				buttonVariants({ class: CHAT_FORM_CONTROL_TEXT_CLASS, size: 'xs', variant: 'ghost' }),
+				mode === ToolPermissionMode.AUTO && 'text-muted-foreground',
+				className
+			]}
+			{disabled}
+		>
+			{modeUi.shortLabel ?? modeUi.label}
+
+			<!-- every call runs unasked: a warning after the name, not a red one -->
+			{#if mode === ToolPermissionMode.BYPASS}
+				<TriangleAlert class="size-icon-sm text-fg-warning" />
+			{/if}
+		</DropdownMenu.Trigger>
+
+		<DropdownMenu.Content align="end" class="w-64">
+			{#each TOOL_PERMISSION_MODES as option (option)}
+				<DropdownMenu.Item class="items-start rounded-md" onSelect={() => select(option)}>
+					<!-- left of the title, on its line; kept in place unchecked so the titles line up -->
+					<Check class={[ICON_CLASS_DEFAULT, 'mt-0.5 shrink-0', option !== mode && 'invisible']} />
+
+					{@render optionText(option)}
+				</DropdownMenu.Item>
+			{/each}
+		</DropdownMenu.Content>
+	</DropdownMenu.Root>
+{/if}
 
 <AlertDialog.Root onOpenChange={(open) => !open && (bypassStep = null)} open={bypassStep !== null}>
 	<AlertDialog.Content>

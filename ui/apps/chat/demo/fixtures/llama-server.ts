@@ -6,6 +6,8 @@
 import type { BrowserContext, Page } from '@playwright/test';
 
 export interface MockServerOptions {
+	/** Response to /props?model= for each loaded model. */
+	modelProps?: Record<string, unknown>;
 	/** Model ids the router lists, all loaded. */
 	models?: string[];
 	/** The assistant's reply to every message, streamed a word per chunk. */
@@ -29,6 +31,7 @@ function completionStream(reply: string): string {
 export async function mockLlamaServer(
 	target: BrowserContext | Page,
 	{
+		modelProps,
 		models = ['ggml-org/gemma-3-4b-it-GGUF:Q4_K_M'],
 		reply = 'Hello! How can I help?'
 	}: MockServerOptions = {}
@@ -45,6 +48,13 @@ export async function mockLlamaServer(
 			json: { build_info: 'mock', model_path: 'none', role: 'router', ui_settings: {} }
 		})
 	);
+
+	if (modelProps) {
+		await target.route(/\/props\?model=/, (route) =>
+			route.fulfill({ json: { build_info: 'mock', model_path: 'none', ...modelProps } })
+		);
+	}
+
 	await target.route(/\/(v1\/)?models(\?|$)/, (route) =>
 		route.fulfill({ json: { data, object: 'list' } })
 	);
