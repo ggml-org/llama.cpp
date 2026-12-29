@@ -104,7 +104,6 @@ struct ComputeParams {
     int seq_active_start = 0;
     int attention_size = -1;
     int attention_size_swa = -1;
-    int attention_size_static = -1;  // whole-buffer fallback KV fill level (split whisper graphs)
     int n_kv = -1;                   // KV rows that the KQ mask covers, before a static graph picks its window
     int flat_kv_write_head = -1;     // shared write head for flat multi-layer self-attn KV (whisper)
     int flat_kv_write_len = -1;      // token count written at flat_kv_write_head

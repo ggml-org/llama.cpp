@@ -184,15 +184,10 @@ bool is_inplace_op(const ggml_tensor * node) {
     return node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_CPY || (is_scale_or_fill && node->view_src);
 }
 
-// The static block write and the flat scatter return the entire buffer. Quantized KV casts bypass the scatter.
+// The static block write returns the entire buffer.
 bool is_cpy_buffer_writeback(const GgmlOvDecoder::NodeInfo & info) {
     const auto * node = info.node;
-    if (node->op != GGML_OP_CPY || !node->view_src) {
-        return false;
-    }
-    return info.node_op_case == 4 || ((info.node_op_case == 5 || info.node_op_case == 6) &&
-                                      !GgmlOvDecoder::is_quantized_kvcache(node) &&
-                                      !GgmlOvDecoder::is_quantized_kvcache(node->src[0]));
+    return node->op == GGML_OP_CPY && node->view_src != nullptr && info.node_op_case == 4;
 }
 
 bool is_conv_states_all_tensor(const ggml_tensor * tensor) {
@@ -1056,18 +1051,18 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
         break;
     }
     case GGML_OP_CPY: {
-        // op_case 7: per-layer scratch flat KV buffer write (e.g. Whisper encoder kv_pad)
-        // op_case 8: per-layer 4-D virtual slice write (e.g. Whisper decoder kv_self)
-        // op_case 9: write-only per-layer slice (e.g. Whisper cross precomputation)
+        // op_case 5: per-layer scratch flat KV buffer write (e.g. Whisper encoder kv_pad)
+        // op_case 6: per-layer 4-D virtual slice write (e.g. Whisper decoder kv_self)
+        // op_case 7: write-only per-layer slice (e.g. Whisper cross precomputation)
         if (node_idx >= 0) {
             if (m_flat_kv_scratch_writes.count(node_idx) != 0) {
-                return 7;
+                return 5;
             }
             auto write_it = m_flat_kv_write_info.find(node_idx);
             if (write_it != m_flat_kv_write_info.end()) {
                 auto slice_it = m_flat_kv_slices.find(write_it->second.port_name);
                 if (slice_it != m_flat_kv_slices.end()) {
-                    return slice_it->second.is_input ? 8 : 9;
+                    return slice_it->second.is_input ? 6 : 7;
                 }
             }
         }
@@ -1108,33 +1103,8 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
                    is_recurrent_cache(node->src[1]->view_src)) {
             // s_copy defrag remainder writeback: gathered extra state rows copied back into the cache
             op_case = 3;
-        } else if (node->src[1] != nullptr && node->src[1]->op == GGML_OP_VIEW && node->src[1]->view_src != nullptr) {
-            // op_case 5: KV write for decoder self-attention (dynamic write offset)
-            // op_case 6: KV write for encoder self-attn or cross-attn (static offset)
-            const ggml_tensor * kv_buf = node->src[1]->view_src;
-            if (kv_buf->ne[1] == 1 && kv_buf->ne[2] == 1 && kv_buf->ne[3] == 1) {
-                op_case = 6;
-                // Forward-scan the graph for a FLASH_ATTN_EXT that reads from
-                // the same buffer. Having a mask (src[3] != nullptr) implies
-                // decoder self-attention and the write offset is dynamic.
-                for (int i = 0; i < m_cgraph->n_nodes; i++) {
-                    const ggml_tensor * n = m_cgraph->nodes[i];
-                    if (n->op != GGML_OP_FLASH_ATTN_EXT) {
-                        continue;
-                    }
-                    // K (src[1]) and V (src[2]) are 3-D views whose view_src is
-                    // the flat KV buffer we are writing to.
-                    if ((n->src[1] != nullptr && n->src[1]->view_src == kv_buf) ||
-                        (n->src[2] != nullptr && n->src[2]->view_src == kv_buf)) {
-                        if (n->src[3] != nullptr) {
-                            op_case = 5;  // decoder self-attention: mask present
-                        }
-                        break;
-                    }
-                }
-            } else if (plain_view) {
-                op_case = 4;
-            }
+        } else if (plain_view) {
+            op_case = 4;
         }
         break;
     }
@@ -1199,7 +1169,7 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
     case GGML_OP_FLASH_ATTN_EXT: {
         if (node_idx >= 0) {
             if (m_flat_kv_scratch_reads.count(node_idx) != 0) {
-                op_case = 3;
+                op_case = 1;
                 break;
             }
             auto rk = m_flat_kv_read_info.find({node_idx, 1});
@@ -1207,15 +1177,9 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
             if (rk != m_flat_kv_read_info.end() && rv != m_flat_kv_read_info.end()) {
                 auto sk = m_flat_kv_slices.find(rk->second.port_name);
                 if (sk != m_flat_kv_slices.end()) {
-                    op_case = sk->second.is_output ? 4 : 5;
+                    op_case = sk->second.is_output ? 2 : 3;
                     break;
                 }
-            }
-        }
-        if (node->src[1] != nullptr && node->src[1]->op == GGML_OP_VIEW && node->src[1]->view_src != nullptr) {
-            const ggml_tensor * kv_buf = node->src[1]->view_src;
-            if (kv_buf->ne[1] == 1 && kv_buf->ne[2] == 1 && kv_buf->ne[3] == 1) {
-                op_case = (node->src[3] != nullptr) ? 1 : 2;
             }
         }
         break;
@@ -1417,12 +1381,9 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                 }
                 break;
             case GGML_OP_VIEW:
-                // cases 4/5/6: whisper - K is a direct non-contiguous VIEW_3D of a KV cache
-                if (node->src[1]->view_src != nullptr) {
-                    if (node->src[3] != nullptr) {
-                        return 4;  // decoder self-attention
-                    }
-                    return 5;      // cross-attention or encoder self-attention
+                // case 4: whisper - K is a direct non-contiguous VIEW_3D of a flat self-attention KV cache
+                if (node->src[1]->view_src != nullptr && node->src[3] != nullptr) {
+                    return 4;
                 }
                 break;
             default:
@@ -1692,13 +1653,6 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                         }
                     }
                 }
-                continue;
-            }
-            case 5: {
-                // whole-buffer fallback (split whisper graphs): cross-attention or encoder self-attention
-                auto * cache_k_view = node->src[1];
-                compute_params.token_len_per_seq = node->src[0]->ne[1];
-                compute_params.attention_size_static = cache_k_view->ne[1];
                 continue;
             }
             default:
@@ -2314,9 +2268,6 @@ void GgmlOvDecoder::add_extra_inputs() {
     if (m_compute_params.attention_size != -1) {
         create_1d_input("attention_size", m_compute_params.attention_size);
     }
-    if (m_compute_params.attention_size_static != -1) {
-        create_1d_input("attention_size_static", m_compute_params.attention_size_static);
-    }
     if (m_compute_params.attention_size_swa != -1) {
         create_1d_input("attention_size_swa", m_compute_params.attention_size_swa);
     }
@@ -2329,19 +2280,6 @@ void GgmlOvDecoder::add_extra_inputs() {
     create_1d_input("seq_active_end", m_compute_params.seq_active_start + m_compute_params.n_seq_active);
     if (m_compute_params.token_len_per_seq != -1) {
         create_1d_input("token_len_per_seq", m_compute_params.token_len_per_seq);
-    }
-    // whisper writes the decoder KV of a batch at kv_head, the slot whisper_kv_cache_find_slot() picked. With beam
-    // search that is often a free run inside the cache rather than its end, so the start of each such write (CPY
-    // op_case 5) is a runtime input. It is named by the node index: the tensor names of the first graph after the
-    // cache is (re)allocated differ from the later ones (the views are named before ggml names the cache leaf).
-    // The naive decoder calls this before the node list is built; its graphs have no such write.
-    for (size_t i = 0; i < m_node_info_list.size(); i++) {
-        const ggml_tensor * node = m_node_info_list[i].node;
-        if (node->op == GGML_OP_CPY && m_node_info_list[i].node_op_case == 5) {
-            const ggml_tensor * dst = node->src[1];
-            create_1d_input("kv_write_start_n" + std::to_string(i), static_cast<int64_t>(dst->view_offs / dst->nb[0]),
-                            /*force_parameter=*/true);
-        }
     }
     // Flat multi-layer self-attention KV caches (e.g. Whisper kv_self) share a single kv_write_indices Parameter
     // [n_tokens] across layers in dynamic mode; whisper_kv_cache_find_slot() can write at an arbitrary kv_head.

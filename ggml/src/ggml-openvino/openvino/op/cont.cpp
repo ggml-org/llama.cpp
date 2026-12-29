@@ -3,10 +3,12 @@
 #include "../op_table.h"
 #include "../utils.h"
 
+#include <cstdint>
 #include <memory>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/slice.hpp>
+#include <vector>
 
 namespace ov {
 namespace frontend {
@@ -36,8 +38,13 @@ OutputVector translate_cont(const NodeContext & context) {
         return {input};
     }
 
+    std::vector<int64_t> target_shape(dst_shape.begin(), dst_shape.end());
     if (context.get_op_dynamic_dim() != -1) {
-        dst_shape[3 - context.get_op_dynamic_dim()] = -1;
+        target_shape[3 - context.get_op_dynamic_dim()] = -1;
+    } else if (src_shape != dst_shape && dst_shape.size() == 4 && src_shape.size() == 4 &&
+               dst_shape[0] == 1 && dst_shape[1] == 1 && dst_shape[3] > 0 &&
+               src_shape[0] * src_shape[1] == dst_shape[2] && src_shape[2] * src_shape[3] == dst_shape[3]) {
+        target_shape[2] = -1;
     }
 
     if (input.get_element_type() != context.get_output_type()) {
@@ -46,7 +53,7 @@ OutputVector translate_cont(const NodeContext & context) {
 
     ov::Output<Node> res;
     res = std::make_shared<ov::op::v1::Reshape>(
-        input, ov::op::v0::Constant::create(ov::element::i64, {dst_shape.size()}, dst_shape), false);
+        input, ov::op::v0::Constant::create(ov::element::i64, {target_shape.size()}, target_shape), false);
 
     return rename_outputs_with_suffix({res}, context.get_name());
 }

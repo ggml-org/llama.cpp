@@ -1402,7 +1402,7 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
         }
     }
 
-    // whisper.cpp keeps the K and the V of all layers in two unnamed 1-D tensors that share one buffer (whisper_kv_cache_init). In GPU host memory, the plugin binds their rows without a copy (see GgmlOvDecoder::find_flat_kv_rows).
+    // whisper.cpp keeps the K and the V of all layers in two unnamed 1-D tensors that share one buffer (whisper_kv_cache_init). In GPU host memory, the plugin binds their rows without a copy (see GgmlOvDecoder::detect_flat_kv_patterns).
     // The host still reads it as plain memory, so a buffer that only looks like one loses nothing.
     if (!ctx->is_remote && !ctx->usm_host && ggml_openvino_is_gpu() && !ggml_openvino_is_static() &&
         !is_stateful_enabled() && tensor->data == ctx->data && ctx->tensor_extras.empty() && tensor->name[0] == '\0' &&
@@ -2123,7 +2123,7 @@ ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * buf,
     copy.n_rows = rows;
     const bool is_new = !copy.tensor || copy.tensor.get_element_type() != type || copy.tensor.get_shape() != shape;
     if (is_new) {
-        if (ggml_openvino_is_gpu()) {
+        if (ggml_openvino_is_gpu() && !ggml_openvino_is_static()) {
             // GPU host memory, which the plugin binds without a copy
             const auto & device = ggml_openvino_get_available_devices()[ctx->device];
             auto gpu_context = ggml_openvino_get_remote_context(device)->as<ov::intel_gpu::ocl::ClContext>();

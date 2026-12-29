@@ -747,22 +747,11 @@ ov::Tensor create_ov_output_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_d
         output_shape = infer_request->get_output_tensor(output_index).get_shape();
         output_data = kv_bind_ptr(output_data, output_type, output_shape);
     } else {
-        // For a CPY into a padded view_src (e.g. a padded KV cache buffer), the
-        // OV ScatterUpdate node outputs the full view_src shape, not the CPY node's
-        // own (smaller) shape.  Using the CPY shape here causes set_output_tensor to
-        // fail with a shape-incompatibility error.  Use view_src's shape and data
-        // pointer instead so the OV tensor matches the model output exactly.
-        if (ggml_tensor->op == GGML_OP_CPY && ggml_tensor->view_src != nullptr &&
-            ggml_nbytes(ggml_tensor) != ggml_nbytes(ggml_tensor->view_src)) {
-            output_shape = GgmlOvDecoder::get_shape(ggml_tensor->view_src);
-            output_data = ggml_tensor->view_src->data;
-        } else {
-            output_shape = GgmlOvDecoder::get_shape(ggml_tensor);
-            if (ggml_tensor->op == GGML_OP_GATED_DELTA_NET && ggml_tensor->op_params[0] > 1) {
-                const auto * value = ggml_tensor->src[2];
-                const int64_t valid_count = std::min<int64_t>(value->ne[2], ggml_tensor->op_params[0]);
-                output_shape[2] = (value->ne[2] + valid_count * value->ne[0]) * value->ne[3];
-            }
+        output_shape = GgmlOvDecoder::get_shape(ggml_tensor);
+        if (ggml_tensor->op == GGML_OP_GATED_DELTA_NET && ggml_tensor->op_params[0] > 1) {
+            const auto * value = ggml_tensor->src[2];
+            const int64_t valid_count = std::min<int64_t>(value->ne[2], ggml_tensor->op_params[0]);
+            output_shape[2] = (value->ne[2] + valid_count * value->ne[0]) * value->ne[3];
         }
     }
 

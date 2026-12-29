@@ -75,40 +75,6 @@ static int extract_layer(const std::string & name) {
     return std::stoi(name.substr(begin + 2));
 }
 
-static ov::Output<ov::Node> reshape_flat_kv(const ov::Output<ov::Node> & kv_flat,
-                                            size_t view_offset_bytes,
-                                            size_t nb1_bytes,
-                                            int64_t n_head,
-                                            int64_t head_size,
-                                            const ov::Output<ov::Node> & attention_size) {
-    int64_t n_state = n_head * head_size;
-    int64_t layer_start_elem = (int64_t) (view_offset_bytes / (nb1_bytes / n_state));
-    // Dynamic slice: [layer_start_elem, layer_start_elem + n_kv * n_state)
-    auto start_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {layer_start_elem});
-    auto n_state_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {n_state});
-    // end = start + attention_size * n_state  (both static + dynamic)
-    auto kv_len_elems = std::make_shared<ov::op::v1::Multiply>(attention_size, n_state_c);
-    auto end_c = std::make_shared<ov::op::v1::Add>(start_c, kv_len_elems);
-    auto step_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-    auto axis_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
-    auto sliced = std::make_shared<ov::op::v8::Slice>(kv_flat, start_c, end_c, step_c, axis_c);
-
-    // KV cache is laid out as {n_kv, n_head, head_size} in memory
-    // Reshape to {1, n_kv, n_head, head_size}, then transpose to {1, n_head, n_kv, head_size}
-    // as required by SDPA.
-    auto one_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-    auto n_head_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {n_head});
-    auto head_size_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {head_size});
-    // reshape: {n_kv*n_state} -> {1, n_kv, n_head, head_size}
-    auto new_shape =
-        std::make_shared<ov::op::v0::Concat>(ov::OutputVector{one_c, attention_size, n_head_c, head_size_c}, 0);
-    auto reshaped = std::make_shared<ov::op::v1::Reshape>(sliced, new_shape, false);
-    // transpose: {1, n_kv, n_head, head_size} -> {1, n_head, n_kv, head_size}
-    auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-    auto ret = std::make_shared<ov::op::v1::Transpose>(reshaped, perm);
-    return ret;
-}
-
 OutputVector translate_flash_attn_ext(const NodeContext & context) {
     num_inputs_check(context, 3, 5);
     // Inputs are q, k, v, then the optional mask and sinks; supports_op rejects sinks without a mask
@@ -119,28 +85,14 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     const int op_case = context.get_op_case();
     ov::Output<ov::Node> k;
     ov::Output<ov::Node> v;
-    if (op_case != 4 && op_case != 5) {
+    if (op_case != 2 && op_case != 3) {
         k = context.get_input(1);
         v = context.get_input(2);
     }
     const auto k_cache = k;
     const auto v_cache = v;
 
-    if (op_case == 1 || op_case == 2) {
-        // Whole-buffer flat KV fallback (e.g. split graphs)
-        int64_t n_state_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[3];
-        int64_t n_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[1];
-        size_t nb1 = context.get_view_input_stride(1, 0)[2];
-        size_t offset = context.get_view_input_offset(1, 0);
-        ov::Output<ov::Node> attention_size;
-        if (op_case == 1) {
-            attention_size = context.get_input("attention_size");
-        } else {
-            attention_size = context.get_input("attention_size_static");
-        }
-        k = reshape_flat_kv(k, offset, nb1, n_head, n_state_head, attention_size);
-        v = reshape_flat_kv(v, offset, nb1, n_head, n_state_head, attention_size);
-    } else if (op_case == 3) {
+    if (op_case == 1) {
         // Scratch flat KV buffer (e.g. Whisper encoder kv_pad): K and V are already [1, 1, n_ctx, n_state].
         int64_t n_state_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[3];
         int64_t n_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[1];
@@ -148,22 +100,27 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
             auto new_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
                                                           std::vector<int64_t>{1, -1, n_head, n_state_head});
             auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+            if (auto conv = ov::as_type_ptr<ov::op::v0::Convert>(src.get_node_shared_ptr())) {
+                auto reshaped = std::make_shared<ov::op::v1::Reshape>(conv->input_value(0), new_shape, false);
+                auto converted = std::make_shared<ov::op::v0::Convert>(reshaped, src.get_element_type());
+                return std::make_shared<ov::op::v1::Transpose>(converted, perm);
+            }
             return std::make_shared<ov::op::v1::Transpose>(std::make_shared<ov::op::v1::Reshape>(src, new_shape, false),
                                                            perm);
         };
         k = reshape_kv_scratch(k);
         v = reshape_kv_scratch(v);
-    } else if (op_case == 4 || op_case == 5) {
-        // Per-layer 4-D virtual flat-KV slice: self-attention (op_case 4) or read-only cross-attention (op_case 5).
+    } else if (op_case == 2 || op_case == 3) {
+        // Per-layer 4-D virtual flat-KV slice: self-attention (op_case 2) or read-only cross-attention (op_case 3).
         auto k_info = context.get_flat_kv_node_info(1);
         auto v_info = context.get_flat_kv_node_info(2);
         FRONT_END_OP_CONVERSION_CHECK(k_info.has_value() && v_info.has_value(),
                                       "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case ", op_case);
         ov::Output<ov::Node> shared_perm;
         ov::Output<ov::Node> shared_split_lengths;
-        if (op_case == 4 && context.is_static()) {
+        if (op_case == 2 && context.is_static()) {
             shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-        } else if (op_case == 4) {
+        } else if (op_case == 2) {
             shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
                 ov::OutputVector{context.get_input("attention_size"),
                                  ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
@@ -191,9 +148,15 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
 
     ov::Output<ov::Node> mask;
     if (has_mask) {
-        mask = get_kq_mask_input(context, 3);
-        if (mask.get_element_type() != ov::element::f16) {
-            mask = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
+        const std::string mask_f16_key = "__sdpa_mask_f16_" + context.get_input_names()[3];
+        if (context.has_input(mask_f16_key)) {
+            mask = context.get_input(mask_f16_key);
+        } else {
+            mask = get_kq_mask_input(context, 3);
+            if (mask.get_element_type() != ov::element::f16) {
+                mask = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
+            }
+            context.put_shared(mask_f16_key, mask);
         }
     }
 
@@ -418,8 +381,14 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     // That kernel works on blocks of keys: a block fully masked with -inf for a row gives exp(-inf - -inf) = NaN,
     // which spreads to the row's result, so mask with a large finite value instead
     if (has_mask && ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()) {
-        mask = std::make_shared<ov::op::v1::Maximum>(
-            mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+        const std::string clamped_key = "__sdpa_mask_clamped_" + context.get_input_names()[3];
+        if (context.has_input(clamped_key)) {
+            mask = context.get_input(clamped_key);
+        } else {
+            mask = std::make_shared<ov::op::v1::Maximum>(
+                mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+            context.put_shared(clamped_key, mask);
+        }
     }
 
     constexpr auto causal = false;
