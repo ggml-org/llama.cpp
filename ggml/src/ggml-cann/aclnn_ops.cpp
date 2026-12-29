@@ -1331,17 +1331,17 @@ void ggml_cann_rms_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
         1.0f  // value
     );
 
-    // build rstd.
-    int64_t acl_rstd_ne[] = { src->ne[1], src->ne[2], src->ne[3] };
-    size_t  acl_rstd_nb[GGML_MAX_DIMS - 1];
+    // build rstd (CANN 9.3 requires 4D rstd matching x dims; normalized dim = 1).
+    int64_t acl_rstd_ne[] = { 1, src->ne[1], src->ne[2], src->ne[3] };
+    size_t  acl_rstd_nb[GGML_MAX_DIMS];
     // rstd will always be F32.
     acl_rstd_nb[0] = sizeof(float);
-    for (int i = 1; i < GGML_MAX_DIMS - 1; i++) {
+    for (int i = 1; i < GGML_MAX_DIMS; i++) {
         acl_rstd_nb[i] = acl_rstd_nb[i - 1] * acl_rstd_ne[i - 1];
     }
     acl_tensor_ptr acl_rstd =
         get_cache_acl_tensor(ctx, &ctx.rms_norm_zero_tensor_cache.cache, ctx.rms_norm_zero_tensor_cache.size,
-                             acl_rstd_ne, acl_rstd_nb, GGML_TYPE_F32, GGML_MAX_DIMS - 1,
+                             acl_rstd_ne, acl_rstd_nb, GGML_TYPE_F32, GGML_MAX_DIMS,
                              0.0f  // value
         );
 
