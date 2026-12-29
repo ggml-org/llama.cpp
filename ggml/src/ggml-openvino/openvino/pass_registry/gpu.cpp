@@ -28,6 +28,8 @@ void register_gpu_passes(ov::pass::Manager & manager, const GraphTraits & traits
         // weight (gemma-4). It only matches that shape and only when the experts carry an
         // integer zero point, so it is a no-op on the separate-gate/up models above.
         manager.register_pass<pass::FuseMoeCompressedFusedGateUp>();
+        // gpt-oss: biases and SWIGLU_OAI, GEMM2_BIAS_SWIGLU_CLAMP
+        manager.register_pass<pass::FuseMoeCompressedGptOss>();
     }
 
     // f16 range: apply a scalar scale before a weight MatMul instead of after it (granite residual_scale).

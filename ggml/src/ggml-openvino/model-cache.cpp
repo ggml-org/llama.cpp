@@ -12,6 +12,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -371,6 +372,50 @@ std::string ggml_openvino_model_cache_temp_path(const std::string & path) {
     return path + ".tmp." + std::to_string(pid) + "." + std::to_string(ggml_time_us());
 }
 
+std::string ggml_openvino_model_cache_source_manifest_path(const std::string & manifest_path) {
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = getpid();
+#endif
+    return manifest_path + ".source.tmp." + std::to_string(pid);
+}
+
+void ggml_openvino_model_cache_remove_stale_temps(const std::string & dir) {
+    // A live writer keeps its file's write time current, so only files older than an hour are left over.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().string().find(".tmp.") == std::string::npos) {
+            continue;
+        }
+        std::error_code ec2;
+        const auto t = fs::last_write_time(it->path(), ec2);
+        if (!ec2 && now - t > std::chrono::hours(1)) {
+            fs::remove(it->path(), ec2);
+        }
+    }
+}
+
+bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
+                                       const std::string & blob_path,
+                                       const std::string & manifest_tmp,
+                                       const std::string & manifest_path) {
+#ifdef _WIN32
+    // std::rename does not replace an existing file on Windows, which would keep a stale blob.
+    std::remove(manifest_path.c_str());
+    std::remove(blob_path.c_str());
+#endif
+    if (std::rename(blob_tmp.c_str(), blob_path.c_str()) == 0 &&
+        std::rename(manifest_tmp.c_str(), manifest_path.c_str()) == 0) {
+        return true;
+    }
+    std::remove(blob_tmp.c_str());
+    std::remove(manifest_tmp.c_str());
+    return false;
+}
+
 uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & device,
                                          bool fa,
@@ -395,7 +440,18 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Version 16 keeps a KV cache read by several layers (gemma-4 KV sharing) out of the 4-D layout.
     // Version 17 gathers the addends of a post-norm residual before its Add on GPU (gemma-3 f16 overflow).
     // Version 18 tells apart sliding-window and full-attention layer groups of equal size (gpt-oss) when the windowed cache is as large as the full one.
-    h = fnv1a_u64(h, 18);
+    // Version 19 keeps 8-bit (Q5_0/Q5_1/Q8_0) MoE experts on GPU (were Q4_0_64).
+    // Version 20 keeps an 8-bit token_embd/output on GPU (was Q8_0_C).
+    // Version 21 sends Q8_0 MoE experts to Q4_1_64 on GPU.
+    // Version 22 stores a Q3_K token_embd as q4_0_128 on the NPU (was Q8_0_C).
+    // Version 23 uses the tanh GELU for GEGLU (was erf).
+    // Version 24 loads MXFP4 MoE experts as i4 on GPU (were raw blocks on the CPU).
+    // Version 25 fuses the gpt-oss MoE block into MOECompressed on GPU.
+    // Version 26 keeps Q8_0 at channel-wise INT8 under q4_asym64_all.
+    // Version 27 restores group-64 INT4 for aligned Q8_0 experts under q4_asym64_all.
+    // Version 28 leaves MoE experts without a zero point unfused on GPU.
+    // Version 29 reshapes the flash attention output again when a reshape returns it to its shape (Qwen3.5 attention gate).
+    h = fnv1a_u64(h, 29);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
@@ -419,6 +475,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // graphs that share weights but differ structurally).
     h = fnv1a_u64(h, static_cast<uint64_t>(cgraph->n_nodes));
     bool has_gdn = false;
+    bool has_moe = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
@@ -426,6 +483,7 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
         has_gdn = has_gdn || node->op == GGML_OP_GATED_DELTA_NET;
+        has_moe = has_moe || node->op == GGML_OP_MUL_MAT_ID;
     }
     if (has_gdn && ggml_openvino_is_npu()) {
         // The GDN q pre-scale factor is a constant in the graph (0: no pre-scale).
@@ -433,6 +491,10 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, &q_scale, sizeof(q_scale));
         // GDN graphs switch to the PLUGIN compiler unless the environment sets the compiler type.
         h = fnv1a_u64(h, ggml_openvino_npu_gdn_uses_plugin_compiler() ? 1u : 0u);
+    }
+    if (has_moe && ggml_openvino_is_npu()) {
+        // NPUW compiles the routed experts for this many prefill tokens per call.
+        h = fnv1a_u64(h, static_cast<uint64_t>(ggml_openvino_npu_moe_token_chunk()));
     }
 
     // Weights: the model identity.
@@ -662,9 +724,10 @@ std::shared_ptr<ggml_openvino_weights_layout> ggml_openvino_model_cache_write_we
     }
 
     // Publish the data file first and its size record last, so a valid record always describes a complete file.
-    const std::string data_tmp = path + ".tmp";
+    ggml_openvino_model_cache_remove_stale_temps(std::filesystem::path(path).parent_path().string());
+    const std::string data_tmp = ggml_openvino_model_cache_temp_path(path);
     const std::string meta_path = path + ".meta";
-    const std::string meta_tmp = meta_path + ".tmp";
+    const std::string meta_tmp = ggml_openvino_model_cache_temp_path(meta_path);
     {
         std::ofstream f(data_tmp, std::ios::binary | std::ios::trunc);
         if (!f.is_open()) {
@@ -694,8 +757,10 @@ std::shared_ptr<ggml_openvino_weights_layout> ggml_openvino_model_cache_write_we
             return nullptr;
         }
     }
+#ifdef _WIN32
     // std::rename does not replace an existing file on Windows.
     ggml_openvino_model_cache_remove_weights(path);
+#endif
     if (std::rename(data_tmp.c_str(), path.c_str()) != 0 || std::rename(meta_tmp.c_str(), meta_path.c_str()) != 0) {
         std::remove(data_tmp.c_str());
         std::remove(meta_tmp.c_str());

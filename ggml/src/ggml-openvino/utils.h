@@ -5,9 +5,12 @@
 #include "ggml-openvino-extra.h"
 #include "ggml-openvino.h"
 #include "model-cache.h"
+#include "openvino/paged_gdn_fusion.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <list>
 #include <map>
@@ -16,6 +19,7 @@
 #include <openvino/runtime/core.hpp>
 #include <openvino/runtime/infer_request.hpp>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,7 +27,8 @@
 #include <vector>
 
 // Cache key for a translated/compiled graph. Node count plus the two end node names identify a
-// graph during inference, where the same few graphs repeat for the whole session. The list of
+// graph during inference, where the same few graphs repeat for the whole session. The model inputs
+// and outputs take their names from the tensors, so a hash of all node and leaf names is included. The list of
 // external input names below tells those apart more precisely, but it walks every node and every
 // src slot, so it is built only when GGML_OPENVINO_FULL_GRAPH_KEY is set. Sampler row names are
 // always included, along with weight allocation generations. Static or unqualified image graphs
@@ -38,17 +43,32 @@ struct graph_key {
     std::vector<std::string> input_srcs;
     // Process-local identities used only by the private cache key.
     std::vector<size_t> weight_buffer_ids;
+    // ggml names an unnamed node by its graph index (node_<n>), so these names can differ between graphs with the same ends.
+    size_t names_hash = 0;
 
-    graph_key(const ggml_cgraph * cgraph, bool include_inputs = false, bool dynamic_vision = false) :
+    graph_key(const ggml_cgraph * cgraph, bool is_static, bool include_inputs = false, bool dynamic_vision = false) :
         n_nodes(cgraph->n_nodes), n_leaves(cgraph->n_leafs) {
         if (n_nodes > 0) {
             first_node_name = cgraph->nodes[0]->name;
             last_node_name = cgraph->nodes[n_nodes - 1]->name;
         }
 
+        std::vector<const ggml_tensor *> graph_nodes(cgraph->nodes, cgraph->nodes + cgraph->n_nodes);
+        std::sort(graph_nodes.begin(), graph_nodes.end());
+
         std::unordered_set<ggml_backend_buffer_t> weight_buffers;
+        std::unordered_set<const ggml_tensor *> recorded_inp_raw;
+        std::unordered_set<const ggml_tensor *> dynamic_activation_inputs;
+        std::vector<std::pair<size_t, const ggml_tensor *>> external_inputs;
+        auto add_name = [this](const char * name) {
+            names_hash ^= std::hash<std::string_view>{}(name) + 0x9e3779b9 + (names_hash << 6) + (names_hash >> 2);
+        };
+        for (int i = 0; i < n_leaves; ++i) {
+            add_name(cgraph->leafs[i]->name);
+        }
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
+            add_name(node->name);
             if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
                 // Node precision guards are part of the compiled graph, including in the dynamic disk cache.
                 input_srcs.push_back("f32_matmul_" + std::to_string(i));
@@ -61,12 +81,30 @@ struct graph_key {
                     continue;
                 }
                 const auto * root = src->view_src ? src->view_src : src;
+                if (!dynamic_vision && (root->flags & GGML_TENSOR_FLAG_INPUT) &&
+                    std::strcmp(root->name, "inp_raw") == 0 && recorded_inp_raw.insert(root).second) {
+                    std::string shape = "inp_raw:";
+                    for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                        shape += ":" + std::to_string(root->ne[dim]);
+                    }
+                    input_srcs.push_back(std::move(shape));
+                }
                 const auto buffer = root->buffer;
                 if (buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     weight_buffers.insert(buffer).second) {
                     const auto id = ggml_backend_openvino_buffer_get_ctx_id(buffer);
                     if (id != 0) {
                         weight_buffer_ids.push_back(id);
+                    }
+                }
+                if ((src->op != GGML_OP_NONE || strchr(src->name, '#') != nullptr) &&
+                    !std::binary_search(graph_nodes.begin(), graph_nodes.end(), src) &&
+                    !(buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+                    external_inputs.emplace_back(input_srcs.size(), src);
+                    input_srcs.emplace_back();
+                    if (!is_static &&
+                        (GgmlOvDecoder::is_inp_emb(src, node) || GgmlOvDecoder::is_activation_input(src, node))) {
+                        dynamic_activation_inputs.insert(src);
                     }
                 }
             }
@@ -98,6 +136,16 @@ struct graph_key {
             }
         }
 
+        // The decoder marks the token axis of external embedding inputs dynamic for all their consumers.
+        for (const auto & [index, src] : external_inputs) {
+            const bool dynamic_tokens = dynamic_activation_inputs.count(src) != 0;
+            std::string shape = std::string("split_input_") + src->name;
+            for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+                shape += ":" + std::to_string(dim == 1 && dynamic_tokens ? -1 : src->ne[dim]);
+            }
+            input_srcs[index] = std::move(shape);
+        }
+
         static const bool full_key = ggml_openvino_getenv_int("GGML_OPENVINO_FULL_GRAPH_KEY") != 0;
         if (!full_key && !include_inputs) {
             return;
@@ -126,7 +174,7 @@ struct graph_key {
         return n_nodes == other.n_nodes && n_leaves == other.n_leaves &&
                first_node_name == other.first_node_name &&
                last_node_name == other.last_node_name && input_srcs == other.input_srcs &&
-               weight_buffer_ids == other.weight_buffer_ids;
+               weight_buffer_ids == other.weight_buffer_ids && names_hash == other.names_hash;
     }
 };
 
@@ -144,6 +192,7 @@ struct graph_key_hash {
         for (const auto id : key.weight_buffer_ids) {
             hash ^= std::hash<size_t>{}(id) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         }
+        hash ^= key.names_hash + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         return hash;
     }
 };
@@ -180,7 +229,13 @@ struct decoder_runtime_ctx {
     std::shared_ptr<GgmlOvDecoder> ptr;
     // key of ptr's model in ov_compiled_model_cache, to drop it when the graph is converted again
     std::string shared_key;
-    std::vector<std::pair<std::string, ov::VariableState>> replay_writebacks;
+    ov::frontend::ggml::PagedGdnBanks paged_gdn_banks;
+    bool replay_state_alias_supported = false;
+
+    // Dynamic path: the request of ptr's compiled model and the names of its inputs and outputs.
+    std::shared_ptr<ov::InferRequest> infer_request;
+    std::vector<std::string> input_names;
+    std::vector<std::string> output_names;
 
     // Static path: the compiled models of this graph with their requests (ov_graph_compute_static).
     std::map<ov_static_variant_key, ov_static_variant> variants;
@@ -202,6 +257,7 @@ struct ov_compiled_graph {
     ov::CompiledModel decode;
     std::vector<std::string> input_names;
     std::vector<std::string> output_names;
+    bool replay_state_alias_supported = false;
 };
 
 // Only compilation and cache publication use this mutex. Requests, decoders and
@@ -221,16 +277,21 @@ struct ov_runtime_context {
     mutable std::mutex ctx_mutex;
     std::string device;
     bool stateful;
-    std::unordered_map<graph_key, std::shared_ptr<decoder_runtime_ctx>, graph_key_hash> decoder_cache;
-    std::unordered_map<graph_key, std::shared_ptr<ov::InferRequest>, graph_key_hash> infer_request_cache;
-    std::unordered_map<graph_key, std::vector<std::string>, graph_key_hash> ov_input_names_cache;
-    std::unordered_map<graph_key, std::vector<std::string>, graph_key_hash> ov_output_names_cache;
+    // Static prefill chunk of this backend, set from its first graph, so all graphs of one model use the same size
+    int prefill_chunk_size = 0;
+    struct cache_slot {
+        std::shared_ptr<decoder_runtime_ctx> ctx;
+        std::list<graph_key>::iterator lru;
+    };
+
+    std::unordered_map<graph_key, cache_slot, graph_key_hash> decoder_cache;
     // LRU order of decoder_cache's keys, oldest (least recently used) at the front. A pipeline
     // that interleaves distinct graph shapes every call -- e.g. DFlash cycling target/draft/
     // injection graphs every round -- needs a slot per shape open at once; a single-entry cache
     // would evict and recompile all of them, every call, forever.
     std::list<graph_key> lru_keys;
-    static constexpr size_t max_cached_graphs = 8;
+    // -sm tensor gives each device 2 * n_layer + 1 graphs per token. 256 holds them for up to 127 layers.
+    static constexpr size_t max_cached_graphs = 256;
     size_t stateful_kv_size;
     std::map<std::string, std::string> kv_state_input_name_map;
     // compute-only copies of graphs that carry unselected ggml_build_forward_select() branches
@@ -242,41 +303,30 @@ struct ov_runtime_context {
 
     ov_runtime_context() : device("CPU"), stateful(false), stateful_kv_size(0) {}
 
-    // Mark `key` as the most recently used entry. Call on every cache hit and after inserting a
-    // new entry, so eviction always picks the graph shape that has gone longest unused.
-    void touch_locked(const graph_key & key) {
-        lru_keys.remove(key);
+    // Returns the entry of `key` and marks it as the most recently used, or nullptr when there is none.
+    std::shared_ptr<decoder_runtime_ctx> find_locked(const graph_key & key) {
+        auto it = decoder_cache.find(key);
+        if (it == decoder_cache.end()) {
+            return nullptr;
+        }
+        lru_keys.splice(lru_keys.end(), lru_keys, it->second.lru);
+        return it->second.ctx;
+    }
+
+    // Adds a new entry for `key`. A full cache first drops the graph shape that has gone longest unused.
+    std::shared_ptr<decoder_runtime_ctx> add_locked(const graph_key & key) {
+        while (!lru_keys.empty() && decoder_cache.size() >= max_cached_graphs) {
+            decoder_cache.erase(lru_keys.front());
+            lru_keys.pop_front();
+        }
+        auto ctx = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
         lru_keys.push_back(key);
-    }
-
-    // Drop the least recently used graph shape's compiled model and its associated per-key
-    // caches. Leaves every other shape's compiled model intact.
-    void evict_lru_locked() {
-        if (lru_keys.empty()) {
-            return;
-        }
-        graph_key victim = lru_keys.front();
-        lru_keys.pop_front();
-        decoder_cache.erase(victim);
-        infer_request_cache.erase(victim);
-        ov_input_names_cache.erase(victim);
-        ov_output_names_cache.erase(victim);
-    }
-
-    // Make room for one more graph shape if the cache is at capacity, then mark `key` as most
-    // recently used. Call right after inserting `key` into decoder_cache.
-    void admit_locked(const graph_key & key) {
-        while (decoder_cache.size() > max_cached_graphs) {
-            evict_lru_locked();
-        }
-        touch_locked(key);
+        decoder_cache.insert_or_assign(key, cache_slot{ctx, std::prev(lru_keys.end())});
+        return ctx;
     }
 
     void clear_caches_locked() {
         decoder_cache.clear();
-        infer_request_cache.clear();
-        ov_input_names_cache.clear();
-        ov_output_names_cache.clear();
         lru_keys.clear();
         kv_state_input_name_map.clear();
         stateful_kv_size = 0;
@@ -312,14 +362,6 @@ std::vector<T> pad_input(const T * data,
     return padded;
 }
 
-template <typename T>
-std::vector<T> pad_input(const ggml_tensor * tensor, size_t padded_rows, size_t padded_cols, T pad_value) {
-    return pad_input<T>(reinterpret_cast<const T *>(tensor->data),
-                        static_cast<size_t>(tensor->ne[1]),  // rows
-                        static_cast<size_t>(tensor->ne[0]),  // cols
-                        padded_rows, padded_cols, pad_value);
-}
-
 const ggml_tensor * find_inp_pos_tensor(struct ggml_cgraph * cgraph);  // nullptr when the graph has none
 
 const ggml_tensor * get_inp_pos_tensor(struct ggml_cgraph * cgraph);
@@ -328,7 +370,7 @@ int64_t get_inp_pos_n_tokens(struct ggml_cgraph * cgraph, const ggml_tensor * in
 
 bool get_is_prefill(struct ggml_cgraph * cgraph, const ggml_tensor * inp_pos);
 
-bool is_naive(struct ggml_cgraph * cgraph);
+bool is_naive(struct ggml_cgraph * cgraph, bool is_static);
 
 /**
  * @brief Heuristically checks whether the given computation graph is a split-model fragment.

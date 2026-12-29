@@ -250,7 +250,7 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
             ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, num_heads, -1, head_size});
         auto out_4d = std::make_shared<ov::op::v1::Reshape>(attn, out_4d_shape, true);
 
-        // The standard SDPA path's downstream is Transpose(0,2,1,3) → Convert(f32).
+        // The standard SDPA path's downstream is Transpose(0,2,1,3) -> Convert(f32).
         // Replicate it here so callers see the same output layout/dtype.
         res = std::make_shared<ov::op::v1::Transpose>(
             out_4d, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
@@ -258,7 +258,7 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         return rename_outputs_with_suffix({res}, context.get_name());
     }
 
-    // Default path: explicit Broadcast → SDPA. Kept as the fallback because
+    // Default path: explicit Broadcast -> SDPA. Kept as the fallback because
     // (a) it goes through the GPU plugin's micro-SDPA fast path (FlashAttention
     // tiles via DPAS), and (b) the manual path above is still being validated.
     auto tile_kv = [&](int64_t n_heads, int64_t n_heads_kv, int64_t hs, ov::Output<Node> kv, bool transposed = false) {

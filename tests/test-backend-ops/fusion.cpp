@@ -1095,6 +1095,7 @@ struct test_situ : public test_case {
     const std::array<int64_t, 3> ne; // n_ff, n_expert_used, n_tokens
     const float beta;
     const float lb;
+    const ggml_type type;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1104,13 +1105,19 @@ struct test_situ : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(ne, beta, lb);
+        return VARS_TO_STR4(type, ne, beta, lb);
     }
 
-    test_situ(std::array<int64_t, 3> ne = {1152, 8, 1}, float beta = 4.0f, float lb = 25.0f) : ne(ne), beta(beta), lb(lb) {}
+    // the unfused BF16 chain rounds after each of its 9 ops, the fused kernel once: NMSE ~9e-6
+    double max_nmse_err() override {
+        return type == GGML_TYPE_F32 ? test_case::max_nmse_err() : 5e-5;
+    }
+
+    test_situ(std::array<int64_t, 3> ne = {1152, 8, 1}, float beta = 4.0f, float lb = 25.0f, ggml_type type = GGML_TYPE_F32)
+        : ne(ne), beta(beta), lb(lb), type(type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2]);
+        ggml_tensor * gu = ggml_new_tensor_3d(ctx, type, 2*ne[0], ne[1], ne[2]);
         ggml_set_name(gu, "gate_up");
         gu = ggml_scale(ctx, gu, 1.0f);
 
@@ -1329,11 +1336,15 @@ struct test_short_conv : public test_case {
 
 // the depth mix of Inkling 2 as mix() builds it: states = [stack; rms_norm(cur)], softmax of the scores against Q queries,
 // the weighted sum as [n, Q, T]; shared_norm: the norm of cur also has another use, so it is computed before the mix
+// mm: the weighted sum is a mul_mat over a transposed copy of the states, as for BF16 states, else an OUT_PROD
 struct test_depth_mix : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
     const int64_t cur_pad;
     const int64_t cur_off;
+    const ggml_type type_in;  // stack and cur
+    const ggml_type type_out; // the result
+    const bool      mm;
 
     std::vector<ggml_tensor *> verify;
 
@@ -1346,12 +1357,15 @@ struct test_depth_mix : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR7(n, B, Q, T, shared_norm, cur_pad, cur_off);
+        return VARS_TO_STR10(type_in, type_out, mm, n, B, Q, T, shared_norm, cur_pad, cur_off);
     }
 
     test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, int64_t cur_pad = 0,
-                    int64_t cur_off = 0)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off) {}
+                    int64_t cur_off = 0, ggml_type type_in = GGML_TYPE_F32, ggml_type type_out = GGML_TYPE_F32, bool mm = false)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off), type_in(type_in), type_out(type_out), mm(mm) {
+        // OUT_PROD reads and writes F32
+        GGML_ASSERT(mm || (type_in == GGML_TYPE_F32 && type_out == GGML_TYPE_F32));
+    }
 
     double max_nmse_err() override {
         return 5e-4;
@@ -1359,15 +1373,15 @@ struct test_depth_mix : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
-        ggml_tensor * stack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, B, T);
-        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n + cur_pad, T);
+        ggml_tensor * stack = ggml_new_tensor_3d(ctx, type_in, n, B, T);
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, type_in, n + cur_pad, T);
         ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, Q);
         ggml_set_name(stack, "stack");
         ggml_set_name(cur, "cur");
 
         // the rows of cur are cur_pad elements apart and start cur_off elements into the row (cur_off <= cur_pad)
         ggml_tensor * cur_rows = cur_pad == 0 ? ggml_reshape_3d(ctx, cur, n, 1, T) :
-            ggml_view_3d(ctx, cur, n, 1, T, cur->nb[1], cur->nb[1], cur_off * sizeof(float));
+            ggml_view_3d(ctx, cur, n, 1, T, cur->nb[1], cur->nb[1], cur_off * ggml_type_size(type_in));
 
         ggml_tensor * norm = ggml_rms_norm(ctx, cur_rows, 1e-6f);
         if (shared_norm) {
@@ -1381,7 +1395,15 @@ struct test_depth_mix : public test_case {
         ggml_tensor * states  = ggml_concat(ctx, stack, norm, 1);
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
-        ggml_tensor * out     = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
+        ggml_tensor * out     = nullptr;
+        if (mm) {
+            const ggml_type prev = ggml_get_compute_type(ctx);
+            ggml_set_compute_type(ctx, type_out);
+            out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+            ggml_set_compute_type(ctx, prev);
+        } else {
+            out = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
+        }
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
@@ -3434,18 +3456,26 @@ struct test_mul_mat_epilogue : public test_case {
     // The weight scale: 0 none, 1 one value, 2 one per row, 3 one per row in a strided view. The
     // mat-vec applies 1 and 2 before the epilogue; 3 is applied by a later dispatch.
     const int weight_scale;
+    // With n_head > 1, b has n_head matrices, like the heads in attention, and a has n_head / gqa.
+    // per permutes a and b like in test_mul_mat. With k_v > 0, a is a view of the first k columns of
+    // rows of k_v columns.
+    const int64_t n_head;
+    const int64_t gqa;
+    const std::array<int64_t, 4> per;
+    const int64_t k_v;
 
     test_mul_mat_epilogue(ggml_type type_a, int64_t m, int64_t n, int64_t k, std::vector<std::string> ops,
-                          ggml_type type_operand = GGML_TYPE_F32, bool broadcast = false, int weight_scale = 0)
+                          ggml_type type_operand = GGML_TYPE_F32, bool broadcast = false, int weight_scale = 0,
+                          int64_t n_head = 1, int64_t gqa = 1, std::array<int64_t, 4> per = {0, 1, 2, 3}, int64_t k_v = 0)
         : type_a(type_a), m(m), n(n), k(k), ops(std::move(ops)), type_operand(type_operand), broadcast(broadcast),
-          weight_scale(weight_scale) {}
+          weight_scale(weight_scale), n_head(n_head), gqa(gqa), per(per), k_v(k_v) {}
 
     std::string vars() override {
         std::string chain;
         for (const std::string & op : ops) {
             chain += (chain.empty() ? "" : "+") + op;
         }
-        return VARS_TO_STR8(type_a, m, n, k, chain, type_operand, broadcast, weight_scale);
+        return VARS_TO_STR12(type_a, m, n, k, chain, type_operand, broadcast, weight_scale, n_head, gqa, per, k_v);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -3502,8 +3532,21 @@ struct test_mul_mat_epilogue : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
-        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        // Create a and b with the permuted dimensions, then permute them back to the dimensions given by
+        // m, n, k, like test_mul_mat.
+        const bool permuted = per != std::array<int64_t, 4>{0, 1, 2, 3};
+        GGML_ASSERT(!permuted || k_v == 0); // not handled
+        const int64_t ne_a[4] = {k_v != 0 ? k_v : k, m, n_head / gqa, 1};
+        const int64_t ne_b[4] = {k,                  n, n_head,       1};
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, ne_a[per[0]], ne_a[per[1]], ne_a[per[2]], ne_a[per[3]]);
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne_b[per[0]], ne_b[per[1]], ne_b[per[2]], ne_b[per[3]]);
+        if (permuted) {
+            a = ggml_permute(ctx, a, per[0], per[1], per[2], per[3]);
+            b = ggml_permute(ctx, b, per[0], per[1], per[2], per[3]);
+        }
+        if (k_v != 0) {
+            a = ggml_view_3d(ctx, a, k, m, n_head / gqa, a->nb[1], a->nb[2], 0);
+        }
         ggml_tensor * s = nullptr;
         if (weight_scale == 1) {
             s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
@@ -3525,6 +3568,11 @@ struct test_mul_mat_epilogue : public test_case {
             }
             if (op == "sqr") {
                 x = ggml_sqr(ctx, x);
+                continue;
+            }
+            if (op == "permute_cont") {
+                // [m, n, n_head] -> [m, n_head, n], like the attention output
+                x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
                 continue;
             }
             if (op == "scale") {
@@ -4347,6 +4395,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
     }
     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
+    test_cases.emplace_back(new test_situ({1152, 8, 32}, 4.0f, 25.0f, GGML_TYPE_BF16));
     for (bool with_w : { false, true }) {
         for (bool with_f : { false, true }) {
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {
@@ -4406,6 +4455,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 1));
     test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1));
+    // the weighted sum as a mul_mat: F32 states and one token, without the REPEAT
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 1, false, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true));
+    // BF16 stack and cur: a BF16 and an F32 result, Q = 1 and 3, n % 4 != 0
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 3, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_depth_mix(1001, 4, 3, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(1001, 4, 3, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_F32, true));
+    // BF16 rows of cur that start 4 bytes (scalar path) and 8 bytes (vector path) off a 16 byte boundary
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 2, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 4, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
@@ -4762,10 +4822,32 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
         }
     }
+    // Small-K matmul with contiguous and strided, broadcast inputs.
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 5, {"add", "silu", "mul"}));
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 8, {"add", "permute_cont"}, GGML_TYPE_F32, true, 0,
+                                                          4, 2, {0, 2, 1, 3}));
+    }
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 3, 37, 5, {"scale"}, GGML_TYPE_F32, false, 2));
+    }
+
     // fusable ops after an outer product
     for (bool query : {false, true}) {
         for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{}, {"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"}}) {
             test_cases.emplace_back(new test_out_prod_epilogue(query, ops));
+        }
+    }
+    // The attention mat-vecs without flash attention: K*Q with K and Q permuted, and V*KQ with V a
+    // view of the transposed V cache.
+    for (bool permuted : {true, false}) {
+        for (auto [n_head, gqa] : std::vector<std::pair<int64_t, int64_t>>{{8, 1}, {8, 4}}) {
+            for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{
+                    {"add"}, {"add", "add"}, {"scale", "tanh", "scale"}, {"permute_cont"}, {"add", "permute_cont"}}) {
+                const std::array<int64_t, 4> per = permuted ? std::array<int64_t, 4>{0, 2, 1, 3} : std::array<int64_t, 4>{0, 1, 2, 3};
+                test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_F16, 256, 1, 128, ops, GGML_TYPE_F32, false, 0,
+                                                                  n_head, gqa, per, permuted ? 0 : 256));
+            }
         }
     }
     for (const char * mode : {"scatter", "double_store", "empty_concat", "reshape_rms", "concat_rms", "inplace_branch",
@@ -4982,6 +5064,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // NVFP4 with experts, without and with per-expert weight scales.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,       150,  2560, 256, true, 16, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4,  GGML_GLU_OP_SWIGLU,        17,  5120, 256, true, 16, 8, true,  false, true, true));
+    // Q4_K, Q5_K and IQ4_XS experts with 8-47 tokens per expert: the pipelined MoE kernel on sm_12x, else mul_mat_q.
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 48, 384, 768, true, 16, 8, false));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 48, 384, 768, true, 16, 8, false, false, true, false, { 4, 2 }, false, GGML_TYPE_F32, GGML_TYPE_BF16));
+    }
     // NVFP4 with 8-bit activations requested (W4A16 checkpoints), without and with weight scales.
     test_cases.emplace_back(new test_mul_mat_fusion_w4a8(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 150,  2560, 256, true, 16, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion_w4a8(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 150, 40960, 256, false, 1, 1, false, false, true, true, { 1, 1 }));

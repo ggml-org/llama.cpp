@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Local mirror of OpenVINO's ov::AlignedBuffer, ov::IBufferDescriptor and ov::create_base_descriptor, for the early weight release of GGML_OPENVINO_RELEASE_WEIGHTS.
+// Local mirror of OpenVINO's ov::AlignedBuffer, ov::IBufferDescriptor, ov::create_base_descriptor and ov::weight_sharing::Extension::hint_evict, for the early weight release of GGML_OPENVINO_RELEASE_WEIGHTS.
 //
 // The bodies are provided by the linked libopenvino.so; only the declarations are needed here, which avoids building with OpenVINO's developer headers (same approach as the internal ops in op/). The backend derives from ov::AlignedBuffer, so the data members and the order of the virtual functions must stay in sync with
 //   openvino/src/core/dev_api/openvino/runtime/aligned_buffer.hpp
@@ -77,6 +77,18 @@ protected:
 
 OPENVINO_API std::shared_ptr<IBufferDescriptor>
 create_base_descriptor(size_t id, size_t offset, const std::shared_ptr<ov::AlignedBuffer> & source_buffer);
+
+namespace op::v0 {
+class Constant;
+}  // namespace op::v0
+
+// openvino/src/core/dev_api/openvino/core/weight_sharing_util.hpp
+namespace weight_sharing {
+class OPENVINO_API Extension {
+public:
+    static void hint_evict(ov::op::v0::Constant & constant) noexcept;
+};
+}  // namespace weight_sharing
 
 }  // namespace ov
 #endif  // GGML_OPENVINO_HAS_EVICT_HINT
