@@ -1142,6 +1142,12 @@ static void test_filters(testing & t) {
         "\u4e2d|x\u4e2d\U0001F642"
     );
 
+    test_template(t, "replace equal byte lengths with different codepoint counts",
+        "{{ s|replace(face, pair) }}|{{ s.replace(face, pair, 1) }}",
+        {{"s", "\U0001F642\U0001F642"}, {"face", "\U0001F642"}, {"pair", "\u00e9\u00e9"}},
+        "\u00e9\u00e9\u00e9\u00e9|\u00e9\u00e9\U0001F642"
+    );
+
     if (!g_python_mode) {
         // Raw UTF-8 fragments cannot be passed through JSON to Python.
         test_template(t, "replace skips matches starting or ending inside a codepoint",
@@ -1172,6 +1178,12 @@ static void test_filters(testing & t) {
             "{{ s.replace(lead, 'x', 1) }}",
             {{"s", "\u4e2d\xe4"}, {"lead", "\xe4"}},
             "\u4e2dx"
+        );
+
+        test_template(t, "replace equal-length raw bytes keeps the original boundaries",
+            "{{ s|replace(tail, lead) }}|{{ s.replace(tail, lead, 2) }}",
+            {{"s", "\x80\x80\x80"}, {"tail", "\x80"}, {"lead", "\xe4"}},
+            "\xe4\xe4\xe4|\xe4\xe4\x80"
         );
 
         test_template(t, "replace empty string keeps a truncated UTF-8 sequence together",

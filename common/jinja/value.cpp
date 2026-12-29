@@ -1015,6 +1015,21 @@ const func_builtins & value_string_t::get_builtins() const {
                     }
                     new_res.append(str, pos);
                     str.swap(new_res);
+                } else if (old_str.size() == new_str.size() &&
+                           (old_str.front() & 0xc0) != 0x80 && common_utf8_is_complete(old_str)) {
+                    // The needle cannot start or end inside a code point. Overwriting a match
+                    // leaves the unsearched suffix intact, even if the replacement is raw bytes.
+                    if (old_str.size() == 1 && count < 0) {
+                        std::replace(str.begin(), str.end(), old_str.front(), new_str.front());
+                    } else {
+                        while (count != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
+                            std::memcpy(str.data() + pos, new_str.data(), new_str.size());
+                            pos += old_str.size();
+                            if (count > 0) {
+                                --count;
+                            }
+                        }
+                    }
                 } else {
                     // Check boundaries in the original string, independent of the replacement text.
                     std::string new_res;
