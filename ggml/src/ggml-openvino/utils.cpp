@@ -3482,7 +3482,7 @@ static std::vector<ov_static_variant_key> static_variant_keys(const static_graph
 }
 
 // Fingerprint salt of every compiled model of a static graph.
-static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefill) {
+static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefill, bool is_cacheless_attn) {
     uint64_t base_extra = ggml_openvino_model_cache_extra_cfg(/*stateful=*/false, /*recurrent=*/false);
     base_extra = base_extra * 131 + (weightless_bank ? 3u : 0u);
     base_extra = ggml_openvino_model_cache_mix_string(base_extra,
@@ -3493,10 +3493,13 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
     base_extra = base_extra * 131 + (ggml_openvino_npu_kv_head_major_enabled() ? 1u : 0u);
     base_extra = base_extra * 131 + (kv_only_prefill ? 1u : 0u);
     for (const char * name : {"GGML_OPENVINO_NPU_CONFIG", "GGML_OPENVINO_NPU_COMPILE_CONFIG",
-                              "GGML_OPENVINO_NPU_ENCODER_CONFIG", "GGML_OPENVINO_NPU_COMPILER_TYPE",
-                              "GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL", "GGML_OPENVINO_NPUW_UNFOLD_IREQS",
-                              "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
+                              "GGML_OPENVINO_NPU_COMPILER_TYPE", "GGML_OPENVINO_NPUW_FUNCALL_FOR_ALL",
+                              "GGML_OPENVINO_NPUW_UNFOLD_IREQS", "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
         base_extra = ggml_openvino_model_cache_mix_string(base_extra, ggml_openvino_getenv_str(name));
+    }
+    if (is_cacheless_attn) {
+        base_extra = ggml_openvino_model_cache_mix_string(
+            base_extra, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_ENCODER_CONFIG"));
     }
     // the decode graph differs when on; mixed in only then, so existing cache keys stay the same
     if (ggml_openvino_npu_moe_device_routed_enabled()) {
@@ -3540,7 +3543,8 @@ static void static_select_weights(const static_graph_args & a, decoder_runtime_c
     char bank[96];
     if (own) {
         const uint64_t prefill_fp = static_variant_fp(a, e, static_variant_keys(a, true).front());
-        const uint64_t decode_fp = static_variant_fp(a, e, static_variant_keys(a, false).front());
+        const uint64_t decode_fp =
+            a.no_kv_cache ? prefill_fp : static_variant_fp(a, e, static_variant_keys(a, false).front());
         snprintf(bank, sizeof(bank), "ggml-wl-shared-%016llx-%016llx", static_cast<unsigned long long>(prefill_fp),
                  static_cast<unsigned long long>(decode_fp));
         e.weights_path = ggml_openvino_model_cache_weights_path(a.model_cache_dir, prefill_fp, decode_fp);
@@ -3939,7 +3943,12 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 ++attn_layers;
             }
         }
-        use_npuw_encoder = attn_layers >= 20;
+        const char * enc_cfg = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_ENCODER_CONFIG");
+        const bool enc_disables_npuw = enc_cfg != nullptr &&
+                                       (std::strstr(enc_cfg, "NPU_USE_NPUW=NO") != nullptr ||
+                                        std::strstr(enc_cfg, "NPU_USE_NPUW=0") != nullptr ||
+                                        std::strstr(enc_cfg, "NPU_USE_NPUW=FALSE") != nullptr);
+        use_npuw_encoder = attn_layers >= 20 && !enc_disables_npuw;
     }
     // Compile properties for this graph: shallow cacheless graphs compile on the plain NPU plugin, graphs with
     // GATED_DELTA_NET layers may switch the compiler (see npu_config.h), the others take the base config.
@@ -4047,7 +4056,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         entry->kv_only_prefill = kv_only_prefill;
         entry->decode_unfold = ggml_openvino_npu_decode_config(compile_config, device).count("NPUW_UNFOLD_IREQS") != 0;
         if (!model_cache_dir.empty()) {
-            entry->cache_base_extra = static_cache_base_extra(weightless_bank, kv_only_prefill);
+            entry->cache_base_extra = static_cache_base_extra(weightless_bank, kv_only_prefill, no_kv_cache);
         }
         if (weightless_bank) {
             // Only a graph exported with weights differing from the model file has its own file.
@@ -4307,7 +4316,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 const auto out_type = ggml_decoder->get_ov_type(ggml_tensor);
                 const size_t expected_bytes = ov::shape_size(expected_shape) * out_type.size();
                 const size_t ggml_bytes = ggml_nbytes(ggml_tensor);
-                if (expected_bytes != ggml_bytes && expected_shape.size() == 4) {
+                if (expected_bytes != ggml_bytes && expected_shape.size() == 4 && ggml_is_contiguous(ggml_tensor)) {
                     const size_t chunk_sz = static_cast<size_t>(prefill_chunk_size);
                     const bool axis2_match = expected_shape[2] == chunk_sz &&
                                              ggml_tensor->ne[1] == inp_len &&

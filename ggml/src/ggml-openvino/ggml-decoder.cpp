@@ -649,6 +649,8 @@ static bool is_gdn_output_gate_view(const ggml_tensor * node, const ggml_cgraph 
     return false;
 }
 
+static const ggml_tensor * softmax_scores_source(const ggml_tensor * scores);
+
 int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const {
     int op_case = 0;
     switch (node->op) {
@@ -1104,6 +1106,24 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
             // s_copy defrag remainder writeback: gathered extra state rows copied back into the cache
             op_case = 3;
         } else if (plain_view) {
+            if (base->ne[1] == 1 && base->ne[2] == 1 && base->ne[3] == 1) {
+                for (int i = 0; i < m_cgraph->n_nodes; ++i) {
+                    const ggml_tensor * n = m_cgraph->nodes[i];
+                    const bool masked_fa =
+                        n->op == GGML_OP_FLASH_ATTN_EXT && n->src[3] != nullptr &&
+                        ((n->src[1] != nullptr && n->src[1]->view_src == base) ||
+                         (n->src[2] != nullptr && n->src[2]->view_src == base));
+                    const ggml_tensor * kq =
+                        (n->op == GGML_OP_SOFT_MAX && n->src[1] != nullptr) ? softmax_scores_source(n->src[0]) : nullptr;
+                    const bool masked_nfa = kq != nullptr && kq->op == GGML_OP_MUL_MAT && kq->src[0] != nullptr &&
+                                            kq->src[0]->op == GGML_OP_VIEW && kq->src[0]->view_src == base;
+                    if (masked_fa || masked_nfa) {
+                        throw std::runtime_error(
+                            "ggml-openvino: unsupported flat 1-D self-attention KV write outside flat-KV slice path: " +
+                            std::string(node->name));
+                    }
+                }
+            }
             op_case = 4;
         }
         break;
@@ -1359,6 +1379,13 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             return -1;
         }
 
+        auto is_flat_kv_view = [](const ggml_tensor * v) {
+            if (v == nullptr || v->op != GGML_OP_VIEW || v->view_src == nullptr) {
+                return false;
+            }
+            const ggml_tensor * b = v->view_src;
+            return b->op == GGML_OP_NONE && b->view_src == nullptr && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+        };
         switch (node->op) {
         case GGML_OP_FLASH_ATTN_EXT:
             if (node->src[0] == nullptr || node->src[1] == nullptr) {
@@ -1382,7 +1409,7 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                 break;
             case GGML_OP_VIEW:
                 // case 4: whisper - K is a direct non-contiguous VIEW_3D of a flat self-attention KV cache
-                if (node->src[1]->view_src != nullptr && node->src[3] != nullptr) {
+                if (is_flat_kv_view(node->src[1]) && node->src[3] != nullptr) {
                     return 4;
                 }
                 break;
@@ -1406,7 +1433,7 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             }
             // case 4: whisper (-nfa) - K is a direct non-contiguous VIEW_3D of a flat self-attention KV cache
             if (kq != nullptr && node->src[1] != nullptr && kq->op == GGML_OP_MUL_MAT && kq->src[0] != nullptr &&
-                kq->src[1] != nullptr && kq->src[0]->op == GGML_OP_VIEW && kq->src[0]->view_src != nullptr) {
+                kq->src[1] != nullptr && is_flat_kv_view(kq->src[0])) {
                 return 4;
             }
             break;
@@ -2984,7 +3011,6 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 m_flat_kv_bases.insert(base);
                 if (any_trans) {
                     m_flat_kv_transposed_write_bases.push_back(base);
-                    ggml_openvino_mark_flat_kv_token_major(base, true);
                 }
                 for (size_t il = 0; il < writes.size(); ++il) {
                     const auto & w = writes[il];
@@ -3045,7 +3071,6 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                                        self_kv_view_bindings.end());
         for (const auto * base : self_kv_trans_bases) {
             m_flat_kv_transposed_write_bases.push_back(base);
-            ggml_openvino_mark_flat_kv_token_major(base, true);
         }
         m_compute_params.flat_kv_write_head = shared_write_head;
         m_compute_params.flat_kv_write_len = shared_write_len;
@@ -3143,7 +3168,7 @@ void GgmlOvDecoder::detect_fused_sdpa_patterns() {
         auto rk = m_flat_kv_read_info.find({kq_it->second, 0});
         auto rv = m_flat_kv_read_info.find({node_idx, 0});
         if (rk != m_flat_kv_read_info.end() && rv != m_flat_kv_read_info.end() &&
-            rk->second.is_self == rv->second.is_self) {
+            rk->second.is_self == rv->second.is_self && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32) {
             info.q_name = get_tensor_ov_name(m_cgraph, Q);
             info.k_flat_kv = rk->second;
             info.v_flat_kv = rv->second;

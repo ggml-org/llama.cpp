@@ -1340,7 +1340,9 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
     };
 
     if (ggml_openvino_is_npu()) {
-        const int64_t chunk_rows = 64;
+        constexpr int64_t chunk_rows = 64;
+        static_assert(chunk_rows % 2 == 0,
+                      "chunk_rows must be even so nibble-packed u4 zero points do not share a byte across threads");
         const size_t n_chunks = static_cast<size_t>((n_rows + chunk_rows - 1) / chunk_rows);
         if (n_chunks > 1) {
             ov::parallel_nt(0, [&](const size_t ithr, const size_t nthr) {

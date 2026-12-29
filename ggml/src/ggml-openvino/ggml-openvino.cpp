@@ -405,8 +405,9 @@ struct ggml_backend_openvino_buffer_context {
     mutable std::mutex extras_mutex;
     std::map<const void *, uint64_t> weight_fingerprints;
     std::vector<ggml_openvino_source_mapping> source_mappings;
-    // Flat 1-D transposed-V KV tensors written in OpenVINO token-major layout (-nfa).
-    std::unordered_set<const void *> flat_kv_token_major_ptrs;
+    mutable std::mutex flat_kv_mutex;
+    // Flat 1-D transposed-V KV tensor byte ranges [ptr, ptr + size) written in OpenVINO token-major layout (-nfa).
+    std::unordered_map<const void *, size_t> flat_kv_token_major_ranges;
 
     // data is in the weight buffer registry
     bool weight_registered = false;
@@ -1478,6 +1479,29 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_openvino_erase_flat_kv_token_major_range(ggml_backend_openvino_buffer_context * ctx,
+                                                          const void * ptr,
+                                                          size_t size) {
+    if (ptr == nullptr || size == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->flat_kv_mutex);
+    if (ctx->flat_kv_token_major_ranges.empty()) {
+        return;
+    }
+    const auto begin = reinterpret_cast<uintptr_t>(ptr);
+    const auto end = begin + size;
+    for (auto it = ctx->flat_kv_token_major_ranges.begin(); it != ctx->flat_kv_token_major_ranges.end();) {
+        const auto base_begin = reinterpret_cast<uintptr_t>(it->first);
+        const auto base_end = base_begin + it->second;
+        if (begin < base_end && base_begin < end) {
+            it = ctx->flat_kv_token_major_ranges.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buffer,
                                                        ggml_tensor * tensor,
                                                        uint8_t value,
@@ -1486,7 +1510,7 @@ static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buf
     GGML_ASSERT(tensor != nullptr && tensor->data != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     ctx->n_writes++;
-    ctx->flat_kv_token_major_ptrs.erase(tensor->data);
+    ggml_openvino_erase_flat_kv_token_major_range(ctx, static_cast<const uint8_t *>(tensor->data) + offset, size);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, tensor, offset, nullptr, size, false);
     }
@@ -1741,7 +1765,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         }
     } else {
         // Non-weight tensor (KV cache, activations, etc.) - copy data. test-backend-ops also goes here
-        ctx->flat_kv_token_major_ptrs.erase(tensor->data);
+        ggml_openvino_erase_flat_kv_token_major_range(ctx, static_cast<const uint8_t *>(tensor->data) + offset, size);
         if (is_weight_buffer) {
             ggml_openvino_spill_before_weight_write(ctx, data, size);
         }
@@ -1860,7 +1884,7 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
     GGML_ASSERT(src != nullptr && dst != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     ctx->n_writes++;
-    ctx->flat_kv_token_major_ptrs.erase(dst->data);
+    ggml_openvino_erase_flat_kv_token_major_range(ctx, dst->data, ggml_nbytes(dst));
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, dst, 0, nullptr, ggml_nbytes(dst), false);
     }
@@ -1897,7 +1921,10 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
 static void ggml_backend_openvino_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     ctx->n_writes++;
-    ctx->flat_kv_token_major_ptrs.clear();
+    {
+        std::lock_guard<std::mutex> lock(ctx->flat_kv_mutex);
+        ctx->flat_kv_token_major_ranges.clear();
+    }
     GGML_ASSERT(ctx->data != nullptr);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, nullptr, 0, nullptr, ctx->size, false);
@@ -2229,10 +2256,11 @@ void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base, bool token
         return;
     }
     auto * ctx = static_cast<ggml_backend_openvino_buffer_context *>(base->buffer->context);
+    std::lock_guard<std::mutex> lock(ctx->flat_kv_mutex);
     if (token_major) {
-        ctx->flat_kv_token_major_ptrs.insert(base->data);
+        ctx->flat_kv_token_major_ranges[base->data] = ggml_nbytes(base);
     } else {
-        ctx->flat_kv_token_major_ptrs.erase(base->data);
+        ctx->flat_kv_token_major_ranges.erase(base->data);
     }
 }
 
@@ -2242,7 +2270,8 @@ bool ggml_openvino_is_flat_kv_token_major(const ggml_tensor * base) {
         return false;
     }
     const auto * ctx = static_cast<const ggml_backend_openvino_buffer_context *>(base->buffer->context);
-    return ctx->flat_kv_token_major_ptrs.count(base->data) != 0;
+    std::lock_guard<std::mutex> lock(ctx->flat_kv_mutex);
+    return ctx->flat_kv_token_major_ranges.count(base->data) != 0;
 }
 
 static void ggml_backend_openvino_free(ggml_backend_t backend) {
@@ -3223,6 +3252,16 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
 
         if (op->src[4] != nullptr && op->src[3] == nullptr) {
             return {false, "FLASH_ATTN_EXT with sinks but no mask is not supported"};
+        }
+        auto is_flat_kv_view = [](const ggml_tensor * v) {
+            if (v == nullptr || v->op != GGML_OP_VIEW || v->view_src == nullptr) {
+                return false;
+            }
+            const ggml_tensor * b = v->view_src;
+            return b->op == GGML_OP_NONE && b->view_src == nullptr && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
+        };
+        if (is_stateful_enabled() && (is_flat_kv_view(op->src[1]) || is_flat_kv_view(op->src[2]))) {
+            return {false, "FLASH_ATTN_EXT over a flat 1-D KV buffer is not supported in stateful execution"};
         }
         if (!is_supported_flash_attn_pattern(op)) {
             return {false, "FLASH_ATTN_EXT unsupported attention pattern"};

@@ -117,6 +117,16 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         FRONT_END_OP_CONVERSION_CHECK(k_info.has_value() && v_info.has_value(),
                                       "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case ", op_case);
         std::tie(k, v) = read_flat_kv_pair(context, *k_info, *v_info);
+    } else if (op_case == 0) {
+        const auto k_ps = k.get_partial_shape();
+        const auto q_ps = q_f32.get_partial_shape();
+        const bool flat_1d_kv = k_ps.rank().is_static() && k_ps.rank().get_length() == 4 &&
+                                k_ps[0] == 1 && k_ps[1] == 1 && k_ps[2] == 1 &&
+                                k_ps[3].is_static() && q_ps.rank().is_static() && q_ps[3].is_static() &&
+                                k_ps[3].get_length() > q_ps[3].get_length();
+        FRONT_END_OP_CONVERSION_CHECK(
+            !flat_1d_kv,
+            "FLASH_ATTN_EXT over a flat 1-D KV buffer requires the stateless non-split flat-KV slice path");
     }
 
     float * params = reinterpret_cast<float *>(context.get_output_op_params());
