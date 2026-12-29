@@ -77,7 +77,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": 0
         })""",
         R"""(
-            root ::= ([0] | [1-9] [0-9]{0,15})
+            root ::= ([0] | [1-9] [0-9]{0,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -90,7 +90,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": 1
         })""",
         R"""(
-            root ::= ([1-9] [0-9]{0,15})
+            root ::= ([1-9] [0-9]{0,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -103,7 +103,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": 3
         })""",
         R"""(
-            root ::= ([1-2] [0-9]{1,15} | [3-9] [0-9]{0,15})
+            root ::= ([1-2] [0-9]{1,18} | [3-9] [0-9]{0,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -116,7 +116,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": 9
         })""",
         R"""(
-            root ::= ([1-8] [0-9]{1,15} | [9] [0-9]{0,15})
+            root ::= ([1-8] [0-9]{1,18} | [9] [0-9]{0,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -129,7 +129,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": 10
         })""",
         R"""(
-            root ::= ([1] ([0-9]{1,15}) | [2-9] [0-9]{1,15})
+            root ::= ([1] ([0-9]{1,18}) | [2-9] [0-9]{1,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -142,7 +142,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": 25
         })""",
         R"""(
-            root ::= ([1] [0-9]{2,15} | [2] ([0-4] [0-9]{1,14} | [5-9] [0-9]{0,14}) | [3-9] [0-9]{1,15})
+            root ::= ([1] [0-9]{2,18} | [2] ([0-4] [0-9]{1,17} | [5-9] [0-9]{0,17}) | [3-9] [0-9]{1,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -155,7 +155,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "maximum": 30
         })""",
         R"""(
-            root ::= ("-" [1-9] [0-9]{0,15} | [0-9] | ([1-2] [0-9] | [3] "0"))
+            root ::= ("-" [1-9] [0-9]{0,18} | [0-9] | ([1-2] [0-9] | [3] "0"))
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -168,7 +168,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": -5
         })""",
         R"""(
-            root ::= ("-" ([0-5]) | [0] | [1-9] [0-9]{0,15})
+            root ::= ("-" ([0-5]) | [0] | [1-9] [0-9]{0,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -181,7 +181,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "minimum": -123
         })""",
         R"""(
-            root ::= ("-" ([0-9] | ([1-8] [0-9] | [9] [0-9]) | "1" ([0-1] [0-9] | [2] [0-3])) | [0] | [1-9] [0-9]{0,15})
+            root ::= ("-" ([0-9] | ([1-8] [0-9] | [9] [0-9]) | "1" ([0-1] [0-9] | [2] [0-3])) | [0] | [1-9] [0-9]{0,18})
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -194,7 +194,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "maximum": -5
         })""",
         R"""(
-            root ::= ("-" ([0-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
+            root ::= ("-" ([0-4] [0-9]{1,18} | [5-9] [0-9]{0,18}))
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -207,7 +207,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "maximum": 1
         })""",
         R"""(
-            root ::= ("-" [1-9] [0-9]{0,15} | [0-1])
+            root ::= ("-" [1-9] [0-9]{0,18} | [0-1])
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -220,7 +220,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "maximum": 100
         })""",
         R"""(
-            root ::= ("-" [1-9] [0-9]{0,15} | [0-9] | ([1-8] [0-9] | [9] [0-9]) | "100")
+            root ::= ("-" [1-9] [0-9]{0,18} | [0-9] | ([1-8] [0-9] | [9] [0-9]) | "100")
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -322,9 +322,9 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             boolean ::= ("true" | "false")
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= value
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -449,7 +449,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "type": "integer"
         })""",
         R"""(
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             root ::= ("-"? integral-part)
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -546,8 +546,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "[" space string "," space number space "]"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
             string ::= "\"" char* "\""
@@ -567,9 +567,9 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             boolean ::= ("true" | "false")
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= "[" space ( value ("," space value)* )? space "]"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -591,9 +591,9 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             boolean ::= ("true" | "false")
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= "[" space ( value ("," space value)* )? space "]"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -610,8 +610,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            root ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            root ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -693,9 +693,9 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         R"""(
             decimal-part ::= [0-9]{1,16}
             integer ::= ("-"? integral-part)
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             item ::= number | integer
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "[" space item ("," space item){2,4} space "]"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -917,8 +917,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             additional-value ::= "[" space (number ("," space number)*)? space "]"
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "{" space  (additional-kv ( "," space additional-kv )* )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
             string ::= "\"" char* "\""
@@ -937,9 +937,9 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             boolean ::= ("true" | "false")
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= object
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -959,9 +959,9 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             boolean ::= ("true" | "false")
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= object
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -1000,8 +1000,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             additional-kv ::= additional-k ":" space string
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "{" space a-kv ( "," space ( additional-kv ( "," space additional-kv )* ) )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
             string ::= "\"" char* "\""
@@ -1025,8 +1025,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             additional-kv ::= additional-k ":" space number
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "{" space  (a-kv a-rest | additional-kv ( "," space additional-kv )* )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -1052,8 +1052,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             and-kv ::= "\"and\"" space ":" space number
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "{" space and-kv ( "," space ( also-kv also-rest | additional-kv ( "," space additional-kv )* ) )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -1078,7 +1078,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             root ::= ("-"? integral-part)
             root0 ::= "{" space  (-kv -rest | a-kv a-rest | additional-kv ( "," space additional-kv )* )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
@@ -1104,7 +1104,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             root ::= "{" space  (a-kv a-rest | aa-kv aa-rest | additional-kv ( "," space additional-kv )* )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -1129,7 +1129,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             root ::= "{" space  (ab-kv ab-rest | ac-kv ac-rest | additional-kv ( "," space additional-kv )* )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -1187,8 +1187,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             alternative-0 ::= ref-definitions-foo
             alternative-1 ::= ref-definitions-bar
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             ref-definitions-bar ::= "{" space  (ref-definitions-bar-b-kv )? space "}"
             ref-definitions-bar-b-kv ::= "\"b\"" space ":" space number
             ref-definitions-foo ::= "{" space  (ref-definitions-foo-a-kv )? space "}"
@@ -1228,8 +1228,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             boolean ::= ("true" | "false")
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "{" space  (a-kv a-rest | b-kv )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
             string ::= "\"" char* "\""
@@ -1273,8 +1273,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             d-kv ::= "\"d\"" space ":" space number
             d-rest ::= ( "," space c-kv )?
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             root ::= "{" space a-kv "," space b-kv ( "," space ( d-kv d-rest | c-kv ) )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -1349,7 +1349,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             ]
         })""",
         R"""(
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             root ::= ("-"? integral-part)
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -1364,7 +1364,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             ]
         })""",
         R"""(
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             root ::= ("-"? integral-part)
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
@@ -1421,8 +1421,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             number- ::= "{" space number-number-kv space "}"
             number-kv ::= "\"number\"" space ":" space number-
             number-number ::= "{" space number-number-root-kv space "}"
@@ -1442,9 +1442,9 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             boolean ::= ("true" | "false")
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
-            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            integral-part ::= [0] | [1-9] [0-9]{0,18}
             null ::= "null"
-            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? decimal-part)?
             object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
             root ::= value
             space ::= | " " | "\n"{1,2} [ \t]{0,20}

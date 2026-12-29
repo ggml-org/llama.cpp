@@ -238,6 +238,46 @@ static void test_simple_grammar() {
         {"ok"}, {"", "x", "xx", "okx"});
 
     test_schema(
+        "number exponent",
+        // Schema
+        R"""({
+            "type": "number"
+        })""",
+        // Passing strings
+        {
+            "1e5",
+            "1e-05",
+            "2.5E+07",
+            "3e00",
+        },
+        // Failing strings
+        {
+            "1e",
+            "1e-",
+            "01e5",
+        }
+    );
+
+    test_schema(
+        "integer up to int64",
+        // Schema
+        R"""({
+            "type": "integer"
+        })""",
+        // Passing strings
+        {
+            "175928847299117063",
+            "9223372036854775807",
+            "-9223372036854775808",
+        },
+        // Failing strings
+        {
+            "10000000000000000000",
+            "012",
+        }
+    );
+
+    test_schema(
         "min 0",
         R"""({
             "type": "integer",
@@ -249,6 +289,7 @@ static void test_simple_grammar() {
             "10",
             "12",
             "10000",
+            "175928847299117063",
         },
         // Failing strings
         {
@@ -276,7 +317,7 @@ static void test_simple_grammar() {
             "4",
             "10",
             "20",
-            "1234567890000000",
+            "1234567890000000000",
         },
         // Failing strings
         {
@@ -288,7 +329,7 @@ static void test_simple_grammar() {
             "1",
             "01",
             "02",
-            "12345678900000000",
+            "12345678900000000000",
         }
     );
     test_schema(
