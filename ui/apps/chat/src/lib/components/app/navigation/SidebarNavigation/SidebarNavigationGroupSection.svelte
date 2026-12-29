@@ -15,8 +15,7 @@
 		SIDEBAR_ROW_HOVER_CLASS,
 		SIDEBAR_SECTION_IDS,
 		SIDEBAR_SECTION_LIST_CLASS,
-		SIDEBAR_SECTION_PREVIEW_COUNT,
-		SIDEBAR_SHOW_MORE_ROW_CLASS
+		SIDEBAR_SECTION_PREVIEW_COUNT
 	} from '#lib/constants/index.ts';
 	import {
 		conversationsStore,
@@ -162,13 +161,10 @@
 				{/each}
 
 				{#if items.length > SIDEBAR_SECTION_PREVIEW_COUNT}
-					<!-- only an opened section is long enough for its row to need to stick -->
-					<li class={expanded ? SIDEBAR_SHOW_MORE_ROW_CLASS : 'p-0'}>
-						<SidebarNavigationShowMore
-							{expanded}
-							onToggle={() => uiStore.toggleSidebarSectionExpanded(sectionId)}
-						/>
-					</li>
+					<SidebarNavigationShowMore
+						{expanded}
+						onToggle={() => uiStore.toggleSidebarSectionExpanded(sectionId)}
+					/>
 				{/if}
 			</ul>
 		</Collapsible.Content></Collapsible.Root

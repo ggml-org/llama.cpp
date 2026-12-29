@@ -1,4 +1,5 @@
 import { mockLlamaServer } from '../../demo/fixtures/llama-server.ts';
+import { seedChats } from '../../demo/helpers.ts';
 import { expect, test } from '@playwright/test';
 
 test.use({ hasTouch: true, isMobile: true, viewport: { height: 844, width: 390 } });
@@ -135,4 +136,31 @@ test('the mobile picker keeps tool permission confirmation when server tools are
 	await expect(confirmation.getByRole('button', { name: 'Bypass permissions' })).toBeDisabled();
 	await confirmation.getByRole('button', { name: 'Cancel' }).tap();
 	await expect(mode).toContainText('Always ask');
+});
+
+test('Show less follows the last chat before the next mobile WebView section', async ({ page }) => {
+	await mockLlamaServer(page);
+	await seedChats(page, 24, 20);
+	await page.reload();
+	await page.getByRole('button', { name: 'Expand navigation' }).last().tap();
+
+	const list = page.locator('[data-sidebar-list-scroller]');
+	const pinned = list.locator('[data-sidebar-slot="pinned"]');
+	const recents = list.getByRole('button', { exact: true, name: 'Recents' });
+	const less = pinned.getByRole('button', { name: 'Show less' });
+
+	await pinned.getByRole('button', { name: 'Show more' }).tap();
+	await expect(pinned.getByRole('listitem')).toHaveCount(21);
+	await expect(less).toBeInViewport();
+	await page.evaluate(() => document.documentElement.setAttribute('data-mobile-webview', ''));
+	await expect(less).not.toBeInViewport();
+
+	await list.evaluate((element) => (element.scrollTop = element.scrollHeight));
+	await expect(pinned.getByRole('listitem').nth(19)).toBeInViewport({ ratio: 1 });
+	await expect(less).toBeInViewport({ ratio: 1 });
+	await expect(recents).toBeInViewport({ ratio: 1 });
+	await recents.tap();
+	await expect(recents).toHaveAttribute('aria-expanded', 'false');
+	await less.tap();
+	await expect(pinned.getByRole('button', { name: 'Show more' })).toBeVisible();
 });

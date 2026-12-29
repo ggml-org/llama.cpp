@@ -14,8 +14,7 @@
 		SIDEBAR_SECTION_IDS,
 		SIDEBAR_SECTION_LIST_CLASS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
-		SIDEBAR_SECTION_RADIUS_CLASS,
-		SIDEBAR_SHOW_MORE_ROW_CLASS
+		SIDEBAR_SECTION_RADIUS_CLASS
 	} from '#lib/constants/index.ts';
 	import { SidebarSectionKind } from '#lib/enums/index.ts';
 	import {
@@ -345,13 +344,10 @@
 
 {#snippet showMore(sectionId: string, total: number, count = SIDEBAR_SECTION_PREVIEW_COUNT)}
 	{#if total > count}
-		<!-- only an opened section is long enough for its row to need to stick -->
-		<li class={uiStore.isSidebarSectionExpanded(sectionId) ? SIDEBAR_SHOW_MORE_ROW_CLASS : 'p-0'}>
-			<SidebarNavigationShowMore
-				expanded={uiStore.isSidebarSectionExpanded(sectionId)}
-				onToggle={() => uiStore.toggleSidebarSectionExpanded(sectionId)}
-			/>
-		</li>
+		<SidebarNavigationShowMore
+			expanded={uiStore.isSidebarSectionExpanded(sectionId)}
+			onToggle={() => uiStore.toggleSidebarSectionExpanded(sectionId)}
+		/>
 	{/if}
 {/snippet}
 
