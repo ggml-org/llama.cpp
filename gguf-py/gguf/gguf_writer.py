@@ -98,6 +98,7 @@ class GGUFWriter:
         self.use_temp_file = use_temp_file
         self.temp_file = None
         self.tensors = [{}]
+        self._shard_nbytes = 0  # Unpadded payload added to the current shard by add_tensor_info.
         self.kv_data = [{}]
         self.split_max_tensors = split_max_tensors
         self.split_max_size = split_max_size
@@ -376,11 +377,13 @@ class GGUFWriter:
                 and len(self.tensors[-1]) >= self.split_max_tensors
             ) or (   # split when over size limit
                 self.split_max_size != 0
-                and sum(ti.nbytes for ti in self.tensors[-1].values()) + tensor_nbytes > self.split_max_size
+                and self._shard_nbytes + tensor_nbytes > self.split_max_size
             ):
                 self.tensors.append({})
+                self._shard_nbytes = 0
 
         self.tensors[-1][name] = TensorInfo(shape=tensor_shape, dtype=dtype, nbytes=tensor_nbytes)
+        self._shard_nbytes += tensor_nbytes
 
     def add_tensor(
         self, name: str, tensor: np.ndarray[Any, Any], raw_shape: Sequence[int] | None = None,

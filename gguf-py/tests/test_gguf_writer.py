@@ -26,6 +26,26 @@ def test_tensor_filter_preserves_data_offsets(tmp_path, use_temp_file):
     np.testing.assert_array_equal(tensors[1].data, data + 200)
 
 
+def test_split_size_resets_after_each_shard(tmp_path):
+    path = tmp_path / "split.gguf"
+    writer = GGUFWriter(path, "llama", split_max_tensors=2, split_max_size=16)
+    tensors = {f"t{i}": np.full(size, i, dtype=np.float32) for i, size in enumerate([1, 1, 2, 2, 5, 2, 3, 1])}
+    for name, data in tensors.items():
+        writer.add_tensor(name, data)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    # Count limit, exact fit, oversized tensor, then a byte limit split.
+    expected = [["t0", "t1"], ["t2", "t3"], ["t4"], ["t5"], ["t6", "t7"]]
+    for i, names in enumerate(expected, 1):
+        reader = GGUFReader(tmp_path / f"split-{i:05d}-of-00005.gguf")
+        assert [t.name for t in reader.tensors] == names
+        for t in reader.tensors:
+            np.testing.assert_array_equal(t.data, tensors[t.name])
+
+
 @pytest.mark.parametrize("alignment", [16, 256])
 def test_custom_alignment_in_split_files(tmp_path, alignment):
     path = tmp_path / "split.gguf"
