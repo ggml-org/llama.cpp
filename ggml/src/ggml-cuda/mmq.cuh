@@ -338,8 +338,10 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j
         constexpr int j_lo   = ((groups + 1) / 3) * j_step;
         constexpr int j_hi   = J - j_lo;
 
-        // Test the upper bound first so full tiles need only one comparison.
-        if constexpr (j_lo > 0 && j_hi < J) {
+        // With fewer than four groups, the extra control flow can outweigh the work saved.
+        // As a heuristic, allow two groups only for types with a dequantization ratio of one (qr == 1).
+        if constexpr (groups >= 4 || (groups == 2 && ggml_cuda_type_traits<type>::qr == 1)) {
+            // Test the upper bound first so full tiles need only one comparison.
             if (tile_y_j_sup <= j_hi) {
                 if constexpr (j_lo < j_hi) {
                     if (tile_y_j_sup <= j_lo) {
