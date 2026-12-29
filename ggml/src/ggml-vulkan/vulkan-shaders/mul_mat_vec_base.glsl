@@ -50,7 +50,6 @@ layout (push_constant) uniform parameter
 
 #ifdef MUL_MAT_ID
 uint expert_id;
-bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
@@ -71,10 +70,6 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 
         batch_idx_a = i03 * p.ne02 + i02;
     }
-#else
-    const int expert = data_ids[p.ids_row_offset + expert_i0];
-    expert_skip = expert == -1;
-    expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
 #endif
 
     a_offset =
@@ -114,11 +109,6 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 // Applies the weight scale to the result for column j and row first_row + n, and stores it.
 void store_output(const uint j, const uint n, const uint d_offset, const uint first_row, FLOAT_TYPE value) {
     APPLY_WEIGHT_SCALE(value, first_row + n);
-#ifdef MUL_MAT_ID
-    if (expert_skip) {
-        value = FLOAT_TYPE(0);
-    }
-#endif
     store_result(j*p.batch_stride_d + d_offset + first_row + n, value);
 }
 
@@ -131,6 +121,35 @@ const uint NUM_RESULTS = NUM_COLS * NUM_ROWS;
 // can unroll. The bounds check folds away when NUM_RESULTS is a multiple of BLOCK_SIZE.
 bool result_in_range(const uint e) {
     return NUM_RESULTS % BLOCK_SIZE == 0 || e < NUM_RESULTS;
+}
+
+// An id of -1 skips the slot and zeroes the output rows before shmem init or weight loads.
+bool skip_expert(const uint first_row) {
+#ifdef MUL_MAT_ID
+    const uint expert_i0 = gl_WorkGroupID.y;
+    const int expert = data_ids[p.ids_row_offset + expert_i0];
+    if (expert >= 0) {
+        expert_id = uint(expert);
+        return false;
+    }
+    if (first_row >= p.stride_d) {
+        return true;
+    }
+    const uint num_rows = min(NUM_ROWS, p.stride_d - first_row);
+    const uint d_offset = expert_i0 * p.stride_d + p.expert_i1 * p.batch_stride_d;
+    const uint tid = gl_LocalInvocationID.x;
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && n < num_rows) {
+            store_result(j*p.batch_stride_d + d_offset + first_row + n, FLOAT_TYPE(0));
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
