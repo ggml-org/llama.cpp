@@ -103,6 +103,7 @@ struct ComputeParams {
     int attention_size = -1;
     int attention_size_swa = -1;
     int attention_size_static = -1;  // encoder/cross-attn KV fill level (whisper)
+    int n_kv = -1;                   // KV rows that the KQ mask covers, before a static graph picks its window
     // OV names of the KQ mask inputs that n_seq_active (mask->ne[3]) and attention_size(_swa) (mask->ne[0]) were read from
     std::string mask_name;
     std::string mask_swa_name;
@@ -242,10 +243,6 @@ public:
     virtual ov::PartialShape get_view_input_ov_shape(int node_idx,
                                                      const std::string & name,
                                                      size_t view_index) const override;
-
-    virtual ov::PartialShape get_view_input_src_ov_shape(int node_idx,
-                                                         const std::string & name,
-                                                         size_t view_index) const override;
 
     virtual std::string get_view_input_name(int node_idx, const std::string & name, size_t view_index) const override;
 
@@ -629,16 +626,6 @@ public:
         const auto * ids = tensor->src[1];
         return table && table->buffer && table->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                ids && (ids->flags & GGML_TENSOR_FLAG_INPUT) && ids->type == GGML_TYPE_I32 && is_inp_tok(ids, tensor);
-    }
-
-    // A 2-D float graph input feeding a matmul as src[1]. Speculative decoding hands the draft the
-    // target's hidden features this way ([n_embd, n_tokens], with no GET_ROWS lookup, so none of the
-    // other seeds match it) and the token count differs between the prompt pass and the shorter
-    // draft blocks, so its token dim must stay dynamic.
-    static bool is_inp_embd_2d(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->op == GGML_OP_NONE &&
-               tensor->type == GGML_TYPE_F32 && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
-               op->op == GGML_OP_MUL_MAT && tensor == op->src[1];
     }
 
     static bool is_inp_mask(const ggml_tensor * tensor, const ggml_tensor * op) {

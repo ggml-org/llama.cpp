@@ -42,7 +42,13 @@ ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_i
 
 ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int input_index);
 
+// The gate and the value of a GLU op: the two inputs, or the two halves of one input, in the order given by the swapped flag
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> get_glu_inputs(const NodeContext & context);
+
 bool is_recurrent_cache_reset_case(const NodeContext & context);
+
+// True in the static decode graph with GGML_OPENVINO_NPU_DECODE_LEAN_STATE
+bool is_lean_state_decode(const NodeContext & context);
 
 OutputVector translate_recurrent_cache_reset(const NodeContext & context);
 

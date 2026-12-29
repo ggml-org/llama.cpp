@@ -65,9 +65,8 @@ static OutputVector cpy_buffer_outputs(const NodeContext & context, const Output
 static bool lean_state_write_is_whole(const NodeContext & context,
                                       const ov::Output<ov::Node> & src,
                                       const ov::Output<ov::Node> & base) {
-    return ggml_openvino_npu_decode_lean_state_enabled() && context.is_static() && !context.is_prefill() &&
-           src.get_partial_shape().is_static() && base.get_partial_shape().is_static() &&
-           src.get_shape() == base.get_shape();
+    return is_lean_state_decode(context) && src.get_partial_shape().is_static() &&
+           base.get_partial_shape().is_static() && src.get_shape() == base.get_shape();
 }
 
 OutputVector translate_cpy(const NodeContext & context) {
@@ -324,9 +323,8 @@ OutputVector translate_cpy(const NodeContext & context) {
             }
 
             // GGML_OPENVINO_NPU_DECODE_LEAN_STATE: an update of the whole feature has no head and no tail
-            const bool lean_whole_feature = ggml_openvino_npu_decode_lean_state_enabled() && context.is_static() &&
-                                            !context.is_prefill() && feature_begin == 0 &&
-                                            feature_end == full_feature_size;
+            const bool lean_whole_feature =
+                is_lean_state_decode(context) && feature_begin == 0 && feature_end == full_feature_size;
             if (!lean_whole_feature) {
                 auto src_len = std::make_shared<ov::op::v8::Gather>(
                     std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,

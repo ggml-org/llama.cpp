@@ -58,10 +58,6 @@ public:
 
     virtual PartialShape get_view_input_ov_shape(int node_idx, const std::string & name, size_t view_index) const = 0;
 
-    virtual PartialShape get_view_input_src_ov_shape(int node_idx,
-                                                     const std::string & name,
-                                                     size_t view_index) const = 0;
-
     virtual std::string get_view_input_name(int node_idx, const std::string & name, size_t view_index) const = 0;
 
     virtual std::string get_view_input_src_name(int node_idx, const std::string & name, size_t view_index) const = 0;

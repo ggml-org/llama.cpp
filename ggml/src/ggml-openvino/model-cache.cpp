@@ -68,14 +68,16 @@ constexpr uint64_t FNV_OFFSET = 0xcbf29ce484222325ull;
 // Fallback when source-file identity is unavailable outside cache-only mode.
 constexpr size_t WEIGHT_SAMPLE_BYTES = 4096;
 
-// Is this src a model weight, mirroring create_weight_nodes()'s selection:
-// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized (not a quantized KV cache).
-bool is_weight_src(const ggml_tensor * src) {
+// Is src[i] of this node a model weight, mirroring create_weight_nodes()'s selection:
+// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized (not a quantized KV cache), or the experts of a LoRA adapter.
+bool is_weight_src(const ggml_tensor * node, int i) {
+    const ggml_tensor * src = node->src[i];
     if (src == nullptr || src->view_src != nullptr || src->buffer == nullptr) {
         return false;
     }
     return src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-           (ggml_is_quantized(src->type) && !GgmlOvDecoder::is_quantized_kvcache(src));
+           (ggml_is_quantized(src->type) && !GgmlOvDecoder::is_quantized_kvcache(src)) ||
+           (node->op == GGML_OP_MUL_MAT_ID && i == 0 && src->op == GGML_OP_NONE);
 }
 
 // Weight metadata and source identity; do not read repacked or unloaded buffers.
@@ -101,7 +103,7 @@ void for_each_weight(const ggml_cgraph * cgraph, F && fn) {
         const ggml_tensor * node = cgraph->nodes[i];
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = node->src[s];
-            if (!is_weight_src(src) || !seen.insert(src).second) {
+            if (!is_weight_src(node, s) || !seen.insert(src).second) {
                 continue;
             }
             fn(src);
@@ -396,7 +398,9 @@ std::string ggml_openvino_model_cache_dir() {
     if (!dir || strlen(dir) == 0) {
         return std::string();
     }
-    const std::string path = std::string(dir) + "/" + cache_version_name();
+    // The NPU path calls this function for each graph.
+    static const std::string version = cache_version_name();
+    const std::string path = std::string(dir) + "/" + version;
     if (ggml_openvino_model_cache_only() || ggml_openvino_self_contained_mmap_enabled()) {
         return path;
     }
@@ -405,7 +409,6 @@ std::string ggml_openvino_model_cache_dir() {
     // cache (manifest/blob writes fail with no directory to write into).
     std::error_code ec;
     if (!make_dirs(path, ec)) {
-        // The NPU path calls this function for each graph.
         static std::once_flag logged;
         std::call_once(logged, [&] {
             GGML_LOG_ERROR("ggml-openvino: could not create model cache dir '%s' (%s); caching disabled\n",
@@ -497,7 +500,7 @@ size_t ggml_openvino_n_constant_op_params(const ggml_tensor * node) {
     case GGML_OP_GATED_DELTA_NET:
         return 0;
     case GGML_OP_FLASH_ATTN_EXT:
-        return 3;  // the KV size follows
+        return 3;  // then the precision, which the translator does not use, and the KV size, which changes
     default:
         return std::size(node->op_params);
     }
@@ -535,19 +538,19 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     // Topology: node count + each node's op, name and constant parameters (cheap, and distinguishes
     // graphs that share weights but differ structurally or in a value such as a LoRA scale).
     h = fnv1a_u64(h, static_cast<uint64_t>(cgraph->n_nodes));
+    // The NPU weights file and weights bank do not depend on such a value.
+    const bool hash_params = graph_signature != "weights";
     bool has_gdn = false;
     bool has_moe = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
         h = fnv1a(h, node->name, strlen(node->name));
-        h = fnv1a(h, node->op_params, ggml_openvino_n_constant_op_params(node) * sizeof(node->op_params[0]));
+        if (hash_params) {
+            h = fnv1a(h, node->op_params, ggml_openvino_n_constant_op_params(node) * sizeof(node->op_params[0]));
+        }
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
-        // Older static image batches used chunk-sized IDs or host rows. Keep text-only blobs compatible.
-        if (GgmlOvDecoder::is_inp_tok_broadcast(node->src[1], node) && ggml_openvino_is_static()) {
-            h = fnv1a(h, "broadcast_token", sizeof("broadcast_token"));
-        }
         has_gdn = has_gdn || node->op == GGML_OP_GATED_DELTA_NET;
         has_moe = has_moe || node->op == GGML_OP_MUL_MAT_ID;
     }
@@ -650,7 +653,7 @@ bool ggml_openvino_model_cache_verify_manifest(const std::string & path,
         if (line.empty()) {
             continue;
         }
-        if (idx >= expected.size() || line != expected[idx]) {
+        if (line != expected[idx]) {
             return false;
         }
         ++idx;

@@ -74,7 +74,7 @@ struct ggml_openvino_device_config {
     bool initialized = false;
     std::map<std::string, ggml_openvino_gpu_context> gpu_contexts;
     ov::AnyMap compile_config;
-    std::unordered_map<std::string, std::string> environment_variables;
+    std::map<std::string, std::string, std::less<>> environment_variables;
     clEnqueueMemFillINTEL_fn cl_mem_fill_fn = nullptr;
     clEnqueueMemcpyINTEL_fn cl_mem_cpy_fn = nullptr;
 
@@ -374,7 +374,7 @@ struct ggml_openvino_weight_extra : public ggml_openvino_extra_base {
 struct ggml_openvino_quantized_weight_extra : public ggml_openvino_extra_base {
     ov::Tensor weights;                     // U4 or U8 extracted weights
     ov::Tensor scales;                      // F16 scales
-    ov::Tensor zp;                          // U4 or U8 zero points (same type as weights)
+    ov::Tensor zp;                          // U4 or U8 zero points, F16 when exact
     std::shared_ptr<ov::Node> weight_node;  // Pre-built OpenVINO weight subgraph
 
     ggml_openvino_quantized_weight_extra(ov::Tensor w, ov::Tensor s, ov::Tensor z, std::shared_ptr<ov::Node> n) :
@@ -409,7 +409,7 @@ struct ggml_openvino_extracted_layout {
     size_t scales_offset = 0;   // Offset to scales in buffer
     size_t scales_size = 0;     // Size of scales in bytes
     size_t zp_offset = 0;       // Offset to zero points in buffer
-    size_t zp_size = 0;         // Size of zero points in bytes (U4 or U8)
+    size_t zp_size = 0;         // Size of zero points in bytes (U4 or U8, F16 when exact)
     bool is_u4;                 // true for U4 weights, false for U8
     bool is_u2 = false;         // true for 2-bit U2 weights (Q2_0); is_u4 is then false
     int64_t weights_per_block;  // weights per scale/zp block
@@ -450,11 +450,5 @@ void ggml_openvino_note_weight_repacked(const ggml_tensor * tensor, bool use_bia
 // OpenVINO Backend Context and Interface
 // =====================================================
 struct ggml_backend_openvino_context {
-    int device = 0;
-    std::string name = "OpenVINO";
-    std::string description = "OpenVINO Backend Context";
-
-    std::shared_ptr<void> runtime_context = nullptr;
-
-    ggml_backend_openvino_context() = default;
+    std::shared_ptr<void> runtime_context;
 };

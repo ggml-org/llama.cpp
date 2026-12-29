@@ -409,6 +409,16 @@ void unpack_256_4(const uint8_t * data, uint8_t * dst) {
     }
 }
 
+inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
 void extract_q4_k_data(const ggml_tensor * tensor,
                        ov::Tensor & weights_arr,
                        ov::Tensor & scales_arr,
@@ -435,39 +445,20 @@ void extract_q4_k_data(const ggml_tensor * tensor,
         // Extract qs1 and qs2
         uint8_t * qs1 = block_data + 4;
 
-        // Calculate scales
-        float scale_vals[8];
-        scale_vals[0] = scale_scales * static_cast<float>((*(qs1) & 0b111111));
-        scale_vals[1] = scale_scales * static_cast<float>((*(qs1 + 1) & 0b111111));
-        scale_vals[2] = scale_scales * static_cast<float>((*(qs1 + 2) & 0b111111));
-        scale_vals[3] = scale_scales * static_cast<float>((*(qs1 + 3) & 0b111111));
-        scale_vals[4] = scale_scales * static_cast<float>((*(qs1 + 8) & 0b00001111) | ((*(qs1) >> 6) << 4));
-        scale_vals[5] = scale_scales * static_cast<float>((*(qs1 + 9) & 0b00001111) | ((*(qs1 + 1) >> 6) << 4));
-        scale_vals[6] = scale_scales * static_cast<float>((*(qs1 + 10) & 0b00001111) | ((*(qs1 + 2) >> 6) << 4));
-        scale_vals[7] = scale_scales * static_cast<float>((*(qs1 + 11) & 0b00001111) | ((*(qs1 + 3) >> 6) << 4));
-
-        // Calculate min values (bias = -min)
-        float min_vals[8];
-        min_vals[0] = scale_mins * static_cast<float>((*(qs1 + 4) & 0b111111));
-        min_vals[1] = scale_mins * static_cast<float>((*(qs1 + 5) & 0b111111));
-        min_vals[2] = scale_mins * static_cast<float>((*(qs1 + 6) & 0b111111));
-        min_vals[3] = scale_mins * static_cast<float>((*(qs1 + 7) & 0b111111));
-        min_vals[4] = scale_mins * static_cast<float>((*(qs1 + 8) >> 4) | ((*(qs1 + 4) >> 6) << 4));
-        min_vals[5] = scale_mins * static_cast<float>((*(qs1 + 9) >> 4) | ((*(qs1 + 5) >> 6) << 4));
-        min_vals[6] = scale_mins * static_cast<float>((*(qs1 + 10) >> 4) | ((*(qs1 + 6) >> 6) << 4));
-        min_vals[7] = scale_mins * static_cast<float>((*(qs1 + 11) >> 4) | ((*(qs1 + 7) >> 6) << 4));
-
         // Store scales and compute zero points or bias
         for (int j = 0; j < 8; j++) {
-            scales[i * 8 + j] = ov::float16(scale_vals[j]);
+            uint8_t sc;
+            uint8_t m;
+            get_scale_min_k4(j, qs1, &sc, &m);
+            const float scale = scale_scales * sc;
+            const float min = scale_mins * m;
+            scales[i * 8 + j] = ov::float16(scale);
             if (use_bias) {
                 // Store bias = -min directly as f16, dequant: w*s + bias
-                bias_f16[i * 8 + j] = ov::float16(-min_vals[j]);
+                bias_f16[i * 8 + j] = ov::float16(-min);
             } else {
                 // zp = min / scale (since bias = -min and zp = -bias/scale)
-                uint8_t zp_val = (scale_vals[j] != 0.0f) ?
-                                     (uint8_t) std::lround(std::clamp(min_vals[j] / scale_vals[j], 0.0f, 15.0f)) :
-                                     0;
+                uint8_t zp_val = (scale != 0.0f) ? (uint8_t) std::lround(std::clamp(min / scale, 0.0f, 15.0f)) : 0;
                 // Pack two 4-bit zero points per byte
                 size_t idx = i * 8 + j;
                 if (idx % 2 == 0) {
@@ -516,16 +507,6 @@ void extract_q6_k_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov:
                 static_cast<int8_t>((ql[96 + j] >> 4) | (((qh[32 + j] >> 6) & 3) << 4)) - 32;
         }
     });
-}
-
-inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
-    if (j < 4) {
-        *d = q[j] & 63;
-        *m = q[j + 4] & 63;
-    } else {
-        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-        *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
-    }
 }
 
 void extract_q5_k_data(const ggml_tensor * tensor,
@@ -768,8 +749,6 @@ void extract_iq3_s_data(const ggml_tensor * tensor, ov::Tensor & weights_arr, ov
     });
 }
 
-// TODO Reorder for make_intX_weights
-
 // Dequantization chain of i4/u4/i8/u8 weights, grouped along the last axis: w * s for signed (symmetric) weights, else (w - zp) * s.
 // With use_bias, zp holds the exact f16 bias of each group and is changed in place to the zero point -bias / s. The chain keeps the Convert->Subtract->Multiply form, so the compressed FullyConnected and GatherMatmulCompressed still fuse it.
 // With for_gather_matmul, weight may be N-D (e.g. 3D MoE experts [n_expert, rows, cols]) and the chain stays in f16 for the GatherMatmul of mul_mat_id.cpp. ov::pass::MarkDequantization (openvino/pass_registry/common.cpp) keeps it from constant folding.
@@ -975,7 +954,6 @@ ov::Output<ov::Node> make_mxfp4_moe_packed_weights(ov::Tensor & weight) {
     auto weights_node = std::make_shared<ov::op::v0::Constant>(ov::element::u8, weight.get_shape(),
                                                                static_cast<uint8_t *>(weight.data()), nullptr);
     weights_node->get_rt_info()["__gguf_tensor_holder"] = weight;
-    weights_node->get_rt_info()["__ggml_openvino_mxfp4_moe_packed"] = true;
     return weights_node;
 }
 
@@ -1388,8 +1366,9 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
                                          static_cast<size_t>(tensor->ne[0])} :
                                ov::Shape{static_cast<size_t>(tensor->ne[1]), static_cast<size_t>(tensor->ne[0])};
 
-    // Handle F16/F32/BF16 weights
-    if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
+    // Handle F16/F32/BF16 weights, and the I64 vocabulary map (d2t) of a draft model
+    if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16 ||
+        tensor->type == GGML_TYPE_I64) {
         ov::element::Type element_type;
         switch (tensor->type) {
         case GGML_TYPE_F32:
@@ -1401,8 +1380,11 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
         case GGML_TYPE_BF16:
             element_type = ov::element::bf16;
             break;
+        case GGML_TYPE_I64:
+            element_type = ov::element::i64;
+            break;
         default:
-            OPENVINO_THROW("Unexpected tensor type in F16/F32/BF16 path");
+            OPENVINO_THROW("Unexpected tensor type in F16/F32/BF16/I64 path");
         }
 
         if (output_base_ptr && output_base_ptr != data) {
@@ -1432,8 +1414,9 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     // tensors are handled by requantize_to_buffers and keep an integer zero point.
     const bool zp_is_f16 = !layout.is_requant && (use_bias || ggml_openvino_use_exact_zero_point(tensor));
 
-    const bool is_mxfp4 = tensor->type == GGML_TYPE_MXFP4 && !ggml_openvino_mxfp4_experts_as_i4(tensor);
-    const bool is_3d_mxfp4_moe = is_mxfp4 && (tensor->ne[2] > 1 || tensor->ne[3] > 1);
+    const bool is_mxfp4 =
+        tensor->type == GGML_TYPE_MXFP4 && !layout.is_requant && !ggml_openvino_mxfp4_experts_as_i4(tensor);
+    const bool is_3d_mxfp4_moe = is_mxfp4 && tensor->ne[2] > 1;
     if (is_3d_mxfp4_moe && !ggml_openvino_mxfp4_gather_matmul_enabled()) {
         ov::Shape packed_shape = {static_cast<size_t>(tensor->ne[3]),
                                   static_cast<size_t>(tensor->ne[2]),
@@ -1462,7 +1445,7 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
     }
 
     // F16 requant path - no separate scales/zp needed in result
-    if (layout.is_requant && layout.requant_type.has_value() && layout.requant_type.value() == ExtraQuantType::F16) {
+    if (layout.requant_type == ExtraQuantType::F16) {
         if (output_base_ptr) {
             result.weights = ov::Tensor(ov::element::f16, node_shape,
                                         static_cast<uint8_t *>(output_base_ptr) + layout.weights_offset);
@@ -1518,7 +1501,7 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
         // else: result.zp remains default-constructed (empty) for symmetric
     }
 
-    if (layout.is_requant && layout.requant_type.has_value()) {
+    if (layout.is_requant) {
         result.weight_node = requantize_to_buffers(tensor, data, layout.requant_type.value(), layout.weights_per_block,
                                                    result.weights, result.scales, result.zp);
     } else {

@@ -216,7 +216,18 @@ OutputVector translate_view(const NodeContext & context) {
 
     auto input = context.get_input(0);
     auto src_shape = context.get_input_shape(0);
+    auto src_stride = context.get_input_stride(0);
     auto dst_shape = context.get_output_shape();
+    size_t view_offset = context.get_output_op_offset();
+    // Offsets are absolute and the source view is already sliced here: cut a view at another offset (DeepStack features) from the root.
+    const size_t n_views = context.get_view_input_size(0);
+    if (n_views > 0 && view_offset != context.get_view_input_offset(0, 0) &&
+        context.has_input(context.get_view_input_src_name(0, n_views - 1))) {
+        input = context.get_input(context.get_view_input_src_name(0, n_views - 1));
+        src_shape = ov::PartialShape(context.get_view_input_src_ggml_shape(0, n_views - 1));
+        src_stride = context.get_view_input_src_stride(0, n_views - 1);
+        view_offset -= context.get_view_input_src_offset(0, n_views - 1);
+    }
 
     if (src_shape.rank().is_dynamic() || dst_shape.rank().is_dynamic()) {
         return {input};
@@ -241,9 +252,7 @@ OutputVector translate_view(const NodeContext & context) {
         return {input};
     }
 
-    auto src_stride = context.get_input_stride(0);
     auto dst_stride = context.get_output_stride();
-    size_t view_offset = context.get_output_op_offset();
 
     bool same_stride = (src_stride.size() == dst_stride.size());
     if (same_stride) {

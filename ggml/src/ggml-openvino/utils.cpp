@@ -56,17 +56,6 @@
 #include <vector>
 
 namespace {
-// For a KV cache input, return an ov::Tensor sized to n_kv (== attention_size
-// for that layer) instead of the fully-allocated ctx_per_seq. Pre-conditions:
-//   * dynamic CPU/GPU or opt-in static NPU prefill, single sequence, seq_active_start == 0
-//   * ggml KV layout is a contiguous [1, 1, ctx_per_seq, n_heads_kv*head_size]
-//     with one token per row (not the transposed V cache of `-fa off`), so the
-//     first n_kv rows are the live prefix and shrinking the ctx axis gives a
-//     valid tensor over the same host storage
-//   * not an SWA layer (ring cache): once the window has wrapped the first
-//     n_kv rows no longer contain the live prefix
-// On any unmet pre-condition returns std::nullopt; the caller falls back to
-// the full-size tensor.
 // The KV address the NPU binds: on-demand L0 storage (GGML_OPENVINO_NPU_KV_ON_DEMAND) or the ggml memory itself.
 static void * kv_bind_ptr(void * data, const ov::element::Type & type, const ov::Shape & shape) {
     void * storage = ggml_openvino_kv_storage(data, ov::shape_size(shape) * type.size());
@@ -111,6 +100,17 @@ static int64_t kv_max_write_row(const ggml_cgraph * cgraph) {
     return -1;
 }
 
+// For a KV cache input, return an ov::Tensor sized to n_kv (== attention_size
+// for that layer) instead of the fully-allocated ctx_per_seq. Pre-conditions:
+//   * dynamic CPU/GPU or opt-in static NPU prefill, single sequence, seq_active_start == 0
+//   * ggml KV layout is a contiguous [1, 1, ctx_per_seq, n_heads_kv*head_size]
+//     with one token per row (not the transposed V cache of `-fa off`), so the
+//     first n_kv rows are the live prefix and shrinking the ctx axis gives a
+//     valid tensor over the same host storage
+//   * not an SWA layer (ring cache): once the window has wrapped the first
+//     n_kv rows no longer contain the live prefix
+// On any unmet pre-condition returns std::nullopt; the caller falls back to
+// the full-size tensor.
 std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                                     const std::string & name,
                                                     const ggml_tensor * ggml_tensor) {
@@ -254,15 +254,12 @@ static size_t get_static_attention_size(const std::shared_ptr<GgmlOvDecoder> & g
 static uint64_t ggml_openvino_model_cache_extra_cfg(bool stateful, bool recurrent) {
     const bool manual_gqa_enabled = ggml_openvino_manual_gqa_enabled();
 
-    // Vision graphs carry runtime spatial shapes and independent position inputs.
-    uint64_t extra_cfg = 19 * 131;
-    extra_cfg = extra_cfg * 131 + (stateful ? (recurrent ? 2u : 1u) : 0u);
+    uint64_t extra_cfg = stateful ? (recurrent ? 2u : 1u) : 0u;
     extra_cfg = extra_cfg * 131 + (ggml_openvino_reduce_compile_mem_enabled() ? 1u : 0u);
     extra_cfg = extra_cfg * 131 + (ggml_openvino_kv_4d_enabled() ? 1u : 0u);
     extra_cfg = extra_cfg * 131 + (manual_gqa_enabled ? 1u : 0u);
-    extra_cfg = extra_cfg * 131 + (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2 ? 1u : 0u);
     extra_cfg = extra_cfg * 131 + (ggml_openvino_shape_from_mask_enabled() ? 1u : 0u);
-    extra_cfg = extra_cfg * 131 + (ggml_openvino_npu_hfa_prefill_enabled() ? 4u : 0u);  // HFA input ABI v4.
+    extra_cfg = extra_cfg * 131 + (ggml_openvino_npu_hfa_prefill_enabled() ? 1u : 0u);
     extra_cfg = extra_cfg * 131 + (ggml_openvino_npu_host_gather_enabled() ? 1u : 0u);
     // The effective GGML_OPENVINO_ROPE_SINCOS: "auto" depends on the device, so the variable alone does not identify the graph.
     extra_cfg = extra_cfg * 131 + static_cast<uint64_t>(ggml_openvino_rope_sincos());
@@ -324,7 +321,10 @@ static std::string compiled_graph_key(const ggml_cgraph * graph,
         append(tensor->op_params);
         append(tensor->view_offs);
         const auto * base = tensor->view_src ? tensor->view_src : tensor;
-        const bool weight = base->buffer && base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+        // a quantized tensor outside a weight buffer (LoRA adapter) is a constant too
+        const bool weight =
+            base->buffer && (base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                             (ggml_is_quantized(base->type) && !GgmlOvDecoder::is_quantized_kvcache(base)));
         append(weight);
         if (weight && !disk_cache) {
             const size_t buffer_id = ggml_backend_openvino_buffer_get_ctx_id(base->buffer);
@@ -339,8 +339,14 @@ static std::string compiled_graph_key(const ggml_cgraph * graph,
     };
     append(graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
-        visit(graph->nodes[i]);
-        append(decoder.is_flat_kv_heads_read(graph->nodes[i]));  // depends on the kind of the buffer
+        const auto * node = graph->nodes[i];
+        visit(node);
+        append(decoder.is_flat_kv_heads_read(node));  // depends on the kind of the buffer
+        if (node->op == GGML_OP_MUL_MAT_ID && !disk_cache && node->src[0]->buffer) {
+            // constants of any type, also those of a LoRA adapter, which is not in a weight buffer
+            append(ggml_backend_openvino_buffer_get_ctx_id(node->src[0]->buffer));
+            append(node->src[0]->data);
+        }
     }
     append(graph->n_leafs);
     for (int i = 0; i < graph->n_leafs; ++i) {
@@ -752,8 +758,10 @@ ov::Tensor kv_rows_to_seq_axis_2(const ov::Tensor & kv_tensor, size_t n_heads_kv
     return out;
 }
 
-template <typename T> void set_zero_diagonal(std::vector<T> & matrix, size_t rows, size_t cols, T zero_value = T{}) {
-    for (size_t i = 0; i < rows; ++i) {
+// Open one column in each padded row, so that its softmax stays finite
+template <typename T>
+void set_zero_diagonal(std::vector<T> & matrix, size_t first_row, size_t rows, size_t cols, T zero_value = T{}) {
+    for (size_t i = first_row; i < rows; ++i) {
         size_t diag_col = std::min(i, cols - 1);
         matrix[i * cols + diag_col] = zero_value;
     }
@@ -771,8 +779,9 @@ void fill_prefill_mask(T * dst, const T * src, size_t valid_rows, size_t src_col
             std::fill(row + ncopy, row + padded_cols, pad_value);
         } else {
             std::fill(row, row + padded_cols, pad_value);
+            // keep the softmax of a padded row finite
+            row[std::min(i, padded_cols - 1)] = zero_value;
         }
-        row[std::min(i, padded_cols - 1)] = zero_value;
     }
 }
 
@@ -1310,7 +1319,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
             }
             std::vector<ggml_fp16_t> padded_data = pad_input<ggml_fp16_t>(ggml_data, chunk_valid_rows, cols, chunk_size,
                                                                           context_size, GGML_FP32_TO_FP16(-INFINITY));
-            set_zero_diagonal(padded_data, chunk_size, context_size, GGML_FP32_TO_FP16(0.0f));
+            set_zero_diagonal(padded_data, chunk_valid_rows, chunk_size, context_size, GGML_FP32_TO_FP16(0.0f));
             std::memcpy(input_tensor.data(), padded_data.data(), padded_data.size() * sizeof(ggml_fp16_t));
             return input_tensor;
         }
@@ -1324,7 +1333,7 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
         }
         std::vector<float> padded_data =
             pad_input<float>(ggml_data, chunk_valid_rows, cols, chunk_size, context_size, -INFINITY);
-        set_zero_diagonal(padded_data, chunk_size, context_size);
+        set_zero_diagonal(padded_data, chunk_valid_rows, chunk_size, context_size);
         auto * data_ptr = input_tensor.data<float>();
         std::copy(padded_data.begin(), padded_data.begin() + chunk_size * context_size, data_ptr);
         return input_tensor;
@@ -2190,7 +2199,6 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
 
         if (cache_hit) {
             profile.event("instance_hit");
-            std::map<std::string, std::shared_ptr<ov::Node>> model_weights;
             ggml_decoder->set_compute_params(c_params);
             ggml_decoder->set_model_params(m_params);
             if (old_m_params.kv_buffer_changed(m_params) || !ggml_decoder->is_bound_to(cgraph)) {
@@ -2324,8 +2332,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 uint64_t extra_cfg =
                     ggml_openvino_model_cache_extra_cfg(r_ctx->stateful, stateful_recurrent);
                 if (ggml_decoder->get_compute_params().replay) {
-                    // Preserve the fingerprint of the compact replay graph with six-input GDN support.
-                    extra_cfg = extra_cfg * 131 + 15;
+                    extra_cfg = extra_cfg * 131 + 1;
                 } else if (ov::frontend::ggml::compact_recurrent_slot_begin(*ggml_decoder) >= 0) {
                     extra_cfg = extra_cfg * 131 + 2;
                 }
@@ -2689,6 +2696,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 try {
                     infer_request->set_input_tensor(i, input_tensor);
                 } catch (const std::exception & e) {
+                    binding.bound_id = 0;  // not bound: the next call must try again
                     if (ggml_openvino_getenv_int("GGML_OPENVINO_DIAG_GRAPH_IO")) {
                         auto port = infer_request->get_compiled_model().input(i);
                         GGML_LOG_WARN(
@@ -2797,6 +2805,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
                 try {
                     infer_request->set_output_tensor(i, output_tensor);
                 } catch (const std::exception & e) {
+                    binding.bound_id = 0;  // not bound: the next call must try again
                     if (ggml_openvino_getenv_int("GGML_OPENVINO_DIAG_GRAPH_IO")) {
                         auto port = infer_request->get_compiled_model().output(i);
                         GGML_LOG_WARN(
@@ -2938,8 +2947,11 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
         all_graphs_hit = r_ctx->hits_since_compile >= r_ctx->decoder_cache.size();
     }
     if (cache_hit && all_graphs_hit && ggml_openvino_release_weights_enabled()) {
-        std::lock_guard<std::mutex> compile_lock(r_ctx->compiled_cache->mutex);
-        ggml_openvino_release_weight_buffers();
+        // when another context compiles, do not wait: a later hit releases
+        std::unique_lock<std::mutex> compile_lock(r_ctx->compiled_cache->mutex, std::try_to_lock);
+        if (compile_lock) {
+            ggml_openvino_release_weight_buffers();
+        }
     }
 
     return GGML_STATUS_SUCCESS;
@@ -3142,8 +3154,7 @@ static bool build_static_model(const static_build_args & a,
             compiled_model = core.compile_model(model, device, compile_config);
         } catch (const std::exception & e) {
             profile.event("compile_failed", &key);
-            if (std::string(tag) != "decode" || !ggml_openvino_npu_moe_device_routed_enabled() ||
-                !decoder->has_moe_block()) {
+            if (key.prefill || !ggml_openvino_npu_moe_device_routed_enabled() || !decoder->has_moe_block()) {
                 throw;
             }
             throw moe_device_routed_error("the NPU compile", e.what());
@@ -3325,6 +3336,13 @@ static uint64_t static_variant_fp(const static_graph_args & a,
                                   const ov_static_variant_key & k) {
     // out_ids is bound at a fixed length, so the output count is part of the static shape
     std::string signature = "static-1 out=" + std::to_string(k.output_len);
+    // the slot count of the recurrent cache and the KV cache types are part of the static ports
+    signature += " rs=" + std::to_string(a.m_params.n_rs_slots);
+    for (int i = 0; i < a.cgraph->n_nodes; ++i) {
+        if (a.cgraph->nodes[i]->op == GGML_OP_SET_ROWS) {
+            signature += std::string(" ") + ggml_type_name(a.cgraph->nodes[i]->type);
+        }
+    }
     if (a.m_params.is_cacheless_attn) {
         // so is the length of the pooling index (cls)
         signature += " rows=" + std::to_string(a.m_params.cacheless_output_rows);
@@ -3708,7 +3726,9 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         // With M-RoPE an image advances the position by max(width, height), but writes one KV row per token.
         // Account for those rows even on the text steps following the image. Prefill also writes a padding row.
         const int64_t last_row = inp_pos->ne[0] > input_tokens ? kv_max_write_row(cgraph) : -1;
-        const int64_t needed = std::max<int64_t>(last_pos, last_row) + (is_prefill ? 2 : 1);
+        // With a unified KV cache, other slots take rows too: the rows of a sequence can be above its positions.
+        const int64_t needed =
+            std::max<int64_t>(std::max<int64_t>(last_pos, last_row) + (is_prefill ? 2 : 1), c_params.n_kv);
         const int rows = static_cast<int>(std::min<int64_t>(needed, m_params.ctx_per_seq));
         decode_window = ggml_openvino_static_kv_window(rows, m_params.ctx_per_seq, decode_bucket);
         if (ggml_openvino_npu_kv_head_major_enabled()) {
@@ -3875,8 +3895,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     };
     const auto & variant = variant_with_request(needed);
     infer_request = variant.request;
-    const std::vector<std::string> ov_input_names_local = variant.input_names;
-    const std::vector<std::string> ov_output_names_local = variant.output_names;
+    const auto & ov_input_names_local = variant.input_names;
+    const auto & ov_output_names_local = variant.output_names;
 
     if (is_prefill) {
         c_params.attention_size = needed.attention_size;
@@ -4179,8 +4199,6 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
 
     if (kv_grew) {
         GGML_LOG_INFO("ggml-openvino: on-demand KV storage moved to cover a %zu-row window\n", kv_rows);
-    }
-    if (kv_grew) {
         // Idle requests still bound to the previous KV storage keep it (and their own buffers) alive: drop them, they
         // are recreated on next use.
         for (auto & [k, v] : entry->variants) {
@@ -4268,10 +4286,9 @@ static ggml_cgraph * get_compute_graph(ggml_cgraph * cgraph, ov_runtime_context 
     return &compute.graph;
 }
 
-// Both execution paths use two cache levels:
-// 1. Reuse this backend's decoder/request via graph_key and compatibility checks.
-// 2. On a local miss, look up compiled_graph_key in the shared compilation cache,
-//    compile if needed, then create a private request from the compiled model.
+// Both execution paths first reuse this backend's decoder/request via graph_key and compatibility checks.
+// On a local miss, the dynamic path looks up compiled_graph_key in the shared compilation cache, compiles if
+// needed, then creates a private request. The static path compiles its own variants for each backend.
 // The shared lock covers compilation and frontend cleanup, never inference.
 enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) {
     ggml_backend_openvino_context * ctx = (ggml_backend_openvino_context *) backend->context;

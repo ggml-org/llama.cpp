@@ -333,13 +333,13 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             converted_outputs = it->second(node_context);
         }
 
-        FRONT_END_OP_CONVERSION_CHECK(node_output_names.size() == converted_outputs.size(), "Number of ",
-                                      operation_type, " outputs greater than number of converted outputs, which are ",
-                                      node_output_names.size(), " and ", converted_outputs.size(), " respectively.");
+        FRONT_END_OP_CONVERSION_CHECK(node_output_names.size() == converted_outputs.size(), operation_type, " has ",
+                                      node_output_names.size(), " outputs, but its translation gives ",
+                                      converted_outputs.size());
 
         for (size_t i = 0; i < node_output_names.size(); ++i) {
             auto output_name = node_output_names[i];
-            if (i < converted_outputs.size() && converted_outputs[i].get_node_shared_ptr() != nullptr) {
+            if (converted_outputs[i].get_node_shared_ptr() != nullptr) {
                 (*tensor_map)[output_name] = converted_outputs[i];
             }
         }

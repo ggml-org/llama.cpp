@@ -83,10 +83,6 @@ struct graph_key {
             if (!is_static && node->op == GGML_OP_ROPE) {
                 n_tokens = node->src[1]->ne[0] / GgmlOvDecoder::get_inp_pos_n_planes(node);
             }
-            if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
-                // Node precision guards are part of the compiled graph, including in the dynamic disk cache.
-                input_srcs.push_back("f32_matmul_" + std::to_string(i));
-            }
             // A later model load may use the same graph names and shapes but new
             // weights. Allocation generations survive pointer reuse, whereas
             // the lightweight topology key alone would select stale Constants.
@@ -109,6 +105,15 @@ struct graph_key {
                     const auto id = ggml_backend_openvino_buffer_get_ctx_id(buffer);
                     if (id != 0) {
                         weight_buffer_ids.push_back(id);
+                    }
+                }
+                // A LoRA adapter is not in a weight buffer, and another adapter can have the same tensor names. Its rank is part of the input shapes, and its quantized tensors and its experts are constants.
+                if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && src == node->src[0] &&
+                    src->op == GGML_OP_NONE && buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+                    add_bytes(params_hash, {reinterpret_cast<const char *>(src->ne), sizeof(src->ne)});
+                    if (ggml_is_quantized(src->type) || node->op == GGML_OP_MUL_MAT_ID) {
+                        const size_t id = ggml_backend_openvino_buffer_get_ctx_id(buffer);
+                        add_bytes(params_hash, {reinterpret_cast<const char *>(&id), sizeof(id)});
                     }
                 }
                 // whisper.cpp passes the result of one graph to the next one this way (ggml_view_tensor).
@@ -404,17 +409,7 @@ struct ov_runtime_context {
 
     // Adds a new entry for `key`. A full cache first drops the graph shape that has gone longest unused.
     std::shared_ptr<decoder_runtime_ctx> add_locked(const graph_key & key, bool is_static) {
-        const size_t limit = is_static ? max_static_graphs : max_dynamic_graphs;
-        while (!lru_keys.empty() && decoder_cache.size() >= limit) {
-            decoder_cache.erase(lru_keys.front());
-            lru_keys.pop_front();
-        }
-        const auto same_kind = [&key](const graph_key & k) {
-            return key.reads_other_graph ? k.reads_other_graph : k.same_except_params(key);
-        };
-        const size_t max_same_kind = key.reads_other_graph ? max_graphs_reading_other : max_graphs_other_params;
-        while (std::count_if(lru_keys.begin(), lru_keys.end(), same_kind) >= (ptrdiff_t) max_same_kind) {
-            const auto oldest = std::find_if(lru_keys.begin(), lru_keys.end(), same_kind);
+        const auto drop = [this](std::list<graph_key>::iterator oldest) {
             const auto slot = decoder_cache.find(*oldest);
             {
                 // the shared cache would keep the compiled model alive
@@ -423,6 +418,17 @@ struct ov_runtime_context {
             }
             decoder_cache.erase(slot);
             lru_keys.erase(oldest);
+        };
+        const size_t limit = is_static ? max_static_graphs : max_dynamic_graphs;
+        while (!lru_keys.empty() && decoder_cache.size() >= limit) {
+            drop(lru_keys.begin());
+        }
+        const auto same_kind = [&key](const graph_key & k) {
+            return key.reads_other_graph ? k.reads_other_graph : k.same_except_params(key);
+        };
+        const size_t max_same_kind = key.reads_other_graph ? max_graphs_reading_other : max_graphs_other_params;
+        while (std::count_if(lru_keys.begin(), lru_keys.end(), same_kind) >= (ptrdiff_t) max_same_kind) {
+            drop(std::find_if(lru_keys.begin(), lru_keys.end(), same_kind));
         }
         auto ctx = std::make_shared<decoder_runtime_ctx>(std::make_shared<std::mutex>());
         lru_keys.push_back(key);

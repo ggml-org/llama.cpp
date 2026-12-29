@@ -63,8 +63,8 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     set_compile_option_from_env("GGML_OPENVINO_NPUW_DUMP_IO", "NPUW_DUMP_IO");
     // Comma-separated KEY=VALUE pairs appended last, so they override anything above.
     // Escape hatch for bisecting plugin options without a rebuild.
-    ggml_openvino_apply_config_overrides(compile_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG"), "NPU");
     const char * npu_spec = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG");
+    ggml_openvino_apply_config_overrides(compile_config, npu_spec, "NPU");
     npu_funcall_async_set = npu_spec != nullptr && strstr(npu_spec, "NPUW_FUNCALL_ASYNC") != nullptr;
     // A property of the NPUW LLM pipeline, which the backend does not use: ggml_openvino_npu_decode_config() sets
     // the decode graph properties that it selects there.

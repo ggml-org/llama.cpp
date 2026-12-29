@@ -84,10 +84,6 @@ public:
         return m_decoder->get_view_input_ov_shape(m_node_idx, m_input_names[index], view_index);
     }
 
-    ov::PartialShape get_view_input_src_ov_shape(size_t index, size_t view_index) const {
-        return m_decoder->get_view_input_src_ov_shape(m_node_idx, m_input_names[index], view_index);
-    }
-
     std::string get_view_input_name(size_t index, size_t view_index) const {
         return m_decoder->get_view_input_name(m_node_idx, m_input_names[index], view_index);
     }

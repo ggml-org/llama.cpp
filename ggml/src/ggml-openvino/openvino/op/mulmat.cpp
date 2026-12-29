@@ -105,36 +105,30 @@ OutputVector translate_mulmat(const NodeContext & context) {
     int64_t A_batch = A_shape[1];
     int64_t B_batch = B_shape[1];
 
-    auto A_batch_larger = A_batch > B_batch;
-    auto batch_large = A_batch_larger ? A_batch : B_batch;
-    auto batch_small = A_batch_larger ? B_batch : A_batch;
-
-    Output<Node> Z = A_batch_larger ? B : A;
-    auto Z_shape = A_batch_larger ? B_shape : A_shape;
-    int64_t factor = batch_large / batch_small;
-    if (factor > 1 && batch_small > 1 && A_batch_larger && A_shape[0] == B_shape[0]) {
+    // ggml_can_mul_mat: the batch of src1 (A) is a multiple of the batch of src0 (B)
+    const int64_t factor = A_batch / B_batch;
+    if (factor > 1 && B_batch > 1 && A_shape[0] == B_shape[0]) {
         // B is shared by groups of factor consecutive A matrices (grouped-query attention with `-fa off`: K and V
         // have fewer heads than Q and KQ). Stack each group along the rows of A instead of repeating B, which would
         // copy the whole K or V cache factor times per layer and token:
-        //   A [n, batch_large, rows, k] -> [n, batch_small, factor * rows, k] (a pure reshape: the group is adjacent)
-        //   A x B^T [n, batch_small, factor * rows, cols] -> [n, batch_large, rows, cols]
+        //   A [n, A_batch, rows, k] -> [n, B_batch, factor * rows, k] (a pure reshape: the group is adjacent)
+        //   A x B^T [n, B_batch, factor * rows, cols] -> [n, A_batch, rows, cols]
         // The zeros copy the input dimensions (special_zero), which may be dynamic.
         ov::Output<Node> A_grouped = std::make_shared<ov::op::v1::Reshape>(
-            A, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, batch_small, -1, 0}), true);
+            A, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, B_batch, -1, 0}), true);
         // A is often a Reshape of the grouped scores (see softmax): take them directly. With one Reshape less, the
         // OpenVINO SDPAFusion can match the attention
         const auto * A_reshape = ov::as_type<ov::op::v1::Reshape>(A.get_node());
         const auto * A_target =
             A_reshape != nullptr ? ov::as_type<ov::op::v0::Constant>(A_reshape->get_input_node_ptr(1)) : nullptr;
         if (context.is_stateful() && A_target != nullptr && A_reshape->get_special_zero() &&
-            A_target->cast_vector<int64_t>() == std::vector<int64_t>{0, batch_large, -1, 0} &&
-            A_reshape->get_input_partial_shape(0)[1] == batch_small) {
+            A_target->cast_vector<int64_t>() == std::vector<int64_t>{0, A_batch, -1, 0} &&
+            A_reshape->get_input_partial_shape(0)[1] == B_batch) {
             A_grouped = A_reshape->input_value(0);
         }
         ov::Output<Node> res = make_matmul(A_grouped, B);
         res = std::make_shared<ov::op::v1::Reshape>(
-            res, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, batch_large, -1, 0}),
-            true);
+            res, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, A_batch, -1, 0}), true);
         // lets SOFT_MAX work on the grouped scores (see softmax)
         res.get_node()->get_rt_info()[GGML_OV_GROUPED_ROWS] = factor;
         const auto output_type = context.get_output_type();
@@ -143,31 +137,22 @@ OutputVector translate_mulmat(const NodeContext & context) {
         }
         return rename_outputs_with_suffix({res}, context.get_name());
     }
-    if (factor > 1 && batch_small > 1) {
-        auto batch_large_node = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{batch_large});
-        auto batch_small_node = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{batch_small});
-        auto factor_node = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{factor});
-
+    if (factor > 1 && B_batch > 1) {
         auto unsqueeze_axes = ov::op::v0::Constant::create(ov::element::i64, Shape{}, {2});
-        auto Z_unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(Z, unsqueeze_axes);
+        auto B_unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(B, unsqueeze_axes);
 
         auto broadcast_shape = ov::op::v0::Constant::create(
             ov::element::i64, {5}, {(int64_t) 1, (int64_t) 1, factor, (int64_t) 1, (int64_t) 1});
-        auto new_Z_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
-                                                        {(int64_t) 0, batch_large, (int64_t) -1, (int64_t) Z_shape[3]});
+        auto new_B_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
+                                                        {(int64_t) 0, A_batch, (int64_t) -1, (int64_t) B_shape[3]});
         if (op_case == 2) {
-            new_Z_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
-                                                       {(int64_t) 0, batch_large, (int64_t) Z_shape[2], (int64_t) -1});
+            new_B_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
+                                                       {(int64_t) 0, A_batch, (int64_t) B_shape[2], (int64_t) -1});
         }
 
-        auto Z_broadcasted = std::make_shared<ov::op::v3::Broadcast>(Z_unsqueezed, broadcast_shape,
+        auto B_broadcasted = std::make_shared<ov::op::v3::Broadcast>(B_unsqueezed, broadcast_shape,
                                                                      ov::op::BroadcastType::BIDIRECTIONAL);
-        Z = std::make_shared<ov::op::v1::Reshape>(Z_broadcasted, new_Z_shape, true);
-    }
-    if (A_batch_larger) {
-        B = Z;
-    } else {
-        A = Z;
+        B = std::make_shared<ov::op::v1::Reshape>(B_broadcasted, new_B_shape, true);
     }
 
     ov::Output<Node> res = make_matmul(A, B);
