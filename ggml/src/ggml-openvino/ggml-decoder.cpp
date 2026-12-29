@@ -4377,6 +4377,15 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 m_node_dynamic_dims[src] = 2;
                 continue;
             }
+            // The buffer a rows scatter writes into (the target vocab logits of a d2t map) is filled in the graph and
+            // has the token dim of the rows: the ggml dim index, 2 or 3, is the same for both.
+            if (!m_is_static && node->op == GGML_OP_SET_ROWS && i == 2 && src->op == GGML_OP_FILL &&
+                src->src[0]->op == GGML_OP_NONE) {
+                auto rows_dim = m_node_dynamic_dims.find(node->src[0]);
+                if (rows_dim != m_node_dynamic_dims.end() && rows_dim->second >= 2) {
+                    m_node_dynamic_dims[src->src[0]] = rows_dim->second;
+                }
+            }
             if (!m_is_static && is_activation_input(src, node)) {
                 m_node_dynamic_dims[src] = 1;
                 continue;
