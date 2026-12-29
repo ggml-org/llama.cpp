@@ -1387,21 +1387,6 @@ struct llama_moe_cache::impl {
         return ok;
     }
 
-    // padded size of the largest bank tensor for a group with n_slots live slots, matching ggml_backend_buft_alloc_buffer_n_plan
-    static size_t group_max_bank(const group & g, int32_t n_slots, size_t alignment, int32_t n_zero) {
-        size_t res = 0;
-        const size_t total_slots = (size_t) n_slots + n_zero + 1;
-        for (size_t ip = 0; ip < g.ref.size(); ++ip) {
-            res = std::max(res, GGML_PAD(g.ref[ip]->nb[2]*total_slots, alignment));
-            for (int64_t rows : g.scale_rows[ip]) {
-                if (rows > 0) {
-                    res = std::max(res, GGML_PAD((size_t) rows*sizeof(float)*total_slots, alignment));
-                }
-            }
-        }
-        return res;
-    }
-
     static std::vector<int32_t> compute_part_slots(int32_t n_layers, int32_t g_n_slots, int32_t k, int32_t n_expert_used, int32_t n_zero) {
         auto layer_bounds = [&](int32_t i) { return (int32_t) ((int64_t) n_layers*i/k); };
         auto slot_bounds  = [&](int32_t n_slots, int32_t l) { return (int32_t) ((int64_t) n_slots*l/n_layers); };
@@ -1436,16 +1421,37 @@ struct llama_moe_cache::impl {
             ggml_backend_buffer_type_t buft = devices[g.id].buft;
             const size_t alignment = ggml_backend_buft_get_alignment(buft);
             size_t max_bank_bytes = 0;
-            auto fits = [&](int32_t n_slots) {
-                max_bank_bytes = group_max_bank(g, n_slots, alignment, n_zero);
-                ggml_backend_buffer_ptr probed;
-                const bool ok = probe_fits(buft, max_bank_bytes, no_alloc, &probed);
-                if (probed) {
-                    devices[g.id].additional_bufs.push_back(std::move(probed));
+            auto fits = [&](const std::vector<int32_t> & cand) {
+                std::vector<size_t> bank_sizes;
+                for (int32_t n_slots : cand) {
+                    const size_t total_slots = (size_t) n_slots + n_zero + 1;
+                    for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                        bank_sizes.push_back(GGML_PAD(g.ref[ip]->nb[2]*total_slots, alignment));
+                        for (int64_t rows : g.scale_rows[ip]) {
+                            if (rows > 0) {
+                                bank_sizes.push_back(GGML_PAD((size_t) rows*sizeof(float)*total_slots, alignment));
+                            }
+                        }
+                    }
                 }
-                return ok;
+                std::sort(bank_sizes.begin(), bank_sizes.end(), std::greater<size_t>());
+                max_bank_bytes = bank_sizes.empty() ? 0 : bank_sizes.front();
+                std::vector<ggml_backend_buffer_ptr> probed_bufs;
+                for (size_t bank_bytes : bank_sizes) {
+                    ggml_backend_buffer_ptr probed;
+                    if (!probe_fits(buft, bank_bytes, no_alloc, &probed)) {
+                        return false;
+                    }
+                    if (probed) {
+                        probed_bufs.push_back(std::move(probed));
+                    }
+                }
+                for (auto & buf : probed_bufs) {
+                    devices[g.id].additional_bufs.push_back(std::move(buf));
+                }
+                return true;
             };
-            if (fits(g.n_slots)) {
+            if (fits({ g.n_slots })) {
                 continue;
             }
             const char * dev_name  = ggml_backend_dev_name(ggml_backend_buft_get_device(buft));
@@ -1457,7 +1463,7 @@ struct llama_moe_cache::impl {
             std::vector<int32_t> part_slots;
             for (int32_t k = 2; k <= k_max; ++k) {
                 std::vector<int32_t> cand = compute_part_slots(n_layers, g.n_slots, k, n_expert_used, n_zero);
-                if (fits(*std::max_element(cand.begin(), cand.end()))) {
+                if (fits(cand)) {
                     part_slots = std::move(cand);
                     break;
                 }
