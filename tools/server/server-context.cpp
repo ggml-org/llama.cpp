@@ -2070,7 +2070,13 @@ private:
                 return false;
             }
 
-            const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+            // post_sampling_probs reads candidate probabilities, which greedy sampling does not compute without n_probs
+            if (task.params.return_token_logprobs && task.params.post_sampling_probs && task.params.sampling.n_probs == 0) {
+                send_error(task, "post_sampling_probs requires top_logprobs > 0", ERROR_TYPE_INVALID_REQUEST);
+                return false;
+            }
+
+            const bool need_pre_sample_logits = task.collects_token_probs() && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
 
@@ -2388,8 +2394,10 @@ private:
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
 
         // populate res.probs_output
-        if (slot.task->params.sampling.n_probs > 0) {
+        if (slot.task->collects_token_probs() && !is_progress && !is_begin && tkn.tok != LLAMA_TOKEN_NULL) {
             res->prob_output = tkn; // copy the token probs
+            // with alternatives requested, a token that was not measured (empty list) is left out, as before
+            res->has_prob_output = slot.task->params.sampling.n_probs == 0 || !tkn.probs.empty();
         }
 
         // populate timings if this is final response or timings_per_token is enabled
@@ -2455,7 +2463,7 @@ private:
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
 
         // populate res.probs_output
-        if (slot.task->params.sampling.n_probs > 0) {
+        if (slot.task->collects_token_probs()) {
             if (!slot.task->params.stream && slot.stop == STOP_TYPE_WORD) {
                 const llama_tokens stop_word_toks = common_tokenize(ctx_tgt, slot.stopping_word, false);
 
@@ -4901,7 +4909,7 @@ private:
             result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
             result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
 
-            if (slot.task->params.sampling.n_probs > 0) {
+            if (slot.task->collects_token_probs()) {
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
@@ -5044,7 +5052,7 @@ private:
                 result.prob         = 1.0f; // set later
 
                 // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                if (slot.task->collects_token_probs() && !slot.task->params.post_sampling_probs) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 

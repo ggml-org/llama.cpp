@@ -617,7 +617,9 @@ These words will not be included in the completion, so make sure to add them to 
 
 `sse_ping_interval`: Interval in seconds between SSE comment pings emitted while the stream stays silent, keeping the connection observable during long prompt processing. Overrides the server `--sse-ping-interval` setting for this request, `-1` disables pings. Default: server setting
 
-`post_sampling_probs`: Returns the probabilities of top `n_probs` tokens after applying sampling chain.
+`return_token_logprobs`: Collect the probability of each generated token even when `n_probs` is 0. OpenAI chat requests set it from `logprobs`. Default: `false`
+
+`post_sampling_probs`: Returns the probabilities of top `n_probs` tokens after applying sampling chain. An OpenAI chat request with `logprobs` and `top_logprobs: 0` is refused with `post_sampling_probs`.
 
 `response_fields`: A list of response fields, for example: `"response_fields": ["content", "generation_settings/n_predict"]`. If the specified field is missing, it will simply be omitted from the response without triggering an error. Note that fields with a slash will be unnested; for example, `generation_settings/n_predict` will move the field `n_predict` from the `generation_settings` object to the root of the response and give it a new name.
 

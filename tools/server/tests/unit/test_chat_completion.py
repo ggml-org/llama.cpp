@@ -464,6 +464,153 @@ def test_logprobs_stream():
     assert aggregated_text == output_text
 
 
+def test_logprobs_zero_alternatives():
+    global server
+    server.start()
+    client = OpenAI(api_key="dummy", base_url=f"http://{server.server_host}:{server.server_port}/v1")
+    kwargs = dict(
+        model="gpt-3.5-turbo-instruct",
+        temperature=0.7,
+        seed=42,
+        messages=[
+            {"role": "system", "content": "Book"},
+            {"role": "user", "content": "What is the best book"},
+        ],
+        max_tokens=5,
+        logprobs=True,
+    )
+    res_zero = client.chat.completions.create(top_logprobs=0, **kwargs)
+    res_top = client.chat.completions.create(top_logprobs=5, **kwargs)
+    zero = res_zero.choices[0].logprobs.content
+    top = res_top.choices[0].logprobs.content
+    assert len(zero) > 0
+    assert res_zero.choices[0].message.content == res_top.choices[0].message.content
+    assert [t.token for t in zero] == [t.token for t in top]
+    assert any(t.logprob < 0.0 for t in zero)
+    for t_zero, t_top in zip(zero, top):
+        assert t_zero.logprob <= 0.0
+        assert t_zero.bytes is not None
+        assert t_zero.top_logprobs == []
+        assert t_zero.logprob == pytest.approx(t_top.logprob)
+
+
+def test_logprobs_zero_alternatives_stream():
+    global server
+    server.start()
+    client = OpenAI(api_key="dummy", base_url=f"http://{server.server_host}:{server.server_port}/v1")
+    res = client.chat.completions.create(
+        model="gpt-3.5-turbo-instruct",
+        temperature=0.7,
+        seed=42,
+        messages=[
+            {"role": "system", "content": "Book"},
+            {"role": "user", "content": "What is the best book"},
+        ],
+        max_tokens=5,
+        logprobs=True,
+        top_logprobs=0,
+        stream=True,
+    )
+    output_text = ''
+    aggregated_text = ''
+    n_tokens = 0
+    finish_reason = None
+    for i, data in enumerate(res):
+        if data.choices:
+            choice = data.choices[0]
+            if choice.finish_reason is not None:
+                finish_reason = choice.finish_reason
+            if i == 0:
+                assert choice.delta.content is None
+                assert choice.delta.role == "assistant"
+            else:
+                assert choice.delta.role is None
+                if choice.finish_reason is None:
+                    if choice.delta.content:
+                        output_text += choice.delta.content
+                    assert choice.logprobs is not None
+                    assert choice.logprobs.content is not None
+                    for token in choice.logprobs.content:
+                        n_tokens += 1
+                        aggregated_text += token.token
+                        assert token.logprob <= 0.0
+                        assert token.bytes is not None
+                        assert token.top_logprobs == []
+    assert n_tokens > 0
+    assert finish_reason is not None
+    assert aggregated_text == output_text
+
+
+@pytest.mark.parametrize("top_logprobs", [0, 5])
+def test_logprobs_stream_progress_chunks(top_logprobs):
+    global server
+    server.start()
+    client = OpenAI(api_key="dummy", base_url=f"http://{server.server_host}:{server.server_port}/v1")
+    res = client.chat.completions.create(
+        model="gpt-3.5-turbo-instruct",
+        temperature=0.7,
+        seed=42,
+        messages=[
+            {"role": "system", "content": "Book"},
+            {"role": "user", "content": "What is the best book"},
+        ],
+        max_tokens=5,
+        logprobs=True,
+        top_logprobs=top_logprobs,
+        stream=True,
+        extra_body={"return_progress": True},
+    )
+    n_content = 0
+    n_entries = 0
+    for data in res:
+        if not data.choices:
+            continue
+        choice = data.choices[0]
+        if choice.logprobs is None or choice.logprobs.content is None:
+            continue
+        # progress chunks must not carry token entries
+        assert choice.delta.content or choice.finish_reason is not None
+        for token in choice.logprobs.content:
+            n_entries += 1
+            assert token.token != ""
+            assert token.bytes is not None
+            assert token.logprob <= 0.0
+        if choice.delta.content:
+            n_content += 1
+    assert n_entries > 0
+    assert n_entries == n_content
+
+
+@pytest.mark.parametrize("top_logprobs", [-1, 2**32 - 1])
+def test_logprobs_out_of_range_top_logprobs_rejected(top_logprobs):
+    global server
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 1,
+        "messages": [
+            {"role": "user", "content": "Hello"},
+        ],
+        "logprobs": True,
+        "top_logprobs": top_logprobs,
+    })
+    assert res.status_code == 400
+
+
+def test_logprobs_post_sampling_requires_alternatives():
+    global server
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "max_tokens": 1,
+        "messages": [
+            {"role": "user", "content": "Hello"},
+        ],
+        "logprobs": True,
+        "top_logprobs": 0,
+        "post_sampling_probs": True,
+    })
+    assert res.status_code == 400
+
+
 @pytest.mark.parametrize("chat_input_special,n_prompt", [
     (True,  48),
     (False, 52),

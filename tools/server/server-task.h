@@ -102,8 +102,9 @@ struct task_params {
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 
-    bool timings_per_token   = false;
-    bool post_sampling_probs = false;
+    bool timings_per_token     = false;
+    bool post_sampling_probs   = false;
+    bool return_token_logprobs = false; // collect the probability of each sampled token even without alternatives
 
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
@@ -299,6 +300,10 @@ struct server_task {
             default:
                 return false;
         }
+    }
+
+    bool collects_token_probs() const {
+        return params.return_token_logprobs || params.sampling.n_probs > 0;
     }
 
     // utility function
@@ -504,6 +509,7 @@ struct server_task_result_cmpl_partial : server_task_result {
                            // ref: https://github.com/ggml-org/llama.cpp/pull/23884
     bool audio_commit_drained = false; // realtime: non-final commit has fully decoded
     completion_token_output prob_output;
+    bool has_prob_output = false; // prob_output holds a token to report, possibly with no alternatives
     server_slot_stats stats;
     result_prompt_progress progress;
 
