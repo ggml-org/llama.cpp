@@ -1151,15 +1151,21 @@ static void test_filters(testing & t) {
         );
 
         test_template(t, "replace skips the last byte of a four-byte codepoint",
-            "{{ s.replace(tail, 'a') == s }}",
+            "{{ s.replace(tail, 'a') }}",
             {{"s", "\U0001F642"}, {"tail", "\x82"}},
-            "True"
+            "\U0001F642"
         );
 
         test_template(t, "replace skips the first three bytes of a four-byte codepoint",
-            "{{ (s|replace(prefix, 'a')) == s }}",
+            "{{ s|replace(prefix, 'a') }}",
             {{"s", "\U0001F642"}, {"prefix", "\xf0\x9f\x99"}},
-            "True"
+            "\U0001F642"
+        );
+
+        test_template(t, "replace finds an overlapping match after skipping a partial codepoint",
+            "{{ s|replace(pair, 'x') }}|{{ s.replace(pair, 'x', 1) }}",
+            {{"s", "\u4e2d\xad\xad"}, {"pair", "\xad\xad"}},
+            "\u4e2dx|\u4e2dx"
         );
 
         test_template(t, "replace counts only matches at UTF-8 boundaries",
@@ -4215,6 +4221,22 @@ static void test_template_error(testing & t, const std::string & name, const std
     });
 }
 
+static std::string dump_test_string(const std::string & str) {
+    try {
+        return json(str).dump();
+    } catch (const common_json_error &) {
+        // Preserve the exact bytes when a test expects or produces invalid UTF-8.
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string bytes;
+        for (unsigned char c : str) {
+            bytes += "\\x";
+            bytes += hex[c >> 4];
+            bytes += hex[c & 0x0f];
+        }
+        return bytes;
+    }
+}
+
 static void test_template_cpp(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm) {
     t.test(name, [&tmpl, &vars, &expect, tts_norm](testing & t) {
         jinja::lexer lexer;
@@ -4240,9 +4262,9 @@ static void test_template_cpp(testing & t, const std::string & name, const std::
             }
 
             if (!t.assert_true("Template render mismatch", expect == rendered)) {
-                t.log("Template: " + json(tmpl).dump());
-                t.log("Expected: " + json(expect).dump());
-                t.log("Actual  : " + json(rendered).dump());
+                t.log("Template: " + dump_test_string(tmpl));
+                t.log("Expected: " + dump_test_string(expect));
+                t.log("Actual  : " + dump_test_string(rendered));
             }
         } catch (const jinja::not_implemented_exception & e) {
             t.skip(e.what());
