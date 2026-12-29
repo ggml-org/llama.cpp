@@ -9281,6 +9281,20 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "<|im_start|>assistant\n");
         check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ");
         check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>I'm");
+
+        // the server needs the message starts to place context checkpoints
+        common_chat_templates_inputs inputs;
+        inputs.messages = { system_msg, message_user, message_assist_call, tool_msg };
+        inputs.tools    = { special_function_tool };
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        const auto prompt = params.prompt.str();
+        for (auto role : { COMMON_CHAT_ROLE_SYSTEM, COMMON_CHAT_ROLE_USER, COMMON_CHAT_ROLE_ASSISTANT, COMMON_CHAT_ROLE_TOOL }) {
+            bool found = false;
+            for (const auto & d : params.message_delimiters.delimiters) {
+                found |= d.role == role && prompt.find(d.delimiter) != std::string::npos;
+            }
+            assert_equals(true, found);
+        }
     }
 
     {
