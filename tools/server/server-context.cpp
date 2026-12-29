@@ -6001,10 +6001,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     int32_t req_mkkv_pos_offset = 0;
 
     {
-        const bool has_h1  = data.contains("mongrel_kv_page_handle") && !data.at("mongrel_kv_page_handle").is_null();
-        const bool has_h2  = data.contains("mongrelkv_page_handle")  && !data.at("mongrelkv_page_handle").is_null();
-        const bool has_b64 = data.contains("mongrel_kv_v2_b64")      && !data.at("mongrel_kv_v2_b64").is_null();
-        const bool has_off = data.contains("mongrel_kv_pos_offset")  && !data.at("mongrel_kv_pos_offset").is_null();
+        const bool has_h1   = data.contains("mongrel_kv_page_handle") && !data.at("mongrel_kv_page_handle").is_null();
+        const bool has_h2   = data.contains("mongrelkv_page_handle")  && !data.at("mongrelkv_page_handle").is_null();
+        const bool has_b1   = data.contains("mongrel_kv_v2_b64")      && !data.at("mongrel_kv_v2_b64").is_null();
+        const bool has_b2   = data.contains("mongrelkv_v2_b64")       && !data.at("mongrelkv_v2_b64").is_null();
+        const bool has_b64  = has_b1 || has_b2;
+        const bool has_off  = data.contains("mongrel_kv_pos_offset")  && !data.at("mongrel_kv_pos_offset").is_null();
 
         if (has_h1 || has_h2 || has_b64 || has_off) {
             if (!meta || !meta->supports_mongrel_kv) {
@@ -6093,11 +6095,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     return res;
                 }
             } else {
-                if (!data.at("mongrel_kv_v2_b64").is_string()) {
-                    res->error(format_error_response("mongrel_kv_v2_b64 must be a non-empty base64 string", ERROR_TYPE_INVALID_REQUEST));
-                    return res;
+                std::string b64;
+                if (has_b1) {
+                    if (!data.at("mongrel_kv_v2_b64").is_string()) {
+                        res->error(format_error_response("mongrel_kv_v2_b64 must be a non-empty base64 string", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    b64 = data.at("mongrel_kv_v2_b64").get<std::string>();
                 }
-                const std::string b64 = data.at("mongrel_kv_v2_b64").get<std::string>();
+                if (has_b2) {
+                    if (!data.at("mongrelkv_v2_b64").is_string()) {
+                        res->error(format_error_response("mongrelkv_v2_b64 must be a non-empty base64 string", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    const std::string b64_2 = data.at("mongrelkv_v2_b64").get<std::string>();
+                    if (has_b1 && b64 != b64_2) {
+                        res->error(format_error_response("conflicting mongrel_kv_v2_b64 and mongrelkv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    b64 = b64_2;
+                }
                 const size_t max_b64_len = ((MONGRELKV_MAX_BLOB_BYTES + 2u) / 3u) * 4u;
                 if (b64.empty() || b64.size() > max_b64_len) {
                     res->error(format_error_response("mongrel_kv_v2_b64 empty or exceeds maximum encoded size", ERROR_TYPE_INVALID_REQUEST));
@@ -6713,10 +6730,7 @@ void server_routes::init_routes() {
         std::vector<uint8_t> blob;
 
         if (is_binary) {
-            req_handle = get_header_ci("X-TriPi-Mkkv-Handle");
-            if (req_handle.empty()) {
-                req_handle = get_header_ci("X-MongrelKV-Handle");
-            }
+            req_handle = get_header_ci("X-MongrelKV-Handle");
             if (req_handle.empty()) {
                 req_handle = get_header_ci("X-MongrelKV-Page-Id");
             }
@@ -6764,12 +6778,26 @@ void server_routes::init_routes() {
                 res->error(format_error_response("missing mongrel_kv_v2_b64 field", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            const json & bfield = has_b1 ? body.at("mongrel_kv_v2_b64") : body.at("mongrelkv_v2_b64");
-            if (!bfield.is_string()) {
-                res->error(format_error_response("mongrel_kv_v2_b64 must be a base64 string", ERROR_TYPE_INVALID_REQUEST));
-                return res;
+            std::string b64;
+            if (has_b1) {
+                if (!body.at("mongrel_kv_v2_b64").is_string()) {
+                    res->error(format_error_response("mongrel_kv_v2_b64 must be a base64 string", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                b64 = body.at("mongrel_kv_v2_b64").get<std::string>();
             }
-            const std::string b64 = bfield.get<std::string>();
+            if (has_b2) {
+                if (!body.at("mongrelkv_v2_b64").is_string()) {
+                    res->error(format_error_response("mongrelkv_v2_b64 must be a base64 string", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                const std::string b64_2 = body.at("mongrelkv_v2_b64").get<std::string>();
+                if (has_b1 && b64 != b64_2) {
+                    res->error(format_error_response("conflicting mongrel_kv_v2_b64 and mongrelkv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                b64 = b64_2;
+            }
             const size_t max_b64_len = ((MONGRELKV_MAX_BLOB_BYTES + 2u) / 3u) * 4u;
             if (b64.empty() || b64.size() > max_b64_len) {
                 res->error(format_error_response("mongrel_kv_v2_b64 empty or exceeds maximum encoded size", ERROR_TYPE_INVALID_REQUEST));

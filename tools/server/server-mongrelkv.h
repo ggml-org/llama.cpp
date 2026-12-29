@@ -22,7 +22,7 @@ constexpr size_t   MONGRELKV_MHSP_FIXED_HEADER_BYTES = 76u;
 constexpr size_t   MONGRELKV_MHSP_LAYER_ROW_BYTES    = 16u;
 constexpr size_t   MONGRELKV_MHSP_INDEXER_RING_ENTRIES = 64u;
 constexpr size_t   MONGRELKV_MAX_BLOB_BYTES    = 256u * 1024u * 1024u;
-constexpr size_t   MONGRELKV_MAX_DECODED_BYTES = 512u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_MAX_DECODED_BYTES = 256u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_MAX_LAYERS        = 64u;
 constexpr uint32_t MONGRELKV_MAX_HEAD_DIM      = 2048u;
 constexpr size_t   MONGRELKV_MAX_HANDLE_LEN    = 128u;
@@ -334,7 +334,7 @@ uint16_t mongrelkv_f32_to_bf16_bits(float val);
 float    mongrelkv_f16_to_f32(uint16_t bits);
 uint16_t mongrelkv_f32_to_f16_bits(float val);
 
-// Group-32 symmetric quantization helpers matching Mindfall / student.py exact math.
+// Group-32 symmetric quantization helpers matching MongrelKV canonical symmetric quantization math.
 bool mongrelkv_quantize_group32_inplace(
         float * data,
         size_t total_elems,

@@ -23,6 +23,22 @@ constexpr uint16_t MONGRELKV_HYBRID_FLAG_QUANT_MASK = 0x000Eu;
 constexpr uint16_t MONGRELKV_HYBRID_FLAG_INT8_G32   = 0x0002u;
 constexpr uint16_t MONGRELKV_HYBRID_FLAG_BF16       = 0x0004u;
 constexpr size_t   MONGRELKV_HYBRID_REC_GROUP       = 32u;
+constexpr int64_t  MONGRELKV_ROPE_MAX_DELTA_POS     = 9007199254740991LL; // 2^53 - 1 (exact FP64 integer bound)
+
+// Portable IEEE-754 round-ties-to-even independent of ambient FPU rounding mode.
+// Caller must clamp x to a small finite range before calling.
+inline long round_ties_to_even_f32(float x) {
+    const float f    = std::floor(x);
+    const float diff = x - f;
+    if (diff < 0.5f) {
+        return static_cast<long>(f);
+    }
+    if (diff > 0.5f) {
+        return static_cast<long>(f) + 1L;
+    }
+    const long lf = static_cast<long>(f);
+    return (lf % 2L) == 0L ? lf : (lf + 1L);
+}
 
 inline uint16_t read_u16_le(const uint8_t * p) {
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
@@ -272,11 +288,24 @@ bool dequant_tensor_to_f32(
                 err = "MongrelKV layer " + std::to_string(layer_id) + " contains non-finite FP16 scale";
                 return false;
             }
+            if ((sb & 0x8000u) != 0u) {
+                err = "MongrelKV layer " + std::to_string(layer_id) + " contains negative FP16 scale";
+                return false;
+            }
             const float sc = mongrelkv_f16_to_f32(sb);
             const auto * src = reinterpret_cast<const int8_t *>(data + g * 32u);
             float * dst = out.data() + g * 32u;
             for (size_t j = 0; j < 32u; ++j) {
-                const float v = static_cast<float>(src[j]) * sc;
+                const int8_t qi = src[j];
+                if (qi == std::numeric_limits<int8_t>::min()) {
+                    err = "MongrelKV layer " + std::to_string(layer_id) + " contains non-canonical int8 code -128";
+                    return false;
+                }
+                if (sb == 0u && qi != 0) {
+                    err = "MongrelKV layer " + std::to_string(layer_id) + " has zero FP16 scale with non-zero int8 code";
+                    return false;
+                }
+                const float v = static_cast<float>(qi) * sc;
                 if (!std::isfinite(v)) {
                     err = "MongrelKV layer " + std::to_string(layer_id) + " non-finite int8_g32 output";
                     return false;
@@ -375,11 +404,11 @@ bool encode_tensor_from_f32(
             }
             write_u16_le(out_scales, sb);
             const float sc = mongrelkv_f16_to_f32(sb);
-            const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+            const float s_eff = sc > 0.0f ? sc : 1.0f;
             for (size_t j = 0; j < 32u; ++j) {
-                const long qv = std::lround(grp[j] * inv);
-                const int8_t qc = static_cast<int8_t>(std::clamp<long>(qv, -127, 127));
-                out_data.push_back(static_cast<uint8_t>(qc));
+                const float scaled = std::clamp(grp[j] / s_eff, -127.0f, 127.0f);
+                const long qv = std::clamp<long>(round_ties_to_even_f32(scaled), -127L, 127L);
+                out_data.push_back(static_cast<uint8_t>(static_cast<int8_t>(qv)));
             }
         }
         return true;
@@ -404,12 +433,14 @@ bool encode_tensor_from_f32(
             }
             write_u16_le(out_scales, sb);
             const float sc = mongrelkv_f16_to_f32(sb);
-            const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
+            const float s_eff = sc > 0.0f ? sc : 1.0f;
             for (size_t j = 0; j < 16u; ++j) {
-                const long q0 = std::clamp<long>(std::lround(grp[j * 2u] * inv), -7, 7);
-                const long q1 = std::clamp<long>(std::lround(grp[j * 2u + 1u] * inv), -7, 7);
-                const uint8_t lo = static_cast<uint8_t>(q0) & 0x0Fu;
-                const uint8_t hi = static_cast<uint8_t>(q1) & 0x0Fu;
+                const float s0 = std::clamp(grp[j * 2u]      / s_eff, -8.0f, 7.0f);
+                const float s1 = std::clamp(grp[j * 2u + 1u] / s_eff, -8.0f, 7.0f);
+                const long q0 = std::clamp<long>(round_ties_to_even_f32(s0), -8L, 7L);
+                const long q1 = std::clamp<long>(round_ties_to_even_f32(s1), -8L, 7L);
+                const uint8_t lo = static_cast<uint8_t>(static_cast<int>(q0)) & 0x0Fu;
+                const uint8_t hi = static_cast<uint8_t>(static_cast<int>(q1)) & 0x0Fu;
                 out_data.push_back(static_cast<uint8_t>(lo | (hi << 4)));
             }
         }
@@ -600,21 +631,6 @@ bool decode_hybrid_kv_to_f32(
     }
     err = std::string(what) + " unsupported hybrid KV type";
     return false;
-}
-
-// Portable IEEE-754 round-ties-to-even independent of ambient FPU rounding mode.
-// Caller must clamp x to a small finite range before calling.
-inline long round_ties_to_even_f32(float x) {
-    const float f    = std::floor(x);
-    const float diff = x - f;
-    if (diff < 0.5f) {
-        return static_cast<long>(f);
-    }
-    if (diff > 0.5f) {
-        return static_cast<long>(f) + 1L;
-    }
-    const long lf = static_cast<long>(f);
-    return (lf % 2L) == 0L ? lf : (lf + 1L);
 }
 
 bool encode_hybrid_kv_from_f32(
@@ -1800,6 +1816,7 @@ bool mongrelkv_parse(
     out.layers.resize(exp_n_layers);
     size_t pos = MONGRELKV_HEADER_BYTES;
     const size_t desc_sz = is_v2 ? MONGRELKV_V2_DESC_BYTES : MONGRELKV_V1_DESC_BYTES;
+    size_t expanded_fp32_bytes = 0;
 
     for (size_t i = 0; i < exp_n_layers; ++i) {
         size_t desc_end = 0;
@@ -1865,6 +1882,16 @@ bool mongrelkv_parse(
         }
         if (k_len != exp_data_len || v_len != exp_data_len || ks_len != exp_scales_len || vs_len != exp_scales_len) {
             err = "MongrelKV layer " + std::to_string(layer_id) + " byte length mismatch";
+            return false;
+        }
+
+        // Decompression-bomb guard: total expanded FP32 K+V bytes must fit in MONGRELKV_MAX_DECODED_BYTES (256 MiB).
+        size_t layer_fp32_bytes = 0;
+        if (!checked_byte_len({n_tokens, n_kv_heads, head_dim, 2u * sizeof(float)},
+                              MONGRELKV_MAX_DECODED_BYTES, layer_fp32_bytes) ||
+            add_overflow(expanded_fp32_bytes, layer_fp32_bytes, expanded_fp32_bytes) ||
+            expanded_fp32_bytes > MONGRELKV_MAX_DECODED_BYTES) {
+            err = "MongrelKV expanded FP32 K+V size exceeds 256 MiB decoded memory budget";
             return false;
         }
 
@@ -1968,6 +1995,37 @@ bool mongrelkv_validate_numeric(
                     err = "MongrelKV layer " + std::to_string(lv.layer_id) + " contains non-finite BF16 value";
                     return false;
                 }
+            }
+        } else if (lv.quant == MONGRELKV_QUANT_INT8_G32) {
+            const size_t n_groups = elems / 32u;
+            const auto validate_i8_tensor = [&](const uint8_t * qdata, const uint8_t * scales) -> bool {
+                for (size_t g = 0; g < n_groups; ++g) {
+                    const uint16_t sb = read_u16_le(scales + g * 2u);
+                    if ((sb & 0x7C00u) == 0x7C00u) {
+                        err = "MongrelKV layer " + std::to_string(lv.layer_id) + " contains non-finite FP16 scale";
+                        return false;
+                    }
+                    if ((sb & 0x8000u) != 0u) {
+                        err = "MongrelKV layer " + std::to_string(lv.layer_id) + " contains negative FP16 scale";
+                        return false;
+                    }
+                    const auto * grp = reinterpret_cast<const int8_t *>(qdata + g * 32u);
+                    for (size_t j = 0; j < 32u; ++j) {
+                        if (grp[j] == std::numeric_limits<int8_t>::min()) {
+                            err = "MongrelKV layer " + std::to_string(lv.layer_id) + " contains non-canonical int8 code -128";
+                            return false;
+                        }
+                        if (sb == 0u && grp[j] != 0) {
+                            err = "MongrelKV layer " + std::to_string(lv.layer_id) + " has zero FP16 scale with non-zero int8 code";
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            };
+            if (!validate_i8_tensor(lv.k_data, lv.k_scales_f16) ||
+                !validate_i8_tensor(lv.v_data, lv.v_scales_f16)) {
+                return false;
             }
         } else {
             const size_t n_groups = elems / 32u;
@@ -2163,6 +2221,25 @@ bool mongrelkv_chsp_encode(
         inp.attn_v_f32.size()     != inp.header.n_attn  ||
         inp.last_hidden_f32.size() != inp.header.hidden) {
         err = "CHSP encode input vector counts mismatch header";
+        return false;
+    }
+
+    // Enforce unified 256 MiB expanded FP32 ceiling upfront before encoding payload.
+    const size_t fh_len = MONGRELKV_CHSP_FIXED_HEADER_BYTES +
+                          inp.header.position_contract.size() +
+                          inp.header.layer_pattern.size();
+    size_t hdr_bytes_est = 0, last_hidden_b = 0;
+    size_t exp_mamba_layer = 0, exp_total_mamba = 0, exp_total_attn = 0, exp_total = 0;
+    if (add_overflow(MONGRELKV_HYBRID_ENVELOPE_BYTES, fh_len, hdr_bytes_est) ||
+        !checked_byte_len({inp.header.hidden, 4u}, MONGRELKV_MAX_DECODED_BYTES, last_hidden_b) ||
+        !checked_byte_len({conv_el + ssm_el, 4u}, MONGRELKV_MAX_DECODED_BYTES, exp_mamba_layer) ||
+        !checked_byte_len({inp.header.n_mamba, exp_mamba_layer}, MONGRELKV_MAX_DECODED_BYTES, exp_total_mamba) ||
+        !checked_byte_len({inp.header.n_attn, attn_f32_pair}, MONGRELKV_MAX_DECODED_BYTES, exp_total_attn) ||
+        add_overflow(hdr_bytes_est, exp_total_mamba, exp_total) ||
+        add_overflow(exp_total, exp_total_attn, exp_total) ||
+        add_overflow(exp_total, last_hidden_b, exp_total) ||
+        exp_total > MONGRELKV_MAX_DECODED_BYTES) {
+        err = "CHSP expanded FP32 size exceeds decoded memory budget";
         return false;
     }
 
@@ -2571,6 +2648,85 @@ bool mongrelkv_mhsp_encode(
         return false;
     }
 
+    // Validate layer rows identically to mongrelkv_mhsp_parse so encode never emits invalid wire tables.
+    uint32_t qsa_rows = 0, gdn_rows = 0, mtp_rows = 0;
+    size_t n_kv_rows = 0, n_gdn_state_rows = 0;
+    std::set<uint16_t> seen_ids;
+    for (const auto & l : inp.layers) {
+        const auto & r = l.row;
+        if (r.reserved != 0u) {
+            err = "MHSP encode layer row reserved field must be 0";
+            return false;
+        }
+        if ((r.presence & ~0x0Fu) != 0u) {
+            err = "MHSP encode layer row unknown presence bits";
+            return false;
+        }
+        if (r.pool_stride == 0u || r.n_pool != inp.envelope.n_pos / r.pool_stride) {
+            err = "MHSP encode layer row invalid pool_stride or n_pool";
+            return false;
+        }
+        if ((r.presence & MONGRELKV_MHSP_PRESENCE_INDEXER) != 0u) {
+            if (r.pool_stride > 64u || r.pool_stride != h.idx_kpool) {
+                err = "MHSP encode indexer layer pool_stride must be in 1..64 and equal header.idx_kpool";
+                return false;
+            }
+        }
+        if (r.layer_type == MONGRELKV_MHSP_LAYER_QSA || r.layer_type == MONGRELKV_MHSP_LAYER_GDN) {
+            if (r.layer_type == MONGRELKV_MHSP_LAYER_QSA) {
+                ++qsa_rows;
+                if ((r.presence & ~(MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER)) != 0u) {
+                    err = "MHSP encode QSA layer has disallowed presence bits";
+                    return false;
+                }
+            } else {
+                ++gdn_rows;
+                if ((r.presence & ~(MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN)) != 0u) {
+                    err = "MHSP encode GDN layer has disallowed presence bits";
+                    return false;
+                }
+            }
+            if (static_cast<uint32_t>(r.layer_id) >= h.n_layers) {
+                err = "MHSP encode layer_id out of range";
+                return false;
+            }
+            if (!seen_ids.insert(r.layer_id).second) {
+                err = "MHSP encode duplicate layer_id in table";
+                return false;
+            }
+        } else if (r.layer_type == MONGRELKV_MHSP_LAYER_MTP) {
+            ++mtp_rows;
+            if ((r.presence & ~MONGRELKV_MHSP_PRESENCE_KV) != 0u) {
+                err = "MHSP encode MTP layer has disallowed presence bits";
+                return false;
+            }
+            if (static_cast<uint32_t>(r.layer_id) != h.n_layers) {
+                err = "MHSP encode MTP layer_id must equal n_layers";
+                return false;
+            }
+        } else {
+            err = "MHSP encode unknown layer_type " + std::to_string(r.layer_type);
+            return false;
+        }
+        if ((r.presence & MONGRELKV_MHSP_PRESENCE_KV) != 0u) {
+            ++n_kv_rows;
+        }
+        if ((r.presence & MONGRELKV_MHSP_PRESENCE_GDN) != 0u) {
+            ++n_gdn_state_rows;
+        }
+    }
+    if (qsa_rows != h.n_qsa || gdn_rows != h.n_gdn || mtp_rows != static_cast<uint32_t>(h.has_mtp)) {
+        err = "MHSP encode layer row counts mismatch header";
+        return false;
+    }
+
+    size_t state_wire_bytes = 0, state_f32_bytes = 0;
+    if (!hybrid_rec_encoded_bytes(state_el, inp.rec_quant, state_wire_bytes) ||
+        !checked_byte_len({state_el, 4u}, MONGRELKV_MAX_DECODED_BYTES, state_f32_bytes)) {
+        err = "MHSP encode GDN state size overflow";
+        return false;
+    }
+
     std::vector<uint8_t> fh;
     fh.reserve(MONGRELKV_MHSP_FIXED_HEADER_BYTES);
     write_u32_le(fh, h.hidden);
@@ -2678,6 +2834,27 @@ bool mongrelkv_mhsp_encode(
         err = "MHSP encoded page exceeds 256 MiB limit";
         return false;
     }
+    size_t exp_total = total;
+    if (n_gdn_state_rows > 0u && state_f32_bytes > state_wire_bytes) {
+        size_t extra = 0;
+        if (mul_overflow(state_f32_bytes - state_wire_bytes, n_gdn_state_rows, extra) ||
+            add_overflow(exp_total, extra, exp_total)) {
+            err = "MHSP expanded GDN size overflow";
+            return false;
+        }
+    }
+    if (n_kv_rows > 0u && kv_f32_pair > 2u * kv_bytes) {
+        size_t extra = 0;
+        if (mul_overflow(kv_f32_pair - 2u * kv_bytes, n_kv_rows, extra) ||
+            add_overflow(exp_total, extra, exp_total)) {
+            err = "MHSP expanded KV size overflow";
+            return false;
+        }
+    }
+    if (exp_total > MONGRELKV_MAX_DECODED_BYTES) {
+        err = "MHSP expanded FP32 size exceeds decoded memory budget";
+        return false;
+    }
 
     mongrelkv_hybrid_envelope env = inp.envelope;
     std::memcpy(env.magic, MONGRELKV_MHSP_MAGIC, 4);
@@ -2711,6 +2888,15 @@ bool mongrelkv_rebase_rope_f32(
         err = "invalid head_dim for RoPE rebase";
         return false;
     }
+    if (delta_pos < -MONGRELKV_ROPE_MAX_DELTA_POS || delta_pos > MONGRELKV_ROPE_MAX_DELTA_POS) {
+        err = "delta_pos exceeds exact FP64 integer range (+/- 2^53 - 1)";
+        return false;
+    }
+    size_t total_elems = 0;
+    if (mul_overflow(n_vecs, static_cast<size_t>(head_dim), total_elems)) {
+        err = "RoPE rebase element count overflow";
+        return false;
+    }
     if (rope_type != LLAMA_ROPE_TYPE_NEOX && rope_type != LLAMA_ROPE_TYPE_NORM) {
         err = "unsupported rope_type for RoPE rebase (only NEOX and NORM are supported)";
         return false;
@@ -2727,43 +2913,97 @@ bool mongrelkv_rebase_rope_f32(
         err = "invalid freq_scale for RoPE rebase";
         return false;
     }
-    if (delta_pos == 0 || rope_dim == 0 || n_vecs == 0) {
-        return true;
-    }
 
     const uint32_t pairs = rope_dim / 2u;
-    if (freq_factors != nullptr && n_freq_factors < pairs) {
-        err = "freq_factors shorter than rope_dim/2";
+    if (rope_dim > 0u) {
+        if (freq_factors != nullptr) {
+            if (n_freq_factors < pairs) {
+                err = "freq_factors shorter than rope_dim/2";
+                return false;
+            }
+            for (uint32_t j = 0; j < pairs; ++j) {
+                const float f = freq_factors[j];
+                if (!std::isfinite(f) || f <= 0.0f) {
+                    err = "non-finite or non-positive RoPE freq_factor";
+                    return false;
+                }
+            }
+        }
+    } else if (freq_factors != nullptr && n_freq_factors > 0u) {
+        err = "freq_factors must be empty when rope_dim == 0";
         return false;
+    }
+
+    const double dp_scaled = static_cast<double>(delta_pos) * freq_scale;
+    if (!std::isfinite(dp_scaled)) {
+        err = "delta_pos * freq_scale overflowed to non-finite";
+        return false;
+    }
+
+    // Validate finiteness across all input elements BEFORE any NoPE early return or mutation.
+    for (size_t i = 0; i < total_elems; ++i) {
+        if (!std::isfinite(keys[i])) {
+            err = "non-finite input value in RoPE rebase keys";
+            return false;
+        }
+    }
+
+    if (delta_pos == 0 || rope_dim == 0 || n_vecs == 0) {
+        return true;
     }
 
     std::vector<double> cos_t(pairs, 1.0);
     std::vector<double> sin_t(pairs, 0.0);
     std::vector<uint8_t> active(pairs, 0);
 
-    const double dp = static_cast<double>(delta_pos);
     const double denom = static_cast<double>(rope_dim);
 
     for (uint32_t j = 0; j < pairs; ++j) {
         double factor = 1.0;
         if (freq_factors != nullptr) {
             const float f = freq_factors[j];
-            if (!std::isfinite(f) || f <= 0.0f) {
-                err = "non-finite or non-positive RoPE freq_factor";
-                return false;
-            }
             if (f >= 1e20f) {
                 continue;
             }
             factor = static_cast<double>(f);
         }
         const double exponent = -(2.0 * static_cast<double>(j)) / denom;
-        const double theta = (dp * freq_scale * std::pow(rope_base, exponent)) / factor;
-        cos_t[j]  = std::cos(theta);
-        sin_t[j]  = std::sin(theta);
+        const double theta = (dp_scaled * std::pow(rope_base, exponent)) / factor;
+        const double c = std::cos(theta);
+        const double s = std::sin(theta);
+        if (!std::isfinite(theta) || !std::isfinite(c) || !std::isfinite(s)) {
+            err = "non-finite angle in RoPE rebase";
+            return false;
+        }
+        cos_t[j]  = c;
+        sin_t[j]  = s;
         active[j] = 1;
     }
 
+    const double flt_max = static_cast<double>(std::numeric_limits<float>::max());
+
+    // Phase 1: verify every rotated FP64 output fits in [-FLT_MAX, FLT_MAX] before mutating keys.
+    for (size_t v = 0; v < n_vecs; ++v) {
+        const float * k = keys + v * static_cast<size_t>(head_dim);
+        for (uint32_t j = 0; j < pairs; ++j) {
+            if (!active[j]) {
+                continue;
+            }
+            const uint32_t i0 = (rope_type == LLAMA_ROPE_TYPE_NEOX) ? j : (j * 2u);
+            const uint32_t i1 = (rope_type == LLAMA_ROPE_TYPE_NEOX) ? (j + pairs) : (i0 + 1u);
+            const double x0 = static_cast<double>(k[i0]);
+            const double x1 = static_cast<double>(k[i1]);
+            const double y0 = x0 * cos_t[j] - x1 * sin_t[j];
+            const double y1 = x0 * sin_t[j] + x1 * cos_t[j];
+            if (!std::isfinite(y0) || std::fabs(y0) > flt_max ||
+                !std::isfinite(y1) || std::fabs(y1) > flt_max) {
+                err = "RoPE rebase rotated output overflowed FP32 range";
+                return false;
+            }
+        }
+    }
+
+    // Phase 2: commit rotations atomically in-place.
     if (rope_type == LLAMA_ROPE_TYPE_NEOX) {
         for (size_t v = 0; v < n_vecs; ++v) {
             float * k = keys + v * static_cast<size_t>(head_dim);
@@ -2895,6 +3135,7 @@ bool mongrelkv_encode_v2(
     }
 
     size_t total_wire_bytes = MONGRELKV_HEADER_BYTES;
+    size_t total_decoded_bytes = 0;
     std::vector<size_t> exp_data_lens(exp_n_layers, 0);
     std::vector<size_t> exp_scales_lens(exp_n_layers, 0);
     for (size_t i = 0; i < exp_n_layers; ++i) {
@@ -2924,6 +3165,14 @@ bool mongrelkv_encode_v2(
         }
         if (total_wire_bytes > MONGRELKV_MAX_BLOB_BYTES) {
             err = "MongrelKV v2 encoded blob exceeds 256 MiB limit";
+            return false;
+        }
+        size_t layer_fp32_bytes = 0;
+        if (!checked_byte_len({n_tokens, n_kv_heads, inp.head_dim, 2u * sizeof(float)},
+                              MONGRELKV_MAX_DECODED_BYTES, layer_fp32_bytes) ||
+            add_overflow(total_decoded_bytes, layer_fp32_bytes, total_decoded_bytes) ||
+            total_decoded_bytes > MONGRELKV_MAX_DECODED_BYTES) {
+            err = "MongrelKV v2 expanded FP32 K+V size exceeds 256 MiB decoded memory budget";
             return false;
         }
         exp_data_lens[i]   = exp_data_len;
@@ -3739,9 +3988,29 @@ bool mongrelkv_extract_from_context(
     // -----------------------------------------------------------------------
     if (!llama_memory_supports_hybrid_state(mem)) {
         const uint16_t lids[4] = {5, 11, 17, 23};
-        const uint16_t n_kv_heads = static_cast<uint16_t>(llama_model_n_head_kv_layer(model, 5));
-        const uint16_t head_dim   = static_cast<uint16_t>(llama_model_n_embd_head_k_layer(model, 5));
-        const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+        const uint32_t n_kv_heads_u32 = llama_model_n_head_kv_layer(model, lids[0]);
+        const uint32_t head_dim_u32   = llama_model_n_embd_head_k_layer(model, lids[0]);
+        if (n_kv_heads_u32 == 0u || n_kv_heads_u32 > std::numeric_limits<uint16_t>::max() ||
+            head_dim_u32 == 0u   || head_dim_u32 > MONGRELKV_MAX_HEAD_DIM) {
+            err = "model layer geometry incompatible with Bolt MKKV extraction";
+            return false;
+        }
+        for (int i = 0; i < 4; ++i) {
+            const int32_t il = static_cast<int32_t>(lids[i]);
+            if (!llama_model_has_kv_layer(model, il) || llama_model_is_swa_layer(model, il) ||
+                llama_model_n_head_kv_layer(model, il) != n_kv_heads_u32 ||
+                llama_model_n_embd_head_k_layer(model, il) != head_dim_u32) {
+                err = "model global KV layer " + std::to_string(il) + " incompatible with Bolt fa_5_11_17_23 extraction";
+                return false;
+            }
+        }
+        const uint16_t n_kv_heads = static_cast<uint16_t>(n_kv_heads_u32);
+        const uint16_t head_dim   = static_cast<uint16_t>(head_dim_u32);
+        size_t th = 0, elems = 0;
+        if (mul_overflow(n_tokens, n_kv_heads, th) || mul_overflow(th, head_dim, elems)) {
+            err = "MKKV extraction element count overflow";
+            return false;
+        }
 
         std::vector<std::vector<float>> k_bufs(4, std::vector<float>(elems));
         std::vector<std::vector<float>> v_bufs(4, std::vector<float>(elems));
@@ -3785,6 +4054,11 @@ bool mongrelkv_extract_from_context(
         return true;
     }
 
+    if (!prefix_tokens.empty() && prefix_tokens.size() != n_tokens) {
+        err = "prefix_tokens length must equal n_tokens when provided for hybrid extraction";
+        return false;
+    }
+
     std::vector<uint16_t> attn_l, recr_l;
     mongrelkv_get_model_layers(model, attn_l, recr_l);
     if (attn_l.empty() || recr_l.empty()) {
@@ -3795,7 +4069,12 @@ bool mongrelkv_extract_from_context(
     const std::string fmt_name = mongrelkv_model_format_name(model, mem);
     const uint32_t n_kv_heads  = llama_model_n_head_kv_layer(model, attn_l[0]);
     const uint32_t head_dim    = llama_model_n_embd_head_k_layer(model, attn_l[0]);
-    const size_t   kv_elems    = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+    size_t kv_th = 0, kv_elems = 0;
+    if (n_kv_heads == 0u || head_dim == 0u || head_dim > MONGRELKV_MAX_HEAD_DIM ||
+        mul_overflow(n_tokens, n_kv_heads, kv_th) || mul_overflow(kv_th, head_dim, kv_elems)) {
+        err = "hybrid extraction KV geometry invalid or overflow";
+        return false;
+    }
     const uint32_t r_elems     = llama_model_n_embd_r(model);
     const uint32_t s_elems     = llama_model_n_embd_s(model);
     const uint32_t n_ctx       = llama_n_ctx(ctx);

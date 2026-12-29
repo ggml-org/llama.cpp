@@ -1,5 +1,6 @@
 #include "server-mongrelkv.h"
 #include "server-slot-sched.h"
+#include "hash/hash.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -57,6 +58,29 @@ static void push_u32_le(std::vector<uint8_t> & out, uint32_t v) {
     out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
     out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
     out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+static uint32_t crc32_ieee(const uint8_t * data, size_t len) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        c ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(c & 1u));
+            c = (c >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static std::string sha256_f32_le_vec(const std::vector<float> & vals) {
+    std::vector<uint8_t> raw;
+    raw.reserve(vals.size() * 4u);
+    for (float f : vals) {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        push_u32_le(raw, u);
+    }
+    return hash_sha256_hex(raw.data(), raw.size());
 }
 
 static void test_v2_roundtrip_and_mixed_quant() {
@@ -726,17 +750,19 @@ static void test_model_compat_and_slot_sched_offset() {
         CHECK(out.empty(), "out_blob must be cleared on encode error");
     }
 
-    // mongrelkv_page_store::put() enforces MONGRELKV_MAX_DECODED_BYTES (400) directly
-    // AND fast-rejects 507 on full store while preserving idempotent 200 retry!
+    // mongrelkv_parse(), mongrelkv_encode_v2(), and mongrelkv_page_store::put() enforce unified
+    // 256 MiB MONGRELKV_MAX_DECODED_BYTES ceiling (400) directly AND fast-reject 507 on full store!
     {
-        // Build a synthetic valid int4_g32 blob whose decoded F32 > 512 MiB (e.g., 4 layers * 2 * 40000 * 1 * 512 * 4B = 655 MiB)
-        // Wait: 40000 * 512 / 2 = 10.24 MB per tensor * 8 = ~82 MB wire (< 256 MiB) -> decoded F32 = 655 MiB (> 512 MiB)!
-        // Use 20000 * 2 heads * 512 -> same 82 MB wire, 655 MiB decoded.
-        const uint32_t nt = 34000u;
+        CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
+              "MONGRELKV_MAX_DECODED_BYTES must match normative 256 MiB ceiling");
+
+        // Build a synthetic int4_g32 blob whose wire size (~42 MB) < 256 MiB
+        // while decoded FP32 K+V (4 * 2 * 17000 * 1 * 512 * 4B = 278.5 MB) > 256 MiB!
+        const uint32_t nt = 17000u;
         const uint16_t nh = 1u;
         const uint16_t hd = 512u;
-        const size_t data_len   = (size_t) nt * nh * hd / 2u;   // 8,704,000 B
-        const size_t scales_len = ((size_t) nt * nh * hd / 32u) * 2u; // 1,088,000 B
+        const size_t data_len   = (size_t) nt * nh * hd / 2u;
+        const size_t scales_len = ((size_t) nt * nh * hd / 32u) * 2u;
         const size_t layer_len  = MONGRELKV_V2_DESC_BYTES + 2u * data_len + 2u * scales_len;
         std::vector<uint8_t> dec_ovf;
         dec_ovf.reserve(MONGRELKV_HEADER_BYTES + 4u * layer_len);
@@ -765,9 +791,25 @@ static void test_model_compat_and_slot_sched_offset() {
             push_u32((uint32_t) scales_len);
             dec_ovf.insert(dec_ovf.end(), 2u * data_len + 2u * scales_len, 0u);
         }
+        mongrelkv_parsed parsed_ovf;
+        std::string err;
+        CHECK(!mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
+              "mongrelkv_parse must reject decoded_bytes > 256 MiB directly");
+
+        // mongrelkv_encode_v2 must also fail upfront when decoded FP32 > 256 MiB even if wire < 256 MiB
+        float dummy = 0.0f;
+        std::vector<mongrelkv_layer_encode_input> dec_enc = {
+            {5,  hd, MONGRELKV_QUANT_INT4_G32, &dummy, &dummy},
+            {11, hd, MONGRELKV_QUANT_INT4_G32, &dummy, &dummy},
+            {17, hd, MONGRELKV_QUANT_INT4_G32, &dummy, &dummy},
+            {23, hd, MONGRELKV_QUANT_INT4_G32, &dummy, &dummy},
+        };
+        std::vector<uint8_t> enc_out;
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, nh, nt, dec_enc, enc_out, err),
+              "mongrelkv_encode_v2 must reject decoded_bytes > 256 MiB upfront");
+
         mongrelkv_page_store store(MONGRELKV_DEFAULT_CACHE_BYTES, 4u);
         std::shared_ptr<const mongrelkv_stored_page> out_p;
-        std::string err;
         const int rc = store.put("t1", "ovf_dec", std::move(dec_ovf), out_p, err);
         CHECK(rc == 400, "put() must reject decoded_bytes > MONGRELKV_MAX_DECODED_BYTES with 400");
         CHECK(store.entry_count() == 0u, "rejected decoded-oversize blob must not enter store");
@@ -851,7 +893,7 @@ static void test_model_compat_and_slot_sched_offset() {
 static void test_chsp_v1_v2_roundtrip_and_fail_closed() {
     std::string err;
 
-    // 1. Recurrent int8_g32 codec edge cases matching student.py codec_probe
+    // 1. Recurrent int8_g32 codec edge cases matching MongrelKV Int8Group32 specification
     {
         std::vector<float> vals(35, 0.0f);
         for (size_t i = 0; i < 32; ++i) {
@@ -1282,6 +1324,203 @@ static void test_mhsp_v1_v2_roundtrip_and_fail_closed() {
     }
 }
 
+static void test_mkkv_conformance_hardening_and_rope_bounds() {
+    std::string err;
+
+    // 1. Canonical MKKV int8_g32 fail-closed checks on BOTH validate_numeric AND dequant_layer
+    {
+        std::vector<float> vals(32u, 0.5f);
+        std::vector<mongrelkv_layer_encode_input> enc = {{23u, 32u, MONGRELKV_QUANT_INT8_G32, vals.data(), vals.data()}};
+        std::vector<uint8_t> base_blob;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc, base_blob, err), err.c_str());
+        // Layout: 20 header + 24 v2 desc + 32 k_data + 32 v_data + 2 k_scales + 2 v_scales = 112 bytes
+        const size_t k_data_off   = MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES;
+        const size_t k_scales_off = k_data_off + 64u;
+        CHECK(base_blob.size() == k_scales_off + 4u, "unexpected int8_g32 single-group blob size");
+
+        auto check_rejected = [&](const std::vector<uint8_t> & mutated, const char * label) {
+            mongrelkv_parsed p;
+            CHECK(mongrelkv_parse(mutated.data(), mutated.size(), p, err), label);
+            CHECK(!mongrelkv_validate_numeric(p, err), label);
+            std::vector<float> k_out, v_out;
+            CHECK(!mongrelkv_dequant_layer(p.layers[0], p.n_tokens, p.n_kv_heads, k_out, v_out, err), label);
+        };
+
+        // Negative FP16 scale (-1.0 = 0xBC00)
+        auto neg_scale = base_blob;
+        neg_scale[k_scales_off + 0] = 0x00u;
+        neg_scale[k_scales_off + 1] = 0xBCu;
+        check_rejected(neg_scale, "MKKV int8_g32 negative FP16 scale must fail closed");
+
+        // Negative-zero FP16 scale (-0.0 = 0x8000)
+        auto neg_zero = base_blob;
+        neg_zero[k_scales_off + 0] = 0x00u;
+        neg_zero[k_scales_off + 1] = 0x80u;
+        std::memset(neg_zero.data() + k_data_off, 0, 32u);
+        check_rejected(neg_zero, "MKKV int8_g32 negative-zero FP16 scale must fail closed");
+
+        // Non-canonical q == -128 (0x80)
+        auto q_min = base_blob;
+        q_min[k_data_off + 0] = 0x80u;
+        check_rejected(q_min, "MKKV int8_g32 q == -128 must fail closed");
+
+        // Zero scale (+0.0 = 0x0000) with non-zero element q == 1
+        auto z_nz = base_blob;
+        z_nz[k_scales_off + 0] = 0x00u;
+        z_nz[k_scales_off + 1] = 0x00u;
+        z_nz[k_data_off + 0]   = 0x01u;
+        check_rejected(z_nz, "MKKV int8_g32 zero scale with non-zero q must fail closed");
+    }
+
+    // 2. Direct FP32 division boundary parity (must emit q[1]=+2, q[2]=-2, NOT reciprocal +1/-1)
+    //    AND round-ties-to-even parity in MKKV int8_g32 / int4_g32 encoders
+    {
+        std::vector<float> div_vec(32u, 0.0f);
+        div_vec[0] =  169.912109375f;
+        div_vec[1] =    2.0068359375f;
+        div_vec[2] =   -2.0068359375f;
+
+        std::vector<mongrelkv_layer_encode_input> enc = {{23u, 32u, MONGRELKV_QUANT_INT8_G32, div_vec.data(), div_vec.data()}};
+        std::vector<uint8_t> blob;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc, blob, err), err.c_str());
+        mongrelkv_parsed parsed;
+        CHECK(mongrelkv_parse(blob.data(), blob.size(), parsed, err), err.c_str());
+        CHECK(static_cast<int8_t>(parsed.layers[0].k_data[0]) == 127, "MKKV direct-division q[0] mismatch");
+        CHECK(static_cast<int8_t>(parsed.layers[0].k_data[1]) ==   2, "MKKV direct-division q[1] must be +2 (not reciprocal +1)");
+        CHECK(static_cast<int8_t>(parsed.layers[0].k_data[2]) ==  -2, "MKKV direct-division q[2] must be -2 (not reciprocal -1)");
+
+        // Same boundary vector on recurrent int8_g32 encoder
+        std::vector<uint8_t> rec_wire;
+        CHECK(mongrelkv_encode_recurrent_state(div_vec.data(), div_vec.size(), MONGRELKV_REC_INT8_G32, rec_wire, err), err.c_str());
+        CHECK(rec_wire.size() == 34u &&
+              rec_wire[0] == 0x5Au && rec_wire[1] == 0x3Du &&
+              static_cast<int8_t>(rec_wire[2]) == 127 &&
+              static_cast<int8_t>(rec_wire[3]) ==   2 &&
+              static_cast<int8_t>(rec_wire[4]) ==  -2,
+              "recurrent int8_g32 direct-division boundary bytes mismatch golden vector");
+
+        // MKKV int4_g32 round-ties-to-even (amax=7.0 -> scale=1.0 exact)
+        std::vector<float> ties4(32u, 0.0f);
+        ties4[0] =  7.0f;
+        ties4[1] =  0.5f;  // ->  0 (even)
+        ties4[2] =  1.5f;  // ->  2 (even)
+        ties4[3] =  2.5f;  // ->  2 (even)
+        ties4[4] = -1.5f;  // -> -2 (even)
+        ties4[5] = -2.5f;  // -> -2 (even)
+        std::vector<mongrelkv_layer_encode_input> enc4 = {{23u, 32u, MONGRELKV_QUANT_INT4_G32, ties4.data(), ties4.data()}};
+        std::vector<uint8_t> blob4;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc4, blob4, err), err.c_str());
+        mongrelkv_parsed parsed4;
+        CHECK(mongrelkv_parse(blob4.data(), blob4.size(), parsed4, err), err.c_str());
+        std::vector<float> dk4, dv4;
+        CHECK(mongrelkv_dequant_layer(parsed4.layers[0], 1u, 1u, dk4, dv4, err), err.c_str());
+        CHECK(dk4[0] == 7.0f && dk4[1] == 0.0f && dk4[2] == 2.0f &&
+              dk4[3] == 2.0f && dk4[4] == -2.0f && dk4[5] == -2.0f,
+              "MKKV int4_g32 encode must use round-ties-to-even");
+    }
+
+    // 3. mongrelkv_rebase_rope_f32 normative bounds, pre-NoPE checks, and atomic FP32 overflow rejection
+    {
+        std::vector<float> keys(64u, 1.0f);
+
+        // |delta_pos| > 2^53 - 1 must fail closed
+        CHECK(!mongrelkv_rebase_rope_f32(keys.data(), 1u, 64u, 32u, 10000.0, nullptr, 0u,
+                                         9007199254740992LL, err, LLAMA_ROPE_TYPE_NEOX, 1.0),
+              "delta_pos > 2^53 - 1 must fail closed");
+        CHECK(!mongrelkv_rebase_rope_f32(keys.data(), 1u, 64u, 32u, 10000.0, nullptr, 0u,
+                                         -9007199254740992LL, err, LLAMA_ROPE_TYPE_NEOX, 1.0),
+              "delta_pos < -(2^53 - 1) must fail closed");
+
+        // delta_pos == 0 MUST STILL reject NaN keys and non-positive freq_factors
+        std::vector<float> nan_keys = keys;
+        nan_keys[17] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!mongrelkv_rebase_rope_f32(nan_keys.data(), 1u, 64u, 32u, 10000.0, nullptr, 0u,
+                                         0, err, LLAMA_ROPE_TYPE_NEOX, 1.0),
+              "delta_pos == 0 must still reject NaN input keys");
+
+        std::vector<float> bad_ff(16u, 1.0f);
+        bad_ff[3] = -1.0f;
+        CHECK(!mongrelkv_rebase_rope_f32(keys.data(), 1u, 64u, 32u, 10000.0, bad_ff.data(), 16u,
+                                         0, err, LLAMA_ROPE_TYPE_NEOX, 1.0),
+              "delta_pos == 0 must still reject non-positive freq_factors");
+
+        // Rotated FP64 output exceeding FLT_MAX must fail closed atomically without mutating keys
+        std::vector<float> ovf_keys(2u * 64u, 1.0f);
+        ovf_keys[64u + 0u]  = FLT_MAX;
+        ovf_keys[64u + 16u] = -FLT_MAX;
+        const std::vector<float> ovf_before = ovf_keys;
+        CHECK(!mongrelkv_rebase_rope_f32(ovf_keys.data(), 2u, 64u, 32u, 10000.0, nullptr, 0u,
+                                         1, err, LLAMA_ROPE_TYPE_NEOX, 1.0),
+              "RoPE rebase FP32 overflow must fail closed");
+        CHECK(ovf_keys == ovf_before, "RoPE rebase overflow failure must leave keys untouched");
+    }
+
+    // 4. mongrelkv_mhsp_encode must validate layer rows identically to parser
+    {
+        mongrelkv_mhsp_encode_input inp;
+        inp.rec_quant               = MONGRELKV_REC_FP32;
+        inp.envelope.n_pos          = 2u;
+        inp.envelope.tmax           = 16u;
+        inp.header.hidden           = 16u;
+        inp.header.n_layers         = 2u;
+        inp.header.n_qsa            = 1u;
+        inp.header.n_gdn            = 1u;
+        inp.header.n_kv_heads       = 1u;
+        inp.header.head_dim         = 32u;
+        inp.header.idx_hd           = 8u;
+        inp.header.idx_kpool        = 2u;
+        inp.header.ple_index        = 0u;
+        inp.header.hc               = 1u;
+        inp.header.gdn_nk           = 1u;
+        inp.header.gdn_nv           = 1u;
+        inp.header.gdn_dk           = 8u;
+        inp.header.gdn_dv           = 8u;
+        inp.header.gdn_dconv        = 2u;
+        inp.header.ple_conv_k       = 2u;
+        inp.header.ple_ngram        = 1u;
+        inp.header.vocab            = 64u;
+        inp.header.kv_type          = MONGRELKV_HYBRID_KV_F16;
+        inp.layers.resize(2);
+        inp.layers[0].row = {0u, MONGRELKV_MHSP_LAYER_GDN, MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN, 1u, 2u, 0u};
+        inp.layers[0].gdn_conv_f32.assign(24u, 0.0f);
+        inp.layers[0].gdn_state_f32.assign(64u, 0.0f);
+        inp.layers[1].row = {1u, MONGRELKV_MHSP_LAYER_QSA, MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, 2u, 1u, 0u};
+        inp.layers[1].k_f32.assign(64u, 0.0f);
+        inp.layers[1].v_f32.assign(64u, 0.0f);
+        inp.layers[1].idx_ring_f32.assign(64u * 8u, 0.0f);
+        inp.layers[1].idx_pooled_f32.assign(8u, 0.0f);
+        inp.ple_conv_f32.assign(16u, 0.0f);
+        inp.tok_hist = {1, 2};
+        inp.last_h_nextn_f32.assign(16u, 0.0f);
+
+        std::vector<uint8_t> blob;
+        // Sanity: valid input succeeds
+        CHECK(mongrelkv_mhsp_encode(inp, blob, err), err.c_str());
+
+        // Non-zero row.reserved must fail
+        auto bad = inp;
+        bad.layers[0].row.reserved = 1u;
+        CHECK(!mongrelkv_mhsp_encode(bad, blob, err), "MHSP encode must reject non-zero row.reserved");
+
+        // Disallowed presence bit on GDN row must fail
+        bad = inp;
+        bad.layers[0].row.presence |= MONGRELKV_MHSP_PRESENCE_INDEXER;
+        CHECK(!mongrelkv_mhsp_encode(bad, blob, err), "MHSP encode must reject INDEXER bit on GDN row");
+
+        // Duplicate layer_id must fail
+        bad = inp;
+        bad.layers[1].row.layer_id = 0u;
+        CHECK(!mongrelkv_mhsp_encode(bad, blob, err), "MHSP encode must reject duplicate layer_id");
+
+        // Wrong indexer pool_stride must fail
+        bad = inp;
+        bad.layers[1].row.pool_stride = 1u;
+        bad.layers[1].row.n_pool      = 2u;
+        bad.layers[1].idx_pooled_f32.assign(16u, 0.0f);
+        CHECK(!mongrelkv_mhsp_encode(bad, blob, err), "MHSP encode must reject pool_stride != header.idx_kpool");
+    }
+}
+
 static void test_conformance_fixtures_if_present() {
     const char * env_dir = std::getenv("MONGRELKV_CONFORMANCE_DIR");
     if (!env_dir || env_dir[0] == '\0') {
@@ -1290,32 +1529,127 @@ static void test_conformance_fixtures_if_present() {
     const std::string base(env_dir);
     std::string err;
 
-    const char * pos_chsp[] = {
-        "positive/chsp_v1.chsp",
-        "positive/chsp_v2_bf16.chsp",
-        "positive/chsp_v2_int8_g32.chsp",
+    // 1. All 5 official positive MKKV fixtures + exact dequantized FP32 SHA-256 golden parity
+    struct mkkv_pos_vec {
+        const char * rel;
+        const char * expected_dequant_sha256;
     };
-    for (const char * rel : pos_chsp) {
-        const auto bytes = read_file_bytes(base + "/" + rel);
-        CHECK(!bytes.empty(), (std::string("failed to read conformance fixture: ") + rel).c_str());
+    const mkkv_pos_vec pos_mkkv[] = {
+        {"positive/mkkv_v1_bf16.mkkv",             "3edafa604180b8ea3e0bf22231df6434fcf9f13f033877ac840e7a3bb327178f"},
+        {"positive/mkkv_v1_int8_g32.mkkv",         "c8f03c35933af39972517d5f088f8808bdebe629590ff9cec87d268b5cc41f6c"},
+        {"positive/mkkv_v1_int4_g32.mkkv",         "944eae0fcc0f8cc0c19f5d815a566e2f2be8df8bf6882d8819c3fdeb458ddc9e"},
+        {"positive/mkkv_v2_mixed_l23q8_restq4.mkkv","6f893fc8f01c75b488d5d76a77c773e2e039218f7994a177664bd1a7492c1a85"},
+        {"positive/mkkv_v1_fa_plus_22_int4.mkkv",  "776648e2aadfa36917174c99a6eefdebc293136b1ff126ffd8bf74ec27009af8"},
+    };
+    for (const auto & vec : pos_mkkv) {
+        const auto bytes = read_file_bytes(base + "/" + vec.rel);
+        CHECK(!bytes.empty(), (std::string("failed to read MKKV conformance fixture: ") + vec.rel).c_str());
+        mongrelkv_parsed p;
+        CHECK(mongrelkv_parse(bytes.data(), bytes.size(), p, err), (std::string(vec.rel) + ": " + err).c_str());
+        CHECK(mongrelkv_validate_numeric(p, err), (std::string(vec.rel) + ": " + err).c_str());
+        std::vector<float> all_f32;
+        for (const auto & lv : p.layers) {
+            std::vector<float> k_out, v_out;
+            CHECK(mongrelkv_dequant_layer(lv, p.n_tokens, p.n_kv_heads, k_out, v_out, err),
+                  (std::string(vec.rel) + ": " + err).c_str());
+            all_f32.insert(all_f32.end(), k_out.begin(), k_out.end());
+            all_f32.insert(all_f32.end(), v_out.begin(), v_out.end());
+        }
+        const std::string got_sha = sha256_f32_le_vec(all_f32);
+        CHECK(got_sha == vec.expected_dequant_sha256,
+              (std::string(vec.rel) + ": dequantized FP32 SHA-256 mismatch: got " + got_sha).c_str());
+    }
+
+    // 2. All 6 official positive CHSP & MHSP fixtures + exact restored recurrent FP32 SHA-256 parity
+    struct chsp_pos_vec {
+        const char * rel;
+        const char * expected_ssm_sha256;
+    };
+    const chsp_pos_vec pos_chsp[] = {
+        {"positive/chsp_v1.chsp",          "9f62c915dbc3d43e6af2bc27873c6d8c12526090e8dac42e907fb8711e255f43"},
+        {"positive/chsp_v2_bf16.chsp",     "9f62c915dbc3d43e6af2bc27873c6d8c12526090e8dac42e907fb8711e255f43"},
+        {"positive/chsp_v2_int8_g32.chsp", "1164c59b552c401397e40a60660003ff5d05c7a980482cabdd0822a9cbc8e25c"},
+    };
+    for (const auto & vec : pos_chsp) {
+        const auto bytes = read_file_bytes(base + "/" + vec.rel);
+        CHECK(!bytes.empty(), (std::string("failed to read conformance fixture: ") + vec.rel).c_str());
         mongrelkv_chsp_parsed p;
-        CHECK(mongrelkv_chsp_parse(bytes.data(), bytes.size(), p, err), (std::string(rel) + ": " + err).c_str());
-        CHECK(mongrelkv_chsp_validate_numeric(p, err), (std::string(rel) + ": " + err).c_str());
+        CHECK(mongrelkv_chsp_parse(bytes.data(), bytes.size(), p, err), (std::string(vec.rel) + ": " + err).c_str());
+        CHECK(mongrelkv_chsp_validate_numeric(p, err), (std::string(vec.rel) + ": " + err).c_str());
+        std::vector<float> all_ssm;
+        for (const auto & ml : p.mamba_layers) {
+            std::vector<float> ssm_dec;
+            CHECK(mongrelkv_decode_recurrent_state(ml.ssm_bytes, ml.ssm_len, ml.ssm_elems, p.envelope.rec_quant, ssm_dec, err),
+                  (std::string(vec.rel) + ": " + err).c_str());
+            all_ssm.insert(all_ssm.end(), ssm_dec.begin(), ssm_dec.end());
+        }
+        CHECK(sha256_f32_le_vec(all_ssm) == vec.expected_ssm_sha256,
+              (std::string(vec.rel) + ": restored SSM FP32 SHA-256 mismatch").c_str());
     }
 
-    const char * pos_mhsp[] = {
-        "positive/mhsp_v1.mhsp",
-        "positive/mhsp_v2_bf16.mhsp",
-        "positive/mhsp_v2_int8_g32.mhsp",
+    struct mhsp_pos_vec {
+        const char * rel;
+        const char * expected_state_sha256;
     };
-    for (const char * rel : pos_mhsp) {
-        const auto bytes = read_file_bytes(base + "/" + rel);
-        CHECK(!bytes.empty(), (std::string("failed to read conformance fixture: ") + rel).c_str());
+    const mhsp_pos_vec pos_mhsp[] = {
+        {"positive/mhsp_v1.mhsp",          "ed0370db2808afa126c0f77d54c7193f282cdab62459892e125a278a302a4877"},
+        {"positive/mhsp_v2_bf16.mhsp",     "ed0370db2808afa126c0f77d54c7193f282cdab62459892e125a278a302a4877"},
+        {"positive/mhsp_v2_int8_g32.mhsp", "6ecb5ab93cf7f0802c194f343e3a676c48d700c4db2bd39ad33ae268d35ca1a9"},
+    };
+    for (const auto & vec : pos_mhsp) {
+        const auto bytes = read_file_bytes(base + "/" + vec.rel);
+        CHECK(!bytes.empty(), (std::string("failed to read conformance fixture: ") + vec.rel).c_str());
         mongrelkv_mhsp_parsed p;
-        CHECK(mongrelkv_mhsp_parse(bytes.data(), bytes.size(), p, err), (std::string(rel) + ": " + err).c_str());
-        CHECK(mongrelkv_mhsp_validate_numeric(p, err), (std::string(rel) + ": " + err).c_str());
+        CHECK(mongrelkv_mhsp_parse(bytes.data(), bytes.size(), p, err), (std::string(vec.rel) + ": " + err).c_str());
+        CHECK(mongrelkv_mhsp_validate_numeric(p, err), (std::string(vec.rel) + ": " + err).c_str());
+        std::vector<float> all_state;
+        for (const auto & lv : p.layers) {
+            if (lv.gdn_state_bytes) {
+                std::vector<float> gdn_dec;
+                CHECK(mongrelkv_decode_recurrent_state(lv.gdn_state_bytes, lv.gdn_state_len, lv.gdn_state_elems, p.envelope.rec_quant, gdn_dec, err),
+                      (std::string(vec.rel) + ": " + err).c_str());
+                all_state.insert(all_state.end(), gdn_dec.begin(), gdn_dec.end());
+            }
+        }
+        CHECK(sha256_f32_le_vec(all_state) == vec.expected_state_sha256,
+              (std::string(vec.rel) + ": restored GDN state FP32 SHA-256 mismatch").c_str());
     }
 
+    // 3. All 16 official negative MKKV/ANY binary fixtures + corrupt CRC32 verification
+    const char * neg_mkkv[] = {
+        "negative/bad_magic.bin",
+        "negative/mkkv_bad_version.mkkv",
+        "negative/mkkv_truncated_header.mkkv",
+        "negative/mkkv_truncated_payload.mkkv",
+        "negative/mkkv_trailing_bytes.mkkv",
+        "negative/mkkv_nonzero_flags.mkkv",
+        "negative/mkkv_v2_quant_id_zero.mkkv",
+        "negative/mkkv_nan_bf16.mkkv",
+        "negative/mkkv_nan_scale.mkkv",
+        "negative/mkkv_inf_scale.mkkv",
+        "negative/mkkv_out_of_range_layer.mkkv",
+        "negative/mkkv_int8_q_min_i8.mkkv",
+        "negative/mkkv_int8_neg_scale.mkkv",
+        "negative/mkkv_int8_neg_zero_scale.mkkv",
+        "negative/mkkv_int8_zero_scale_nonzero_q.mkkv",
+        "negative/mkkv_spoofed_is_global.mkkv",
+    };
+    for (const char * rel : neg_mkkv) {
+        const auto bytes = read_file_bytes(base + "/" + rel);
+        CHECK(!bytes.empty(), (std::string("failed to read negative MKKV fixture: ") + rel).c_str());
+        mongrelkv_parsed p;
+        const bool ok = mongrelkv_parse(bytes.data(), bytes.size(), p, err) &&
+                        mongrelkv_validate_numeric(p, err);
+        CHECK(!ok, (std::string("negative MKKV fixture must fail closed: ") + rel).c_str());
+    }
+    {
+        const auto bytes = read_file_bytes(base + "/negative/mkkv_corrupt_crc32.mkkv");
+        CHECK(!bytes.empty(), "failed to read negative/mkkv_corrupt_crc32.mkkv");
+        const uint32_t got_crc = crc32_ieee(bytes.data(), bytes.size());
+        CHECK(got_crc == 0x4d96b610u && got_crc != 0x4c54dc27u, "corrupt CRC32 fixture digest mismatch");
+    }
+
+    // 4. All 17 official negative CHSP & MHSP fixtures
     const char * neg_chsp[] = {
         "negative/chsp_f32_kv_rejected.chsp",
         "negative/chsp_invalid_layer_pattern.chsp",
@@ -1354,7 +1688,86 @@ static void test_conformance_fixtures_if_present() {
                         mongrelkv_mhsp_validate_numeric(p, err);
         CHECK(!ok, (std::string("negative MHSP fixture must fail closed: ") + rel).c_str());
     }
-    std::printf("CONFORMANCE_HYBRID_FIXTURES_PASSED (6 positive + 17 negative)\n");
+
+    // 5. All 3 official RoPE golden .f32 vectors (gemma4_proportional, neox, norm)
+    auto read_f32_le_file = [&](const std::string & path, std::vector<float> & out) -> bool {
+        const auto raw = read_file_bytes(path);
+        if (raw.empty() || (raw.size() % 4u) != 0u) {
+            return false;
+        }
+        out.resize(raw.size() / 4u);
+        for (size_t i = 0; i < out.size(); ++i) {
+            const uint32_t u = static_cast<uint32_t>(raw[i * 4u]) |
+                               (static_cast<uint32_t>(raw[i * 4u + 1u]) << 8) |
+                               (static_cast<uint32_t>(raw[i * 4u + 2u]) << 16) |
+                               (static_cast<uint32_t>(raw[i * 4u + 3u]) << 24);
+            std::memcpy(&out[i], &u, sizeof(float));
+        }
+        return true;
+    };
+    // 5a. gemma4_proportional (hd=512, rd=128, base=1e6, delta=+64 -> llama.cpp freq_factors [1.0 x 64, 1e30 x 192])
+    {
+        std::vector<float> in_v, exp_v;
+        CHECK(read_f32_le_file(base + "/rope/gemma4_proportional_hd512_rd128_d64_in.f32", in_v) &&
+              read_f32_le_file(base + "/rope/gemma4_proportional_hd512_rd128_d64_out.f32", exp_v),
+              "failed to read gemma4_proportional RoPE golden files");
+        CHECK(in_v.size() == 2u * 512u && exp_v.size() == in_v.size(), "gemma4_proportional RoPE size mismatch");
+        std::vector<float> got_v = in_v;
+        std::vector<float> ff(256u, 1e30f);
+        for (size_t j = 0; j < 64u; ++j) ff[j] = 1.0f;
+        CHECK(mongrelkv_rebase_rope_f32(got_v.data(), 2u, 512u, 512u, 1000000.0,
+                                        ff.data(), 256u, 64, err, LLAMA_ROPE_TYPE_NEOX, 1.0), err.c_str());
+        for (size_t i = 0; i < got_v.size(); ++i) {
+            CHECK(std::fabs(got_v[i] - exp_v[i]) <= 1e-6f, "gemma4_proportional RoPE diverged from official golden");
+        }
+        for (size_t v = 0; v < 2u; ++v) {
+            for (size_t j = 64u; j < 256u; ++j) {
+                CHECK(got_v[v * 512u + j] == in_v[v * 512u + j] &&
+                      got_v[v * 512u + j + 256u] == in_v[v * 512u + j + 256u],
+                      "gemma4_proportional unrotated channels modified");
+            }
+        }
+    }
+    // 5b. neox (hd=64, rd=32, base=1e4, delta=+16)
+    {
+        std::vector<float> in_v, exp_v;
+        CHECK(read_f32_le_file(base + "/rope/neox_hd64_rd32_d16_in.f32", in_v) &&
+              read_f32_le_file(base + "/rope/neox_hd64_rd32_d16_out.f32", exp_v),
+              "failed to read neox RoPE golden files");
+        CHECK(in_v.size() == 2u * 64u && exp_v.size() == in_v.size(), "neox RoPE size mismatch");
+        std::vector<float> got_v = in_v;
+        CHECK(mongrelkv_rebase_rope_f32(got_v.data(), 2u, 64u, 32u, 10000.0,
+                                        nullptr, 0u, 16, err, LLAMA_ROPE_TYPE_NEOX, 1.0), err.c_str());
+        for (size_t i = 0; i < got_v.size(); ++i) {
+            CHECK(std::fabs(got_v[i] - exp_v[i]) <= 1e-6f, "neox RoPE diverged from official golden");
+        }
+        for (size_t v = 0; v < 2u; ++v) {
+            for (size_t j = 32u; j < 64u; ++j) {
+                CHECK(got_v[v * 64u + j] == in_v[v * 64u + j], "neox unrotated channels modified");
+            }
+        }
+    }
+    // 5c. norm (hd=64, rd=32, base=1e4, delta=-8)
+    {
+        std::vector<float> in_v, exp_v;
+        CHECK(read_f32_le_file(base + "/rope/norm_hd64_rd32_dneg8_in.f32", in_v) &&
+              read_f32_le_file(base + "/rope/norm_hd64_rd32_dneg8_out.f32", exp_v),
+              "failed to read norm RoPE golden files");
+        CHECK(in_v.size() == 2u * 64u && exp_v.size() == in_v.size(), "norm RoPE size mismatch");
+        std::vector<float> got_v = in_v;
+        CHECK(mongrelkv_rebase_rope_f32(got_v.data(), 2u, 64u, 32u, 10000.0,
+                                        nullptr, 0u, -8, err, LLAMA_ROPE_TYPE_NORM, 1.0), err.c_str());
+        for (size_t i = 0; i < got_v.size(); ++i) {
+            CHECK(std::fabs(got_v[i] - exp_v[i]) <= 1e-6f, "norm RoPE diverged from official golden");
+        }
+        for (size_t v = 0; v < 2u; ++v) {
+            for (size_t j = 32u; j < 64u; ++j) {
+                CHECK(got_v[v * 64u + j] == in_v[v * 64u + j], "norm unrotated channels modified");
+            }
+        }
+    }
+
+    std::printf("CONFORMANCE_ALL_FIXTURES_PASSED (11 positive + 33 negative + 1 crc32 + 3 RoPE vectors)\n");
 }
 
 } // namespace
@@ -1407,12 +1820,13 @@ int main(int argc, char ** argv) {
     test_model_compat_and_slot_sched_offset();
     test_chsp_v1_v2_roundtrip_and_fail_closed();
     test_mhsp_v1_v2_roundtrip_and_fail_closed();
+    test_mkkv_conformance_hardening_and_rope_bounds();
     test_conformance_fixtures_if_present();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (10/10 test suites)\n");
+    std::printf("test-mongrelkv PASSED (11/11 test suites)\n");
     return 0;
 }
