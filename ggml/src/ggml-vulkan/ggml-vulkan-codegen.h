@@ -83,6 +83,8 @@ struct vk_epilogue_branch {
     int              last_step = -1; // index into vk_epilogue::steps of its last step, -1 if it has none
     int              out = -1;       // the output, as an index into vk_epilogue::tensors
     int              out_node = 0;   // index of the output node in the graph, relative to the anchor
+    int64_t          n_stored = 0;   // if not 0, only the first n_stored elements are stored, because
+                                     // nothing reads the others
 };
 
 // A tensor the generated code reads or writes. Each entry has its own element offset in the push

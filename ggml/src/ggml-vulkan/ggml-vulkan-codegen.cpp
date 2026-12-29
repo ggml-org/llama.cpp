@@ -421,6 +421,12 @@ static bool view_of(const ggml_tensor * v, const ggml_tensor * x, vk_epilogue_vi
     return view.offset + span < ggml_nelements(x);
 }
 
+// The end of the elements of x that its view v contains, as an element index in x.
+static int64_t view_end(const ggml_tensor * v, const ggml_tensor * x) {
+    const size_t x_offs = x->view_src ? x->view_offs : 0;
+    return (int64_t) ((v->view_offs - x_offs + ggml_nbytes(v)) / ggml_type_size(x->type));
+}
+
 // State of the epilogue search for one anchor.
 struct epilogue_search {
     const ggml_cgraph *       cgraph;
@@ -601,17 +607,24 @@ static bool finish_branches(epilogue_search & s, int x_idx, const std::vector<br
         return reads;
     };
     // Go backwards, so that a view of a view is decided before the view it reads.
-    bool x_needed = (x->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+    bool    x_needed = (x->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+    int     x_reads  = 0; // how many of the views of x that nodes outside the fusion read are read from x directly
+    int64_t x_end    = 0; // the end of the elements of x that these views contain
     for (auto v = values.rbegin(); v != values.rend(); ++v) {
         if (v->t != x && v->branch < 0) {
             if (reads_by_fused(v->t) == s.use_count(v->idx)) {
                 idxs.push_back(v->idx);
             } else {
                 x_needed = true; // a node outside the fusion reads the trunk's result through this view
+                x_reads += v->t->src[0] == x;
+                x_end    = std::max(x_end, view_end(v->t, x));
             }
         }
     }
     x_needed = x_needed || reads_by_fused(x) != s.use_count(x_idx);
+    // whether nodes outside the fusion only read x through the views above
+    const bool only_views = !(x->flags & GGML_TENSOR_FLAG_OUTPUT) && reads_by_fused(x) + x_reads == s.use_count(x_idx);
+    const bool has_view_branch = std::any_of(s.ep.branches.begin(), s.ep.branches.end(), [](const vk_epilogue_branch & b) { return b.has_view; });
 
     std::vector<int> outputs;
     for (vk_epilogue_branch & branch : s.ep.branches) {
@@ -622,6 +635,10 @@ static bool finish_branches(epilogue_search & s, int x_idx, const std::vector<br
     }
     if (x_needed) {
         add_store_branch(s, x_idx, outputs);
+        // When a branch stores a part of x elsewhere (e.g. the new state of GATED_DELTA_NET), don't store it twice.
+        if (only_views && has_view_branch && !s.rules.plan && x_end < ggml_nelements(x)) {
+            s.ep.branches.back().n_stored = x_end;
+        }
     }
     std::sort(idxs.begin(), idxs.end()); // can_fuse needs them in graph order
     return s.ep.tensors.size() <= s.rules.max_tensors && s.ep.buffers.size() <= s.rules.max_buffers &&
@@ -1199,6 +1216,9 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
             if (branch.has_view) {
                 emit_view_select(c, branch.view, in);
                 in += "    ";
+            } else if (branch.n_stored) {
+                c << in << "if (anchor_element < " << u32(branch.n_stored) << ") {\n";
+                in += "    ";
             }
             c << in << "float x = trunk;\n";
             for (const vk_epilogue_step & s : ep.steps) {
@@ -1207,7 +1227,7 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
                 }
             }
             emit_store(c, ep, branch_last_step(ep, (int) b), branch.out, in);
-            if (branch.has_view) {
+            if (branch.has_view || branch.n_stored) {
                 c << "        }\n";
             }
             c << "    }\n";
@@ -1268,6 +1288,7 @@ static std::string epilogue_signature(const vk_epilogue & ep) {
         append(&b.has_view, sizeof(b.has_view));
         append(&b.view, sizeof(b.view));
         append(&b.out, sizeof(b.out));
+        append(&b.n_stored, sizeof(b.n_stored));
     }
     for (const vk_epilogue_tensor & t : ep.tensors) {
         append(&t.tensor->type, sizeof(t.tensor->type));
@@ -1373,7 +1394,8 @@ struct vk_epilogue_anchor_info {
 };
 static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
-    const bool f32_or_bf16 = node->src[0] && (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_BF16);
+    const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
+    const bool f32_or_bf16 = f32 || (node->src[0] && node->src[0]->type == GGML_TYPE_BF16);
     // A weight scale that the mat-vec doesn't fold is applied after the epilogue, which is too late.
     auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
     // When planning, only src0's type is checked, because the mat-vec path depends on the shapes.
@@ -1417,6 +1439,12 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             return { f32_or_bf16 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
         case GGML_OP_OUT_PROD:
             return { sizeof(vk_op_binary_push_constants), 3 };
+        case GGML_OP_GATED_DELTA_NET: {
+            // The state is written once per batch, so storing it directly only matters for a few tokens. Longer batches
+            // may use the coopmat shaders, which don't have the hook.
+            const bool ok = f32 && ggml_get_op_params_i32(node, 0) == 1 && (plan || node->src[2]->ne[2] <= 8);
+            return { ok ? sizeof(vk_op_gated_delta_net_push_constants) : 0, 11 };
+        }
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1519,6 +1547,14 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
         return !ggml_vk_tensors_overlap(in, out, true) && in->type == out->type &&
                ggml_are_same_shape(in, out) && ggml_are_same_stride(in, out);
     };
+    // GATED_DELTA_NET usually writes the new state over the old one. Each invocation reads its part of the old state first
+    // and later writes the same elements, so that is safe if the states match exactly.
+    auto stores_state_in_place = [&](int s, const vk_epilogue_branch & b, const ggml_tensor * out) {
+        const ggml_tensor * state = anchor->src[s];
+        return anchor->op == GGML_OP_GATED_DELTA_NET && s == 5 && out->op == GGML_OP_CPY && b.has_view &&
+               b.view.offset == ggml_nelements(anchor) - ggml_nelements(state) && !ggml_vk_tensors_overlap(state, out, true) &&
+               state->type == out->type && ggml_is_contiguous(state) && ggml_is_contiguous(out);
+    };
     for (size_t bi = 0; bi < ep.branches.size(); ++bi) {
         const vk_epilogue_branch & b = ep.branches[bi];
         const ggml_tensor * out = ep.tensors[b.out].tensor;
@@ -1534,7 +1570,8 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
         }
         for (int s = 0; s < GGML_MAX_SRC && anchor->src[s]; ++s) {
             if (ggml_vk_tensors_overlap(anchor->src[s], out, false)) {
-                if (!anchor_reads_elementwise(s) || !elementwise_store || !in_place(anchor->src[s], out)) {
+                if (!stores_state_in_place(s, b, out) &&
+                    (!anchor_reads_elementwise(s) || !elementwise_store || !in_place(anchor->src[s], out))) {
                     return false;
                 }
                 ep.aliased = true;

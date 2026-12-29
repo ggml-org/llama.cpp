@@ -620,12 +620,12 @@ struct vk_op_multi_add_push_constants {
     uint32_t ne20; uint32_t ne21; uint32_t ne22; uint32_t ne23;
 
     // strides for srcs+dst
-    uint32_t nb[MAX_PARAMETER_COUNT][4];
+    uint32_t nb[MAX_MULTI_ADD_PARAMETERS][4];
 
     uint32_t rms_partials;
 };
 
-static_assert(MAX_PARAMETER_COUNT == 12);
+static_assert(MAX_MULTI_ADD_PARAMETERS == 12);
 
 static_assert(sizeof(vk_op_multi_add_push_constants) <= 256);
 

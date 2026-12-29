@@ -284,7 +284,7 @@ static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edge
 #define VK_LOG_DEBUG(msg) ((void) 0)
 #endif // GGML_VULKAN_DEBUG
 
-#define MAX_PARAMETER_COUNT 12
+#define MAX_PARAMETER_COUNT 15
 
 // binding of the IQ1/IQ2/IQ3 grid tables (see vk_iq_grids), after the regular parameters.
 // It is written once per descriptor set and never changes.
@@ -293,7 +293,9 @@ static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edge
 // bindings in the descriptor set layout shared by all pipelines
 #define NUM_DESCRIPTOR_BINDINGS (MAX_PARAMETER_COUNT + 1)
 
-#define MAX_FUSED_ADDS (MAX_PARAMETER_COUNT - 3)
+// multi_add.comp has fewer bindings, because it has push constants for each of them
+#define MAX_MULTI_ADD_PARAMETERS 12
+#define MAX_FUSED_ADDS (MAX_MULTI_ADD_PARAMETERS - 3)
 
 #define GGML_VK_GDN_CM_V 64u
 #define GGML_VK_GDN_CM2_V 32u
