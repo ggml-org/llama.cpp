@@ -1924,6 +1924,30 @@ ov::Output<ov::Node> read_flat_kv_tensor(const NodeContext & context,
     return std::make_shared<ov::op::v1::Transpose>(context.get_input(info.port_name), perm);
 }
 
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> read_flat_kv_pair(const NodeContext & context,
+                                                                        const FlatKvNodeInfo & k_info,
+                                                                        const FlatKvNodeInfo & v_info) {
+    ov::Output<ov::Node> shared_perm;
+    ov::Output<ov::Node> shared_split_lengths;
+    if (k_info.is_self && context.is_static()) {
+        shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+    } else if (k_info.is_self && !context.is_static()) {
+        shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
+            ov::OutputVector{context.get_input("attention_size"),
+                             ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
+            0);
+    }
+    ov::Output<ov::Node> k = read_flat_kv_tensor(context, k_info, shared_perm, shared_split_lengths);
+    ov::Output<ov::Node> v = read_flat_kv_tensor(context, v_info, shared_perm, shared_split_lengths);
+    if (k.get_element_type() != ov::element::f16) {
+        k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
+    }
+    if (v.get_element_type() != ov::element::f16) {
+        v = std::make_shared<ov::op::v0::Convert>(v, ov::element::f16);
+    }
+    return {k, v};
+}
+
 ov::Output<ov::Node> convert_q_to_f16(const ov::Output<ov::Node> & q_raw) {
     if (auto q_t = ov::as_type_ptr<ov::op::v1::Transpose>(q_raw.get_node_shared_ptr())) {
         if (auto perm_c = ov::as_type_ptr<ov::op::v0::Constant>(q_t->input_value(1).get_node_shared_ptr())) {
@@ -1937,6 +1961,22 @@ ov::Output<ov::Node> convert_q_to_f16(const ov::Output<ov::Node> & q_raw) {
     return q_raw.get_element_type() == ov::element::f16 ?
                q_raw :
                std::make_shared<ov::op::v0::Convert>(q_raw, ov::element::f16);
+}
+
+ov::Output<ov::Node> clamp_sdpa_mask_f16(const NodeContext & context,
+                                         const std::string & mask_name,
+                                         const ov::Output<ov::Node> & mask_f16) {
+    if (!ggml_openvino_is_gpu() || context.is_stateful() || !ggml_openvino_shape_from_mask_enabled()) {
+        return mask_f16;
+    }
+    const std::string clamped_key = "__sdpa_mask_clamped_" + mask_name;
+    if (context.has_input(clamped_key)) {
+        return context.get_input(clamped_key);
+    }
+    ov::Output<ov::Node> clamped = std::make_shared<ov::op::v1::Maximum>(
+        mask_f16, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+    context.put_shared(clamped_key, clamped);
+    return clamped;
 }
 
 }  // namespace ggml

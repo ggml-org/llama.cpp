@@ -116,18 +116,7 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         auto v_info = context.get_flat_kv_node_info(2);
         FRONT_END_OP_CONVERSION_CHECK(k_info.has_value() && v_info.has_value(),
                                       "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case ", op_case);
-        ov::Output<ov::Node> shared_perm;
-        ov::Output<ov::Node> shared_split_lengths;
-        if (op_case == 2 && context.is_static()) {
-            shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-        } else if (op_case == 2) {
-            shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{context.get_input("attention_size"),
-                                 ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
-                0);
-        }
-        k = read_flat_kv_tensor(context, *k_info, shared_perm, shared_split_lengths);
-        v = read_flat_kv_tensor(context, *v_info, shared_perm, shared_split_lengths);
+        std::tie(k, v) = read_flat_kv_pair(context, *k_info, *v_info);
     }
 
     float * params = reinterpret_cast<float *>(context.get_output_op_params());
@@ -380,15 +369,8 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     // With n_seq_active read from the mask shape, the GPU plugin knows Q's head size and uses its fused SDPA kernel.
     // That kernel works on blocks of keys: a block fully masked with -inf for a row gives exp(-inf - -inf) = NaN,
     // which spreads to the row's result, so mask with a large finite value instead
-    if (has_mask && ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()) {
-        const std::string clamped_key = "__sdpa_mask_clamped_" + context.get_input_names()[3];
-        if (context.has_input(clamped_key)) {
-            mask = context.get_input(clamped_key);
-        } else {
-            mask = std::make_shared<ov::op::v1::Maximum>(
-                mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
-            context.put_shared(clamped_key, mask);
-        }
+    if (has_mask) {
+        mask = clamp_sdpa_mask_f16(context, context.get_input_names()[3], mask);
     }
 
     constexpr auto causal = false;

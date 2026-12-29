@@ -338,7 +338,7 @@ Five variables control how the backend binds the attention KV cache. Their value
   - Decoder self-attention (`kv_self`): on dynamic GPU/CPU, binds per-layer 4-D virtual slices (`[1, n_ctx, n_head, head_size]`) with a single shared `kv_write_indices` input so GPU `StatelessKVFusion` updates in place; on static NPU, outputs the new rows directly (`_new`) for host writeback with an append mask, base-256 KV window slicing, and small prefill chunk bucketing (`8/16/64/256`).
   - Decoder cross-attention (`kv_cross`): precomputation writes each layer's slice directly (storing `-nfa` transposed-V in token-major layout when OpenVINO owns the buffer). For read-only decoder reads over host-readable OpenVINO buffers (CPU, NPU, and GPU USM host), the backend keeps a pre-transposed copy in attention layout (`[1, n_head, rows, head_size]`, `ggml_openvino_kv_heads_tensor()`) refreshed only after a buffer write.
 - The encoder and the cross-attention graph are compiled for one audio context length (`audio_ctx`). Each backend context keeps their models for the last four lengths (`max_graphs_reading_other` in `utils.h`), and `is_bound_to()` checks flat-KV view geometry so same-arena `audio_ctx` switches rebind cleanly.
-- On the dynamic GPU path, unnamed flat KV buffers are allocated in USM host memory so the plugin binds their slices without a copy. Split graphs, stateful graphs, and unmatched patterns fall back to whole-buffer translation.
+- On the dynamic GPU path, unnamed flat KV buffers are allocated in USM host memory so the plugin binds their slices without a copy. Split graphs and stateful graphs do not use per-layer flat-KV slices.
 
 ## Split graphs (CPU layers)
 

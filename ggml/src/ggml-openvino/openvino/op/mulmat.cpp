@@ -14,11 +14,9 @@
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/matmul.hpp>
-#include <openvino/op/maximum.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/scaled_dot_product_attention.hpp>
-#include <openvino/op/slice.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
 #include <openvino/op/util/op_types.hpp>
@@ -45,24 +43,7 @@ OutputVector translate_mulmat(const NodeContext & context) {
         ov::Output<ov::Node> k;
         ov::Output<ov::Node> v;
         if (info->k_flat_kv.has_value() && info->v_flat_kv.has_value()) {
-            ov::Output<ov::Node> shared_perm;
-            ov::Output<ov::Node> shared_split_lengths;
-            if (info->k_flat_kv->is_self && context.is_static()) {
-                shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-            } else if (info->k_flat_kv->is_self && !context.is_static()) {
-                shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
-                    ov::OutputVector{context.get_input("attention_size"),
-                                     ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
-                    0);
-            }
-            k = read_flat_kv_tensor(context, *info->k_flat_kv, shared_perm, shared_split_lengths);
-            v = read_flat_kv_tensor(context, *info->v_flat_kv, shared_perm, shared_split_lengths);
-            if (k.get_element_type() != ov::element::f16) {
-                k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
-            }
-            if (v.get_element_type() != ov::element::f16) {
-                v = std::make_shared<ov::op::v0::Convert>(v, ov::element::f16);
-            }
+            std::tie(k, v) = read_flat_kv_pair(context, *info->k_flat_kv, *info->v_flat_kv);
         } else {
             k = context.get_input(info->k_name);
             if (k.get_element_type() != ov::element::f16) {
@@ -105,20 +86,17 @@ OutputVector translate_mulmat(const NodeContext & context) {
             std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<float>{info->scale});
         ov::Output<ov::Node> mask;
         if (!info->mask_name.empty()) {
-            const std::string mask_key = "__fused_sdpa_mask_f16_" + info->mask_name;
-            if (context.has_input(mask_key)) {
-                mask = context.get_input(mask_key);
+            const std::string mask_f16_key = "__sdpa_mask_f16_" + info->mask_name;
+            if (context.has_input(mask_f16_key)) {
+                mask = context.get_input(mask_f16_key);
             } else {
                 mask = context.get_input(info->mask_name);
                 if (mask.get_element_type() != ov::element::f16) {
                     mask = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
                 }
-                if (ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()) {
-                    mask = std::make_shared<ov::op::v1::Maximum>(
-                        mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
-                }
-                context.put_shared(mask_key, mask);
+                context.put_shared(mask_f16_key, mask);
             }
+            mask = clamp_sdpa_mask_f16(context, info->mask_name, mask);
         } else {
             mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
         }

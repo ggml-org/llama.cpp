@@ -255,7 +255,8 @@ std::optional<ov::Tensor> try_make_flat_kv_slice_tensor(const std::shared_ptr<Gg
     uint8_t * ptr = static_cast<uint8_t *>(slice->base->data) + slice->byte_offset;
     return ggml_decoder->cached_kv_slice_tensor(
         name, slice->base, slice->byte_offset, buffer_ctx_id, slice->type, slice->runtime_shape, [&]() -> ov::Tensor {
-            if (ggml_openvino_buffer_is_remote(slice->base) || ggml_openvino_buffer_is_usm_host(slice->base)) {
+            if (!ggml_decoder->is_static() &&
+                (ggml_openvino_buffer_is_remote(slice->base) || ggml_openvino_buffer_is_usm_host(slice->base))) {
                 auto remote_context = ggml_openvino_get_remote_context(ggml_decoder->device);
                 auto gpu_context = remote_context->as<ov::intel_gpu::ocl::ClContext>();
                 return gpu_context.create_tensor(slice->type, slice->runtime_shape, ptr);
@@ -317,6 +318,26 @@ std::map<std::string, std::shared_ptr<ov::Node>> get_weight_names(ggml_cgraph * 
 // miss. Include topology, layouts, op parameters, constant extra inputs and weight
 // allocation identities. Never use a sampled weight hash or a graph name alone:
 // different models can have identical topology. OV buffer IDs survive address reuse.
+static void append_flat_kv_slices(std::string & key, const GgmlOvDecoder & decoder) {
+    auto append = [&key](const auto & value) {
+        key.append(reinterpret_cast<const char *>(&value), sizeof(value));
+    };
+    auto append_string = [&](const std::string & value) {
+        append(value.size());
+        key.append(value);
+    };
+    for (const auto & [name, slice] : decoder.get_flat_kv_slices()) {
+        append_string(name);
+        append(slice.is_input);
+        append(slice.is_output);
+        append(slice.is_static_append);
+        append(slice.pre_transposed);
+        append_string(slice.output_port_name);
+        append_string(slice.type.get_type_name());
+        append_string(slice.model_shape.to_string());
+    }
+}
+
 static std::string compiled_graph_key(const ggml_cgraph * graph,
                                       const GgmlOvDecoder & decoder,
                                       const std::string & device,
@@ -402,16 +423,7 @@ static std::string compiled_graph_key(const ggml_cgraph * graph,
         append_string(input.second.shape_source);
         append(input.second.shape_axis);
     }
-    for (const auto & [name, slice] : decoder.get_flat_kv_slices()) {
-        append_string(name);
-        append(slice.is_input);
-        append(slice.is_output);
-        append(slice.is_static_append);
-        append(slice.pre_transposed);
-        append_string(slice.output_port_name);
-        append_string(slice.type.get_type_name());
-        append_string(slice.model_shape.to_string());
-    }
+    append_flat_kv_slices(key, decoder);
     // Without an allocation generation, pointer reuse could select stale weights.
     // Such graphs still get private requests; they simply do not share compilation.
     return disk_cache || has_weight_buffer_id ? key : std::string{};
@@ -461,16 +473,7 @@ static std::string dynamic_graph_signature(const ggml_cgraph * graph,
         append_string(name);
         append(tensor->type);
     }
-    for (const auto & [name, slice] : decoder.get_flat_kv_slices()) {
-        append_string(name);
-        append(slice.is_input);
-        append(slice.is_output);
-        append(slice.is_static_append);
-        append(slice.pre_transposed);
-        append_string(slice.output_port_name);
-        append_string(slice.type.get_type_name());
-        append_string(slice.model_shape.to_string());
-    }
+    append_flat_kv_slices(key, decoder);
     for (const auto & [name, input] : decoder.get_model_extra_inputs()) {
         append_string(name);
         append_string(input.type.get_type_name());

@@ -7,7 +7,6 @@
 #include <memory>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/reshape.hpp>
-#include <openvino/op/slice.hpp>
 #include <vector>
 
 namespace ov {

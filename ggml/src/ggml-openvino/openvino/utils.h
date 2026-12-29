@@ -74,8 +74,19 @@ ov::Output<ov::Node> read_flat_kv_tensor(const NodeContext & context,
                                          const ov::Output<ov::Node> & shared_perm = {},
                                          const ov::Output<ov::Node> & shared_split_lengths = {});
 
+// Read a K/V pair of per-layer 4-D virtual flat-KV slices as f16 [1, n_heads, n_kv, head_size], sharing
+// transpose/split helpers across the pair.
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> read_flat_kv_pair(const NodeContext & context,
+                                                                        const FlatKvNodeInfo & k_info,
+                                                                        const FlatKvNodeInfo & v_info);
+
 // Convert Q to f16, hoisting the Convert ahead of a leading Transpose when present.
 ov::Output<ov::Node> convert_q_to_f16(const ov::Output<ov::Node> & q_raw);
+
+// Clamp an f16 SDPA mask to -30000 on stateless dynamic GPU (cached across layers via context.put_shared).
+ov::Output<ov::Node> clamp_sdpa_mask_f16(const NodeContext & context,
+                                         const std::string & mask_name,
+                                         const ov::Output<ov::Node> & mask_f16);
 
 // A stateless KV cache in the [1, ctx, n_heads_kv, head_size] layout (GgmlOvDecoder::is_kvcache_4d), as opposed to
 // [1, n_seq, ctx, n_heads_kv * head_size]

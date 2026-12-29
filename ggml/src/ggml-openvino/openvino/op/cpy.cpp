@@ -17,7 +17,6 @@
 #include <openvino/op/gather.hpp>
 #include <openvino/op/mod.hpp>
 #include <openvino/op/multiply.hpp>
-#include <openvino/op/negative.hpp>
 #include <openvino/op/range.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/scatter_update.hpp>
