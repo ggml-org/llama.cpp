@@ -1970,18 +1970,20 @@ struct test_ssm_scan_cache_fusion : public test_case {
     const int64_t n_seq_tokens;
     const int64_t n_seqs;
     const int64_t K; // snapshot slot count (1 = final state only)
+    const bool in_place; // read the state from the cache that is written
 
     ggml_tensor * cpy_node = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR8(type, d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, K);
+        return VARS_TO_STR8(type, d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, K) +
+            (in_place ? "," + VAR_TO_STR(in_place) : "");
     }
 
     test_ssm_scan_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t d_state = 128, int64_t head_dim = 64, int64_t n_head = 16, int64_t n_group = 2,
-            int64_t n_seq_tokens = 4, int64_t n_seqs = 1, int64_t K = 4)
+            int64_t n_seq_tokens = 4, int64_t n_seqs = 1, int64_t K = 4, bool in_place = false)
         : type(type), d_state(d_state), head_dim(head_dim), n_head(n_head), n_group(n_group),
-          n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K) {}
+          n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K), in_place(in_place) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t D         = d_state * head_dim * n_head;
@@ -1991,7 +1993,12 @@ struct test_ssm_scan_cache_fusion : public test_case {
         const int64_t mem_size = n_seqs + 2;
         const int64_t kv_head  = 1;
 
-        ggml_tensor * s   = ggml_new_tensor_4d(ctx, type, d_state,  head_dim,     n_head,       n_seqs);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, mem_size * n_written);
+        ggml_set_name(cache, "cache");
+
+        ggml_tensor * s   = in_place ?
+            ggml_reshape_4d(ctx, cache, d_state, head_dim, n_head, cache->ne[1]) :
+            ggml_new_tensor_4d(ctx, type, d_state,  head_dim,     n_head,       n_seqs);
         ggml_tensor * x   = ggml_new_tensor_4d(ctx, type, head_dim, n_head,       n_seq_tokens, n_seqs);
         ggml_tensor * dt  = ggml_new_tensor_3d(ctx, type, n_head,   n_seq_tokens, n_seqs);
         ggml_tensor * A   = ggml_new_tensor_2d(ctx, type, 1,        n_head);
@@ -2012,8 +2019,6 @@ struct test_ssm_scan_cache_fusion : public test_case {
                 ggml_row_size(out->type, ggml_nelements(x)));
 
         // recurrent cache view [D, n_seqs, n_written]
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, mem_size * n_written);
-        ggml_set_name(cache, "cache");
         ggml_tensor * dst = ggml_view_3d(ctx, cache,
                 D, n_seqs, n_written,
                 cache->nb[1],
@@ -2043,12 +2048,13 @@ struct test_ssm_scan_cache_fusion : public test_case {
             if (strcmp(t->name, "ids") == 0) {
                 std::vector<int32_t> data(t->ne[0]);
                 for (int i = 0; i < t->ne[0]; i++) {
-                    data[i] = i;
+                    // in place, the sequences read the written rows (1 to n_seqs) in reverse order
+                    data[i] = in_place ? t->ne[0] - i : i;
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, t->ne[0] * sizeof(int32_t));
             } else if (strcmp(t->name, "A") == 0) {
                 init_tensor_uniform(t, -1.0f, -0.5f);
-            } else if (strcmp(t->name, "cache") == 0) {
+            } else if (strcmp(t->name, "cache") == 0 && !in_place) {
                 init_tensor_uniform(t, 0.0f, 0.0f);
             } else {
                 init_tensor_uniform(t);
@@ -4849,6 +4855,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 1)); // K == 1, final state only
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 4, 1, 1));
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 300, 1, 1));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 1, true));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 256, 64,  8, 2, 1, 1, 4, true));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32,  96, 64, 16, 2, 3, 1, 4, true));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 2, 2, 1, true));
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {

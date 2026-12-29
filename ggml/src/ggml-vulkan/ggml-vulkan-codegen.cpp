@@ -1445,6 +1445,9 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             const bool ok = f32 && ggml_get_op_params_i32(node, 0) == 1 && (plan || node->src[2]->ne[2] <= 8);
             return { ok ? sizeof(vk_op_gated_delta_net_push_constants) : 0, 11 };
         }
+        case GGML_OP_SSM_SCAN:
+            // From 8 tokens on, the prefill shaders may be used. They don't have the hook.
+            return { f32 && (plan || node->src[1]->ne[2] < 8) ? sizeof(vk_op_ssm_scan_push_constants) : 0, 8 };
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1547,13 +1550,26 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
         return !ggml_vk_tensors_overlap(in, out, true) && in->type == out->type &&
                ggml_are_same_shape(in, out) && ggml_are_same_stride(in, out);
     };
-    // GATED_DELTA_NET usually writes the new state over the old one. Each invocation reads its part of the old state first
-    // and later writes the same elements, so that is safe if the states match exactly.
+    // The recurrent ops usually write the new state over the old one. Each invocation reads its part of the old state first
+    // and later writes the same elements, so that is safe if the states match.
     auto stores_state_in_place = [&](int s, const vk_epilogue_branch & b, const ggml_tensor * out) {
         const ggml_tensor * state = anchor->src[s];
-        return anchor->op == GGML_OP_GATED_DELTA_NET && s == 5 && out->op == GGML_OP_CPY && b.has_view &&
-               b.view.offset == ggml_nelements(anchor) - ggml_nelements(state) && !ggml_vk_tensors_overlap(state, out, true) &&
-               state->type == out->type && ggml_is_contiguous(state) && ggml_is_contiguous(out);
+        if (out->op != GGML_OP_CPY || !b.has_view || state->type != out->type || !ggml_is_contiguous(state)) {
+            return false;
+        }
+        if (anchor->op == GGML_OP_GATED_DELTA_NET && s == 5) {
+            return b.view.offset == ggml_nelements(anchor) - ggml_nelements(state) &&
+                   !ggml_vk_tensors_overlap(state, out, true) && ggml_is_contiguous(out);
+        }
+        if (anchor->op == GGML_OP_SSM_SCAN && s == 0) {
+            // The op reads one cell of the cache per sequence and writes one or more cells. Only the ids know which cell is
+            // read, but with one sequence an invocation accesses the same elements of any cell.
+            const size_t cell = state->nb[3];
+            return anchor->src[6]->ne[0] == 1 && b.view.offset == ggml_nelements(anchor->src[1]) &&
+                   ggml_row_size(out->type, out->ne[0]) == cell && out->nb[1] % cell == 0 && out->nb[2] % cell == 0 &&
+                   (vk_tensor_offset(out) + out->view_offs - vk_tensor_offset(state) - state->view_offs) % cell == 0;
+        }
+        return false;
     };
     for (size_t bi = 0; bi < ep.branches.size(); ++bi) {
         const vk_epilogue_branch & b = ep.branches[bi];
