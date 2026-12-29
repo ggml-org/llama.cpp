@@ -645,6 +645,38 @@ def test_n_probs_post_backend_sampling():
         for (aa, bb) in zip(a["top_probs"], b["top_probs"]):
             verify_token(aa, bb)
 
+# a slot that needs the raw logits shares its batches with a slot that uses backend sampling
+def test_n_probs_next_to_backend_sampling_slot():
+    global server
+    server.n_ctx = 4096
+    server.backend_sampling = True
+    server.start()
+
+    def make_request():
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "I believe the meaning of life is",
+            "id_slot": 0, "n_probs": 10, "n_predict": 20, "temperature": 0.0, "cache_prompt": False,
+        })
+        assert res.status_code == 200
+        return res.body["completion_probabilities"]
+
+    expected = make_request()
+
+    busy = server.make_stream_request("POST", "/completion", data={
+        "prompt": "To bake bread, mix flour, water and salt, then",
+        "id_slot": 1, "n_predict": 256, "ignore_eos": True, "temperature": 0.0, "stream": True,
+    })
+    next(busy)
+    actual = make_request()
+    for _ in busy:
+        pass
+
+    assert len(actual) == len(expected)
+    for (a, b) in zip(actual, expected):
+        assert a["id"] == b["id"]
+        assert a["logprob"] == pytest.approx(b["logprob"], abs=0.05)
+        assert [x["logprob"] for x in a["top_logprobs"]] == pytest.approx([x["logprob"] for x in b["top_logprobs"]], abs=0.05)
+
 @pytest.mark.parametrize("tokenize,openai_style", [(False, False), (False, True), (True, False), (True, True)])
 def test_logit_bias(tokenize, openai_style):
     global server
