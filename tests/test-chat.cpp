@@ -3757,6 +3757,47 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         }
 
         {
+            // With thinking off, the response format grammar must not let the model open a thought (#36252)
+            const std::string answer  = "```json\n{\"a\": 1}\n```";
+            const std::string thought = "<|channel>thought\nI'm\nthinking<channel|>";
+            const std::string empty   = "<|channel>thought\n<channel|>";
+
+            // The 31B template closes an empty thought in the generation prompt when thinking is off, the E4B GGUF template does not
+            const std::string closed_src = read_file("models/templates/google-gemma-4-31B-it.jinja");
+            std::string       open_src   = closed_src;
+            string_replace_all(open_src, R"({{- '<|channel>thought\n<channel|>' -}})", "");
+            assert_equals(true, open_src != closed_src);
+
+            for (const std::string * src : std::initializer_list<const std::string *>{ &closed_src, &open_src }) {
+                auto tmpls = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, *src));
+
+                for (const bool thinking : { false, true }) {
+                    common_chat_templates_inputs inputs;
+                    inputs.messages         = { message_user };
+                    inputs.json_schema      = R"({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]})";
+                    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+                    inputs.enable_thinking  = thinking;
+                    auto params = common_chat_templates_apply(tmpls.get(), inputs);
+
+                    auto accepts_grammar = [&](const std::string & output) {
+                        auto grammar = build_grammar(params.grammar);
+                        return match_string_detailed(fake_tokenize({}, params.generation_prompt + output), grammar.get()).success;
+                    };
+                    assert_equals(true, accepts_grammar(answer));
+                    assert_equals(thinking, accepts_grammar(thought + answer));
+
+                    if (src == &open_src) {
+                        // a model may still write the empty thought itself
+                        assert_equals(true, accepts_grammar(empty + answer));
+                        auto msg = common_chat_peg_parse(params.parser, common_chat_input(empty + answer), false, common_chat_parser_params(params));
+                        assert_equals(std::string(""), msg.reasoning_content);
+                        assert_equals(std::string("{\"a\": 1}"), msg.content);
+                    }
+                }
+            }
+        }
+
+        {
             // StepFun trimming regression test (see https://github.com/ggml-org/llama.cpp/pull/25238)
             auto tmpls = read_templates("models/templates/StepFun3.5-Flash.jinja");
 
