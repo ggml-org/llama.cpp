@@ -3503,6 +3503,8 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
 
     const int64_t nbl = n/QK_K;
 
+    int zero_sum = 0; // the grid has no zero: steer the sum of the signs of exact zeros toward 0
+
     block_iq2_xxs * y = vy;
 
     float scales[QK_K/32];
@@ -3537,9 +3539,13 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                    bool neg = xb[8*k + i] < 0;
+                    if (xb[8*k + i] == 0) {
+                        neg = zero_sum > 0; zero_sum += neg ? -1 : 1;
+                    }
+                    xval[8*k + i] = fabsf(xb[8*k + i]);
+                    if (neg) {
+                        ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -3552,6 +3558,7 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
                     }
                     xval[8*k+imin] = -xval[8*k+imin];
                     s ^= (1 << imin);
+                    if (xb[8*k+imin] == 0) zero_sum += (s & (1 << imin)) ? -2 : 2; // the flip changed the sign of a zero
                 }
                 block_signs[k] = s & 127;
             }
@@ -3560,6 +3567,7 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
             if (max < GROUP_MAX_EPS) {
                 scales[ib] = 0;
                 memset(L, 0, 32);
+                for (int k = 0; k < 4; ++k) q2[2*ib+1] |= (block_signs[k] << 7*k);
                 continue;
             }
             float scale = make_qp_quants(32, kMaxQ+1, xval, (uint8_t*)L, weight);
@@ -3567,6 +3575,7 @@ static void quantize_row_iq2_xxs_impl(const float * GGML_RESTRICT x, void * GGML
             if (eff_max <= 0) {
                 scales[ib] = 0;
                 memset(L, 0, 32);
+                for (int k = 0; k < 4; ++k) q2[2*ib+1] |= (block_signs[k] << 7*k);
                 continue;
             }
             float best = 0;
@@ -3689,6 +3698,8 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
 
     const int64_t nbl = n/QK_K;
 
+    int zero_sum = 0; // the grid has no zero: steer the sum of the signs of exact zeros toward 0
+
     block_iq2_xs * y = vy;
 
     float scales[QK_K/16];
@@ -3727,9 +3738,13 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                    bool neg = xb[8*k + i] < 0;
+                    if (xb[8*k + i] == 0) {
+                        neg = zero_sum > 0; zero_sum += neg ? -1 : 1;
+                    }
+                    xval[8*k + i] = fabsf(xb[8*k + i]);
+                    if (neg) {
+                        ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -3742,6 +3757,7 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
                     }
                     xval[8*k+imin] = -xval[8*k+imin];
                     s ^= (1 << imin);
+                    if (xb[8*k+imin] == 0) zero_sum += (s & (1 << imin)) ? -2 : 2; // the flip changed the sign of a zero
                 }
                 block_signs[k] = s & 127;
             }
@@ -3750,6 +3766,7 @@ static void quantize_row_iq2_xs_impl(const float * GGML_RESTRICT x, void * GGML_
             memset(L, 0, 16);
             if (max < GROUP_MAX_EPS) {
                 scales[ib] = 0;
+                for (int k = 0; k < 2; ++k) q2[2*ib+k] = block_signs[k] << 9;
                 continue;
             }
             float best = 0;
@@ -4166,6 +4183,8 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
 
     const int64_t nbl = n/QK_K;
 
+    int zero_sum = 0; // the grid has no zero: steer the sum of the signs of exact zeros toward 0
+
     ggml_fp16_t * dh;
     uint8_t * qs;
     int block_size;
@@ -4220,9 +4239,13 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                    bool neg = xb[8*k + i] < 0;
+                    if (xb[8*k + i] == 0) {
+                        neg = zero_sum > 0; zero_sum += neg ? -1 : 1;
+                    }
+                    xval[8*k + i] = fabsf(xb[8*k + i]);
+                    if (neg) {
+                        ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -4235,6 +4258,7 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
                     }
                     xval[8*k+imin] = -xval[8*k+imin];
                     s ^= (1 << imin);
+                    if (xb[8*k+imin] == 0) zero_sum += (s & (1 << imin)) ? -2 : 2; // the flip changed the sign of a zero
                 }
                 block_signs[k] = s & 127;
             }
@@ -4243,6 +4267,7 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * GGML_RESTRICT
             memset(L, 0, 32);
             if (max < GROUP_MAX_EPS_IQ3_XXS) {
                 scales[ib] = 0;
+                scales_and_signs[ib] = block_signs[0] | (block_signs[1] << 7) | (block_signs[2] << 14) | (block_signs[3] << 21);
                 continue;
             }
             float best = 0;
@@ -4406,6 +4431,8 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
 
     const int64_t nbl = n/QK_K;
 
+    int zero_sum = 0; // the grid has no zero: steer the sum of the signs of exact zeros toward 0
+
     block_iq3_s * y = vy;
 
     const int bs4 = block_size/4;
@@ -4439,9 +4466,13 @@ static void quantize_row_iq3_s_impl(int block_size, const float * GGML_RESTRICT 
             for (int k = 0; k < bs8; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
+                    bool neg = xb[8*k + i] < 0;
+                    if (xb[8*k + i] == 0) {
+                        neg = zero_sum > 0; zero_sum += neg ? -1 : 1;
+                    }
+                    xval[8*k + i] = fabsf(xb[8*k + i]);
+                    if (neg) {
+                        s |= (1 << i);
                     }
                 }
                 block_signs[k] = s;
@@ -5340,6 +5371,8 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
 
     const int64_t nbl = n/QK_K;
 
+    int zero_sum = 0; // the grid has no zero: steer the sum of the signs of exact zeros toward 0
+
     block_iq2_s * y = vy;
 
     float scales[QK_K/16];
@@ -5379,9 +5412,13 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
             for (int k = 0; k < 2; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
-                    else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
+                    bool neg = xb[8*k + i] < 0;
+                    if (xb[8*k + i] == 0) {
+                        neg = zero_sum > 0; zero_sum += neg ? -1 : 1;
+                    }
+                    xval[8*k + i] = fabsf(xb[8*k + i]);
+                    if (neg) {
+                        s |= (1 << i);
                     }
                 }
                 block_signs[k] = s;
@@ -5391,6 +5428,7 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
             memset(L, 0, 16);
             if (max < GROUP_MAX_EPS_IQ2_S) {
                 scales[ib] = 0;
+                for (int k = 0; k < 2; ++k) y[ibl].qs[QK_K/8 + 2*ib + k] = block_signs[k];
                 continue;
             }
             float best = 0;
@@ -5487,6 +5525,7 @@ static void quantize_row_iq2_s_impl(const float * GGML_RESTRICT x, void * GGML_R
         }
 
         if (!max_scale) {
+            memset(&y[ibl], 0, sizeof(block_iq2_s));
             continue;
         }
 
