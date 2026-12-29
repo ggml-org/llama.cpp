@@ -742,7 +742,9 @@
 				     corner, New chat to the right; on a wider screen those actions sit at the top of the
 				     sidebar with the rest -->
 				{#if isOnMobile}
-					<div class="flex shrink-0 items-center justify-between px-2 pb-safe-3">
+					<div
+						class="sidebar-mobile-actions flex shrink-0 items-center justify-between px-2 pb-safe-3"
+					>
 						<ActionIcon
 							ariaLabel={SIDEBAR_KEYS_TEXT.SETTINGS}
 							class="matte-key size-12 rounded-full! bg-card! hover:bg-card! dark:bg-muted-foreground/15! dark:hover:bg-muted-foreground/15!"
@@ -766,7 +768,7 @@
 						>
 							<SquarePen class="size-icon-md" />
 
-							{SIDEBAR_KEYS_TEXT.NEW_CHAT}
+							<span>{SIDEBAR_KEYS_TEXT.NEW_CHAT}</span>
 						</Button>
 					</div>
 				{/if}
