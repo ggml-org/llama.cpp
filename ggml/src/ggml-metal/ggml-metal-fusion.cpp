@@ -947,64 +947,36 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
 // ---- alloc deps -----------------------------------------------------------
 
-static bool ggml_metal_fusion_match_raw_pattern(
-        const ggml_cgraph * gf, int node_idx, const std::vector<ggml_op> & ops) {
-    if (node_idx < 0 || node_idx + (int) ops.size() > gf->n_nodes) {
-        return false;
-    }
-
-    for (int i = 0; i < (int) ops.size(); ++i) {
-        if (gf->nodes[node_idx + i]->op != ops[i]) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-static void ggml_metal_fusion_add_pattern_alloc_deps(
-        void * user_data,
-        void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
-        ggml_cgraph * gf,
-        const ggml_metal_fusion * fusion,
-        int node_idx) {
-    const int last_node = node_idx + (int) fusion->ops_all.size() - 1;
-
-    // keep all external inputs alive until the fused output
-    std::set<ggml_tensor *> seen;
-    for (int j = 0; j < (int) fusion->ops_all.size(); ++j) {
-        ggml_tensor * node = gf->nodes[node_idx + j];
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            ggml_tensor * src = node->src[s];
-            if (src && seen.insert(src).second) {
-                add_alloc_dep(user_data, src, gf->nodes[last_node]);
-            }
-        }
-        seen.insert(node);
-    }
-}
-
 void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
+    std::vector<int> idxs;
     for (int i = 0; i < gf->n_nodes; ++i) {
-        const ggml_metal_fusion * best = nullptr;
-        int best_raw = 0;
+        if (!ggml_op_is_empty(gf->nodes[i]->op)) {
+            idxs.push_back(i);
+        }
+    }
 
-        for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
-            if ((int) fusion.ops_all.size() <= best_raw) {
-                continue;
-            }
-            if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
-                best = &fusion;
-                best_raw = (int) fusion.ops_all.size();
-            }
+    // use the same match as the encoder: a pattern that matches by op type only can hide a real fusion that starts inside it
+    int n = 1;
+    for (int i = 0; i < (int) idxs.size(); i += n) {
+        if (!ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i, GGML_METAL_FUSION_STRUCTURAL, &n)) {
+            continue;
         }
 
-        if (best) {
-            ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, best, i);
-            i += best_raw - 1;
+        ggml_tensor * last = gf->nodes[idxs[i + n - 1]];
+
+        // keep all external inputs alive until the fused output
+        std::set<ggml_tensor *> seen;
+        for (int j = idxs[i]; j <= idxs[i + n - 1]; ++j) {
+            ggml_tensor * node = gf->nodes[j];
+            for (ggml_tensor * src : node->src) {
+                if (src && seen.insert(src).second) {
+                    add_alloc_dep(user_data, src, last);
+                }
+            }
+            seen.insert(node);
         }
     }
 }
