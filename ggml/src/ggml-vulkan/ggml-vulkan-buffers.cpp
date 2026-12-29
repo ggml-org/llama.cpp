@@ -260,6 +260,18 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
     return buf;
 }
 
+vk_buffer ggml_vk_create_buffer_device_scratch(vk_device& device, size_t size) {
+    // Scratch buffers are only accessed by the GPU, so prefer a device-local
+    // memory type that is not host-visible. With a host-visible type on a
+    // discrete GPU, WDDM may place a large allocation in shared system memory
+    // when VRAM is tight, turning shader accesses into PCIe transfers.
+    try {
+        return ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal});
+    } catch (const vk::SystemError&) {
+        return ggml_vk_create_buffer_device(device, size);
+    }
+}
+
 void ggml_vk_destroy_buffer(vk_buffer& buf) {
     if (buf == nullptr) {
         return;
