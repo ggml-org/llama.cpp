@@ -264,15 +264,20 @@ void init_tensor_tril(ggml_tensor * tensor, float min, float max) {
 
     std::random_device rd;
     std::mt19937 gen(rd());
-    std::uniform_real_distribution<float> dis(min, max);
+    std::uniform_real_distribution<float> dis_diag(min, max);
+    // keep the matrix strictly diagonally dominant so large solves stay well-conditioned
+    const float off_max = std::abs(min) / (float) ne0;
+    std::uniform_real_distribution<float> dis_off(-off_max, off_max);
 
     for (int64_t i3 = 0; i3 < ne3; i3++) {
         for (int64_t i2 = 0; i2 < ne2; i2++) {
             for (int64_t i1 = 0; i1 < ne1; i1++) {
                 for (int64_t i0 = 0; i0 < ne0; i0++) {
                     int64_t idx = (i0 * nb0 + i1 * nb1 + i2 * nb2 + i3 * nb3) / sizeof(float);
-                    if (i0 <= i1) {
-                        data_f32[idx] = dis(gen);
+                    if (i0 == i1) {
+                        data_f32[idx] = dis_diag(gen);
+                    } else if (i0 < i1) {
+                        data_f32[idx] = dis_off(gen);
                     } else {
                         data_f32[idx] = 0.0f;
                     }
@@ -1270,6 +1275,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     // add sentinels as graph nodes so that they are checked in the callback
     for (ggml_tensor * sentinel : sentinels) {
         ggml_graph_add_node(gf, sentinel);
+        init_tensor_uniform(sentinel);
     }
 
     // randomize tensors

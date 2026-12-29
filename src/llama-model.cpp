@@ -1343,6 +1343,7 @@ static const std::map<std::string, std::pair<llm_ffn_op_type, llm_ffn_op_type>> 
     { "swish",             { LLM_FFN_SWIGLU,    LLM_FFN_SILU } },
     { "swiglu",            { LLM_FFN_SWIGLU,    LLM_FFN_SWIGLU } },
     { "relu",              { LLM_FFN_REGLU,     LLM_FFN_RELU } },
+    { "relu2",             { LLM_FFN_RELU_SQR,  LLM_FFN_RELU_SQR } },
     { "reglu",             { LLM_FFN_REGLU,     LLM_FFN_REGLU } },
 };
 

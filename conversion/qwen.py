@@ -524,14 +524,13 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
+        self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, tuple[str, Tensor]]] = {}
+        self._merge_skipped: set[tuple[int, gguf.MODEL_TENSOR]] = set()
 
     # caches one half of a merged weight until the other half arrives, then yields [a | b]
     def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        # a pre-quantized checkpoint carries per-tensor scales, which one merged weight cannot hold
-        # LoRA tensors have no such scales
-        is_quantized = not hasattr(data, "get_lora_A_B") and (self.hparams.get("quantization_config") or self._fp8_e4m3_preserved)
-        if not self._SHARED_INPUT_MERGES or bid is None or is_quantized or self.hadamard_folded_names():
+        # FP8 weights dequantized for --fp8-as-q8 are forced to Q8_0 by their source name, which a merged weight loses
+        if not self._SHARED_INPUT_MERGES or bid is None or self._fp8_dequantized or self.hadamard_folded_names():
             yield (new_name, data)
             return
 
@@ -541,7 +540,7 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
         else:
             is_linear = bid < len(layer_types) and layer_types[bid] == "linear_attention"
 
-        match = next(((merged, parts.index(part)) for merged, parts, linear_only in self._SHARED_INPUT_MERGES
+        match = next(((merged, parts, parts.index(part)) for merged, parts, linear_only in self._SHARED_INPUT_MERGES
                       if merged in gguf.MODEL_TENSORS[self.model_arch]
                       for part in parts
                       if (is_linear or not linear_only) and self.match_model_tensor_name(new_name, part, bid)), None)
@@ -549,12 +548,24 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
             yield (new_name, data)
             return
 
-        merged, idx = match
-        halves = self._merge_parts.setdefault((bid, merged), {})
-        halves[idx] = data
+        merged, parts, idx = match
+        key = (bid, merged)
+
+        # in a pre-quantized checkpoint, a quantized half is written before this pass (NVFP4) or arrives
+        # as FP8 with its own scale: only two plain float halves merge, the others stay separate tensors
+        other = self.format_tensor_name(parts[1 - idx], bid)
+        is_plain = data.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        if key in self._merge_skipped or not is_plain or any(other in tensors for tensors in self.gguf_writer.tensors):
+            self._merge_skipped.add(key)
+            yield from self._merge_parts.pop(key, {}).values()
+            yield (new_name, data)
+            return
+
+        halves = self._merge_parts.setdefault(key, {})
+        halves[idx] = (new_name, data)
         if len(halves) == 2:
-            del self._merge_parts[(bid, merged)]
-            yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
+            del self._merge_parts[key]
+            yield (self.format_tensor_name(merged, bid), torch.cat([halves[0][1], halves[1][1]], dim=0))
 
     def prepare_tensors(self):
         super().prepare_tensors()

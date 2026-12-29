@@ -1035,6 +1035,7 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
             } break;
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
+        case PROJECTOR_TYPE_MINICPMO5_5:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
             {
                 // siglip + llava-uhd slices, vit merger after layer 0 then final merger (2x2 each)
@@ -1063,7 +1064,7 @@ static bool make_mmproj_g2(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_MM_UP,   "bias"),   {H});
                 w.tensor(fmt(TN_MM_DOWN, "weight"), {H, hp.n_proj});
                 w.tensor(fmt(TN_MM_DOWN, "bias"),   {hp.n_proj});
-                if (proj == PROJECTOR_TYPE_MINICPMV4_7) {
+                if (proj == PROJECTOR_TYPE_MINICPMV4_7 || proj == PROJECTOR_TYPE_MINICPMO5_5) {
                     // separator rows: </image>, <slice>, </slice>, \n
                     w.tensor(TN_TOK_EMBD_SEP, {hp.n_proj, 4});
                 }

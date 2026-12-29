@@ -493,6 +493,54 @@ static void test_loops(testing & t) {
         "a2c2"
     );
 
+    test_template(t, "for over array with prev/nextitem",
+        "{% for i in items %}{% if loop.previtem is defined and i > loop.previtem %}>{% endif %}{{ i }}{% if loop.nextitem is defined and loop.nextitem > i %}>{% endif %}|{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "1>|>2>|>3|3|"
+    );
+
+    test_template(t, "for over array with changed",
+        "{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "123"
+    );
+
+    test_template(t, "for over array with changed (multiple calls)",
+        "{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% if loop.changed(2) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "113333"
+    );
+
+    test_template(t, "for over array with changed (nested)",
+        "{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% endfor %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "112321233123123"
+    );
+
+    test_template(t, "for over array with changed (no args)",
+        "{% for i in items %}{% if loop.changed() %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3})}},
+        "1"
+    );
+
+    test_template(t, "for over array with changed (multiple args)",
+        "{% for i in items %}{% if loop.changed(loop.previtem|string, i) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3, 3})}},
+        "1233"
+    );
+
+    test_template(t, "for over array with changed (mixed args)",
+        "{% for i in items %}{% if loop.changed() %}{{ i }}{% endif %}{% if loop.changed(i) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "11223333"
+    );
+
+    test_template(t, "for over array with changed outside scope",
+        "{% set ns = namespace() %}{% for i in items %}{% if not loop.changed(i) %}{% set ns.l = loop %}{% endif %}{% endfor %}{{ ns.l.changed(3) }}{{ ns.l.changed(4) }}{{ ns.l.changed(4) }}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "FalseTrueFalse"
+    );
+
     test_template(t, "for over dict items",
         "{% for k, v in data.items() %}{{ k }}={{ v }} {% endfor %}",
         {{"data", {{"x", 1}, {"y", 2}}}},
@@ -1308,6 +1356,12 @@ static void test_filters(testing & t) {
         "{{ items|join }}",
         {{"items", json::array({"x", "y", "z"})}},
         "xyz"
+    );
+
+    test_template(t, "join items of all types",
+        "{{ ['a', 1, 1.5, true, false, none, [1, 'x'], (1, 'x'), {'k': 1}, missing, 'b']|join(' | ') }}",
+        json::object(),
+        "a | 1 | 1.5 | True | False | None | [1, 'x'] | (1, 'x') | {'k': 1} |  | b"
     );
 
     test_template(t, "abs",

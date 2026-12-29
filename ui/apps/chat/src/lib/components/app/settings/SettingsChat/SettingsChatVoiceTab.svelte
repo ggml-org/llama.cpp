@@ -21,7 +21,7 @@
 		VOICE_SETTINGS_LABEL,
 		VOICE_TRANSCRIPTION_MODEL_AUTO
 	} from '#lib/constants/index.ts';
-	import { modelsStore, serverStore } from '#lib/stores/index.ts';
+	import { modelsStore, serverStore, voiceStore } from '#lib/stores/index.ts';
 	import { isTranscriptionOnlyModel } from '#lib/utils/voice-mode.ts';
 	import type { Snippet } from 'svelte';
 
@@ -43,8 +43,10 @@
 	} as const;
 
 	const VOICE_TAB_TEXT = {
-		HAS_AUDIO: 'It has audio input, so it transcribes your voice.',
-		NO_AUDIO: 'It has no audio input, so voice input is not available on this server.',
+		HAS_AUDIO:
+			'It supports audio. Turn on Always dictate in the microphone menu to insert text instead of sending audio.',
+		NO_AUDIO:
+			'It cannot process audio. Start this server with an audio model or use router mode to add a transcription model.',
 		ONE_MODEL: 'This server runs one model, which transcribes your voice when it has audio input.',
 		ONE_MODEL_NAMED: 'This server runs one model,',
 		TRANSCRIPTION_MODEL: 'Transcription model'
@@ -113,7 +115,11 @@
 	{#if singleModel}
 		{VOICE_TAB_TEXT.ONE_MODEL_NAMED}
 		<span class="font-medium text-foreground">{singleModel}</span>.
-		{singleModelHasAudio ? VOICE_TAB_TEXT.HAS_AUDIO : VOICE_TAB_TEXT.NO_AUDIO}
+		{#if singleModelHasAudio && singleModelId && isTranscriptionOnlyModel(singleModelId)}
+			It transcribes speech directly into the message.
+		{:else}
+			{singleModelHasAudio ? VOICE_TAB_TEXT.HAS_AUDIO : VOICE_TAB_TEXT.NO_AUDIO}
+		{/if}
 	{:else}
 		{VOICE_TAB_TEXT.ONE_MODEL}
 	{/if}
@@ -157,7 +163,7 @@
 				</Select.Content>
 			</Select.Root>
 
-			<p class="mt-1 text-caption text-muted-foreground">{SETTING_CONFIG_INFO[KEY]}</p>
+			<p class="mt-1 text-caption text-muted-foreground">{@render transcriptionNote()}</p>
 		{:else}
 			<p class="text-body-sm text-muted-foreground">{@render singleModelNote()}</p>
 		{/if}
@@ -192,7 +198,20 @@
 {/snippet}
 
 {#snippet transcriptionNote()}
-	{SETTING_CONFIG_INFO[KEY]}
+	{#if !audioModels.length}
+		No audio models available. Add a speech-to-text model to the server to enable dictation.
+	{:else if current && !audioModels.some((option) => option.model === current)}
+		This model is unavailable. Choose another audio model or select Automatic.
+	{:else if current}
+		{SETTING_CONFIG_INFO[KEY]}
+	{:else if voiceStore.loadedAudioModel}
+		Automatic prefers loaded speech-to-text models. Dictation uses <strong
+			>{audioModels.find((option) => option.model === voiceStore.loadedAudioModel)?.name ??
+				voiceStore.loadedAudioModel}</strong
+		>.
+	{:else}
+		Choose a model above to load it when you dictate. Automatic only uses models already loaded.
+	{/if}
 {/snippet}
 
 {#if inset}
