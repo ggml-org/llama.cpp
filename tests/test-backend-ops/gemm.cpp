@@ -310,6 +310,64 @@ struct test_mul_mat_strided_b : public test_case {
     }
 };
 
+// GGML_OP_MUL_MAT(_ID) with src0 and src1 views that start at an odd element, so pairs of elements are not aligned
+struct test_mul_mat_odd_offset : public test_case {
+    const ggml_type type_a;
+    const ggml_type type_b;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t offset_a; // in elements
+    const int64_t offset_b; // in elements
+    const bool mul_mat_id;
+
+    static constexpr int64_t n_mats = 4;
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, type_b, m, n, k, offset_a, offset_b, mul_mat_id);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_odd_offset(ggml_type type_a, ggml_type type_b, int64_t m, int64_t n, int64_t k,
+            int64_t offset_a, int64_t offset_b, bool mul_mat_id = false)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), offset_a(offset_a), offset_b(offset_b), mul_mat_id(mul_mat_id) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t k_v = k + 8;
+
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k_v, m, mul_mat_id ? n_mats : 1);
+        a = ggml_view_3d(ctx, a, k, m, a->ne[2], a->nb[1], a->nb[2], offset_a*ggml_type_size(type_a));
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k_v, mul_mat_id ? 1 : n, mul_mat_id ? n : 1);
+        b = ggml_view_3d(ctx, b, k, b->ne[1], b->ne[2], b->nb[1], b->nb[2], offset_b*ggml_type_size(type_b));
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out;
+        if (mul_mat_id) {
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+            ggml_set_name(ids, "ids");
+            out = ggml_mul_mat_id(ctx, a, b, ids);
+        } else {
+            out = ggml_mul_mat(ctx, a, b);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, /*skip =*/ false);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ggml_op_name(mul_mat_id ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT);
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     const ggml_type type_dst;
@@ -1204,6 +1262,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (int64_t n : {9, 33, 128}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, n, k, {1, 1}, {1, 1}));
             }
+        }
+    }
+
+    // views at an odd element offset
+    for (auto [type_a, type_b] : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_F32, GGML_TYPE_F32}, {GGML_TYPE_F16, GGML_TYPE_F32}, {GGML_TYPE_BF16, GGML_TYPE_F32}, {GGML_TYPE_BF16, GGML_TYPE_BF16}}) {
+        for (auto [offset_a, offset_b] : std::vector<std::pair<int64_t, int64_t>>{{1, 0}, {0, 1}}) {
+            for (auto [m, n, k] : std::vector<std::array<int64_t, 3>>{{32, 1, 2048}, {4, 2, 2048}, {32, 12, 2048}, {512, 12, 256}}) {
+                test_cases.emplace_back(new test_mul_mat_odd_offset(type_a, type_b, m, n, k, offset_a, offset_b));
+            }
+            test_cases.emplace_back(new test_mul_mat_odd_offset(type_a, type_b, 64, 12, 256, offset_a, offset_b, /*mul_mat_id =*/ true));
         }
     }
 

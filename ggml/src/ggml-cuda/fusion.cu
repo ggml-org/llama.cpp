@@ -134,9 +134,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     // ggml_cuda_mul_mat_id does, since MMF can not read a BF16 src1
     const bool mul_mat_id_rule = is_mul_mat_id && src1->type == GGML_TYPE_BF16;
     use_mul_mat_vec_f = use_mul_mat_vec_f &&
-        ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, mul_mat_id_rule);
+        ggml_cuda_should_use_mmvf(src0, src1, dst->type, cc, warp_size, ne11, mul_mat_id_rule);
 
-    if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], src1->type, dst->type, cc, warp_size, ne11, mul_mat_id_rule)) {
+    if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], src1, dst->type, cc, warp_size, ne11, mul_mat_id_rule)) {
         return false;
     }
 
