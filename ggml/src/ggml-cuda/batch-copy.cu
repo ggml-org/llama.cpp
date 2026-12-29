@@ -135,6 +135,12 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (n_reads < 2 || (n_reads < min_batch_reads && n_reads_small == n_reads)) {
         return false;
     }
+#ifdef _WIN32
+    // The registration can exhaust the shared GPU memory during the copy, and CUDA cannot recover from this error. Use it only when the kernel needs it.
+    if (n_reads_small < min_batch_reads) {
+        return false;
+    }
+#endif
     std::sort(ranges.begin(), ranges.end());
     for (size_t i = 1; i < ranges.size(); ++i) {
         // Preserve the ordered copy path when destinations overlap.
