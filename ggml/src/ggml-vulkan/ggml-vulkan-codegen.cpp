@@ -1793,6 +1793,21 @@ bool vk_epilogue_planner::search(int anchor, const placement & p, vk_epilogue_ru
         if (hazard < 0) {
             return true;
         }
+        // A recurrent state is written to the cache after the cells of other sequences have been copied. Place those copies
+        // with the fused nodes. They have no rows if there are no such cells, and then graph_compute can fuse across them.
+        if (graph->nodes[hazard]->op == GGML_OP_CPY) {
+            std::vector<int> placed = fused;
+            int next = hazard;
+            int copy = dep;
+            while (next >= 0 && copy > anchor && (graph->nodes[copy]->op == GGML_OP_GET_ROWS || graph->nodes[copy]->op == GGML_OP_CPY)) {
+                placed.insert(std::upper_bound(placed.begin(), placed.end(), copy), copy);
+                next = first_hazard(anchor, p, placed, copy);
+            }
+            if (next < 0) {
+                fused = placed;
+                return true;
+            }
+        }
         if (dep < anchor && anchor != p.first_unused) {
             return false;
         }

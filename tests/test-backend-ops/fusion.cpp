@@ -1971,19 +1971,21 @@ struct test_ssm_scan_cache_fusion : public test_case {
     const int64_t n_seqs;
     const int64_t K; // snapshot slot count (1 = final state only)
     const bool in_place; // read the state from the cache that is written
+    const int64_t n_extra; // cells of other sequences that are copied between the scan and the store (0: an empty copy, -1: no copy)
 
     ggml_tensor * cpy_node = nullptr;
+    ggml_tensor * extra_node = nullptr;
 
     std::string vars() override {
         return VARS_TO_STR8(type, d_state, head_dim, n_head, n_group, n_seq_tokens, n_seqs, K) +
-            (in_place ? "," + VAR_TO_STR(in_place) : "");
+            (in_place ? "," + VAR_TO_STR(in_place) : "") + (n_extra >= 0 ? "," + VAR_TO_STR(n_extra) : "");
     }
 
     test_ssm_scan_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t d_state = 128, int64_t head_dim = 64, int64_t n_head = 16, int64_t n_group = 2,
-            int64_t n_seq_tokens = 4, int64_t n_seqs = 1, int64_t K = 4, bool in_place = false)
+            int64_t n_seq_tokens = 4, int64_t n_seqs = 1, int64_t K = 4, bool in_place = false, int64_t n_extra = -1)
         : type(type), d_state(d_state), head_dim(head_dim), n_head(n_head), n_group(n_group),
-          n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K), in_place(in_place) {}
+          n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K), in_place(in_place), n_extra(n_extra) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t D         = d_state * head_dim * n_head;
@@ -2011,6 +2013,19 @@ struct test_ssm_scan_cache_fusion : public test_case {
         ggml_tensor * out = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, K);
         ggml_set_name(out, "ssm_out");
 
+        // the copies come between the scan and the store in the graph, as in build_rs
+        extra_node = nullptr;
+        if (n_extra >= 0) {
+            ggml_tensor * ids_extra = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(ids_extra, "ids");
+            ggml_tensor * rows = ggml_get_rows(ctx, cache, ggml_view_1d(ctx, ids_extra, n_extra, 0));
+            extra_node = ggml_cpy(ctx, rows, ggml_view_2d(ctx, cache, D, n_extra, cache->nb[1], (kv_head + n_seqs) * cache->nb[1]));
+            if (gf) {
+                ggml_build_forward_expand(gf, out);
+                ggml_build_forward_expand(gf, extra_node);
+            }
+        }
+
         // snapshot tail view [D, n_seqs, n_written]
         ggml_tensor * src = ggml_view_3d(ctx, out,
                 D, n_seqs, n_written,
@@ -2031,6 +2046,10 @@ struct test_ssm_scan_cache_fusion : public test_case {
 
         // read the cpy output so that neither the scan nor the cpy is the graph output (cont, since the cache view is strided)
         ggml_tensor * res = ggml_sum(ctx, ggml_cont(ctx, cpy));
+        if (n_extra >= 0) {
+            ggml_tensor * y = ggml_view_1d(ctx, out, ggml_nelements(x), 0);
+            res = ggml_add(ctx, res, ggml_sum(ctx, ggml_add(ctx, y, ggml_new_tensor_1d(ctx, type, ggml_nelements(x)))));
+        }
         return res;
     }
 
@@ -2040,7 +2059,12 @@ struct test_ssm_scan_cache_fusion : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (n_extra > 0) {
+            return { extra_node, cpy_node };
+        }
+        return { cpy_node };
+    }
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
@@ -4859,6 +4883,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 256, 64,  8, 2, 1, 1, 4, true));
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32,  96, 64, 16, 2, 3, 1, 4, true));
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 2, 2, 1, true));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 1, false, 0));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 1, false, 1));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 1, true, 0));
+    test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 1, 1, 1, true, 1));
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
