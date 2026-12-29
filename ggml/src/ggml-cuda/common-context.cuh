@@ -218,10 +218,12 @@ struct ggml_backend_cuda_context {
     std::vector<ggml_tensor *> convert_written;
 
     // [TAG_CONVERT_SCRATCH] a fused gate/up/GLU MMQ may leave its F32 dst unwritten when the down projection is its only reader:
-    // convert_glu_skip_for is the down projection while graph_compute runs the producer (see ggml_cuda_convert_glu_skip_target),
-    // convert_glu_pending is that down after the producer skipped the write, until it read the scratch
+    // convert_glu_skip_for is the down projection while graph_compute runs the producer (see ggml_cuda_convert_glu_plan),
+    // convert_glu_pending is that down after the producer skipped the write, until it read the scratch.
+    // convert_glu_no_q: while graph_compute runs the producer, its reader does not read the scratch (few-row MMQ)
     const ggml_tensor * convert_glu_skip_for = nullptr;
     const ggml_tensor * convert_glu_pending  = nullptr;
+    bool                convert_glu_no_q     = false;
 
     // at the producer: nrows rows of a format (see GGML_CUDA_CONVERT_PARAM_FORMAT) were written to the scratch
     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const int32_t format) {

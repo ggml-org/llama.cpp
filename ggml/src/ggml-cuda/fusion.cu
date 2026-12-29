@@ -2061,15 +2061,19 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
-// [TAG_CONVERT_SCRATCH] The fused gate/up/GLU MMQ at glu_idx may leave its F32 dst unwritten when the returned node, the down projection,
-// is certain to read the convert scratch instead. ggml_cuda_mul_mat then forces the dense MMQ path for it, and graph_compute does not fuse it.
-static const ggml_tensor * ggml_cuda_convert_glu_skip_target(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int glu_idx) {
+// [TAG_CONVERT_SCRATCH] Sets convert_glu_skip_for and convert_glu_no_q for the fused gate/up/GLU MMQ at glu_idx.
+// convert_glu_skip_for: the down projection, if it is certain to read the convert scratch instead of the F32 dst; the MMQ may then
+// leave dst unwritten, ggml_cuda_mul_mat then forces the MMQ path for the down and graph_compute does not fuse it.
+// convert_glu_no_q: the only reader of the GLU output takes few-row MMQ, which does not read the scratch, so the MMQ does not write it.
+static void ggml_cuda_convert_glu_plan(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int glu_idx) {
+    cuda_ctx->convert_glu_skip_for = nullptr;
+    cuda_ctx->convert_glu_no_q     = false;
+
     const ggml_tensor * glu     = cgraph->nodes[glu_idx];
     const ggml_tensor * scratch = ggml_cuda_convert_scratch(glu);
     // The use count is over the whole graph of the scheduler, so it also counts readers in other splits.
-    if (scratch == nullptr || (glu->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, glu_idx) != 1 ||
-            !cuda_ctx->stream_context().concurrent_events.empty()) {
-        return nullptr;
+    if (scratch == nullptr || ggml_node_get_use_count(cgraph, glu_idx) != 1) {
+        return;
     }
 
     // An eval callback reads the last node of the graph it is given and its sources, so the down must not be the last node.
@@ -2082,19 +2086,29 @@ static const ggml_tensor * ggml_cuda_convert_glu_skip_target(ggml_backend_cuda_c
     }
     // MUL_MAT_ID: the down projection must use the ids of the gate/up, as graph_optimize checked for the scratch
     const ggml_tensor * ids = glu->src[1]->op == GGML_OP_MUL_MAT_ID ? glu->src[1]->src[2] : nullptr;
-    if (down == nullptr || down->op != (ids ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) || (ids && down->src[2] != ids) ||
-            (down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(down, 1) != GGML_HINT_NONE ||
-            (down->type != GGML_TYPE_F32 && down->type != GGML_TYPE_BF16) || (!ids && down->ne[2] != 1) || down->ne[3] != 1) {
-        return nullptr;
+    if (down == nullptr || down->op != (ids ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) || (ids && down->src[2] != ids)) {
+        return;
     }
 
-    // the format the producer writes must be the one the dense MMQ path of the down looks up
-    const int cc     = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (ggml_cuda_should_use_mmq_few(down->src[0], down->src[1], ids, down, cc)) {
+        cuda_ctx->convert_glu_no_q = true;
+        return;
+    }
+
+    // One unwritten dst at a time: graph_optimize may move another gate/up/GLU (the shared expert) before the pending down.
+    if (cuda_ctx->convert_glu_pending != nullptr || (glu->flags & GGML_TENSOR_FLAG_OUTPUT) || !cuda_ctx->stream_context().concurrent_events.empty() ||
+            (down->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(down, 1) != GGML_HINT_NONE ||
+            (down->type != GGML_TYPE_F32 && down->type != GGML_TYPE_BF16) || (!ids && down->ne[2] != 1) || down->ne[3] != 1) {
+        return;
+    }
+
+    // the format the producer writes must be the one the MMQ path of the down looks up
     const int format = ggml_cuda_mmq_convert_format(down, cc);
     if (format < 0 || 1 + format != ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_MMQ)) {
-        return nullptr;
+        return;
     }
-    return down;
+    cuda_ctx->convert_glu_skip_for = down;
 }
 
 // NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
@@ -2621,9 +2635,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
                 fusion_data.src1_scale = ggml_get_src_scale(up, 1);
 
-                cuda_ctx->convert_glu_skip_for = ggml_cuda_convert_glu_skip_target(cuda_ctx, cgraph, i + 2);
+                ggml_cuda_convert_glu_plan(cuda_ctx, cgraph, i + 2);
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 cuda_ctx->convert_glu_skip_for = nullptr;
+                cuda_ctx->convert_glu_no_q     = false;
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;

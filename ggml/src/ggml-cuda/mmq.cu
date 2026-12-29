@@ -77,7 +77,7 @@ static ggml_cuda_mmq_q_out_host ggml_cuda_mmq_q_out_begin(
     ggml_cuda_mmq_q_out_host r;
     ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
     const int64_t ne0 = dst->ne[0];
-    if (scratch == nullptr || ctx.curr_stream_no != 0 || dst->ne[3] != 1 || ne0 % MATRIX_ROW_PADDING != 0 || !ggml_is_contiguous(dst)) {
+    if (scratch == nullptr || ctx.convert_glu_no_q || ctx.curr_stream_no != 0 || dst->ne[3] != 1 || ne0 % MATRIX_ROW_PADDING != 0 || !ggml_is_contiguous(dst)) {
         return r;
     }
     const int param = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_MMQ);
@@ -444,17 +444,15 @@ void ggml_cuda_mul_mat_q(
             }
         }
 
-        const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-        if (src1_q8_1_converted == nullptr) {
-            src1_q8_1.alloc(nbytes_src1_q8_1);
-        }
+        GGML_ASSERT(src1_q8_1_converted != nullptr || src1_scale_converted == nullptr);
+        ggml_cuda_pool_alloc<char>  src1_q8_1(ctx.pool());
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
-        if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4 && src1_scale_converted == nullptr) {
-            src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
-        }
-
         if (src1_q8_1_converted == nullptr) {
+            src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding);
+            if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
+                src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
+            }
+
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
@@ -538,21 +536,19 @@ void ggml_cuda_mul_mat_q(
         }
     }
 
-    const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    if (src1_q8_1_converted == nullptr) {
-        src1_q8_1.alloc(nbytes_src1_q8_1);
-    }
-    ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
-    if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4 && src1_scale_converted == nullptr) {
-        src1_scale.alloc(ne12*n_expert_used + J_best-1); // Needs to be padded for unconditional memory access.
-    }
-
     const int64_t ne11_flat = ne12*n_expert_used;
     const int64_t ne12_flat = 1;
     const int64_t ne13_flat = 1;
 
+    GGML_ASSERT(src1_q8_1_converted != nullptr || src1_scale_converted == nullptr);
+    ggml_cuda_pool_alloc<char>  src1_q8_1(ctx.pool());
+    ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
     if (src1_q8_1_converted == nullptr) {
+        src1_q8_1.alloc(ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding);
+        if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
+            src1_scale.alloc(ne12*n_expert_used + J_best-1); // Needs to be padded for unconditional memory access.
+        }
+
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
@@ -584,7 +580,8 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     // [TAG_CONVERT_SCRATCH] fused gate/up/GLU: also write the MMQ src1 of the down projection, one column per token slot
-    const ggml_cuda_mmq_q_out_host q_out = gate ?
+    // The pipelined MoE kernel (nstages_best != 0) writes the GLU output only.
+    const ggml_cuda_mmq_q_out_host q_out = gate && nstages_best == 0 ?
         ggml_cuda_mmq_q_out_begin(ctx, dst, ne_get_rows, ggml_cuda_mmq_get_I(src0->type, J_best, fallback, cc, prec_src1) / 2, cc) :
         ggml_cuda_mmq_q_out_host{};
 
