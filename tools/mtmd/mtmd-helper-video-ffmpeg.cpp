@@ -157,10 +157,9 @@ float parse_rational(const char * s) {
 }
 
 // input options for buffer inputs, which can come from untrusted clients (e.g. image_url/video_url in the server)
-// - read_ahead_limit: remove the 64KB read-ahead limit of cache:, or else ffmpeg cannot reach a moov atom at end of file
-// - protocol_whitelist: the input cannot open other URLs or local files (e.g. a DASH MPD <BaseURL>), or hang on RTP/SDP
-// - format_whitelist: only accept plain containers. manifest/playlist demuxers (dash, hls, concat, sdp, ...) open URLs
-//   by themselves, and some ffmpeg versions do not pass the protocol whitelist to them (e.g. avio_open2() in 6.1 dashdec)
+// - read_ahead_limit: remove the 64KB read-ahead limit of cache:, so ffmpeg can reach a moov atom at end of file
+// - protocol_whitelist: prevent opening external URLs or local files (e.g. DASH MPD <BaseURL>) or hanging on RTP/SDP
+// - format_whitelist: restrict to plain containers; manifest demuxers (dash, hls, concat, sdp, ...) open URLs directly and older ffmpeg (e.g. 6.1 dashdec) ignores protocol_whitelist there
 static const char * const ffmpeg_buf_input_args[] = {
     "-read_ahead_limit",   "-1",
     "-protocol_whitelist", "cache,pipe",
