@@ -966,6 +966,55 @@ MAKE_TEST(test_helper_image_malformed) {
 // mtmd_audio
 //
 
+static std::vector<uint8_t> make_wav_16bit(int rate, size_t n_samples) {
+    const size_t data_size = 2 * n_samples;
+    std::vector<uint8_t> b(44 + data_size, 0);
+    const auto put32 = [&](size_t o, uint32_t v) { b[o] = v; b[o + 1] = v >> 8; b[o + 2] = v >> 16; b[o + 3] = v >> 24; };
+    const auto put16 = [&](size_t o, uint16_t v) { b[o] = v; b[o + 1] = v >> 8; };
+    memcpy(b.data(),      "RIFF", 4);
+    put32(4,  36 + (uint32_t) data_size);
+    memcpy(b.data() +  8, "WAVEfmt ", 8);
+    put32(16, 16);             // fmt chunk size
+    put16(20, 1);              // PCM
+    put16(22, 1);              // channels
+    put32(24, (uint32_t) rate);
+    put32(28, (uint32_t) rate * 2); // byte rate
+    put16(32, 2);              // block align
+    put16(34, 16);             // bits per sample
+    memcpy(b.data() + 36, "data", 4);
+    put32(40, (uint32_t) data_size);
+    return b;
+}
+
+MAKE_TEST(test_audio_max_seconds) {
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    t.assert_equal("default limit", 600, opt.audio_max_seconds);
+
+    // 1 s at 16 kHz, the model rate
+    const std::vector<uint8_t> wav_1s = make_wav_16bit(16000, 16000);
+    // 2 s at 48 kHz, resampled to 16 kHz
+    const std::vector<uint8_t> wav_2s = make_wav_16bit(48000, 96000);
+
+    std::vector<float> pcm;
+    t.assert_true("default accepts", mtmd_helper_decode_audio(wav_1s.data(), wav_1s.size(), 16000, pcm, false, 0));
+    t.assert_equal("decoded samples", (size_t) 16000, pcm.size());
+
+    // linear resampling decodes at the target rate
+    t.assert_true("at the limit", mtmd_helper_decode_audio(wav_1s.data(), wav_1s.size(), 16000, pcm, false, 1));
+    t.assert_true("over the limit", !mtmd_helper_decode_audio(wav_2s.data(), wav_2s.size(), 16000, pcm, false, 1));
+    t.assert_true("raised limit accepts", mtmd_helper_decode_audio(wav_2s.data(), wav_2s.size(), 16000, pcm, false, 2));
+    t.assert_equal("resampled samples", (size_t) 32001, pcm.size()); // the resampler rounds up by one frame
+
+    // sinc resampling decodes at the source rate
+    t.assert_true("sinc over the limit", !mtmd_helper_decode_audio(wav_2s.data(), wav_2s.size(), 16000, pcm, true, 1));
+    t.assert_true("sinc accepts", mtmd_helper_decode_audio(wav_2s.data(), wav_2s.size(), 16000, pcm, true, 2));
+    t.assert_equal("sinc resampled samples", (size_t) 32000, pcm.size());
+
+    // 601 s at 1000 Hz, rejected by the default limit
+    const std::vector<uint8_t> wav_601s = make_wav_16bit(1000, 601 * 1000);
+    t.assert_true("default limit rejects", !mtmd_helper_decode_audio(wav_601s.data(), wav_601s.size(), 16000, pcm, false, 0));
+}
+
 MAKE_TEST(test_audio_resample_sinc) {
     // { source rate, { index, expected sample at 16 kHz from the d1 reference: media.py resampled } }
     const std::vector<std::pair<int32_t, std::vector<std::pair<size_t, float>>>> cases = {
