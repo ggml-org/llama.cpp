@@ -712,24 +712,39 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     }
 
     // The type of dst is a runtime value: as a template parameter it would double the number of compiled MMQ kernels.
-    switch (q_out.write_dst ? type_dst : GGML_TYPE_COUNT) {
-        case GGML_TYPE_COUNT:
-            break;
-        case GGML_TYPE_F32:
-            ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
-                sum, ids_dst, (float *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
-                glu_op, glu_limit, x_scale, gate_scale);
-            break;
-        case GGML_TYPE_BF16:
-            ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_BF16>(
-                sum, ids_dst, (nv_bfloat16 *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
-                glu_op, glu_limit, x_scale, gate_scale);
-            break;
-        default:
-            __trap(); // the host code allows F32 and BF16 results only
-    }
+    if constexpr (!has_fusion) {
+        switch (type_dst) {
+            case GGML_TYPE_F32:
+                ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
+                    sum, ids_dst, (float *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                    glu_op, glu_limit, x_scale, gate_scale);
+                break;
+            case GGML_TYPE_BF16:
+                ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_BF16>(
+                    sum, ids_dst, (nv_bfloat16 *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                    glu_op, glu_limit, x_scale, gate_scale);
+                break;
+            default:
+                __trap(); // the host code allows F32 and BF16 results only
+        }
+    } else {
+        switch (q_out.write_dst ? type_dst : GGML_TYPE_COUNT) {
+            case GGML_TYPE_COUNT:
+                break;
+            case GGML_TYPE_F32:
+                ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
+                    sum, ids_dst, (float *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                    glu_op, glu_limit, x_scale, gate_scale);
+                break;
+            case GGML_TYPE_BF16:
+                ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_BF16>(
+                    sum, ids_dst, (nv_bfloat16 *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                    glu_op, glu_limit, x_scale, gate_scale);
+                break;
+            default:
+                __trap(); // the host code allows F32 and BF16 results only
+        }
 
-    if constexpr (has_fusion) {
         if (q_out.q) {
             ggml_cuda_mmq_write_glu_q<type, J, prec_src1>(sum, y_scale, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale,
                 q_out, q_row0, q_col0, type_dst);
