@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include <unordered_set>
+
 void llama_model_bert::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
 
@@ -68,6 +70,35 @@ std::unique_ptr<llm_graph_context> llama_model_bert::build_arch_graph(const llm_
     return std::make_unique<graph>(params);
 }
 
+// token types of a (query, document) pair: 0 up to the first [SEP] of the sequence, 1 after it
+class llm_graph_input_token_type : public llm_graph_input_i {
+public:
+    llm_graph_input_token_type(llama_token sep) : sep(sep) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        std::vector<int32_t> data(ubatch->n_tokens, 0);
+        if (ubatch->token) {
+            std::unordered_set<llama_seq_id> second;
+            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                data[i] = (int32_t) second.count(seq_id);
+                if (ubatch->token[i] == sep) {
+                    second.insert(seq_id);
+                }
+            }
+        }
+        ggml_backend_tensor_set(types, data.data(), 0, ggml_nbytes(types));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return types->ne[0] == params.ubatch.n_tokens;
+    }
+
+    ggml_tensor * types = nullptr; // I32 [n_tokens]
+
+    const llama_token sep;
+};
+
 llama_model_bert::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
@@ -90,8 +121,16 @@ llama_model_bert::graph::graph(const llm_graph_params & params) : llm_graph_cont
     // construct input embeddings (token, type, position)
     inpL = build_inp_embd(model.tok_embd);
 
-    // token types are hardcoded to zero ("Sentence A")
-    if (model.type_embd) {
+    // only the BERT (WPM) tokenizer gives the second text of a pair another type, RoBERTa uses 0 for both
+    if (model.type_embd && model.type_embd->ne[1] > 1 && pooling_type == LLAMA_POOLING_TYPE_RANK && model.vocab.get_type() == LLAMA_VOCAB_TYPE_WPM) {
+        auto inp = std::make_unique<llm_graph_input_token_type>(model.vocab.token_sep());
+        inp->types = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->types);
+        cb(inp->types, "inp_token_type", -1);
+        inpL = ggml_add(ctx0, inpL, ggml_get_rows(ctx0, model.type_embd, inp->types));
+        res->add_input(std::move(inp));
+    } else if (model.type_embd) {
+        // token types are hardcoded to zero ("Sentence A")
         ggml_tensor * type_row0 = ggml_view_1d(ctx0, model.type_embd, n_embd, 0);
         inpL                    = ggml_add(ctx0, inpL, type_row0);
     }
