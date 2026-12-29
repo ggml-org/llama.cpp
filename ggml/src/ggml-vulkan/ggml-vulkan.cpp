@@ -1357,6 +1357,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     } else if (device->vendor_id == VK_VENDOR_ID_IMAGINATION) {
         // Force 64 SGS for Imagination devices due to lack of support for 128 SGS in some f16 aligned flash attention shaders
         result.subgroup_size = 64;
+        result.disable_subgroups = !device->subgroup_size_control || device->subgroup_min_size > 64 || device->subgroup_max_size < 64;
     } else {
         result.subgroup_size = device->subgroup_size;
     }
@@ -3483,11 +3484,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
 
         // Intel coopmat1 pins each pipeline's required subgroup size to its warptile WARP element.
-        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL;
+        // Imagination needs the same if its default subgroup size is larger than the clamped WARP.
+        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL ||
+                             (device->vendor_id == VK_VENDOR_ID_IMAGINATION && device->subgroup_size > 64);
 
         // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
-        if (cm1_pin) {
+        if (device->vendor_id == VK_VENDOR_ID_INTEL) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
         }
 
@@ -6221,6 +6224,15 @@ vk_device ggml_vk_get_device(size_t idx) {
 #if defined(VK_KHR_cooperative_matrix)
         device->coopmat_support = device->coopmat_support && coopmat_features.cooperativeMatrix;
         device->coopmat1_fa_support = device->coopmat_support && device->subgroup_require_full_support;
+
+        if (device->vendor_id == VK_VENDOR_ID_IMAGINATION && device->subgroup_size > 64) {
+            // coopmat1 matmul has to be pinned to subgroup size 64
+            device->coopmat_support = device->coopmat_support && device->subgroup_size_control &&
+                                      device->subgroup_require_full_support && device->subgroup_min_size <= 64 &&
+                                      device->subgroup_max_size >= 64;
+            // flash_attn_cm1 processes 64 / subgroup_size KV columns per invocation, which is 0 here
+            device->coopmat1_fa_support = false;
+        }
 #endif
 
         device->coopmat_maintenance1 = device->coopmat_support && device->coopmat_maintenance1;
