@@ -84,7 +84,9 @@ OutputVector translate_cpy(const NodeContext & context) {
                                    const FlatKvNodeInfo & info) -> ov::Output<ov::Node> {
         auto src = raw_input;
         if (info.is_transposed_v) {
-            if (auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(src.get_node_shared_ptr())) {
+            auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(src.get_node_shared_ptr());
+            auto order = tr ? ov::as_type_ptr<ov::op::v0::Constant>(tr->get_input_node_shared_ptr(1)) : nullptr;
+            if (order && order->cast_vector<int64_t>() == std::vector<int64_t>{0, 1, 3, 2}) {
                 src = tr->input_value(0);
                 if (auto rs = ov::as_type_ptr<ov::op::v1::Reshape>(src.get_node_shared_ptr());
                     rs && rs->get_input_partial_shape(0) == rs->get_output_partial_shape(0)) {
@@ -103,7 +105,7 @@ OutputVector translate_cpy(const NodeContext & context) {
 
     if (op_case == 6) {
         // Per-layer 4-D virtual slice write into a flat multi-layer self-attention KV buffer (e.g. Whisper kv_self).
-        // Static NPU mode outputs the new KV rows directly for host writeback (avoiding SHAVE ScatterUpdate).
+        // The NPU (static) and the CPU output only the new rows; readers join them with the rows of the input.
         // Dynamic GPU mode emits ScatterUpdate(past, kv_write_indices, [1, -1, n_heads, head_size], {1}) for StatelessKVFusion.
         auto info = context.get_flat_kv_node_info(-1);
         FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 6");
@@ -113,7 +115,7 @@ OutputVector translate_cpy(const NodeContext & context) {
             ov::op::v0::Constant::create(ov::element::i64, {4},
                                          std::vector<int64_t>{1, -1, info->n_heads, info->head_size}),
             false);
-        if (context.is_static() && !info->write_port_name.empty()) {
+        if (!info->write_port_name.empty()) {
             data_4d->set_friendly_name(info->write_port_name);
             return {data_4d};
         }

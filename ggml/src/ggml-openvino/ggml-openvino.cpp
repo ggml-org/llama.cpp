@@ -1682,11 +1682,12 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
                ggml_openvino_getenv_str("GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR")) {
         // The buffer can be marked as weights after the upload (whisper.cpp), and only the upload knows where the data comes from.
         ctx->weight_fingerprints.erase(tensor->data);
-        // Cache-only mode stops at a large weight outside a file mapping, and this can be other data.
-        if (is_full_tensor_set && (!ggml_openvino_model_cache_only() ||
-                                   ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) != nullptr)) {
+        // Outside a file mapping it is the content hash, also in cache-only mode.
+        if (is_full_tensor_set) {
+            const bool mapped = ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) != nullptr;
             ctx->weight_fingerprints[tensor->data] =
-                ggml_openvino_source_fingerprint(tensor->name, data, size, ctx->source_mappings);
+                mapped ? ggml_openvino_source_fingerprint(tensor->name, data, size, ctx->source_mappings) :
+                         ggml_openvino_content_fingerprint(tensor->name, data, size);
         }
     }
     // 2D tensor (typical weight shape), or a 3D quantized MoE expert weight (MUL_MAT_ID). Dense 3D
@@ -2228,7 +2229,7 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
             ctx->weight_fingerprints[tensor->data] = fp;
             return fp;
         }
-        if (!ctx->is_remote && !ggml_openvino_model_cache_only() && tensor->data != nullptr) {
+        if (!ctx->is_remote && tensor->data != nullptr) {
             // Weights uploaded in parts or written before the buffer is marked as weights (e.g. whisper.cpp) have no
             // upload-time entry yet. Hash raw host bytes directly to avoid Windows VirtualQuery PTE walks on
             // VirtualAlloc buffers and temporary spill files under GGML_OPENVINO_COMPILE_MEM_SPILL. The first conversion
@@ -2250,18 +2251,14 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
                ggml_openvino_source_fingerprint(tensor->name, tensor->data, ggml_nbytes(tensor), mappings);
 }
 
-void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base, bool token_major) {
+void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base) {
     if (base == nullptr || base->data == nullptr || base->buffer == nullptr ||
         !ggml_backend_buffer_is_openvino(base->buffer)) {
         return;
     }
     auto * ctx = static_cast<ggml_backend_openvino_buffer_context *>(base->buffer->context);
     std::lock_guard<std::mutex> lock(ctx->flat_kv_mutex);
-    if (token_major) {
-        ctx->flat_kv_token_major_ranges[base->data] = ggml_nbytes(base);
-    } else {
-        ctx->flat_kv_token_major_ranges.erase(base->data);
-    }
+    ctx->flat_kv_token_major_ranges[base->data] = ggml_nbytes(base);
 }
 
 bool ggml_openvino_is_flat_kv_token_major(const ggml_tensor * base) {
@@ -3260,7 +3257,8 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             const ggml_tensor * b = v->view_src;
             return b->op == GGML_OP_NONE && b->view_src == nullptr && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
         };
-        if (is_stateful_enabled() && (is_flat_kv_view(op->src[1]) || is_flat_kv_view(op->src[2]))) {
+        if (is_stateful_enabled() && !ggml_openvino_is_npu() &&
+            (is_flat_kv_view(op->src[1]) || is_flat_kv_view(op->src[2]))) {
             return {false, "FLASH_ATTN_EXT over a flat 1-D KV buffer is not supported in stateful execution"};
         }
         if (!is_supported_flash_attn_pattern(op)) {

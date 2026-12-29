@@ -1067,6 +1067,10 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
                     return slice_it->second.is_input ? 6 : 7;
                 }
             }
+            if (is_flat_kv_transposed_v_write(node)) {
+                throw std::runtime_error("ggml-openvino: unsupported write to a transposed flat KV buffer: " +
+                                         std::string(node->name));
+            }
         }
         const auto * dst = node->src[1];
         const auto * base = node->view_src;
@@ -2556,7 +2560,7 @@ bool GgmlOvDecoder::is_flat_kv_transposed_v_write(const ggml_tensor * node) {
 
 void GgmlOvDecoder::mark_flat_kv_transposed_writes() const {
     for (const auto * base : m_flat_kv_transposed_write_bases) {
-        ggml_openvino_mark_flat_kv_token_major(base, true);
+        ggml_openvino_mark_flat_kv_token_major(base);
     }
 }
 
@@ -2572,7 +2576,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
     m_flat_kv_write_info.clear();
     m_flat_kv_read_info.clear();
 
-    if (m_naive || m_is_stateful || m_model_is_splitted || m_cgraph == nullptr) {
+    if (m_naive || m_is_stateful || m_cgraph == nullptr) {
         m_compute_params.flat_kv_write_head = -1;
         m_compute_params.flat_kv_write_len = -1;
         return;
@@ -2677,6 +2681,11 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                     }
                     const auto * src0 = node->src[0];
                     if (is_flat_kv_transposed_v_write(node)) {
+                        if (m_model_is_splitted) {
+                            // another backend can read V and expects it transposed
+                            disqualified.insert(base);
+                            continue;
+                        }
                         writes_by_base[base].push_back(
                             {i, src->view_offs, src->ne[1], src->ne[0], true,
                              static_cast<int64_t>(src->nb[1] / base_elem_sz)});
@@ -2801,6 +2810,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                         ++ri;
                     }
                 }
+                // A write that nothing reads leaves this graph
+                is_scratch = is_scratch && saw_read_since_write;
             }
             if (is_scratch) {
                 m_flat_kv_scratch_buffers.insert(base);
@@ -2907,11 +2918,13 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                     const int64_t kv_window = (m_is_static && m_compute_params.attention_size > 0) ?
                                                   std::min<int64_t>(m_compute_params.attention_size, n_ctx) :
                                                   n_ctx;
+                    // The GPU updates the whole slice in place. The CPU would copy it, so only the new rows are an output.
+                    const bool append_rows = m_is_static || !ggml_openvino_is_gpu();
                     for (size_t il = 0; il < n_layers; ++il) {
                         const auto & r = reads[il];
                         const auto & w = writes[il];
                         const std::string port_name = base_name + "_layer_" + std::to_string(il);
-                        const std::string out_port_name = m_is_static ? port_name + "_new" : std::string();
+                        const std::string out_port_name = append_rows ? port_name + "_new" : std::string();
                         m_flat_kv_slices[port_name] = {
                             base,
                             r.view_offs,
@@ -2927,6 +2940,10 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                             out_port_name};
                         if (m_is_static) {
                             m_flat_kv_append_outputs[out_port_name] = port_name;
+                        } else if (append_rows) {
+                            auto new_rows = m_flat_kv_slices[port_name];
+                            new_rows.is_input = false;
+                            m_flat_kv_slices[out_port_name] = new_rows;
                         }
                         m_flat_kv_write_info[w.node_idx] = {port_name, n_heads, head_size, out_port_name,
                                                             /*pre_transposed=*/false, is_trans, /*is_self=*/true};
@@ -3044,7 +3061,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         }
         m_flat_kv_append_outputs.clear();
         for (auto it = m_flat_kv_slices.begin(); it != m_flat_kv_slices.end();) {
-            if (it->second.is_input && it->second.is_output) {
+            if (std::find(self_kv_bases.begin(), self_kv_bases.end(), it->second.base) != self_kv_bases.end()) {
                 it = m_flat_kv_slices.erase(it);
             } else {
                 ++it;
@@ -4547,8 +4564,9 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                         break;
                     }
                 }
-                if (!same_size) {
-                    // A reshape can also split or merge the dynamic axis (e.g. the blockwise Hadamard rotation: [T, K] <-> [T * K / block, block], or DTW aheads_KQs: [1500, T, 8, 1] <-> [1500*T, 8, 1, 1]), so check the element span first.
+                // One token does not show which axis is split or merged, so the stride decides then.
+                if (!same_size && (dynamic_dim_value != 1 || stride_match == -1)) {
+                    // A reshape can split or merge the dynamic axis: match the element span ([T, K] <-> [T * K / block, block]).
                     int64_t src_below = 1;
                     for (int i = 0; i < dynamic_dim_idx; i++) {
                         src_below *= node->src[0]->ne[i];
@@ -4573,7 +4591,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                 }
                 if (m_node_dynamic_dims[node] == -1) {
-                    // Fallback when the dynamic dim is merged with static dims and spans no clean output axis: if it is the outermost non-1 dim of the source, keep it on the outermost non-1 dim of the result.
+                    // The dynamic dim has no axis of its own in the result: the outermost non-1 dim stays the outermost.
                     auto outermost = [](const ggml_tensor * t) {
                         int d = 0;
                         for (int i = 0; i < GGML_MAX_DIMS; i++) {

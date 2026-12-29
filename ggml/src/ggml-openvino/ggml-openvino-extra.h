@@ -455,7 +455,7 @@ void ggml_openvino_note_weight_repacked(const ggml_tensor * tensor, bool use_bia
 
 // Track flat 1-D transposed-V KV buffers that OpenVINO wrote in token-major layout (-nfa),
 // so read-only consumers only reinterpret buffers produced by OpenVINO.
-void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base, bool token_major);
+void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base);
 bool ggml_openvino_is_flat_kv_token_major(const ggml_tensor * base);
 
 // =====================================================

@@ -82,7 +82,8 @@ struct ModelParams {
     }
 
     bool kv_buffer_changed(const ModelParams & other) const {
-        return kv_buffer_ctx_id != other.kv_buffer_ctx_id || ctx_per_seq != other.ctx_per_seq;
+        // without a KV cache, ctx_per_seq is the token count
+        return kv_buffer_ctx_id != other.kv_buffer_ctx_id || (!is_cacheless_attn && ctx_per_seq != other.ctx_per_seq);
     }
 
     // one KV head in some layer (MLA's compressed KV, MQA)

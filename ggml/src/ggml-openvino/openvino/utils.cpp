@@ -34,6 +34,7 @@
 #include <openvino/op/pad.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/round.hpp>
+#include <openvino/op/scatter_update.hpp>
 #include <openvino/op/select.hpp>
 #include <openvino/op/shape_of.hpp>
 #include <openvino/op/sin.hpp>
@@ -1911,6 +1912,13 @@ ov::Output<ov::Node> read_flat_kv_tensor(const NodeContext & context,
                 ov::OutputVector{context.get_input(info.port_name), context.get_input(info.write_port_name)}, 1);
             return std::make_shared<ov::op::v1::Transpose>(kv_all, perm);
         }
+        if (!info.write_port_name.empty()) {
+            // The input holds only the rows in use. The new rows can be inside them (beam search).
+            auto rows = std::make_shared<ov::op::v3::ScatterUpdate>(
+                context.get_input(info.port_name), context.get_input("kv_write_indices"),
+                context.get_input(info.write_port_name), ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+            return std::make_shared<ov::op::v1::Transpose>(rows, perm);
+        }
         auto split_lengths = shared_split_lengths.get_node() ?
                                  shared_split_lengths :
                                  std::make_shared<ov::op::v0::Concat>(
@@ -1931,7 +1939,7 @@ std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> read_flat_kv_pair(const No
     ov::Output<ov::Node> shared_split_lengths;
     if (k_info.is_self && context.is_static()) {
         shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-    } else if (k_info.is_self && !context.is_static()) {
+    } else if (k_info.is_self && k_info.write_port_name.empty()) {
         shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
             ov::OutputVector{context.get_input("attention_size"),
                              ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},

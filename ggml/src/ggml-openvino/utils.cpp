@@ -235,7 +235,7 @@ std::optional<ov::Tensor> try_make_kv_4d_tensor(const std::shared_ptr<GgmlOvDeco
 
 // Per-layer virtual slice over a flat 1-D multi-layer KV buffer (e.g. Whisper kv_self/kv_cross).
 // Pre-transposed read-only cross-KV slices bind the cached attention-layout copy from ggml_openvino_kv_heads_tensor().
-// Self-KV input and output ports share the same cached RemoteTensor/ov::Tensor so StatelessKV runs in place.
+// On the GPU, self-KV input and output ports share the same cached RemoteTensor so StatelessKV runs in place.
 std::optional<ov::Tensor> try_make_flat_kv_slice_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                                         const std::string & name) {
     auto slice = ggml_decoder->get_flat_kv_slice(name);
@@ -251,6 +251,15 @@ std::optional<ov::Tensor> try_make_flat_kv_slice_tensor(const std::shared_ptr<Gg
                                                          &copy_data);
         return ggml_decoder->cached_kv_slice_tensor_ptr(name, copy_data, buffer_ctx_id, slice->type,
                                                         slice->runtime_shape, [&]() { return heads; });
+    }
+    if (!slice->output_port_name.empty() && !slice->is_static_append) {
+        // CPU: the input is the rows in use, the output is the new rows
+        const auto & params = ggml_decoder->get_compute_params();
+        auto & shape = slice->runtime_shape;
+        shape[1] = static_cast<size_t>(slice->is_input ? params.attention_size : params.flat_kv_write_len);
+        if (!slice->is_input) {
+            slice->byte_offset += params.flat_kv_write_head * shape[2] * shape[3] * slice->type.size();
+        }
     }
     uint8_t * ptr = static_cast<uint8_t *>(slice->base->data) + slice->byte_offset;
     return ggml_decoder->cached_kv_slice_tensor(
@@ -3629,7 +3638,7 @@ static ov::AnyMap static_variant_config(const static_graph_args & a,
                                         bool prefill) {
     // A graph with a MoE block that translate_moe_tiled turns into the batched form also needs the NPUW properties
     // that make NPUW isolate the experts and run only the routed ones (ggml_openvino_npu_moe_config). They are
-    // NPUW properties, so not for cacheless graphs, which compile without NPUW, and not for the static path that
+    // NPUW properties, so not for cacheless graphs, which can compile without NPUW, and not for the static path that
     // GGML_OPENVINO_FORCE_STATIC runs on the CPU or the GPU. The decoder finds the block once, when it is built.
     const bool moe = !a.no_kv_cache && a.device == "NPU" && decoder.has_moe_block();
     // device-routed decode selects its experts in the graph: NPUW isolates none, folds 4 layers into a function (the expert weights are function inputs from the weights bank) and unfolds the calls
@@ -3856,6 +3865,18 @@ static bool reads_openvino_weights(const ggml_cgraph * cgraph) {
     return false;
 }
 
+// Token ids or positions. The encoder, conv and cross-attention graphs of Whisper have none.
+static bool has_index_input(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        for (const ggml_tensor * src : cgraph->nodes[i]->src) {
+            if (src != nullptr && src->op == GGML_OP_NONE && src->type == GGML_TYPE_I32) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 constexpr int DEFAULT_PREFILL_CHUNK_SIZE = 256;
 // Models with GATED_DELTA_NET (Qwen3.5, Qwen3.6) prefill faster with 512 than with 256
 constexpr int GDN_PREFILL_CHUNK_SIZE = 512;
@@ -4033,7 +4054,9 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
 
     // NPU: weightless blobs plus one shared weights file for NPUW graphs, or self-contained blobs (with embedded
     // weights and manifest port lists) for plain-NPU cacheless graphs (conv, cross, shallow encoders).
-    const std::string model_cache_dir = ggml_openvino_model_cache_dir();
+    // Embedding models and vision encoders have a graph for each token count, so they are not cached.
+    const std::string model_cache_dir =
+        device == "NPU" && no_kv_cache && has_index_input(cgraph) ? std::string() : ggml_openvino_model_cache_dir();
     const bool weightless_bank = device == "NPU" && !model_cache_dir.empty() && (!no_kv_cache || use_npuw_encoder);
     const bool self_contained_blob = device == "NPU" && !model_cache_dir.empty() && !weightless_bank;
     const static_graph_args args{core,
@@ -4115,7 +4138,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
         if (!weightless_bank && !has_flat_kv && is_prefill && entry->variants.count(needed) == 0) {
             // Without a model cache, keep one prefill model: each loaded prefill model keeps NPU memory for its
             // inferences, and next to a second one the NPU can run out
-            // (pfnAppendGraphExecute: ZE_RESULT_ERROR_UNINITIALIZED).
+            // (pfnAppendGraphExecute: ZE_RESULT_ERROR_UNINITIALIZED). Whisper decoders are small and change their
+            // prefill size from call to call, so theirs stay loaded.
             for (auto it = entry->variants.begin(); it != entry->variants.end();) {
                 it = it->first.prefill ? entry->variants.erase(it) : std::next(it);
             }

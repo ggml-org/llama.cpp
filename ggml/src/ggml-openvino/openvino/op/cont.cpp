@@ -22,7 +22,7 @@ OutputVector translate_cont(const NodeContext & context) {
     auto input = process_view_input_new(context, 0);
 
     auto ensure_type = [&](ov::Output<Node> v) {
-        if (v.get_element_type() != context.get_output_type()) {
+        if (context.get_output_type().is_static() && v.get_element_type() != context.get_output_type()) {
             return ov::Output<Node>(std::make_shared<ov::op::v0::Convert>(v, context.get_output_type()));
         }
         return v;
@@ -59,6 +59,7 @@ OutputVector translate_cont(const NodeContext & context) {
                input.get_partial_shape()[2].is_static() && input.get_partial_shape()[3].is_static() &&
                dst_shape[0] == 1 && dst_shape[1] == 1 && dst_shape[3] > 0 &&
                src_shape[0] * src_shape[1] == dst_shape[2] && src_shape[2] * src_shape[3] == dst_shape[3]) {
+        // [a, b, c, d] -> [1, 1, a * b, c * d]: a and b can be dynamic in the model
         target_shape[2] = -1;
     }
 
