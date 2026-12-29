@@ -6900,8 +6900,8 @@ void server_routes::init_routes() {
     // same with handle_chat_completions, but without inference part
     this->post_apply_template = [this](const server_http_req & req) {
         auto res = create_response();
-        std::vector<raw_buffer> files; // dummy, unused
-        common_chat_session session;   // dummy, unused
+        std::vector<raw_buffer> files;
+        common_chat_session session;
         json body = json::parse(req.body);
         json data = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6909,6 +6909,12 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // /completion uses the server marker, while chat uses a fresh marker for each request.
+        if (!files.empty()) {
+            std::string prompt = data.at("prompt");
+            string_replace_all(prompt, session.media_marker(), get_media_marker());
+            data.at("prompt") = std::move(prompt);
+        }
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };
