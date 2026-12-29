@@ -1752,7 +1752,6 @@ struct llama_moe_cache::impl {
             const double  budget_fraction = d.split/split_sum*g.host_bytes/d.host_bytes;
             const int32_t n_expert        = g.ref[0]->ne[2];
             const size_t  budget          = (size_t) (size*budget_fraction);
-            const size_t  budget_host     = (size_t) (host_size*budget_fraction);
             const int32_t max_slots       = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
@@ -1789,7 +1788,11 @@ struct llama_moe_cache::impl {
                 continue;
             }
             GGML_ASSERT(g.n_slots >= n_expert_used);
-            const int32_t n_expert = g.ref[0]->ne[2];
+            const device & d              = devices[g.id];
+            const double  budget_fraction = d.split/split_sum*g.host_bytes/d.host_bytes;
+            const int32_t n_expert        = g.ref[0]->ne[2];
+            const size_t  budget_host     = (size_t) (host_size*budget_fraction);
+            const int32_t max_slots       = g.layers.size()*n_expert;
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
