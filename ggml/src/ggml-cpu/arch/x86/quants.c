@@ -1514,7 +1514,75 @@ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+#define GGML_TQ1_TR(B, P) (((((B) * (P)) & 255) * 3) >> 8)
+#define GGML_TQ1_E(B)     (GGML_TQ1_TR(B, 3) | (GGML_TQ1_TR(B, 9) << 2) | (GGML_TQ1_TR(B, 27) << 4) | (GGML_TQ1_TR(B, 81) << 6))
+#define GGML_TQ1_R(B)     GGML_TQ1_E(B), GGML_TQ1_E((B)+1), GGML_TQ1_E((B)+2), GGML_TQ1_E((B)+3), GGML_TQ1_E((B)+4), GGML_TQ1_E((B)+5), GGML_TQ1_E((B)+6), GGML_TQ1_E((B)+7)
+#define GGML_TQ1_H(B)     GGML_TQ1_R(B), GGML_TQ1_R((B)+8), GGML_TQ1_R((B)+16), GGML_TQ1_R((B)+24), GGML_TQ1_R((B)+32), GGML_TQ1_R((B)+40), GGML_TQ1_R((B)+48), GGML_TQ1_R((B)+56)
+
+    static const uint8_t tq1_lut[256] __attribute__((aligned(64))) = {
+        GGML_TQ1_H(0), GGML_TQ1_H(64), GGML_TQ1_H(128), GGML_TQ1_H(192)
+    };
+
+#undef GGML_TQ1_H
+#undef GGML_TQ1_R
+#undef GGML_TQ1_E
+#undef GGML_TQ1_TR
+
+    const __m512i l0     = _mm512_load_si512(tq1_lut);
+    const __m512i l1     = _mm512_load_si512(tq1_lut + 64);
+    const __m512i l2     = _mm512_load_si512(tq1_lut + 128);
+    const __m512i l3     = _mm512_load_si512(tq1_lut + 192);
+    const __m512i zero   = _mm512_setzero_si512();
+    const __m512i ones   = _mm512_set1_epi8(1);
+    const __m512i mask   = _mm512_set1_epi8(3);
+    const __m256i negone = _mm256_set1_epi16(-1);
+    const __m512i idx2   = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 8, 9, 10, 11);
+    const __m512i idx3   = _mm512_setr_epi32(8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 28, 12, 12, 12);
+    const __m512i shift1 = _mm512_setr_epi32(2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4);
+    const __m512i shift3 = _mm512_setr_epi32(2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6, 6, 0, 2, 4);
+
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    int j = 0;
+
+#define GGML_TQ1_BLK(IDX, BLOAD, ACCF) do { \
+    const __m512i b_     = (BLOAD); \
+    const __m512i p_     = _mm512_mask_blend_epi8(_mm512_movepi8_mask(b_), \
+        _mm512_permutex2var_epi8(l0, b_, l1), _mm512_permutex2var_epi8(l2, b_, l3)); \
+    const __m512i a_     = _mm512_subs_epu8(_mm512_avg_epu8(b_, _mm512_avg_epu8(b_, zero)), ones); \
+    const __m512i pair0_ = _mm512_shuffle_i32x4(a_, p_, 0x44); \
+    const __m512i pair1_ = _mm512_shuffle_i32x4(p_, p_, 0x44); \
+    const __m512i pair2_ = _mm512_permutex2var_epi32(p_, idx2, a_); \
+    const __m512i pair3_ = _mm512_permutex2var_epi32(p_, idx3, a_); \
+    const __m512i w0_    = _mm512_and_si512(mask, _mm512_mask_srli_epi32(pair0_, (__mmask16) 0x00ff, pair0_, 6)); \
+    const __m512i w1_    = _mm512_and_si512(mask, _mm512_srlv_epi32(pair1_, shift1)); \
+    const __m512i w2_    = _mm512_and_si512(mask, _mm512_mask_srli_epi32(pair2_, (__mmask16) 0x0fff, pair2_, 6)); \
+    const __m512i w3_    = _mm512_and_si512(mask, _mm512_srlv_epi32(pair3_, shift3)); \
+    const int8_t * q_    = y[(IDX)].qs; \
+    __m512i d0_ = _mm512_dpbusd_epi32(zero, w0_, _mm512_loadu_si512(q_)); \
+    __m512i d1_ = _mm512_dpbusd_epi32(zero, w1_, _mm512_loadu_si512(q_ + 64)); \
+    d0_ = _mm512_dpbusd_epi32(d0_, w2_, _mm512_loadu_si512(q_ + 128)); \
+    d1_ = _mm512_dpbusd_epi32(d1_, w3_, _mm512_loadu_si512(q_ + 192)); \
+    const __m512i dot_ = _mm512_add_epi32(d0_, d1_); \
+    __m256i folded_ = _mm256_add_epi32(_mm512_castsi512_si256(dot_), _mm512_extracti64x4_epi64(dot_, 1)); \
+    folded_ = _mm256_dpwssd_epi32(folded_, _mm256_loadu_si256((const __m256i_u *)(const void *) y[(IDX)].bsums), negone); \
+    (ACCF) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(folded_), _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[(IDX)].d) * y[(IDX)].d), (ACCF)); \
+} while (0)
+
+    for (; j + 2 < nb; j += 2) {
+        GGML_TQ1_BLK(j,     _mm512_loadu_si512((const void *)(x + j)),     sum0);
+        GGML_TQ1_BLK(j + 1, _mm512_loadu_si512((const void *)(x + j + 1)), sum1);
+    }
+    for (; j < nb; ++j) {
+        GGML_TQ1_BLK(j, _mm512_maskz_loadu_epi32(0x1fff, (const void *)(x + j)), sum0);
+    }
+
+#undef GGML_TQ1_BLK
+
+    *s = hsum_float_8(_mm256_add_ps(sum0, sum1));
+
+#elif defined(__AVX2__)
     __m256 sumf = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
@@ -1646,7 +1714,45 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if (defined(__AVX512VNNI__) && defined(__AVX512VL__)) || defined(__AVXVNNI__)
+    const __m256i z2     = _mm256_setzero_si256();
+    const __m256i m3     = _mm256_set1_epi8(3);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    int i = 0;
+
+#define GGML_TQ2_BLK(IDX, SUMF) do { \
+    const __m256i x0_ = _mm256_loadu_si256((const __m256i_u *)(const void *)(x[(IDX)].qs)); \
+    const __m256i x1_ = _mm256_loadu_si256((const __m256i_u *)(const void *)(x[(IDX)].qs + 32)); \
+    const int8_t * yq_ = y[(IDX)].qs; \
+    __m256i a0_ = _mm256_dpbusd_epi32(z2, _mm256_and_si256(x0_, m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ +   0))); \
+    __m256i a1_ = _mm256_dpbusd_epi32(z2, _mm256_and_si256(_mm256_srli_epi16(x0_, 2), m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ +  32))); \
+    __m256i a2_ = _mm256_dpbusd_epi32(z2, _mm256_and_si256(_mm256_srli_epi16(x0_, 4), m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ +  64))); \
+    __m256i a3_ = _mm256_dpbusd_epi32(z2, _mm256_and_si256(_mm256_srli_epi16(x0_, 6), m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ +  96))); \
+    a0_ = _mm256_dpbusd_epi32(a0_, _mm256_and_si256(x1_, m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ + 128))); \
+    a1_ = _mm256_dpbusd_epi32(a1_, _mm256_and_si256(_mm256_srli_epi16(x1_, 2), m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ + 160))); \
+    a2_ = _mm256_dpbusd_epi32(a2_, _mm256_and_si256(_mm256_srli_epi16(x1_, 4), m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ + 192))); \
+    a3_ = _mm256_dpbusd_epi32(a3_, _mm256_and_si256(_mm256_srli_epi16(x1_, 6), m3), _mm256_loadu_si256((const __m256i_u *)(const void *)(yq_ + 224))); \
+    __m256i acc_ = _mm256_add_epi32(_mm256_add_epi32(a0_, a1_), _mm256_add_epi32(a2_, a3_)); \
+    const __m256i bs_ = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i_u *)(const void *) y[(IDX)].bsums), ones16); \
+    acc_ = _mm256_sub_epi32(acc_, bs_); \
+    (SUMF) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc_), _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[(IDX)].d) * y[(IDX)].d), (SUMF)); \
+} while (0)
+
+    for (; i + 1 < nb; i += 2) {
+        GGML_TQ2_BLK(i,     sum0);
+        GGML_TQ2_BLK(i + 1, sum1);
+    }
+    for (; i < nb; ++i) {
+        GGML_TQ2_BLK(i, sum0);
+    }
+
+#undef GGML_TQ2_BLK
+
+    *s = hsum_float_8(_mm256_add_ps(sum0, sum1));
+
+#elif defined(__AVX2__)
     __m256 sumf = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
