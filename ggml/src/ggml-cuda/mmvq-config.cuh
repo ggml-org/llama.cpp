@@ -181,6 +181,7 @@ struct ggml_cuda_mmvq_config {
     }
 
 #include "mmvq-config-pascal-older.cuh"
+#include "mmvq-config-maxwell.cuh"
 #include "mmvq-config-pascal-dp4a.cuh"
 #include "mmvq-config-volta.cuh"
 #include "mmvq-config-turing.cuh"
@@ -265,6 +266,9 @@ static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
         if (arch >= GGML_CUDA_CC_VOLTA) {
             return ggml_cuda_mmvq_get_config_volta(type, J, k_mode);
         }
+        if (arch == 500 || arch == 520) {
+            return ggml_cuda_mmvq_get_config_maxwell(type, J, k_mode);
+        }
         if (arch >= GGML_CUDA_CC_DP4A) {
             return ggml_cuda_mmvq_get_config_pascal_dp4a(type, J, k_mode);
         }
@@ -313,6 +317,8 @@ static constexpr __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
     return ggml_cuda_mmvq_get_config_turing(type, J, k_mode);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     return ggml_cuda_mmvq_get_config_volta(type, J, k_mode);
+#elif !defined(GGML_USE_MUSA) && (__CUDA_ARCH__ == 500 || __CUDA_ARCH__ == 520)
+    return ggml_cuda_mmvq_get_config_maxwell(type, J, k_mode);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
     return ggml_cuda_mmvq_get_config_pascal_dp4a(type, J, k_mode);
 #else
