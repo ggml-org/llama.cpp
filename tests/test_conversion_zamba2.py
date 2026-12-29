@@ -59,6 +59,13 @@ _BASE_HPARAMS = {
 _SRC_LAYER = 2
 
 
+def _dim(value: object) -> int:
+    """Extract an integer dimension from a config value, or raise TypeError."""
+    if type(value) is not int:
+        raise TypeError(f"Expected an integer dimension, got {value!r}")
+    return value
+
+
 def _adapter_name(layer: int, adapter_type: str, visit: int, seq: int) -> str:
     """Build a canonical adapter tensor name."""
     if adapter_type.startswith("linear_"):
@@ -80,18 +87,19 @@ def _make_adapter_pair(layer: int, adapter_type: str, visit: int,
 def _minimal_tensors(hparams: dict | None = None) -> dict[str, torch.Tensor]:
     """Create the minimal set of non-adapter tensors for a valid Zamba2 checkpoint."""
     hp = hparams or _BASE_HPARAMS
-    h = hp["hidden_size"]
-    ff = hp.get("intermediate_size", 2 * h)
-    n_layers = hp["num_hidden_layers"]
-    vocab = hp["vocab_size"]
-    d_inner = hp.get("mamba_expand", 2) * h
-    headdim = hp.get("mamba_headdim", 64)
+    h = _dim(hp["hidden_size"])
+    n_attn = _dim(hp["num_attention_heads"])
+    ff = _dim(hp.get("intermediate_size", 2 * h))
+    n_layers = _dim(hp["num_hidden_layers"])
+    vocab = _dim(hp["vocab_size"])
+    d_inner = _dim(hp.get("mamba_expand", 2)) * h
+    headdim = _dim(hp.get("mamba_headdim", 64))
     n_heads = d_inner // headdim
-    d_state = hp.get("mamba_d_state", 16)
-    d_conv = hp.get("mamba_d_conv", 4)
-    n_group = hp.get("mamba_n_groups", 1)
-    n_kv = hp.get("num_key_value_heads", hp["num_attention_heads"])
-    head_dim = hp.get("attention_head_dim", 2 * h // hp["num_attention_heads"])
+    d_state = _dim(hp.get("mamba_d_state", 16))
+    d_conv = _dim(hp.get("mamba_d_conv", 4))
+    n_group = _dim(hp.get("n_groups", hp.get("mamba_ngroups", 1)))
+    n_kv = _dim(hp.get("num_key_value_heads", n_attn))
+    head_dim = _dim(hp.get("attention_head_dim", 2 * h // n_attn))
 
     tensors: dict[str, torch.Tensor] = {
         "model.embed_tokens.weight": torch.randn(vocab, h),
@@ -99,9 +107,12 @@ def _minimal_tensors(hparams: dict | None = None) -> dict[str, torch.Tensor]:
         "lm_head.weight": torch.randn(vocab, h),
     }
 
-    block_types = hp.get("layers_block_type", ["mamba"] * n_layers)
+    block_types_raw = hp.get("layers_block_type", ["mamba"] * n_layers)
+    if not isinstance(block_types_raw, list):
+        raise TypeError(f"Expected a list for layers_block_type, got {block_types_raw!r}")
+    block_types: list[str] = block_types_raw
     hybrid_indices = [i for i, t in enumerate(block_types) if t == "hybrid"]
-    num_mem = hp.get("num_mem_blocks", 1)
+    num_mem = _dim(hp.get("num_mem_blocks", 1))
     src_layers = hybrid_indices[:num_mem]
 
     for i in range(n_layers):
@@ -124,7 +135,6 @@ def _minimal_tensors(hparams: dict | None = None) -> dict[str, torch.Tensor]:
 
             if i in src_layers:
                 # Shared transformer tensors (only on source layers)
-                n_attn = hp["num_attention_heads"]
                 tensors[f"{pfx}.shared_transformer.input_layernorm.weight"] = torch.ones(2 * h)
                 tensors[f"{pfx}.shared_transformer.self_attn.q_proj.weight"] = torch.randn(n_attn * head_dim, 2 * h)
                 tensors[f"{pfx}.shared_transformer.self_attn.k_proj.weight"] = torch.randn(n_kv * head_dim, 2 * h)
@@ -325,6 +335,58 @@ class TestZamba2AdapterValidation(unittest.TestCase):
         tensors[bad_name] = torch.randn(16)
         with self.assertRaisesRegex(ValueError, "Unrecognized Zamba2 adapter tensor"):
             _build_model(tensors)
+
+
+class TestZamba2NGroupsDimensions(unittest.TestCase):
+    """Regression test for mamba_ngroups config key and SSM dimensions.
+
+    Zyphra configs use ``mamba_ngroups`` (no underscore between n and groups).
+    The production converter reads this via find_hparam(["n_groups", "mamba_ngroups"]).
+    The test fixture must use the same key precedence so that synthetic tensors
+    have correct shapes when mamba_ngroups > 1 (e.g. 7B with ngroups=2).
+    """
+
+    def test_ngroups_affects_ssm_dimensions(self):
+        """Verify mamba_ngroups=2 produces correct conv1d and in_proj dimensions."""
+        hp = dict(_BASE_HPARAMS)
+        hp["mamba_ngroups"] = 2
+        # Base: h=16, mamba_expand=2 => d_inner=32
+        #        mamba_headdim=16   => n_heads=2
+        #        mamba_d_state=16
+        # With n_group=2:
+        #   conv1d_width  = d_inner + 2*n_group*d_state = 32 + 2*2*16 = 96
+        #   in_proj_width = 2*d_inner + 2*n_group*d_state + n_heads = 64 + 64 + 2 = 130
+        # With WRONG n_group=1 (bug):
+        #   conv1d_width  = 32 + 2*1*16 = 64
+        #   in_proj_width = 64 + 32 + 2 = 98
+        tensors = _minimal_tensors(hp)
+
+        conv1d = tensors["model.layers.0.mamba_decoder.conv1d.weight"]
+        in_proj = tensors["model.layers.0.mamba_decoder.in_proj.weight"]
+
+        self.assertEqual(conv1d.shape, (96, 1, 4),
+                         f"conv1d shape {conv1d.shape} indicates n_group=1 fallback; expected n_group=2")
+        self.assertEqual(in_proj.shape, (130, 16),
+                         f"in_proj shape {in_proj.shape} indicates n_group=1 fallback; expected n_group=2")
+
+    def test_ngroups_model_metadata(self):
+        """Verify the converter reads mamba_ngroups=2 from config."""
+        hp = dict(_BASE_HPARAMS)
+        hp["mamba_ngroups"] = 2
+        tensors = _minimal_tensors(hp)
+        # Add minimal adapters for the hybrid layer
+        for atype in ("linear_q_adapter_list", "linear_k_adapter_list",
+                      "linear_v_adapter_list", "gate_up_proj_adapter_list"):
+            tensors.update(_make_adapter_pair(_SRC_LAYER, atype, 0))
+        model = _build_model(tensors, hp)
+        self.assertEqual(model.n_group, 2)
+
+    def test_default_ngroups_is_one(self):
+        """Verify default n_group=1 when no ngroups key is present."""
+        tensors = _minimal_tensors()
+        conv1d = tensors["model.layers.0.mamba_decoder.conv1d.weight"]
+        # d_inner=32, n_group=1, d_state=16 => conv1d_width = 32 + 2*1*16 = 64
+        self.assertEqual(conv1d.shape[0], 64)
 
 
 class TestZamba2RealCheckpointInventory(unittest.TestCase):
