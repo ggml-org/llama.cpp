@@ -866,9 +866,7 @@ static inline void htp_mm_hvx_vtcm_layout_build_ex(
         act_sz = htp_mm_round_up(act_row_size_tiled * act_nrows, 256);
 
         size_t raw_row_size = htp_mm_act_raw_row_size(ne10, raw_elem_size);
-        size_t dst_per_hvx  = (act_nrows == 1)
-                            ? hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes)
-                            : hvx_dst_stage_bytes;
+        size_t dst_per_hvx  = hex_smax(htp_mm_round_up((dst_row_size + n_hvx - 1) / n_hvx, 128), hvx_dst_stage_bytes);
 
         src0_sz    = src0_sz_per_hvx * n_hvx;
         dst_sz     = dst_per_hvx * n_hvx;
