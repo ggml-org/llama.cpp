@@ -989,6 +989,11 @@ struct vk_device_struct {
     matmul_tile_selector_t matmul_tile_selector;
     matmul_tile_selector_t matmul_id_tile_selector;
 
+    bool adreno_fast_mm_enabled {};
+    vk_pipeline pipeline_adreno_transpose_b_f32_f16;
+    vk_pipeline pipeline_adreno_transpose_b_f16_f16;
+    vk_pipeline pipeline_adreno_mul_mat[GGML_TYPE_COUNT][3];
+
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_matmul_split_k_reduce_fp8;

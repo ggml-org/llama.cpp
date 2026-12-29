@@ -1,0 +1,330 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+// Zero-shared-memory 4x8 FP32-acc register-tiled GEMM for Adreno GPUs using native A and transposed FP16 B_T.
+
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { A_TYPE data_a[]; };
+#if defined(A_TYPEV4)
+layout(binding = 0) readonly buffer AV4 { A_TYPEV4 data_a_v4[]; };
+#endif
+#if defined(A_TYPE_PACKED16)
+layout(binding = 0) readonly buffer A_PACKED16 { A_TYPE_PACKED16 data_a_packed16[]; };
+#endif
+#if defined(A_TYPE_PACKED32)
+layout(binding = 0) readonly buffer A_PACKED32 { A_TYPE_PACKED32 data_a_packed32[]; };
+#endif
+
+layout(binding = 1) readonly buffer B { f16vec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+#define FLOAT_TYPE float
+#include "dequant_funcs.glsl"
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint N_pad4;         // ROUNDUP(N, 8) / 4
+    uint stride_d;       // dst->nb[1] / sizeof(float)
+    uint batch_stride_d; // stride_d * N
+    uint base_z;         // batch chunk offset
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+    uint num_blocks_row; // K / QUANT_K (or K / 4 for F16)
+} p;
+
+#define ACCUM_K(K_IDX, W0, W1, W2, W3) { \
+    const uint b_idx = b_base + (K_IDX) * n_pad4; \
+    const vec4 b0 = vec4(data_b[b_idx]); \
+    const vec4 b1 = vec4(data_b[b_idx + 1u]); \
+    const float _w0 = float(W0); \
+    const float _w1 = float(W1); \
+    const float _w2 = float(W2); \
+    const float _w3 = float(W3); \
+    c0_0 = fma(b0, vec4(_w0), c0_0); c0_1 = fma(b1, vec4(_w0), c0_1); \
+    c1_0 = fma(b0, vec4(_w1), c1_0); c1_1 = fma(b1, vec4(_w1), c1_1); \
+    c2_0 = fma(b0, vec4(_w2), c2_0); c2_1 = fma(b1, vec4(_w2), c2_1); \
+    c3_0 = fma(b0, vec4(_w3), c3_0); c3_1 = fma(b1, vec4(_w3), c3_1); \
+}
+
+void main() {
+    const uint gx = gl_GlobalInvocationID.x;
+    const uint gy = gl_GlobalInvocationID.y;
+    const uint col0 = gx << 3u;
+    const uint row0 = gy << 2u;
+
+    if (col0 >= p.N || row0 >= p.M) {
+        return;
+    }
+
+    const uint batch_idx = gl_WorkGroupID.z + p.base_z;
+    const uint i12 = batch_idx % p.ne12;
+    const uint i13 = batch_idx / p.ne12;
+    const uint i02 = i12 / p.broadcast2;
+    const uint i03 = i13 / p.broadcast3;
+    const uint batch_a = i03 * p.ne02 + i02;
+
+    const uint num_blocks = p.num_blocks_row;
+    const uint a_batch_base = batch_a * p.M * num_blocks;
+
+    // Clamp row indices so all loads stay in-bounds even with robustness disabled.
+    const uint a_row0 = a_batch_base + row0 * num_blocks;
+    const uint a_row1 = a_batch_base + min(row0 + 1u, p.M - 1u) * num_blocks;
+    const uint a_row2 = a_batch_base + min(row0 + 2u, p.M - 1u) * num_blocks;
+    const uint a_row3 = a_batch_base + min(row0 + 3u, p.M - 1u) * num_blocks;
+
+    const uint n_pad4 = p.N_pad4;
+    const uint b_base = batch_idx * p.K * n_pad4 + (gx << 1u);
+
+    vec4 c0_0 = vec4(0.0), c0_1 = vec4(0.0);
+    vec4 c1_0 = vec4(0.0), c1_1 = vec4(0.0);
+    vec4 c2_0 = vec4(0.0), c2_1 = vec4(0.0);
+    vec4 c3_0 = vec4(0.0), c3_1 = vec4(0.0);
+
+#if QUANT_K == 1
+    for (uint ib = 0u; ib < num_blocks; ++ib) {
+        const uint k0 = ib << 2u;
+        const vec4 a0 = dequantize4_aligned((a_row0 + ib) << 2u, 0u, 0u);
+        const vec4 a1 = dequantize4_aligned((a_row1 + ib) << 2u, 0u, 0u);
+        const vec4 a2 = dequantize4_aligned((a_row2 + ib) << 2u, 0u, 0u);
+        const vec4 a3 = dequantize4_aligned((a_row3 + ib) << 2u, 0u, 0u);
+        ACCUM_K(k0 + 0u, a0.x, a1.x, a2.x, a3.x);
+        ACCUM_K(k0 + 1u, a0.y, a1.y, a2.y, a3.y);
+        ACCUM_K(k0 + 2u, a0.z, a1.z, a2.z, a3.z);
+        ACCUM_K(k0 + 3u, a0.w, a1.w, a2.w, a3.w);
+    }
+#elif QUANT_R == 2
+    for (uint ib = 0u; ib < num_blocks; ++ib) {
+        const uint ib0 = a_row0 + ib;
+        const uint ib1 = a_row1 + ib;
+        const uint ib2 = a_row2 + ib;
+        const uint ib3 = a_row3 + ib;
+
+        const vec2 dm0 = get_subblock_dm(ib0, 0u, 0u);
+        const vec2 dm1 = get_subblock_dm(ib1, 0u, 0u);
+        const vec2 dm2 = get_subblock_dm(ib2, 0u, 0u);
+        const vec2 dm3 = get_subblock_dm(ib3, 0u, 0u);
+        const uint k_blk = ib * uint(QUANT_K);
+
+        // dequantize4_unscaled returns elements {iqs, iqs + QUANT_K/2, iqs + 1, iqs + 1 + QUANT_K/2}.
+        [[dont_unroll]] for (uint iqs = 0u; iqs < uint(QUANT_K / 2); iqs += 2u) {
+            const vec4 a0 = fma(dequantize4_unscaled(ib0, iqs, 0u), vec4(dm0.x), vec4(dm0.y));
+            const vec4 a1 = fma(dequantize4_unscaled(ib1, iqs, 0u), vec4(dm1.x), vec4(dm1.y));
+            const vec4 a2 = fma(dequantize4_unscaled(ib2, iqs, 0u), vec4(dm2.x), vec4(dm2.y));
+            const vec4 a3 = fma(dequantize4_unscaled(ib3, iqs, 0u), vec4(dm3.x), vec4(dm3.y));
+
+            const uint k_lo = k_blk + iqs;
+            const uint k_hi = k_lo + uint(QUANT_K / 2);
+            ACCUM_K(k_lo + 0u, a0.x, a1.x, a2.x, a3.x);
+            ACCUM_K(k_hi + 0u, a0.y, a1.y, a2.y, a3.y);
+            ACCUM_K(k_lo + 1u, a0.z, a1.z, a2.z, a3.z);
+            ACCUM_K(k_hi + 1u, a0.w, a1.w, a2.w, a3.w);
+        }
+    }
+#else
+    for (uint ib = 0u; ib < num_blocks; ++ib) {
+        const uint ib0 = a_row0 + ib;
+        const uint ib1 = a_row1 + ib;
+        const uint ib2 = a_row2 + ib;
+        const uint ib3 = a_row3 + ib;
+        const uint k_blk = ib * uint(QUANT_K);
+
+#if defined(DATA_A_Q6_K)
+        const float d0_f = float(data_a_packed16[ib0].d);
+        const float d1_f = float(data_a_packed16[ib1].d);
+        const float d2_f = float(data_a_packed16[ib2].d);
+        const float d3_f = float(data_a_packed16[ib3].d);
+        const float max_d = max(max(abs(d0_f), abs(d1_f)), max(abs(d2_f), abs(d3_f)));
+
+        // Reuse each qh word across all 4 quadrants with FP16 subblock scales to avoid register spill; fall back to FP32 when (q - 32) * sc * d can overflow FP16 (max |d| > 15).
+#define Q6K_DS_F16(SC_IDX) f16vec4( \
+    dequantize_q6_k_scale(ib0, d0_f, (SC_IDX), sc_sh, 0u), \
+    dequantize_q6_k_scale(ib1, d1_f, (SC_IDX), sc_sh, 0u), \
+    dequantize_q6_k_scale(ib2, d2_f, (SC_IDX), sc_sh, 0u), \
+    dequantize_q6_k_scale(ib3, d3_f, (SC_IDX), sc_sh, 0u))
+#define Q6K_ACCUM_F16(K_OFF, QL_SH, QH_SH, DS) \
+    ACCUM_K(k0 + (K_OFF), \
+        (float16_t(dequantize_q6_k_bits(ql0, qh0, (QL_SH), (QH_SH))) - float16_t(32.0)) * (DS).x, \
+        (float16_t(dequantize_q6_k_bits(ql1, qh1, (QL_SH), (QH_SH))) - float16_t(32.0)) * (DS).y, \
+        (float16_t(dequantize_q6_k_bits(ql2, qh2, (QL_SH), (QH_SH))) - float16_t(32.0)) * (DS).z, \
+        (float16_t(dequantize_q6_k_bits(ql3, qh3, (QL_SH), (QH_SH))) - float16_t(32.0)) * (DS).w)
+
+        if (max_d <= 15.0) {
+            [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+                const uint k_h = k_blk + (h << 7u);
+                const uint ql_h = h << 5u;
+                const uint qh_h = h << 4u;
+                const uint sc_h = h << 2u;
+
+                [[dont_unroll]] for (uint is_b = 0u; is_b < 2u; ++is_b) {
+                    const int sc_sh = int(is_b << 3u);
+                    const f16vec4 ds0 = Q6K_DS_F16(sc_h + 0u);
+                    const f16vec4 ds1 = Q6K_DS_F16(sc_h + 1u);
+                    const f16vec4 ds2 = Q6K_DS_F16(sc_h + 2u);
+                    const f16vec4 ds3 = Q6K_DS_F16(sc_h + 3u);
+
+                    const uint l_base = is_b << 3u;
+                    [[dont_unroll]] for (uint j = 0u; j < 8u; ++j) {
+                        const uint l = l_base + j;
+                        const uint k0 = k_h + (l << 1u);
+                        const uint qh0 = uint(data_a_packed16[ib0].qh[qh_h + l]);
+                        const uint qh1 = uint(data_a_packed16[ib1].qh[qh_h + l]);
+                        const uint qh2 = uint(data_a_packed16[ib2].qh[qh_h + l]);
+                        const uint qh3 = uint(data_a_packed16[ib3].qh[qh_h + l]);
+
+                        {
+                            const uint ql0 = uint(data_a_packed16[ib0].ql[ql_h + l]);
+                            const uint ql1 = uint(data_a_packed16[ib1].ql[ql_h + l]);
+                            const uint ql2 = uint(data_a_packed16[ib2].ql[ql_h + l]);
+                            const uint ql3 = uint(data_a_packed16[ib3].ql[ql_h + l]);
+                            Q6K_ACCUM_F16( 0u,  0u,  0u, ds0);
+                            Q6K_ACCUM_F16( 1u,  8u,  8u, ds0);
+                            Q6K_ACCUM_F16(64u,  4u,  4u, ds2);
+                            Q6K_ACCUM_F16(65u, 12u, 12u, ds2);
+                        }
+                        {
+                            const uint ql0 = uint(data_a_packed16[ib0].ql[ql_h + 16u + l]);
+                            const uint ql1 = uint(data_a_packed16[ib1].ql[ql_h + 16u + l]);
+                            const uint ql2 = uint(data_a_packed16[ib2].ql[ql_h + 16u + l]);
+                            const uint ql3 = uint(data_a_packed16[ib3].ql[ql_h + 16u + l]);
+                            Q6K_ACCUM_F16(32u,  0u,  2u, ds1);
+                            Q6K_ACCUM_F16(33u,  8u, 10u, ds1);
+                            Q6K_ACCUM_F16(96u,  4u,  6u, ds3);
+                            Q6K_ACCUM_F16(97u, 12u, 14u, ds3);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Process one quadrant at a time in FP32 so the cold path adds no extra register pressure.
+            [[dont_unroll]] for (uint h = 0u; h < 2u; ++h) {
+                const uint k_h = k_blk + (h << 7u);
+                const uint ql_h = h << 5u;
+                const uint qh_h = h << 4u;
+                const uint sc_h = h << 2u;
+
+                [[dont_unroll]] for (uint is_b = 0u; is_b < 2u; ++is_b) {
+                    const int sc_sh = int(is_b << 3u);
+                    const uint l_base = is_b << 3u;
+
+                    [[dont_unroll]] for (uint q_id = 0u; q_id < 4u; ++q_id) {
+                        const vec4 ds = vec4(
+                            dequantize_q6_k_scale(ib0, d0_f, sc_h + q_id, sc_sh, 0u),
+                            dequantize_q6_k_scale(ib1, d1_f, sc_h + q_id, sc_sh, 0u),
+                            dequantize_q6_k_scale(ib2, d2_f, sc_h + q_id, sc_sh, 0u),
+                            dequantize_q6_k_scale(ib3, d3_f, sc_h + q_id, sc_sh, 0u));
+                        const uint ql_off = ql_h + ((q_id & 1u) << 4u);
+                        const uint ql_nib = (q_id >> 1u) << 2u;
+                        const uint qh_sh = q_id << 1u;
+                        const uint k_q = k_h + (q_id << 5u);
+
+                        [[dont_unroll]] for (uint j = 0u; j < 8u; ++j) {
+                            const uint l = l_base + j;
+                            const uint k0 = k_q + (l << 1u);
+                            const uint ql0 = uint(data_a_packed16[ib0].ql[ql_off + l]);
+                            const uint ql1 = uint(data_a_packed16[ib1].ql[ql_off + l]);
+                            const uint ql2 = uint(data_a_packed16[ib2].ql[ql_off + l]);
+                            const uint ql3 = uint(data_a_packed16[ib3].ql[ql_off + l]);
+                            const uint qh0 = uint(data_a_packed16[ib0].qh[qh_h + l]);
+                            const uint qh1 = uint(data_a_packed16[ib1].qh[qh_h + l]);
+                            const uint qh2 = uint(data_a_packed16[ib2].qh[qh_h + l]);
+                            const uint qh3 = uint(data_a_packed16[ib3].qh[qh_h + l]);
+
+                            ACCUM_K(k0 + 0u,
+                                float(int(dequantize_q6_k_bits(ql0, qh0, ql_nib, qh_sh)) - 32) * ds.x,
+                                float(int(dequantize_q6_k_bits(ql1, qh1, ql_nib, qh_sh)) - 32) * ds.y,
+                                float(int(dequantize_q6_k_bits(ql2, qh2, ql_nib, qh_sh)) - 32) * ds.z,
+                                float(int(dequantize_q6_k_bits(ql3, qh3, ql_nib, qh_sh)) - 32) * ds.w);
+                            ACCUM_K(k0 + 1u,
+                                float(int(dequantize_q6_k_bits(ql0, qh0, ql_nib + 8u, qh_sh + 8u)) - 32) * ds.x,
+                                float(int(dequantize_q6_k_bits(ql1, qh1, ql_nib + 8u, qh_sh + 8u)) - 32) * ds.y,
+                                float(int(dequantize_q6_k_bits(ql2, qh2, ql_nib + 8u, qh_sh + 8u)) - 32) * ds.z,
+                                float(int(dequantize_q6_k_bits(ql3, qh3, ql_nib + 8u, qh_sh + 8u)) - 32) * ds.w);
+                        }
+                    }
+                }
+            }
+        }
+#undef Q6K_ACCUM_F16
+#undef Q6K_DS_F16
+#else
+#if QUANT_K > DEQUANT_SUBBLOCK_K
+        [[dont_unroll]] for (uint is = 0u; is < uint(QUANT_K / DEQUANT_SUBBLOCK_K); ++is) {
+#else
+        const uint is = 0u;
+        {
+#endif
+            const vec2 dm0 = get_subblock_dm(ib0, is, 0u);
+            const vec2 dm1 = get_subblock_dm(ib1, is, 0u);
+            const vec2 dm2 = get_subblock_dm(ib2, is, 0u);
+            const vec2 dm3 = get_subblock_dm(ib3, is, 0u);
+            const uint iqs_base = is * uint(DEQUANT_SUBBLOCK_K);
+
+            [[dont_unroll]] for (uint l = 0u; l < uint(DEQUANT_SUBBLOCK_K); l += 4u) {
+                const uint iqs = iqs_base + l;
+                const vec4 a0 = fma(dequantize4_unscaled(ib0, iqs, 0u), vec4(dm0.x), vec4(dm0.y));
+                const vec4 a1 = fma(dequantize4_unscaled(ib1, iqs, 0u), vec4(dm1.x), vec4(dm1.y));
+                const vec4 a2 = fma(dequantize4_unscaled(ib2, iqs, 0u), vec4(dm2.x), vec4(dm2.y));
+                const vec4 a3 = fma(dequantize4_unscaled(ib3, iqs, 0u), vec4(dm3.x), vec4(dm3.y));
+
+                const uint k0 = k_blk + iqs;
+                ACCUM_K(k0 + 0u, a0.x, a1.x, a2.x, a3.x);
+                ACCUM_K(k0 + 1u, a0.y, a1.y, a2.y, a3.y);
+                ACCUM_K(k0 + 2u, a0.z, a1.z, a2.z, a3.z);
+                ACCUM_K(k0 + 3u, a0.w, a1.w, a2.w, a3.w);
+            }
+        }
+#endif
+    }
+#endif
+
+    const uint d_base = batch_idx * p.batch_stride_d + col0 * p.stride_d + row0;
+
+    if (row0 + 3u < p.M) {
+#define STORE_COL_FULL(C_OFF, V0, V1, V2, V3) \
+        if (col0 + (C_OFF) < p.N) { \
+            const uint di = d_base + (C_OFF) * p.stride_d; \
+            data_d[di + 0u] = (V0); \
+            data_d[di + 1u] = (V1); \
+            data_d[di + 2u] = (V2); \
+            data_d[di + 3u] = (V3); \
+        }
+        STORE_COL_FULL(0u, c0_0.x, c1_0.x, c2_0.x, c3_0.x);
+        STORE_COL_FULL(1u, c0_0.y, c1_0.y, c2_0.y, c3_0.y);
+        STORE_COL_FULL(2u, c0_0.z, c1_0.z, c2_0.z, c3_0.z);
+        STORE_COL_FULL(3u, c0_0.w, c1_0.w, c2_0.w, c3_0.w);
+        STORE_COL_FULL(4u, c0_1.x, c1_1.x, c2_1.x, c3_1.x);
+        STORE_COL_FULL(5u, c0_1.y, c1_1.y, c2_1.y, c3_1.y);
+        STORE_COL_FULL(6u, c0_1.z, c1_1.z, c2_1.z, c3_1.z);
+        STORE_COL_FULL(7u, c0_1.w, c1_1.w, c2_1.w, c3_1.w);
+#undef STORE_COL_FULL
+    } else {
+#define STORE_COL_TAIL(C_OFF, V0, V1, V2, V3) \
+        if (col0 + (C_OFF) < p.N) { \
+            const uint di = d_base + (C_OFF) * p.stride_d; \
+            data_d[di + 0u] = (V0); \
+            if (row0 + 1u < p.M) { data_d[di + 1u] = (V1); } \
+            if (row0 + 2u < p.M) { data_d[di + 2u] = (V2); } \
+        }
+        STORE_COL_TAIL(0u, c0_0.x, c1_0.x, c2_0.x, c3_0.x);
+        STORE_COL_TAIL(1u, c0_0.y, c1_0.y, c2_0.y, c3_0.y);
+        STORE_COL_TAIL(2u, c0_0.z, c1_0.z, c2_0.z, c3_0.z);
+        STORE_COL_TAIL(3u, c0_0.w, c1_0.w, c2_0.w, c3_0.w);
+        STORE_COL_TAIL(4u, c0_1.x, c1_1.x, c2_1.x, c3_1.x);
+        STORE_COL_TAIL(5u, c0_1.y, c1_1.y, c2_1.y, c3_1.y);
+        STORE_COL_TAIL(6u, c0_1.z, c1_1.z, c2_1.z, c3_1.z);
+        STORE_COL_TAIL(7u, c0_1.w, c1_1.w, c2_1.w, c3_1.w);
+#undef STORE_COL_TAIL
+    }
+}

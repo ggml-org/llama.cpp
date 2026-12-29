@@ -1,0 +1,55 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Transpose and FP16-pack B [K, N, batch] -> B_T [ROUNDUP(N, 8), K, batch] in 4x4 register tiles with zero-padded tail columns.
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+#if defined(DATA_B_F16)
+#define B_VEC4 f16vec4
+#else
+#define B_VEC4 vec4
+#endif
+
+layout(binding = 0) readonly buffer BIn { B_VEC4 data_in[]; };
+layout(binding = 1) writeonly buffer BOut { f16vec4 data_out[]; };
+
+layout(push_constant) uniform parameter {
+    uint K;
+    uint N;
+    uint N_pad4;      // N_pad / 4 (always even)
+    uint stride_b4;   // src1 row stride in vec4 units (= K / 4)
+    uint stride_b2_4; // src1 nb[2] in vec4 units
+    uint stride_b3_4; // src1 nb[3] in vec4 units
+    uint ne12;
+    uint base_z;
+} p;
+
+void main() {
+    const uint k4 = gl_GlobalInvocationID.x;
+    const uint n4 = gl_GlobalInvocationID.y;
+    const uint k0 = k4 << 2u;
+    const uint n0 = n4 << 2u;
+    if (k0 >= p.K || n4 >= p.N_pad4) {
+        return;
+    }
+
+    const uint batch_idx = gl_WorkGroupID.z + p.base_z;
+    const uint i2 = batch_idx % p.ne12;
+    const uint i3 = batch_idx / p.ne12;
+    const uint src_base4 = i2 * p.stride_b2_4 + i3 * p.stride_b3_4 + k4;
+
+    const f16vec4 r0 = (n0 + 0u < p.N) ? f16vec4(data_in[src_base4 + (n0 + 0u) * p.stride_b4]) : f16vec4(0.0);
+    const f16vec4 r1 = (n0 + 1u < p.N) ? f16vec4(data_in[src_base4 + (n0 + 1u) * p.stride_b4]) : f16vec4(0.0);
+    const f16vec4 r2 = (n0 + 2u < p.N) ? f16vec4(data_in[src_base4 + (n0 + 2u) * p.stride_b4]) : f16vec4(0.0);
+    const f16vec4 r3 = (n0 + 3u < p.N) ? f16vec4(data_in[src_base4 + (n0 + 3u) * p.stride_b4]) : f16vec4(0.0);
+
+    const uint dst_base4 = batch_idx * p.K * p.N_pad4 + n4;
+    data_out[dst_base4 + (k0 + 0u) * p.N_pad4] = f16vec4(r0.x, r1.x, r2.x, r3.x);
+    data_out[dst_base4 + (k0 + 1u) * p.N_pad4] = f16vec4(r0.y, r1.y, r2.y, r3.y);
+    data_out[dst_base4 + (k0 + 2u) * p.N_pad4] = f16vec4(r0.z, r1.z, r2.z, r3.z);
+    data_out[dst_base4 + (k0 + 3u) * p.N_pad4] = f16vec4(r0.w, r1.w, r2.w, r3.w);
+}
