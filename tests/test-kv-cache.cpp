@@ -809,6 +809,10 @@ int main() {
                 m->hparams.n_embd = 32;
                 m->hparams.n_embd_head_k_full = 32;
                 m->hparams.n_embd_head_v_full = 32;
+                // Real Cascade 3 / nemotron_h_moe GGUFs carry unused legacy rope.dimension_count = 84
+                // with default rope_pattern = 1 even though the architecture is pure NoPE.
+                m->hparams.n_rot_full = 84;
+                m->hparams.rope_pattern.fill(1);
                 m->hparams.n_head_arr.fill(0);
                 m->hparams.n_head_kv_arr.fill(0);
                 m->hparams.is_recr_impl.fill(0);
@@ -821,6 +825,27 @@ int main() {
                 m->hparams.ssm_d_state = 8;
                 m->hparams.ssm_dt_rank = 4;
                 m->hparams.ssm_n_group = 2;  // conv_dim = 16 + 2*2*8 = 48 -> r_elems = 3*48 = 144, s_elems = 16*8 = 128
+
+                // Pure-NoPE nemotron_h_moe must report n_rot_layer == 0 despite unused rope.dimension_count = 84
+                GGML_ASSERT(llama_model_rope_type(m.get()) == LLAMA_ROPE_TYPE_NONE);
+                GGML_ASSERT(llama_model_n_rot_layer(m.get(), 2) == 0);
+                GGML_ASSERT(llama_model_n_rot_layer(m.get(), 5) == 0);
+                GGML_ASSERT(llama_model_n_rot_layer(m.get(), -1) == 0);
+                GGML_ASSERT(llama_model_n_rot_layer(m.get(), 6) == 0);
+
+                // RoPE-enabled arch must still honor per-layer rope_pattern and router_layer NoPE guards
+                {
+                    std::unique_ptr<llama_model> m_rope(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                    init_model(*m_rope, 3);
+                    m_rope->hparams.n_rot_full = 64;
+                    m_rope->hparams.rope_pattern.fill(1);
+                    m_rope->hparams.rope_pattern[1] = 0; // per-layer NoPE
+                    m_rope->hparams.router_layer = 2;    // router layer NoPE
+                    GGML_ASSERT(llama_model_rope_type(m_rope.get()) == LLAMA_ROPE_TYPE_NORM);
+                    GGML_ASSERT(llama_model_n_rot_layer(m_rope.get(), 0) == 64);
+                    GGML_ASSERT(llama_model_n_rot_layer(m_rope.get(), 1) == 0);
+                    GGML_ASSERT(llama_model_n_rot_layer(m_rope.get(), 2) == 0);
+                }
 
                 // Verify model getters distinguish Mamba2 vs MoE-only vs Attention!
                 GGML_ASSERT(!llama_model_has_kv_layer(m.get(), 0) &&  llama_model_is_recurrent_layer(m.get(), 0));

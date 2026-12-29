@@ -3444,6 +3444,9 @@ uint32_t llama_model_n_rot_layer(const struct llama_model * model, int32_t il) {
     if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
         return 0;
     }
+    if (llama_model_rope_type(model) == LLAMA_ROPE_TYPE_NONE || !model->hparams.has_rope((uint32_t) il)) {
+        return 0;
+    }
     return model->hparams.n_rot((uint32_t) il);
 }
 
