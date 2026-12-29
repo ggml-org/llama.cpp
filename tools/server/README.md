@@ -829,6 +829,8 @@ This endpoint also supports multimodal embeddings. See the documentation for the
 
 `pool_unit`: Unit of the `pool_groups` ranges, `token` (default) or `byte`. With `token`, the positions are the ones returned by `/tokenize` with `add_special: true`. With `byte`, the positions are byte offsets in `content` (a string), and a range covers every token that it overlaps. If the tokenizer changes the text (for example, WordPiece removes accents), `byte` returns an error and `token` must be used.
 
+`lora`: A list of LoRA adapters to apply to this request, in the same format as the `lora` field of `/completion`. It is also accepted by `/v1/embeddings`.
+
 Example:
 
 ```json

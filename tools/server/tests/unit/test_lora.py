@@ -167,6 +167,120 @@ def test_lora_prompt_cache():
     assert res["content"] == expected_one
 
 
+EMBD_ENDPOINTS = [
+    # (endpoint, name of the input field)
+    ("/v1/embeddings", "input"),
+    ("/embedding", "content"),
+]
+
+EMBD_PROMPT = "Look in thy glass and tell the face thou viewest"
+
+
+def embd_vector(res, endpoint: str, index: int = 0) -> list[float]:
+    assert res.status_code == 200
+    if endpoint == "/v1/embeddings":
+        return res.body["data"][index]["embedding"]
+    return res.body[index]["embedding"][0]
+
+
+def embd_max_diff(a: list[float], b: list[float]) -> float:
+    assert len(a) == len(b)
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def embd_server():
+    global server
+    server.server_embeddings = True
+    server.pooling = "mean"
+    server.n_slots = 4
+    return server
+
+
+@pytest.mark.parametrize("endpoint,field", EMBD_ENDPOINTS)
+def test_lora_embeddings_per_request(endpoint: str, field: str):
+    embd_server().start()
+
+    def set_global_lora(scale: float):
+        res = server.make_request("POST", "/lora-adapters", data=[{"id": 0, "scale": scale}])
+        assert res.status_code == 200
+
+    def get_global_scale() -> float:
+        res = server.make_request("GET", "/lora-adapters")
+        assert res.status_code == 200
+        return res.body[0]["scale"]
+
+    def embed(lora=None) -> list[float]:
+        data = {field: EMBD_PROMPT}
+        if lora is not None:
+            data["lora"] = lora
+        return embd_vector(server.make_request("POST", endpoint, data=data), endpoint)
+
+    # reference: the same scale set globally
+    set_global_lora(0.0)
+    ref_zero = embed()
+    set_global_lora(1.0)
+    ref_one = embed()
+    assert embd_max_diff(ref_zero, ref_one) > 1e-3
+
+    # global scale 0, request scale 1
+    set_global_lora(0.0)
+    assert embd_max_diff(embed(lora=[{"id": 0, "scale": 1.0}]), ref_one) < 1e-4
+    assert get_global_scale() == 0.0
+    assert embd_max_diff(embed(), ref_zero) < 1e-4
+
+    # global scale 1, request scale 0
+    set_global_lora(1.0)
+    assert embd_max_diff(embed(lora=[{"id": 0, "scale": 0.0}]), ref_zero) < 1e-4
+    assert get_global_scale() == 1.0
+    assert embd_max_diff(embed(), ref_one) < 1e-4
+
+    # an empty list uses the global scale, and so does null
+    for lora in ([], None):
+        res = server.make_request("POST", endpoint, data={field: EMBD_PROMPT, "lora": lora})
+        assert embd_max_diff(embd_vector(res, endpoint), ref_one) < 1e-4
+
+    # every input of a request uses the request scale
+    res = server.make_request("POST", endpoint, data={
+        field: ["Shall I compare thee", EMBD_PROMPT],
+        "lora": [{"id": 0, "scale": 0.0}],
+    })
+    assert embd_max_diff(embd_vector(res, endpoint, 1), ref_zero) < 1e-4
+    assert embd_max_diff(embd_vector(res, endpoint, 0), ref_zero) > 1e-3
+
+
+@pytest.mark.parametrize("endpoint,field", EMBD_ENDPOINTS)
+def test_lora_embeddings_parallel(endpoint: str, field: str):
+    embd_server().start()
+
+    scales = [0.0, 1.0, 0.3, 0.7, 1.0, 0.0, 0.3, 0.7]
+
+    def embed(scale: float):
+        return server.make_request("POST", endpoint, data={
+            field: EMBD_PROMPT,
+            "lora": [{"id": 0, "scale": scale}],
+        })
+
+    # one request at a time
+    solo = [embd_vector(embed(scale), endpoint) for scale in scales]
+    assert embd_max_diff(solo[0], solo[1]) > 1e-3
+
+    # all at once, so that several slots are busy together
+    results = parallel_function_calls([(embed, (scale,)) for scale in scales])
+    for res, expected in zip(results, solo):
+        assert embd_max_diff(embd_vector(res, endpoint), expected) < 1e-4
+
+
+@pytest.mark.parametrize("endpoint,field", EMBD_ENDPOINTS)
+def test_lora_embeddings_invalid_type(endpoint: str, field: str):
+    embd_server().start()
+    # same status and error type as for the completion endpoints
+    for lora in ("foo", 1, {"id": 0, "scale": 1.0}):
+        res = server.make_request("POST", endpoint, data={field: EMBD_PROMPT, "lora": lora})
+        assert res.status_code == 400
+        assert res.body["error"]["type"] == "invalid_request_error"
+        assert "'lora' must be an array" in res.body["error"]["message"]
+
+
 @pytest.mark.skipif(not is_slow_test_allowed(), reason="skipping slow test")
 def test_with_big_model():
     server = ServerProcess()

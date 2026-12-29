@@ -7398,6 +7398,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
+    std::map<int, float> lora;
+    if (body.contains("lora") && !body.at("lora").is_null()) {
+        if (!body.at("lora").is_array()) {
+            res->error(format_error_response("'lora' must be an array of objects with 'id' and 'scale' fields", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        lora = parse_lora_request(body.at("lora"));
+    }
+
     // create and queue the task
     json responses = json::array();
     auto & rd = res->rd;
@@ -7412,6 +7421,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
             // OAI-compat
             task.params.res_type = res_type;
             task.params.embd_normalize = embd_normalize;
+            task.params.lora = lora;
             task.pool.span   = pool_span;
             task.pool.groups = pool_groups;
 
