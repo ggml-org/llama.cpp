@@ -246,7 +246,8 @@ public:
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+    // if purge == true, also remove the positions of a sequence that are older than the ones overwritten by the ubatch
+    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool purge = true);
 
     //
     // input API
