@@ -48,10 +48,13 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im, 
         const vec4 qs64_hi4 = vec4(unpack8(((qs64_u32 >> 4) & 0x0F0F0F0F) | ((qh & 0x20202020) >> 1)));
 
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            const vec4 by10 =  load_b_vec4((j*p.batch_stride_b + b_offset + y1_idx) / 4    );
-            const vec4 by132 = load_b_vec4((j*p.batch_stride_b + b_offset + y1_idx) / 4 + 8);
-            const vec4 by20 =  load_b_vec4((j*p.batch_stride_b + b_offset + y2_idx) / 4    );
-            const vec4 by232 = load_b_vec4((j*p.batch_stride_b + b_offset + y2_idx) / 4 + 8);
+            // vec2 loads, because the batch stride can be a multiple of 2 but not of 4
+            const uint b1_idx = (j*p.batch_stride_b + b_offset + y1_idx) / 2;
+            const uint b2_idx = (j*p.batch_stride_b + b_offset + y2_idx) / 2;
+            const vec4 by10 =  vec4(load_b_vec2(b1_idx     ), load_b_vec2(b1_idx +  1));
+            const vec4 by132 = vec4(load_b_vec2(b1_idx + 16), load_b_vec2(b1_idx + 17));
+            const vec4 by20 =  vec4(load_b_vec2(b2_idx     ), load_b_vec2(b2_idx +  1));
+            const vec4 by232 = vec4(load_b_vec2(b2_idx + 16), load_b_vec2(b2_idx + 17));
 
             const FLOAT_TYPE sx = dot(by10, qs0_lo4);
             const FLOAT_TYPE sy = dot(by132, qs0_hi4);
