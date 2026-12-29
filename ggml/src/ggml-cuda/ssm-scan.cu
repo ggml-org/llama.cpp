@@ -396,6 +396,7 @@ static __global__ void __launch_bounds__(128, 1) ssm_scan_f32_tree_8(
         }
     }
 
+    float sums[8];
     __shared__ float saved[6][4][128];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -419,10 +420,14 @@ static __global__ void __launch_bounds__(128, 1) ssm_scan_f32_tree_8(
             state[j] = fmaf(bv, xdt, __fmul_rn(state[j], da));
             sum += state[j] * cv;
         }
-        sum = warp_reduce_sum<WARP_SIZE, true>(sum);
-        if (lane == 0) {
-            y[i*stride_y + channel] = sum;
-        }
+        sums[i] = sum;
+    }
+
+    // Four lanes per verification row, with the original lane-zero sum order.
+    static_assert(WARP_SIZE == 32);
+    const float result = warp_reduce_scatter(sums, lane);
+    if ((lane & 3) == 0) {
+        y[(lane >> 2)*stride_y + channel] = result;
     }
 }
 #endif

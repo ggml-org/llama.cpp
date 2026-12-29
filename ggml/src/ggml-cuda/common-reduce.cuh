@@ -96,6 +96,35 @@ static __device__ __forceinline__ float warp_reduce_sum(float x) {
     return warp_reduce_sum_impl<float, width, only_lane0_is_used>(x);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Reduce several outputs across a warp. At each XOR step the two halves
+// keep complementary outputs, so both the lane group and the number of
+// live sums halve. Add the lower half first, as in lane zero of warp_reduce_sum.
+// Output i occupies the group starting at lane i*(WARP_SIZE/n).
+// Read lane zero of each group to reproduce the original lane-zero result.
+template <int n>
+static __device__ __forceinline__ float warp_reduce_scatter(float (&sums)[n], const unsigned lane) {
+    static_assert(n > 0 && n <= WARP_SIZE && (n & (n - 1)) == 0);
+#pragma unroll
+    for (int span = n/2; span > 0; span >>= 1) {
+        const int offset = span*(WARP_SIZE/n);
+        const bool high = (lane & offset) != 0;
+#pragma unroll
+        for (int i = 0; i < span; ++i) {
+            const float lo = sums[i];
+            const float hi = sums[i + span];
+            const float peer = ggml_cuda_shfl_xor(high ? lo : hi, offset);
+            sums[i] = high ? peer + hi : lo + peer;
+        }
+    }
+    if constexpr (n == WARP_SIZE) {
+        return sums[0];
+    } else {
+        return warp_reduce_sum<WARP_SIZE/n>(sums[0]);
+    }
+}
+#endif
+
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
     a.x = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.x);

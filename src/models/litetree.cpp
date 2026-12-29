@@ -2,6 +2,7 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -179,6 +180,8 @@ struct llama_litetree_scorer {
     uint32_t vocab_size;
     ggml_context_ptr ctx;
     ggml_backend_sched_ptr sched;
+    ggml_backend_t async_backend = nullptr;
+    ggml_backend_buffer_ptr staging;
     ggml_cgraph * graph;
     ggml_tensor * hidden, * candidates, * parents, * features, * historical, * result;
 };
@@ -220,13 +223,51 @@ llama_litetree_scorer * llama_litetree_scorer_init(llama_context * draft) {
     }
     // Upload the proposal inputs directly to the scorer's device.
     const auto device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w.wh->buffer));
-    if (auto * backend = draft->backend_from_dev(device)) {
+    auto * backend = draft->backend_from_dev(device);
+    if (backend) {
         for (auto * input : {state->hidden, state->candidates, state->parents, state->features, state->historical}) {
             ggml_backend_sched_set_tensor_backend(state->sched.get(), input, backend);
         }
     }
     if (!ggml_backend_sched_alloc_graph(state->sched.get(), state->graph)) {
         return nullptr;
+    }
+
+    // The scorer keeps this allocation for its lifetime. Order transfers and computation on one
+    // backend only if the entire graph, including tables and directly transferred tensors, is local.
+    if (backend && ggml_backend_sched_get_n_splits(state->sched.get()) == 1 &&
+            ggml_backend_sched_get_tensor_backend(state->sched.get(), state->result) == backend) {
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(device, &props);
+        const auto buft = ggml_backend_get_default_buffer_type(backend);
+        const auto local = [buft](const ggml_tensor * t) {
+            const auto buf = t->view_src ? t->view_src->buffer : t->buffer;
+            return buf && ggml_backend_buffer_get_type(buf) == buft;
+        };
+        const auto weights = {w.wh, w.wm, w.mlp0, w.b0, w.mk, w.mlp2, w.b2, w.parent, w.value, w.mp, w.g, w.gh};
+        const auto io = {state->hidden, state->candidates, state->parents, state->features, state->historical, state->result};
+        if (props.caps.async && props.caps.host_buffer && props.caps.fast_async_host_input &&
+                std::all_of(weights.begin(), weights.end(), local) &&
+                std::all_of(io.begin(), io.end(), [&](ggml_tensor * t) {
+                    return local(t) && ggml_backend_sched_get_tensor_backend(state->sched.get(), t) == backend;
+                })) {
+            // The caller's small arrays usually live on the stack. Stage them in
+            // host memory supplied by this backend so the transfers can queue.
+            if (auto * host = ggml_backend_dev_host_buffer_type(device)) {
+                size_t bytes = 0;
+                for (auto * t : io) {
+                    bytes += ggml_nbytes(t);
+                }
+                state->staging.reset(ggml_backend_buft_alloc_buffer(host, bytes));
+                if (state->staging && ggml_backend_buffer_get_type(state->staging.get()) == host &&
+                        ggml_backend_buffer_is_host(state->staging.get())) {
+                    state->async_backend = backend;
+                } else {
+                    // The device may have returned ordinary CPU memory instead.
+                    state->staging.reset();
+                }
+            }
+        }
     }
     return state.release();
 }
@@ -244,12 +285,43 @@ bool llama_litetree_score(llama_litetree_scorer * scorer, const float * hidden, 
     if (std::any_of(candidates, candidates + top_k*depth, invalid) || std::any_of(parents, parents + rows, invalid)) {
         return false;
     }
-    auto upload = [](ggml_tensor * t, const void * data) { ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t)); };
-    upload(scorer->hidden, hidden);
-    upload(scorer->candidates, candidates);
-    upload(scorer->parents, parents);
-    upload(scorer->features, features);
-    upload(scorer->historical, historical);
+    const auto backend = scorer->async_backend;
+    auto * cursor = backend ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(scorer->staging.get())) : nullptr;
+    const auto upload = [&](ggml_tensor * t, const void * data) {
+        if (backend) {
+            std::memcpy(cursor, data, ggml_nbytes(t));
+            ggml_backend_tensor_set_async(backend, t, cursor, 0, ggml_nbytes(t));
+            cursor += ggml_nbytes(t);
+        } else {
+            ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+        }
+    };
+    const auto upload_inputs = [&]() {
+        upload(scorer->hidden, hidden);
+        upload(scorer->candidates, candidates);
+        upload(scorer->parents, parents);
+        upload(scorer->features, features);
+        upload(scorer->historical, historical);
+    };
+    if (backend) {
+        // Keep the staging area alive until the stream is drained on all paths,
+        // including allocation failures during graph submission.
+        struct stream_guard {
+            ggml_backend_t backend;
+            ~stream_guard() { ggml_backend_synchronize(backend); }
+        };
+        {
+            const stream_guard guard{backend};
+            upload_inputs();
+            if (ggml_backend_sched_graph_compute_async(scorer->sched.get(), scorer->graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_tensor_get_async(backend, scorer->result, cursor, 0, ggml_nbytes(scorer->result));
+        }
+        std::memcpy(result, cursor, ggml_nbytes(scorer->result));
+        return true;
+    }
+    upload_inputs();
     if (ggml_backend_sched_graph_compute(scorer->sched.get(), scorer->graph) != GGML_STATUS_SUCCESS) {
         return false;
     }

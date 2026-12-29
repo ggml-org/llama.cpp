@@ -188,22 +188,23 @@ public:
         return res;
     }
 
-    // copy the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
-    llama_kv_cells cp(const std::vector<uint32_t> & idxs) const {
-        llama_kv_cells res;
+    // Trial placement needs only the cell data. The live cache maintains
+    // the used-cell and sequence indices when restoring these entries.
+    struct saved_cell {
+        llama_pos         pos;
+        llama_kv_cell_ext ext;
+        seq_set_t         seq;
+    };
 
-        res.resize(idxs.size());
+    using snapshot = std::vector<saved_cell>;
 
-        for (uint32_t j = 0; j < idxs.size(); ++j) {
-            const auto idx = idxs[j];
-
-            res.pos[j] = pos[idx];
-            res.ext[j] = ext[idx];
-            res.seq[j] = seq[idx];
-
+    snapshot cp(const std::vector<uint32_t> & idxs) const {
+        snapshot res;
+        res.reserve(idxs.size());
+        for (const auto idx : idxs) {
             assert(shift[idx] == 0);
+            res.push_back({ pos[idx], ext[idx], seq[idx] });
         }
-
         return res;
     }
 
@@ -239,17 +240,17 @@ public:
     }
 
     // set the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
-    void set(const std::vector<uint32_t> & idxs, const llama_kv_cells & other) {
-        assert(idxs.size() == other.pos.size());
+    void set(const std::vector<uint32_t> & idxs, const snapshot & other) {
+        assert(idxs.size() == other.size());
 
-        for (uint32_t j = 0; j < other.pos.size(); ++j) {
+        for (uint32_t j = 0; j < other.size(); ++j) {
             const auto idx = idxs[j];
 
-            if (pos[idx] == -1 && other.pos[j] != -1) {
+            if (pos[idx] == -1 && other[j].pos != -1) {
                 used.insert(idx);
             }
 
-            if (pos[idx] != -1 && other.pos[j] == -1) {
+            if (pos[idx] != -1 && other[j].pos == -1) {
                 used.erase(idx);
             }
 
@@ -257,9 +258,9 @@ public:
                 seq_pos_rm(idx);
             }
 
-            pos[idx] = other.pos[j];
-            ext[idx] = other.ext[j];
-            seq[idx] = other.seq[j];
+            pos[idx] = other[j].pos;
+            ext[idx] = other[j].ext;
+            seq[idx] = other[j].seq;
 
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
@@ -382,6 +383,12 @@ public:
         assert(seq_id >= 0);
 
         return seq[i].test(seq_id);
+    }
+
+    // Physical cell membership, one bit per cell. An unallocated sequence has no members.
+    const std::vector<uint64_t> & seq_bits_get(llama_seq_id seq_id) const {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+        return seq_bits[seq_id];
     }
 
     // the (pos, cell) pairs of sequence seq_id, ordered by position

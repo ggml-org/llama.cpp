@@ -245,14 +245,13 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
         // and then you're left with the resulting x tensor.
         // For simultaneous sequences, all sequences need to have the same length.
         xBC = ggml_ssm_conv(ctx0, conv_x, model.layers[il].ssm_conv1d);
+        xBC = ggml_add(ctx0, xBC, model.layers[il].ssm_conv1d_b);
+        xBC = ggml_silu(ctx0, xBC);
+
         if (ubatch.tree) {
+            // Keep the per-channel bias and SiLU next to the convolution for backend fusion.
             xBC = ggml_reshape_3d(ctx0, xBC, xBC->ne[0], n_seq_tokens, n_seqs);
         }
-
-        // bias
-        xBC = ggml_add(ctx0, xBC, model.layers[il].ssm_conv1d_b);
-
-        xBC = ggml_silu(ctx0, xBC);
     }
 
     // ssm

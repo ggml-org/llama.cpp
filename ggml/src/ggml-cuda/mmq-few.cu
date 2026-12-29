@@ -2179,7 +2179,13 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
             return 0;
         }
         if (cc == GGML_CUDA_CC_GB10) {
-            return fp4 ? 8 : 9; // 8-bit src1 only gains from 9 columns
+#ifdef _WIN32
+            // On RTX Spark, wide NVFP4 projections benefit from W4A8 MMA at eight columns.
+            if (ne00 >= 4096) {
+                return 8;
+            }
+#endif
+            return fp4 ? 8 : 9;
         }
         return fp4 ? 6 : 7;
     }

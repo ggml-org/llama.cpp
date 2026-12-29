@@ -4,6 +4,77 @@
 #include "mmf.cuh"
 #include "mmid.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The usual 32-row MMF tile leaves most SMs idle on short router projections.
+// Use one 16x8 MMA tile per CTA and stage four adjacent floats per thread.
+// Keep the original K stripe assigned to each warp and reduce in warp order.
+static __global__ void mul_mat_f_router_8(const float * __restrict__ x, const float * __restrict__ y,
+                                          float * __restrict__ dst, const int rows) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    constexpr int nw = 8;
+    constexpr int ld = 36;
+    __shared__ __align__(16) float panel[nw][24][ld];
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int row0 = blockIdx.x * 16;
+    const int g = lane / 8;
+    const int offset = 4 * (lane % 8);
+
+    tile<16, 8, float> c;
+#pragma unroll 2
+    for (int col = warp * 32; col < 4096; col += nw * 32) {
+        float4 a[4], b[2];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            a[i] = *(const float4 *) (x + (row0 + 4*i + g)*4096 + col + offset);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            b[j] = *(const float4 *) (y + (4*j + g)*4096 + col + offset);
+        }
+        ggml_cuda_syncwarp();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            *(float4 *) &panel[warp][4*i + g][offset] = a[i];
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            *(float4 *) &panel[warp][16 + 4*j + g][offset] = b[j];
+        }
+        ggml_cuda_syncwarp();
+#pragma unroll
+        for (int k = 0; k < 32; k += 8) {
+            tile<16, 8, float> ta;
+            tile< 8, 8, float> tb;
+            load_ldmatrix(ta, &panel[warp][ 0][k], ld);
+            load_ldmatrix(tb, &panel[warp][16][k], ld);
+            mma(c, ta, tb);
+        }
+    }
+
+    // One warp per fragment element. Each lane sums its eight partials
+    // in the same order as the generic MMF kernel.
+    __shared__ float partial[nw][4][32];
+#pragma unroll
+    for (int l = 0; l < c.ne; ++l) {
+        partial[warp][l][lane] = c.x[l];
+    }
+    __syncthreads();
+    if (warp < 4) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < nw; ++w) {
+            sum += partial[w][warp][lane];
+        }
+        dst[c.get_j(warp)*rows + row0 + c.get_i(warp)] = sum;
+    }
+#else
+    GGML_UNUSED_VARS(x, y, dst, rows);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif
+
 static __forceinline__ int mmf_get_rows_per_block(const int cc) {
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
         return MMF_ROWS_PER_BLOCK_CDNA;
@@ -108,6 +179,15 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (cc == GGML_CUDA_CC_GB10 && !ids && ne00 == 4096 && ne01 >= 128 && ne01 <= 512 &&
+                    ne01 % 32 == 0 && ne1 == 8 && ne2 == 1 && ne3 == 1 && ne02 == 1 && ne03 == 1 &&
+                    s01 == ne00 && s11 == ne00 && s1 == ne01 &&
+                    (uintptr_t(src0_d) | uintptr_t(src1_d)) % 16 == 0) {
+                mul_mat_f_router_8<<<ne01/16, dim3(32, 8), 0, ctx.stream()>>>(src0_d, src1_d, dst_d, ne01);
+                return;
+            }
+#endif
             constexpr int vals_per_T = 1;
             mul_mat_f_switch_rows_per_block<float>(
                 rows_per_block, src0_d, src1_d, ids_d, dst_d, ne00/vals_per_T, ne01, ncols_dst, s01/vals_per_T, stride_col_y/vals_per_T, stride_col_dst,

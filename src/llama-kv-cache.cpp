@@ -944,12 +944,22 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
 
+    // A single ubatch in a non-SWA cache only reserves empty cells. No later
+    // search needs to see the placement, so skip the trial write and rollback.
+    if (ubatches.size() == 1 && n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE) {
+        auto sinfo = find_slot(ubatches.front(), false);
+        if (!sinfo.empty()) {
+            res.push_back(std::move(sinfo));
+        }
+        return res;
+    }
+
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
 
         std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
 
-        std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
+        std::vector<llama_kv_cells::snapshot> v_cells; // cells before placing the ubatch
     };
 
     // remember the old state of the cells so we can restore it in the end
@@ -1851,6 +1861,63 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
     }
 }
 
+// The caller selects a physical-column, causal mask without SWA, M-RoPE or ALiBi.
+// Only positions at or beyond the root need a separate decision per query.
+template<typename T>
+static bool llama_try_set_tree_mask(
+        const llama_ubatch & ubatch, const std::vector<llama_kv_cells> & streams,
+        const std::vector<uint32_t> & seq_to_stream, int64_t n_kv, T * dst, T keep, T drop) {
+    const auto * tree = ubatch.tree.get();
+    if (!tree || !ubatch.pos || !ubatch.seq_id || !ubatch.n_seq_id ||
+            tree->root < 0 || tree->n_nodes < 1 || tree->n_nodes > llama_tree_batch::max_nodes ||
+            ubatch.n_tokens != uint32_t(tree->n_nodes) || ubatch.n_pos != 1 || ubatch.n_seqs_unq != 1 ||
+            tree->seq_id < 0 || tree->seq_id >= LLAMA_MAX_SEQ || size_t(tree->seq_id) >= seq_to_stream.size() ||
+            seq_to_stream[tree->seq_id] >= streams.size()) {
+        return false;
+    }
+    const auto & cells = streams[seq_to_stream[tree->seq_id]];
+    if (ubatch.pos[0] != tree->root || n_kv <= 0 || uint64_t(n_kv) > cells.size()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.n_seq_id[i] != 1 || !ubatch.seq_id[i] ||
+                ubatch.seq_id[i][0] != tree->seq_id || ubatch.pos[i] < tree->root) {
+            return false;
+        }
+    }
+
+    const auto & bits = cells.seq_bits_get(tree->seq_id);
+    const size_t n_cols = size_t(n_kv);
+    for (size_t col = 0; col < n_cols; col += 64) {
+        const uint64_t word = col/64 < bits.size() ? bits[col/64] : 0;
+        const size_t count = std::min<size_t>(64, n_cols - col);
+        if (word == 0 || word == UINT64_MAX) {
+            std::fill_n(dst + col, count, word ? keep : drop);
+        } else {
+            for (size_t j = 0; j < count; ++j) {
+                dst[col + j] = word & (uint64_t(1) << j) ? keep : drop;
+            }
+        }
+    }
+    for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+        std::copy_n(dst, n_cols, dst + i*n_cols);
+    }
+
+    const auto & positions = cells.seq_pos_get(tree->seq_id);
+    for (auto it = positions.lower_bound({tree->root, 0}); it != positions.end(); ++it) {
+        const auto [pos, cell] = *it;
+        if (cell >= n_cols) {
+            continue;
+        }
+        const int node = pos - tree->root;
+        const unsigned ancestor = node < tree->n_nodes ? 1u << node : 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            dst[i*n_cols + cell] = (tree->ancestors[i] & ancestor) && pos <= ubatch.pos[i] ? keep : drop;
+        }
+    }
+    return true;
+}
+
 struct args_set_input_attn_mask {
     const llama_hparams & hparams;
     const llama_ubatch  * ubatch;
@@ -1891,6 +1958,13 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
+
+    if constexpr (causal && !swa && !is_2d && !alibi) {
+        if (ubatch->tree && n_stream == 1 && !rows_all && !args.block_uniform &&
+                llama_try_set_tree_mask(*ubatch, v_cells, seq_to_stream, n_kv, data, mask_keep, mask_drop)) {
+            return;
+        }
+    }
 
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];

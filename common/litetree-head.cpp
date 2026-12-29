@@ -185,6 +185,9 @@ void common_litetree_history::features(llama_token parent, const llama_token * i
         return;
     }
     for (int c = 0; c < K; ++c) {
+        if (counts[c] == 0 && probabilities[c] == 0 && std::isfinite(np)) {
+            continue; // log1p(0) is already represented by the initialized zero
+        }
         const double prob = ((nc ? counts[c]/nc : 0) + (np ? probabilities[c]/np : 0)) / sources;
         const float f = float(std::log1p(1000*prob));
         out[c] = ggml_bf16_to_fp32(ggml_fp32_to_bf16(ggml_fp16_to_fp32(ggml_fp32_to_fp16(f))));
@@ -241,7 +244,12 @@ void common_litetree_head::propose(common_draft_tree_builder tree, llama_token r
             const int i = d*S+s;
             const auto parent = prev && s < K ? prev[s] : root;
             parents[i] = parent;
-            history.features(parent, row, historical.data()+i*K);
+            if (d == 0 && s > 0) {
+                // All slots at depth zero share the root and candidate list.
+                std::copy_n(historical.data(), K, historical.data() + i*K);
+            } else {
+                history.features(parent, row, historical.data() + i*K);
+            }
             float * f = features.data() + i*N_FEATURES;
             std::copy_n(logp + d*K, K, f);
             if (d) {
@@ -258,8 +266,15 @@ void common_litetree_head::propose(common_draft_tree_builder tree, llama_token r
     if (!llama_litetree_score(scorer.get(), hidden, ids, parents.data(), features.data(), historical.data(), network.data())) {
         throw std::runtime_error("embedded LiteTree head graph execution failed");
     }
-    std::array<double, K*ROWS> scores;
-    for (int d = 0; d < D; ++d) {
+    // Only normalize a row when its parent joins the tree. At most node_budget - 1
+    // parents can contribute children, even though the scorer produces D*S rows.
+    std::array<int, nodes> depths = {};
+    std::priority_queue<candidate_path> frontier;
+    auto offer = [&](int parent, int slot, double prefix_score) {
+        const int d = depths[parent];
+        if (d >= D) {
+            return;
+        }
         int keep = K;
         if (gumbels) {
             double total = 0, sum = 0;
@@ -274,54 +289,47 @@ void common_litetree_head::propose(common_draft_tree_builder tree, llama_token r
                 }
             }
         }
-        for (int s = 0; s < S; ++s) {
-            const int i = d*S+s;
-            const float * pair = network.data() + i*(2*K+2);
-            const float * mlp = pair + K;
-            const double temp = std::exp(double(scale[d]) + mlp[K+1]);
-            const double none = outside[d] + outside_bias[d] + mlp[K];
-            double * z = scores.data() + i*K;
-            for (int c = 0; c < K; ++c) {
-                z[c] = temp*logp[d*K+c] + mlp[c] + alpha[d]*historical[i*K+c] +
-                        offsets[i*K+c] + unary[d*K+c] + pair[c] +
-                        (parents[i] == ids[d*K+c] ? same[d] : 0);
+        const int i = d*S+slot;
+        const float * pair = network.data() + i*(2*K+2);
+        const float * mlp = pair + K;
+        const double temp = std::exp(double(scale[d]) + mlp[K+1]);
+        const double none = outside[d] + outside_bias[d] + mlp[K];
+        double z[K];
+        for (int c = 0; c < K; ++c) {
+            z[c] = temp*logp[d*K+c] + mlp[c] + alpha[d]*historical[i*K+c] +
+                    offsets[i*K+c] + unary[d*K+c] + pair[c] +
+                    (parents[i] == ids[d*K+c] ? same[d] : 0);
+        }
+        const double mx = std::max(none, *std::max_element(z, z+K));
+        double total = std::exp(none - mx);
+        for (int c = 0; c < K; ++c) {
+            total += std::exp(z[c] - mx);
+        }
+        const double lse = mx + std::log(total);
+        for (int c = 0; c < K; ++c) {
+            z[c] -= lse;
+        }
+        if (gumbels) {
+            double noise_max = -std::numeric_limits<double>::infinity(), kept_mass = 0, perturbed_mass = 0;
+            for (int c = 0; c < keep; ++c) {
+                kept_mass += std::exp(z[c]);
+                noise_max = std::max(noise_max, z[c] + gumbels[d*K+c]);
             }
-            const double mx = std::max(none, *std::max_element(z, z+K));
-            double total = std::exp(none - mx);
-            for (int c = 0; c < K; ++c) {
-                total += std::exp(z[c] - mx);
+            for (int c = 0; c < keep; ++c) {
+                perturbed_mass += std::exp(z[c] + gumbels[d*K+c] - noise_max);
             }
-            const double lse = mx + std::log(total);
-            for (int c = 0; c < K; ++c) {
-                z[c] -= lse;
-            }
-            if (gumbels) {
-                double noise_max = -std::numeric_limits<double>::infinity(), kept_mass = 0, perturbed_mass = 0;
-                for (int c = 0; c < keep; ++c) {
-                    kept_mass += std::exp(z[c]);
-                    noise_max = std::max(noise_max, z[c] + gumbels[d*K+c]);
-                }
-                for (int c = 0; c < keep; ++c) {
-                    perturbed_mass += std::exp(z[c] + gumbels[d*K+c] - noise_max);
-                }
-                for (int c = 0; c < keep; ++c) {
-                    const double shifted = std::exp(z[c] + gumbels[d*K+c] - noise_max) / perturbed_mass;
-                    z[c] = std::log(0.5*(std::exp(z[c]) + kept_mass*shifted));
-                }
+            for (int c = 0; c < keep; ++c) {
+                const double shifted = std::exp(z[c] + gumbels[d*K+c] - noise_max) / perturbed_mass;
+                z[c] = std::log(0.5*(std::exp(z[c]) + kept_mass*shifted));
             }
         }
-    }
-
-    std::array<int, nodes> depths = {};
-    std::priority_queue<candidate_path> frontier;
-    auto offer = [&](int parent, int slot, double prefix_score) {
-        const int d = depths[parent];
-        if (d < D) {
-            for (int c = 0; c < K; ++c) {
-                frontier.push({prefix_score + scores[(d*S+slot)*K+c], parent, c});
-            }
+        for (int c = 0; c < K; ++c) {
+            frontier.push({prefix_score + z[c], parent, c});
         }
     };
+    if (node_budget == 1) {
+        return;
+    }
     offer(0, K, 0);
     for (int i = 1; i < node_budget; ++i) {
         const auto best = frontier.top();
@@ -329,6 +337,8 @@ void common_litetree_head::propose(common_draft_tree_builder tree, llama_token r
         const int d = depths[best.parent];
         const int node = tree.add(ids[d*K+best.rank], best.parent);
         depths[node] = d + 1;
-        offer(node, best.rank, best.score);
+        if (i + 1 < node_budget) {
+            offer(node, best.rank, best.score);
+        }
     }
 }

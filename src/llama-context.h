@@ -276,14 +276,14 @@ private:
     void output_reorder();
 
     // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
-    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span, ggml_backend_sched_t graph_sched);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens, ggml_backend_sched_t graph_sched);
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
@@ -317,9 +317,27 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype, ggml_backend_sched_t graph_sched) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t graph_sched) const;
+    ggml_status graph_compute_on(ggml_backend_sched_t graph_sched, ggml_cgraph * gf, bool batched);
+
+    struct injection_plan {
+        llm_graph_result_ptr result;
+        ggml_backend_sched_ptr scheduler;
+        llm_graph_result * active = nullptr;
+        const llama_context * source = nullptr;
+        uint64_t source_generation = 0;
+        bool in_flight = false;
+    };
+    injection_plan * select_injection_plan(const llama_ubatch & ubatch);
+    void clear_injection_plans();
+    llm_graph_result * prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype,
+            llama_memory_context_i * mctx, ggml_status & ret, ggml_backend_sched_t graph_sched,
+            llm_graph_result * res, llm_graph_result * & active);
+    llm_graph_result * process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype,
+            llama_memory_context_i * mctx, ggml_status & ret, ggml_backend_sched_t & graph_sched,
+            bool whole_decode_batch);
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -567,4 +585,11 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // Private scratch for short LiteTree feature writes. Keep proposal and prefill on the ordinary scheduler.
+    std::array<injection_plan, 8> injection_plans;
+    bool injection_plans_enabled = false;
+    uint64_t n_injection_reused = 0;
+    uint64_t n_injection_computed = 0;
+    uint64_t layer_inp_generation = 0;
 };

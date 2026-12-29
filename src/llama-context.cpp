@@ -20,6 +20,8 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <new>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -256,6 +258,12 @@ llama_context::llama_context(
 
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
+    if (model.arch == LLM_ARCH_DFLASH && llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_LITETREE) {
+        const char * flag = std::getenv("LLAMA_LITETREE_PHASE_PLANS");
+        // CUDA's optional concurrent-stream optimizer keeps mutable scheduling state per backend.
+        const char * graph_opt = std::getenv("GGML_CUDA_GRAPH_OPT");
+        injection_plans_enabled = flag && std::strcmp(flag, "1") == 0 && (!graph_opt || std::atoi(graph_opt) != 1);
+    }
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
@@ -729,6 +737,11 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (n_injection_computed) {
+        LLAMA_LOG_INFO("%s: LiteTree injection plans reused %llu of %llu dispatches\n", __func__,
+                (unsigned long long) n_injection_reused, (unsigned long long) n_injection_computed);
+    }
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -1218,6 +1231,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    clear_injection_plans();
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1443,6 +1457,12 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    // The private schedulers use these same backend handles, including their CUDA stream.
+    if (injection_plans_enabled) {
+        for (auto & plan : injection_plans) {
+            plan.in_flight = false;
+        }
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1540,6 +1560,7 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
+        clear_injection_plans();
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
@@ -1701,8 +1722,8 @@ float * llama_context::get_embeddings_span(int32_t span) {
     return it->second.data();
 }
 
-void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span) {
-    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd_span);
+void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span, ggml_backend_sched_t graph_sched) {
+    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(graph_sched, t_embd_span);
     GGML_ASSERT(backend_embd != nullptr);
 
     const auto spans = llama_ubatch_get_spans(ubatch);
@@ -2060,7 +2081,21 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
 }
 
 void llama_context::layer_inp_dev_alloc() {
+    ++layer_inp_generation;
     synchronize();
+    // A reader can still use the old feature buffer on a separate stream, even after it
+    // has fallen back to ordinary scheduling. A new allocation may reuse both addresses.
+    if (ev_layer_inp_read && ev_layer_inp_read_recorded) {
+        ggml_backend_event_synchronize(ev_layer_inp_read.get());
+        ev_layer_inp_read_recorded = false;
+    }
+    for (auto * child : ctx_children) {
+        if (child->cparams.ctx_other == this) {
+            child->synchronize();
+            child->clear_injection_plans();
+            child->gf_res_prev_active = nullptr;
+        }
+    }
 
     layer_inp_dev     = nullptr;
     layer_inp_dev_dev = nullptr;
@@ -2383,36 +2418,268 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+llama_context::injection_plan * llama_context::select_injection_plan(const llama_ubatch & ubatch) {
+    if (!injection_plans_enabled || graph_reuse_disable || !cparams.draft_shortlist ||
+            cparams.training || cparams.pipeline_parallel || cparams.cb_eval || moe_cache ||
+            !sched_child || cparams.ctx_other != ctx_parent || ctx_parent->ctx_children.size() != 1 ||
+            opt_ctx || !cparams.offload_kqv || !cparams.kv_offload_dir.empty() || !sampling.samplers.empty() || !loras->empty() ||
+            cparams.ctx_state_src || h_nextn_dev || layer_inp_dev ||
+            cparams.n_seq_max != 1 || ubatch.n_seqs_unq != 1 ||
+            !ubatch.data || ubatch.seq_id_unq[0] != 0 || n_outputs != 0 ||
+            ubatch.n_tokens == 0 || ubatch.n_tokens > injection_plans.size() || !ubatch.embd_row || ubatch.token ||
+            ubatch.is_mixed() || ubatch.has_embd() || ubatch.embd_state || !ubatch.data->embd_state_row.empty() ||
+            ubatch.tree || ubatch.tree_history || ubatch.span || ubatch.attn_scope ||
+            model.no_alloc() || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+            backend_ptrs.size() != 2 || backend_ptrs.back() != backend_cpu) {
+        return nullptr;
+    }
+    auto * device = ggml_backend_get_device(backend_ptrs.front());
+    const auto * source = ctx_parent;
+    const auto * features = source->get_layer_inp_dev();
+    if (std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") != 0 ||
+            source->layer_inp_dev_dev != device || !source->ev_layer_inp_written || !source->ev_layer_inp_read ||
+            !features || !features->data || !features->buffer || features->type != GGML_TYPE_F32 ||
+            features->ne[0] != model.hparams.n_embd_inp_enc() ||
+            ggml_backend_buffer_get_type(features->buffer) != ggml_backend_dev_buffer_type(device)) {
+        return nullptr;
+    }
+    for (uint32_t row = 0; row < ubatch.n_tokens; ++row) {
+        if (ubatch.embd_row[row] < 0 || ubatch.embd_row[row] >= features->ne[1]) {
+            return nullptr;
+        }
+    }
+    // The accepted prefix varies between rounds. Allocate each width on its first use.
+    auto & phase = injection_plans[ubatch.n_tokens - 1];
+    // A target may replace its feature tensor while keeping the same metadata and device addresses.
+    if (phase.scheduler && (phase.source != source || phase.source_generation != source->layer_inp_generation)) {
+        clear_injection_plans();
+    }
+    if (!phase.scheduler) {
+        try {
+            const size_t max_nodes = gf_res_prev[0]->get_max_nodes();
+            // Bound per-width graph metadata. Large graphs use the primary reservation.
+            if (max_nodes > 4096) {
+                injection_plans_enabled = false;
+                clear_injection_plans();
+                return nullptr;
+            }
+            phase.scheduler = create_scheduler(max_nodes, false, cparams.op_offload);
+            if (phase.scheduler) {
+                phase.result = std::make_unique<llm_graph_result>(max_nodes);
+                phase.source = source;
+                phase.source_generation = source->layer_inp_generation;
+                ggml_backend_sched_set_realloc_callback(phase.scheduler.get(), sched_graph_realloc, this);
+            }
+        } catch (const std::bad_alloc &) {
+            // The original graph will still run on the main scheduler.
+        }
+        if (!phase.result || !phase.scheduler) {
+            LLAMA_LOG_WARN("%s: unable to create private injection scheduler, using the ordinary scheduler\n", __func__);
+            injection_plans_enabled = false;
+            clear_injection_plans();
+            return nullptr;
+        }
+    }
+    return &phase;
+}
+
+void llama_context::clear_injection_plans() {
+    if (std::none_of(injection_plans.begin(), injection_plans.end(), [](const auto & p) { return p.scheduler != nullptr; })) {
+        return;
+    }
+    // All schedulers use the same backend handles. Finish any reads before freeing private storage.
+    ggml_backend_sched_synchronize(sched.get());
+    for (auto & phase : injection_plans) {
+        phase.scheduler.reset();
+        phase = {};
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    ggml_backend_sched_t graph_sched;
+    return process_ubatch(ubatch, gtype, mctx, ret, graph_sched, false);
+}
+
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype,
+        llama_memory_context_i * mctx, ggml_status & ret, ggml_backend_sched_t & graph_sched,
+        bool whole_decode_batch) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    llm_graph_result * res = nullptr;
+    bool injection_reused = false;
+    auto * phase = whole_decode_batch && gtype == LLM_GRAPH_TYPE_DEFAULT ? select_injection_plan(ubatch) : nullptr;
+    if (phase) {
+        graph_sched = phase->scheduler.get();
+        // Public callers may inject twice without reading the previous result. Finish any reads of
+        // host inputs and asynchronous downloads before reusing or repurposing this workspace.
+        if (phase->in_flight) {
+            ggml_backend_sched_synchronize(graph_sched);
+            phase->in_flight = false;
+        }
+        const int32_t before = n_reused;
+        try {
+            res = prepare_ubatch(ubatch, gtype, mctx, ret, graph_sched, phase->result.get(), phase->active);
+        } catch (const std::bad_alloc &) {
+            ret = GGML_STATUS_ALLOC_FAILED;
+        }
+        if (res) {
+            injection_reused = n_reused != before;
+        } else if (ret == GGML_STATUS_ALLOC_FAILED) {
+            // Only allocation failed. No graph ran and the batch's memory context was applied exactly once.
+            LLAMA_LOG_WARN("%s: private injection plan unavailable, reverting to the ordinary scheduler\n", __func__);
+            injection_plans_enabled = false;
+            clear_injection_plans();
+            phase = nullptr;
+        } else {
+            return nullptr;
+        }
+    }
+    if (!res) {
+        graph_sched = sched.get();
+        auto prepare_main = [&]() -> llm_graph_result * {
+            try {
+                return prepare_ubatch(ubatch, gtype, mctx, ret, graph_sched, get_gf_res_prev(), gf_res_prev_active);
+            } catch (const std::bad_alloc &) {
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+        };
+        res = prepare_main();
+        if (!res && ret == GGML_STATUS_ALLOC_FAILED) {
+            // A larger ordinary graph may need the space held by this context's draft plans.
+            // Release it and retry allocation only. The memory context was already applied.
+            bool released = false;
+            auto release = [&released](llama_context * ctx) {
+                for (const auto & plan : ctx->injection_plans) {
+                    if (plan.scheduler) {
+                        ctx->injection_plans_enabled = false;
+                        ctx->clear_injection_plans();
+                        released = true;
+                        break;
+                    }
+                }
+            };
+            release(this);
+            for (auto * child : ctx_children) {
+                release(child);
+            }
+            if (released) {
+                res = prepare_main();
+            }
+        }
+        if (!res) {
+            return nullptr;
+        }
+    }
+    ggml_status status;
+    if (phase) {
+        // Even a failed submission can leave input copies or earlier graph chunks in flight.
+        // Return through decode's rollback path without retrying a partially executed graph.
+        phase->in_flight = true;
+        try {
+            res->set_inputs(&ubatch);
+            status = graph_compute_on(graph_sched, res->get_gf(), ubatch.n_tokens > 1);
+        } catch (const std::bad_alloc &) {
+            status = GGML_STATUS_ALLOC_FAILED;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: failed to submit injection graph: %s\n", __func__, err.what());
+            status = GGML_STATUS_FAILED;
+        }
+    } else {
+        // The previous graph may still read the device input.
+        if (ubatch.has_embd() && cparams.embeddings_input_dev) {
+            ggml_backend_sched_synchronize(graph_sched);
+        }
+        res->set_inputs(&ubatch);
+        status = graph_compute_on(graph_sched, res->get_gf(), ubatch.n_tokens > 1);
+    }
+    if (status != GGML_STATUS_SUCCESS) {
+        if (phase) {
+            // A failed submission can leave already-submitted work on the stream.
+            clear_injection_plans();
+        }
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        ret = status;
+        return nullptr;
+    }
 
-    auto * res = get_gf_res_prev();
+    ret = GGML_STATUS_SUCCESS;
+    if (phase) {
+        ++n_injection_computed;
+        n_injection_reused += injection_reused;
+    }
+
+    return res;
+}
+
+llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype,
+        llama_memory_context_i * mctx, ggml_status & ret, ggml_backend_sched_t graph_sched,
+        llm_graph_result * res, llm_graph_result * & active) {
     auto * gf  = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const auto gparams = graph_params(res, ubatch, mctx, gtype, graph_sched);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    if (!graph_reuse_disable && active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(graph_sched)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
+        active = nullptr;
         res->reset();
 
-        ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_reset(graph_sched);
+        ggml_backend_sched_set_eval_callback(graph_sched, cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
+        // CPU splits may prepare indices. The feature gather, KV writes and projected output must
+        // use the reader's CUDA backend, whose stream records the producer's completion event.
+        const auto fits_injection_plan = [&](size_t cuda_bytes, size_t host_bytes) {
+            // At most 32 MiB of CUDA and 2 MiB of host tensor scratch across all eight widths, excluding scheduler metadata.
+            if (cuda_bytes > 4 * 1024 * 1024 || host_bytes > 256 * 1024 ||
+                    !res->get_h_nextn() ||
+                    ggml_backend_sched_get_tensor_backend(graph_sched, res->get_h_nextn()) != backend_ptrs.front()) {
+                return false;
+            }
+            bool gather = false;
+            bool store = false;
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                auto * node = ggml_graph_node(gf, i);
+                if (node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_SET_ROWS) {
+                    if (ggml_backend_sched_get_tensor_backend(graph_sched, node) != backend_ptrs.front()) {
+                        return false;
+                    }
+                    gather |= node->op == GGML_OP_GET_ROWS;
+                    store  |= node->op == GGML_OP_SET_ROWS;
+                }
+            }
+            return gather && store;
+        };
+
         try {
             gf = model.build_graph(gparams);
+            if (gf && graph_sched != sched.get()) {
+                // Sizing splits the graph and can replace source pointers with scheduler-owned copies.
+                // Build fresh metadata for the actual allocation. The normal reuse path skips this pass.
+                std::array<size_t, 2> sizes{};
+                ggml_backend_sched_reserve_size(graph_sched, gf, sizes.data());
+                if (!fits_injection_plan(sizes[0], sizes[1])) {
+                    ret = GGML_STATUS_ALLOC_FAILED;
+                    return nullptr;
+                }
+                ggml_backend_sched_reset(graph_sched);
+                res->reset();
+                gf = model.build_graph(gparams);
+            }
+        } catch (const std::bad_alloc &) {
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
         } catch (const std::exception & err) {
             LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
             gf = nullptr;
@@ -2426,7 +2693,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        if (!ggml_backend_sched_alloc_graph(graph_sched, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
             if (moe_cache) {
@@ -2436,31 +2703,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
-    }
-
-    // set the input data for the input tensors
-    {
-        //const auto t_start_us = ggml_time_us();
-
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        // the previous graph may still read the device input
-        if (ubatch.has_embd() && cparams.embeddings_input_dev) {
-            ggml_backend_sched_synchronize(sched.get());
+        if (graph_sched != sched.get() && !fits_injection_plan(
+                    ggml_backend_sched_get_buffer_size(graph_sched, backend_ptrs.front()),
+                    ggml_backend_sched_get_buffer_size(graph_sched, backend_cpu))) {
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return nullptr;
         }
-        res->set_inputs(&ubatch);
-
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        active = res;
     }
-
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-        ret = status;
-        return nullptr;
-    }
-
-    ret = GGML_STATUS_SUCCESS;
 
     return res;
 }
@@ -2588,7 +2838,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // extract embeddings
     if (embd.data && t_embd_span) {
-        output_embd_spans(ubatch, t_embd_span);
+        output_embd_spans(ubatch, t_embd_span, sched.get());
     } else if (embd.data && t_embd) {
         ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
         GGML_ASSERT(backend_embd != nullptr);
@@ -3092,7 +3342,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, const std::shared_p
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        ggml_backend_sched_t graph_sched;
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status,
+                graph_sched, ubatch.n_tokens == n_tokens_all);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3144,14 +3396,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, const std::shared_p
             static_assert(sizeof(llama_tree_history_row) == 3 * LLAMA_TREE_HISTORY_WIDTH * sizeof(float), "packed history layout");
             GGML_ASSERT(n_outputs_prev + n_outputs <= int64_t(tree_history_rows.size()));
             GGML_ASSERT(ggml_nbytes(compact) == n_outputs * sizeof(llama_tree_history_row));
-            auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), compact);
+            auto * backend = ggml_backend_sched_get_tensor_backend(graph_sched, compact);
             ggml_backend_tensor_get_async(backend, compact, tree_history_rows.data() + n_outputs_prev, 0, ggml_nbytes(compact));
             copied_tree_history = true;
         }
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(graph_sched, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
@@ -3166,9 +3418,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, const std::shared_p
 
         // extract embeddings
         if (embd.data && t_embd_span) {
-            output_embd_spans(ubatch, t_embd_span);
+            output_embd_spans(ubatch, t_embd_span, graph_sched);
         } else if (embd.data && t_embd && n_outputs > 0) {
-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(graph_sched, t_embd);
             GGML_ASSERT(backend_embd != nullptr);
 
             switch (cparams.pooling_type) {
@@ -3227,7 +3479,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, const std::shared_p
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens, graph_sched);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -3238,7 +3490,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, const std::shared_p
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(graph_sched, t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
                 const uint32_t n_embd  = hparams.n_embd_nextn();
@@ -3261,10 +3513,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp, const std::shared_p
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, graph_sched);
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, graph_sched, &sampling.logits_count);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, graph_sched, &sampling.probs_count);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, graph_sched, &sampling.candidates_count);
         }
 
         n_outputs_prev += n_outputs;
@@ -3524,7 +3776,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     return n_outputs_max;
 }
 
-bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens, ggml_backend_sched_t graph_sched) {
     bool extracted = false;
     if (cparams.embeddings_layer_inp_dev) {
         return extracted;
@@ -3551,7 +3803,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(graph_sched, t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
@@ -3770,7 +4022,7 @@ ggml_cgraph * llama_context::graph_build_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), sched.get());
     gparams.is_reserve = true;
 
     res->reset();
@@ -3789,6 +4041,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     ggml_backend_sched_reset(sched.get());
 
+    clear_injection_plans();
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
         res->reset();
@@ -3839,13 +4092,13 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype, ggml_backend_sched_t graph_sched) const {
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched.get(),
+        /*.sched       =*/ graph_sched,
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
@@ -3859,7 +4112,7 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(graph_sched),
         /*.res         =*/ res,
         /*.is_reserve  =*/ false,
     };
@@ -3884,7 +4137,11 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
 }
 
-ggml_status llama_context::graph_compute(
+ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched) {
+    return graph_compute_on(sched.get(), gf, batched);
+}
+
+ggml_status llama_context::graph_compute_on(ggml_backend_sched_t graph_sched,
             ggml_cgraph * gf,
                    bool   batched) {
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
@@ -3908,13 +4165,13 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    auto status = ggml_backend_sched_graph_compute_async(graph_sched, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
     // stop polling while the other backends wrap up
-    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(graph_sched) > 1) {
         pause_fn(tp);
     }
 
@@ -4016,8 +4273,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t graph_sched) const {
+    return [this, graph_sched](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -4034,7 +4291,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(graph_sched, cur, backend.get());
                         }
                     }
                 }
@@ -4909,6 +5166,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
+    clear_injection_plans();
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
     // read model info
@@ -4943,6 +5201,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    clear_injection_plans();
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -5007,6 +5266,15 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        }
+    }
+    // These injection pools are independently allocated even when the primary scheduler shares its parent pool.
+    for (const auto & phase : injection_plans) {
+        if (phase.scheduler) {
+            for (auto * backend : backend_ptrs) {
+                auto buft = ggml_backend_sched_get_buffer_type(phase.scheduler.get(), backend);
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(phase.scheduler.get(), backend);
+            }
         }
     }
     return ret;
@@ -5176,7 +5444,7 @@ void llama_context::opt_epoch_iter(
 
             auto * res = get_gf_res_prev();
 
-            const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+            const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type), sched.get());
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;

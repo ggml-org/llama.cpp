@@ -2054,7 +2054,7 @@ struct common_speculative_impl_litetree final : common_speculative_impl_draft_df
             /* .n_draft_max      = */ head_t::depth,
             /* .backend_sampling = */ false,
             /* .dev_features     = */ true,
-            /* .nextn_masked     = */ false,
+            /* .nextn_masked     = */ true, // only the shortlist forward pass consumes output rows
         });
         if (!llama_litetree_set_shortlist(params.ctx_dft, head_t::top_k)) {
             throw std::runtime_error("LiteTree requires a draft context that can return its candidate shortlist");
