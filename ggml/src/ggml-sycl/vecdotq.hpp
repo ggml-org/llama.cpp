@@ -111,45 +111,42 @@ static __dpct_inline__ float vec_dot_q6_K_q8_1_impl_mmvq_scalar(
     return d * sumf;
 }
 
-static __dpct_inline__ void get_int_from_table_16(const uint32_t &q4,
-                                                  const uint8_t *values,
-                                                  int &val1, int &val2) {
+// Decode 8 nibbles of q4 to kvalues_iq4nl int8 values (low nibbles -> val1, high nibbles -> val2) without table loads.
+// With u = value + 128: u >> 4 is code - [9 <= code <= 14], and each bit of u & 15 is computed in-place for all 8 nibbles.
+static __dpct_inline__ void iq4nl_codes_to_int8(const uint32_t q4, int & val1, int & val2) {
+    const uint32_t l1 = q4 << 1;
+    const uint32_t l2 = q4 << 2;
+    const uint32_t l3 = q4 << 3;
+    const uint32_t r1 = q4 >> 1;
+    const uint32_t r2 = q4 >> 2;
+    const uint32_t r3 = q4 >> 3;
 
-    uint32_t aux32; const uint8_t * q8 = (const uint8_t *)&aux32;
-    aux32 = q4 & 0x0f0f0f0f;
-    uint16_t v1 = values[q8[0]] | (values[q8[1]] << 8);
-    uint16_t v2 = values[q8[2]] | (values[q8[3]] << 8);
-    val1 = v1 | (v2 << 16);
-    aux32 = (q4 >> 4) & 0x0f0f0f0f;
-    v1 = values[q8[0]] | (values[q8[1]] << 8);
-    v2 = values[q8[2]] | (values[q8[3]] << 8);
-    val2 = v1 | (v2 << 16);
-}
+    // bits 0..3 of u, args: the code bits 0..3 moved to that position
+    const auto bit0 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return ~(q2 ^ ((q0 | q2) & ~(q1 ^ (q3 & (q1 | ~q2)))));
+    };
+    const auto bit1 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return q0 ^ ((q0 & ~q1) | (q2 & ~(q0 ^ q3)));
+    };
+    const auto bit2 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return (q0 & (q2 ^ q3)) | (q1 ^ (q2 | (q1 & q3)));
+    };
+    const auto bit3 = [](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
+        return ~((q3 | ~(q1 ^ q2)) & ~(q0 ^ (q1 | (q0 & q2))));
+    };
+    const uint32_t b01 = (bit0(q4, r1, r2, r3) & 0x55555555u) | (bit1(l1, q4, r1, r2) & 0xaaaaaaaau);
+    const uint32_t b23 = (bit2(l2, l1, q4, r1) & 0x55555555u) | (bit3(l3, l2, l1, q4) & 0xaaaaaaaau);
+    const uint32_t lo  = (b01 & 0x33333333u) | (b23 & 0xccccccccu);
 
-static __dpct_inline__ sycl::int2 get_int_from_table_16(
-    const int& q4, const int8_t* table) {
-  const uint32_t* table32 = (const uint32_t*)table;
-  uint32_t tmp[2];
-  const uint32_t low_high_selection_indices =
-      (0x32103210 | ((q4 & 0x88888888) >> 1));
-#pragma unroll
-  for (uint32_t i = 0; i < 2; ++i) {
-    const uint32_t shift = 16 * i;
+    const uint32_t c9_14 = r3 & ((q4 ^ r1) | (q4 ^ r2)) & 0x11111111u;
+    const uint32_t hi    = (q4 - c9_14) ^ 0x88888888u; // remove +128 offset
 
-    const uint32_t low =
-        dpct::byte_level_permute(table32[0], table32[1], q4 >> shift);
-    const uint32_t high =
-        dpct::byte_level_permute(table32[2], table32[3], q4 >> shift);
-    tmp[i] = dpct::byte_level_permute(
-        low, high, low_high_selection_indices >> shift);
-  }
-  return sycl::int2(
-      dpct::byte_level_permute(tmp[0], tmp[1], 0x6420),
-      dpct::byte_level_permute(tmp[0], tmp[1], 0x7531));
+    val1 = (int) ((lo & 0x0f0f0f0fu) | ((hi << 4) & 0xf0f0f0f0u));
+    val2 = (int) (((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u));
 }
 
 // Four E2M1 codes (one per byte, bits 0..3) to their kvalues_mxfp4 int8 values. SWAR arithmetic
-// replaces get_int_from_table_16 for MXFP4: dpct::byte_level_permute is emulated with 64-bit shifts,
+// replaces a dpct::byte_level_permute table lookup for MXFP4: that is emulated with 64-bit shifts,
 // eight per int, which made the MXFP4 GEMV compute-bound on Intel GPUs.
 // Magnitudes 0,1,2,3,4,6,8,12 = m + [m>=5] + [m>=6] + 3*[m>=7]; each byte stays below 256, so the
 // byte-wise adds never carry. -0 (code 8) is left as 0 so the two's-complement +1 cannot carry either.
@@ -164,7 +161,7 @@ static __dpct_inline__ int mxfp4_codes_to_int8(const uint32_t x) {
     return (int) ((mag ^ (neg * 0xffu)) + neg);
 }
 
-// Same result as get_int_from_table_16(q4, kvalues_mxfp4): x = low nibbles, y = high nibbles.
+// Same result as a kvalues_mxfp4 table lookup: x = low nibbles, y = high nibbles.
 static __dpct_inline__ sycl::int2 get_int_from_mxfp4(const int q4) {
     return sycl::int2(mxfp4_codes_to_int8((uint32_t) q4 & 0x0f0f0f0fu),
                       mxfp4_codes_to_int8(((uint32_t) q4 >> 4) & 0x0f0f0f0fu));
@@ -1212,8 +1209,8 @@ static __dpct_inline__ float vec_dot_nvfp4_q8_1(const void * __restrict__ vbq,
         const int32_t iqs0 = iqs + 2*i;
         const int32_t iqs1 = iqs0 + 1;
         const int32_t is = iqs0 >> 1;
-        const sycl::int2   v0   = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
-        const sycl::int2   v1   = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_mxfp4);
+        const sycl::int2   v0   = get_int_from_mxfp4(get_int_b4(bq4->qs, iqs0));
+        const sycl::int2   v1   = get_int_from_mxfp4(get_int_b4(bq4->qs, iqs1));
         const block_q8_1 * bq8 = bq8_1 + (is >> 1);
         const int32_t i8 = ((is & 1) << 2);
 
@@ -2011,13 +2008,11 @@ vec_dot_iq4_nl_q8_1(const void *__restrict__ vbq,
     const uint16_t * q4 = (const uint16_t *)bq->qs + 2*iqs;
     const int32_t  * q8 = (const int32_t  *)bq8_1->qs + iqs;
 
-    const uint8_t * values = (const uint8_t *)kvalues_iq4nl;
-
     int v1, v2;
     int sumi1 = 0, sumi2 = 0;
     for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
         const uint32_t aux = q4[2*l] | (q4[2*l+1] << 16);
-        get_int_from_table_16(aux, values, v1, v2);
+        iq4nl_codes_to_int8(aux, v1, v2);
         sumi1 = dpct::dp4a(v1, q8[l + 0], sumi1);
         sumi2 = dpct::dp4a(v2, q8[l + 4], sumi2);
     }
@@ -2035,7 +2030,6 @@ vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
 
 #if QK_K == 256
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq;
-    const uint8_t * values = (const uint8_t *)kvalues_iq4nl;
 
     // iqs is 0...7
     const int ib32 = iqs;
@@ -2046,7 +2040,7 @@ vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
     int v1, v2;
     int sumi1 = 0, sumi2 = 0;
     for (int j = 0; j < 4; ++j) {
-        get_int_from_table_16(q4[j], values, v1, v2);
+        iq4nl_codes_to_int8(q4[j], v1, v2);
         sumi1 = dpct::dp4a(v1, q8[j + 0], sumi1);
         sumi2 = dpct::dp4a(v2, q8[j + 4], sumi2);
     }
@@ -2065,14 +2059,13 @@ struct reorder_vec_dot_iq4_32 {
     };
 
     static __dpct_inline__ weights decode(const uint8_t * qs, const float d) {
-        const sycl::int4 q4     = *reinterpret_cast<const sycl::int4 *>(qs);
-        const uint8_t *  values = (const uint8_t *) kvalues_iq4nl;
+        const sycl::int4 q4 = *reinterpret_cast<const sycl::int4 *>(qs);
 
         weights w;
-        get_int_from_table_16((uint32_t) q4.x(), values, w.v[0], w.v[4]);
-        get_int_from_table_16((uint32_t) q4.y(), values, w.v[1], w.v[5]);
-        get_int_from_table_16((uint32_t) q4.z(), values, w.v[2], w.v[6]);
-        get_int_from_table_16((uint32_t) q4.w(), values, w.v[3], w.v[7]);
+        iq4nl_codes_to_int8((uint32_t) q4.x(), w.v[0], w.v[4]);
+        iq4nl_codes_to_int8((uint32_t) q4.y(), w.v[1], w.v[5]);
+        iq4nl_codes_to_int8((uint32_t) q4.z(), w.v[2], w.v[6]);
+        iq4nl_codes_to_int8((uint32_t) q4.w(), w.v[3], w.v[7]);
         w.d = d;
         return w;
     }

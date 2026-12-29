@@ -1357,6 +1357,19 @@ struct ggml_hexagon_opbatch {
     unsigned int               n_ops;     // num ops ...
     size_t                     b_vmem;    // sum of non-extended buffer sizes
 
+    static constexpr uint32_t BUF_CACHE_SIZE = 64;
+    struct buf_cache_slot {
+        const ggml_backend_buffer * ptr;
+        uint32_t                    gen;
+        int                         bi;
+    };
+
+    const ggml_backend_buffer * buf_ptrs[HTP_OP_MAX_BUFS];
+    int                         buf_idxs[HTP_OP_MAX_BUFS];
+    unsigned int                n_buf_ptrs;
+    buf_cache_slot              buf_cache[BUF_CACHE_SIZE] = {};
+    uint32_t                    buf_cache_gen = 1;
+
     unsigned int n_bufs_max;
     unsigned int n_tens_max;
     unsigned int n_ops_max;
@@ -1369,6 +1382,11 @@ struct ggml_hexagon_opbatch {
         n_tens = 0;
         n_ops  = 0;
         b_vmem = 0;
+        n_buf_ptrs = 0;
+        if (++buf_cache_gen == 0) {
+            memset(buf_cache, 0, sizeof(buf_cache));
+            buf_cache_gen = 1;
+        }
         last_op_fusable = false;
 
         t_map.clear();
@@ -1400,6 +1418,24 @@ struct ggml_hexagon_opbatch {
     bool empty() const { return n_ops == 0; }
     bool full()  const { return n_ops >= n_ops_max; }
 
+    static uint32_t buf_cache_slot_idx(const ggml_backend_buffer * buf) {
+        uintptr_t p = (uintptr_t) buf;
+        return (uint32_t) ((p >> 6) ^ (p >> 14)) & (BUF_CACHE_SIZE - 1);
+    }
+
+    int find_buffer_ptr(const ggml_backend_buffer * buf) const {
+        const auto & s = buf_cache[buf_cache_slot_idx(buf)];
+        if (s.gen == buf_cache_gen && s.ptr == buf) {
+            return s.bi;
+        }
+        for (unsigned int i = 0; i < n_buf_ptrs; i++) {
+            if (buf_ptrs[i] == buf) {
+                return buf_idxs[i];
+            }
+        }
+        return -1;
+    }
+
     int find_buffer(int fd) const {
         for (unsigned int i = 0; i < n_bufs; i++) {
             if ((int) h_bufs[i].fd == fd) {
@@ -1407,6 +1443,21 @@ struct ggml_hexagon_opbatch {
             }
         }
         return -1;
+    }
+
+    int add_buffer(const ggml_backend_buffer * buf) {
+        int bi = find_buffer_ptr(buf);
+        if (bi >= 0) { return bi; }
+
+        auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(buf->context);
+        bi = add_buffer(sbuf);
+        if (n_buf_ptrs < HTP_OP_MAX_BUFS) {
+            buf_ptrs[n_buf_ptrs] = buf;
+            buf_idxs[n_buf_ptrs] = bi;
+            n_buf_ptrs++;
+        }
+        buf_cache[buf_cache_slot_idx(buf)] = { buf, buf_cache_gen, bi };
+        return bi;
     }
 
     // add buffer and return its index
@@ -1467,16 +1518,21 @@ struct ggml_hexagon_opbatch {
         h.flags = flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE);
     }
 
-    static uint64_t hash_tensor(const ggml_tensor * t, const htp_tensor & shape) {
-        uint64_t h1 = (uintptr_t) t->data ^ ((uint64_t) shape.type << 48) ^ ((uint64_t) shape.flags << 32) ^ shape.size;
-        uint64_t h2 = (uint64_t) shape.ne[0]
-                    ^ ((uint64_t) shape.ne[1] * 0x9e3779b97f4a7c15ull)
-                    ^ ((uint64_t) shape.ne[2] * 0xbf58476d1ce4e5b9ull)
-                    ^ ((uint64_t) shape.ne[3] * 0x94d049bb133111ebull);
-        uint64_t h3 = (uint64_t) shape.nb[0]
-                    ^ ((uint64_t) shape.nb[1] * 0x9e3779b97f4a7c15ull)
-                    ^ ((uint64_t) shape.nb[2] * 0xbf58476d1ce4e5b9ull)
-                    ^ ((uint64_t) shape.nb[3] * 0x94d049bb133111ebull);
+    static uint64_t hash_tensor(const ggml_tensor * t) {
+        const uint32_t flags = ggml_hexagon_tensor_get_flags(t) & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE);
+        const uint32_t type  = ((flags & HTP_TENSOR_TILED) && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16))
+                             ? (uint32_t) GGML_TYPE_F16 : (uint32_t) t->type;
+
+        uint64_t h1 = (uintptr_t) t->data ^ ((uint64_t) type << 48) ^ ((uint64_t) flags << 32);
+        uint64_t h2 = (uint64_t) t->ne[0]
+                    ^ ((uint64_t) t->ne[1] * 0x9e3779b97f4a7c15ull)
+                    ^ ((uint64_t) t->ne[2] * 0xbf58476d1ce4e5b9ull)
+                    ^ ((uint64_t) t->ne[3] * 0x94d049bb133111ebull);
+        uint64_t h3 = (flags & HTP_TENSOR_TILED) ? 0ull
+                    : ((uint64_t) t->nb[0]
+                    ^ ((uint64_t) t->nb[1] * 0x9e3779b97f4a7c15ull)
+                    ^ ((uint64_t) t->nb[2] * 0xbf58476d1ce4e5b9ull)
+                    ^ ((uint64_t) t->nb[3] * 0x94d049bb133111ebull));
         uint64_t hash = (h1 * 0xff51afd7ed558ccdull) ^ (h2 * 0xc4ceb9fe1a85ec53ull) ^ h3;
 
         // avalanche high bits down to low bits for power-of-two table indexing
@@ -1489,10 +1545,7 @@ struct ggml_hexagon_opbatch {
 
     // add tensor and return its index
     int add_tensor(const ggml_tensor * t) {
-        htp_tensor shape {};
-        init_tensor_shape(shape, t);
-
-        const uint64_t hash = hash_tensor(t, shape);
+        const uint64_t hash = hash_tensor(t);
         bool inserted = false;
         int ti = t_map.find_or_insert(hash, (int) n_tens, inserted);
         if (!inserted) {
@@ -1506,8 +1559,8 @@ struct ggml_hexagon_opbatch {
         uint64_t t_offset = (uint8_t *) t->data - sbuf->base();
 
         htp_tensor & h = h_tens[ti];
-        h      = shape;
-        h.bi   = add_buffer(sbuf);
+        init_tensor_shape(h, t);
+        h.bi   = add_buffer(t->buffer);
         h.ti   = ti;
         h.data = t_offset;
 
@@ -1533,11 +1586,11 @@ struct ggml_hexagon_opbatch {
             if (!t) return;
 
             if (check_tens) {
-                htp_tensor shape {};
-                init_tensor_shape(shape, t);
-                if (t_map.contains(hash_tensor(t, shape))) return;
+                if (t_map.contains(hash_tensor(t))) return;
                 extra_tens++;
             }
+
+            if (find_buffer_ptr(t->buffer) >= 0) return;
 
             auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
             int fd = sbuf->fd();
@@ -2702,6 +2755,8 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         sess->cached_uid = graph->uid;
     }
 
+    // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
+    // Serialized batch caching breaks down on multi-split graphs and complicates buffer lifetime.
     for (const auto & node : sess->cached_nodes) {
         sess->enqueue_op(node);
     }
@@ -3536,7 +3591,10 @@ template<typename T, int BASE=10> std::string vec_to_str(std::vector<T> v) {
     std::stringstream ss;
     ss << std::setbase(BASE) << std::showbase;
     for (auto i : v) { ss << i << ','; }
-    auto str = ss.str(); str.pop_back(); // drop last comma
+    auto str = ss.str();
+    if (!str.empty()) {
+        str.pop_back(); // drop last comma
+    }
     return str;
 }
 
@@ -3642,6 +3700,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_NVFP4 == (unsigned int) GGML_TYPE_NVFP4,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ2_XXS == (unsigned int) GGML_TYPE_IQ2_XXS,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ4_XS == (unsigned int) GGML_TYPE_IQ4_XS,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
                   "please update hexagon_type to match ggml_type");

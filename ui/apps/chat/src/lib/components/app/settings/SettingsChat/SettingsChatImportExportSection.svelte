@@ -78,7 +78,7 @@
 		<p class="mb-4 text-body-sm text-muted-foreground">{description}</p>
 
 		<Button class={sectionButtonClass} {onclick} variant={sectionButtonVariant}>
-			<IconComponent class="mr-2 {ICON_CLASS_DEFAULT}" />
+			<IconComponent class={ICON_CLASS_DEFAULT} />
 
 			{buttonText}
 		</Button>

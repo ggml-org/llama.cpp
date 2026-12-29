@@ -104,7 +104,7 @@
 		<ScrollArea class="h-100">
 			<table class="w-full">
 				<thead class="sticky top-0 z-10 bg-muted">
-					<tr class="border-b">
+					<tr class="border-b border-divider">
 						<th class="w-12 p-3 text-left">
 							<Checkbox
 								checked={allSelected}
@@ -134,7 +134,7 @@
 						{#each filteredConversations as conv (conv.id)}
 							{@const checked = selectedIds.has(conv.id)}
 							<tr
-								class="cursor-pointer border-b transition-colors hover:bg-muted/50 {checked
+								class="cursor-pointer border-b border-divider transition-colors hover:bg-muted/50 {checked
 									? 'bg-muted/75'
 									: ''}"
 								{...{ [UI_DATA_ATTRS.CONVERSATION_ROW]: conv.id }}

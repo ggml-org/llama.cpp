@@ -146,6 +146,9 @@ __kernel void flash_attn_f32(
             if (v_row_idx < n_kv) {
                 const ulong v_row_offset = batch_idx * v_nb3 + head_kv_idx * v_nb2 + v_row_idx * v_nb1;
                 l_v[row][col] = ((__global DATA_TYPE4*)(v_base + v_row_offset))[col];
+            } else {
+                // rows past n_kv get p = 0, but 0 * NaN is NaN
+                l_v[row][col] = (DATA_TYPE4)(0.0f);
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);

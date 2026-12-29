@@ -216,8 +216,14 @@ struct mtmd_audio_preprocessor_qwen3a : mtmd_audio_preprocessor {
     void initialize() override;
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 
-  private:
+  protected:
     mtmd_audio_cache cache;
+};
+
+// fish_rt_a: same mel config as qwen3a, but center=False and a fixed floor, the whole clip in one entry
+struct mtmd_audio_preprocessor_fish_rt : mtmd_audio_preprocessor_qwen3a {
+    using mtmd_audio_preprocessor_qwen3a::mtmd_audio_preprocessor_qwen3a;
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 
 struct mtmd_audio_preprocessor_dots3note : mtmd_audio_preprocessor {
@@ -305,6 +311,12 @@ struct mtmd_audio_preprocessor_parakeet : mtmd_audio_preprocessor {
 // one chunk per recording: the raw log-mel of its valid frames
 struct mtmd_audio_preprocessor_nemotron_transcribe : mtmd_audio_preprocessor_parakeet {
     mtmd_audio_preprocessor_nemotron_transcribe(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
+    bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
+};
+
+// long audio is cut at the quietest point near the max chunk length, each chunk is normalized on its own
+struct mtmd_audio_preprocessor_cohere_asr_v2 : mtmd_audio_preprocessor_parakeet {
+    mtmd_audio_preprocessor_cohere_asr_v2(const mtmd_model * model) : mtmd_audio_preprocessor_parakeet(model) { }
     bool process(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output, bool shape_only) const override;
 };
 

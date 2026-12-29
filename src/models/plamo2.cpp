@@ -15,6 +15,9 @@ void llama_model_plamo2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH,   hparams.n_embd_head_k_full, false);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH, hparams.n_embd_head_v_full, false);
 
+    hparams.n_rot_full = hparams.n_embd_head_k_full;
+    ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT, hparams.n_rot_full, false);
+
     for (uint32_t i = 0; i < hparams.n_layer(); ++i) {
         hparams.is_recr_impl[i] = hparams.n_head_kv(i) == 0;
     }
@@ -406,7 +409,18 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_inpu
 
         // out_proj: {d_inner, n_embd} @ {d_inner, n_seq_tokens, n_seqs} => {n_embd, n_seq_tokens, n_seqs}
         y   = ggml_view_3d(ctx0, y, head_dim * n_heads, n_seq_tokens, n_seqs, y->nb[2], y->nb[3], 0);
-        cur = build_lora_mm(model.layers[il].ssm_out, y);
+
+        ggml_tensor * ssm_out = model.layers[il].ssm_out;
+        if (ssm_out->type == GGML_TYPE_F32 || ssm_out->type == GGML_TYPE_BF16) {
+            cur = build_lora_mm(ssm_out, y);
+        } else {
+            // y can be far above the range of a half float, which the matmul uses for F16 and quantized weights
+            // out_proj is linear: divide each token by its mean magnitude and multiply the result back
+            // the scale is at least 1, so that a token of zeros is not divided by zero
+            ggml_tensor * y_scale = ggml_clamp(ctx0, ggml_mean(ctx0, ggml_abs(ctx0, y)), 1.0f, INFINITY);
+            cur = build_lora_mm(ssm_out, ggml_div(ctx0, y, y_scale));
+            cur = ggml_mul(ctx0, cur, y_scale);
+        }
         cb(cur, "mamba_out_proj", il);
     }
 

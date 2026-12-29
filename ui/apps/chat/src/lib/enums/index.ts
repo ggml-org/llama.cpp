@@ -60,20 +60,11 @@ export {
 export { HfModelSort, SidecarForm } from './huggingface.enums';
 
 export {
-	MCPConnectionPhase,
-	MCPLogLevel,
-	MCPTransportType,
-	HealthCheckStatus,
-	MCPContentType,
-	MCPRefType,
-	JsonSchemaType
-} from './mcp.enums';
-
-export {
 	ModelAuxSidecar,
 	ModelCapability,
 	ModelDraftSidecar,
 	ModelModality,
+	ModelNameStyle,
 	ModelSelectableFileKind
 } from './model.enums';
 
@@ -112,6 +103,7 @@ export {
 	ScrollCarouselVariant,
 	SidebarAction,
 	SidebarSectionKind,
+	TitlebarLayout,
 	TooltipSide,
 	UrlProtocol
 } from './ui.enums';
@@ -124,8 +116,11 @@ export {
 	BuiltInTool,
 	BypassConfirmStep,
 	GlobSearchType,
+	JsonSchemaType,
 	SearchChatsMessageSelection,
 	SearchChatsOrder,
+	ServerToolType,
+	ToolEnvironment,
 	ToolSource,
 	ToolPermissionDecision,
 	ToolPermissionMode,

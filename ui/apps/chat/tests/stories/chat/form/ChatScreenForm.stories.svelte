@@ -109,6 +109,7 @@
 	}}
 />
 
+<!-- the loading attachment is an MCP prompt, which the MCP extension draws -->
 <Story
 	args={{ class: FORM_CLASS, uploadedFiles: [fileAttachments[0], loadingAttachment] }}
 	name="WithLoadingAttachment"
@@ -169,7 +170,9 @@
 	args={{ class: FORM_CLASS }}
 	name="AddMenuOpen"
 	play={async ({ canvas, userEvent }) => {
-		await userEvent.click(await canvas.findByRole('button', { name: attachmentTooltipText(true) }));
+		await userEvent.click(
+			await canvas.findByRole('button', { name: attachmentTooltipText(true, false) })
+		);
 		await screen.findByRole('menu');
 	}}
 />

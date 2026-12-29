@@ -551,7 +551,10 @@ export function hasAgenticContent(
  */
 export function isSectionExpandedByDefault(
 	section: AgenticSection,
-	{ executingToolCallId, showWorkInProgress }: {
+	{
+		executingToolCallId,
+		showWorkInProgress
+	}: {
 		executingToolCallId?: string | null;
 		showWorkInProgress: boolean;
 	}

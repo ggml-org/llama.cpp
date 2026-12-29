@@ -188,18 +188,17 @@
     total_sums.s1 += ((((bits4.s7 & 0x0F00) >> 8)  | (((bits1.s7 >> 6) & 0x01) << 4)) - 16) * scale.s1 * shared_y.s6; \
     total_sums.s1 += ((((bits4.s7 & 0xF000) >> 12) | (((bits1.s7 >> 7) & 0x01) << 4)) - 16) * scale.s1 * shared_y.s7; \
 
-#ifdef ADRENO_GPU
-REQD_SUBGROUP_SIZE_64
-#endif
-__kernel void kernel_gemv_noshuffle_q5_0_f32(
-        __read_only  image1d_buffer_t src0_qs,  // quantized A
-        global ushort * src0_qh,                 // 5th bits
-        global half2  * src0_d,                  // A scales
-        __read_only  image1d_buffer_t src1,      // B activations
+inline void gemv_noshuffle_q5_0_f32_body(
+        __read_only  image1d_buffer_t src0_qs,
+        global ushort * src0_qh,
+        global half2  * src0_d,
+        __read_only  image1d_buffer_t src1,
         global float * dst,
-        ulong offsetd,
-        int ne00,               // K
-        int ne01)               // M
+        int ne00,
+        int ne01,
+        uint kb0,               // first block of K this workgroup reduces
+        uint kb1,               // one past the last
+        local float2 * reduceLM)
 {
     uint groupId = get_local_id(1);
     uint gid     = get_global_id(0);
@@ -219,7 +218,7 @@ __kernel void kernel_gemv_noshuffle_q5_0_f32(
 
     private float2 totalSum = (float2)(0.0f);
 
-    for (uint k = groupId; k < (K / QK5_0); k += NSUBGROUPS) {
+    for (uint k = kb0 + groupId; k < kb1; k += NSUBGROUPS) {
         regS = src0_d[gid_s + k * LINE_STRIDE_A];
 
         ushort4 qh_raw;
@@ -261,7 +260,6 @@ __kernel void kernel_gemv_noshuffle_q5_0_f32(
     }
 
     // reduction in local memory, assumes #wave=4
-    local float2 reduceLM[SUBGROUP_SIZE * 3];
     if (groupId == 1) {
         reduceLM[SUBGROUP_SIZE * 0 + slid] = totalSum;
     }
@@ -286,7 +284,6 @@ __kernel void kernel_gemv_noshuffle_q5_0_f32(
 
     // 2 outputs per fiber in wave 0
     if (groupId == 0) {
-        dst = (global float*)((global char*)dst + offsetd);
         // Guard the two output rows. The x-grid is padded to CEIL_DIV(ne01/2,64)*64,
         // so when ne01 is not a multiple of 128 the tail row-pairs run past row ne01
         // and would overrun dst into the adjacent tensor. No-op / byte-identical when
@@ -295,4 +292,45 @@ __kernel void kernel_gemv_noshuffle_q5_0_f32(
         if (gid * 2 + 1 < M) dst[gid * 2 + 1] = totalSum.s1;
     }
 
+}
+
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+__kernel void kernel_gemv_noshuffle_q5_0_f32(
+        __read_only  image1d_buffer_t src0_qs,  // quantized A
+        global ushort * src0_qh,                 // 5th bits
+        global half2  * src0_d,                  // A scales
+        __read_only  image1d_buffer_t src1,      // B activations
+        global float * dst,
+        ulong offsetd,
+        int ne00,               // K
+        int ne01)               // M
+{
+    local float2 reduceLM[SUBGROUP_SIZE * 3];
+    gemv_noshuffle_q5_0_f32_body(src0_qs, src0_qh, src0_d, src1,
+        (global float *)((global char *)dst + offsetd), ne00, ne01, 0, ne00 / QK5_0, reduceLM);
+}
+
+// Split-K form: slice z reduces K blocks [z*kbs, (z+1)*kbs) into partial + z*M.
+#ifdef ADRENO_GPU
+REQD_SUBGROUP_SIZE_64
+#endif
+__kernel void kernel_gemv_noshuffle_q5_0_f32_splitk(
+        __read_only  image1d_buffer_t src0_qs,
+        global ushort * src0_qh,
+        global half2  * src0_d,
+        __read_only  image1d_buffer_t src1,
+        global float * partial,
+        int ne00,
+        int ne01,
+        int kbs)                // blocks of K per slice
+{
+    local float2 reduceLM[SUBGROUP_SIZE * 3];
+    const uint z  = get_group_id(2);
+    const uint nb = ne00 / QK5_0;
+    const uint k0 = z * kbs;
+    const uint k1 = min(k0 + kbs, nb);
+    gemv_noshuffle_q5_0_f32_body(src0_qs, src0_qh, src0_d, src1,
+        partial + (size_t) z * ne01, ne00, ne01, k0, k1, reduceLM);
 }

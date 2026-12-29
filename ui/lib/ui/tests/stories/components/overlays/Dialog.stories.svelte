@@ -49,3 +49,23 @@
 		</Dialog.Root>
 	</div>
 </Story>
+
+<Story asChild name="Panel">
+	<div class="grid h-screen place-items-center">
+		<Dialog.Root open>
+			<Dialog.Content class="md:h-[min(40rem,calc(100vh-4rem))]! md:max-w-2xl!" variant="panel">
+				<Dialog.Header variant="bar">
+					<Dialog.Title>Background tasks</Dialog.Title>
+
+					<Button size="xs" variant="secondary">Stop all</Button>
+				</Dialog.Header>
+
+				<Dialog.Body class="grid gap-3">
+					{#each Array.from({ length: 24 }, (_, i) => i + 1) as task (task)}
+						<p class="text-body-sm">Task {task}: npm run build</p>
+					{/each}
+				</Dialog.Body>
+			</Dialog.Content>
+		</Dialog.Root>
+	</div>
+</Story>

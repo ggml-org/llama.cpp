@@ -32,13 +32,5 @@
 </script>
 
 <Tooltip.Provider>
-	<ChatForm
-		bind:this={form}
-		bind:value
-		{expandable}
-		{isLoading}
-		{onStop}
-		{onSubmit}
-		{systemMode}
-	/>
+	<ChatForm bind:this={form} bind:value {expandable} {isLoading} {onStop} {onSubmit} {systemMode} />
 </Tooltip.Provider>

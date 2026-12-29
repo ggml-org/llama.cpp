@@ -255,20 +255,25 @@ class GGUFReader:
             raw_itype = self._get(offs, np.uint32)
             offs += int(raw_itype.nbytes)
             alen = self._get(offs, np.uint64)
-            if int(alen[0]) > GGUF_MAX_ARRAY_ELEMENTS:
-                raise ValueError(f'Array length {int(alen[0])} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
+            itype = raw_itype[0]
+            n_elems = int(alen[0])
+            if n_elems > GGUF_MAX_ARRAY_ELEMENTS:
+                raise ValueError(f'Array length {n_elems} exceeds maximum {GGUF_MAX_ARRAY_ELEMENTS}')
             offs += int(alen.nbytes)
             aparts: list[npt.NDArray[Any]] = [raw_itype, alen]
             data_idxs: list[int] = []
-            # FIXME: Handle multi-dimensional arrays properly instead of flattening
-            for idx in range(alen[0]):
-                curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, raw_itype[0])
-                if idx == 0:
-                    types += curr_types
-                idxs_offs = len(aparts)
-                aparts += curr_parts
-                data_idxs += (idx + idxs_offs for idx in curr_idxs)
-                offs += curr_size
+            if n_elems == 0:
+                types.append(GGUFValueType(itype))
+            else:
+                # FIXME: Handle multi-dimensional arrays properly instead of flattening
+                for idx in range(n_elems):
+                    curr_size, curr_parts, curr_idxs, curr_types = self._get_field_parts(offs, itype)
+                    if idx == 0:
+                        types += curr_types
+                    idxs_offs = len(aparts)
+                    aparts += curr_parts
+                    data_idxs += (idx + idxs_offs for idx in curr_idxs)
+                    offs += curr_size
             return offs - orig_offs, aparts, data_idxs, types
         # We can't deal with this one.
         raise ValueError(f'Unknown/unhandled field type {gtype}')

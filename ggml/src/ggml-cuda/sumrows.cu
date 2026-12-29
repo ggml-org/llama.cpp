@@ -1,3 +1,5 @@
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "reduce_rows.cuh"
 #include "sumrows.cuh"
 

@@ -4,6 +4,8 @@
 #include "htp-opnode.h"
 #include "htp-repack.h"
 
+#include <vector>
+
 extern int    opt_arch;
 extern size_t opt_ndev;
 extern size_t opt_nhvx;
@@ -86,11 +88,11 @@ static inline bool htp_tensor_is_stored_f16(const struct ggml_tensor * t) {
 }
 
 static inline enum ggml_type htp_effective_type(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? GGML_TYPE_F16 : t->type;
+    return htp_tensor_is_stored_f16(t) ? GGML_TYPE_F16 : t->type;
 }
 
 static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
-    if (!ggml_hexagon_tensor_is_lowered_f16(t) || !t->view_src) {
+    if (!htp_tensor_is_stored_f16(t) || !t->view_src) {
         return (uint8_t *) t->data;
     }
     const struct ggml_tensor * root = htp_tensor_root(t);
@@ -98,13 +100,13 @@ static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
 }
 
 static inline size_t htp_tensor_nbytes(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
+    return htp_tensor_is_stored_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
 }
 
 // Lower a tagged F32 tensor to F16 on the stack and clear HTP_TENSOR_LOWERED_F16 so lowering is idempotent.
 static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor * t) {
     struct ggml_tensor m = *t;
-    if (ggml_hexagon_tensor_is_lowered_f16(t)) {
+    if (htp_tensor_is_stored_f16(t)) {
         m.type = GGML_TYPE_F16;
         for (int d = 0; d < GGML_MAX_DIMS; ++d) {
             m.nb[d] /= 2;
@@ -188,5 +190,115 @@ static inline enum htp_mm_scale_mode htp_get_mm_scale_mode(const struct ggml_ten
     }
     GGML_ABORT("invalid MUL_MAT weight scale shape");
 }
+
+// Flat open-addressed pointer map for per-graph fusion/lowering passes.
+struct htp_ptr_map {
+    struct slot {
+        const ggml_tensor * key;
+        int32_t             val;
+    };
+    std::vector<slot> slots;
+    uint32_t          mask  = 0;
+    size_t            count = 0;
+
+    void init(size_t expected) {
+        size_t cap = 64;
+        while (cap < expected * 2) {
+            cap <<= 1;
+        }
+        slots.assign(cap, { nullptr, 0 });
+        mask  = (uint32_t) (cap - 1);
+        count = 0;
+    }
+
+    static uint32_t hash(const ggml_tensor * k) {
+        uint64_t x = (uintptr_t) k;
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdull;
+        x ^= x >> 33;
+        return (uint32_t) x;
+    }
+
+    void grow() {
+        std::vector<slot> old = std::move(slots);
+        size_t new_cap = old.empty() ? 64 : old.size() * 2;
+        slots.assign(new_cap, { nullptr, 0 });
+        mask = (uint32_t) (new_cap - 1);
+        for (const auto & s : old) {
+            if (!s.key) {
+                continue;
+            }
+            uint32_t i = hash(s.key) & mask;
+            while (slots[i].key) {
+                i = (i + 1) & mask;
+            }
+            slots[i] = s;
+        }
+    }
+
+    int find(const ggml_tensor * k) const {
+        if (!k || slots.empty()) {
+            return -1;
+        }
+        uint32_t i = hash(k) & mask;
+        while (slots[i].key) {
+            if (slots[i].key == k) {
+                return slots[i].val;
+            }
+            i = (i + 1) & mask;
+        }
+        return -1;
+    }
+
+    int get(const ggml_tensor * k, int def = 0) const {
+        if (!k || slots.empty()) {
+            return def;
+        }
+        uint32_t i = hash(k) & mask;
+        while (slots[i].key) {
+            if (slots[i].key == k) {
+                return slots[i].val;
+            }
+            i = (i + 1) & mask;
+        }
+        return def;
+    }
+
+    uint32_t find_or_insert(const ggml_tensor * k, uint32_t new_val, bool & inserted) {
+        GGML_ASSERT(k != nullptr);
+        if (count * 2 >= slots.size()) {
+            grow();
+        }
+        uint32_t i = hash(k) & mask;
+        while (slots[i].key) {
+            if (slots[i].key == k) {
+                inserted = false;
+                return (uint32_t) slots[i].val;
+            }
+            i = (i + 1) & mask;
+        }
+        slots[i] = { k, (int32_t) new_val };
+        ++count;
+        inserted = true;
+        return new_val;
+    }
+
+    void add(const ggml_tensor * k, int32_t delta) {
+        GGML_ASSERT(k != nullptr);
+        if (count * 2 >= slots.size()) {
+            grow();
+        }
+        uint32_t i = hash(k) & mask;
+        while (slots[i].key) {
+            if (slots[i].key == k) {
+                slots[i].val += delta;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+        slots[i] = { k, delta };
+        ++count;
+    }
+};
 
 #endif // HTP_COMMON_H

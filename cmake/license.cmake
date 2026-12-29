@@ -11,6 +11,8 @@ function(license_add_file NAME FILE)
         set(TITLE "License for ${NAME}")
         string(REGEX REPLACE "." "=" UNDERLINE "${TITLE}")
         file(READ "${FILE}" TEXT)
+        # MSVC limits each string literal to 16380 bytes.
+        string(REPLACE "\n" "\n)=L=\"\nR\"=L=(" TEXT "${TEXT}")
         get_property(TMP GLOBAL PROPERTY LICENSE_TEXT)
         string(APPEND TMP "R\"=L=(${TITLE}\n${UNDERLINE}\n\n${TEXT})=L=\",\n")
         set_property(GLOBAL PROPERTY LICENSE_TEXT "${TMP}")

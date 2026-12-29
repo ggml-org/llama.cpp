@@ -115,14 +115,15 @@ ggml_tensor * mtmd_graph_lfm3a_gen::build_gen_code() {
     const int64_t n_cb    = embd_w->ne[2];
     const int64_t n_vocab = embd_w->ne[1];
 
-    // rows of the merged per-codebook tables: code + codebook * n_vocab
-    ggml_tensor * inp_codes = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cb);
+    // one code per codebook, each indexes its own table
+    ggml_tensor * inp_codes = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_cb);
     ggml_set_name(inp_codes, "inp_codes");
     ggml_set_input(inp_codes);
 
     // feedback embedding for the backbone
-    ggml_tensor * fb = ggml_get_rows(ctx0, model.gen_code_out_embd_w, inp_codes); // [n_mmproj_embd, n_cb]
-    fb = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, fb)));
+    ggml_tensor * out_embd_w = ggml_reshape_3d(ctx0, model.gen_code_out_embd_w, n_mmproj_embd, n_vocab, n_cb);
+    ggml_tensor * fb = ggml_get_rows(ctx0, out_embd_w, inp_codes); // [n_mmproj_embd, 1, n_cb]
+    fb = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, fb, n_mmproj_embd, n_cb))));
     fb = ggml_reshape_2d(ctx0, fb, n_mmproj_embd, 1);
     cb(fb, "gen_embd", -1);
     if (all_known) {
@@ -142,7 +143,8 @@ ggml_tensor * mtmd_graph_lfm3a_gen::build_gen_code() {
     ggml_tensor * cur = ggml_add(ctx0, build_mm(model.gen_code_proj_in_w, h_state), model.gen_code_proj_in_b);
     cur = ggml_reshape_2d(ctx0, cur, n_embd, n_cb);
 
-    ggml_tensor * tok = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, embd_w, n_embd, n_vocab * n_cb), inp_codes);
+    // get_rows on embd_w itself, not on a flat view: a backend can store embd_w in its own layout for the mul_mat below
+    ggml_tensor * tok = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, embd_w, inp_codes), n_embd, n_cb);
     tok = ggml_mul(ctx0, tok, inp_mask);
     ggml_tensor * msk = ggml_mul(ctx0, ggml_repeat(ctx0, model.gen_code_mask_embd, cur), ggml_scale_bias(ctx0, inp_mask, -1.0f, 1.0f));
     cur = ggml_add(ctx0, cur, ggml_add(ctx0, tok, msk));

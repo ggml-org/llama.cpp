@@ -97,6 +97,8 @@ export const TOOL_SETTINGS_TEXT = {
 	ENABLED: 'Enabled',
 	GROUP_TOOLS: (group: string) => `${group} tools`,
 	NO_TOOLS: 'No tools available',
+	/** A tool held off by the switch above it: the Computer, or an MCP server, is off. */
+	OFF_WITH: (parent: string) => `${parent} off`,
 	SCOPE_CONVERSATION: 'Applies to this conversation.',
 	SCOPE_NEW: 'Applies to new conversations. Tool picks inside a chat only affect that chat.',
 	SHOWN_ARG: 'Shown argument',

@@ -76,14 +76,16 @@
 			// Test the API key by making a real request to the server
 			const response = await fetch(serverUrl('/props'), {
 				headers: {
-					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON,
-					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKeyInput.trim()}`
+					[HEADERS.AUTHORIZATION]: `${HEADERS.BEARER}${apiKeyInput.trim()}`,
+					[HEADERS.CONTENT_TYPE]: MimeTypeApplication.JSON
 				}
 			});
 
 			if (response.ok) {
 				// API key is valid - User Story B
 				apiKeyState = 'success';
+				// the settings in ui.json could not be read without the key
+				void settingsStore.syncWithFile();
 
 				// Show success state briefly, then navigate to home
 				setTimeout(() => {

@@ -16,7 +16,13 @@
 		UNNAMED_CHAT_LABEL
 	} from '#lib/constants/index.ts';
 	import { useScrollCarousel } from '#lib/hooks/use-scroll-carousel.svelte.ts';
-	import { chatStore, conversationsStore, tabsStore, uiStore } from '#lib/stores/index.ts';
+	import {
+		chatStore,
+		conversationsStore,
+		deviceStore,
+		tabsStore,
+		uiStore
+	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { resolveTabView } from '#lib/utils/index.ts';
 	import { page } from '$app/state';
@@ -151,7 +157,17 @@
 <nav
 	aria-label="Open conversations"
 	class={[
-		'group sticky pl-1 top-0 z-10 hidden md:block chat-top-fade transition-[padding] duration-200 ease-in-out pt-3.25',
+		'group sticky hidden md:block select-none transition-[padding] duration-200 ease-in-out',
+		// in the title bar strip, centered on the window buttons and clear of the sidebar toggle
+		deviceStore.isWindowControlsOverlay
+			? [
+					// as much below as above, so it takes no room past the strip unless taller than it
+					'top-0 z-25 md:-mt-(--titlebar-area-height) pt-(--tabs-inset) mb-(--tabs-inset) [--tabs-inset:max(0px,calc((var(--titlebar-area-height)-var(--chat-tabs-bar-height))/2))]',
+					uiStore.isSidebarExpanded
+						? 'pl-1'
+						: 'pl-[max(0.25rem,calc(var(--titlebar-area-x)-1.25rem))]'
+				]
+			: 'top-(--titlebar-area-height) z-10 pl-1 pt-(--chat-tabs-padding-top)',
 		uiStore.isSidebarExpanded
 			? CHAT_TABS_MAX_WIDTH.EXPANDED_SIDEBAR
 			: CHAT_TABS_MAX_WIDTH.COLLAPSED_SIDEBAR
@@ -160,9 +176,9 @@
 	<div class="relative">
 		<ScrollCarousel
 			{carousel}
-			class="h-10"
-			containerClass="flex h-10 min-w-0 items-center"
-			innerClass="items-center gap-1.25"
+			class="h-(--chat-tabs-bar-height)"
+			containerClass="flex h-(--chat-tabs-bar-height) min-w-0 items-center"
+			innerClass="items-center gap-1.25 *:titlebar-no-drag"
 		>
 			{#each tabs as tab (tab.id)}
 				<!-- a chat's tab also offers what its sidebar row does, after the tab's own actions -->

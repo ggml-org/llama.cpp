@@ -110,3 +110,16 @@ export function canonicalizeServerUrl(raw: string): string {
 		return trimmed.toLowerCase().replace(TRAILING_SLASHES_REGEX, '');
 	}
 }
+
+/** An address without its scheme, as a badge shows it: the host and the path, if any. */
+export function urlWithoutScheme(raw: string): string {
+	const trimmed = raw.trim();
+
+	try {
+		const { host, pathname } = new URL(trimmed);
+
+		return `${host}${pathname.replace(TRAILING_SLASHES_REGEX, '')}`;
+	} catch {
+		return trimmed;
+	}
+}

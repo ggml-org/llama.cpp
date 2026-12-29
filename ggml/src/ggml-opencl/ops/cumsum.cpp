@@ -13,13 +13,14 @@ void ggml_cl_load_kernels_cumsum(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("cumsum.cl");
 #endif
-        cl_program prog;
-        prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_blk = clCreateKernel(prog, "kernel_cumsum_blk", &err), err));
-        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_add = clCreateKernel(prog, "kernel_cumsum_add", &err), err));
+        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_blk = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_cumsum_blk", &err), err));
+        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_add = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_cumsum_add", &err), err));
         GGML_LOG_CONT(".");
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
     }
 }
 
@@ -64,7 +65,7 @@ void ggml_cl_cumsum(ggml_backend_t backend, const ggml_tensor * src0, const ggml
     const cl_ulong nbt2 = net1*nbt1;
     const cl_ulong nbt3 = net2*nbt2;
 
-    static ggml_cl_buffer tmp_buffer;
+    ggml_cl_buffer & tmp_buffer = backend_ctx->prealloc_cumsum;
     tmp_buffer.allocate(backend_ctx->context, net0*ne01*ne02*ne03*sizeof(float));
 
     CL_CHECK(clSetKernelArg(kernel,   0, sizeof(cl_mem),   &extra0->data_device));

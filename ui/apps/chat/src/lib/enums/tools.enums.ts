@@ -5,6 +5,22 @@ export enum ToolSource {
 	SERVER = 'server'
 }
 
+/**
+ * Where a built-in tool runs, which is what it can reach. A new place to run tools, such as a
+ * Linux machine in the browser, is a new member here and an entry in TOOL_ENVIRONMENT_UI.
+ */
+export enum ToolEnvironment {
+	BROWSER = 'browser',
+	COMPUTER = 'computer'
+}
+
+/** The `type` of a tool in llama-server's `/tools` listing. */
+export enum ServerToolType {
+	/** A tool of one of the MCP servers llama-server runs, from `--mcp-servers-config` */
+	MCP = 'mcp',
+	SERVER = 'server'
+}
+
 export enum ToolPermissionDecision {
 	ALWAYS = 'always',
 	ALWAYS_SERVER = 'always_server',
@@ -98,4 +114,15 @@ export enum BackgroundTasksServerEvent {
 	TASK_EXITED = 'task_exited',
 	TASK_OUTPUT = 'task_output',
 	TASK_STARTED = 'task_started'
+}
+
+/**
+ * JSON Schema types used in tool definitions
+ */
+export enum JsonSchemaType {
+	ARRAY = 'array',
+	BOOLEAN = 'boolean',
+	NUMBER = 'number',
+	OBJECT = 'object',
+	STRING = 'string'
 }

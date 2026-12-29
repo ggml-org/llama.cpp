@@ -21,6 +21,9 @@ function editorIn(container: HTMLElement): EditorView {
 	return view;
 }
 
+// the first code block of a run waits for the highlighter to load
+const FIRST_HIGHLIGHT_TIMEOUT_MS = 5000;
+
 async function settle() {
 	await tick();
 	await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
@@ -260,9 +263,14 @@ describe('MarkdownEditor', () => {
 		const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect/></svg>';
 		const screen = render(MarkdownEditor, { value: `\`\`\`svg\n${svg}\n\`\`\`` });
 
-		await vi.waitFor(() => {
-			expect(screen.container.querySelector(`.cm-md-block [${SVG.RENDERED_ATTR}]`)).not.toBeNull();
-		});
+		await vi.waitFor(
+			() => {
+				expect(
+					screen.container.querySelector(`.cm-md-block [${SVG.RENDERED_ATTR}]`)
+				).not.toBeNull();
+			},
+			{ timeout: FIRST_HIGHLIGHT_TIMEOUT_MS }
+		);
 	});
 
 	it('lets the blank lines after a raw block be the gap to the next one', async () => {

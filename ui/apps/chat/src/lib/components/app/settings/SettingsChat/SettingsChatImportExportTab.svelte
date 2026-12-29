@@ -20,11 +20,7 @@
 	interface Props {
 		/** Draw the actions as a phone's inset list, for the settings sheet. */
 		inset?: boolean;
-		/**
-		 * Which parts to draw. The sheet draws all of them; the settings dialog lists the import
-		 * and the export under General's Data, and the delete under the advanced Developer, so the
-		 * action that cannot be undone waits behind the advanced switch.
-		 */
+		/** Which parts to draw: all of them unless set. */
 		parts?: Array<'delete' | 'export' | 'import'>;
 	}
 
@@ -40,8 +36,6 @@
 		DELETE_ALL_TITLE: 'Delete All',
 		EXPORT: 'Export',
 		IMPORT: 'Import',
-		IMPORT_NOTE:
-			'Bring in one or more conversations, your settings, or both at once. You see what each file holds before anything changes; conversations already in your library are left as they are.',
 		IMPORT_NOTE_SHORT:
 			'Conversations, your settings or both, from a .jsonl, a .zip or a .json. You see what each file holds before anything changes.',
 		INCLUDE_SENSITIVE: 'Include API keys and MCP server headers',
@@ -253,80 +247,77 @@
 		{/if}
 	</div>
 {:else}
-	<div in:fade={{ duration: FADE_MS }} class="space-y-10">
+	<div in:fade={{ duration: FADE_MS }} class="space-y-6">
 		{#if parts.includes('import')}
-			<SettingsGroup sub title={TEXT.IMPORT}>
-				<p class="text-body-sm text-muted-foreground">
-					{TEXT.IMPORT_NOTE}
-				</p>
-
+			<SettingsGroup title={TEXT.IMPORT}>
 				<SettingsChatImportDropZone />
 			</SettingsGroup>
 		{/if}
 
 		{#if parts.includes('export')}
-			<SettingsGroup sub title={TEXT.EXPORT}>
-				<!-- three tiles in a row, a radio group under the hood: the radio is its tile's corner mark -->
-				<RadioGroup.Root
-					class="grid grid-cols-1 gap-3 sm:grid-cols-3"
-					onValueChange={(value) => (exportScope = value as DataExportScope)}
-					value={exportScope}
-				>
-					{#each EXPORT_OPTIONS as option (option.value)}
-						{@const id = `export-${option.value}`}
+			<SettingsGroup title={TEXT.EXPORT}>
+				<div class="grid gap-3">
+					<!-- three tiles in a row, a radio group under the hood: the radios are there for the
+				     keyboard and screen readers, the outline shows which tile is selected -->
+					<RadioGroup.Root
+						class="grid grid-cols-1 gap-3 sm:grid-cols-3"
+						onValueChange={(value) => (exportScope = value as DataExportScope)}
+						value={exportScope}
+					>
+						{#each EXPORT_OPTIONS as option (option.value)}
+							{@const id = `export-${option.value}`}
 
-						<Label
-							class={[
-								'flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors',
-								exportScope === option.value
-									? 'border-(--action-primary) bg-accent'
-									: 'border-border hover:bg-muted/50'
-							]}
-							for={id}
-						>
-							<span class="flex w-full items-center justify-between gap-2">
+							<Label
+								class={[
+									'relative flex cursor-pointer flex-col items-start gap-1 rounded-lg border p-3 transition-colors has-focus-visible:ring-3 has-focus-visible:ring-ring/50',
+									exportScope === option.value
+										? 'border-(--action-primary) bg-accent'
+										: 'border-border hover:bg-muted/50'
+								]}
+								for={id}
+							>
+								<RadioGroup.Item class="absolute opacity-0" {id} value={option.value} />
+
 								<span class="text-label">{option.label}</span>
 
-								<RadioGroup.Item {id} value={option.value} />
-							</span>
-
-							<span class="text-caption font-normal text-muted-foreground"
-								>{option.description}</span
-							>
-						</Label>
-					{/each}
-				</RadioGroup.Root>
-
-				{#if exportsSettings}
-					<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
-						<div class="flex items-center justify-between gap-12">
-							<Label class="text-body-sm font-normal" for="export-sensitive">
-								{TEXT.INCLUDE_SENSITIVE}
+								<span class="text-caption font-normal text-muted-foreground"
+									>{option.description}</span
+								>
 							</Label>
+						{/each}
+					</RadioGroup.Root>
 
-							<Switch bind:checked={includeSensitiveData} id="export-sensitive" size="md" />
+					{#if exportsSettings}
+						<div transition:fade={{ duration: FADE_MS }} class="grid gap-1">
+							<div class="flex items-center justify-between gap-12">
+								<Label class="text-body-sm font-normal" for="export-sensitive">
+									{TEXT.INCLUDE_SENSITIVE}
+								</Label>
+
+								<Switch bind:checked={includeSensitiveData} id="export-sensitive" size="md" />
+							</div>
+
+							<p
+								class="text-caption {includeSensitiveData
+									? 'text-destructive'
+									: 'text-muted-foreground'}"
+							>
+								{@render sensitiveNote()}
+							</p>
 						</div>
+					{/if}
 
-						<p
-							class="text-caption {includeSensitiveData
-								? 'text-destructive'
-								: 'text-muted-foreground'}"
-						>
-							{@render sensitiveNote()}
-						</p>
-					</div>
-				{/if}
+					<Button class="justify-self-start" onclick={handleExport} variant="outline">
+						<Download class={ICON_CLASS_DEFAULT} />
 
-				<Button class="justify-self-start" onclick={handleExport} variant="outline">
-					<Download class="mr-2 {ICON_CLASS_DEFAULT}" />
-
-					{TEXT.EXPORT}
-				</Button>
+						{TEXT.EXPORT}
+					</Button>
+				</div>
 			</SettingsGroup>
 		{/if}
 
 		{#if parts.includes('delete')}
-			<SettingsGroup destructive sub title={TEXT.DELETE}>
+			<SettingsGroup destructive title={TEXT.DELETE}>
 				<SettingsChatImportExportSection
 					IconComponent={Trash2}
 					buttonClass="justify-start justify-self-start md:w-auto"
@@ -357,7 +348,6 @@
 		cancelText="Cancel"
 		confirmText="Delete All"
 		description="Are you sure you want to delete all conversations? This action cannot be undone and will permanently remove all your conversations and messages."
-		icon={Trash2}
 		onCancel={handleDeleteAllCancel}
 		onConfirm={handleDeleteAllConfirm}
 		title={TEXT.DELETE_ALL}

@@ -25,4 +25,6 @@ These templates can be updated with the following commands:
 ./scripts/get_chat_template.py deepseek-ai/DeepSeek-V3.1                     > models/templates/deepseek-ai-DeepSeek-V3.1.jinja
 ./scripts/get_chat_template.py XHToken/Spark-X2.5-1.7B                       > models/templates/Spark2.5.jinja
 ./scripts/get_chat_template.py XHToken/Spark-X2.5-4B                         > models/templates/Spark2.5.jinja
+./scripts/get_chat_template.py XHToken/Spark-X2.6-1.7B                       > models/templates/Spark2.6.jinja
+./scripts/get_chat_template.py XHToken/Spark-X2.6-4B                         > models/templates/Spark2.6.jinja
 ```

@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 
 static __device__ __forceinline__ float reduce_row_f32(const float * x, const int ncols) {
     const int col = threadIdx.x;

@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "convert.cuh"
 #include "tri.cuh"
 #include "ggml.h"

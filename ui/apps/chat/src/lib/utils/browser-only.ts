@@ -12,6 +12,7 @@ export { convertToWav, createAudioFile } from './audio-recording';
 // PDF processing utilities (pdfjs-dist with DOMMatrix)
 export {
 	convertPdfToText,
+	convertPdfToTextAndThumbnail,
 	convertPdfToImage,
 	isPdfMimeFile,
 	isApplicationMimeType

@@ -2,7 +2,6 @@
 	import { SearchInput } from '@ggml-org/llama-ui/app/forms';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { ScrollArea } from '@ggml-org/llama-ui/ui/scroll-area';
-	import { MessageSquarePlus } from '@lucide/svelte';
 	import { UI_DATA_ATTRS } from '#lib/constants/index.ts';
 	import {
 		conversationLabel,
@@ -42,11 +41,7 @@
 
 		<Dialog.Content class="z-1000001 max-w-2xl">
 			<Dialog.Header>
-				<Dialog.Title class="flex items-center gap-2">
-					<MessageSquarePlus class="h-5 w-5" />
-
-					Imported Conversations
-				</Dialog.Title>
+				<Dialog.Title>Imported Conversations</Dialog.Title>
 
 				<Dialog.Description>
 					{conversations.length} conversation{conversations.length === 1 ? '' : 's'} imported. Select
@@ -61,7 +56,7 @@
 					<ScrollArea class="h-100">
 						<table class="w-full">
 							<thead class="sticky top-0 z-10 bg-muted">
-								<tr class="border-b">
+								<tr class="border-b border-divider">
 									<th class="p-3 text-left text-label">Conversation Name</th>
 
 									<th class="w-32 p-3 text-left text-label">Messages</th>
@@ -78,7 +73,7 @@
 								{:else}
 									{#each filteredConversations as conv (conv.id)}
 										<tr
-											class="cursor-pointer border-b transition-colors hover:bg-muted/50"
+											class="cursor-pointer border-b border-divider transition-colors hover:bg-muted/50"
 											{...{ [UI_DATA_ATTRS.CONVERSATION_ROW]: conv.id }}
 											onclick={() => onOpen(conv)}
 										>

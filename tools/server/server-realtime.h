@@ -35,6 +35,9 @@ struct server_realtime_deps {
 // full duplex models (e.g. Hibiki) answer while they listen: the first audio opens a response that runs until it is cancelled
 void server_realtime_conversation(const server_realtime_deps & deps, server_http_context::ws_conn & conn);
 
+// Leave an incomplete UTF-8 character in pending until its remaining bytes arrive.
+common_chat_input server_realtime_take_text(common_chat_input & pending);
+
 // one control of a realtime conversation
 struct server_realtime_op {
     server_control_action   action;
@@ -80,6 +83,7 @@ private:
     int32_t     n_predict  = 0;
     int32_t     n_decoded  = 0;
     llama_token sampled    = LLAMA_TOKEN_NULL; // next text token of the response, sampled right after the slot's own decode
+    common_chat_input pending; // text of the response not sent yet: an incomplete UTF-8 character at the end
 
     mtmd::audio_stream_ptr stream;   // the audio of the open turn, or of the whole response of a full duplex model
     mtmd_helper::gen_audio gen;      // set if the model generates audio
@@ -95,7 +99,7 @@ private:
     static constexpr int32_t duplex_discard_div = 6;
 
     bool fail(const std::string & msg, enum error_type type = ERROR_TYPE_SERVER);
-    void send_result(common_chat_input content, std::vector<float> audio, bool response_done = false);
+    void send_result(std::vector<float> audio, bool response_done = false);
     bool decode(const llama_token * tokens, const float * rows, int32_t n, bool logits_last);
     bool audio_rows();
     void sample_next();

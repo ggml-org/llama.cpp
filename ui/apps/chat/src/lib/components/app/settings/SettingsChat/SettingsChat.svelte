@@ -1,20 +1,20 @@
 <script lang="ts">
+	import { DIVIDER_CLASS } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { ChevronRight, RefreshCw } from '@lucide/svelte';
-	import { SearchInput } from '#lib/components/app/index.ts';
+	import { DialogConfirmMcpOff, SearchInput } from '#lib/components/app/index.ts';
 	import {
 		SettingsChatDesktopSidebar,
 		SettingsChatEssentials,
 		SettingsChatFields,
 		SettingsChatImportExportTab,
+		SettingsChatMcpServersTab,
 		SettingsChatMobileHeader,
-		SettingsChatVoiceTab,
-		SettingsHuggingFaceAccount
+		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
 	import type { SettingsFieldGroup } from '#lib/constants/index.ts';
 	import {
-		AGENTIC_ENABLED,
 		ICON_CLASS_SM,
 		NUMERIC_FIELDS,
 		POSITIVE_INTEGER_FIELDS,
@@ -22,30 +22,22 @@
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
 		SETTINGS_ESSENTIAL_FIELDS,
-		SETTINGS_FEATURE_FIELDS,
 		SETTINGS_KEYS,
-		SETTINGS_MODELS_MANAGER_FIELDS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
-		SETTINGS_SECTION_TITLES,
 		SETTINGS_SHEET_TEXT,
 		settingsAdvancedSections
 	} from '#lib/constants/index.ts';
 	import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 	import { useSettingsForm } from '#lib/hooks/use-settings-form.svelte.ts';
-	import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import { deviceStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
 	import { settingsReverts } from '#lib/stores/settings-reverts.svelte.ts';
 	import type { SettingsSection, SettingsSectionTitle } from '#lib/types/index.ts';
 	import { isSettingShownOn, revealSetting } from '#lib/utils/index.ts';
-	import { type Snippet, tick, untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 	import { toast } from 'svelte-sonner';
-
-	const TEXT = {
-		FEATURES: 'Features',
-		SYSTEM_MESSAGE: 'System message'
-	} as const;
 
 	const FADE_MS = 150;
 
@@ -58,8 +50,6 @@
 		/** Reports whether the section menu is on offer, so the dialog sizes itself around it. */
 		onMenuVisibilityChange?: (shown: boolean) => void;
 		onSectionChange?: (section: SettingsSectionTitle) => void;
-		/** The title over the content while the menu is hidden, e.g. the dialog's own. */
-		title?: Snippet;
 	}
 
 	let {
@@ -67,8 +57,7 @@
 		initialSection,
 		mobileHeaderClass,
 		onMenuVisibilityChange,
-		onSectionChange,
-		title
+		onSectionChange
 	}: Props = $props();
 
 	let contentEl = $state<HTMLDivElement>();
@@ -109,13 +98,12 @@
 		untrack(() => (advancedRevealed = false));
 	});
 
-	// the MCP servers have a dialog of their own, reached from the sidebar
-	const form = useSettingsForm(() => false);
+	const form = useSettingsForm();
 
 	// every other setting, in sections by topic with a menu beside them; the agent's only on a
 	// server that runs agents
 	const advancedSections = $derived(
-		settingsAdvancedSections(agenticMode.enabled).map((section) => ({
+		settingsAdvancedSections(agentMode.fromServer).map((section) => ({
 			...section,
 			groups: section.groups.map(form.shownOnThisDevice).filter(hasFields)
 		}))
@@ -174,14 +162,10 @@
 	function openFound(slug: string, key?: string) {
 		form.searchQuery = '';
 
-		// Data is a subsection of General now, so its slug opens General
-		const target =
-			slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT ? SETTINGS_SECTION_SLUGS.GENERAL : slug;
-
 		// an advanced section opens by listing it in the menu
-		if (!menuSections.some((section) => section.slug === target)) revealAdvanced();
+		if (!menuSections.some((section) => section.slug === slug)) revealAdvanced();
 
-		activeSlug = target;
+		activeSlug = slug;
 		void tick().then(() => (key ? revealSetting(key) : scrollToTop()));
 	}
 
@@ -191,6 +175,17 @@
 
 	function registrySections(slug: string): SettingsSection[] {
 		return SETTINGS_CHAT_SECTIONS.filter((section) => section.slug === slug);
+	}
+
+	// General is one plain list, and a heading that repeats its section's name says nothing
+	function groupHeading(
+		group: SettingsFieldGroup,
+		section: { slug: string; title: string }
+	): string | undefined {
+		const isPlain =
+			section.slug === SETTINGS_SECTION_SLUGS.GENERAL || group.title === section.title;
+
+		return isPlain ? undefined : group.title;
 	}
 
 	function hasFields(group: SettingsFieldGroup): boolean {
@@ -221,14 +216,6 @@
 	let textFields = $derived(
 		sectionFields.filter((field) => field.type === SettingsFieldType.TEXTAREA)
 	);
-	// the feature switches, for any server: MCP works in a plain chat too, the models manager
-	// opens an app surface of its own, and the switch that lists the advanced sections is on
-	// offer wherever there are any
-	let featureFields = $derived(
-		[...(AGENTIC_ENABLED ? SETTINGS_FEATURE_FIELDS : []), ...SETTINGS_MODELS_MANAGER_FIELDS].filter(
-			(field) => isSettingShownOn(field, deviceStore.isMobile)
-		)
-	);
 
 	let fetchInitiated = false;
 
@@ -250,7 +237,20 @@
 
 	// every field commits as it is changed, checked and adjusted as the old Save did it; the field
 	// keeps a Revert for the window while its value can be put back
+	let confirmingMcpOff = $state(false);
+
+	// turning MCP off takes every tool away from chats, so it waits for a yes
 	function handleConfigChange(key: string, value: string | boolean) {
+		if (key === SETTINGS_KEYS.ENABLE_MCP && value === false) {
+			confirmingMcpOff = true;
+
+			return;
+		}
+
+		applyConfigChange(key, value);
+	}
+
+	function applyConfigChange(key: string, value: string | boolean) {
 		if (key === SETTINGS_KEYS.CUSTOM_JSON && typeof value === 'string' && value.trim()) {
 			try {
 				JSON.parse(value);
@@ -291,7 +291,9 @@
 		if (String(previous ?? '') === String(committed)) return;
 
 		settingsStore.updateConfig(key, committed);
-		settingsReverts.record(key, previous);
+
+		// a switch is undone by flipping it back
+		if (typeof committed !== 'boolean') settingsReverts.record(key, previous);
 	}
 </script>
 
@@ -300,17 +302,18 @@
 		<!-- the menu column's space travels with the dialog's width, in step with it, so the
 		     settings column - one measure in both modes - never reflows between them; the menu
 		     itself fades in a beat later and leaves quickly, and stays out of the tab order
-		     while gone. overflow-clip, not overflow-hidden: the menu keeps its sticky place -->
+		     while gone. overflow-clip, not overflow-hidden: the menu keeps its sticky place. The
+		     4px on the left leave room for the search field's focus ring, which it would cut -->
 		<div
-			class="hidden shrink-0 overflow-clip transition-[width] duration-300 ease-out md:block {showMenu
-				? 'w-68'
+			class="-ml-1 hidden shrink-0 overflow-clip pl-1 transition-[width] duration-300 ease-out md:block {showMenu
+				? 'w-61'
 				: 'w-0'}"
 		>
 			<!-- the menu's column and the gap it keeps: the wrapper's width travels, the menu
-			     fades inside it, and the wrapper carries no padding of its own so its closed
-			     width is truly nil -->
+			     fades inside it, and the wrapper's padding and negative margin cancel out, so
+			     closed it takes no space -->
 			<div
-				class="h-full w-68 pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
+				class="h-full w-56 border-r {DIVIDER_CLASS} pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
 					? 'delay-150 opacity-100 duration-200'
 					: 'invisible opacity-0'}"
 			>
@@ -342,32 +345,28 @@
 		{/if}
 
 		<!-- the column keeps the header's left edge and one measure in both modes, so its width
-		     and height hold still while the dialog travels between them: the dialog narrows to
-		     the measure when the menu is off, and centres it beside the menu when the menu is
-		     on -->
+		     and height hold still while the dialog travels between them: the dialog is as wide as
+		     the measure when the menu is off, and as the menu and the measure when it is on -->
 		<div bind:this={contentEl} class="mx-auto w-full min-w-0 max-w-2xl flex-1 px-4 md:px-0">
-			<!-- with General alone the dialog's header carries only the close, so its title lives
-			     here and scrolls along with the content -->
-			{#if !showMenu}
-				{@render title?.()}
-			{/if}
-
-			<div class="space-y-6 pt-6 md:pt-8">
+			<div class="py-4">
 				{#if form.isSearching}
 					{@render searchResultsContent()}
 				{:else}
 					{@render sectionContent()}
 				{/if}
-
-				<div class="mt-8 border-t border-border/30 pt-6 pb-6">
-					<p class="text-caption text-muted-foreground">
-						Settings are saved in browser's localStorage
-					</p>
-				</div>
 			</div>
 		</div>
 	</div>
 </div>
+
+<DialogConfirmMcpOff
+	bind:open={confirmingMcpOff}
+	onCancel={() => (confirmingMcpOff = false)}
+	onConfirm={() => {
+		confirmingMcpOff = false;
+		applyConfigChange(SETTINGS_KEYS.ENABLE_MCP, false);
+	}}
+/>
 
 {#snippet search()}
 	<SearchInput
@@ -378,7 +377,7 @@
 {/snippet}
 
 {#snippet searchResultsContent()}
-	<div class="min-w-0 space-y-12">
+	<div class="min-w-0 space-y-8">
 		{#each form.searchResults as section (section.slug)}
 			<div class="space-y-4">
 				<!-- the section's name leads to the section itself -->
@@ -395,7 +394,7 @@
 				</button>
 
 				{#each section.groups as group (group.title)}
-					<SettingsGroup sub title={group.title}>
+					<SettingsGroup title={groupHeading(group, section)}>
 						{@render foundFields(group.fields, section.slug)}
 					</SettingsGroup>
 				{/each}
@@ -436,58 +435,48 @@
 	/>
 {/snippet}
 
-{#snippet features()}
-	<SettingsChatEssentials
-		fields={featureFields}
-		{localConfig}
-		onConfigChange={handleConfigChange}
-	/>
-{/snippet}
-
 {#snippet sectionContent()}
 	{#if activeSection}
-		<div class="min-w-0 space-y-12">
+		<!-- General is one plain list, the other sections have groups -->
+		<div
+			class={[
+				'min-w-0',
+				activeSection.slug === SETTINGS_SECTION_SLUGS.GENERAL ? 'space-y-5' : 'space-y-8'
+			]}
+		>
 			{#if activeSection.slug === SETTINGS_SECTION_SLUGS.GENERAL}
-				<SettingsGroup sub title={SETTINGS_SECTION_TITLES.DISPLAY}>
-					{@render essentials(displayFields)}
+				{@render essentials(displayFields)}
 
-					{#if form.apiKeyRequired}
-						<SettingsChatFields
-							fields={SETTINGS_API_KEY_FIELDS}
-							{localConfig}
-							onConfigChange={handleConfigChange}
-						/>
-					{/if}
-				</SettingsGroup>
-
-				{#if featureFields.length > 0}
-					<SettingsGroup sub title={TEXT.FEATURES}>
-						{@render features()}
-					</SettingsGroup>
+				{#if form.apiKeyRequired}
+					<SettingsChatFields
+						fields={SETTINGS_API_KEY_FIELDS}
+						{localConfig}
+						onConfigChange={handleConfigChange}
+					/>
 				{/if}
 
-				{#if textFields.length > 0}
-					<SettingsGroup sub title={TEXT.SYSTEM_MESSAGE}>
-						{@render essentials(textFields)}
-					</SettingsGroup>
-				{/if}
+				{@render essentials(textFields)}
 
-				<SettingsHuggingFaceAccount />
+				<!-- the switch that brings the rest of the settings goes last, at the very bottom, under
+				     a line so it does not read as part of the list -->
+				<div class="border-t border-divider pt-5">
+					{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
+				</div>
+			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
+				<SettingsChatImportExportTab />
+			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
+				{@const section = activeSection}
 
-				<!-- the data the user owns, as a major block of its own within General -->
-				<SettingsGroup title={SETTINGS_SECTION_TITLES.IMPORT_EXPORT}>
-					<SettingsChatImportExportTab parts={['export', 'import']} />
-				</SettingsGroup>
-
-				<!-- the switch that brings the rest of the settings goes last, at the very bottom -->
-				{@render essentials(SETTINGS_ADVANCED_SWITCH_FIELDS)}
+				<!-- the switch closes the servers' list, and steps aside in a server's details or the add form -->
+				<SettingsChatMcpServersTab>
+					{#snippet footer()}
+						{@render groups(activeGroups, section)}
+					{/snippet}
+				</SettingsChatMcpServersTab>
 			{:else}
-				{@render groups(activeGroups, activeSection.slug)}
+				{@render groups(activeGroups, activeSection)}
 
 				{#if activeSection.slug === SETTINGS_SECTION_SLUGS.DEVELOPER}
-					<!-- the action that cannot be undone waits behind the advanced switch -->
-					<SettingsChatImportExportTab parts={['delete']} />
-
 					<div class="flex justify-end gap-2">
 						<Button onclick={() => window.location.reload()} variant="outline">
 							<RefreshCw class="size-icon-md" />
@@ -500,15 +489,24 @@
 	{/if}
 {/snippet}
 
-{#snippet groups(entries: SettingsFieldGroup[], slug: string)}
+{#snippet groups(entries: SettingsFieldGroup[], section: { slug: string; title: string })}
 	{#each entries as group (group.title)}
-		<SettingsGroup sub title={group.title}>
-			{#if slug === SETTINGS_SECTION_SLUGS.VOICE}
+		<SettingsGroup title={groupHeading(group, section)}>
+			{#if section.slug === SETTINGS_SECTION_SLUGS.VOICE}
 				<SettingsChatVoiceTab
 					fields={group.fields}
 					{localConfig}
 					onConfigChange={handleConfigChange}
+					withPicker
 				/>
+			{:else if group.inColumns}
+				<div class="grid gap-5 md:grid-cols-2">
+					<SettingsChatFields
+						fields={group.fields}
+						{localConfig}
+						onConfigChange={handleConfigChange}
+					/>
+				</div>
 			{:else}
 				<SettingsChatFields
 					fields={group.fields}

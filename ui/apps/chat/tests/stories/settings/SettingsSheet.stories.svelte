@@ -5,13 +5,14 @@
 		SETTINGS_CHAT_SECTIONS,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
+		SETTINGS_SECTION_TITLES,
 		SETTINGS_SHEET_TEXT
 	} from '#lib/constants/index.ts';
 	import { screen } from 'storybook/test';
 
 	// a phone's settings: a full-height sheet. Its first page has the search, the essentials and a
-	// row for the data and for Advanced, whose page has a row per topic; a row pushes its page, and
-	// every change applies as it is made
+	// row for Advanced, whose page has a row per topic, the data's included; a row pushes its page,
+	// and every change applies as it is made
 	const { Story } = defineMeta({
 		component: SettingsSheet,
 		globals: { viewport: { isRotated: false, value: 'mobile2' } },
@@ -56,7 +57,7 @@
 <Story
 	args={{ open: true }}
 	name="Import and export"
-	play={openPages(titleOf(SETTINGS_SECTION_SLUGS.IMPORT_EXPORT))}
+	play={openPages(SETTINGS_SHEET_TEXT.ADVANCED, SETTINGS_SECTION_TITLES.IMPORT_EXPORT)}
 />
 
 <Story
@@ -65,9 +66,9 @@
 	play={async ({ userEvent }) => {
 		await userEvent.type(
 			await screen.findByPlaceholderText(SETTINGS_SEARCH_TEXT.PLACEHOLDER),
-			'temperature'
+			'model names'
 		);
-		await screen.findByText('Temperature');
+		await screen.findByText('Model names');
 	}}
 />
 

@@ -9,8 +9,10 @@
 #include "htp-vtcm.h"
 
 enum htp_ssm_conv_flags {
-    HTP_SSM_CONV_FLAG_SILU        = (1u << 0),
-    HTP_SSM_CONV_FLAG_TOKEN_MAJOR = (1u << 1),
+    HTP_SSM_CONV_FLAG_SILU          = (1u << 0),
+    HTP_SSM_CONV_FLAG_TOKEN_MAJOR   = (1u << 1),
+    HTP_SSM_CONV_FLAG_L2_NORM       = (1u << 2),
+    HTP_SSM_CONV_FLAG_HAS_DST_STATE = (1u << 3),
 };
 
 struct htp_ssm_conv_kernel_params {
@@ -27,6 +29,10 @@ struct htp_ssm_conv_kernel_params {
     uint32_t n_t_blocks;
 
     struct fastdiv_values div_d_inner_tile;
+
+    float l2_rms_eps;
+    float l2_q_scale;
+    float l2_k_scale;
 };
 
 struct htp_ssm_conv_vtcm_layout {

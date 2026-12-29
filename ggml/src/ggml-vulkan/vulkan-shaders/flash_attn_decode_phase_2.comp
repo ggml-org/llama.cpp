@@ -3,6 +3,12 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#if defined(KV_Q8_0) || defined(KV_Q4_0)
+#define KV_QUANT 1
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#endif
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
@@ -12,8 +18,16 @@
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer PV4 {f16vec4 data_pv4[];};
+#if defined(KV_QUANT)
+#include "flash_attn_decode_quant.glsl"
+#define KV_SCALE KV_BLOCK_SIZE
+#define KV_LOAD4(idx4) f16vec4(dequant_kv_4((idx4) * 4))
+#else
 layout (binding = 1) readonly buffer V {float16_t data_v[];};
 layout (binding = 1) readonly buffer VV4 {f16vec4 data_vv4[];};
+#define KV_SCALE 1
+#define KV_LOAD4(idx4) data_vv4[idx4]
+#endif
 layout (binding = 2) readonly buffer MAX {float data_max[];};
 layout (binding = 3) readonly buffer S {float data_s[];};
 layout (binding = 4) buffer OV4 {vec4 data_ov4[];};
@@ -88,6 +102,16 @@ const uint global_max_loops = (o_row + sg_count - 1) / sg_count;
 
 const uint psh_size = (p_loops * p_loop_col < omat_row * TN * p_per_loop) ? (omat_row * TN * p_per_loop) : (p_loops * p_loop_col);
 const uint psh_base = SLM_POOL_SIZE_GLOBAL_MAX * 2 + SLM_POOL_SIZE_SOFTMAX_SUM * 2 + SLM_POOL_SIZE_MAX * 2 * 2;
+#if defined(KV_QUANT)
+// Dequantized V tile, 64-half aligned for coopMatLoad.
+const uint vsh_base = (psh_base + psh_size * 2 + 63) / 64 * 64;
+const uint vsh_size = (WorkGroupSize / SubGroupSize) * Bc * TK;
+const uint f16sh_size = vsh_base + vsh_size;
+#else
+const uint f16sh_size = psh_base + psh_size * 2;
+#endif
+const uint f16v4sh_base_size = (SLM_POOL_SIZE_GLOBAL_MAX + SLM_POOL_SIZE_SOFTMAX_SUM + SLM_POOL_SIZE_MAX * 2) / 2 + SLM_POOL_SIZE_OOB_STAGING;
+const uint f16v4sh_size = (f16v4sh_base_size > f16sh_size / 4) ? f16v4sh_base_size : (f16sh_size / 4);
 
 const uint global_maxsh_offset = 0;
 const uint lfsh_offset = global_maxsh_offset + SLM_POOL_SIZE_GLOBAL_MAX;
@@ -105,7 +129,7 @@ shared sh_block {
 } F32Poolsh;
 
 shared shf16_alias {
-    float16_t F16sh[SLM_POOL_SIZE_GLOBAL_MAX * 2 + SLM_POOL_SIZE_SOFTMAX_SUM * 2 + SLM_POOL_SIZE_MAX * 2 * 2 + psh_size * 2];
+    float16_t F16sh[f16sh_size];
 } F16Poolsh;
 
 #ifdef KV_ROWS
@@ -115,7 +139,7 @@ shared shf16v4_alias {
 } F16V4Poolsh;
 #else
 shared shf16v4_alias {
-    f16vec4 F16V4sh[(SLM_POOL_SIZE_GLOBAL_MAX + SLM_POOL_SIZE_SOFTMAX_SUM + SLM_POOL_SIZE_MAX * 2) / 2 + SLM_POOL_SIZE_OOB_STAGING];
+    f16vec4 F16V4sh[f16v4sh_size];
 } F16V4Poolsh;
 #endif
 
@@ -137,11 +161,11 @@ void main() {
     const uint wg_lane = sg * SubGroupSize + lane;
     const uint max_dim = (p.nek1 + p_reduce - 1) / p_reduce;
     const uint p_dim = max_dim * p_reduce;
-    const uint v_dim = p.nbv1;
+    const uint v_dim = p.nbv1 * KV_SCALE;
     const uint o_dim = p.neq2 * HSV;
     const uint p_base = (batch_idx * p.neq1 * p.neq2 + head_v_idx * gqa_ratio + out_row_idx * Wr * p.neq2) * p_dim / 4;
     const uint max_base = (batch_idx * p.neq1 * p.neq2 + head_v_idx * gqa_ratio + out_row_idx * Wr * p.neq2) * max_dim;
-    const uint v_base = batch_v_idx * p.nbv3 + head_v_idx * p.nbv2 + v_idx * Bc + sg * TK * v_dim;
+    const uint v_base = (batch_v_idx * p.nbv3 + head_v_idx * p.nbv2) * KV_SCALE + v_idx * Bc + sg * TK * v_dim;
     const uint o_base = (batch_idx * p.nb3 + v_idx * Bc + head_v_idx * gqa_ratio * HSV + out_row_idx * o_dim * Wr) / 4;
     const uint psh_offset = psh_base + wg_lane * 4;
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
@@ -331,6 +355,20 @@ void main() {
                 coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vv4sh_rows, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
                 subgroupBarrier();
             }
+#elif defined(KV_QUANT)
+            const uint vsh_sg = vsh_base + sg * Bc * TK;
+            [[unroll]] for (uint idx = 0; idx < Bc * TK / 4 / SubGroupSize; ++idx) {
+                const uint v4_idx = idx * SubGroupSize + lane;
+                const uint row_idx = v4_idx / (Bc / 4);
+                const uint col_idx = v4_idx % (Bc / 4);
+                const f16vec4 vv4 = KV_LOAD4((v_offset + row_idx * v_dim) / 4 + col_idx);
+                F16V4Poolsh.F16V4sh[vsh_sg / 4 + v4_idx] = vv4;
+            }
+            subgroupBarrier();
+            [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                coopMatLoad(VMat[c], F16Poolsh.F16sh, vsh_sg + TM * c, Bc, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            subgroupBarrier();
 #else
             [[unroll]] for (uint c = 0; c < omat_col; ++c) {
                 coopMatLoad(VMat[c], data_v, v_offset + TM * c, v_dim, gl_CooperativeMatrixLayoutColumnMajor);
@@ -378,7 +416,7 @@ void main() {
 
         barrier();
         const uint v_global_coord_base = sg * TK + loop_count * p_per_loop;
-        const uint v_global_offset = (v_base + loop_count * p_per_loop * p.nbv1) / 4;
+        const uint v_global_offset = (v_base + loop_count * p_per_loop * v_dim) / 4;
         const uint vv4sh_base = psh_base / 4 + sg * TM * TK / 4;
         [[unroll]] for (uint c = 0; c < omat_col; ++c) {
             [[unroll]] for (uint idx = 0; idx < TM * TK / SubGroupSize / 4; ++idx) {
@@ -389,8 +427,8 @@ void main() {
                 const int vr = kv_row(kv_rows_base, v_global_coord_base + row_idx);
                 f16vec4 vv4_temp = vr >= 0 ? data_vv4[v_head_base + uint(vr) * p.nbv1 / 4 + c * TM / 4 + col_idx] : f16vec4(0.0f);
 #else
-                const uint vv4_offset = v_global_offset + row_idx * p.nbv1 / 4 + c * TM / 4 + col_idx;
-                f16vec4 vv4_temp = (v_global_coord_base + row_idx < p.nek1) ? data_vv4[vv4_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+                const uint vv4_offset = v_global_offset + row_idx * v_dim / 4 + c * TM / 4 + col_idx;
+                f16vec4 vv4_temp = (v_global_coord_base + row_idx < p.nek1) ? KV_LOAD4(vv4_offset) : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
 #endif
                 F16V4Poolsh.F16V4sh[vv4sh_base + vv4_idx] = vv4_temp;
             }

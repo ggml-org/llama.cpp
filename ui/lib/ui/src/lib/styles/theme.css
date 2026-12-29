@@ -16,6 +16,7 @@
 @import './fonts.css';
 @import './tokens.css';
 @import './surfaces.css';
+@import './code.css';
 
 /* the components' own classes, so Tailwind generates them in the consumer's build */
 @source '../';
@@ -91,6 +92,7 @@
 	--color-accent-foreground: var(--fg-default);
 	--color-destructive: var(--fg-danger);
 	--color-border: var(--line-default);
+	--color-divider: var(--line-divider);
 	--color-input: var(--line-field);
 	--color-ring: var(--line-focus);
 }

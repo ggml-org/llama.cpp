@@ -20,9 +20,10 @@ OutputVector translate_cont(const NodeContext & context) {
     auto input = process_view_input_new(context, 0);
 
     if (context.has_input("vision_shape_" + context.get_name())) {
-        // CONT without a layout change already has its runtime shape.
+        // CONT without a layout change already has its runtime shape. Return the input unchanged and do not rename it:
+        // the input can be a model Parameter, whose name binds it to its ggml tensor.
         if (src_shape == dst_shape) {
-            return rename_outputs_with_suffix({input}, context.get_name());
+            return {input};
         }
         auto target = vision_reshape_target(context);
         return rename_outputs_with_suffix({std::make_shared<ov::op::v1::Reshape>(input, target, false)}, context.get_name());

@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -113,33 +114,14 @@ struct ComputeParams {
 
     int cache_rs_reset_idx = -1;
     int cache_rs_reset_len = -1;
-    // SSM/DeltaNet models otionally clear cache_r and cache_s of certain slots in the cgraph
-    // 3: [ 18432,     4,     1,     1] RESHAPE              cache_r_l0 (reshaped)
-    //    [ 18432,     4,     1,     1]            0: NONE        cache_r_l0
-    // 4: [ 18432,     1,     1,     1] VIEW                 cache_r_l0 (reshaped) (view)
-    //    [ 18432,     4,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)
-    // 5: [ 18432,     1,     1,     1] SCALE                cache_r_l0 (reshaped) (view) (view)
-    //    [ 18432,     1,     1,     1]            0: VIEW        cache_r_l0 (reshaped) (view)
+    // A single row plan can reset multiple banks when their reset ranges agree.
+    bool shared_rs_reset = true;
 
+    // The s_copy map lists the active rows first.
     int s_copy_active_slot_len = -1;
-    // SSM/DeltaNet models otionally reorder slots of state cache, to make the active slots contiguous
-    // leaf_5 is the inp->s_copy in llama-graph.cpp, eg if there are 8 slots in total and slot 3 and 7
-    // are active in the current batch, leaf_5 will be [3, 7, 5, 6, 4]
-    //  6: [     2,     1,     1,     1] VIEW                  (view)
-    //      [     2,     1,     1,     1]            0: NONE        leaf_5
-    //  7: [ 18432,     2,     1,     1] GET_ROWS             conv_states-0
-    //      [ 18432,     4,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)
-    //      [     2,     1,     1,     1]            1: VIEW         (view)
-    //  8: [     0,     1,     1,     1] VIEW                  (view)
-    //      [     2,     1,     1,     1]            0: NONE        leaf_5
-    //  9: [ 18432,     0,     1,     1] GET_ROWS             node_9
-    //      [ 18432,     4,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)
-    //      [     0,     1,     1,     1]            1: VIEW         (view)
-    // 10: [ 18432,     0,     1,     1] VIEW                 cache_r_l0 (view)
-    //      [ 18432,     4,     1,     1]            0: NONE        cache_r_l0
-    // 11: [ 18432,     0,     1,     1] CPY                  cache_r_l0 (view) (copy of )
-    //      [ 18432,     0,     1,     1]            0: GET_ROWS    node_9
-    //      [ 18432,     0,     1,     1]            1: VIEW        cache_r_l0 (view)
+    // First slot for each kind of writeback. -2 means its banks use different destinations.
+    int64_t conv_history_slot_begin = -1;
+    int64_t gdn_state_slot_begin = -1;
 
     // Runtime writeback offsets are refreshed per batch. Convolution SET_ROWS also supplies overlapping window counts and snapshot plane strides.
     struct RsWriteback {
@@ -153,7 +135,14 @@ struct ComputeParams {
     std::map<std::string, RsWriteback> rs_writebacks;
     std::map<std::string, int64_t> sampling_rows;
     std::map<std::string, int64_t> gdn_attention_rows;
-    std::map<std::string, std::vector<int64_t>> recurrent_controls;
+
+    struct ReplayBatch {
+        std::vector<int64_t> row_pairs;
+        std::vector<int64_t> reset_rows;
+        std::vector<int32_t> counts;
+    };
+
+    std::optional<ReplayBatch> replay;
     // GGML layout metadata that cannot be recovered after flattening a vision grid.
     std::map<std::string, std::vector<int64_t>> vision_shapes;
     std::map<std::string, std::vector<float>> vision_projections;
@@ -282,6 +271,10 @@ public:
     virtual ov::PartialShape get_output_shape(int node_idx) const override;
 
     virtual ov::element::Type get_output_type(int node_idx) const override;
+
+    virtual int get_input_ggml_type(int node_idx, const std::string & name) const override;
+
+    virtual int get_output_ggml_type(int node_idx) const override;
 
     virtual std::vector<size_t> get_output_stride(int node_idx) const override;
 
@@ -427,7 +420,13 @@ public:
     // is_model_splitted that only need name membership.
     static std::set<std::string> collect_weight_names(ggml_cgraph * cgraph);
 
+    // Drops the cached weight nodes of host (non-OpenVINO) buffers, when no backend uses them any more.
+    static void clear_nonov_weight_cache();
+
     const ggml_tensor * get_tensor_used_op(const ggml_tensor * tensor) const;
+    // Same answer as get_tensor_used_op. A static (NPU) decoder answers from an index of the graph that is built with the
+    // graph (constructor, update_io) and only read afterwards; every other decoder scans the graph, as before.
+    const ggml_tensor * get_tensor_used_op_cached(const ggml_tensor * tensor) const;
 
     // True if the KV cache is a model input of shape [1, ctx, n_heads_kv, head_size] instead of
     // [1, 1, ctx, n_heads_kv * head_size]. Used for stateless GPU graphs when the cache holds one sequence, one token
@@ -465,7 +464,7 @@ public:
 
     // What one infer request port holds between inferences (dynamic GPU path).
     struct ov_port_binding {
-        ov::Tensor staging;  // USM host tensor used in place of a small host tensor
+        ov::Tensor staging;  // Backend-owned USM storage bound to this port
         void * staging_ptr = nullptr;
         size_t staging_bytes = 0;
         uint64_t staging_id = 0;
@@ -530,11 +529,6 @@ public:
     void update_io(ggml_cgraph * cgraph);
     bool is_bound_to(const ggml_cgraph * cgraph) const;
 
-    // Was this decoder built for a graph with the same OUTPUT set as `cgraph`? The cache key is
-    // only (n_nodes, first/last node name), which cannot see a change in which tensors are marked
-    // as outputs, and the compiled model's Results are fixed at compile time.
-    bool has_same_graph_io(const ggml_cgraph * cgraph) const;
-
     // Can this decoder run a graph with n_tokens tokens? The dynamic dims are read from the shapes. With one token and
     // one KV head, the head dim and the token dim have the same size and stride (MLA's reshape_3d(kv, n, 1, n_tokens)).
     bool can_run_tokens(int n_tokens) const { return !m_token_dim_ambiguous || n_tokens == 1; }
@@ -569,7 +563,7 @@ public:
         if (op->op == GGML_OP_MUL_MAT) {
             return op->src[1] == tensor && op->src[0] != nullptr && op->src[0]->op == GGML_OP_NONE;
         }
-        return op->op == GGML_OP_RMS_NORM && op->src[0] == tensor;
+        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM) && op->src[0] == tensor;
     }
 
     // true if any node of the current graph uses tensor as a raw embd input (see is_inp_embd_leaf)
@@ -583,8 +577,8 @@ public:
         // Gemma applies per-token scaling to supplied image embeddings.
         const bool scaled_input = op->op == GGML_OP_MUL && (tensor->flags & GGML_TENSOR_FLAG_INPUT) &&
                                   is_inp_scale_rows(op->src[1], op);
-        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_L2_NORM || scaled_input) && op->src[0] == tensor &&
-               (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_CPY);
+        return (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM || op->op == GGML_OP_L2_NORM || scaled_input) &&
+               op->src[0] == tensor && (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_CPY);
     }
 
     // A 2-D float graph input feeding a matmul as src[1]. Speculative decoding hands the draft the
@@ -598,7 +592,9 @@ public:
     }
 
     static bool is_inp_mask(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_CPY || (op->op == GGML_OP_FLASH_ATTN_EXT && tensor == op->src[3]) ||
+        // a CPY of a quantized KV cache is the K shift (llama_kv_cache::build_rope_shift)
+        return (op->op == GGML_OP_CPY && !is_quantized_kvcache(tensor)) ||
+               (op->op == GGML_OP_FLASH_ATTN_EXT && tensor == op->src[3]) ||
                (op->op == GGML_OP_SOFT_MAX && tensor == op->src[1]);
     }
 
@@ -616,8 +612,9 @@ public:
                op->src[0]->ne[1] == tensor->ne[1] && op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1;
     }
 
+    // ROPE frequency factors that are a weight (a leaf). Factors computed in the graph stay a regular input.
     static bool is_rope_freqs_weight(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_ROPE && tensor == op->src[2];
+        return op->op == GGML_OP_ROPE && tensor == op->src[2] && tensor->op == GGML_OP_NONE;
     }
 
     static bool is_recurrent_cache(const ggml_tensor * tensor) {
@@ -700,6 +697,18 @@ public:
     }
 
     bool is_direct_gdn_view(const ggml_tensor * node) const;
+
+    // A q8_0 or q4_0 KV cache, a view or reshape of it, or a SET_ROWS or CPY (K shift) into it. OpenVINO sees its bytes in the ggml block layout, i8 [.., row bytes]; SET_ROWS quantizes the new rows and the KV PERMUTE dequantizes the read ones.
+    static bool is_quantized_kvcache(const ggml_tensor * tensor) {
+        if (tensor == nullptr || (tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q4_0) ||
+            (tensor->op != GGML_OP_NONE && tensor->op != GGML_OP_VIEW && tensor->op != GGML_OP_RESHAPE &&
+             tensor->op != GGML_OP_SET_ROWS && tensor->op != GGML_OP_CPY)) {
+            return false;
+        }
+        const ggml_tensor * base = tensor->view_src != nullptr ? tensor->view_src : tensor;
+        return base->type == tensor->type &&
+               (strncmp(base->name, "cache_k_l", 9) == 0 || strncmp(base->name, "cache_v_l", 9) == 0);
+    }
 
     static bool is_kvcache(const ggml_tensor * tensor, const ggml_tensor * op) {
         if (tensor == nullptr || is_recurrent_cache(tensor)) {
@@ -833,6 +842,9 @@ private:
     void validate_cgraph() const;
 
     ggml_cgraph * m_cgraph = nullptr;
+    // static decoders only: the first node of m_cgraph that has a tensor as a source
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> m_first_user;
+    void build_first_user();
     std::map<std::string, ggml_tensor *> m_inputs;
 
     std::map<std::string, ov::frontend::ggml::ModelInputInfo> m_model_inputs;
@@ -840,8 +852,6 @@ private:
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_weights;
     std::map<std::string, ggml_tensor *> m_model_outputs;
     std::set<std::string> m_model_output_names;
-    // The output set the compiled model was built from, for has_same_graph_io().
-    std::set<std::string> m_built_output_names;
     // The model was converted from a one-token graph of a model with one KV head, for can_run_tokens().
     bool m_token_dim_ambiguous = false;
     bool m_kv_only_outputs = false;

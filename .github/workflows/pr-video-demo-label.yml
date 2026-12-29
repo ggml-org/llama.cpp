@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   video-demo-label:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     steps:
       - name: Add or remove the video demo label
         env:

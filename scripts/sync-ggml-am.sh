@@ -80,7 +80,7 @@ while read c; do
         tests/test-opt.cpp \
         tests/test-quantize-fns.cpp \
         tests/test-quantize-perf.cpp \
-        tests/test-backend-ops.cpp \
+        tests/test-backend-ops/ \
         LICENSE \
         scripts/gen-authors.sh \
         >> $SRC_LLAMA/ggml-src.patch

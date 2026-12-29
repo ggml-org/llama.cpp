@@ -3,6 +3,7 @@
  * itself for a little while: this holds what each key was before its first commit in the
  * window, for how long the field's Revert button stays on offer. A second commit inside the
  * window keeps the first one's value, so reverting gives way to what stood before any of them.
+ * A switch keeps no Revert: flipping it back undoes it.
  */
 
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
@@ -12,14 +13,8 @@ import { SvelteMap } from 'svelte/reactivity';
 const SETTINGS_REVERT_WINDOW_MS = 10_000;
 /** How often the offers count down. */
 const REVERT_TICK_MS = 1000;
-/**
- * Keys that offer no Revert: the advanced switch is the form's own door, and the theme shows
- * its change at once, so it is changed back the way it was changed.
- */
-const KEYS_WITHOUT_REVERT: readonly string[] = [
-	SETTINGS_KEYS.SHOW_ADVANCED_SETTINGS,
-	SETTINGS_KEYS.THEME
-];
+/** Keys that offer no Revert besides the switches: the theme shows its change at once, so it is changed back the way it was changed. */
+const KEYS_WITHOUT_REVERT: readonly string[] = [SETTINGS_KEYS.THEME];
 
 export interface SettingsRevertEntry {
 	/** The value the key held before the window's first commit. */

@@ -13,6 +13,7 @@ void llama_model_spark2_5::load_arch_hparams(llama_model_loader & ml) {
 
     switch (hparams.n_layer()) {
         case 28: type = LLM_TYPE_1_7B; break;
+        case 36: type = LLM_TYPE_4B;   break;
         default: type = LLM_TYPE_UNKNOWN;
     }
 }
@@ -67,6 +68,7 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
         ggml_tensor * inpSA = inpL;
         ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -118,7 +120,7 @@ llama_model_spark2_5::graph::graph(const llm_graph_params & params) : llm_graph_
                 model.layers[il].ffn_gate, nullptr,
                 model.layers[il].ffn_down, nullptr,
                 nullptr,
-                LLM_FFN_GELU, LLM_FFN_PAR, il);
+                LLM_FFN_GELU_ERF, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
         cur = ggml_add(ctx0, cur, ffn_inp);

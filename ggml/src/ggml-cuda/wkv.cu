@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "wkv.cuh"
 
 template <int block_size>

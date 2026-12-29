@@ -18,6 +18,7 @@
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 1
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
 #endif
@@ -106,7 +107,9 @@ kernel void kernel_soft_max_4_f16(
         pdst4[i00] /= sum;
     }
 }
+#endif // GGML_CL_ONLY == 1
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 2
 // Same as kernel_soft_max_4_f16, but leaves exp(x - max) in dst and writes the row sum to psums.
 // The decomposed flash attention applies 1/sum to the KQV result, which is much smaller than P.
 #ifdef ADRENO_GPU
@@ -204,7 +207,9 @@ kernel void kernel_fa_decompose_soft_max_4_f16(
         sums[(i03*get_num_groups(1) + i02)*get_num_groups(0) + i01] = sum;
     }
 }
+#endif // GGML_CL_ONLY == 2
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 3
 // out[:, n, h] *= 1/sums[h*ne1 + n], out is [dv, ne1, n_head] contiguous.
 kernel void kernel_fa_decompose_scale_rows_f32(
         global char * dst,
@@ -228,7 +233,9 @@ kernel void kernel_fa_decompose_scale_rows_f32(
         row[i] *= r;
     }
 }
+#endif // GGML_CL_ONLY == 3
 
+#if !defined(GGML_CL_ONLY) || GGML_CL_ONLY == 4
 // Merge the P8 block maxima and sums into F32 block scales and row sums.
 #ifdef ADRENO_GPU
 REQD_SUBGROUP_SIZE_64
@@ -243,7 +250,8 @@ kernel void kernel_fa_p8_fixup(
         int has_sinks,
         int nblk,
         int row_blk,                // blocks per row of bmax/bsum/dp (the padded pitch), >= nblk
-        int N
+        int N,
+        int use_quantized_v         // mark mixed blocks in dp for the S8 V kernel
 ) {
     const int n    = get_group_id(0);
     const int head = get_group_id(1);
@@ -264,12 +272,36 @@ kernel void kernel_fa_p8_fixup(
     }
 
     float lsum = 0.0f;
+    int first_partial = nblk;
+    int last_partial = -1;
+    int n_partial = 0;
     for (int b = get_local_id(0); b < nblk; b += get_local_size(0)) {
         const float m = bm[b];
+        const float s = bs[b];
         // Use a finite sentinel: -cl-finite-math-only can remove infinity checks.
         const float f = (m > -1.0e30f && rowmax > -1.0e30f) ? exp(m - rowmax) : 0.0f;
-        dr[b] = f / 255.0f;
-        lsum += bs[b]*f;
+        float sc = f / 255.0f;
+        // The KQ kernel negates the sum of blocks with both visible and masked entries.
+        // Their masked V could set the S8 scale, so the KQV kernel uses the F16 V there.
+        if (use_quantized_v && s < 0.0f && sc > 0.0f) {
+            sc = -sc;
+            first_partial = min(first_partial, b);
+            last_partial = b;
+            n_partial++;
+        }
+        dr[b] = sc;
+        lsum += fabs(s)*f;
+    }
+    if (use_quantized_v) {
+        first_partial = sub_group_reduce_min(first_partial);
+        last_partial = sub_group_reduce_max(last_partial);
+        n_partial = sub_group_reduce_add(n_partial);
+        if (get_local_id(0) == 0) {
+            // The KV pitch reserves at least two extra block scales per row.
+            // A negative first block (-1 - first) means more mixed blocks lie between first and last.
+            const int first = n_partial > 2 ? -1 - first_partial : first_partial;
+            vstore2((int2)(first, last_partial), 0, (global int *)(dr + nblk));
+        }
     }
     float sum = sub_group_reduce_add(lsum);
     if (has_sinks && rowmax > -1.0e30f) {
@@ -279,3 +311,4 @@ kernel void kernel_fa_p8_fixup(
         psums[row] = sum;
     }
 }
+#endif // GGML_CL_ONLY == 4

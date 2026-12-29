@@ -17,6 +17,8 @@ export const HF_OAUTH_CALLBACK_PARAM = 'hf_oauth';
 export const HF_OAUTH_CALLBACK_VALUE = '1';
 
 export const HF_OAUTH_SCOPE_SEPARATOR = ' ';
+/** The scope that reaches all of the account's own repositories, not only the app's. */
+export const HF_OAUTH_SCOPE_WRITE_REPOS = 'write-repos';
 export const HF_OAUTH_RESPONSE_TYPE = 'code';
 export const HF_OAUTH_CODE_CHALLENGE_METHOD = 'S256';
 export const HF_OAUTH_CODE_CHALLENGE_HASH = 'SHA-256';
@@ -109,6 +111,7 @@ export const HF_STORAGE_KEY_OAUTH = 'huggingFaceOAuth';
 export const HF_STORAGE_KEY_TOKEN = 'huggingFaceToken';
 export const HF_STORAGE_KEY_DATASET = 'huggingFaceTracesDataset';
 export const HF_STORAGE_KEY_SHARED_DATASETS = 'huggingFaceSharedDatasets';
+export const HF_STORAGE_KEY_REFUSED_DATASETS = 'huggingFaceRefusedDatasets';
 export const HF_STORAGE_KEY_SEPARATOR = '.';
 
 /** The name of the error for a dataset the account cannot write to. */
@@ -123,5 +126,7 @@ export const HF_PREVIEW_TEXT_MAX = 200;
 export const HF_NEW_DATASET_VALUE = 'new';
 /** Datasets a sign-in remembers having shared to, per account: the ones it can write to again. */
 export const HF_SHARED_DATASETS_MAX = 20;
+/** Datasets a sign-in remembers the Hub turned down, per account: the ones not to offer again. */
+export const HF_REFUSED_DATASETS_MAX = 100;
 /** Dataset tiles a share shows before "Show all". */
 export const HF_DATASET_TILES_SHOWN = 3;

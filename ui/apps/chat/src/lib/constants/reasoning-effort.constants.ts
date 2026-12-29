@@ -1,6 +1,9 @@
 import { ReasoningEffort } from '#lib/enums/index.ts';
 import type { ReasoningEffortLevel } from '#lib/types/index.ts';
 
+/** The initial effort for a chat that has no saved choice. */
+export const DEFAULT_REASONING_EFFORT = ReasoningEffort.MEDIUM;
+
 /**
  * Reasoning effort UI labels.
  * Keys match the ReasoningEffort enum values for type-safe lookups.
@@ -9,7 +12,6 @@ import type { ReasoningEffortLevel } from '#lib/types/index.ts';
 export const REASONING_EFFORT_ROW_LABEL = 'Reasoning';
 
 export const REASONING_EFFORT_LABELS: Record<string, string> = {
-	[ReasoningEffort.DEFAULT]: 'Default',
 	[ReasoningEffort.HIGH]: 'High',
 	[ReasoningEffort.LOW]: 'Low',
 	[ReasoningEffort.MAX]: 'Max',
@@ -21,7 +23,6 @@ export const REASONING_EFFORT_LABELS: Record<string, string> = {
 
 /** Levels of every menu, ahead of the template levels or the budget levels. */
 export const REASONING_EFFORT_BASE_LEVELS: ReasoningEffortLevel[] = [
-	{ label: 'Default', value: ReasoningEffort.DEFAULT },
 	{ label: 'Off', value: ReasoningEffort.OFF }
 ];
 

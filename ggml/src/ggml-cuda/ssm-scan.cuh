@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always the state row size, set in-kernel)
 struct ggml_cuda_ssm_scan_fused_cache {

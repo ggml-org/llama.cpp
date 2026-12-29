@@ -5,10 +5,12 @@
 #include "ggml-openvino/openvino/node_context.h"
 #include "ggml-openvino/openvino/utils.h"
 #include "input_model.h"
-#include "recurrent_replay_fusion.h"
+#include "paged_gdn_fusion.h"
 #include "pass/mark_decompression_convert_constant_folding.h"
 #include "pass/mark_dequantization_subgraph.h"
 #include "pass_registry/pipeline.h"
+#include "recurrent_replay_fusion.h"
+#include "recurrent_state_rows.h"
 #include "rt_info/weightless_caching_attributes.hpp"
 
 #include <algorithm>
@@ -22,7 +24,6 @@
 #include <openvino/core/type.hpp>
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/op/add.hpp>
-#include <openvino/op/assign.hpp>
 #include <openvino/op/broadcast.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
@@ -299,6 +300,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     }
 
     RecurrentReplayFusion replay_fusion(ggml_model_decoder, tensor_map);
+    PagedGdnFusion paged_gdn(ggml_model_decoder, tensor_map);
+    RecurrentStateRows state_rows(ggml_model_decoder, *tensor_map, params, paged_gdn.inplace_banks());
     auto translate_node = [&](const std::shared_ptr<GgmlDecoder> & decoder, int node_idx) {
         auto operation_type = decoder->get_op_type(node_idx);
         if (operation_type == "GGML_OP_NONE") {
@@ -319,7 +322,13 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         FRONT_END_OP_CONVERSION_CHECK(it != m_translator_map.end(), "Translation for operation type ", operation_type,
                                       " is not implemented.");
         NodeContext node_context(decoder, tensor_map, node_idx);
-        auto converted_outputs = replay_fusion.translate(node_idx, node_context);
+        auto converted_outputs = replay_fusion.translate(node_idx, node_context, params);
+        if (converted_outputs.empty()) {
+            converted_outputs = paged_gdn.translate(node_idx, node_context);
+        }
+        if (converted_outputs.empty()) {
+            converted_outputs = state_rows.translate(node_idx, node_context);
+        }
         if (converted_outputs.empty()) {
             converted_outputs = it->second(node_context);
         }
@@ -337,21 +346,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         return converted_outputs;
     };
 
-    // To handle cases like this
-    // 3: [ 18432,     1,     1,     1] RESHAPE              cache_r_l0 (reshaped)#3
-    //     [ 18432,     1,     1,     1]            0: NONE        cache_r_l0
-    // 4: [     0,     1,     1,     1] VIEW                 cache_r_l0 (reshaped) (view)#4
-    //     [ 18432,     1,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)#3
-    // 5: [     0,     1,     1,     1] SCALE                cache_r_l0 (reshaped) (view) (view)#5
-    //     [     0,     1,     1,     1]            0: VIEW        cache_r_l0 (reshaped) (view)#4
-    // 6: [     1,     1,     1,     1] VIEW                  (view)#6
-    //     [     1,     1,     1,     1]            0: NONE        leaf_5
-    // 7: [ 18432,     1,     1,     1] GET_ROWS             conv_states-0#7
-    //     [ 18432,     1,     1,     1]            0: RESHAPE     cache_r_l0 (reshaped)#3
-    //     [     1,     1,     1,     1]            1: VIEW         (view)#6
-    // The scale is in-place which modifies cache_r_l0 (reshaped)#3
-    // The translation of scale overwrites cache_r in the tensor_map,
-    // but we also need to overwrite the old cache_r_l0 (reshaped)#3
+    // An in-place write replaces the base tensor map entry. Rebuild earlier aliases so later readers see the update.
     auto refresh_inplace_aliases = [&](const std::shared_ptr<GgmlDecoder> & decoder, int inplace_node_idx,
                                        const std::string & view_src_name) {
         for (int node_idx = 0; node_idx < inplace_node_idx; node_idx++) {
@@ -370,7 +365,8 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         if (inplace_src.empty()) {
             return;
         }
-        if (converted_outputs[0].get_node_shared_ptr() != nullptr) {
+        // Multi-output CPY already bound the updated buffer by name. Its first output is only the written block.
+        if (converted_outputs.size() == 1 && converted_outputs[0].get_node_shared_ptr() != nullptr) {
             (*tensor_map)[inplace_src] = converted_outputs[0];
         }
         refresh_inplace_aliases(decoder, node_idx, inplace_src);
@@ -381,26 +377,25 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     }
     ggml_model_decoder->visit_subgraph(node_visitor);
 
-    ov::SinkVector sinks;
-    const auto actual_decoder = std::dynamic_pointer_cast<GgmlOvDecoder>(ggml_model_decoder);
-    for (const auto & updated : replay_fusion.updated_banks()) (*tensor_map)[updated.first] = updated.second;
+    for (const auto & [name, update] : replay_fusion.updated_banks()) {
+        (*tensor_map)[name] = update;
+    }
     for (const auto & name : ggml_model_decoder->get_model_output_names()) {
         FRONT_END_GENERAL_CHECK(tensor_map->find(name) != tensor_map->end(),
                                 "Output name not found in tensor map: ", name);
-        if (const auto bank = replay_fusion.updated_banks().find(name);
-            bank != replay_fusion.updated_banks().end() && actual_decoder &&
-            ggml_openvino_buffer_is_remote(actual_decoder->get_model_outputs().at(name))) {
-            const auto & update = bank->second;
-            // Let the Assign input determine the state type. GPU precision conversion can rewrite
-            // declared variable types even when the precision-sensitive input stays in FP32.
-            auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{
-                update.get_partial_shape(), element::dynamic, std::string(replay_cache_state_prefix) + name});
-            auto assign = std::make_shared<v6::Assign>(update, variable);
-            sinks.push_back(assign);
+        if (paged_gdn.inplace_banks().count(name)) {
+            continue;
+        }
+        const auto state = state_rows.updated_banks().find(name);
+        if (state != state_rows.updated_banks().end()) {
+            auto result = std::make_shared<v0::Result>(state->second);
+            result->set_friendly_name(std::string(replay_cache_rows_prefix) + name);
+            results.push_back(result);
             continue;
         }
         auto result = std::make_shared<v0::Result>(tensor_map->at(name));
-        result->set_friendly_name(name);
+        const auto prefix = replay_fusion.updated_banks().count(name) ? replay_cache_rows_prefix : std::string_view{};
+        result->set_friendly_name(std::string(prefix) + name);
         results.push_back(result);
     }
 
@@ -450,7 +445,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             used_params.push_back(param);
         }
     }
-    resulting_model = std::make_shared<Model>(results, sinks, used_params);
+    resulting_model = std::make_shared<Model>(results, used_params);
 
     apply_transformations(resulting_model);
 
@@ -459,7 +454,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     // (lazy_tensor.cpp, op::Const::Const) will memcpy every constant "in case export
     // occurs", doubling memory usage per compile_model call.
     //
-    // The bin_offset field serves as a unique key (not a real file offset) — this is
+    // The bin_offset field serves as a unique key (not a real file offset) - this is
     // the same convention the GPU plugin uses for non-IR models (see
     // Plugin::set_weightless_cache_attributes in intel_gpu/src/plugin/plugin.cpp).
     // Each constant must have a distinct bin_offset, otherwise GPU's weightless cache
@@ -487,6 +482,11 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         size_t index = 0;
         std::vector<const ov::Node *> stack;
         if (weight) {
+            // The zero-point correction of the weight (see translate_mulmat) comes after the weight's own constants.
+            const auto & info = weight->get_rt_info();
+            if (const auto it = info.find(GGML_OV_ZP_CORRECTION); it != info.end()) {
+                stack.push_back(it->second.as<std::shared_ptr<ov::Node>>().get());
+            }
             stack.push_back(weight.get());
         }
         while (!stack.empty()) {

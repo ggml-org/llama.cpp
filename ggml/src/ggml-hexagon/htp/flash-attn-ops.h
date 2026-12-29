@@ -41,11 +41,31 @@ enum htp_fa_kernel_type {
 };
 
 enum htp_fa_flags {
-    HTP_FA_FLAG_TEAM_SPLIT = (1u << 0), // gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
-    HTP_FA_FLAG_HEAD_SPLIT = (1u << 1), // partition by KV heads in multicore (0 = token partition)
-    HTP_FA_FLAG_MASK_BCAST = (1u << 2), // mask broadcast across heads
-    HTP_FA_FLAG_PIPELINE   = (1u << 3), // pipelined HMX execution
+    HTP_FA_FLAG_TEAM_SPLIT   = (1u << 0), // gcd(n_kv_heads, N) teams own the KV heads, team members share the Q-blocks
+    HTP_FA_FLAG_HEAD_SPLIT   = (1u << 1), // partition by KV heads in multicore (0 = token partition)
+    HTP_FA_FLAG_MASK_BCAST   = (1u << 2), // mask broadcast across heads
+    HTP_FA_FLAG_PIPELINE     = (1u << 3), // pipelined HMX execution
+    HTP_FA_FLAG_INDEXED_BIAS = (1u << 4), // indexed bias (src[6] table, src[7] I32 indices): score += mask + table[bins[ic, t], head, t]
+    HTP_FA_FLAG_BIAS_F32     = (1u << 5), // indexed-bias table is F32 (otherwise F16)
 };
+
+// Indexed-bias table dtype as seen by the kernels
+enum htp_fa_bias_mode {
+    HTP_FA_BIAS_NONE = 0,
+    HTP_FA_BIAS_F16,
+    HTP_FA_BIAS_F32,
+};
+
+static inline enum htp_fa_bias_mode htp_fa_bias_mode_from_flags(uint32_t flags) {
+    if (!(flags & HTP_FA_FLAG_INDEXED_BIAS)) {
+        return HTP_FA_BIAS_NONE;
+    }
+    return (flags & HTP_FA_FLAG_BIAS_F32) ? HTP_FA_BIAS_F32 : HTP_FA_BIAS_F16;
+}
+
+static inline uint32_t htp_fa_bias_elem_size(enum htp_fa_bias_mode mode) {
+    return mode == HTP_FA_BIAS_F32 ? 4 : 2;
+}
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
                                      uint32_t * n_teams, uint32_t * team_size) {
@@ -64,6 +84,7 @@ struct htp_fa_kernel_params {
     uint16_t Bc;
     uint16_t n_kv_blocks;        // also HVX's n_blocks
     uint16_t G;                  // GQA factor (n_heads / n_kv_heads)
+    uint32_t n_bins;             // indexed bias: table row length (0 when no indexed bias)
 
     float    scale;
     float    max_bias;
@@ -138,6 +159,9 @@ struct hmx_fa_vtcm_layout {
     size_t off_slopes;
     size_t off_sinks;
     size_t off_q_scales;
+    size_t off_bias_tab;        // indexed bias: table slab [Br][bias_tok_bytes]
+    size_t off_bias_idx[2];     // indexed bias: I32 index rows [Br][bias_idx_row_bytes], one per kv buffer
+    size_t off_bias_rows;       // indexed bias: per-HVX-thread gather rows [n_hvx][2][bias_row_vecs]
     size_t off_k_scales[2];
     size_t off_k_bias[2];
     size_t off_o_f32;
@@ -165,6 +189,10 @@ struct hmx_fa_vtcm_layout {
 
     // Derived strides.
     size_t row_buf_stride;       // HVX vectors (128B) per row buffer
+    size_t bias_row_bytes;       // one (token, head) table row in VTCM (n_bins * element size)
+    size_t bias_tok_bytes;       // one token's G table rows (128B aligned)
+    size_t bias_idx_row_bytes;   // one token's index row for a kv block (128B aligned)
+    size_t bias_row_vecs;        // HVX vectors per gathered row (Bc/64, doubled for an F32 table)
     size_t mask_buf_row_stride;  // __fp16 elements per row in the mask buffer
 
     bool   pipeline;
@@ -190,6 +218,9 @@ struct hmx_fa_layout_params {
     bool   has_mask;
     bool   mask_broadcast;
     bool   has_sinks;
+    bool   has_bias;             // indexed bias present (implies a broadcast mask)
+    size_t n_bins;
+    size_t bias_es;              // table element size, 2 (F16) or 4 (F32)
 };
 
 // Build the VTCM layout.
@@ -261,6 +292,18 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const size_t slopes_size    = hex_align_up(g_br * sizeof(__fp16), 128);
     const size_t sinks_size     = hex_round_up(n_heads * sizeof(float), 128);
     const size_t q_scales_size  = hex_align_up(g_br * sizeof(float), 128);
+
+    // Indexed bias: the G table rows of every token of the q block, the index rows of the current kv block
+    // and the per-thread gather rows. Table rows stay in their DDR dtype (the gather reads F16 or F32).
+    const bool   has_bias            = p->has_bias;
+    const size_t bias_row_bytes      = p->n_bins * p->bias_es;
+    const size_t bias_tok_bytes      = hex_align_up(gqa_factor * bias_row_bytes, 128);
+    const size_t bias_tab_size       = hex_align_up(Br * bias_tok_bytes, 128);
+    const size_t bias_idx_row_bytes  = hex_align_up(Bc * sizeof(int32_t), 128);
+    const size_t bias_idx_size       = hex_align_up(Br * bias_idx_row_bytes, 128);
+    const size_t bias_row_vecs       = (Bc / 64) * (p->bias_es / 2);
+    const size_t bias_rows_size      = n_hvx * (is_w8a8 ? 4 : 2) * bias_row_vecs * 128;  // rows per softmax step
+
     const size_t k_scales_size  = hex_align_up(Bc   * sizeof(float), 128);
     const size_t k_bias_size    = hex_align_up(n_col_tiles * 2 * HMX_W8A8_BIAS_BANK_SIZE, HMX_W8A8_BIAS_BANK_SIZE);
     const size_t v_scales_size  = hex_align_up(DV   * sizeof(float), 128);
@@ -334,7 +377,15 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC(off, off_slopes,        slopes_size);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_q_scales, q_scales_size, is_w8a8);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, sinks_size, has_sinks);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias_tab,    bias_tab_size,  has_bias);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias_idx[0], bias_idx_size,  has_bias);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias_idx[1], bias_idx_size,  has_bias && pipeline);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias_rows,   bias_rows_size, has_bias);
 
+    L->bias_row_bytes      = has_bias ? bias_row_bytes     : 0;
+    L->bias_tok_bytes      = has_bias ? bias_tok_bytes     : 0;
+    L->bias_idx_row_bytes  = has_bias ? bias_idx_row_bytes : 0;
+    L->bias_row_vecs       = has_bias ? bias_row_vecs      : 0;
     L->q_tile_bytes        = q_tile_size;
     L->o_tile_bytes        = o_tile_size;
     L->k_tile_bytes        = k_tile_size;
@@ -366,6 +417,9 @@ static inline size_t hmx_fa_compute_vtcm_usage(const struct hmx_fa_layout_params
 #define FA_HVX_BLOCK_SIZE 64
 #define FA_HVX_G_MAX      8
 
+// Indexed bias, HVX kernel: I32 bins of one kv block
+#define FA_HVX_BIAS_IDX_BLOCK (FA_HVX_BLOCK_SIZE * sizeof(int32_t))
+
 struct hvx_fa_layout_params {
     int    q_type;
     size_t DK;
@@ -374,6 +428,9 @@ struct hvx_fa_layout_params {
     size_t n_hvx;
     bool   has_mask;
     bool   has_sinks;
+    bool   has_bias;             // indexed bias present
+    size_t n_bins;
+    size_t bias_es;              // table element size, 2 (F16) or 4 (F32)
 };
 
 struct hvx_fa_vtcm_layout {
@@ -383,6 +440,14 @@ struct hvx_fa_vtcm_layout {
     size_t off_m;
     size_t off_a;
     size_t off_sinks;
+    size_t off_bias_tab;         // per thread: FA_HVX_G_MAX table rows, stride size_bias_row
+    size_t off_bias_idx;         // per thread: 2 index blocks (64 x I32)
+    size_t off_bias_scr;         // per thread: gather scratch (F32 table: 2 vectors)
+
+    size_t size_bias_row;
+    size_t size_bias_tab;
+    size_t size_bias_idx;
+    size_t size_bias_scr;
 
     size_t size_q_block;
     size_t size_k_block;
@@ -407,6 +472,11 @@ static inline void hvx_fa_vtcm_layout_build(struct hvx_fa_vtcm_layout * L,
     const size_t size_vkq_acc = hex_round_up(p->DV * sizeof(float), 256) * FA_HVX_G_MAX;
     const size_t size_sinks   = hex_round_up(p->n_heads * sizeof(float), 128);
 
+    const size_t size_bias_row = hex_round_up(p->n_bins * p->bias_es, 128);
+    const size_t size_bias_tab = size_bias_row * FA_HVX_G_MAX;
+    const size_t size_bias_idx = 2 * FA_HVX_BIAS_IDX_BLOCK;  // 2 kv blocks in flight
+    const size_t size_bias_scr = 2 * 128;                    // 2 HVX vectors (64 F32 biases)
+
     size_t off = 0;
 
     VTCM_LAYOUT_ALLOC(off, off_q, size_q_block * p->n_hvx);
@@ -415,7 +485,14 @@ static inline void hvx_fa_vtcm_layout_build(struct hvx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_m, size_m_block * HVX_FA_DMA_CACHE_SIZE * p->n_hvx, p->has_mask);
     VTCM_LAYOUT_ALLOC(off, off_a, size_vkq_acc * p->n_hvx);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_sinks, size_sinks, p->has_sinks);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias_tab, size_bias_tab * p->n_hvx, p->has_bias);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias_idx, size_bias_idx * p->n_hvx, p->has_bias);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_bias_scr, size_bias_scr * p->n_hvx, p->has_bias);
 
+    L->size_bias_row = p->has_bias ? size_bias_row : 0;
+    L->size_bias_tab = p->has_bias ? size_bias_tab : 0;
+    L->size_bias_idx = p->has_bias ? size_bias_idx : 0;
+    L->size_bias_scr = p->has_bias ? size_bias_scr : 0;
     L->size_q_block = size_q_block;
     L->size_k_block = size_k_block;
     L->size_v_block = size_v_block;
@@ -466,6 +543,8 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
     const size_t c_q_fixed    = 800;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store
     const size_t c_iter_base  = 200;   // per-KV-iter base (HMX dot/update + DMA)
     const size_t c_softmax    = 600;   // per 64-row vector chunk on HVX
+    // indexed bias gather per 64-row vector chunk (not calibrated yet)
+    const size_t c_bias       = p->has_bias ? 300 : 0;
 
     size_t best_cost = SIZE_MAX, best_mn = 0;
     size_t best_Br = 0, best_Bc = 0;
@@ -489,7 +568,7 @@ static inline int hmx_fa_find_chunk_size(struct hmx_fa_layout_params * p,
                 const size_t n_use          = n_row_vec_cnt < actual_hvx ? n_row_vec_cnt : actual_hvx;
                 const size_t vecs_per_t     = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
 
-                const size_t c_iter_actual  = c_iter_base + c_softmax * vecs_per_t;
+                const size_t c_iter_actual  = c_iter_base + (c_softmax + c_bias) * vecs_per_t;
                 const size_t q_blocks_nsp   = (q_blocks + q_split - 1) / (q_split ? q_split : 1);
                 const size_t cost           = q_blocks_nsp * (c_q_fixed + kv_blocks * c_iter_actual);
                 const size_t mn             = Br * Bc;

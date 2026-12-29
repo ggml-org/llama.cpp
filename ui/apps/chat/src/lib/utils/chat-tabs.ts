@@ -40,11 +40,13 @@ export function resolveTabView(page: TabRoute, openTabs: string[]): TabView {
 }
 
 /**
- * Tab the browser's close shortcut closes in place of the window: the active
- * one, while other tabs stay open. Null leaves the shortcut to the browser.
+ * Tab the close shortcut closes in place of the window: the active one, unless
+ * it is a lone new chat. Null leaves the shortcut to the window.
  */
 export function resolveWindowCloseTab(page: TabRoute, openTabs: string[]): string | null {
 	const { activeId, ids } = resolveTabView(page, openTabs);
 
-	return activeId && ids.length > 1 && ids.includes(activeId) ? activeId : null;
+	if (!activeId || !ids.includes(activeId)) return null;
+
+	return activeId === NEW_CHAT_TAB_ID && ids.length === 1 ? null : activeId;
 }

@@ -16,22 +16,23 @@ set(HF_VERSION        "" CACHE STRING "Version to download (empty = resolve from
 set(HF_ENABLED        "" CACHE STRING "Whether to allow HF Bucket download (ON/OFF)")
 set(BUILD_UI          "" CACHE STRING "Build UI via npm (ON/OFF)")
 set(LLAMA_UI_GZIP     "" CACHE STRING "Apply gzip compress to assets to save bandwidth")
-# OFF unless it is turned on: a UI built here has sharing conversations to Hugging Face in it
-# only when asked for (the prebuilt one, which releases are made of, has it)
-set(LLAMA_UI_HUGGING_FACE OFF CACHE STRING "Whether the UI built here has sharing to Hugging Face (ON/OFF)")
+# ON unless it is turned off: a UI built here has the optional "Share to Hugging Face" button,
+# as the prebuilt one has; nothing is uploaded unless a user shares a conversation themselves
+set(LLAMA_UI_HUGGING_FACE ON CACHE STRING "Whether the UI built here has the optional Share to Hugging Face button (ON/OFF)")
 
 set(DIST_DIR     "${UI_BINARY_DIR}/dist")
 set(SRC_DIST_DIR "${UI_SOURCE_DIR}/dist")
 # The stage keeps the layout of ui/: the app in apps/chat, with the sources of
 # Llama UI that it compiles next to it in lib/ui (see ui/apps/chat/scripts/llama-ui.js),
-# and those of Llama Voice, the harness and Llama Hugging Face in lib/voice, lib/harness and
-# lib/huggingface (see ui/apps/chat/vite.config.ts).
+# and those of Llama Voice, the harness, Llama Hugging Face and Llama MCP in lib/voice,
+# lib/harness, lib/huggingface and lib/mcp (see ui/apps/chat/vite.config.ts).
 set(STAGE_DIR    "${UI_BINARY_DIR}/ui-src")
 set(WORK_DIR     "${STAGE_DIR}/apps/chat")
 set(UI_LIB_DIR   "${UI_SOURCE_DIR}/../../lib/ui")
 set(UI_VOICE_DIR "${UI_SOURCE_DIR}/../../lib/voice")
 set(HARNESS_DIR  "${UI_SOURCE_DIR}/../../lib/harness")
 set(UI_HUGGINGFACE_DIR "${UI_SOURCE_DIR}/../../lib/huggingface")
+set(UI_MCP_DIR   "${UI_SOURCE_DIR}/../../lib/mcp")
 set(STAMP_FILE   "${UI_BINARY_DIR}/.ui-stamp")
 set(BUILD_OPTIONS_STAMP "${UI_BINARY_DIR}/.ui-build-options")
 set(EMBED_STAMP  "${UI_BINARY_DIR}/.ui-embed.sha256")
@@ -322,7 +323,7 @@ function(npm_build_should_skip out_var)
     endif()
 
     # an output built with other options is out of date, whatever its sources;
-    # one from before the options has none of the opt-in features
+    # one from before the options has none of the optional features
     ui_build_options(options)
     set(built_with "VITE_PUBLIC_HUGGING_FACE=false")
     if(EXISTS "${BUILD_OPTIONS_STAMP}")
@@ -411,6 +412,12 @@ function(stage_sources)
     # and of Llama Hugging Face, its sources only too
     file(COPY "${UI_HUGGINGFACE_DIR}/src"
         DESTINATION "${STAGE_DIR}/lib/huggingface"
+        NO_SOURCE_PERMISSIONS
+    )
+
+    # and of Llama MCP: the app installs the MCP SDK its sources import
+    file(COPY "${UI_MCP_DIR}/src"
+        DESTINATION "${STAGE_DIR}/lib/mcp"
         NO_SOURCE_PERMISSIONS
     )
 endfunction()

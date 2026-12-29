@@ -1,5 +1,5 @@
 import { URL_PARAMS } from '#lib/constants/index.ts';
-import { modelsStore, serverStore } from '#lib/stores/index.ts';
+import { modelsStore, serverStore, uiStore } from '#lib/stores/index.ts';
 import { goto } from '#lib/utils/navigation.ts';
 import { page } from '$app/state';
 import { SvelteURL } from 'svelte/reactivity';
@@ -34,12 +34,25 @@ export function useDeepLinkParams(onQuery: (query: string) => Promise<void>) {
 	}
 
 	function reportModelNotAvailable(name: string) {
+		uiStore.deepLinkPrompt = null;
+		clearUrlParams();
 		requestedModelName = name;
 		showModelNotAvailable = true;
 	}
 
 	/** Selects the requested model, then runs `?q=`; stops at the dialog when the model fails. */
 	async function handle() {
+		try {
+			await settleModelAndQuery();
+		} catch (error) {
+			// the prompt is not sent: drop it so the page shows the new-chat screen again
+			uiStore.deepLinkPrompt = null;
+
+			throw error;
+		}
+	}
+
+	async function settleModelAndQuery() {
 		await modelsStore.fetch();
 
 		if (modelParam) {
@@ -71,8 +84,10 @@ export function useDeepLinkParams(onQuery: (query: string) => Promise<void>) {
 		if (queryParam !== null) {
 			await onQuery(queryParam);
 			clearUrlParams();
-		} else if (modelParam) {
-			clearUrlParams();
+		} else {
+			uiStore.deepLinkPrompt = null;
+
+			if (modelParam) clearUrlParams();
 		}
 	}
 

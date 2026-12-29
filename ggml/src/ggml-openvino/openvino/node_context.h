@@ -110,6 +110,12 @@ public:
 
     ov::element::Type get_output_type() const { return m_decoder->get_output_type(m_node_idx); }
 
+    int get_input_ggml_type(size_t index) const {
+        return m_decoder->get_input_ggml_type(m_node_idx, m_input_names[index]);
+    }
+
+    int get_output_ggml_type() const { return m_decoder->get_output_ggml_type(m_node_idx); }
+
     std::vector<size_t> get_output_stride() const { return m_decoder->get_output_stride(m_node_idx); }
 
     Output<Node> get_input(int idx) const override {
@@ -158,6 +164,8 @@ public:
     ov::Any get_attribute_as_any(const std::string & name) const override { return m_decoder->get_attribute(name); }
 
     int get_op_case() const { return m_decoder->get_op_case(m_node_idx); }
+
+    int get_node_idx() const { return m_node_idx; }
 
     bool is_static() const { return m_decoder->is_static(); }
 

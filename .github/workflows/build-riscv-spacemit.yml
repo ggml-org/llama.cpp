@@ -1,0 +1,72 @@
+name: CI (riscv-spacemit)
+
+on:
+  workflow_dispatch: # allows manual triggering
+  push:
+    branches:
+      - master
+    paths: [
+      '.github/workflows/build-riscv-spacemit.yml',
+      '.github/actions/linux-setup-spacemit/**',
+      'cmake/riscv64-spacemit-linux-gnu-gcc.cmake',
+      'ggml/src/ggml-cpu/CMakeLists.txt',
+      'ggml/src/ggml-cpu/arch/riscv/**',
+      'ggml/src/ggml-cpu/cmake/FindSMTIME.cmake',
+      'ggml/src/ggml-cpu/spacemit/**'
+    ]
+
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: [
+      '.github/workflows/build-riscv-spacemit.yml',
+      '.github/actions/linux-setup-spacemit/**',
+      'cmake/riscv64-spacemit-linux-gnu-gcc.cmake',
+      'ggml/src/ggml-cpu/arch/riscv/**',
+      'ggml/src/ggml-cpu/cmake/FindSMTIME.cmake',
+      'ggml/src/ggml-cpu/spacemit/**'
+    ]
+
+cache-mode: none
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  ubuntu-26-riscv64-cpu-spacemit-cross:
+    runs-on: ubuntu-26.04
+
+    env:
+      SPACEMIT_TOOLCHAIN_VERSION: "1.2.4"
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup SpacemiT Toolchain
+        uses: ./.github/actions/linux-setup-spacemit
+        with:
+          path: ./spacemit_toolchain
+          version: ${{ env.SPACEMIT_TOOLCHAIN_VERSION }}
+
+      - name: Build
+        run: |
+          export RISCV_ROOT_PATH=${PWD}/spacemit_toolchain
+          cmake -B build -DLLAMA_OPENSSL=OFF \
+                         -DCMAKE_BUILD_TYPE=Release \
+                         -DLLAMA_BUILD_EXAMPLES=ON \
+                         -DGGML_CPU_REPACK=OFF \
+                         -DLLAMA_BUILD_TOOLS=ON \
+                         -DLLAMA_BUILD_TESTS=OFF \
+                         -DLLAMA_FATAL_WARNINGS=ON \
+                         -DGGML_CPU_RISCV64_SPACEMIT=ON \
+                         -DGGML_RVV=ON \
+                         -DGGML_RV_ZVFH=ON \
+                         -DGGML_RV_ZFH=ON \
+                         -DGGML_RV_ZICBOP=ON \
+                         -DGGML_RV_ZIHINTPAUSE=ON \
+                         -DGGML_RV_ZBA=ON \
+                         -DCMAKE_TOOLCHAIN_FILE=${PWD}/cmake/riscv64-spacemit-linux-gnu-gcc.cmake
+
+          cmake --build build --config Release -j $(nproc)

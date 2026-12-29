@@ -9,6 +9,7 @@
 #include "openvino/utils.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cstddef>
@@ -37,24 +38,6 @@
 #include <unordered_set>
 #include <vector>
 
-static std::set<std::string> collect_graph_output_names(const ggml_cgraph * cgraph) {
-    std::set<std::string> outputs;
-    for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
-        auto * node = cgraph->nodes[node_n];
-        if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
-            outputs.insert(node->name);
-        }
-    }
-    return outputs;
-}
-
-bool GgmlOvDecoder::has_same_graph_io(const ggml_cgraph * cgraph) const {
-    if (m_built_output_names.empty()) {
-        return true;  // no snapshot (naive / test decoders): nothing to compare against
-    }
-    return collect_graph_output_names(cgraph) == m_built_output_names;
-}
-
 GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
                              ModelParams & model_params,
                              ComputeParams & compute_params,
@@ -82,27 +65,27 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
         }
     }
 
+    build_first_user();
     validate_cgraph();
 
-    m_built_output_names = collect_graph_output_names(cgraph);
     m_token_dim_ambiguous = m_compute_params.input_len == 1 && m_model_params.has_single_kv_head();
 
     set_input_output();
     compute_node_dynamic_dims();
     compute_model_inputs();
-    compute_model_outputs();
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         m_node_info_list[node_n].node_op_case = compute_op_case(m_node_info_list[node_n].node);
         m_node_info_list[node_n].node_op_type = compute_op_type(m_node_info_list[node_n].node);
     }
 
+    compute_model_outputs();
     add_extra_inputs();
 }
 
 void GgmlOvDecoder::update_io(ggml_cgraph * cgraph) {
     m_cgraph = cgraph;
-    m_built_output_names = collect_graph_output_names(cgraph);
+    build_first_user();
     m_model_inputs.clear();
     m_model_outputs.clear();
     m_node_info_list.clear();
@@ -110,11 +93,11 @@ void GgmlOvDecoder::update_io(ggml_cgraph * cgraph) {
     set_input_output();
     compute_node_dynamic_dims();
     compute_model_inputs();
-    compute_model_outputs();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         m_node_info_list[i].node_op_case = compute_op_case(m_node_info_list[i].node);
         m_node_info_list[i].node_op_type = compute_op_type(m_node_info_list[i].node);
     }
+    compute_model_outputs();
 }
 
 // llama keeps separate graphs for batches with and without outputs, so a cache hit can come from a
@@ -140,17 +123,28 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph, std::map<std::string, std::sh
     }
     set_input_output();
     compute_model_inputs();
-    compute_model_outputs();
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         m_node_info_list[node_n].node_op_case = compute_op_case(m_node_info_list[node_n].node);
         m_node_info_list[node_n].node_op_type = compute_op_type(m_node_info_list[node_n].node);
     }
+    compute_model_outputs();
 }
 
 namespace {
 bool is_inplace_op(const ggml_tensor * node) {
     const bool is_scale_or_fill = node->op == GGML_OP_SCALE || node->op == GGML_OP_FILL;
     return node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_CPY || (is_scale_or_fill && node->view_src);
+}
+
+// The static block write and the flat scatter return the entire buffer. Quantized KV casts bypass the scatter.
+bool is_cpy_buffer_writeback(const GgmlOvDecoder::NodeInfo & info) {
+    const auto * node = info.node;
+    if (node->op != GGML_OP_CPY || !node->view_src) {
+        return false;
+    }
+    return info.node_op_case == 4 || ((info.node_op_case == 5 || info.node_op_case == 6) &&
+                                      !GgmlOvDecoder::is_quantized_kvcache(node) &&
+                                      !GgmlOvDecoder::is_quantized_kvcache(node->src[0]));
 }
 
 bool is_same_shape(const ggml_tensor * a, const ggml_tensor * b) {
@@ -696,7 +690,8 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
             return 5;
         }
         if (src->op == GGML_OP_RESHAPE && src->src[0]->ne[0] == node->ne[0] && src->src[0]->ne[1] == node->ne[1]) {
-            op_case = 4;
+            // The OpenVINO flash attention output has a sequence dim, so a batch of several sequences needs the reshape.
+            op_case = src->src[0]->op == GGML_OP_FLASH_ATTN_EXT ? 0 : 4;
         } else if (node->ne[0] == 1 && node->ne[1] == src->ne[0] && ggml_nrows(src) == 1) {
             // [n] -> [1, n] (gemma-4 gathers the positions of its output rows this way): the source dim
             // becomes dim 1. The next check matches too, but would make dim 2 dynamic.
@@ -1000,6 +995,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         break;
     }
     case GGML_OP_CPY: {
+        const auto * dst = node->src[1];
+        const auto * base = node->view_src;
+        const bool dst_view = dst && dst->op == GGML_OP_VIEW && base && dst->view_src == base;
+        const bool plain_view = dst_view && base->op == GGML_OP_NONE && ggml_is_contiguous(dst) &&
+                                !is_recurrent_cache(base) && strncmp(base->name, "cache_", strlen("cache_")) != 0;
         if (node->src[0]->op == GGML_OP_VIEW) {
             if (node->src[0]->src[0]->op == GGML_OP_GATED_DELTA_NET) {
                 if (is_gdn_snapshot_writeback(node)) {
@@ -1016,12 +1016,7 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
             } else if (GgmlOvDecoder::is_conv_state_writeback(node)) {
                 op_case = 2;
                 break;
-            } else if (node->src[1] != nullptr && node->src[1]->op == GGML_OP_VIEW &&
-                       node->src[1]->view_src == node->view_src &&
-                       (is_conv_states_all_tensor(node->view_src) ||
-                        (node->view_src->op == GGML_OP_NONE && ggml_is_contiguous(node->src[1]) &&
-                         !is_recurrent_cache(node->view_src) &&
-                         strncmp(node->view_src->name, "cache_", strlen("cache_")) != 0))) {
+            } else if (plain_view || (dst_view && is_conv_states_all_tensor(base))) {
                 // View writeback into a contiguous block of a plain (non-KV, non-recurrent) tensor at
                 // a static offset, e.g. the mamba-style conv state copy into its cache row.
                 op_case = 4;
@@ -1061,6 +1056,8 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
                         break;
                     }
                 }
+            } else if (plain_view) {
+                op_case = 4;
             }
         }
         break;
@@ -1085,6 +1082,31 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
     case GGML_OP_FILL: {
         if (node->view_src && node->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
             op_case = 1;
+        }
+        break;
+    }
+    case GGML_OP_PAD: {
+        // [TAG_NO_CACHE_PAD]: K and V padded on dim 2, or the KQ bias on dim 0, at the end, up to the KQ mask width
+        int padded_dim = -1;
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (node->op_params[2 * d] != 0 || (node->op_params[2 * d + 1] != 0 && padded_dim >= 0)) {
+                return 0;
+            }
+            if (node->op_params[2 * d + 1] != 0) {
+                padded_dim = d;
+            }
+        }
+        if (padded_dim != 0 && padded_dim != 2) {
+            break;
+        }
+        for (int i = 0; i < m_cgraph->n_nodes; ++i) {
+            const auto * consumer = m_cgraph->nodes[i];
+            const ggml_tensor * mask = consumer->op == GGML_OP_FLASH_ATTN_EXT ? consumer->src[3] :
+                                       consumer->op == GGML_OP_SOFT_MAX       ? consumer->src[1] :
+                                                                                nullptr;
+            if (mask != nullptr && mask->ne[0] == node->ne[padded_dim]) {
+                return 1;
+            }
         }
         break;
     }
@@ -1452,25 +1474,20 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             }
         }
 
-        // equal extents: tell the two masks apart by the layers that read them, the larger group gets the swa role
-        // (gemma-4: 4 of 5 layers). Groups of equal size can not be told apart, so leave the layers unclassified.
-        // Two masks do not imply swa (deepseek sparse attention builds two full masks), but the role does not need
-        // them to: it gives each group its own mask, KV write indices and attention size, which is right either way.
-        // The only use of the window itself, the stateful mask rebuild, reads it back from the mask, and on a full
-        // mask that gives back the causal mask. Decide from the first graph, before the window shows in the mask, so
-        // the graph does not change, and is not recompiled, when it does.
-        // TODO: "larger group is swa" is a model-level guess. Revisit when llama.cpp tells the backend which layers
-        // use a sliding window. Stateless graphs only need the two groups kept apart (separate mask, KV write index
-        // and attention size inputs), not the swa role itself, so the guess could be limited to stateful execution.
+        // equal extents: tell the two masks apart by the layers that read them, the larger group gets the swa role (gemma-4: 4 of 5 layers). Groups of equal size (gpt-oss alternates the two) can not be told apart, so the group of the first layer takes the role. Leaving them unclassified would give both masks one parameter.
+        // Two masks do not imply swa (deepseek sparse attention builds two full masks), but the role does not need them to: it gives each group its own mask, KV write indices and attention size, which is right either way.
+        // The only use of the window itself, the stateful mask rebuild, reads it back from the mask, and on a full mask that gives back the causal mask. Decide from the first graph, before the window shows in the mask, so the graph does not change, and is not recompiled, when it does.
+        // TODO: "larger group is swa" is a model-level guess. Revisit when llama.cpp tells the backend which layers use a sliding window. Stateless graphs only need the two groups kept apart (separate mask, KV write index and attention size inputs), not the swa role itself, so the guess could be limited to stateful execution.
         if (model_params.swa_layers.empty()) {
             std::map<const ggml_tensor *, std::vector<int>> mask_layers;
             for (const auto & [layer, mask] : layer_mask) {
                 mask_layers[mask].push_back(layer);
             }
-            if (mask_layers.size() == 2 &&
-                mask_layers.begin()->second.size() != std::next(mask_layers.begin())->second.size()) {
+            if (mask_layers.size() == 2) {
                 auto swa = mask_layers.begin();
-                if (std::next(swa)->second.size() > swa->second.size()) {
+                const auto & first = swa->second;
+                const auto & second = std::next(swa)->second;
+                if (second.size() > first.size() || (second.size() == first.size() && second.front() < first.front())) {
                     swa = std::next(swa);
                 }
                 model_params.swa_layers = swa->second;
@@ -1568,10 +1585,9 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             }
 
             compute_params.n_seq_active = mask->ne[3];
-            auto seq_size = cache_k->ne[0] * cache_k->ne[1] * ggml_type_size(cache_k->type);
             size_t offset;
             memcpy(&offset, cache_k_view->op_params, sizeof(size_t));
-            compute_params.seq_active_start = offset / seq_size;
+            compute_params.seq_active_start = offset / cache_k->nb[2];
 
             // a mask that is itself a graph input has the shape of its OV parameter
             const std::string mask_name = mask->op != GGML_OP_NONE || model_params.pruned_masks.count(mask) ?
@@ -1680,8 +1696,15 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             } else {
                 GGML_ASSERT(model_params.n_rs_slots == node->view_src->ne[1]);
             }
-            compute_params.cache_rs_reset_len = ggml_nelements(node) / node->view_src->ne[0];
-            compute_params.cache_rs_reset_idx = node->src[0]->view_offs / node->view_src->nb[1];
+            const int reset_len = ggml_nelements(node) / node->view_src->ne[0];
+            const int reset_idx = node->src[0]->view_offs / node->view_src->nb[1];
+            if (compute_params.cache_rs_reset_len >= 0 &&
+                (compute_params.cache_rs_reset_len != reset_len ||
+                 (reset_len > 0 && compute_params.cache_rs_reset_idx != reset_idx))) {
+                compute_params.shared_rs_reset = false;
+            }
+            compute_params.cache_rs_reset_len = reset_len;
+            compute_params.cache_rs_reset_idx = reset_idx;
         }
         if (!is_static && is_rs_cache_read(cgraph, node)) {
             compute_params.rs_read_slots[get_tensor_ov_name(cgraph, node)] =
@@ -1717,6 +1740,14 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                 writeback.slot_begin = (int) (dest_view->view_offs / row_bytes);
                 if (is_conv) {
                     writeback.src_begin = (int) (node->src[0]->view_offs / node->src[0]->view_src->nb[0]);
+                    if (dest_view->ne[0] == cache->ne[0] && dest_view->view_offs % row_bytes == 0) {
+                        auto & begin = compute_params.conv_history_slot_begin;
+                        begin = begin == -1 || begin == writeback.slot_begin ? writeback.slot_begin : -2;
+                    }
+                } else if (is_gdn && !is_gdn_rollback && node->src[0]->src[0]->op_params[1] == 0 &&
+                           dest_view->ne[0] == cache->ne[0] && dest_view->view_offs % row_bytes == 0) {
+                    auto & begin = compute_params.gdn_state_slot_begin;
+                    begin = begin == -1 || begin == writeback.slot_begin ? writeback.slot_begin : -2;
                 } else if (is_gdn_rollback) {
                     writeback.src_begin = (int) (node->src[0]->view_offs / node->src[0]->view_src->nb[1]);
                 } else if (is_extra_view) {
@@ -1758,6 +1789,10 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
             compute_params.token_len_per_seq = compute_params.input_len;
             break;
         }
+        if (!model_params.is_cacheless_attn && model_params.state_size < 0) {
+            model_params.is_cacheless_attn = true;
+            model_params.n_seq = 1;
+        }
     }
 
     auto * output_tensor = cgraph->nodes[cgraph->n_nodes - 1];
@@ -1798,7 +1833,7 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
 
 void GgmlOvDecoder::validate_cgraph() const {
     if (m_model_params.n_seq > 1 && m_is_static == true) {
-        throw std::runtime_error("n_seq > 1 is not supported on NPU. Try setting -np 1.");
+        throw std::runtime_error("n_seq > 1 is not supported on NPU. Try setting -np 1 or --kv-unified.");
     }
 }
 
@@ -1828,19 +1863,23 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
 
     if (is_inp_tok(input, op) || is_inp_pos(input, op)) {
         // tokens or positions
-        int len = m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1;
-        if (m_is_static && is_inp_pos(input, op)) {
-            // IMROPE stacks n_planes (t/h/w/e) position planes back to back
-            len *= get_inp_pos_n_planes(op);
+        if (m_is_static && m_model_params.is_cacheless_attn) {
+            input_shape = ov::PartialShape{get_shape(input)};
+        } else {
+            int len = m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1;
+            if (m_is_static && is_inp_pos(input, op)) {
+                // IMROPE stacks n_planes (t/h/w/e) position planes back to back
+                len *= get_inp_pos_n_planes(op);
+            }
+            input_shape = ov::PartialShape{1, 1, 1, len};
         }
-        input_shape = ov::PartialShape{1, 1, 1, len};
 
     } else if (is_output_idx(input, op)) {
         // output index
         input_shape = ov::PartialShape{1, 1, 1, m_is_static ? m_compute_params.output_len : -1};
 
-    } else if (!m_is_static && is_activation_input(input, op)) {
-        input_shape = ov::PartialShape{1, 1, -1, input->ne[0]};
+    } else if (is_activation_input(input, op) && (!m_is_static || !m_model_params.is_cacheless_attn)) {
+        input_shape = ov::PartialShape{1, 1, m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1, input->ne[0]};
 
     } else if (is_inp_mean(input, op)) {
         input_shape = m_is_static ? ov::PartialShape{1, 1, input->ne[1], m_prefill_chunk_size} :
@@ -1857,8 +1896,10 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
             // Both masks are named "attn_inp_kq_mask", so tell them apart by tensor identity.
             const bool swa_mask = is_swa_mask(input);
             int attention_size = swa_mask ? m_model_params.ctx_per_seq_swa * m_model_params.n_seq : m_model_params.ctx;
-            const bool kv_window = m_is_prefill ? ggml_openvino_kv_slice_enabled() :
-                                                  ggml_openvino_npu_decode_bucket() > 0;
+            // A cacheless (encoder) graph has no KV window: its mask spans its own tokens (ctx_per_seq is the mask
+            // width), and attention_size stays unset.
+            const bool kv_window = !m_model_params.is_cacheless_attn &&
+                                   (m_is_prefill ? ggml_openvino_kv_slice_enabled() : ggml_openvino_npu_decode_bucket() > 0);
             if (kv_window) {
                 attention_size = swa_mask ? m_compute_params.attention_size_swa : m_compute_params.attention_size;
             }
@@ -1936,20 +1977,24 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
         input_shape = ov::PartialShape{get_shape(input)};
         if (!m_is_static) {
             input_shape[2] = -1;
+        } else if (!m_model_params.is_cacheless_attn) {
+            input_shape[2] = m_is_prefill ? m_prefill_chunk_size : 1;
         }
     }
     else {
         input_shape = ov::PartialShape{get_shape(input)};
     }
-    // A static graph (NPU) keeps the fixed token count set above; only a split static graph, whose parts are
-    // fed by other backends, marks the dimension dynamic. Without this the token dimension of inp_tokens becomes
-    // dynamic in the NPU graph (and, for example, the GATED_DELTA_NET pad masking fails).
-    // the 4-D KV layout already has its ctx axis (1) dynamic; 3 - dynamic_dim_index would hit the head axis
-    if (dynamic_dim_index != -1 && (!m_is_static || m_model_is_splitted) && !kv_layout_4d) {
+    // A static graph (NPU) keeps the fixed token count set above; only a split static graph, whose parts are fed by other backends, marks the dimension dynamic. Without this the token dimension of inp_tokens becomes dynamic in the NPU graph (and, for example, the GATED_DELTA_NET pad masking fails).
+    // the 4-D KV layout already has its ctx axis (1) dynamic; 3 - dynamic_dim_index would hit the head axis. A quantized KV cache read by the CPY of a K shift has no dynamic dim recorded; its row bytes stay static.
+    if (dynamic_dim_index != -1 && (!m_is_static || m_model_is_splitted) && !kv_layout_4d &&
+        !is_quantized_kvcache(input)) {
         input_shape[3 - dynamic_dim_index] = -1;
     }
+    // A static cacheless (encoder) graph pads K and V up to the mask width (TAG_NO_CACHE_PAD, see translate_pad), so
+    // its softmax mask keeps the width set above.
+    const bool static_cacheless = m_is_static && m_model_params.is_cacheless_attn;
     if (op->op == GGML_OP_SOFT_MAX && op->src[1] != nullptr && op->src[1]->op == GGML_OP_NONE &&
-        op->src[1]->flags & GGML_TENSOR_FLAG_INPUT && op->src[1] == input) {
+        op->src[1]->flags & GGML_TENSOR_FLAG_INPUT && op->src[1] == input && !static_cacheless) {
         // for softmax input mask, the shape is [1, 1, seq_active, seq_active], where seq_active is determined by the input active sequence length instead of the kv cache sequence length
         if (m_is_static) {
             const int64_t seq_active = m_is_prefill ? m_prefill_chunk_size : 1;
@@ -2075,6 +2120,19 @@ void GgmlOvDecoder::add_extra_inputs() {
     if (m_compute_params.token_len_per_seq != -1) {
         create_1d_input("token_len_per_seq", m_compute_params.token_len_per_seq);
     }
+    // whisper writes the decoder KV of a batch at kv_head, the slot whisper_kv_cache_find_slot() picked. With beam
+    // search that is often a free run inside the cache rather than its end, so the start of each such write (CPY
+    // op_case 5) is a runtime input. It is named by the node index: the tensor names of the first graph after the
+    // cache is (re)allocated differ from the later ones (the views are named before ggml names the cache leaf).
+    // The naive decoder calls this before the node list is built; its graphs have no such write.
+    for (size_t i = 0; i < m_node_info_list.size(); i++) {
+        const ggml_tensor * node = m_node_info_list[i].node;
+        if (node->op == GGML_OP_CPY && m_node_info_list[i].node_op_case == 5) {
+            const ggml_tensor * dst = node->src[1];
+            create_1d_input("kv_write_start_n" + std::to_string(i), static_cast<int64_t>(dst->view_offs / dst->nb[0]),
+                            /*force_parameter=*/true);
+        }
+    }
     if (m_is_static && m_is_prefill && ggml_openvino_npu_hfa_prefill_enabled()) {
         if (m_compute_params.n_seq_active != 1) {
             throw std::runtime_error("GGML_OPENVINO_NPU_HFA_PREFILL currently requires one active sequence");
@@ -2176,19 +2234,37 @@ void GgmlOvDecoder::add_extra_inputs() {
             create_1d_input("rs_window_count_" + node_name, writeback.window_count);
         }
     }
-    m_compute_params.recurrent_controls.clear();
-    if (!m_naive && !m_is_static && !m_is_stateful && !m_model_is_splitted && ggml_openvino_is_gpu() &&
-        !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_FUSED_RECURRENCE")) {
+    m_compute_params.replay.reset();
+    if (!m_naive && !m_is_static && !m_is_stateful && !m_model_is_splitted) {
         for (int i = 0; i < m_cgraph->n_nodes; ++i) {
             const auto gdn = m_cgraph->nodes[i];
             if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->op_params[1] <= 0) continue;
             const auto B = gdn->src[2]->ne[3];
             const ggml_tensor * rows = gdn->src[5];
             while (rows && (rows->op == GGML_OP_VIEW || rows->op == GGML_OP_RESHAPE)) rows = rows->src[0];
+            if (rows && rows->op == GGML_OP_NONE) {
+                // the states are read in place from the cache: take the gather that moves them into their cells
+                const ggml_tensor * bank = rows;
+                rows = nullptr;
+                for (int j = 0; j < m_cgraph->n_nodes && !rows; ++j) {
+                    const ggml_tensor * src = m_cgraph->nodes[j]->src[0];
+                    while (src && (src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE)) {
+                        src = src->src[0];
+                    }
+                    if (m_cgraph->nodes[j]->op == GGML_OP_GET_ROWS && src == bank) {
+                        rows = m_cgraph->nodes[j];
+                    }
+                }
+            }
             if (!rows || rows->op != GGML_OP_GET_ROWS) continue;
             rows = rows->src[1];
             while (rows && rows->op == GGML_OP_VIEW) rows = rows->src[0];
-            if (!rows || rows->type != GGML_TYPE_I32 || !rows->data || !gdn->src[9]->data) continue;
+            const auto * replay_counts = gdn->src[9];
+            if (B <= 0 || !rows || rows->type != GGML_TYPE_I32 || !rows->data || !ggml_is_contiguous(rows) ||
+                ggml_nelements(rows) < B || !replay_counts || replay_counts->type != GGML_TYPE_I32 ||
+                !replay_counts->data || !ggml_is_contiguous(replay_counts) || ggml_nelements(replay_counts) != B) {
+                continue;
+            }
             const ggml_tensor * root = gdn->src[5];
             while (root && (root->op == GGML_OP_VIEW || root->op == GGML_OP_RESHAPE || root->op == GGML_OP_GET_ROWS)) root = root->src[0];
             int64_t head = -1, reset_begin = 0, reset_count = 0;
@@ -2203,21 +2279,25 @@ void GgmlOvDecoder::add_extra_inputs() {
                 }
             }
             if (head < 0) continue;
-            auto & map = m_compute_params.recurrent_controls["rs_replay_rows"];
-            auto & control = m_compute_params.recurrent_controls["rs_replay_control"];
-            auto & resets = m_compute_params.recurrent_controls["rs_replay_reset"];
-            map.clear(); control.clear(); resets.clear();
+            auto & replay = m_compute_params.replay.emplace();
             const auto * copy = static_cast<const int32_t *>(rows->data);
-            for (int64_t j = 0; j < ggml_nelements(rows); ++j) {
-                if (j < B || head + j != copy[j]) { map.push_back(head + j); map.push_back(copy[j]); }
+            const auto n_rows = ggml_nelements(rows);
+            for (int64_t j = 0; j < n_rows; ++j) {
+                const auto dst = head + j;
+                if (j < B || dst != copy[j]) {
+                    replay.row_pairs.push_back(dst);
+                    replay.row_pairs.push_back(copy[j]);
+                }
             }
-            const auto * counts = static_cast<const int32_t *>(gdn->src[9]->data);
-            for (int64_t j = 0; j < B; ++j) control.push_back(counts[j]);
-            control.push_back(gdn->op_params[2]);
-            for (int64_t j = 0; j < reset_count; ++j) resets.push_back(reset_begin + j);
-            m_model_extra_inputs["rs_replay_rows"] = {ov::element::i64, ov::Shape{1, 1, map.size() / 2, 2}, 0, true, {}, -1, ov::PartialShape{1, 1, -1, 2}};
-            m_model_extra_inputs["rs_replay_control"] = {ov::element::i64, ov::Shape{1, 1, 1, control.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
-            m_model_extra_inputs["rs_replay_reset"] = {ov::element::i64, ov::Shape{1, 1, 1, resets.size()}, 0, true, {}, -1, ov::PartialShape{1, 1, 1, -1}};
+            for (int64_t j = 0; j < reset_count; ++j) {
+                replay.reset_rows.push_back(reset_begin + j);
+            }
+            const auto * counts = static_cast<const int32_t *>(replay_counts->data);
+            replay.counts.assign(counts, counts + B);
+            m_model_extra_inputs["rs_replay_counts"] = {
+                ov::element::i32, ov::Shape{replay.counts.size()}, 0, true, {}, -1, ov::PartialShape{-1}};
+            m_model_extra_inputs["rs_replay_commit_live"] = {
+                ov::element::i32, ov::Shape{}, gdn->op_params[2] == 0, true, {}, -1};
             break;
         }
     }
@@ -2352,19 +2432,69 @@ void GgmlOvDecoder::compute_model_inputs() {
     }
 }
 
+// VIEW and RESHAPE nodes are not outputs, so a node that another graph reads only through one of them, such as
+// ffn_moe_topk = view(argsort) read by MUL_MAT_ID on the CPU, must be an output itself.
+static bool is_read_through_view_by_other_graph(ggml_cgraph * cgraph, const ggml_tensor * tensor) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * view = cgraph->nodes[i];
+        if ((view->op != GGML_OP_VIEW && view->op != GGML_OP_RESHAPE) || view->src[0] != tensor) {
+            continue;
+        }
+        int input_use_count = 0;
+        for (int j = 0; j < cgraph->n_nodes; j++) {
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                input_use_count += cgraph->nodes[j]->src[k] == view;
+            }
+        }
+        if (cgraph->use_counts[ggml_hash_find(&cgraph->visited_hash_set, view)] != input_use_count ||
+            is_read_through_view_by_other_graph(cgraph, view)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void GgmlOvDecoder::compute_model_outputs() {
     m_model_outputs.clear();
     m_model_output_names.clear();
     for (int node_n = 0; node_n < m_cgraph->n_nodes; node_n++) {
         auto * cur_node = m_cgraph->nodes[node_n];
         // if the node op is NONE means this node is not used at all, we can skip it directly without adding to model outputs.
-        if (cur_node->op == GGML_OP_NONE || cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
+        if (cur_node->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
+            // A terminal VIEW/RESHAPE (e.g. Qwen2.5-VL's final ggml_reshape_3d after window_idx GET_ROWS) shares its
+            // backing buffer with its computed view_src, which was skipped below because this node consumes it.
+            auto cur_node_use_count = m_cgraph->use_counts[ggml_hash_find(&m_cgraph->visited_hash_set, cur_node)];
+            if (cur_node_use_count == 0 || (cur_node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                ggml_tensor * root = cur_node;
+                while (root != nullptr && (root->op == GGML_OP_VIEW || root->op == GGML_OP_RESHAPE)) {
+                    root = root->src[0];
+                }
+                if (root != nullptr && ::is_inplace_op(root) && root->view_src != nullptr && ggml_nbytes(root) > 0) {
+                    root = root->view_src;
+                }
+                if (root != nullptr && root->op != GGML_OP_NONE) {
+                    const auto name = get_tensor_ov_name(m_cgraph, root);
+                    m_model_outputs[name] = root;
+                    m_model_output_names.insert(name);
+                }
+            }
             continue;
         }
         const bool runtime_recurrent_write = !m_naive && is_recurrent_cache(cur_node->view_src) &&
                                               ::is_inplace_op(cur_node) &&
                                               (is_recurrent_cache_reset(cur_node) || !m_is_static);
         if (::is_inplace_op(cur_node) && ggml_nbytes(cur_node) == 0 && !runtime_recurrent_write) {
+            continue;
+        }
+        if (is_cpy_buffer_writeback(m_node_info_list[node_n])) {
+            // CPY aliases a slice of the buffer. One write to the base also supplies explicit outputs and other splits.
+            auto * base = cur_node->view_src;
+            const auto name = get_tensor_ov_name(m_cgraph, base);
+            m_model_outputs[name] = base;
+            m_model_output_names.insert(name);
             continue;
         }
         const bool inactive_top_k = is_sampling_top_k(cur_node) && !(cur_node->flags & GGML_TENSOR_FLAG_COMPUTE);
@@ -2408,7 +2538,8 @@ void GgmlOvDecoder::compute_model_outputs() {
             // op tests (the naive path) can read any node of the graph, e.g. the intermediate sum of a fused
             // ADD + RMS_NORM + MUL, so every node is a model output there. An in-place node is written back
             // through its view_src, as when it has no consumer.
-            if (input_use_count == cur_node_use_count) {
+            if (input_use_count == cur_node_use_count &&
+                (::is_inplace_op(cur_node) || !is_read_through_view_by_other_graph(m_cgraph, cur_node))) {
                 if (!m_naive) {
                     cur_node = nullptr;
                 } else if (::is_inplace_op(cur_node)) {
@@ -2418,11 +2549,48 @@ void GgmlOvDecoder::compute_model_outputs() {
             }
         }
         if (cur_node != nullptr) {
+            // `-fa off` reads the quantized K cache with a MUL_MAT on another backend
+            if (cur_node->op == GGML_OP_PERMUTE && is_quantized_kvcache(cur_node->view_src)) {
+                throw std::runtime_error("ggml-openvino: a quantized KV cache needs flash attention (-fa on)");
+            }
             std::string cur_node_name = get_tensor_ov_name(m_cgraph, cur_node);
             m_model_outputs[cur_node_name] = cur_node;
             m_model_output_names.insert(cur_node_name);
         }
     }
+}
+
+void GgmlOvDecoder::build_first_user() {
+    m_first_user.clear();
+    if (!m_is_static) {
+        return;
+    }
+    for (int i = 0; i < m_cgraph->n_nodes; i++) {
+        const auto * node = m_cgraph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (node->src[j] != nullptr) {
+                m_first_user.emplace(node->src[j], node);
+            }
+        }
+    }
+}
+
+const ggml_tensor * GgmlOvDecoder::get_tensor_used_op_cached(const ggml_tensor * tensor) const {
+    if (!m_is_static || tensor == nullptr) {
+        return get_tensor_used_op(tensor);
+    }
+    // A tensor that is not in the index, or an entry that no longer has the tensor as a source (the graph changed without
+    // update_io), is looked up by a scan of the graph.
+    const ggml_tensor * found = nullptr;
+    if (const auto it = m_first_user.find(tensor); it != m_first_user.end()) {
+        for (int j = 0; j < GGML_MAX_SRC && found == nullptr; j++) {
+            found = it->second->src[j] == tensor ? it->second : nullptr;
+        }
+    }
+    if (found == nullptr) {
+        return get_tensor_used_op(tensor);
+    }
+    return found;
 }
 
 const ggml_tensor * GgmlOvDecoder::get_tensor_used_op(const ggml_tensor * tensor) const {
@@ -2462,6 +2630,10 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
     if (n_heads_kv <= 0 || cache->ne[0] % n_heads_kv != 0) {
         return false;
     }
+    // a quantized cache needs whole blocks per head
+    if (ggml_is_quantized(cache->type) && (cache->ne[0] / n_heads_kv) % ggml_blck_size(cache->type) != 0) {
+        return false;
+    }
     // check the nodes that take the cache itself as a source (views of those views, such as the PERMUTE of the read
     // VIEW, are checked through them)
     auto feeds_only_permutes = [this](const ggml_tensor * view) {
@@ -2475,6 +2647,7 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
         }
         return true;
     };
+    int n_reads = 0;
     for (int i = 0; i < m_cgraph->n_nodes; i++) {
         const auto * node = m_cgraph->nodes[i];
         bool uses_cache = false;
@@ -2492,11 +2665,14 @@ bool GgmlOvDecoder::is_kvcache_4d(const ggml_tensor * cache) const {
         if (node->op == GGML_OP_VIEW && node->src[0] == cache && node->view_offs == 0 &&
             node->ne[0] * node->ne[1] == cache->ne[0] && node->nb[2] == cache->nb[1] && node->ne[3] == 1 &&
             feeds_only_permutes(node)) {
+            n_reads++;
             continue;
         }
         return false;
     }
-    return true;
+    // A cache read by several layers (gemma-4 KV sharing) is not read in place in the 4-D layout, and the GPU plugin
+    // runs the attention of those layers on its reference SDPA (gemma-4 E4B 45x slower with `-fa on`).
+    return n_reads <= 1;
 }
 
 bool GgmlOvDecoder::is_kvcache_token_rows(const ggml_tensor * cache) const {
@@ -2565,7 +2741,8 @@ std::map<std::string, std::shared_ptr<ov::Node>> GgmlOvDecoder::create_weight_no
                 src_name = "rope_freqs.weight";
             }
             ggml_backend_buffer * buffer = base->buffer;
-            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_is_quantized(base->type) ||
+            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                (ggml_is_quantized(base->type) && !is_quantized_kvcache(base)) ||
                 is_mul_mat_id_expert_weight(node, i)) {
                 if (model_weights.find(src_name) == model_weights.end()) {
                     auto weight_node = create_weight_node(base, naive);
@@ -2581,12 +2758,28 @@ std::map<std::string, std::shared_ptr<ov::Node>> GgmlOvDecoder::create_weight_no
 // Process-lifetime cache for weight nodes built from NON-OpenVINO buffers (e.g. the
 // token_embd.weight copy that lives in a CPU/mmap buffer and feeds GET_ROWS). Such
 // tensors have no OV buffer context to own a cached extra, so without this they are
-// re-extracted/re-requantized on every (re)compile — for token_embd that is a ~1-2 GB
+// re-extracted/re-requantized on every (re)compile - for token_embd that is a ~1-2 GB
 // F32 dequant each time. Keyed by tensor->data, which is stable for the process and
 // uniquely identifies the immutable weight bytes. OV-buffer weights keep using the
 // per-tensor extra cache and never reach here.
 static std::mutex g_nonov_weight_cache_mutex;
-static std::unordered_map<const void *, std::shared_ptr<ov::Node>> g_nonov_weight_cache;
+
+struct nonov_weight_entry {
+    ggml_type type;
+    std::array<int64_t, GGML_MAX_DIMS> ne;
+    std::shared_ptr<ov::Node> node;
+
+    bool matches(const ggml_tensor * tensor) const {
+        return node && type == tensor->type && std::equal(ne.begin(), ne.end(), tensor->ne);
+    }
+};
+
+static std::unordered_map<const void *, nonov_weight_entry> g_nonov_weight_cache;
+
+void GgmlOvDecoder::clear_nonov_weight_cache() {
+    std::lock_guard<std::mutex> lock(g_nonov_weight_cache_mutex);
+    g_nonov_weight_cache.clear();
+}
 
 std::set<std::string> GgmlOvDecoder::collect_weight_names(ggml_cgraph * cgraph) {
     // Mirrors the name-selection logic of create_weight_nodes() but builds no nodes,
@@ -2605,7 +2798,8 @@ std::set<std::string> GgmlOvDecoder::collect_weight_names(ggml_cgraph * cgraph) 
                 src_name = "rope_freqs.weight";
             }
             ggml_backend_buffer * buffer = base->buffer;
-            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_is_quantized(base->type)) {
+            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                (ggml_is_quantized(base->type) && !is_quantized_kvcache(base))) {
                 names.insert(src_name);
             }
         }
@@ -2665,8 +2859,8 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
     if (cacheable_nonov) {
         std::lock_guard<std::mutex> lock(g_nonov_weight_cache_mutex);
         auto it = g_nonov_weight_cache.find(tensor->data);
-        if (it != g_nonov_weight_cache.end()) {
-            return it->second;
+        if (it != g_nonov_weight_cache.end() && it->second.matches(tensor)) {
+            return it->second.node;
         }
     }
 
@@ -2676,9 +2870,10 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
     // 3. test-backend-ops. buffers in test-backend-ops does not set USAGE_WEIGHT so backend_buffer_set_tensor will not create weight node
 
     // GGML_LOG_DEBUG("%s: creating new weight node for %s\n", __func__, tensor->name);
-    static const std::set<ggml_type> weight_types = {GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_Q8_0,
-                                                     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_K,
-                                                     GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_Q2_0};
+    static const std::set<ggml_type> weight_types = {
+        GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16,   GGML_TYPE_Q8_0,   GGML_TYPE_Q4_0,    GGML_TYPE_Q4_1,
+        GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K,   GGML_TYPE_Q6_K,    GGML_TYPE_MXFP4,
+        GGML_TYPE_Q2_0, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
     if (weight_types.find(tensor->type) == weight_types.end()) {
         throw std::runtime_error("Unexpected weight tensor type: " + std::string(tensor->name) + " with type " +
                                  ggml_type_name(tensor->type));
@@ -2700,6 +2895,7 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
                 std::vector<uint8_t> tmp(raw_size);
                 memcpy(tmp.data(), tensor->data, raw_size);
                 ov_weight = process_weight_tensor(tensor, tmp.data(), tensor->data, use_bias);
+                ggml_openvino_note_weight_repacked(tensor, use_bias);
             }
         } else {
             ov_weight = process_weight_tensor(tensor, tensor->data, nullptr, use_bias);
@@ -2715,8 +2911,12 @@ std::shared_ptr<ov::Node> GgmlOvDecoder::create_weight_node(ggml_tensor * tensor
         if (cacheable_nonov) {
             std::lock_guard<std::mutex> lock(g_nonov_weight_cache_mutex);
             // Another thread may have inserted concurrently; keep the first.
-            auto [it, inserted] = g_nonov_weight_cache.emplace(tensor->data, ov_weight.weight_node);
-            return it->second;
+            auto & entry = g_nonov_weight_cache[tensor->data];
+            if (!entry.matches(tensor)) {
+                entry = {tensor->type, {}, ov_weight.weight_node};
+                std::copy(tensor->ne, tensor->ne + GGML_MAX_DIMS, entry.ne.begin());
+            }
+            return entry.node;
         }
         return ov_weight.weight_node;
     }
@@ -2858,6 +3058,9 @@ ov::Shape GgmlOvDecoder::get_shape(const ggml_tensor * tensor) {
     for (int i = GGML_MAX_DIMS - 1; i >= 0; --i) {
         shape.push_back(static_cast<size_t>(tensor->ne[i]));
     }
+    if (is_quantized_kvcache(tensor)) {
+        shape.back() = ggml_row_size(tensor->type, tensor->ne[0]);
+    }
     return shape;
 }
 
@@ -2870,6 +3073,9 @@ std::vector<size_t> GgmlOvDecoder::get_stride(const ggml_tensor * tensor) {
 }
 
 ov::element::Type GgmlOvDecoder::get_ov_type(const ggml_tensor * tensor) {
+    if (is_quantized_kvcache(tensor)) {
+        return ov::element::i8;
+    }
     switch (tensor->type) {
     case GGML_TYPE_F64:
         return ov::element::f64;
@@ -3080,6 +3286,14 @@ ov::element::Type GgmlOvDecoder::get_output_type(const int node_idx) const {
     return get_ov_type(m_node_info_list[node_idx].node);
 }
 
+int GgmlOvDecoder::get_input_ggml_type(int node_idx, const std::string & name) const {
+    return m_node_info_list[node_idx].node_inputs.at(name)->type;
+}
+
+int GgmlOvDecoder::get_output_ggml_type(int node_idx) const {
+    return m_node_info_list[node_idx].node->type;
+}
+
 std::vector<size_t> GgmlOvDecoder::get_output_stride(int node_idx) const {
     auto * ggml_tensor = m_node_info_list[node_idx].node;
     return get_stride(ggml_tensor);
@@ -3099,10 +3313,19 @@ bool GgmlOvDecoder::is_direct_gdn_view(const ggml_tensor * node) const {
 }
 
 std::vector<std::string> GgmlOvDecoder::get_output_names(int node_idx) const {
-    auto * node = m_node_info_list[node_idx].node;
+    const auto & info = m_node_info_list[node_idx];
+    auto * node = info.node;
+    if (is_cpy_buffer_writeback(info)) {
+        // Only readers inside this graph need a separate value for the written block.
+        const auto base_name = get_tensor_ov_name(m_cgraph, node->view_src);
+        if (get_tensor_used_op(node) == nullptr) {
+            return {base_name};
+        }
+        return {info.node_name, base_name};
+    }
     if (is_ssm_state_writeback(node)) {
         // the written state block plus the full updated cache (see translate_cpy op_case 13)
-        return {m_node_info_list[node_idx].node_name, get_tensor_ov_name(m_cgraph, node->view_src)};
+        return {info.node_name, get_tensor_ov_name(m_cgraph, node->view_src)};
     }
     // Naive (op test) graphs have no runtime slot inputs for the native state writeback, so they keep the packed
     // [attention | state] output, which the consumers slice through the generic view path.
@@ -3417,6 +3640,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
                 auto dynamic_dim_value = node->src[0]->ne[dynamic_dim_idx];
                 auto dynamic_dim_stride = node->src[0]->nb[dynamic_dim_idx];
+                bool same_size = false;
                 for (int i = 0; i < GGML_MAX_DIMS; i++) {
                     if (node->nb[i] != dynamic_dim_stride) {
                         continue;
@@ -3426,7 +3650,23 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                     }
                     if (node->ne[i] == dynamic_dim_value) {
                         m_node_dynamic_dims[node] = i;
+                        same_size = true;
                         break;
+                    }
+                }
+                if (!same_size) {
+                    // The dynamic dim is merged with static dims, e.g. llama_mul_mat_hadamard reshapes [head_size, n_heads, T] to [n_rot, head_size * n_heads * T / n_rot] and back; the stride match above then finds a static dim. When the dynamic dim is the outermost non-1 dim of the source, it stays in the outermost non-1 dim of the result.
+                    auto outermost = [](const ggml_tensor * t) {
+                        int d = 0;
+                        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                            if (t->ne[i] > 1) {
+                                d = i;
+                            }
+                        }
+                        return d;
+                    };
+                    if (outermost(node->src[0]) == dynamic_dim_idx) {
+                        m_node_dynamic_dims[node] = outermost(node);
                     }
                 }
                 if (m_node_dynamic_dims[node] == -1) {
@@ -3532,7 +3772,10 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 GGML_LOG_WARN("ggml-openvino: different dynamic dims for CONCAT node '%s', src[0]: '%s', src[1]: '%s'\n",
                               node->name, node->src[0]->name, node->src[1]->name);
             }
-            m_node_dynamic_dims[node] = axis;
+            m_node_dynamic_dims[node] = -1;
+            if (src0_dynamic_dim == axis || src1_dynamic_dim == axis) {
+                m_node_dynamic_dims[node] = axis;
+            }
             for (int i = 0; i < 2; ++i) {
                 const int dynamic_axis = m_node_dynamic_dims[node->src[i]];
                 if (dynamic_axis != -1 && dynamic_axis != axis) {
@@ -3543,6 +3786,8 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         }
         case GGML_OP_SSM_CONV:
+            m_node_dynamic_dims[node] = (m_node_dynamic_dims[node->src[0]] != -1) ? 1 : -1;
+            break;
         case GGML_OP_GATED_DELTA_NET:
             m_node_dynamic_dims[node] = 1;
             break;
@@ -3596,7 +3841,6 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 (m_node_dynamic_dims[node->src[0]] == 0) ? -1 : m_node_dynamic_dims[node->src[0]];
             break;
         case GGML_OP_MUL_MAT_ID:
-        case GGML_OP_SOLVE_TRI:
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
             break;
         case GGML_OP_CPY:
@@ -3631,7 +3875,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                         m_node_dynamic_dims[node] = 2;  // N  -> N  (1D: b->ne[2] is the batch/channel dim)
                     }
                 }
-                if (m_node_dynamic_dims[node] != -1) {
+                if (m_node_dynamic_dims[node] != -1 && ((is_2D && src_dyn == 3) || (!is_2D && src_dyn == 2))) {
                     OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
                                     "Dynamic dim value mismatch for IM2COL node: " + std::string(node->name) +
                                         " and its src[1]: " + std::string(node->src[1]->name));
@@ -3650,7 +3894,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 } else if (src_dyn == 3) {
                     m_node_dynamic_dims[node] = 3;  // N  -> N
                 }
-                if (m_node_dynamic_dims[node] != -1) {
+                if (m_node_dynamic_dims[node] != -1 && src_dyn == 3) {
                     OPENVINO_ASSERT(node->src[1]->ne[src_dyn] == node->ne[m_node_dynamic_dims[node]],
                                     "Dynamic dim value mismatch for IM2COL_3D node: " + std::string(node->name) +
                                         " and its src[1]: " + std::string(node->src[1]->name));

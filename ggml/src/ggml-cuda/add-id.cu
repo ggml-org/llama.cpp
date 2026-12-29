@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "add-id.cuh"
 
 static __global__ void add_id_kernel(

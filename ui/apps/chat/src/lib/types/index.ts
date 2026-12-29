@@ -150,50 +150,8 @@ export type {
 	ParsedClipboardContent
 } from './common';
 
-// MCP types
-export type {
-	ClientCapabilities,
-	ServerCapabilities,
-	Implementation,
-	MCPConnectionLog,
-	MCPServerInfo,
-	MCPCapabilitiesInfo,
-	MCPToolInfo,
-	MCPPromptInfo,
-	MCPPhaseCallback,
-	MCPConnection,
-	HealthCheckState,
-	HealthCheckParams,
-	MCPServerConfig,
-	MCPClientConfig,
-	MCPServerSettingsEntry,
-	MCPServerDisplayInfo,
-	RecommendedMCPServer,
-	MCPToolCall,
-	OpenAIToolDefinition,
-	ServerStatus,
-	ToolCallParams,
-	ToolExecutionResult,
-	ServerToolInfo,
-	Tool,
-	Prompt,
-	GetPromptResult,
-	PromptMessage,
-	MCPResourceAnnotations,
-	MCPResourceIcon,
-	MCPResource,
-	MCPResourceTemplate,
-	MCPTextResourceContent,
-	MCPBlobResourceContent,
-	MCPResourceContent,
-	MCPReadResourceResult,
-	MCPResourceInfo,
-	MCPResourceTemplateInfo,
-	MCPCachedResource,
-	MCPResourceAttachment,
-	MCPResourceSubscription,
-	MCPServerResources
-} from './mcp';
+// MCP server settings
+export type { MCPServerDisplayInfo, MCPServerSettingsEntry } from './mcp';
 
 // Group types
 export type { Group } from './groups';
@@ -241,8 +199,11 @@ export type {
 	EditFileEdit,
 	EditFileMeta,
 	EditFileTitleMeta,
+	OpenAIToolDefinition,
+	ServerToolInfo,
 	ToolEntry,
 	ToolGroup,
+	ToolExecutionResult,
 	ToolUiEntry,
 	WriteFileMeta,
 	WriteFileTitleMeta

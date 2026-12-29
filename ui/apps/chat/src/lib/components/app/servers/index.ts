@@ -60,21 +60,3 @@ export { default as ServerStatus } from './ServerStatus.svelte';
  * ```
  */
 export { default as ServerErrorSplash } from './ServerErrorSplash.svelte';
-
-/**
- * **ServerLoadingSplash** - Full-screen loading display
- *
- * Shown during initial server connection. Displays loading animation
- * with ServerStatus component for real-time connection state.
- *
- * **Features:**
- * - Animated server icon
- * - Customizable loading message
- * - Embedded ServerStatus for live updates
- *
- * @example
- * ```svelte
- * <ServerLoadingSplash message="Connecting to server..." />
- * ```
- */
-export { default as ServerLoadingSplash } from './ServerLoadingSplash.svelte';

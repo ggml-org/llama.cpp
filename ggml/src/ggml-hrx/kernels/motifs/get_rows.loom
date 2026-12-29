@@ -1,0 +1,62 @@
+// Shared code of the GET_ROWS kernels. ggml_hrx_get_rows_lookup reads the source row id of an element.
+// ggml_hrx_get_rows_vector4 copies 4 adjacent F32 values.
+
+func.def inline @ggml_hrx_get_rows_lookup(%ids: buffer, %ids_span: index, %i1: index, %i2: index, %i3: index, %ids_s0: index, %ids_s1: index, %ids_s2: index, %src_rows: index) -> (index, i1) {
+  %c0 = index.constant 0 : index
+  %zero = index.constant 0 : offset
+  %false = scalar.constant false : i1
+  %ids_view = buffer.view %ids[%zero] : buffer -> view<[%ids_span]xi32>
+  %io0 = index.mul %i1, %ids_s0 : index
+  %io1 = index.mul %i2, %ids_s1 : index
+  %io2 = index.mul %i3, %ids_s2 : index
+  %io01 = index.add %io0, %io1 : index
+  %ids_idx = index.add %io01, %io2 : index
+  %ids_off = index.assume %ids_idx [range(%ids_idx, 0, 2147483646)] : index
+  %ids_ok = index.cmp ult, %ids_off, %ids_span : index
+  %row, %valid = scf.if %ids_ok -> (index, i1) {
+    %row_i32 = view.load %ids_view[%ids_off] : view<[%ids_span]xi32> -> i32
+    %row_i = index.cast %row_i32 : i32 to index
+    %row_nonneg = index.cmp sge, %row_i, %c0 : index
+    %row_below = index.cmp ult, %row_i, %src_rows : index
+    %row_ok = scalar.andi %row_nonneg, %row_below : i1
+    scf.yield %row_i, %row_ok : index, i1
+  } else {
+    scf.yield %c0, %false : index, i1
+  }
+  func.return %row, %valid : index, i1
+}
+
+func.def inline @ggml_hrx_get_rows_vector4(%src: buffer, %ids: buffer, %dst: buffer, %j: index, %n: index, %ne0: index, %ne1: index, %ne2: index, %src_rows: index, %s1: index, %s2: index, %s3: index, %src_span: index, %ids_s0: index, %ids_s1: index, %ids_s2: index, %ids_span: index) {
+  %c3 = index.constant 3 : index
+  %zero = index.constant 0 : offset
+  %src_view = buffer.view %src[%zero] : buffer -> view<[%src_span]xf32>
+  %dst_view = buffer.view %dst[%zero] : buffer -> view<[%n]xf32>
+  %j_last = index.add %j, %c3 : index
+  %in_bounds = index.cmp ult, %j_last, %n : index
+  scf.if %in_bounds {
+    %r = index.div %j, %ne0 : index
+    %r_start = index.mul %r, %ne0 : index
+    %i0 = index.sub %j, %r_start : index
+    %i1 = index.rem %r, %ne1 : index
+    %t1 = index.div %r, %ne1 : index
+    %i2 = index.rem %t1, %ne2 : index
+    %i3 = index.div %t1, %ne2 : index
+    %row, %valid = func.call @ggml_hrx_get_rows_lookup(%ids, %ids_span, %i1, %i2, %i3, %ids_s0, %ids_s1, %ids_s2, %src_rows) : (buffer, index, index, index, index, index, index, index, index) -> (index, i1)
+    scf.if %valid {
+      %so1 = index.mul %row, %s1 : index
+      %so2 = index.mul %i2, %s2 : index
+      %so3 = index.mul %i3, %s3 : index
+      %so12 = index.add %so1, %so2 : index
+      %so123 = index.add %so12, %so3 : index
+      %src_idx = index.add %so123, %i0 : index
+      %src_off = index.assume %src_idx [range(%src_idx, 0, 2147483640)] : index
+      %src_last = index.add %src_off, %c3 : index
+      %src_ok = index.cmp ult, %src_last, %src_span : index
+      scf.if %src_ok {
+        %x = vector.load %src_view[%src_off] : view<[%src_span]xf32> -> vector<4xf32>
+        vector.store %x, %dst_view[%j] : vector<4xf32>, view<[%n]xf32>
+      }
+    }
+  }
+  func.return
+}

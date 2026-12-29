@@ -25,6 +25,16 @@ export const CHAT_FORM_PICKER_WIDTH_CLASS =
  */
 export const CHAT_FORM_PATH_PICKER_WIDTH_CLASS = 'w-[min(36rem,var(--bits-popover-anchor-width))]';
 export const NEW_CHAT_DRAFT_KEY = '__new_chat__';
+/** What a markdown link's target ends with: `[name](target)`. */
+export const MARKDOWN_LINK_TARGET_END = ')';
+/** The toast when a file picked with an `@` mention cannot be read from the server. */
+export const MENTION_ATTACH_ERROR = (reason: string) =>
+	`Could not attach the mentioned file: ${reason}`;
+/**
+ * Height of an image or PDF thumbnail attached in the chat form: a thumb to glance at under the
+ * text, and tall enough that the page of a PDF still reads as a page rather than a smudge.
+ */
+export const CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS = 'h-16';
 /** Below this text height (a line and change) the main chat form keeps to one row. */
 export const CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES = 1.5;
 
@@ -59,12 +69,6 @@ export const CHAT_FORM_MOVE_OUT_EASING = 'cubic-bezier(0.33, 1, 0.68, 1)';
 export const CHAT_FORM_MOVE_IN_EASING = 'cubic-bezier(0.23, 1, 0.32, 1)';
 
 /**
- * The new-chat greeting fades in as the form settles: it starts
- * halfway through the form's fade-in so both read as one motion.
- */
-export const CHAT_GREETING_ENTER_DELAY_MS = CHAT_FORM_MOVE_IN_MS / 2;
-
-/**
  * The main chat form growing into its expanded editor and back (the
  * `duration-400` of its height and position transitions). After a collapse
  * the greeting waits for it, so it fades in over a form that has settled.
@@ -88,6 +92,9 @@ export const CHAT_FORM_CONTROLS_FADE_MS = 200;
 
 /** The room under the form opening for the agent controls, or closing after them. */
 export const CHAT_FORM_CONTROLS_GROW_MS = 320;
+
+/** The form's height easing to a new state: recording, streaming or back to writing. */
+export const CHAT_FORM_HEIGHT_TRANSITION_MS = 200;
 
 /** A whole swap: the fade out of one place, the room changing, the fade in of the other. */
 export const CHAT_FORM_CONTROLS_SWAP_MS =

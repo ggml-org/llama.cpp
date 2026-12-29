@@ -1,18 +1,40 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
+#ifdef DATA_D_BF16
+#include "types.glsl"
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {float data_a[];};
 layout (binding = 0) readonly buffer A4 {vec4 data_a4[];};
+#ifdef DATA_D_BF16
+layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+layout (binding = 2) readonly buffer SCALE {float data_scale[];};
+#else
 layout (binding = 1) writeonly buffer D {float data_d[];};
 layout (binding = 1) writeonly buffer D4 {vec4 data_d4[];};
+#endif
 
 layout (push_constant) uniform parameter {
     uint ne;
     uint k_num;
+#ifdef DATA_D_BF16
+    uint scale_ne0;
+#endif
 } p;
+
+#ifdef DATA_D_BF16
+// Folds the weight scale into the bf16 store, before the single rounding
+float apply_weight_scale(const float val, const uint i0) {
+    if (p.scale_ne0 == 0) {
+        return val;
+    }
+    // i0 is a flattened output index, so a per-channel scale needs the modulo
+    return val * data_scale[i0 % p.scale_ne0];
+}
+#endif
 
 void main() {
     // Each invocation handles four consecutive components
@@ -22,8 +44,7 @@ void main() {
         return;
     }
 
-    // Check if all four components are in bounds and aligned,
-    // then use vector loads
+    // Every split must start at a vec4 boundary for the vector loads.
     if (idx + 3 < p.ne && (p.ne % 4) == 0) {
         vec4 result = vec4(0.0f);
 
@@ -31,7 +52,14 @@ void main() {
             result += data_a4[(i * p.ne + idx) / 4];
         }
 
+#ifdef DATA_D_BF16
+        data_d[idx]     = FLOAT_TO_D(apply_weight_scale(result.x, idx));
+        data_d[idx + 1] = FLOAT_TO_D(apply_weight_scale(result.y, idx + 1));
+        data_d[idx + 2] = FLOAT_TO_D(apply_weight_scale(result.z, idx + 2));
+        data_d[idx + 3] = FLOAT_TO_D(apply_weight_scale(result.w, idx + 3));
+#else
         data_d4[idx / 4] = result;
+#endif
     } else {
         [[unroll]] for (uint j = 0; j < 4; ++j) {
             if (idx + j < p.ne) {
@@ -41,7 +69,11 @@ void main() {
                     result += data_a[i * p.ne + idx + j];
                 }
 
+#ifdef DATA_D_BF16
+                data_d[idx + j] = FLOAT_TO_D(apply_weight_scale(result, idx + j));
+#else
                 data_d[idx + j] = result;
+#endif
             }
         }
     }

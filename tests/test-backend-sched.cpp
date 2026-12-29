@@ -22,6 +22,8 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <set>
+#include <string>
 #include <vector>
 
 
@@ -741,6 +743,374 @@ static test_result test_inputless_splits_scheduling(ggml_backend_t gpu, ggml_bac
     return ok;
 }
 
+struct copy_cb_state {
+    int count = 0;
+    std::set<std::string> dst_names;
+    std::string bad_name;
+};
+
+static bool count_copy_cb(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph *, void * user_data) {
+    auto * state = (copy_cb_state *) user_data;
+    state->count++;
+    state->dst_names.insert(dst->name);
+    const std::string prefix = std::string(ggml_backend_name(backend)) + "#" + src->name + "#";
+    if (strncmp(dst->name, prefix.c_str(), prefix.size()) != 0) {
+        state->bad_name = dst->name;
+    }
+    return false;
+}
+
+// host weights read by every pass, like the weights of a looped layer
+// each split must get its own copy: one copy callback per split, and the compute buffer does not grow with the passes
+static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len) {
+    const std::vector<ggml_backend_t> backends = { gpu, cpu };
+
+    ggml_init_params params_static = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+
+    ggml_context_ptr ctx_cpu(ggml_init(params_static));
+
+    ggml_tensor * wa = ggml_new_tensor_1d(ctx_cpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(wa, "blk.12.ffn_gate_up_exps.weight");
+
+    ggml_tensor * wb = ggml_new_tensor_1d(ctx_cpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(wb, "wb");
+
+    ggml_backend_buffer_ptr buf_cpu(ggml_backend_alloc_ctx_tensors(ctx_cpu.get(), cpu));
+    GGML_ASSERT(buf_cpu != nullptr);
+    ggml_backend_buffer_set_usage(buf_cpu.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    if (ggml_backend_supports_buft(gpu, ggml_backend_buffer_get_type(buf_cpu.get()))) {
+        return skip("%s reads the CPU buffer directly, no copy is made", ggml_backend_name(gpu));
+    }
+
+    ggml_context_ptr ctx_gpu(ggml_init(params_static));
+
+    ggml_tensor * zero_gpu = ggml_new_tensor_1d(ctx_gpu.get(), GGML_TYPE_F32, tensor_len);
+    ggml_set_name(zero_gpu, "zero_gpu");
+
+    ggml_backend_buffer_ptr buf_gpu(ggml_backend_alloc_ctx_tensors(ctx_gpu.get(), gpu));
+    GGML_ASSERT(buf_gpu != nullptr);
+
+    std::vector<float> data(tensor_len);
+
+    std::fill(data.begin(), data.end(), 0.0f);
+    ggml_backend_tensor_set(zero_gpu, data.data(), 0, ggml_nbytes(zero_gpu));
+
+    std::fill(data.begin(), data.end(), 1.0f);
+    ggml_backend_tensor_set(wa, data.data(), 0, ggml_nbytes(wa));
+
+    std::fill(data.begin(), data.end(), 2.0f);
+    ggml_backend_tensor_set(wb, data.data(), 0, ggml_nbytes(wb));
+
+    const size_t graph_size = 64;
+
+    size_t buf_size_one_pass = 0;
+
+    for (int n_pass : { 1, 3 }) {
+        ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, /*use_device_host_buft =*/ false);
+
+        copy_cb_state cb_state;
+        ggml_backend_sched_set_copy_callback(sched.get(), count_copy_cb, &cb_state);
+
+        ggml_init_params params_compute = {
+            /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_compute.get(), graph_size, /*grads =*/ false);
+        std::vector<ggml_tensor *> nodes;
+
+        // start from a computed tensor, so that every pass has the same live tensors
+        ggml_tensor * cur = ggml_add(ctx_compute.get(), zero_gpu, zero_gpu);
+        nodes.push_back(cur);
+        // wa + wa reads the same weight twice in one split, it must still get one copy
+        for (int p = 0; p < n_pass; p++) {
+            ggml_tensor * waa = ggml_add(ctx_compute.get(), wa, wa);
+            nodes.push_back(waa);
+            cur = ggml_add(ctx_compute.get(), cur, waa);
+            nodes.push_back(cur);
+            cur = ggml_add(ctx_compute.get(), cur, wb);
+            nodes.push_back(cur);
+        }
+        ggml_set_name(cur, "out");
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+
+        ggml_backend_sched_reset(sched.get());
+        for (ggml_tensor * node : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("n_pass = %d: failed to allocate the graph", n_pass);
+        }
+
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("n_pass = %d: failed to compute the graph", n_pass);
+        }
+
+        const float expected = 4.0f*n_pass;
+        ggml_backend_tensor_get(cur, data.data(), 0, ggml_nbytes(cur));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != expected) {
+                return fail("n_pass = %d: out[%" PRId64 "] = %f, expected %f", n_pass, i, data[i], expected);
+            }
+        }
+
+        const size_t buf_size = ggml_backend_sched_get_buffer_size(sched.get(), gpu);
+        note("n_pass = %d: %s compute buffer = %zu bytes", n_pass, ggml_backend_name(gpu), buf_size);
+
+        if (cb_state.count != 2*n_pass) {
+            return fail("n_pass = %d: copy callback ran %d times, expected %d", n_pass, cb_state.count, 2*n_pass);
+        }
+
+        if ((int) cb_state.dst_names.size() != 2*n_pass) {
+            return fail("n_pass = %d: got %zu distinct copy names, expected %d", n_pass, cb_state.dst_names.size(), 2*n_pass);
+        }
+
+        if (!cb_state.bad_name.empty()) {
+            return fail("n_pass = %d: copy name '%s' is not <backend>#<weight>#<suffix>", n_pass, cb_state.bad_name.c_str());
+        }
+
+        if (n_pass == 1) {
+            buf_size_one_pass = buf_size;
+        } else if (buf_size > buf_size_one_pass) {
+            return fail("n_pass = %d: compute buffer = %zu bytes, %zu bytes with one pass", n_pass, buf_size, buf_size_one_pass);
+        }
+    }
+
+    // a view of a host weight must also get its own split and copy on each reader
+    {
+        ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, /*use_device_host_buft =*/ false);
+
+        copy_cb_state cb_state;
+        ggml_backend_sched_set_copy_callback(sched.get(), count_copy_cb, &cb_state);
+
+        ggml_init_params params_compute = {
+            /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_compute.get(), graph_size, /*grads =*/ false);
+        std::vector<ggml_tensor *> nodes;
+
+        ggml_tensor * wa_view = ggml_view_1d(ctx_compute.get(), wa, tensor_len, 0);
+        ggml_tensor * cur = ggml_add(ctx_compute.get(), zero_gpu, zero_gpu);
+        nodes.push_back(cur);
+        // consecutive reads of the same host weight view must each start a new split and copy
+        cur = ggml_add(ctx_compute.get(), cur, wa_view);
+        nodes.push_back(cur);
+        cur = ggml_add(ctx_compute.get(), cur, wa_view);
+        nodes.push_back(cur);
+
+        ggml_set_name(cur, "out_view");
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+
+        ggml_backend_sched_reset(sched.get());
+        for (ggml_tensor * node : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("view: failed to allocate the graph");
+        }
+
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("view: failed to compute the graph");
+        }
+
+        ggml_backend_tensor_get(cur, data.data(), 0, ggml_nbytes(cur));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 2.0f) {
+                return fail("view: out[%" PRId64 "] = %f, expected 2.000000", i, data[i]);
+            }
+        }
+
+        if (ggml_backend_sched_get_n_splits(sched.get()) != 3) {
+            return fail("view: got %d splits, expected 3", ggml_backend_sched_get_n_splits(sched.get()));
+        }
+
+        if (cb_state.count != 2) {
+            return fail("view: copy callback ran %d times, expected 2", cb_state.count);
+        }
+
+        if (cb_state.dst_names.size() != 2) {
+            return fail("view: got %zu distinct copy names, expected 2", cb_state.dst_names.size());
+        }
+    }
+
+    // an active branch must not trigger the copy callback on an unselected branch reading the same host weight
+    {
+        ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, /*use_device_host_buft =*/ false);
+
+        copy_cb_state cb_state;
+        ggml_backend_sched_set_copy_callback(sched.get(), count_copy_cb, &cb_state);
+
+        ggml_init_params params_compute = {
+            /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_compute.get(), graph_size, /*grads =*/ false);
+        std::vector<ggml_tensor *> nodes;
+
+        ggml_tensor * b0 = ggml_add(ctx_compute.get(), zero_gpu, wa);
+        nodes.push_back(b0);
+
+        ggml_tensor * b1 = ggml_add(ctx_compute.get(), wa, wa);
+        nodes.push_back(b1);
+
+        ggml_tensor * branches[2] = { b0, b1 };
+        ggml_tensor * out = ggml_build_forward_select(gf, branches, 2, 1);
+        ggml_set_name(out, "out_select");
+        ggml_set_output(out);
+
+        ggml_backend_sched_reset(sched.get());
+        for (ggml_tensor * node : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("select: failed to allocate the graph");
+        }
+
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("select: failed to compute the graph");
+        }
+
+        ggml_backend_tensor_get(out, data.data(), 0, ggml_nbytes(out));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 2.0f) {
+                return fail("select: out[%" PRId64 "] = %f, expected 2.000000", i, data[i]);
+            }
+        }
+
+        if (cb_state.count != 1) {
+            return fail("select: copy callback ran %d times, expected 1", cb_state.count);
+        }
+    }
+
+    // with parallel = true (n_copies > 1), host weights keep one shared copy across splits
+    {
+        ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, /*use_device_host_buft =*/ false, /*parallel =*/ true);
+
+        copy_cb_state cb_state;
+        ggml_backend_sched_set_copy_callback(sched.get(), count_copy_cb, &cb_state);
+
+        ggml_init_params params_compute = {
+            /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_compute.get(), graph_size, /*grads =*/ false);
+        std::vector<ggml_tensor *> nodes;
+
+        ggml_tensor * cur = ggml_add(ctx_compute.get(), zero_gpu, zero_gpu);
+        nodes.push_back(cur);
+        for (int p = 0; p < 2; p++) {
+            cur = ggml_add(ctx_compute.get(), cur, wa);
+            nodes.push_back(cur);
+            cur = ggml_add(ctx_compute.get(), cur, wb);
+            nodes.push_back(cur);
+        }
+        ggml_set_name(cur, "out_parallel");
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+
+        ggml_backend_sched_reset(sched.get());
+        for (ggml_tensor * node : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, gpu);
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("parallel: failed to allocate the graph");
+        }
+
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("parallel: failed to compute the graph");
+        }
+
+        ggml_backend_tensor_get(cur, data.data(), 0, ggml_nbytes(cur));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 6.0f) {
+                return fail("parallel: out[%" PRId64 "] = %f, expected 6.000000", i, data[i]);
+            }
+        }
+
+        const int expected_cb = ggml_backend_sched_get_n_copies(sched.get()) > 1 ? 2 : 4;
+        if (cb_state.count != expected_cb) {
+            return fail("parallel: copy callback ran %d times, expected %d", cb_state.count, expected_cb);
+        }
+    }
+
+    // changing buffer usage between alloc and recompute must still copy the split-local input
+    {
+        ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, /*use_device_host_buft =*/ false);
+
+        ggml_init_params params_compute = {
+            /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_compute(ggml_init(params_compute));
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_compute.get(), graph_size, /*grads =*/ false);
+        ggml_tensor * out = ggml_add(ctx_compute.get(), wa, wa);
+        ggml_set_name(out, "out_usage_change");
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), out, gpu);
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("usage_change: failed to allocate the graph");
+        }
+
+        std::fill(data.begin(), data.end(), 2.0f);
+        ggml_backend_tensor_set(wa, data.data(), 0, ggml_nbytes(wa));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("usage_change: failed first compute");
+        }
+        ggml_backend_tensor_get(out, data.data(), 0, ggml_nbytes(out));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 4.0f) {
+                return fail("usage_change: first out[%" PRId64 "] = %f, expected 4.000000", i, data[i]);
+            }
+        }
+
+        std::fill(data.begin(), data.end(), 5.0f);
+        ggml_backend_tensor_set(wa, data.data(), 0, ggml_nbytes(wa));
+        ggml_backend_buffer_set_usage(buf_cpu.get(), GGML_BACKEND_BUFFER_USAGE_ANY);
+        const enum ggml_status st = ggml_backend_sched_graph_compute(sched.get(), gf);
+        ggml_backend_buffer_set_usage(buf_cpu.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (st != GGML_STATUS_SUCCESS) {
+            return fail("usage_change: failed second compute");
+        }
+        ggml_backend_tensor_get(out, data.data(), 0, ggml_nbytes(out));
+        for (int64_t i = 0; i < tensor_len; i++) {
+            if (data[i] != 10.0f) {
+                return fail("usage_change: second out[%" PRId64 "] = %f, expected 10.000000", i, data[i]);
+            }
+        }
+    }
+
+    return TEST_OK;
+}
+
 // Test that all async backends transmit their activations to the following async backend correctly. No user inputs tested.
 static test_result test_chain_all_backends(const std::vector<ggml_backend_t> & backends, int64_t tensor_len, int32_t sleep_us,
         bool use_device_host_buft) {
@@ -1024,6 +1394,92 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
     return ok;
 }
 
+// on CUDA only mm_moved moves, next to mm_first; the bias MUL_MAT and the MUL_MATs after a write to their src1 stay
+static test_result test_mul_mat_shared_src1(ggml_backend_t backend, ggml_backend_t cpu, bool use_device_host_buft) {
+    const std::vector<ggml_backend_t> backends = { backend, cpu };
+
+    const int     GPU        = 0;
+    const int64_t ne         = 64;
+    const size_t  graph_size = 64;
+
+    backend_consts consts(backends, ne);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, use_device_host_buft);
+
+    ggml_context_ptr ctx_static(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * w       = ggml_new_tensor_2d(ctx_static.get(), GGML_TYPE_Q8_0, ne, ne);
+    ggml_tensor * row_ids = ggml_new_tensor_1d(ctx_static.get(), GGML_TYPE_I64, 1);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx_static.get(), backend));
+    GGML_ASSERT(buf != nullptr);
+
+    // w is 127, row_ids selects row 0
+    const std::vector<float> w_f32(ne*ne, 127.0f);
+    std::vector<uint8_t> w_q8_0(ggml_nbytes(w));
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, w_f32.data(), w_q8_0.data(), 0, ne, ne, nullptr);
+    ggml_backend_tensor_set(w, w_q8_0.data(), 0, ggml_nbytes(w));
+    const int64_t row_id = 0;
+    ggml_backend_tensor_set(row_ids, &row_id, 0, sizeof(row_id));
+
+    ggml_context_ptr ctx_compute(ggml_init({ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }));
+    ggml_context * ctx = ctx_compute.get();
+    helper_graph g(ctx, graph_size);
+
+    ggml_tensor * one = consts.one[GPU];
+    ggml_tensor * x   = g.add(ggml_scale(ctx, one, 127.0f), GPU);
+
+    ggml_tensor * mm_first = g.add(ggml_set_name(ggml_mul_mat(ctx, w, x), "mm_first"), GPU);
+    g.add(ggml_scale(ctx, one, 3.0f), GPU);
+    ggml_tensor * mm_moved = g.add(ggml_set_name(ggml_mul_mat(ctx, w, x), "mm_moved"), GPU);
+
+    ggml_tensor * mm_bias = g.add(ggml_set_name(ggml_add(ctx, g.add(ggml_mul_mat(ctx, w, x), GPU), one), "mm_bias"), GPU);
+    g.add(ggml_scale_inplace(ctx, x, 2.0f), GPU);
+    ggml_tensor * mm_after_inplace = g.add(ggml_set_name(ggml_mul_mat(ctx, w, x), "mm_after_inplace"), GPU);
+
+    ggml_tensor * base = g.add(ggml_scale(ctx, one, 127.0f), GPU);
+    ggml_tensor * view = ggml_view_1d(ctx, base, ne, 0);
+    ggml_tensor * mm_view = g.add(ggml_set_name(ggml_mul_mat(ctx, w, view), "mm_view"), GPU);
+    g.add(ggml_set_rows(ctx, base, g.add(ggml_scale(ctx, one, 254.0f), GPU), row_ids), GPU);
+    ggml_tensor * mm_after_set_rows = g.add(ggml_set_name(ggml_mul_mat(ctx, w, view), "mm_after_set_rows"), GPU);
+
+    // exact in F32
+    const float dot = 127.0f*127.0f*(float) ne;
+    const std::vector<helper_check> checks = {
+        { mm_first, dot }, { mm_moved, dot }, { mm_bias, dot + 1.0f }, { mm_after_inplace, 2.0f*dot }, { mm_view, dot }, { mm_after_set_rows, 2.0f*dot },
+    };
+    for (const helper_check & c : checks) {
+        ggml_set_output(c.tensor);
+    }
+
+    const auto graph_nodes = [&]() {
+        std::vector<ggml_tensor *> nodes;
+        for (int i = 0; i < ggml_graph_n_nodes(g.gf); i++) {
+            nodes.push_back(ggml_graph_node(g.gf, i));
+        }
+        return nodes;
+    };
+    const std::vector<ggml_tensor *> original = graph_nodes();
+    // the expected order after the CUDA reorder: mm_moved right after mm_first, the other nodes in their order
+    std::vector<ggml_tensor *> expected = original;
+    expected.erase(std::find(expected.begin(), expected.end(), mm_moved));
+    expected.insert(std::find(expected.begin(), expected.end(), mm_first) + 1, mm_moved);
+
+    const test_result res = run_and_check(sched.get(), g, backends, checks, ne);
+    if (res != TEST_OK || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "CUDA") != 0) {
+        return res;
+    }
+    const std::vector<ggml_tensor *> nodes = graph_nodes();
+    if (nodes == original) {
+        return skip("node order not checked: CUDA did not reorder the graph (no MMVQ groups on this GPU, or fusion disabled)");
+    }
+    for (size_t i = 0; i < nodes.size(); i++) {
+        if (nodes[i] != expected[i]) {
+            return fail("node %zu is %s '%s', expected %s '%s'", i, ggml_op_desc(nodes[i]), ggml_get_name(nodes[i]),
+                    ggml_op_desc(expected[i]), ggml_get_name(expected[i]));
+        }
+    }
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1128,10 +1584,20 @@ int main(int argc, char ** argv) {
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
 
+            case_begin("test_mul_mat_shared_src1              %-8s", name_backend);
+            case_end(test_mul_mat_shared_src1(backend, cpu, use_device_host_buft));
+
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {
                     case_begin("test_inputless_splits_scheduling      %-8s sleep_us = %6d, tensor_len = %4d", name_backend, sleep_us, tensor_len);
                     case_end(test_inputless_splits_scheduling(backend, cpu, tensor_len, sleep_us, use_device_host_buft));
+                }
+            }
+
+            if (!use_device_host_buft) {
+                for (int tensor_len : { 2, 4096 }) {
+                    case_begin("test_host_weight_read_by_several_splits %-8s tensor_len = %4d", name_backend, tensor_len);
+                    case_end(test_host_weight_read_by_several_splits(backend, cpu, tensor_len));
                 }
             }
 

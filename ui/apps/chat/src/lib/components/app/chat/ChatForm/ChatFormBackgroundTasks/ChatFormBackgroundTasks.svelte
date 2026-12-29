@@ -4,7 +4,7 @@
 	import ChatFormBackgroundTaskRow from './ChatFormBackgroundTaskRow.svelte';
 	import { Button, buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
-	import { SquareTerminal, X } from '@lucide/svelte';
+	import { SquareTerminal } from '@lucide/svelte';
 	import {
 		BACKGROUND_TASKS_DIALOG_DESCRIPTION,
 		BACKGROUND_TASKS_DIALOG_TITLE,
@@ -51,38 +51,27 @@
 
 <Dialog.Root bind:open={store.dialogOpen}>
 	<Dialog.Content
-		class="flex max-h-[calc(100vh-4rem)] flex-col gap-0 p-0 md:w-[calc(100vw-4rem)]! md:max-w-3xl!"
+		class="max-h-[calc(100vh-4rem)] md:w-[calc(100vw-4rem)]! md:max-w-3xl!"
+		variant="panel"
 	>
-		<Dialog.Header
-			class="flex-row items-center gap-2 border-b border-border/40 p-4"
-			showCloseButton={false}
-		>
-			<Dialog.Title class="text-body-sm font-semibold">{BACKGROUND_TASKS_DIALOG_TITLE}</Dialog.Title
-			>
+		<Dialog.Header variant="bar">
+			<Dialog.Title>{BACKGROUND_TASKS_DIALOG_TITLE}</Dialog.Title>
 
 			{#if count > 1}
 				<Button onclick={() => void store.stopAll()} size="xs" variant="secondary">
 					{BACKGROUND_TASKS_STOP_ALL_LABEL}
 				</Button>
 			{/if}
-
-			<Dialog.Close
-				aria-label="Close"
-				class="ml-auto inline-flex cursor-pointer items-center justify-center rounded-md p-1.5 text-muted-foreground/70 transition-colors hover:bg-muted-foreground/10 hover:text-foreground"
-				type="button"
-			>
-				<X class="size-icon-md" />
-			</Dialog.Close>
 		</Dialog.Header>
 
 		<Dialog.Description class="sr-only">{BACKGROUND_TASKS_DIALOG_DESCRIPTION}</Dialog.Description>
 
-		<div class="grid gap-5 overflow-y-auto p-4">
+		<Dialog.Body class="grid gap-5">
 			{#each store.tasks as task (task.id)}
 				<ChatFormBackgroundTaskRow {task} />
 			{:else}
 				<p class="text-body-sm text-muted-foreground">{BACKGROUND_TASKS_EMPTY_LABEL}</p>
 			{/each}
-		</div>
+		</Dialog.Body>
 	</Dialog.Content>
 </Dialog.Root>

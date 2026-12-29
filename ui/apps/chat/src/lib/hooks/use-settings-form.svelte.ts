@@ -1,5 +1,5 @@
 import { type SettingsFieldGroup, settingsSearchSections } from '#lib/constants/index.ts';
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { deviceStore, serverStore } from '#lib/stores/index.ts';
 import { isSettingShownOn, searchSettingsSections } from '#lib/utils/index.ts';
 
@@ -7,10 +7,8 @@ import { isSettingShownOn, searchSettingsSections } from '#lib/utils/index.ts';
  * What the settings dialog and the phone's settings sheet share: the search over the sections, the
  * API key's visibility and the filter for fields of another kind of device. Saving differs (the
  * dialog buffers until Save, the sheet applies each change), so each keeps its own.
- *
- * @param mcpServersShown Whether the MCP servers section is on offer, read live.
  */
-export function useSettingsForm(mcpServersShown: () => boolean) {
+export function useSettingsForm() {
 	let searchQuery = $state('');
 
 	// the API key's field shows but for a server known to answer without one
@@ -19,8 +17,7 @@ export function useSettingsForm(mcpServersShown: () => boolean) {
 		searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired,
-				mcpServersShown: mcpServersShown(),
-				serverRunsAgents: agenticMode.enabled
+				serverOffersTools: agentMode.fromServer
 			}),
 			searchQuery,
 			deviceStore.isMobile

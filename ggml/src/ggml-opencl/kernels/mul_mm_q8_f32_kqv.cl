@@ -34,7 +34,11 @@ kernel void kernel_mul_mm_q8_f32_kqv(
         int                  n_q,
         int                  n_head,
         int                  n_head_kv,
-        int                  kv_pitch    // bytes per V^T row and per P row, >= n_kv, multiple of 32
+        int                  kv_pitch,   // bytes per V^T row and per P row, >= n_kv, multiple of 32
+        global const char  * v,
+        ulong                off_v,
+        ulong                v_nb1,
+        ulong                v_nb2
 ) {
     vq  = (global const uint  *)((global const char *)vq  + off_vq);
     vd  = (global const half  *)((global const char *)vd  + off_vd);
@@ -68,6 +72,25 @@ kernel void kernel_mul_mm_q8_f32_kqv(
     const size_t vdbas = ((size_t)head_kv*dv + dl)*nbp;
     const size_t pbase = (size_t)head*n_q;
 
+    // Per query, the mixed blocks for the tail below and their scales (last, first).
+    // The barriers of the main loop publish them (nblk >= 1).
+    __local int2   sh_bnd[KQV_TN];
+    __local float2 sh_bsc[KQV_TN];
+    if (lid < KQV_TN) {
+        const int qi  = qn0 + lid;
+        int2      bnd = (int2)(0, -1);
+        float2    bsc = (float2)(0.0f);
+        if (qi < n_q) {
+            const global float * pr = pd + (pbase + qi)*nbp;
+            bnd = vload2(0, (const global int *)(pr + nblk));
+            if (bnd.y >= 0) {
+                bsc = (float2)(pr[bnd.y], pr[bnd.x < 0 ? -1 - bnd.x : bnd.x]);
+            }
+        }
+        sh_bnd[lid] = bnd;
+        sh_bsc[lid] = bsc;
+    }
+
     for (int bg = 0; bg < nblk; bg += KQV_NB) {
         const int nb_here = min(KQV_NB, nblk - bg);
 
@@ -87,8 +110,9 @@ kernel void kernel_mul_mm_q8_f32_kqv(
             const int t  = i / KQV_NB;
             const int bb = i % KQV_NB;
             const int qi = qn0 + t;
+            // a negative scale marks a mixed block, which the tail below sums from the F16 V
             sh_pd[t][bb] = (qi < n_q && bb < nb_here)
-                ? pd[(pbase + qi)*nbp + bg + bb] : 0.0f;
+                ? fmax(pd[(pbase + qi)*nbp + bg + bb], 0.0f) : 0.0f;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -126,6 +150,55 @@ kernel void kernel_mul_mm_q8_f32_kqv(
         const int qi = qn0 + t;
         if (qi < n_q) {
             dst[(pbase + qi)*dv + d] = acc[t];
+        }
+    }
+
+    // A negative scale marks a block with both visible and masked KV entries. Its S8 V scale may
+    // come from masked values, so the block is summed again from the F16 V. The fixup stores the
+    // first and last such block per row, with first as -1 - first when more lie between them.
+    // Consecutive queries share these blocks, so each pass keeps the V column it loaded last.
+    const global char * vcol = v + off_v + head_kv*v_nb2 + (size_t)d*sizeof(half);
+    const int           nt   = min(KQV_TN, n_q - qn0);
+    for (int pass = 0; pass < 2; ++pass) {
+        int   cb = -1;
+        float vc[32];
+        for (int t = 0; t < nt; ++t) {
+            const int2 bnd   = sh_bnd[t];
+            const int  first = bnd.x < 0 ? -1 - bnd.x : bnd.x;
+            const int  last  = bnd.y;
+            if (last < 0) {
+                continue;
+            }
+            // pass 0: the last block; pass 1: the first block, and the ones between when flagged
+            const int    b0  = pass == 0 ? last : first;
+            const int    b1  = pass == 0 ? last : (bnd.x < 0 ? last - 1 : (first < last ? first : -1));
+            const size_t row = pbase + qn0 + t;
+            float corr = 0.0f;
+            for (int b = b0; b <= b1; ++b) {
+                const float sc = b == last ? sh_bsc[t].x : b == first ? sh_bsc[t].y : pd[row*nbp + b];
+                if (sc < 0.0f) {
+                    if (b != cb) {
+                        #pragma unroll
+                        for (int j = 0; j < 32; ++j) {
+                            const global ushort * h = (const global ushort *)(vcol + ((size_t)b*32 + j)*v_nb1);
+                            // masked entries have zero P, but a stale cell may hold inf or nan
+                            vc[j] = (h[0] & 0x7c00) == 0x7c00 ? 0.0f : vload_half(0, (const global half *) h);
+                        }
+                        cb = b;
+                    }
+                    const global uint * pw = pq + row*nu + (size_t)b*8;
+                    float part = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        part += dot(convert_float4(as_uchar4(pw[j])),
+                                    (float4)(vc[4*j], vc[4*j + 1], vc[4*j + 2], vc[4*j + 3]));
+                    }
+                    corr -= sc * part;
+                }
+            }
+            if (corr != 0.0f) {
+                dst[row*dv + d] += corr;
+            }
         }
     }
 }

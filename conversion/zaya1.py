@@ -53,8 +53,8 @@ class ZayaModel(TextModel):
         for i, (text, score, toktype) in enumerate(self._vocab.all_tokens()):
             tokens.append(text)
             scores.append(score)
-            if added.get(i):
-                toktype = gguf.TokenType.CONTROL
+            if (special := added.get(i)) is not None:
+                toktype = gguf.TokenType.CONTROL if special else gguf.TokenType.USER_DEFINED
             toktypes.append(toktype)
 
         self.gguf_writer.add_tokenizer_model("gemma4")

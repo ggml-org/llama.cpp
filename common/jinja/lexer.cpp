@@ -111,9 +111,9 @@ lexer_result lexer::tokenize(const std::string & source) {
         return str;
     };
 
-    auto consume_numeric = [&]() -> std::string {
+    auto consume_numeric = [&](bool is_member) -> std::string {
         std::string num = consume_while(is_integer);
-        if (pos < src.size() && src[pos] == '.' && pos + 1 < src.size() && is_integer(src[pos + 1])) {
+        if (!is_member && pos < src.size() && src[pos] == '.' && pos + 1 < src.size() && is_integer(src[pos + 1])) {
             ++pos; // Consume '.'
             std::string frac = consume_while(is_integer);
             num += "." + frac;
@@ -302,7 +302,7 @@ lexer_result lexer::tokenize(const std::string & source) {
         // Numbers
         if (is_integer(ch)) {
             start_pos = pos;
-            std::string num = consume_numeric();
+            std::string num = consume_numeric(last_token_type == token::dot);
             // JJ_DEBUG("consumed numeric literal: '%s'", num.c_str());
             tokens.push_back({token::numeric_literal, num, start_pos});
             continue;

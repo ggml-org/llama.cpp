@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { Trash2 } from '@lucide/svelte';
 	import { DialogConfirmation } from '#lib/components/app/index.ts';
 
 	interface Props {
@@ -16,7 +15,6 @@
 	cancelText="Cancel"
 	confirmText="Delete"
 	description="Are you sure you want to delete this conversation? This action cannot be undone and will permanently remove all messages in this conversation."
-	icon={Trash2}
 	{onCancel}
 	{onConfirm}
 	title="Delete Conversation"

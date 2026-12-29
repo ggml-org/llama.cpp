@@ -59,6 +59,7 @@ struct string {
     uint32_t common_mark() const;
     bool is_uppercase() const;
     bool is_lowercase() const;
+    bool is_alphanumeric() const;
 
     // add the bits common to ALL parts of other
     void mark_input_based_on(const string & other);

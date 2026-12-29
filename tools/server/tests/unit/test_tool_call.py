@@ -11,6 +11,8 @@ from utils import *
 from enum import Enum
 from typing import TypedDict
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 TIMEOUT_START_SLOW = 15 * 60 # this is needed for real model tests
