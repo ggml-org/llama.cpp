@@ -49,7 +49,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
 
             // Load 8 vec4 values from matrix B
             [[unroll]] for (int idx = 0; idx < 8; ++idx) {
-                b_vals[idx] = load_b_vec4_unaligned(base_b_idx, 4 * idx);
+                b_vals[idx] = load_b_vec4_at(base_b_idx, 4 * idx);
             }
 
             FLOAT_TYPE col_sum = FLOAT_TYPE(0.0);

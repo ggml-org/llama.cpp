@@ -13,8 +13,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         const uint base_b_idx = j * p.batch_stride_b + b_offset + y_idx_base;
         [[unroll]] for (uint l = 0; l < 4; ++l) {
-            const vec4 b_val_0 = load_b_vec4_unaligned(base_b_idx, 8 * l);
-            const vec4 b_val_1 = load_b_vec4_unaligned(base_b_idx, 8 * l + 4);
+            const vec4 b_val_0 = load_b_vec4_at(base_b_idx, 8 * l);
+            const vec4 b_val_1 = load_b_vec4_at(base_b_idx, 8 * l + 4);
 
             // index for data_a
             uint ibi = a_offset + first_row * num_blocks_per_row + i;
