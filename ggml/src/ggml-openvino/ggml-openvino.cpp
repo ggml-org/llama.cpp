@@ -1642,7 +1642,8 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
     bool is_full_tensor_set = (offset == 0 && size == ggml_nbytes(tensor) && tensor->view_src == nullptr);
     if (is_weight_buffer && ggml_openvino_getenv_str("GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR")) {
         if (is_full_tensor_set) {
-            ctx->weight_fingerprints[tensor->data] = ggml_openvino_source_fingerprint(data, size, ctx->source_mappings);
+            ctx->weight_fingerprints[tensor->data] =
+                ggml_openvino_source_fingerprint(tensor->name, data, size, ctx->source_mappings);
         }
         if (ggml_openvino_model_cache_only()) {
             if (!is_full_tensor_set) {
@@ -1657,7 +1658,8 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         // Cache-only mode stops at a large weight outside a file mapping, and this can be other data.
         if (is_full_tensor_set && (!ggml_openvino_model_cache_only() ||
                                    ggml_openvino_find_source_mapping(data, size, ctx->source_mappings) != nullptr)) {
-            ctx->weight_fingerprints[tensor->data] = ggml_openvino_source_fingerprint(data, size, ctx->source_mappings);
+            ctx->weight_fingerprints[tensor->data] =
+                ggml_openvino_source_fingerprint(tensor->name, data, size, ctx->source_mappings);
         }
     }
     // 2D tensor (typical weight shape), or a 3D quantized MoE expert weight (MUL_MAT_ID). Dense 3D
@@ -2184,7 +2186,8 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
             // GGML_OPENVINO_SELF_CONTAINED_MMAP wraps the GGUF mmap, so the weights are never uploaded
             // through set_tensor. Identify them from the same mapping set_tensor saw on the cold run.
             // set_tensor does not identify a weight that is uploaded in parts before the buffer is marked as weights either. The data is as uploaded until the first conversion, which can repack it in place, so keep the value of the first call.
-            const uint64_t fp = ggml_openvino_source_fingerprint(tensor->data, ggml_nbytes(tensor), ctx->source_mappings);
+            const uint64_t fp =
+                ggml_openvino_source_fingerprint(tensor->name, tensor->data, ggml_nbytes(tensor), ctx->source_mappings);
             ctx->weight_fingerprints[tensor->data] = fp;
             return fp;
         }
@@ -2197,7 +2200,8 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
         return it->second;
     }
     std::vector<ggml_openvino_source_mapping> mappings;
-    return g_fallback_fingerprints[key] = ggml_openvino_source_fingerprint(tensor->data, ggml_nbytes(tensor), mappings);
+    return g_fallback_fingerprints[key] =
+               ggml_openvino_source_fingerprint(tensor->name, tensor->data, ggml_nbytes(tensor), mappings);
 }
 
 static void ggml_backend_openvino_free(ggml_backend_t backend) {

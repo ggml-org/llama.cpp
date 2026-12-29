@@ -108,11 +108,14 @@ struct graph_key {
                     }
                 }
                 // A LoRA adapter is not in a weight buffer, and another adapter can have the same tensor names. Its rank is part of the input shapes, and its quantized tensors and its experts are constants.
-                if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && src == node->src[0] &&
-                    src->op == GGML_OP_NONE && buffer && buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+                if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_GET_ROWS) &&
+                    src == node->src[0] && src->op == GGML_OP_NONE && buffer &&
+                    buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
                     add_bytes(params_hash, {reinterpret_cast<const char *>(src->ne), sizeof(src->ne)});
                     if (ggml_is_quantized(src->type) || node->op == GGML_OP_MUL_MAT_ID) {
-                        const size_t id = ggml_backend_openvino_buffer_get_ctx_id(buffer);
+                        // a host buffer has no id, so use the address
+                        size_t id = ggml_backend_openvino_buffer_get_ctx_id(buffer);
+                        id = id != 0 ? id : reinterpret_cast<size_t>(src->data);
                         add_bytes(params_hash, {reinterpret_cast<const char *>(&id), sizeof(id)});
                     }
                 }

@@ -53,7 +53,10 @@ uint64_t ggml_openvino_file_identity(int fd);  // Linux
 const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const void * data, size_t size,
                                                                      std::vector<ggml_openvino_source_mapping> & mappings);
 // Identify mmap weights without reading their pages. Cache mappings for one buffer lifetime.
-uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::vector<ggml_openvino_source_mapping> & mappings);
+uint64_t ggml_openvino_source_fingerprint(const char * name,
+                                          const void * data,
+                                          size_t size,
+                                          std::vector<ggml_openvino_source_mapping> & mappings);
 uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor);
 
 // Returns the subdirectory of this version in the compiled-model cache directory, or empty if unset.

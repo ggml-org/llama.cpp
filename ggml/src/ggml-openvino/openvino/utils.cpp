@@ -1431,13 +1431,14 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
                     for (size_t i = 0; i < ndims; ++i) {
                         axes[i] = static_cast<int64_t>(i);
 
-                        if (view_src_stride[i] == 0 || view_stride[i] == 0 ||
-                            view_stride[i] % view_src_stride[i] != 0) {
+                        // the stride of a dim with one element is not used
+                        const size_t stride = view_ggml_shape[i] == 1 ? view_src_stride[i] : view_stride[i];
+                        if (view_src_stride[i] == 0 || stride == 0 || stride % view_src_stride[i] != 0) {
                             is_regular_slice = false;
                             break;
                         }
 
-                        step[i] = static_cast<int64_t>(view_stride[i] / view_src_stride[i]);
+                        step[i] = static_cast<int64_t>(stride / view_src_stride[i]);
                         if (step[i] <= 0) {
                             is_regular_slice = false;
                             break;

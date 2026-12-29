@@ -238,7 +238,7 @@ The table shows the test status of a small set of popular models, one or two for
 | [bartowski/microsoft_Phi-4-mini-instruct-Q4_K_M](https://huggingface.co/bartowski/microsoft_Phi-4-mini-instruct-GGUF) | text | ✓ | ✓ | ✓ |
 | [ibm-granite/granite-4.2-3b-Q4_K_M](https://huggingface.co/ibm-granite/granite-4.2-3b-GGUF) | text | ✓ | ✓ | ✓ |
 |  |  |  |  |  |
-| [bartowski/Qwen_Qwen3.5-2B-Q4_K_M](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF) | text, image | ✓ | ✓ | ✓ |
+| [bartowski/Qwen_Qwen3.5-2B-Q4_K_M](https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF) | text, image | ✓ | ✓ | ~ |
 | [unsloth/Qwen3-VL-4B-Instruct-Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF) | text, image | ✓ | ✓ | ✓ |
 | [mistralai/Ministral-3-3B-Instruct-2512-Q4_K_M](https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF) | text, image | ✓ | ✓ | ✓ |
 | [LiquidAI/LFM2.5-VL-1.6B-Q4_K_M](https://huggingface.co/LiquidAI/LFM2.5-VL-1.6B-GGUF) | text, image | ✓ | ✓ | ✓ |
@@ -406,13 +406,13 @@ Debug output, switches that turn a default optimization off, experimental option
 - The backend supports a subset of GGML ops: see the `OPENVINO` column of [docs/ops.md](../ops.md). On the CPU and the GPU, an unsupported op, or an unsupported shape or case of an op, runs on the ggml CPU backend. This splits the graph, which is slower. The NPU needs the whole graph, so there the model fails.
   - To log the unsupported ops, see [Profiling and debug dumps](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#profiling-and-debug-dumps).
 - Image input is experimental. Qwen3.5, Qwen3-VL, Ministral 3, LFM2.5-VL and Gemma 4 E2B run on the CPU and the GPU with their matching projectors. Qwen3.8-27B with image input does not fit on a 64 GB system. On these devices, four-slot llama-server serving was validated with the unified and the split KV cache (Qwen3.5, Qwen3-VL and Gemma 4 E2B). For single-slot Gemma 4 E2B and Qwen3-VL 4B on the NPU, see [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input). Internals: [Multimodal](../../ggml/src/ggml-openvino/dev_doc/README.md#multimodal).
-- Audio input is experimental. Gemma 4 E2B audio input runs on the CPU and the GPU, and needs a 32 GB system. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
+- Audio input is experimental. Gemma 4 E2B audio input runs on the CPU and the GPU, and needs a 32 GB system. On the NPU, see the image input entry in [NPU](#npu). See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
 - Nemotron 3.5 (Mamba-2) fails with a DFlash or DSpark draft model (`Compute error`): the backend does not support the rollback of Mamba-2 states.
   - **Workaround:** run without `--spec-type`.
 - Phi-4-mini: `--context-shift` stops the process. It is off by default.
-- LoRA adapters in llama-server: the first request with a new adapter scale compiles the model again. The backend keeps the compiled models of the last four scales. On the CPU and the GPU, each one holds its own copy of the weights.
+- LoRA adapters in llama-server: the first request with a new adapter scale compiles the model again. The backend keeps the compiled models of the last four scales. On the CPU and the GPU, each one holds its own copy of the weights. On the NPU, an adapter that changes the experts of a MoE model fails (HTTP 500).
 - Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
 - `f32` and `bf16` KV cache (`-ctk` / `-ctv`) run on CPU and GPU; `bf16` does not run on the NPU. Prefer `f16` (the default): on the GPU, decode with `f32` or `bf16` is slower, and flash attention computes with `f16` K and V in all cases.
 
@@ -450,10 +450,10 @@ Debug output, switches that turn a default optimization off, experimental option
 
 - A large context can run out of memory or fail on the NPU. On the Lunar Lake NPU, decode also slows down sharply when the context is large; the size at which this starts depends on the model. The default context is the training context of the model (for example 131072 for Llama 3.2 1B). `-lv 4` shows the value in use, on the `llama_context: n_ctx` line.
   - **Workaround:** pass the smallest context that fits the use, for example `-c 512`, or `-c 256` for larger models. See [NPU context and prefill chunk](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#npu-context-and-prefill-chunk).
-- Image input on the NPU works with a few models only. The first image and each new image size compile for minutes. Audio input does not work.
+- Image input on the NPU works with a few models only. The first image and each new image size compile for minutes.
   - Windows, `llama-server` with one slot: [Gemma 4 E2B](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#gemma-4-e2b-on-the-npu) (`Q4_0`) and [Qwen3-VL 4B](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#qwen3-vl-4b-on-the-npu) (`Q4_K_M`). With some Windows drivers, the second image fails: see the Qwen3-VL recipe.
   - Linux, `llama-mtmd-cli`: Qwen3.5-2B, Qwen3-VL-4B, Ministral-3-3B and LFM2.5-VL-1.6B.
-  - With Gemma 4 E2B, the answer can repeat or drop words.
+  - With Gemma 4 E2B, the answer to an image or an audio file can repeat or drop words. With Qwen3.5-2B, a long answer to an image repeats sentences.
   - **Workaround:** use the CPU or the GPU. See [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 - `llama-server -np N` with N greater than 1 needs the unified KV cache (`--kv-unified`). Without it, requests fail with `n_seq > 1 is not supported on NPU`. Without `-np`, llama-server uses 4 slots with the unified KV cache. See [llama-server](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#llama-server).
 - llama-server requests that run at the same time: with Qwen3.5 they fail (HTTP 500), and with Gemma 4 E2B the text can differ from the text of a single request.

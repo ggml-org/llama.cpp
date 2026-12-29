@@ -373,7 +373,10 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
     return nullptr;
 }
 
-uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::vector<ggml_openvino_source_mapping> & mappings) {
+uint64_t ggml_openvino_source_fingerprint(const char * name,
+                                          const void * data,
+                                          size_t size,
+                                          std::vector<ggml_openvino_source_mapping> & mappings) {
     if (const auto * m = ggml_openvino_find_source_mapping(data, size, mappings)) {
         return fnv1a_u64(m->identity, m->offset + reinterpret_cast<uintptr_t>(data) - m->begin);
     }
@@ -384,10 +387,12 @@ uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::v
         GGML_ABORT("ggml-openvino: could not identify mapped GGUF weight; use --load-mode mmap");
     }
     uint64_t h = FNV_OFFSET;
-    const size_t head = std::min(size, WEIGHT_SAMPLE_BYTES);
+    // Two LoRA adapters can differ in a few experts only, so hash the whole tensor.
+    const size_t sample = strstr(name, ".lora_") != nullptr ? size : WEIGHT_SAMPLE_BYTES;
+    const size_t head = std::min(size, sample);
     h = fnv1a(h, data, head);
     if (size > head) {
-        const size_t tail = std::min(size - head, WEIGHT_SAMPLE_BYTES);
+        const size_t tail = std::min(size - head, sample);
         h = fnv1a(h, static_cast<const uint8_t *>(data) + size - tail, tail);
     }
     return h;
