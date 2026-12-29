@@ -53,7 +53,7 @@ void main() {
     FLOAT_TYPE temp = 0.0f;
 
     // Detect alignment for vector loads
-    bool is_aligned = (p.ncols_x % 4) == 0 && (p.row_stride_x % 4) == 0 && (p.channel_stride_x % 4) == 0;
+    bool is_aligned = (p.ncols_x % 4) == 0 && (p.row_stride_x % 4) == 0 && (p.channel_stride_x % 4) == 0 && (p.nb03 % 4) == 0 && (p.channel_stride_y % 4) == 0 && (p.nb13 % 4) == 0;
 
     for (uint col_x0 = 0; col_x0 < p.ncols_x;) {
 

@@ -81,6 +81,31 @@ vec4 load_b_vec4(uint idx) {
     return vec4(data_b_v4[idx]);
 }
 #endif
+
+// Load from element base + offset. base and offset are separate so that BF16 loads can share the address of base.
+// The batch stride of B can be any number of elements, so vector loads can be misaligned.
+// BF16 B is always contiguous. Do not branch on the alignment for the other types, it is much slower than scalar loads.
+#ifdef B_TYPEV2
+vec2 load_b_vec2_unaligned(uint base, uint offset) {
+#ifdef MAT_VEC_BF16_INPUT
+    if (B_IS_BF16) {
+        return load_b_vec2(base / 2 + offset / 2);
+    }
+#endif
+    return vec2(load_b_scalar(base + offset), load_b_scalar(base + offset + 1));
+}
+#endif
+
+#ifdef B_TYPEV4
+vec4 load_b_vec4_unaligned(uint base, uint offset) {
+#ifdef MAT_VEC_BF16_INPUT
+    if (B_IS_BF16) {
+        return load_b_vec4(base / 4 + offset / 4);
+    }
+#endif
+    return vec4(load_b_scalar(base + offset), load_b_scalar(base + offset + 1), load_b_scalar(base + offset + 2), load_b_scalar(base + offset + 3));
+}
+#endif
 #endif
 
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};

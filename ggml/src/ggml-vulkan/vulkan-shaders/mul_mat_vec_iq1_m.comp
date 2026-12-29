@@ -44,12 +44,12 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
         // Loop over columns of the output
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             // Compute base index for matrix B
-            const uint base_b_idx = (j * p.batch_stride_b + b_offset + y_idx) / 4;
+            const uint base_b_idx = j * p.batch_stride_b + b_offset + y_idx;
             vec4 b_vals[8];
 
             // Load 8 vec4 values from matrix B
             [[unroll]] for (int idx = 0; idx < 8; ++idx) {
-                b_vals[idx] = load_b_vec4(base_b_idx + idx);
+                b_vals[idx] = load_b_vec4_unaligned(base_b_idx, 4 * idx);
             }
 
             FLOAT_TYPE col_sum = FLOAT_TYPE(0.0);
