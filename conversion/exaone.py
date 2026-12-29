@@ -57,7 +57,8 @@ class Exaone4Model(TextModel):
         if hparams.get("sliding_window") is not None:
             self.gguf_writer.add_sliding_window(hparams["sliding_window"])
             if "layer_types" in hparams:
-                self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in hparams["layer_types"]])
+                layer_types = hparams["layer_types"] + (hparams.get("mtp_layer_types") or [])
+                self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])
             elif "sliding_window_pattern" in hparams:
                 sliding_window_pattern = []
                 if isinstance(hparams["sliding_window_pattern"], str):  # e.g. LLLG
