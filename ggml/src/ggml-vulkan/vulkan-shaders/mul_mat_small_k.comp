@@ -11,6 +11,8 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint MAX_K = 8;
+// The rows of A and B are contiguous, aligned to 4 values and a multiple of 4 values long.
+layout(constant_id = 1) const bool ROWS_VEC4 = false;
 
 layout(push_constant) uniform parameter
 {
@@ -35,6 +37,7 @@ layout(binding = 0, std430) readonly buffer AV4 { A_TYPEV4 data_a_v4[]; };
 layout(binding = 0, std430) readonly buffer A_PACKED32 { A_TYPE_PACKED32 data_a_packed32[]; };
 #endif
 layout(binding = 1, std430) readonly buffer B { B_TYPE data_b[]; };
+layout(binding = 1, std430) readonly buffer BV4 { B_TYPEV4 data_b_v4[]; };
 layout(binding = 2, std430) writeonly buffer D { D_TYPE data_d[]; };
 
 #include "dequant_funcs.glsl"
@@ -64,6 +67,15 @@ void main() {
         }
 
         float sum = 0.0;
+#if defined(A_TYPEV4)
+        if (ROWS_VEC4) {
+            [[unroll]] for (uint k = 0; k < MAX_K; k += 4) {
+                if (k < p.K) {
+                    sum += dot(dequantize4_aligned(a_idx + k, 0, 0), B_TO_VEC4(data_b_v4[(b_idx + k) / 4]));
+                }
+            }
+        } else
+#endif
         [[unroll]] for (uint k = 0; k < MAX_K; ++k) {
             if (k < p.K) {
                 sum += float(dequantize1(a_idx, 0, 0)) * B_TO_FLOAT(data_b[b_idx]);
