@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import math
-
-from typing import Any, Callable, Iterable, TYPE_CHECKING
+from typing import Callable, Iterable, TYPE_CHECKING
 
 import torch
 
@@ -10,33 +8,8 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 from .base import MmprojModel, ModelBase, TextModel, gguf
+from .llama import llama3_rope_factors
 from .qwenvl import Qwen2VLVisionModel
-
-
-def _llama3_rope_factors(base: float, dim: int, rope_params: dict[str, Any], default_factor: float) -> Tensor:
-    freqs = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-
-    factor = rope_params.get("factor", default_factor)
-    low_freq_factor = rope_params.get("low_freq_factor", 1.0)
-    high_freq_factor = rope_params.get("high_freq_factor", 4.0)
-    old_context_len = rope_params.get("original_max_position_embeddings", 8192)
-
-    low_freq_wavelen = old_context_len / low_freq_factor
-    high_freq_wavelen = old_context_len / high_freq_factor
-    assert low_freq_wavelen != high_freq_wavelen
-
-    rope_factors = []
-    for freq in freqs:
-        wavelen = 2 * math.pi / freq
-        if wavelen < high_freq_wavelen:
-            rope_factors.append(1)
-        elif wavelen > low_freq_wavelen:
-            rope_factors.append(factor)
-        else:
-            smooth = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
-            rope_factors.append(1 / ((1 - smooth) / factor + smooth))
-
-    return torch.tensor(rope_factors, dtype=torch.float32)
 
 
 @ModelBase.register("ExaoneForCausalLM")
@@ -60,7 +33,7 @@ class ExaoneModel(TextModel):
                 base = self.rope_parameters.get("rope_theta", 10000.0)
                 if (dim := self.hparams.get("head_dim")) is None:
                     dim = self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
-                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), _llama3_rope_factors(base, dim, rope_params, 8.0))
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), llama3_rope_factors(base, dim, rope_params, 8.0))
 
 
 @ModelBase.register("Exaone4ForCausalLM")
@@ -105,7 +78,7 @@ class Exaone4Model(TextModel):
                 base = rope_params.get("rope_theta", 10_000.0)
                 if (dim := self.hparams.get("head_dim")) is None:
                     dim = self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
-                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), _llama3_rope_factors(base, dim, rope_params, 16.0))
+                yield (self.format_tensor_name(gguf.MODEL_TENSOR.ROPE_FREQS), llama3_rope_factors(base, dim, rope_params, 16.0))
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         if not name.startswith("mtp."):
