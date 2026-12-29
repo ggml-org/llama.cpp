@@ -4056,6 +4056,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 33, true,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1,  true,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 33, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2056, 4, 37, true,  GGML_TYPE_BF16));
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
@@ -4083,6 +4087,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
+    // the 16-byte vector paths: BF16 at the Qwen4-35B-A3B width, prompt and decode
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 33, true, true, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 1,  true, true, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 33, true, true, false, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 33, true, false, true, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(2056, 37, true, true, false, GGML_TYPE_BF16)); // n_embd = 8*257
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
