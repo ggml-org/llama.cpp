@@ -74,6 +74,21 @@ ggml_add_backend_library(ggml-hip
                          ${GGML_SOURCES_ROCM}
                         )
 
+# HIP has no host-side equivalent of __CUDA_ARCH_LIST__. Only prune MMQ kernels for a known set of targets.
+get_target_property(hip_archs ggml-hip HIP_ARCHITECTURES)
+set(hip_arch_list "")
+foreach(arch IN LISTS hip_archs)
+    if (NOT arch MATCHES "^gfx([0-9a-f]+)(:.*)?$")
+        set(hip_arch_list "")
+        break()
+    endif()
+    list(APPEND hip_arch_list "GGML_CUDA_CC_OFFSET_AMD+0x${CMAKE_MATCH_1}")
+endforeach()
+if (hip_arch_list)
+    list(JOIN hip_arch_list "," hip_arch_list)
+    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_ARCH_LIST=${hip_arch_list})
+endif()
+
 target_compile_options(ggml-hip PRIVATE "-include" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/device-pass.h")
 
 # TODO: do not use CUDA definitions for HIP

@@ -101,7 +101,7 @@ struct ggml_cuda_mmq_config {
         type(type), nthreads(nthreads), occupancy(occupancy), I(I), J(J), sram_layout(sram_layout), K_vram(K_vram), stream_k(stream_k), fallback(fallback),
         nstages(nstages) {}
 
-    constexpr __device__ int rows_per_warp() const {
+    constexpr __host__ __device__ int rows_per_warp() const {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         return 16;
 #else
@@ -409,46 +409,42 @@ static __host__ bool ggml_cuda_mmq_moe_pipe_ok(
     return (has_fusion || 100*ntiles >= 90*nsm*nwaves) && ntiles < INT_MAX/2;
 }
 
-template <ggml_type type, ggml_prec prec_src1, bool skip_cols>
+template <ggml_type type, ggml_prec prec_src1>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream);
 
-#define DECL_MMQ_CASE_IMPL(prefix, type, prec, skip_cols) \
-    prefix template void mul_mat_q_case<type, prec, skip_cols>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
+#define DECL_MMQ_CASE(type)                                                        \
+    template void mul_mat_q_case<type, GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
 
-#define DECL_MMQ_CASES(prefix, type, prec) \
-    DECL_MMQ_CASE_IMPL(prefix, type, prec, false); \
-    DECL_MMQ_CASE_IMPL(prefix, type, prec, true)
+// FP4 variant: uses native FP4 MMA instead of keeping src1 at Q8_1.
+#define DECL_MMQ_CASE_W4A4(type)                                                   \
+    template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
 
-#define DECL_MMQ_CASE(type)      DECL_MMQ_CASES(, type, GGML_PREC_Q8)
-#define DECL_MMQ_CASE_W4A4(type) DECL_MMQ_CASES(, type, GGML_PREC_Q4)
-#define EXTERN_MMQ_CASE(type)    DECL_MMQ_CASES(extern, type, GGML_PREC_Q8)
-
-EXTERN_MMQ_CASE(GGML_TYPE_Q1_0);
-EXTERN_MMQ_CASE(GGML_TYPE_Q2_0);
-EXTERN_MMQ_CASE(GGML_TYPE_TQ1_0);
-EXTERN_MMQ_CASE(GGML_TYPE_TQ2_0);
-EXTERN_MMQ_CASE(GGML_TYPE_Q4_0);
-EXTERN_MMQ_CASE(GGML_TYPE_Q4_1);
-EXTERN_MMQ_CASE(GGML_TYPE_Q5_0);
-EXTERN_MMQ_CASE(GGML_TYPE_Q5_1);
-EXTERN_MMQ_CASE(GGML_TYPE_Q8_0);
+extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
+extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
+extern DECL_MMQ_CASE(GGML_TYPE_TQ1_0);
+extern DECL_MMQ_CASE(GGML_TYPE_TQ2_0);
+extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
+extern DECL_MMQ_CASE(GGML_TYPE_Q4_1);
+extern DECL_MMQ_CASE(GGML_TYPE_Q5_0);
+extern DECL_MMQ_CASE(GGML_TYPE_Q5_1);
+extern DECL_MMQ_CASE(GGML_TYPE_Q8_0);
 // -----------------------------------------
-EXTERN_MMQ_CASE(GGML_TYPE_Q2_K);
-EXTERN_MMQ_CASE(GGML_TYPE_Q3_K);
-EXTERN_MMQ_CASE(GGML_TYPE_Q4_K);
-EXTERN_MMQ_CASE(GGML_TYPE_Q5_K);
-EXTERN_MMQ_CASE(GGML_TYPE_Q6_K);
+extern DECL_MMQ_CASE(GGML_TYPE_Q2_K);
+extern DECL_MMQ_CASE(GGML_TYPE_Q3_K);
+extern DECL_MMQ_CASE(GGML_TYPE_Q4_K);
+extern DECL_MMQ_CASE(GGML_TYPE_Q5_K);
+extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
 // -----------------------------------------
-EXTERN_MMQ_CASE(GGML_TYPE_IQ1_S);
-EXTERN_MMQ_CASE(GGML_TYPE_IQ2_XXS);
-EXTERN_MMQ_CASE(GGML_TYPE_IQ2_XS);
-EXTERN_MMQ_CASE(GGML_TYPE_IQ2_S);
-EXTERN_MMQ_CASE(GGML_TYPE_IQ3_XXS);
-EXTERN_MMQ_CASE(GGML_TYPE_IQ3_S);
-EXTERN_MMQ_CASE(GGML_TYPE_IQ4_NL);
-EXTERN_MMQ_CASE(GGML_TYPE_IQ4_XS);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XXS);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ2_XS);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ3_XXS);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ3_S);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ4_NL);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);
 // -----------------------------------------
-EXTERN_MMQ_CASE(GGML_TYPE_MXFP4);
-EXTERN_MMQ_CASE(GGML_TYPE_NVFP4);
-DECL_MMQ_CASES(extern, GGML_TYPE_MXFP4, GGML_PREC_Q4);
-DECL_MMQ_CASES(extern, GGML_TYPE_NVFP4, GGML_PREC_Q4);
+extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
+extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
+extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);

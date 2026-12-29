@@ -575,6 +575,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile_impl(
     }
 }
 
+// With fewer than four groups, the extra control flow can outweigh the work saved.
+// As a heuristic, allow two groups only for types with a dequantization ratio of one (qr == 1).
+static constexpr __host__ __device__ bool mmq_should_skip_cols(int groups, int qr) {
+    return groups >= 4 || (groups == 2 && qr == 1);
+}
+
 // Choose one bound for the whole block before K. Write-back always uses the exact number of columns.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, bool skip_cols, typename... Args>
 static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j_sup, Args... args) {
@@ -591,9 +597,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(const int tile_y_j
         constexpr int j_lo   = ((groups + 1) / 3) * j_step;
         constexpr int j_hi   = J - j_lo;
 
-        // With fewer than four groups, the extra control flow can outweigh the work saved.
-        // As a heuristic, allow two groups only for types with a dequantization ratio of one (qr == 1).
-        if constexpr (groups >= 4 || (groups == 2 && ggml_cuda_type_traits<type>::qr == 1)) {
+        // A multi-architecture build can need this specialization for a different target.
+        if constexpr (mmq_should_skip_cols(groups, ggml_cuda_type_traits<type>::qr)) {
             // Test the upper bound first so full tiles need only one comparison.
             if (tile_y_j_sup <= j_hi) {
                 if constexpr (j_lo < j_hi) {
@@ -1229,7 +1234,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 #else
     constexpr bool has_gb10 = true;
 #endif
-    if constexpr (has_gb10 && !has_fusion && J == 128) {
+    if constexpr (has_gb10 && !has_fusion && !skip_cols && J == 128) {
         if (iter_order == MMQ_ITER_ORDER_JIWZ) {
             CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, skip_cols, false, MMQ_ITER_ORDER_JIWZ>), nbytes_shared);
             kernel = mul_mat_q<type, J, fallback, prec_src1, false, skip_cols, false, MMQ_ITER_ORDER_JIWZ>;
@@ -1265,81 +1270,108 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     }
 }
 
+// Match the j0 stride in mul_mat_q_process_tile for each compiled target.
+static constexpr int mmq_column_step(const ggml_cuda_mmq_config & config, const int cc) {
+    if (amd_mfma_available(cc) || amd_wmma_available(cc)) {
+        return 16; // 16x16 MMA
+    }
+    if (turing_mma_available(cc)) {
+        return config.rows_per_warp()/2; // 16x8 MMA
+    }
+    const int warp_size = GGML_CUDA_CC_IS_GCN(cc) ? 2*WARP_SIZE : WARP_SIZE;
+    return config.nthreads / warp_size;
+}
+
 // Keep a launch if any target can select this configuration in ggml_cuda_mmq_get_J_best.
-static constexpr bool mmq_has_config(ggml_type type, int J, bool fallback, ggml_prec prec_src1) {
-#if defined(__CUDA_ARCH_LIST__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <ggml_type type>
+static constexpr bool mmq_has_config(int J, bool fallback, ggml_prec prec_src1, bool skip_cols) {
+#if defined(GGML_HIP_ARCH_LIST) || (defined(__CUDA_ARCH_LIST__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA))
+#ifdef GGML_HIP_ARCH_LIST
+    constexpr int archs[] = { GGML_HIP_ARCH_LIST };
+#else
     constexpr int archs[] = { __CUDA_ARCH_LIST__ };
+#endif
     for (int cc : archs) {
-        if (ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1).type != GGML_TYPE_COUNT) {
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+        if (config.type == GGML_TYPE_COUNT) {
+            continue;
+        }
+        if (!skip_cols || mmq_should_skip_cols(J / mmq_column_step(config, cc), ggml_cuda_type_traits<type>::qr)) {
             return true;
         }
     }
     return false;
 #else
-    GGML_UNUSED_VARS(type, J, fallback, prec_src1);
+    GGML_UNUSED_VARS(J, fallback, prec_src1, skip_cols);
     return true;
 #endif
 }
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool skip_cols>
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
-    if constexpr (mmq_has_config(type, J, fallback, prec_src1)) {
-        launch_mul_mat_q_impl<type, J, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+    if constexpr (mmq_has_config<type>(J, fallback, prec_src1, false)) {
+        if constexpr (mmq_has_config<type>(J, fallback, prec_src1, true)) {
+            if (args.ids_dst) {
+                launch_mul_mat_q_impl<type, J, fallback, prec_src1, has_fusion, true>(ctx, args, stream);
+                return;
+            }
+        }
+        launch_mul_mat_q_impl<type, J, fallback, prec_src1, has_fusion, false>(ctx, args, stream);
     } else {
         GGML_ABORT("unsupported MMQ tile width: %d", J);
     }
 }
 
-template <ggml_type type, bool fallback, ggml_prec prec_src1, bool has_fusion, bool skip_cols>
+template <ggml_type type, bool fallback, ggml_prec prec_src1, bool has_fusion>
 void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     switch (args.J_best) {
         case   8:
-            launch_mul_mat_q<type,   8, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,   8, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  16:
-            launch_mul_mat_q<type,  16, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  16, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  24:
-            launch_mul_mat_q<type,  24, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  24, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  32:
-            launch_mul_mat_q<type,  32, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  32, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  40:
-            launch_mul_mat_q<type,  40, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  40, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  48:
-            launch_mul_mat_q<type,  48, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  48, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  56:
-            launch_mul_mat_q<type,  56, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  56, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  64:
-            launch_mul_mat_q<type,  64, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  64, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  72:
-            launch_mul_mat_q<type,  72, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  72, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  80:
-            launch_mul_mat_q<type,  80, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  80, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  88:
-            launch_mul_mat_q<type,  88, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  88, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case  96:
-            launch_mul_mat_q<type,  96, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type,  96, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case 104:
-            launch_mul_mat_q<type, 104, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type, 104, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case 112:
-            launch_mul_mat_q<type, 112, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type, 112, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case 120:
-            launch_mul_mat_q<type, 120, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type, 120, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         case 128:
-            launch_mul_mat_q<type, 128, fallback, prec_src1, has_fusion, skip_cols>(ctx, args, stream);
+            launch_mul_mat_q<type, 128, fallback, prec_src1, has_fusion>(ctx, args, stream);
             break;
         default:
             fprintf(stderr, "J_best=%d\n", args.J_best);
@@ -1347,25 +1379,25 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
     }
 }
 
-template <ggml_type type, bool fallback, ggml_prec prec_src1, bool skip_cols>
+template <ggml_type type, bool fallback, ggml_prec prec_src1>
 static void mul_mat_q_switch_fusion(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     if constexpr (!fallback && ggml_cuda_mmq_fusion_supported(type)) {
         if (args.fusion.gate) {
-            mul_mat_q_switch_J<type, fallback, prec_src1, true, skip_cols>(ctx, args, stream);
+            mul_mat_q_switch_J<type, fallback, prec_src1, true>(ctx, args, stream);
             return;
         }
     }
     GGML_ASSERT(!args.fusion.gate);
-    mul_mat_q_switch_J<type, fallback, prec_src1, false, skip_cols>(ctx, args, stream);
+    mul_mat_q_switch_J<type, fallback, prec_src1, false>(ctx, args, stream);
 }
 
-template <ggml_type type, ggml_prec prec_src1, bool skip_cols>
+template <ggml_type type, ggml_prec prec_src1>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     if (ggml_cuda_mmq_needs_fallback(args.nrows_x)) {
         constexpr bool fallback = true;
-        mul_mat_q_switch_fusion<type, fallback, prec_src1, skip_cols>(ctx, args, stream);
+        mul_mat_q_switch_fusion<type, fallback, prec_src1>(ctx, args, stream);
     } else {
         constexpr bool fallback = false;
-        mul_mat_q_switch_fusion<type, fallback, prec_src1, skip_cols>(ctx, args, stream);
+        mul_mat_q_switch_fusion<type, fallback, prec_src1>(ctx, args, stream);
     }
 }
