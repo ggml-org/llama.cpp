@@ -731,25 +731,36 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= -1 && expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
-                    // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
-                    // break;
-                }
+    int64_t ne_sorted = 0;
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+            assert(expert_to_use >= -1 && expert_to_use < ne02);
+            if (expert_to_use >= 0) {
+                tokens_per_expert[expert_to_use]++;
+                ne_sorted++;
             }
         }
     }
+    std::vector<int32_t> expert_offsets(ne02, 0);
+    int32_t acc = 0;
+    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+        expert_offsets[i02] = acc;
+        acc += tokens_per_expert[i02];
+    }
     // the skipped slots have no sorted row, they take the zero row after the sorted rows
-    const int64_t ne_sorted = ids_to_sorted_host.size();
     GGML_ASSERT(ne_sorted <= ne_get_rows);
-    ids_to_sorted_host.resize(ne_get_rows);
+    ids_to_sorted_host.resize(ne_get_rows, 0);
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+            if (expert_to_use >= 0) {
+                const int32_t pos = expert_offsets[expert_to_use]++;
+                ids_from_sorted_host[i12*n_expert_used + iex] = pos;
+                ids_to_sorted_host[pos] = (int32_t)(i12*ne11 + iex % ne11);
+            }
+        }
+    }
     for (int32_t & id : ids_from_sorted_host) {
         if (id < 0) {
             id = ne_sorted;
