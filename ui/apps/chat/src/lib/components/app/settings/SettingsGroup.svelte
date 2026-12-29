@@ -13,7 +13,7 @@
 
 <div>
 	{#if title}
-		<h4 class={['mb-3 text-body', destructive ? 'text-destructive' : 'text-muted-foreground']}>
+		<h4 class={['mb-4 text-body', destructive ? 'text-destructive' : 'text-muted-foreground']}>
 			{title}
 		</h4>
 	{/if}

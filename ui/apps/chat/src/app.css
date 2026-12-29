@@ -48,6 +48,21 @@
 	--corner-control-top: calc(1rem + var(--safe-area-top));
 	/* where a phone page's title starts: a row below the corner controls */
 	--page-top: calc(var(--corner-control-top) + 3.75rem);
+	/* between the desktop sidebar's edge and its rows, in a section or not */
+	--sidebar-padding: 0.75rem;
+	/* around a section's rows, inside its surface, which starts that much before them */
+	--sidebar-section-padding: 0.125rem;
+	/* between two sections' surfaces, and between the sidebar's actions and the first one */
+	--sidebar-section-gap: 1rem;
+	/* from a row's edge to its text; a section's heading starts as far in, on the same column */
+	--sidebar-row-padding: 0.5rem;
+	/* where a round key (the logo, a key of the collapsed rail) starts, so that its icon stands in
+	   the column of the rows' text: the key is 2.25rem wide, its icon 1rem */
+	--sidebar-key-inset: calc(
+		var(--sidebar-padding) + var(--sidebar-row-padding) - (2.25rem - 1rem) / 2
+	);
+	/* a row of the desktop sidebar's actions; the collapsed rail spaces its keys by it */
+	--sidebar-action-height: 2.625rem;
 	/* expanded desktop sidebar width, overridden once the user drags its edge */
 	--sidebar-width: 20rem;
 	/* phone sidebar width, which the page slides aside to reveal */

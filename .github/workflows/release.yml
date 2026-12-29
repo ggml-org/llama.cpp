@@ -1514,7 +1514,8 @@ jobs:
 
   ubuntu-24-rocm:
     needs: [check-release, ui-build]
-    if: ${{ needs.check-release.outputs.should_release == 'true' }}
+    # TODO: Temporarily disable until the HIP ccache issue is resolved.
+    if: ${{ false && needs.check-release.outputs.should_release == 'true' }}
 
     runs-on: ubuntu-24.04
 

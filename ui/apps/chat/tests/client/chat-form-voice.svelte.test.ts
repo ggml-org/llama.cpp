@@ -5,10 +5,16 @@
 import { modelServerProps, seedStores } from '../stories/chat/form/fixtures';
 import { deferred, FakeVoiceRecorder } from '../stories/voice/fake-voice-recorder.svelte';
 import ChatFormVoiceTestWrapper from './components/ChatFormVoiceTestWrapper.svelte';
+import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { VoiceTranscriptStatus } from '@ggml-org/llama-ui/voice';
 import { VoiceRecorderStatus } from '@ggml-org/llama-voice';
-import { SETTINGS_KEYS, VOICE_MODE_MESSAGE, VOICE_WARMUP_REST_MS } from '#lib/constants/index.ts';
+import {
+	SETTINGS_KEYS,
+	VOICE_MENU_TEXT,
+	VOICE_MODE_MESSAGE,
+	VOICE_WARMUP_REST_MS
+} from '#lib/constants/index.ts';
 import { ServerRole, VoiceInputMode } from '#lib/enums/index.ts';
 import { voiceTranscriptsStore } from '#lib/stores/index.ts';
 import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
@@ -72,6 +78,18 @@ describe('the microphone', () => {
 			.toBeEnabled();
 	});
 
+	it('opens voice options from the microphone context menu', async () => {
+		seed(true);
+
+		const { screen } = await renderForm();
+		const mic = screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last();
+
+		mic.element().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+
+		await expect.element(screen.getByRole('menu')).toBeVisible();
+		await expect.element(screen.getByText(VOICE_MENU_TEXT.ALWAYS_DICTATE)).toBeVisible();
+	});
+
 	it('stands before the send button on an empty message, a quieter button than it', async () => {
 		seed(true);
 
@@ -116,7 +134,7 @@ describe('the microphone', () => {
 		expect(state.value).toContain('Hello');
 	});
 
-	it('stays after the stop button while a reply streams, looking like it', async () => {
+	it('stays in its place while a reply streams, with stop where send was', async () => {
 		seed(true, VoiceInputMode.DICTATION);
 
 		const { recorder, screen } = await renderForm({ isLoading: true });
@@ -127,12 +145,12 @@ describe('the microphone', () => {
 
 		await expect.element(mic).toBeEnabled();
 
-		// the last button of the row, filled like the stop button before it
+		// stop takes the send button's place at the end of the row, after the microphone
 		const stop = screen.getByRole('button', { exact: true, name: 'Stop' }).element();
 		const micButton = mic.element();
 
-		expect(stop.compareDocumentPosition(micButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-		expect(micButton.getAttribute('data-variant')).toBe(stop.getAttribute('data-variant'));
+		expect(micButton.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+		expect(stop.parentElement?.lastElementChild).toBe(stop);
 
 		await mic.click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
@@ -246,13 +264,18 @@ describe('while a reply streams', () => {
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 
-		// nothing said yet: nothing to send
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		// nothing said yet: nothing to send, the reply's stop button stays
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Stop' }))
+			.toBeInTheDocument();
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('And one more thing');
 		await expect.poll(() => state.value).toBe('And one more thing');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 	});
 
@@ -263,10 +286,12 @@ describe('while a reply streams', () => {
 
 		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last().click();
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
-		expect(screen.container.innerHTML).not.toContain('Stop and send');
+		await expect
+			.element(screen.getByRole('button', { exact: true, name: 'Send' }))
+			.not.toBeInTheDocument();
 
 		recorder.say('What about tomorrow');
-		await expect.element(screen.getByRole('button', { name: 'Stop and send' })).toBeInTheDocument();
+		await expect.element(screen.getByRole('button', { exact: true, name: 'Send' })).toBeEnabled();
 	});
 
 	it('keeps the microphone beside the send button once a voice message is attached', async () => {
@@ -399,6 +424,25 @@ describe('recording', () => {
 });
 
 describe('dictation', () => {
+	it('replaces a backwards selection through refinement and undoes it once', async () => {
+		seed(true, VoiceInputMode.DICTATION);
+		const { editor, recorder, screen, state, type } = await renderForm();
+		const transcript = deferred<string>();
+
+		recorder.transcript = transcript.promise;
+		type(0, 'Hello Anna!');
+		editor.dispatch({ selection: { anchor: 10, head: 6 } });
+		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
+		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
+		recorder.say('jo');
+		await expect.poll(() => state.value).toBe('Hello jo!');
+		await screen.getByRole('button', { name: 'Stop recording' }).last().click();
+		transcript.resolve('Joe');
+		await expect.poll(() => state.value).toBe('Hello Joe!');
+		undo(editor);
+		await expect.poll(() => state.value).toBe('Hello Anna!');
+	});
+
 	it('writes the live text into the message, keeping what is typed around it', async () => {
 		seed(true, VoiceInputMode.DICTATION);
 
@@ -481,7 +525,8 @@ describe('dictation', () => {
 		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 		recorder.say('Hello there');
 
-		await screen.getByRole('button', { name: 'Stop and send' }).click();
+		// the form's own send button stops the recording and sends
+		await screen.getByRole('button', { exact: true, name: 'Send' }).click();
 		await expect.poll(() => state.sent).toBe(1);
 		expect(state.value).toBe('Hello there');
 	});

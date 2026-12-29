@@ -2,6 +2,7 @@
 	import {
 		SIDEBAR_DRAG_HIGHLIGHT_CLASS,
 		SIDEBAR_SECTION_HOVER_CLASS,
+		SIDEBAR_SECTION_RADIUS_CLASS,
 		SIDEBAR_SECTION_TINT_CLASS
 	} from '#lib/constants/index.ts';
 	import { sidebarDragStore } from '#lib/stores/index.ts';
@@ -18,6 +19,8 @@
 		holds: (convId: string) => boolean;
 		/** Keeps the section tinted while its menu is open, which takes the pointer off its heading. */
 		highlighted?: boolean;
+		/** Keeps the section's surface at all times, as Pinned does: the tint the others take under the pointer. */
+		tinted?: boolean;
 		heading: Snippet;
 		children: Snippet;
 	}
@@ -29,7 +32,8 @@
 		highlighted = false,
 		holds,
 		onDrop,
-		sectionId
+		sectionId,
+		tinted = false
 	}: Props = $props();
 
 	$effect(() => sidebarDragStore.registerZone(sectionId, { holds, onDrop }));
@@ -46,13 +50,15 @@
 
 <div
 	class={[
-		// as much padding above and below as its rows have at their sides
-		'rounded-lg md:py-2',
+		// a sliver of padding around its rows, with corners that follow theirs
+		SIDEBAR_SECTION_RADIUS_CLASS,
+		'md:p-(--sidebar-section-padding)',
 		className,
 		// a drag's highlight eases; the tint under a pointed-at heading follows the pointer at once
 		isDragging
 			? 'transition-[background-color,box-shadow] duration-200 ease-out motion-reduce:transition-none'
 			: [SIDEBAR_SECTION_HOVER_CLASS, highlighted && SIDEBAR_SECTION_TINT_CLASS],
+		tinted && SIDEBAR_SECTION_TINT_CLASS,
 		(isOver || isLifted) && SIDEBAR_DRAG_HIGHLIGHT_CLASS
 	]}
 	data-sidebar-section={sectionId}

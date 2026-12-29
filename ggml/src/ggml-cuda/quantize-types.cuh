@@ -29,6 +29,22 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_0> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR_TQ1_0;
+    static constexpr int qi = QI_TQ1_0;
+    static constexpr int bs = sizeof(block_tq1_0);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ2_0> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR_TQ2_0;
+    static constexpr int qi = QI_TQ2_0;
+    static constexpr int bs = sizeof(block_tq2_0);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;
     static constexpr int qr = QR4_0;
@@ -199,7 +215,6 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
 enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,
-    MMQ_Q8_1_DS_LAYOUT_D2S6,
 };
 
 static constexpr int QK8_1_MMQ  = 4*QK8_1;
@@ -220,8 +235,6 @@ struct block_q8_1_mmq {
     union {
         float d4[4];    // 1 32 bit scale per 32 values, stored as d0,d1,d2,d3
         half2 ds4[4];   // 1 16 bit scale + 1 16 bit partial sum per 32 values, stored as d0,s0,d1,s1,d2,s2,d3,s3
-        half  d2s6[8];  // 1 16 bit scale per 64 values + 1 16 bit partial sum per 16 values for the first 96 values,
-                        //     stored as d0,d1,s1,s2,s3,s4,s5
     };
     int8_t qs[QK8_1_MMQ];
 };

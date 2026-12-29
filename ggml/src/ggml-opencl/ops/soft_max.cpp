@@ -64,14 +64,15 @@ void ggml_cl_load_kernels_soft_max(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("softmax_4_f16.cl");
 #endif
-        cl_program prog =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->soft_max.kernel_soft_max_4_f16 = clCreateKernel(prog, "kernel_soft_max_4_f16", &err), err));
-        CL_CHECK((backend_ctx->fa.kernel_fa_decompose_soft_max_4_f16 = clCreateKernel(prog, "kernel_fa_decompose_soft_max_4_f16", &err), err));
-        CL_CHECK((backend_ctx->fa.kernel_fa_decompose_scale_rows_f32 = clCreateKernel(prog, "kernel_fa_decompose_scale_rows_f32", &err), err));
-        CL_CHECK((backend_ctx->fa.kernel_fa_p8_fixup = clCreateKernel(prog, "kernel_fa_p8_fixup", &err), err));
-        CL_CHECK(clReleaseProgram(prog));
+        CL_CHECK((backend_ctx->soft_max.kernel_soft_max_4_f16 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_soft_max_4_f16", &err), err));
+        CL_CHECK((backend_ctx->fa.kernel_fa_decompose_soft_max_4_f16 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_fa_decompose_soft_max_4_f16", &err), err));
+        CL_CHECK((backend_ctx->fa.kernel_fa_decompose_scale_rows_f32 = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 3, "kernel_fa_decompose_scale_rows_f32", &err), err));
+        CL_CHECK((backend_ctx->fa.kernel_fa_p8_fixup = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 4, "kernel_fa_p8_fixup", &err), err));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
 }

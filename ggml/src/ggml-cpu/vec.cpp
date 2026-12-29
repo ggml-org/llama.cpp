@@ -431,6 +431,33 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     const size_t vl_red = __riscv_vsetvl_e32m4(n > 0 ? n : 1);
     const vfloat32m1_t vzero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
     sumf = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(vsum, vzero, vl_red));
+#elif defined(__POWER9_VECTOR__)
+    // POWER9 has xvcvhpsp, so F16 -> F32 widening can be done in-register (no temp buffer, no per-chunk call)
+    vector float acc0 = vec_splats(0.0f);
+    vector float acc1 = vec_splats(0.0f);
+    vector float acc2 = vec_splats(0.0f);
+    vector float acc3 = vec_splats(0.0f);
+    for (; i + 32 <= n; i += 32) {
+        const vector unsigned short x0 = vec_xl(0, (const unsigned short *)(x + i +  0));
+        const vector unsigned short x1 = vec_xl(0, (const unsigned short *)(x + i +  8));
+        const vector unsigned short x2 = vec_xl(0, (const unsigned short *)(x + i + 16));
+        const vector unsigned short x3 = vec_xl(0, (const unsigned short *)(x + i + 24));
+
+        acc0 = vec_madd(vec_extract_fp32_from_shorth(x0), vec_xl(0, y + i +  0), acc0);
+        acc1 = vec_madd(vec_extract_fp32_from_shortl(x0), vec_xl(0, y + i +  4), acc1);
+        acc2 = vec_madd(vec_extract_fp32_from_shorth(x1), vec_xl(0, y + i +  8), acc2);
+        acc3 = vec_madd(vec_extract_fp32_from_shortl(x1), vec_xl(0, y + i + 12), acc3);
+        acc0 = vec_madd(vec_extract_fp32_from_shorth(x2), vec_xl(0, y + i + 16), acc0);
+        acc1 = vec_madd(vec_extract_fp32_from_shortl(x2), vec_xl(0, y + i + 20), acc1);
+        acc2 = vec_madd(vec_extract_fp32_from_shorth(x3), vec_xl(0, y + i + 24), acc2);
+        acc3 = vec_madd(vec_extract_fp32_from_shortl(x3), vec_xl(0, y + i + 28), acc3);
+    }
+    for (; i + 8 <= n; i += 8) {
+        const vector unsigned short x0 = vec_xl(0, (const unsigned short *)(x + i));
+        acc0 = vec_madd(vec_extract_fp32_from_shorth(x0), vec_xl(0, y + i),     acc0);
+        acc1 = vec_madd(vec_extract_fp32_from_shortl(x0), vec_xl(0, y + i + 4), acc1);
+    }
+    GGML_F32x4_REDUCE_4(sumf, acc0, acc1, acc2, acc3);
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k

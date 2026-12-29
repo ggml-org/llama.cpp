@@ -1,18 +1,15 @@
 <script lang="ts">
-	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
+	import { SearchDialog } from '@ggml-org/llama-ui/app/dialogs';
 	import {
 		Archive,
-		ArrowDown,
 		ArrowLeft,
-		ArrowUp,
 		ChevronDown,
 		CornerDownLeft,
 		Loader2,
 		MessageSquare,
-		Pin,
-		X
+		Pin
 	} from '@lucide/svelte';
-	import { ActionIcon, KeyboardShortcutInfo, ModelOrgAvatar } from '#lib/components/app/index.ts';
+	import { ModelOrgAvatar } from '#lib/components/app/index.ts';
 	import { ModelsDiscoverDetailsContainer } from '#lib/components/app/models/discover/index.ts';
 	import type { SettingsAdvancedSection } from '#lib/constants/index.ts';
 	import {
@@ -29,12 +26,9 @@
 		ICON_CLASS_XS,
 		SETTINGS_DIALOG_MAX_WIDTH,
 		SETTINGS_SEARCH_TEXT,
-		SETTINGS_SECTION_SLUGS,
-		settingsChatSections,
-		settingsSearchSections,
-		SIDEBAR_ACTIONS_ITEMS
+		settingsSearchSections
 	} from '#lib/constants/index.ts';
-	import { KeyboardKey, SidebarAction, ToolSource } from '#lib/enums/index.ts';
+	import { KeyboardKey } from '#lib/enums/index.ts';
 	import { useDebouncedSearch } from '#lib/hooks/use-debounced-search.svelte.ts';
 	import {
 		type ConversationContentMatch,
@@ -48,7 +42,6 @@
 		deviceStore,
 		modelsDiscoverStore,
 		serverStore,
-		toolsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
 	import type { DatabaseConversation } from '#lib/types/database.js';
@@ -67,13 +60,11 @@
 
 	interface Props {
 		open: boolean;
-		/** Runs a sidebar action picked from the actions section. */
-		onAction?: (action: SidebarAction) => void;
 		/** Opens the settings on a setting picked from the settings section. */
 		onOpenSetting?: (target: SettingsTarget) => void;
 	}
 
-	let { onAction, onOpenSetting, open = $bindable() }: Props = $props();
+	let { onOpenSetting, open = $bindable() }: Props = $props();
 
 	/** A setting the search found, the section it sits in and where it opens. */
 	interface SettingHit {
@@ -85,7 +76,6 @@
 	interface SearchEntry {
 		icon: Component;
 		id: string;
-		keys?: string[];
 		label: string;
 		meta?: string;
 		/** Org whose avatar stands in for the icon, e.g. a Hub model's base org. */
@@ -353,26 +343,6 @@
 			.map((model) => modelEntry(model, 'hub'));
 	});
 
-	const actionEntries = $derived.by((): SearchEntry[] =>
-		// every sidebar action the sidebar shows but Search itself, which is what opened this
-		// dialog, and the models manager on a phone, which picks its models in the selector
-		SIDEBAR_ACTIONS_ITEMS.filter(
-			(item) =>
-				item.action &&
-				item.action !== SidebarAction.SEARCH &&
-				uiStore.isSidebarActionShown(item.action) &&
-				(item.action !== SidebarAction.MANAGE_MODELS || !deviceStore.isMobile)
-		)
-			.map((item) => ({
-				icon: item.icon,
-				id: `action-${item.action}`,
-				keys: item.keys,
-				label: item.tooltip,
-				run: () => close(() => onAction?.(item.action!))
-			}))
-			.filter((entry) => matches(entry.label))
-	);
-
 	// the settings a query finds, as the settings show them for this server: those named by it
 	// first, then those it finds in their help or their section
 	const settingEntries = $derived.by((): SearchEntry[] => {
@@ -381,11 +351,6 @@
 		const found = searchSettingsSections(
 			settingsSearchSections({
 				apiKeyRequired: serverStore.asksForApiKey !== false,
-				mcpServersShown: settingsChatSections(
-					agentMode.fromServer,
-					toolsStore.isSourceEnabled(ToolSource.MCP),
-					false
-				).some((section) => section.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS),
 				serverOffersTools: agentMode.fromServer
 			}),
 			query,
@@ -415,6 +380,8 @@
 	});
 
 	// your own chats first; the Hub answers last, so it comes last and never moves a row above it
+	// a chat title that has the query comes first, then the models it names, then the chats
+	// that only mention it in their messages
 	const sections = $derived<SearchSection[]>(
 		[
 			{
@@ -426,21 +393,20 @@
 			...(archivedEntries.length > 0
 				? [{ entries: archivedEntries, id: 'archived', title: 'Archived' }]
 				: []),
+			{ entries: suggestedEntries, id: 'suggested', title: 'Suggested models' },
+			{
+				entries: hubEntries,
+				id: 'hub',
+				loading: hubSearch.isSearching && !!needle,
+				title: 'On Hugging Face'
+			},
 			{
 				entries: contentEntries,
 				id: 'messages',
 				loading: contentSearch.isSearching && !!needle,
 				title: 'In messages'
 			},
-			{ entries: suggestedEntries, id: 'suggested', title: 'Suggested models' },
-			{ entries: actionEntries, id: 'actions', title: 'Actions' },
-			{ entries: settingEntries, id: 'settings', title: SETTINGS_SEARCH_TEXT.SECTION },
-			{
-				entries: hubEntries,
-				id: 'hub',
-				loading: hubSearch.isSearching && !!needle,
-				title: 'On Hugging Face'
-			}
+			{ entries: settingEntries, id: 'settings', title: SETTINGS_SEARCH_TEXT.SECTION }
 			// the Chats section stays for its archive toggle even with no chat of its own to show
 		].filter((section) => section.entries.length > 0 || section.loading || section.archivedToggle)
 	);
@@ -518,26 +484,6 @@
 	}
 </script>
 
-{#snippet hint(label: string, keys: (string | Component)[])}
-	<span class="flex items-center gap-1.5">
-		{label}
-
-		<span class="flex items-center gap-1">
-			{#each keys as Key, index (index)}
-				<kbd
-					class="inline-flex h-5 min-w-5 items-center justify-center rounded border border-border/60 px-1 font-sans text-caption"
-				>
-					{#if typeof Key === 'string'}
-						{Key}
-					{:else}
-						<Key class={ICON_CLASS_XS} />
-					{/if}
-				</kbd>
-			{/each}
-		</span>
-	</span>
-{/snippet}
-
 {#snippet row(entry: SearchEntry, index: number | null, isActive: boolean)}
 	<button
 		aria-selected={isActive}
@@ -583,10 +529,6 @@
 			</span>
 		{/if}
 
-		{#if entry.keys && !deviceStore.isMobile}
-			<KeyboardShortcutInfo class="opacity-100" keys={entry.keys} />
-		{/if}
-
 		{#if index !== null}
 			<CornerDownLeft
 				class="{ICON_CLASS_SM} shrink-0 max-md:hidden text-muted-foreground {isActive
@@ -597,40 +539,7 @@
 	</button>
 {/snippet}
 
-{#snippet search()}
-	<div class="border-b border-divider px-4 py-3">
-		<div class="flex items-center gap-2">
-			<input
-				bind:this={inputRef}
-				bind:value={query}
-				aria-activedescendant={entries.length > 0 && !selectedModel
-					? `search-result-${activeIndex}`
-					: undefined}
-				aria-controls="search-results"
-				aria-expanded="true"
-				autocomplete="off"
-				class="h-10 min-w-0 flex-1 border-0 bg-transparent px-1 text-title font-normal outline-none placeholder:text-muted-foreground focus:outline-none focus-visible:ring-0"
-				oninput={() => {
-					highlighted = 0;
-					selectedModel = null;
-					expandedSection = null;
-				}}
-				onkeydown={handleKeydown}
-				placeholder="Search"
-				role="combobox"
-				spellcheck={false}
-			/>
-
-			<ActionIcon
-				ariaLabel="Close search"
-				class="size-8 shrink-0 text-muted-foreground"
-				icon={X}
-				iconSize={ICON_CLASS_DEFAULT}
-				onclick={() => handleOpenChange(false)}
-			/>
-		</div>
-	</div>
-
+{#snippet detail()}
 	{#if selectedModel}
 		<!-- the picked repo stays in sight; picking it again goes back to the results -->
 		<div class="border-b border-divider p-2" role="listbox">
@@ -641,121 +550,104 @@
 		<div class="min-h-0 flex-1 overflow-y-auto pr-6">
 			<ModelsDiscoverDetailsContainer compact modelId={selectedModel.label} />
 		</div>
-	{:else}
-		<div class="min-h-0 flex-1 overflow-y-auto p-2" id="search-results" role="listbox">
-			{#if expandedSection}
-				<!-- the other categories are a click away again -->
+	{/if}
+{/snippet}
+
+<SearchDialog
+	bind:inputRef
+	bind:open
+	bind:query
+	activeDescendant={entries.length > 0 ? `search-result-${activeIndex}` : undefined}
+	class={SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU}
+	detail={selectedModel ? detail : undefined}
+	{emptyMessage}
+	isEmpty={visibleSections.length === 0}
+	onEscapeKeydown={(event) => {
+		// Esc steps back from a picked repo, then from a single category, before it closes
+		if (!selectedModel && !expandedSection) return;
+
+		event.preventDefault();
+
+		if (selectedModel) clearSelectedModel();
+		else collapseSection();
+	}}
+	onInput={() => {
+		highlighted = 0;
+		selectedModel = null;
+		expandedSection = null;
+	}}
+	onKeydown={handleKeydown}
+	onOpenChange={handleOpenChange}
+>
+	{#if expandedSection}
+		<!-- the other categories are a click away again -->
+		<button
+			class="mb-1 flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground max-md:rounded-xl max-md:py-3 max-md:text-body"
+			onclick={collapseSection}
+			type="button"
+		>
+			<ArrowLeft class="{ICON_CLASS_DEFAULT} shrink-0" />
+
+			<span class="min-w-0 flex-1 truncate">All results</span>
+		</button>
+	{/if}
+
+	{#each visibleSections as section, sectionIndex (section.id)}
+		{@const offset = visibleSections
+			.slice(0, sectionIndex)
+			.reduce((total, previous) => total + previous.entries.length, 0)}
+
+		<div class="flex flex-col gap-0.5 {sectionIndex > 0 ? 'mt-3' : ''}" role="group">
+			<p class="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5 text-label-sm text-muted-foreground">
+				{section.title}
+
+				{#if section.loading}
+					<Loader2 aria-label="Searching" class="{ICON_CLASS_XS} animate-spin" />
+				{/if}
+			</p>
+
+			{#each section.entries as entry, entryIndex (entry.id)}
+				{@const index = offset + entryIndex}
+				{@const isActive = index === activeIndex && !deviceStore.isMobile}
+
+				<!-- a phone has no keyboard to move a highlight with: no row is lit there -->
+				{@render row(entry, index, isActive)}
+			{/each}
+
+			{#if section.hasMore}
+				<!-- the rest of this category, on its own, with the way back above it -->
 				<button
-					class="mb-1 flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground max-md:rounded-xl max-md:py-3 max-md:text-body"
-					onclick={collapseSection}
+					class="mt-0.5 flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground max-md:rounded-xl max-md:py-3 max-md:text-body"
+					onclick={() => showSection(section.id)}
 					type="button"
 				>
-					<ArrowLeft class="{ICON_CLASS_DEFAULT} shrink-0" />
+					<ChevronDown class="{ICON_CLASS_DEFAULT} shrink-0" />
 
-					<span class="min-w-0 flex-1 truncate">All results</span>
+					<span class="min-w-0 flex-1 truncate">Show more</span>
 				</button>
 			{/if}
 
-			{#each visibleSections as section, sectionIndex (section.id)}
-				{@const offset = visibleSections
-					.slice(0, sectionIndex)
-					.reduce((total, previous) => total + previous.entries.length, 0)}
+			{#if section.archivedToggle}
+				<!-- the filed-away chats a query matched, one click away -->
+				<button
+					class="text-muted-foreground hover:text-foreground flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm transition-colors max-md:rounded-xl max-md:py-3"
+					onclick={() => {
+						showArchived = !showArchived;
+						highlighted = 0;
+					}}
+					type="button"
+				>
+					<Archive class="{ICON_CLASS_DEFAULT} shrink-0" />
 
-				<div class="flex flex-col gap-0.5 {sectionIndex > 0 ? 'mt-3' : ''}" role="group">
-					<p
-						class="flex items-center gap-1.5 px-2.5 pt-1 pb-1.5 text-label-sm text-muted-foreground"
-					>
-						{section.title}
-
-						{#if section.loading}
-							<Loader2 aria-label="Searching" class="{ICON_CLASS_XS} animate-spin" />
+					<span class="min-w-0 flex-1 truncate">
+						{#if showArchived}
+							Hide archived
+						{:else}
+							Show {archivedMatchConversations.length} archived
 						{/if}
-					</p>
-
-					{#each section.entries as entry, entryIndex (entry.id)}
-						{@const index = offset + entryIndex}
-						{@const isActive = index === activeIndex && !deviceStore.isMobile}
-
-						<!-- a phone has no keyboard to move a highlight with: no row is lit there -->
-						{@render row(entry, index, isActive)}
-					{/each}
-
-					{#if section.hasMore}
-						<!-- the rest of this category, on its own, with the way back above it -->
-						<button
-							class="mt-0.5 flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground max-md:rounded-xl max-md:py-3 max-md:text-body"
-							onclick={() => showSection(section.id)}
-							type="button"
-						>
-							<ChevronDown class="{ICON_CLASS_DEFAULT} shrink-0" />
-
-							<span class="min-w-0 flex-1 truncate">Show more</span>
-						</button>
-					{/if}
-
-					{#if section.archivedToggle}
-						<!-- the filed-away chats a query matched, one click away -->
-						<button
-							class="text-muted-foreground hover:text-foreground flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-body-sm transition-colors max-md:rounded-xl max-md:py-3"
-							onclick={() => {
-								showArchived = !showArchived;
-								highlighted = 0;
-							}}
-							type="button"
-						>
-							<Archive class="{ICON_CLASS_DEFAULT} shrink-0" />
-
-							<span class="min-w-0 flex-1 truncate">
-								{#if showArchived}
-									Hide archived
-								{:else}
-									Show {archivedMatchConversations.length} archived
-								{/if}
-							</span>
-						</button>
-					{/if}
-				</div>
-			{:else}
-				<p class="px-3 py-12 text-center text-body-sm text-muted-foreground">{emptyMessage}</p>
-			{/each}
+					</span>
+				</button>
+			{/if}
 		</div>
-	{/if}
-
-	<div
-		class="flex items-center gap-5 border-t border-divider px-4 py-2.5 text-caption text-muted-foreground max-md:hidden"
-	>
-		{#if selectedModel}
-			{@render hint('Back', ['Esc'])}
-		{:else}
-			{@render hint('Close', ['Esc'])}
-
-			{@render hint('Navigate', [ArrowUp, ArrowDown])}
-
-			<span class="ml-auto">{@render hint('Open', [CornerDownLeft])}</span>
-		{/if}
-	</div>
-{/snippet}
-
-<!-- like every dialog, a phone shows it full screen -->
-<Dialog.Root onOpenChange={handleOpenChange} {open}>
-	<Dialog.Content
-		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full {SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU} md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
-		onEscapeKeydown={(event) => {
-			// Esc steps back from a picked repo, then from a single category, before it closes
-			if (!selectedModel && !expandedSection) return;
-
-			event.preventDefault();
-
-			if (selectedModel) clearSelectedModel();
-			else collapseSection();
-		}}
-		onOpenAutoFocus={(event) => {
-			event.preventDefault();
-			inputRef?.focus();
-		}}
-	>
-		<Dialog.Title class="sr-only">Search</Dialog.Title>
-
-		{@render search()}
-	</Dialog.Content>
-</Dialog.Root>
+	{/each}
+</SearchDialog>

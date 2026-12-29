@@ -1,7 +1,7 @@
 #include "common-context.cuh"
 #include "sleep.cuh"
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
 // %globaltimer is a nanosecond wall clock, unlike clock64() it is unaffected by the SM clock and by frequency scaling
 static __device__ __forceinline__ uint64_t globaltimer_ns() {
@@ -30,4 +30,4 @@ void ggml_cuda_op_sleep(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ABORT("GGML_OP_SLEEP requires the %%globaltimer register, which is only available on CUDA");
 }
 
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)

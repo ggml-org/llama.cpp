@@ -8,6 +8,7 @@
  */
 
 import {
+	DEFAULT_REASONING_EFFORT,
 	FAVORITE_MODELS_LOCALSTORAGE_KEY,
 	HIDDEN_MODELS_LOCALSTORAGE_KEY,
 	MODEL_GROUP_OPEN_LOCALSTORAGE_KEY,
@@ -16,7 +17,7 @@ import {
 	RECENT_MODEL_LIMIT,
 	RECENT_MODELS_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
-import { ReasoningEffort, ServerModelSource, ServerModelStatus } from '#lib/enums/index.ts';
+import { ServerModelSource, ServerModelStatus } from '#lib/enums/index.ts';
 import { HuggingFaceService } from '#lib/services/huggingface.service.ts';
 import { ModelsService } from '#lib/services/models.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -477,11 +478,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 
 			if (options?.recordRecent) this.recordRecentModel(modelId);
 
-			// reasoning levels belong to the model that answered: another model in the chat starts at Default
+			// reasoning levels belong to the model that answered: another model in the chat starts at Medium
 			const conversationModel = getConversationModel(conversationsStore.activeMessages);
 
 			if (conversationModel && conversationModel !== option.model) {
-				void conversationsStore.preferences.setReasoningEffort(ReasoningEffort.DEFAULT);
+				void conversationsStore.preferences.setReasoningEffort(DEFAULT_REASONING_EFFORT);
 			}
 		} finally {
 			this.updating = false;
@@ -684,12 +685,11 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 						capabilities: rawCapabilities.filter((value: unknown): value is string =>
 							Boolean(value)
 						),
-						// 0 is the server's way of leaving the trained context unknown; a
-						// model-mode listing reports it as meta.n_ctx_train instead
+						// a model-mode listing only reports the usable context as meta.n_ctx
 						contextLength:
 							item.context_length ||
-							(typeof item.meta?.n_ctx_train === 'number' && item.meta.n_ctx_train > 0
-								? item.meta.n_ctx_train
+							(typeof item.meta?.n_ctx === 'number' && item.meta.n_ctx > 0
+								? item.meta.n_ctx
 								: undefined),
 						description: details?.description,
 						details: details?.details,

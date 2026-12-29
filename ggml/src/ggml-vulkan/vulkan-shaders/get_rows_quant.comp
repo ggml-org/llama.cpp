@@ -6,13 +6,15 @@
 #include "generic_binary_head.glsl"
 #include "dequant_funcs.glsl"
 
-layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint WG_X = 512;
+layout(constant_id = 2) const uint WG_Y = 1;
+layout(local_size_x_id = 1, local_size_y_id = 2, local_size_z = 1) in;
 
 void main() {
     const uint i00 = (gl_GlobalInvocationID.x)*2;
 
 #ifdef NEEDS_INIT_IQ_SHMEM
-    init_iq_shmem(gl_WorkGroupSize);
+    init_iq_shmem(uvec3(WG_X * WG_Y, 1, 1));
 #endif
 
     if (i00 >= p.ne00) {

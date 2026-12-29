@@ -107,6 +107,7 @@ See the `add-new-model` skill and `docs/development/HOWTO-add-model.md` for the 
 - Don't hack RoPE with a custom sin/cos implementation. If `ggml_rope_ext` genuinely can't express it, that's an issue for discussion, not a PR.
 - In `src/models/`, apply RoPE with `build_rope(cur, pos, il)`, not a direct `ggml_rope_ext`/`ggml_rope_multi` call (see #31683). Per-layer differences go in a `get_rope_params` override: the KV-cache K-shift reads the same params, so a direct call lets the graph and the shift drift apart. The remaining direct calls (deepseek4/41, dflash, sensenova-u1) are not a pattern to copy.
 - Test the quantized-KV path (`-ctk`/`-ctv q8_0`), not just default f16 - new speculative/attention features silently break there.
+- New decision model (`/v1/systemone`): run `scripts/server-test-decision.py -- -m <model.gguf> [--mmproj <mmproj.gguf>]` and report the result. It sends many request shapes (long prompts, many questions and options, images, audio, concurrent requests) with `GGML_SCHED_DEBUG_REALLOC=1`, so a graph realloc or crash shows up. Add a tiny model of it to `TINY_DECISION_MODELS` in `tools/server/tests/utils.py` so the server tests cover it.
 - Preserve existing explanatory comments about model-specific quirks when copying code; note the provenance ("copied from X, with Y added").
 - Remove dead code/branches left over from adapting a reference implementation.
 

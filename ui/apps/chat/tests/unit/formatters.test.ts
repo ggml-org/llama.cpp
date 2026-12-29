@@ -15,15 +15,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 describe('formatContextLength', () => {
 	it('shows a dash when no value is known', () => {
-		expect(formatContextLength([])).toBe('-');
+		expect(formatContextLength(null)).toBe('-');
 	});
 
 	it('prints the value with thousands separators', () => {
-		expect(formatContextLength([8192])).toBe('8,192 tokens');
+		expect(formatContextLength(8192)).toBe('8,192 tokens');
 	});
 
-	it('pairs the configured context with the supported one', () => {
-		expect(formatContextLength([8192, 131072])).toBe('8,192 / 131,072 tokens');
+	it('marks an upper bound', () => {
+		expect(formatContextLength(131072, true)).toBe('up to 131,072 tokens');
 	});
 });
 

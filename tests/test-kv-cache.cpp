@@ -23,6 +23,33 @@ int main() {
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
     }
 
+    {
+        llama_kv_cells cells;
+        cells.resize(128);
+        auto add = [&](uint32_t i, llama_pos pos, llama_seq_id seq) {
+            cells.pos_set(i, pos);
+            cells.seq_add(i, seq);
+        };
+
+        add(70, 10, 0);
+        cells.seq_add(70, 1);
+        add(71, 11, 0);
+        add( 2, 12, 0);
+        add( 5, 10, 1);
+        add( 4, 12, 1);
+
+        std::vector<int32_t> rows(5*5);
+        cells.get_seq_cells({ {{0}, -1}, {{1}, -1}, {{0}, 11}, {{2}, -1}, {{0, 1}, -1} }, rows.data(), 5);
+        const std::vector<int32_t> expected = {
+            70, 71,  2, -1, -1,
+             5, 70,  4, -1, -1,
+            71,  2, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+             2,  4,  5, 70, 71,
+        };
+        GGML_ASSERT(rows == expected);
+    }
+
     llama_backend_init();
 
     {
@@ -34,7 +61,7 @@ int main() {
         }, &errors);
 
         for (llm_arch arch : { LLM_ARCH_DEEPSEEK2, LLM_ARCH_DEEPSEEK32, LLM_ARCH_DEEPSEEK4,
-                LLM_ARCH_DEEPSEEK41, LLM_ARCH_GLM_DSA, LLM_ARCH_GLM5_NEXT, LLM_ARCH_DOTS3NOTE,
+                LLM_ARCH_DEEPSEEK41, LLM_ARCH_GLM_DSA, LLM_ARCH_GLM_LOOP, LLM_ARCH_GLM5_NEXT, LLM_ARCH_DOTS3NOTE,
                 LLM_ARCH_MISTRAL_LARGE4, LLM_ARCH_HY_V4, LLM_ARCH_MINIMAX_M3, LLM_ARCH_QWEN4EXP,
                 LLM_ARCH_DFLASH }) {
             std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));

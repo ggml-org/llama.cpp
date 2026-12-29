@@ -11,10 +11,17 @@ static constexpr bool ggml_hrx_tune_valid(const ggml_hrx_tune & t) {
             return false;
         }
     }
-    const bool wg_size = t.elementwise_wg_size >= 64 && t.elementwise_wg_size <= 1024 && t.elementwise_wg_size % 64 == 0;
+    if (t.soft_max_values_per_lane < 1) {
+        return false;
+    }
+    const bool wg_size = t.elementwise_wg_size >= 64 && t.elementwise_wg_size <= 1024 && t.elementwise_wg_size % 64 == 0 &&
+                         t.norm_wg_size >= 64 && t.norm_wg_size <= 1024 && t.norm_wg_size % 64 == 0;
     const bool stream  = t.stream_wg_per_cu >= 0 && t.stream_wg_per_cu <= 16;
     const bool concat  = t.concat_tile == 16 || t.concat_tile == 32 || t.concat_tile == 64;
-    return wg_size && concat && stream;
+    const bool rms_lanes = t.rms_norm_lanes_max == 16 || t.rms_norm_lanes_max == 32 || t.rms_norm_lanes_max == 64;
+    // The rows kernel has at most 8 vectors of 4 values for each lane.
+    const bool rms_rows  = t.rms_norm_rows_max <= 2048 && t.rms_norm_rows_max <= 32 * t.rms_norm_lanes_max;
+    return wg_size && concat && stream && rms_rows && rms_lanes;
 }
 
 // Tuned on gfx1151.
@@ -32,8 +39,12 @@ static constexpr ggml_hrx_tune ggml_hrx_tune_rdna3_5 = [] {
         };
     }
     t.elementwise_wg_size = 256;
+    t.norm_wg_size        = 256;
     t.concat_tile         = 32;
     t.stream_wg_per_cu    = 0;
+    t.rms_norm_rows_max   = 2048;
+    t.rms_norm_lanes_max  = 64;
+    t.soft_max_values_per_lane = 8;
     return t;
 }();
 

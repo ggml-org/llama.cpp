@@ -50,3 +50,9 @@ The files read and modified, the searches and the commands run are listed after 
 	TOOL_CALL_CUT_ERROR:
 		'The response reached its output limit in the middle of a tool call, so the call did not run. Raise Max tokens in Settings and try again.'
 } as const;
+
+/** The context panel's switch for compacting on its own. */
+export const AUTO_COMPACT_LABEL = 'Auto-compact';
+/** When it acts, beside the switch. */
+export const AUTO_COMPACT_HINT = (budgetPercent: number): string =>
+	`after a run past ${budgetPercent}%`;

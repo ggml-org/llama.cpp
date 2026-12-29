@@ -32,11 +32,11 @@ Story: `Llama Chat/Navigation/SidebarNavigation`.
 
 ## Settings
 
-<Figure n={1} caption="Settings: the first page, a section, and the MCP servers from the Agentic section.">
+<Figure n={1} caption="Settings: the first page, Advanced settings, and a section such as MCP.">
 	<SheetFlow flow={SETTINGS_FLOW} />
 </Figure>
 
-The first page has the theme as three tiles, then one row per section. A section's page lists its fields in groups: switches, pickers and numbers as rows, a prompt or a choice of one as a group of its own, with the help text under the label. Back returns to where the page below was scrolled.
+The first page has the theme as three tiles and the essential settings, then an Advanced settings row that opens one row per section. A section's page lists its fields in groups: switches, pickers and numbers as rows, a prompt or a choice of one as a group of its own, with the help text under the label. Back returns to where the page below was scrolled.
 
 <Figure n={2} caption="The Tools section is three pages deep: the groups, one group's tools, one tool.">
 	<SheetFlow flow={SETTINGS_TOOLS_FLOW} />
@@ -62,7 +62,7 @@ Stories: `Llama Chat/Chat/ChatForm/ChatFormActionAddDrawer`.
 	<SheetFlow flow={MODELS_FLOW} />
 </Figure>
 
-The sheet opens short, with up to six models: the chat's, the one that transcribes dictation, then the loaded, favorite and recent ones. A tap switches the chat to a model and loads it if need be. Holding a row opens its menu: Unload, Use for dictation on a model that hears (Keep for dictation on the one picked automatically, Pick dictation model automatically on the one chosen), or More details over the sheet. The search stays at the sheet's foot, under the reasoning effort, and shows its results in place at full height.
+The sheet opens short, with up to six models: the chat's, the one that transcribes dictation, then the loaded, favorite and recent ones. A tap switches the chat to a model and loads it if need be. Holding a row opens its menu: Unload, Use for dictation on a model that hears (Keep for dictation on the one picked automatically, Pick dictation model automatically on the one chosen), or More details over the sheet. The search stays at the sheet's foot and shows its results in place at full height.
 
 Stories: `Llama Chat/Models/ModelsSelectorSheet`.
 

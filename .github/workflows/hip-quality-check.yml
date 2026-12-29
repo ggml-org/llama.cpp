@@ -319,3 +319,11 @@ jobs:
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
           save: true
+
+      # TODO: temporary workaround, remove once devlab handles this itself
+      # See https://github.com/ggml-org/llama.cpp/actions/runs/49756162526/job/153279390060
+      - name: Return workspace ownership to the runner account
+        if: always()
+        run: |
+          owner=$(stat -c %u:%g /__w)
+          chown -R "$owner" /__w

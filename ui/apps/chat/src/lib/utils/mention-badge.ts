@@ -103,19 +103,11 @@ export function getMentionBadgeIconPaths(path: string): readonly string[] {
 		: MENTION_BADGE_FILE_ICON_PATHS;
 }
 
-export function getMentionBadgeLabel(
-	name: string,
-	path: string,
-	showFullPath: boolean,
-	home?: string | null
-): string {
-	if (!showFullPath) return name;
-
+/** The full path a mention badge shows on hover, with a known home as a tilde. */
+export function getMentionBadgeTitle(path: string, home?: string | null): string {
 	const decoded = decodeFileLinkPath(path.replace(/\/+$/, ''));
 
-	if (!decoded) return name;
-
-	return abbreviateHome(decoded, home);
+	return decoded ? abbreviateHome(decoded, home) : path;
 }
 
 /**

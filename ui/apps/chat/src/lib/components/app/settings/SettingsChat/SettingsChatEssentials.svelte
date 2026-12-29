@@ -106,7 +106,7 @@
 				</div>
 
 				<Textarea
-					class="min-h-18 w-full"
+					class="min-h-63 w-full"
 					id={field.key}
 					name={field.key}
 					onblur={handleTextChange}

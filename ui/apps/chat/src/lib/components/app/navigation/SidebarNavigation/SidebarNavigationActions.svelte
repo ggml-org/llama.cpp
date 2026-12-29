@@ -4,7 +4,6 @@
 	import { KeyboardShortcutInfo } from '#lib/components/app/index.ts';
 	import {
 		ICON_CLASS_DEFAULT,
-		KEY_GAP_REACH_CLASS,
 		KEY_HOVER_FILL_CLASS,
 		SIDEBAR_ACTIONS_ITEMS,
 		SIDEBAR_ROW_HOVER_CLASS
@@ -30,6 +29,13 @@
 
 	/** What a tooltip hands its trigger: attributes and handlers, the click handler among them. */
 	type TriggerProps = Record<string, unknown> & { onclick?: (event: MouseEvent) => void };
+
+	// each one answers the pointer over half the gap above and below it too, so the hover fill
+	// passes straight to the next one
+	const ROW_CLASS =
+		'relative md:h-(--sidebar-action-height) md:after:absolute md:after:inset-x-0 md:after:inset-y-[calc(var(--row-gap)/-2)]';
+	const RAIL_KEY_CLASS =
+		'relative size-(--rail-key-size) md:after:absolute md:after:inset-x-0 md:after:inset-y-[calc(var(--rail-gap)/-2)]';
 
 	let {
 		class: className,
@@ -94,9 +100,9 @@
 	<Button
 		{...triggerProps}
 		aria-label={rail ? item.tooltip : undefined}
-		class="transition-[scale] backdrop-blur-none! {KEY_GAP_REACH_CLASS} {rail
-			? `size-9 rounded-full ${KEY_HOVER_FILL_CLASS}`
-			: `${SIDEBAR_ROW_HOVER_CLASS} w-full min-w-9 justify-between px-2 md:h-9.5 hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body`} {isActive
+		class="transition-[scale] backdrop-blur-none! {rail
+			? `${RAIL_KEY_CLASS} rounded-full ${KEY_HOVER_FILL_CLASS}`
+			: `${ROW_CLASS} ${SIDEBAR_ROW_HOVER_CLASS} w-full min-w-9 justify-between px-2 md:px-(--sidebar-row-padding) hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body`} {isActive
 			? 'selected-row-surface text-accent-foreground'
 			: ''}"
 		href={item.route}
@@ -114,7 +120,7 @@
 		{#if rail}
 			{@render itemIcon(item.icon)}
 		{:else}
-			<span class="flex min-w-0 items-center gap-2 px-0.5 max-md:gap-3.5">
+			<span class="flex min-w-0 items-center gap-2.5 max-md:gap-3.5 max-md:px-0.5">
 				{@render itemIcon(item.icon)}
 
 				<span class="min-w-0 truncate opacity-(--sidebar-fade)">{item.tooltip}</span>
@@ -127,8 +133,12 @@
 	</Button>
 {/snippet}
 
-<!-- rows and the rail's round keys keep a slight gap, which each one's reach covers, so the hover fill still passes straight to the next one; a row is a little taller than a key and its gap that much smaller, which keeps each icon in one place -->
-<div class="{className} flex flex-col {rail ? 'md:gap-1 md:py-0.5' : 'md:gap-0.5 md:py-px'}">
+<!-- the rail pads its end by what its rows lack, so both are as tall and what follows stays in place -->
+<div
+	class="{className} sidebar-actions flex flex-col {rail
+		? 'md:gap-(--rail-gap) md:pt-[calc(var(--rail-gap)/2)] md:pb-[calc((var(--rail-gap)-var(--row-gap))/2)]'
+		: 'md:gap-(--row-gap) md:pt-[calc(var(--row-gap)/2)]'}"
+>
 	{#each actions as item (item.tooltip)}
 		<div>
 			{#if rail}
@@ -149,3 +159,12 @@
 		</div>
 	{/each}
 </div>
+
+<style>
+	.sidebar-actions {
+		--row-gap: 0.125rem;
+		--rail-key-size: 2.25rem;
+		/* a rail key is smaller than a row: its gap takes the difference, which keeps each icon in one place */
+		--rail-gap: calc(var(--sidebar-action-height) + var(--row-gap) - var(--rail-key-size));
+	}
+</style>

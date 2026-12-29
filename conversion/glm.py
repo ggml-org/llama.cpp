@@ -334,7 +334,7 @@ class GlmMoeDsaModel(DeepseekV2Model):
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
 
     def index_tensors(self, remote_hf_model_id: str | None = None):
-        type(self)._n_main_layers = self.hparams["num_hidden_layers"]
+        type(self)._n_main_layers = self.hparams.get("text_config", self.hparams)["num_hidden_layers"]
         return super().index_tensors(remote_hf_model_id=remote_hf_model_id)
 
     @classmethod
@@ -381,6 +381,28 @@ class GlmMoeDsaModel(DeepseekV2Model):
         if (indexer_types := self.hparams.get("indexer_types")) is not None:
             indexer_types = [t == "full" for t in indexer_types]
             self.gguf_writer.add_indexer_types(indexer_types)
+
+
+@ModelBase.register("GlmLoopForConditionalGeneration")
+@ModelBase.example("zai-org/GLM-5.4-BF16")
+class GlmLoopModel(GlmMoeDsaModel):
+    model_arch = gguf.MODEL_ARCH.GLM_LOOP
+    no_mtp = True
+    supports_mtp_export = False
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        hp = self.hparams
+        start = hp["loop_prelude_layers"]
+        end = start + hp["loop_layers"]
+        if end + hp["loop_coda_layers"] != self.block_count:
+            raise ValueError("Inconsistent GLM loop layer counts")
+        if any(t not in ("full", "shared") for t in hp["indexer_types"]):
+            raise ValueError("Unsupported GLM loop indexer type")
+        self.gguf_writer.add_loop_start(start)
+        self.gguf_writer.add_loop_end(end)
+        self.gguf_writer.add_loop_count(hp["loop_cycles"])
+        self.gguf_writer.add_sliding_window(hp["loop_swa_window"])
 
 
 @ModelBase.register("SolarOpenForCausalLM")

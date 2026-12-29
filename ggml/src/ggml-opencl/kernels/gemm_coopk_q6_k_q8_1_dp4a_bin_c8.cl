@@ -212,3 +212,132 @@ kernel void kernel_gemm_coopk_q6_k_q8_1_dp4a_bin_c8(
     }
 #undef COK_STORE_COL
 }
+
+// Same GEMM for the 64-row tiled q6_K layout (kernel_convert_block_q6_k_tiled_ns), which keeps the
+// e-order packing of the bin layout: only the weight, scale and d addressing differ.
+// A workgroup covers four tiles; lane i takes row i of each, so every load is contiguous across lanes.
+// Codes and scales are loaded per 16-value half: whole-block loads push the kernel past the register
+// budget and cost 30% on the 262144x5376 head.
+kernel void kernel_gemm_coopk_q6_k_q8_1_dp4a_tiled_c8(
+    global const uint   * src0_ql,
+    global const uint   * src0_qh,
+    global const char   * src0_s,
+    global const half   * src0_d,
+    read_only image1d_buffer_t src1_qa,
+    read_only image1d_buffer_t src1_ds,
+    global float * dst,
+    ulong offsetd,
+    int m,
+    int k,
+    int n_no_padding,
+    uchar  mask_c0,
+    int ksplit
+) {
+    dst = (global float *)((global char *)dst + offsetd);
+
+    const int sg   = get_local_id(1);
+    const int lane = get_local_id(0);
+    const int ks   = get_group_id(1);
+
+    const int ntiles = m >> 6;
+    const int t0 = get_group_id(0) * 4;
+    // Tiles past the end recompute the last one and do not store.
+    const int ta = min(t0 + 0, ntiles - 1), tb1 = min(t0 + 1, ntiles - 1);
+    const int tc = min(t0 + 2, ntiles - 1), td  = min(t0 + 3, ntiles - 1);
+    const int nb  = k / 256;
+    const int k_t = k >> 4;
+    const int fence = (int)(mask_c0 >> 6) - 3;
+
+    const int nslice = ksplit * COOPK_NSG;
+    const int b_beg  = ks * COOPK_NSG + sg;
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+    float8 acc2 = (float8)(0.0f), acc3 = (float8)(0.0f);
+
+    for (int sb = b_beg; sb < nb; sb += nslice) {
+        const int b0 = ta * nb + sb, b1 = tb1 * nb + sb, b2 = tc * nb + sb, b3 = td * nb + sb;
+        const half4 scd = (half4)(src0_d[b0 * 64 + lane], src0_d[b1 * 64 + lane],
+                                  src0_d[b2 * 64 + lane], src0_d[b3 * 64 + lane]);
+        for (int jb = 0; jb < 8; ++jb) {
+            const int blk = sb * 8 + jb;
+            const float8 da = convert_float8(as_half8(read_imageui(src1_ds, 3 * blk)));
+            const char2 s0 = vload2(0, src0_s + (b0 * 64 + lane) * 16 + jb * 2);
+            const char2 s1 = vload2(0, src0_s + (b1 * 64 + lane) * 16 + jb * 2);
+            const char2 s2 = vload2(0, src0_s + (b2 * 64 + lane) * 16 + jb * 2);
+            const char2 s3 = vload2(0, src0_s + (b3 * 64 + lane) * 16 + jb * 2);
+
+            for (int h = 0; h < 2; ++h) {
+                const int at = (blk << 1) + h;
+                // ql: 4 uints per lane per block; qh: 4 uints per lane per pair of blocks.
+                const int qo = jb * 256 + lane * 4 + h * 2;
+                const int ho = (jb >> 1) * 256 + lane * 4 + (jb & 1) * 2 + h;
+                const uint2 x0 = vload2(0, src0_ql + b0 * 2048 + qo), x1 = vload2(0, src0_ql + b1 * 2048 + qo);
+                const uint2 x2 = vload2(0, src0_ql + b2 * 2048 + qo), x3 = vload2(0, src0_ql + b3 * 2048 + qo);
+
+                const uint4 l01 = (uint4)(x0.s0, x1.s0, x2.s0, x3.s0);
+                const uint4 l23 = (uint4)(x0.s1, x1.s1, x2.s1, x3.s1);
+                const uint4 hq  = (uint4)(src0_qh[b0 * 1024 + ho], src0_qh[b1 * 1024 + ho],
+                                          src0_qh[b2 * 1024 + ho], src0_qh[b3 * 1024 + ho]);
+
+                const ushort4 bl0 = (ushort4)((ushort)l01.s0, (ushort)l01.s1, (ushort)l01.s2, (ushort)l01.s3);
+                const ushort4 bl1 = (ushort4)((ushort)(l01.s0 >> 16), (ushort)(l01.s1 >> 16), (ushort)(l01.s2 >> 16), (ushort)(l01.s3 >> 16));
+                const ushort4 bl2 = (ushort4)((ushort)l23.s0, (ushort)l23.s1, (ushort)l23.s2, (ushort)l23.s3);
+                const ushort4 bl3 = (ushort4)((ushort)(l23.s0 >> 16), (ushort)(l23.s1 >> 16), (ushort)(l23.s2 >> 16), (ushort)(l23.s3 >> 16));
+                const uchar4  bh0 = (uchar4)((uchar)hq.s0, (uchar)hq.s1, (uchar)hq.s2, (uchar)hq.s3);
+                const uchar4  bh1 = (uchar4)((uchar)(hq.s0 >> 8), (uchar)(hq.s1 >> 8), (uchar)(hq.s2 >> 8), (uchar)(hq.s3 >> 8));
+                const uchar4  bh2 = (uchar4)((uchar)(hq.s0 >> 16), (uchar)(hq.s1 >> 16), (uchar)(hq.s2 >> 16), (uchar)(hq.s3 >> 16));
+                const uchar4  bh3 = (uchar4)((uchar)(hq.s0 >> 24), (uchar)(hq.s1 >> 24), (uchar)(hq.s2 >> 24), (uchar)(hq.s3 >> 24));
+
+                COK_UNPACK(0) COK_UNPACK(1) COK_UNPACK(2) COK_UNPACK(3)
+
+                int8 d0 = (int8)(0), d1 = (int8)(0), d2 = (int8)(0), d3 = (int8)(0);
+                COK_DOT_COL(0, at) COK_DOT_COL(1, at) COK_DOT_COL(2, at) COK_DOT_COL(3, at)
+                const int at4 = at + (d0.s0 & fence);
+                COK_DOT_COL(4, at4) COK_DOT_COL(5, at4) COK_DOT_COL(6, at4) COK_DOT_COL(7, at4)
+
+                const float8 sa = convert_float8(as_half8(read_imageui(src1_ds, 3 * blk + 1 + h)));
+                const float8 sm = sa * -32.0f;
+                const float s0f = (float)(h ? s0.s1 : s0.s0) * (float)scd.s0;
+                const float s1f = (float)(h ? s1.s1 : s1.s0) * (float)scd.s1;
+                const float s2f = (float)(h ? s2.s1 : s2.s0) * (float)scd.s2;
+                const float s3f = (float)(h ? s3.s1 : s3.s0) * (float)scd.s3;
+                acc0 = mad(mad(da, convert_float8(d0), sm), s0f, acc0);
+                acc1 = mad(mad(da, convert_float8(d1), sm), s1f, acc1);
+                acc2 = mad(mad(da, convert_float8(d2), sm), s2f, acc2);
+                acc3 = mad(mad(da, convert_float8(d3), sm), s3f, acc3);
+            }
+        }
+    }
+
+    local float8 reduceLM[COK_SG * (COOPK_NSG - 1)];
+    float8 out0 = (float8)(0.0f), out1 = (float8)(0.0f);
+    float8 out2 = (float8)(0.0f), out3 = (float8)(0.0f);
+#define COK_REDUCE(accv, outv) \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (sg > 0) { reduceLM[(sg - 1) * COK_SG + lane] = (accv); } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (sg == 0) { \
+        float8 sum = (accv); \
+        for (int s = 0; s < COOPK_NSG - 1; s++) { sum += reduceLM[s * COK_SG + lane]; } \
+        (outv) = sum; \
+    }
+    COK_REDUCE(acc0, out0)
+    COK_REDUCE(acc1, out1)
+    COK_REDUCE(acc2, out2)
+    COK_REDUCE(acc3, out3)
+#undef COK_REDUCE
+
+#define COK_STORE_C(c, outv) if ((c) < n_no_padding) { o[(c) * m] = (outv).s##c; }
+#define COK_STORE_TILE(r, outv) \
+    if (t0 + (r) < ntiles) { \
+        global float * o = dst + (t0 + (r)) * 64 + lane; \
+        COK_STORE_C(0, outv) COK_STORE_C(1, outv) COK_STORE_C(2, outv) COK_STORE_C(3, outv) \
+        COK_STORE_C(4, outv) COK_STORE_C(5, outv) COK_STORE_C(6, outv) COK_STORE_C(7, outv) \
+    }
+    if (sg == 0) {
+        dst += (size_t)ks * (size_t)m * (size_t)n_no_padding;
+        COK_STORE_TILE(0, out0) COK_STORE_TILE(1, out1) COK_STORE_TILE(2, out2) COK_STORE_TILE(3, out3)
+    }
+#undef COK_STORE_TILE
+#undef COK_STORE_C
+}

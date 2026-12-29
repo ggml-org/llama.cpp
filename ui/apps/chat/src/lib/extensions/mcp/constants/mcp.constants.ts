@@ -89,23 +89,17 @@ export const MCP_STATUS_LAMP_CLASS = {
 	WAITING: 'status-lamp orb-warning'
 } as const;
 
-/** What a server card's sign-in row says, for an OAuth server and for the Hugging Face account. */
+/** What a server card's sign-in row says, for an OAuth server. */
 export const MCP_SIGN_IN_TEXT = {
 	CANCEL: 'Cancel',
 	FINISH: 'Finish signing in',
 	FINISH_DETAIL: 'In the window that opened.',
-	HF_DETAIL: 'Lets this server act as you on the Hugging Face Hub.',
-	HF_SIGNED_IN_DETAIL: 'This server uses your Hugging Face account.',
-	HF_TITLE: 'Use your Hugging Face account',
 	OPTIONAL: 'Works without signing in',
 	REQUIRED: 'Sign in required',
 	REQUIRED_DETAIL: 'This server works only once you sign in.',
 	SIGN_IN: 'Sign in',
-	SIGN_IN_AGAIN: 'Sign in again',
-	SIGN_IN_AGAIN_DETAIL: 'To let this server use your Hugging Face account.',
 	SIGN_OUT: 'Sign out',
 	SIGNED_IN: 'Signed in',
-	signedInAs: (name: string) => `Signed in as ${name}`,
 	withHost: (host: string) => `With ${host}.`
 } as const;
 

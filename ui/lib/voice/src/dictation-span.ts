@@ -23,6 +23,7 @@ export class DictationSpan {
 	// characters at the start of the stretch that the user edited, kept as they are
 	private kept = 0;
 	private length = 0;
+	private original = '';
 	// characters of the dictated text the stretch shows
 	private shown = 0;
 	private start: number;
@@ -43,17 +44,22 @@ export class DictationSpan {
 	 */
 	apply(value: string, text: string): string {
 		const body = text.slice(this.handedOver).trim();
+
+		if (!body && this.original) return value;
+
 		const before = value.slice(0, this.start + this.kept);
 		const after = value.slice(this.start + this.length);
 		// no space before text that goes on with punctuation, e.g. ", and then"
 		const lead =
+			!this.original &&
 			body &&
 			before &&
 			!VOICE_TRAILING_SPACE_PATTERN.test(before) &&
 			!VOICE_CLOSING_PUNCTUATION_PATTERN.test(body)
 				? ' '
 				: '';
-		const trail = body && after && !VOICE_LEADING_SPACE_PATTERN.test(after) ? ' ' : '';
+		const trail =
+			!this.original && body && after && !VOICE_LEADING_SPACE_PATTERN.test(after) ? ' ' : '';
 		const inserted = lead + body + trail;
 
 		this.length = this.kept + inserted.length;
@@ -62,8 +68,10 @@ export class DictationSpan {
 		return before + inserted + after;
 	}
 
-	constructor(value: string, caret: number) {
+	constructor(value: string, caret: number, to = caret) {
 		this.start = Math.max(0, Math.min(caret, value.length));
+		this.original = value.slice(this.start, Math.max(this.start, to));
+		this.length = this.original.length;
 	}
 
 	/** Follows an edit the user made, `previous` to `next`. */
@@ -83,6 +91,7 @@ export class DictationSpan {
 			this.userEdited = true;
 		} else {
 			// typed into the dictated text: it is theirs now, what comes next goes after it
+			this.original = '';
 			this.handedOver = this.shown;
 			this.start = to <= end ? end + delta : from + insert.length;
 			this.length = 0;
@@ -91,7 +100,7 @@ export class DictationSpan {
 
 	/** Takes the stretch out of `value`, as a cancelled dictation leaves the message. */
 	remove(value: string): string {
-		const next = value.slice(0, this.start) + value.slice(this.start + this.length);
+		const next = value.slice(0, this.start) + this.original + value.slice(this.start + this.length);
 
 		this.length = 0;
 

@@ -100,7 +100,7 @@ std::string server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk) 
     int64_t victim_last_used = 0;
     for (const auto & m : models.mapping) {
         // a busy model is mid-request, one still coming up has no request to finish
-        if (m.second.req_count != 0 || !m.second.meta.is_ready_or_sleep()) {
+        if (!m.second.can_evict()) {
             continue;
         }
         // already on its way out, or a queued request wants it
@@ -181,7 +181,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     int n_running  = 0;
     int n_stopping = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.occupies_slot()) {
             n_running++;
             if (models.stopping_models.count(m.first)) {
                 n_stopping++;
@@ -196,7 +196,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
             continue;
         }
         auto it = models.mapping.find(e.model_id);
-        if (it != models.mapping.end() && !it->second.meta.is_running()) {
+        if (it != models.mapping.end() && !it->second.occupies_slot()) {
             n_claimed++;
         }
     }
@@ -229,7 +229,7 @@ void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
 size_t server_models_sched::count_running() {
     size_t count = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.occupies_slot()) {
             count++;
         }
     }
@@ -253,7 +253,7 @@ bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, con
     }
     bool any_running = false;
     for (const auto & m : models.mapping) {
-        if (m.second.meta.is_running()) {
+        if (m.second.occupies_slot()) {
             any_running = true;
             break;
         }

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -410,19 +411,41 @@ struct case_rollback_bound : ctx_test {
     }
 };
 
-// decode a prompt into seq 0, share its cells with a second sequence, then keep decoding both
+// decode a prompt into seq 0, share its cells with the other sequences, then keep decoding all of them
 struct case_shared_seq_reserve : ctx_test {
+    enum share_mode {
+        SHARE_CP,          // seq_cp of the prompt
+        SHARE_CP_FULL,     // same, and the sequences hold more tokens together than the cache has cells
+        SHARE_TOKENS_FULL, // same, with the prompt decoded as tokens of all the sequences
+    };
+
+    explicit case_shared_seq_reserve(share_mode mode_) : mode(mode_) {}
+
     test_group group() const override { return TEST_GROUP_RS; }
 
-    const char * name() const override { return "shared"; }
+    const char * name() const override {
+        return mode == SHARE_CP ? "shared" : mode == SHARE_CP_FULL ? "shared_full" : "shared_tokens";
+    }
 
     const char * description() const override {
-        return "sequences sharing cells keep decoding correctly after a seq_cp";
+        return mode == SHARE_CP      ? "sequences sharing cells keep decoding correctly after a seq_cp" :
+               mode == SHARE_CP_FULL ? "sequences sharing most cells of the cache keep decoding correctly after a seq_cp" :
+                                       "sequences sharing most cells of the cache keep decoding correctly after tokens of all sequences";
     }
 
     std::string skip_reason(model_run & mr) const override {
         if (arch_reserves_single_seq(mr.model)) {
             return "the shared-seq batch is a multi-seq graph";
+        }
+
+        if (mode == SHARE_TOKENS_FULL) {
+            char arch_name[64] = {};
+            llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+
+            // of the models with a pool list per sequence, qwen4exp does not take such tokens (PLE n-gram embeddings)
+            if (llama_arch_from_string(arch_name) != LLM_ARCH_GLM5_NEXT) {
+                return "covers the pool list of glm5-next";
+            }
         }
 
         return ctx_test::skip_reason(mr);
@@ -431,9 +454,11 @@ struct case_shared_seq_reserve : ctx_test {
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
 
-        constexpr uint32_t n_seqs     = 2;
-        constexpr uint32_t n_prompt   = 128;
-        constexpr uint32_t n_continue = 32;
+        const bool full = mode != SHARE_CP;
+
+        const uint32_t n_seqs     = full ? 4 : 2;
+        const uint32_t n_prompt   = full ? 192 : 128;
+        const uint32_t n_continue = full ? 16 : 32;
 
         ctx_opts opts;
         opts.n_ctx      = 256;
@@ -447,13 +472,26 @@ struct case_shared_seq_reserve : ctx_test {
             return case_result::fail();
         }
 
-        if (!decode_gen(ctx.get(), n_vocab, 0, 0, (llama_pos) n_prompt)) {
-            TLOG_ERR("%s: prompt decode failed\n", __func__);
-            return case_result::fail();
-        }
+        if (mode == SHARE_TOKENS_FULL) {
+            std::vector<llama_seq_id> seq_ids(n_seqs);
+            std::iota(seq_ids.begin(), seq_ids.end(), 0);
 
-        // this is what llama-batched-bench does for -pps
-        llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+            common_batch batch(ctx.get());
+            for (llama_pos pos = 0; pos < (llama_pos) n_prompt; ++pos) {
+                batch.add(gen_token(n_vocab, 0, pos), pos, seq_ids, false);
+            }
+            CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "shared prompt decode failed");
+        } else {
+            if (!decode_gen(ctx.get(), n_vocab, 0, 0, (llama_pos) n_prompt)) {
+                TLOG_ERR("%s: prompt decode failed\n", __func__);
+                return case_result::fail();
+            }
+
+            // this is what llama-batched-bench does for -pps
+            for (uint32_t s = 1; s < n_seqs; ++s) {
+                llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, (llama_seq_id) s, -1, -1);
+            }
+        }
 
         for (uint32_t i = 0; i < n_continue; ++i) {
             const llama_pos pos = (llama_pos) (n_prompt + i);
@@ -481,10 +519,12 @@ struct case_shared_seq_reserve : ctx_test {
             }
         }
 
-        TLOG_INF("%s: shared-seq decode succeeded (%u tokens after seq_cp)\n", __func__, n_continue*n_seqs);
+        TLOG_INF("%s: shared-seq decode succeeded (%u tokens after the shared prompt)\n", __func__, n_continue*n_seqs);
 
         return case_result::pass();
     }
+
+    const share_mode mode;
 };
 
 // decode, clear the memory without wiping it and decode again: the first ubatch after the clear reads zeroed states, the
@@ -541,7 +581,9 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_rollback>());
     cases.push_back(std::make_unique<case_rollback_bound>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
-    cases.push_back(std::make_unique<case_shared_seq_reserve>());
+    cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_CP));
+    cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_CP_FULL));
+    cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_TOKENS_FULL));
     cases.push_back(std::make_unique<case_clear>());
 
     return cases;

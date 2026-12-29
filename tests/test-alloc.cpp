@@ -453,6 +453,26 @@ static void test_view_inplace() {
     GGML_ASSERT(backend.context->allocated_total() <= 24);
 }
 
+// Check that a split GLU reuses the memory of its gate input
+static void test_glu_inplace() {
+    dummy_backend backend      = dummy_backend_init(64);
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[5];
+    x[0] = make_input_1d(ctx, 4);               // chunk 0, [0, 16)
+    x[1] = make_input_1d(ctx, 4);               // chunk 0, [16, 32)
+    x[2] = ggml_scale(ctx, x[0], 2.0f);         // reuse (inplace scale)
+    x[3] = ggml_scale(ctx, x[1], 2.0f);         // reuse (inplace scale)
+    x[4] = ggml_swiglu_split(ctx, x[2], x[3]);  // reuse (inplace glu)
+    assign_names(ctx);
+
+    ggml_gallocr_ptr galloc = allocate_graph(graph, x[4], &backend.buffer_type);
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+    check_max_size(ctx);
+    GGML_ASSERT(backend.context->allocated_total() <= 32);
+}
+
 static void test_reuse_and_free() {
     dummy_backend backend      = dummy_backend_init(40);
     auto [ctx, graph, ctx_ptr] = make_context();
@@ -497,6 +517,33 @@ static void test_merge_free_block(size_t max_buffer_size) {
     check_no_overlap(graph);
     check_max_size(ctx);
     GGML_ASSERT(backend.context->allocated_total() <= 32 + 32 + 24);
+}
+
+// Check that freeing a zero-size tensor whose address lies inside a free block does not stop that block from merging with its neighbours
+static void test_free_zero_size() {
+    dummy_backend backend      = dummy_backend_init(SIZE_MAX);
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[10];
+    x[0]  = make_input_with_size(ctx, 16);      // [0, 16)
+    x[1]  = make_input_1d(ctx, 0);              // zero-size, at 16
+    x[2]  = make_input_with_size(ctx, 16);      // [16, 32)
+    x[3]  = ggml_pad(ctx, x[0], 1, 0, 0, 0);    // [32, 56), frees x0
+    x[4]  = ggml_cont(ctx, x[1]);               // x1 is visited before x2, so it is allocated at 16
+    x[5]  = ggml_pad(ctx, x[2], 1, 0, 0, 0);    // [56, 80), frees x2: [0, 32) is free
+    x[6]  = ggml_cont(ctx, x[1]);               // frees x1 inside the free block [0, 32)
+    x[7]  = ggml_concat(ctx, x[3], x[5], 0);    // [80, 120), frees x3 and x5: [0, 80) is free
+    x[8]  = ggml_mean(ctx, x[7]);               // [0, 8), frees x7: [8, inf) is free
+    x[9]  = ggml_pad(ctx, x[8], 31, 0, 0, 0);   // 128 bytes, fits at 8
+    assign_names(ctx);
+
+    for (int i : { 3, 4, 5, 6 }) {
+        ggml_build_forward_expand(graph, x[i]);
+    }
+    ggml_gallocr_ptr galloc = allocate_graph(graph, x[9], &backend.buffer_type);
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+    GGML_ASSERT(backend.context->allocated_total() <= 136);
 }
 
 // Check that previously allocated but freed memory is preferred over allocating
@@ -1414,9 +1461,11 @@ int main() {
     run("test_not_enough_chunks", test_not_enough_chunks);
     run("test_fill_leftover_space", test_fill_leftover_space);
     run("test_view_inplace", test_view_inplace);
+    run("test_glu_inplace", test_glu_inplace);
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });
+    run("test_free_zero_size", test_free_zero_size);
     run("test_prefer_already_allocated_memory", test_prefer_already_allocated_memory);
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);

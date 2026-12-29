@@ -14,6 +14,7 @@
 		SIDEBAR_FLUSH_ROWS_CLASS,
 		SIDEBAR_ROW_HOVER_CLASS,
 		SIDEBAR_SECTION_IDS,
+		SIDEBAR_SECTION_LIST_CLASS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
 	} from '#lib/constants/index.ts';
@@ -91,7 +92,7 @@
 <!-- a group is a section like Pinned and Recent: its chats show here only,
      and a chat dropped anywhere on it joins the group -->
 <SidebarNavigationDropZone
-	class="flex min-w-0 flex-col gap-4 md:gap-0"
+	class="flex min-w-0 flex-col"
 	highlighted={contextMenuOpen || dropdownOpen}
 	holds={(convId) => items.some(({ conversation }) => conversation.id === convId)}
 	onDrop={handleDrop}
@@ -138,7 +139,9 @@
 
 	<Collapsible.Root {open}
 		><Collapsible.Content>
-			<ul class="flex w-full min-w-0 flex-col {SIDEBAR_FLUSH_ROWS_CLASS} {className}">
+			<ul
+				class="flex w-full min-w-0 flex-col {SIDEBAR_SECTION_LIST_CLASS} {SIDEBAR_FLUSH_ROWS_CLASS} {className}"
+			>
 				{#each shownItems as { conversation, depth } (conversation.id)}
 					<li
 						transition:fade={uiStore.sidebarRowTransition(sectionId)}
@@ -149,7 +152,7 @@
 				{:else}
 					<li>
 						<button
-							class="w-full rounded-lg px-2 py-1.5 md:py-1.75 text-left text-caption text-muted-foreground transition-colors hover:text-foreground {SIDEBAR_ROW_HOVER_CLASS}"
+							class="w-full rounded-lg px-2 py-1.5 md:px-(--sidebar-row-padding) md:py-1.75 text-left text-caption text-muted-foreground transition-colors hover:text-foreground {SIDEBAR_ROW_HOVER_CLASS}"
 							onclick={() => void startChat()}
 							type="button"
 						>

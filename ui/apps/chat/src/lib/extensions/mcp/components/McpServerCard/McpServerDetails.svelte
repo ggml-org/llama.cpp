@@ -10,7 +10,6 @@
 	} from '#lib/extensions/mcp/components/index.ts';
 	import McpServerBackButton from '#lib/extensions/mcp/components/McpServerBackButton.svelte';
 	import { useMcpServerView } from '#lib/extensions/mcp/components/McpServerCard/mcp-server-view.svelte.ts';
-	import McpServerCardHuggingFace from '#lib/extensions/mcp/components/McpServerCard/McpServerCardHuggingFace.svelte';
 	import McpServerCardSignIn from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignIn.svelte';
 	import McpServerCardToken from '#lib/extensions/mcp/components/McpServerCard/McpServerCardToken.svelte';
 	import McpServerDetailsSection from '#lib/extensions/mcp/components/McpServerCard/McpServerDetailsSection.svelte';
@@ -92,7 +91,7 @@
 
 <!-- one server, a level below the list: everything its card leaves out -->
 <div class="flex flex-col gap-6 pb-4">
-	<McpServerBackButton class="-mb-2" onclick={onBack} />
+	<McpServerBackButton class="mb-2" onclick={onBack} />
 
 	<div class="flex flex-col gap-4 p-2">
 		<header class="flex items-start justify-between gap-3">
@@ -133,7 +132,7 @@
 			</p>
 		{/if}
 
-		<McpServerCardSignIn connected={view.isConnected} {server} />
+		<McpServerCardSignIn connected={view.isConnected} {server} showOptional />
 
 		<McpServerCardToken
 			connected={view.isConnected}
@@ -141,8 +140,6 @@
 			onEdit={startEditing}
 			{server}
 		/>
-
-		<McpServerCardHuggingFace {server} />
 	</div>
 
 	{#if isEditing}

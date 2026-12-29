@@ -6,12 +6,15 @@
 	import SidebarNavigationSelectionBar from './SidebarNavigationSelectionBar.svelte';
 	import SidebarNavigationShowMore from './SidebarNavigationShowMore.svelte';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
-	import { FolderPlus, MoreHorizontal, Pin } from '@lucide/svelte';
+	import { FolderPlus, MoreHorizontal } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import {
 		SIDEBAR_FLUSH_ROWS_CLASS,
+		SIDEBAR_LIST_SCROLLER_ATTRIBUTE,
 		SIDEBAR_SECTION_IDS,
+		SIDEBAR_SECTION_LIST_CLASS,
 		SIDEBAR_SECTION_PREVIEW_COUNT,
+		SIDEBAR_SECTION_RADIUS_CLASS,
 		SIDEBAR_SHOW_MORE_ROW_CLASS
 	} from '#lib/constants/index.ts';
 	import { SidebarSectionKind } from '#lib/enums/index.ts';
@@ -24,6 +27,7 @@
 	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
 	import { buildConversationTree } from '#lib/utils/index.ts';
+	import { untrack } from 'svelte';
 	import { flip } from 'svelte/animate';
 	import { fade } from 'svelte/transition';
 
@@ -144,17 +148,80 @@
 		return [...savedSections].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
 	});
 
+	let listRoot: HTMLElement | undefined = $state();
+	let recentList: HTMLElement | undefined = $state();
+
+	// Recent takes the room the sidebar has left: as many rows as fit above its "Show more" row,
+	// never fewer than the other sections show
+	let recentPreviewCount = $state(SIDEBAR_SECTION_PREVIEW_COUNT);
+
+	function fitRecent() {
+		const scroller = listRoot?.closest<HTMLElement>(`[${SIDEBAR_LIST_SCROLLER_ATTRIBUTE}]`);
+		const firstRow = recentList?.firstElementChild;
+		const last = listRoot?.lastElementChild;
+
+		if (
+			!scroller ||
+			!(firstRow instanceof HTMLElement) ||
+			!last ||
+			uiStore.isSidebarSectionExpanded(SIDEBAR_SECTION_IDS.RECENT) ||
+			sidebarDragStore.sectionId ||
+			sidebarDragStore.convId
+		) {
+			return;
+		}
+
+		const rowHeight = firstRow.offsetHeight;
+
+		if (rowHeight === 0) return;
+
+		const contentBottom =
+			last.getBoundingClientRect().bottom -
+			scroller.getBoundingClientRect().top +
+			scroller.scrollTop;
+		const room =
+			scroller.clientHeight - parseFloat(getComputedStyle(scroller).paddingBottom) - contentBottom;
+		const shownRows = Math.min(recentPreviewCount, unpinnedConversations.length);
+
+		recentPreviewCount = Math.max(
+			SIDEBAR_SECTION_PREVIEW_COUNT,
+			shownRows + Math.floor(room / rowHeight)
+		);
+	}
+
+	$effect(() => {
+		const scroller = listRoot?.closest(`[${SIDEBAR_LIST_SCROLLER_ATTRIBUTE}]`);
+
+		if (!listRoot || !scroller || typeof ResizeObserver === 'undefined') return;
+
+		// the sections come and go with pins and groups
+		void sections;
+
+		const observer = new ResizeObserver(() => fitRecent());
+
+		observer.observe(scroller);
+
+		for (const child of listRoot.children) observer.observe(child);
+
+		return () => observer.disconnect();
+	});
+
+	$effect(() => {
+		void unpinnedConversations.length;
+		void uiStore.isSidebarSectionExpanded(SIDEBAR_SECTION_IDS.RECENT);
+		untrack(fitRecent);
+	});
+
 	// a section lists its first chats until its "Show more" row opens all of it
 	function previewOf<T extends { conversation: DatabaseConversation }>(
 		sectionId: string,
-		items: T[]
+		items: T[],
+		count = SIDEBAR_SECTION_PREVIEW_COUNT
 	): T[] {
 		// a dragged chat leaves its section until it is dropped somewhere
 		const shown = items.filter(({ conversation }) => conversation.id !== sidebarDragStore.convId);
 
-		return uiStore.isSidebarSectionExpanded(sectionId)
-			? shown
-			: shown.slice(0, SIDEBAR_SECTION_PREVIEW_COUNT);
+		return uiStore.isSidebarSectionExpanded(sectionId) ? shown : shown.slice(0, count);
 	}
 
 	function findConversation(convId: string) {
@@ -208,8 +275,11 @@
 <!-- rows and headings open their own menus; anywhere else, down to the empty
      space under the last section, offers the same actions as the Recent heading -->
 <ContextMenuActions bind:open={listMenuOpen} actions={recentActions} disabled={isSelectionMode}>
-	<!-- a phone spaces its sections a little wider than the rows inside them; on a wider screen the sections touch, the space between them being their own padding, so the pointer is always over one -->
-	<div class="flex flex-1 flex-col gap-7 md:gap-0">
+	<!-- a phone spaces its sections a little wider than the rows inside them; on a wider screen one slight gap keeps their surfaces apart, and the first one off the sidebar's actions -->
+	<div
+		bind:this={listRoot}
+		class="flex flex-1 flex-col gap-7 md:gap-(--sidebar-section-gap) md:pt-(--sidebar-section-gap)"
+	>
 		{#each sections as section (section.id)}
 			{@const isDragged = section.id === sidebarDragStore.sectionId}
 
@@ -222,10 +292,10 @@
 				}}
 				style:transform={isDragged ? `translateY(${sidebarDragStore.sectionOffset}px)` : undefined}
 				class={[
-					// inset like the rows, which then reach the sides of the section's surface
-					'md:mx-2',
+					// inset less than the sidebar's actions by the section's own padding, which keeps its rows in line with them
+					'md:mx-[calc(var(--sidebar-padding)-var(--sidebar-section-padding))]',
 					// opaque under its tint, so the sections it passes do not show through
-					isDragged && 'sidebar-drag-surface relative z-20 rounded-lg',
+					isDragged && ['sidebar-drag-surface relative z-20', SIDEBAR_SECTION_RADIUS_CLASS],
 					isDragged &&
 						sidebarDragStore.settling &&
 						'transition-transform duration-200 ease-out-quint'
@@ -267,8 +337,8 @@
 	</div>
 </ContextMenuActions>
 
-{#snippet showMore(sectionId: string, total: number)}
-	{#if total > SIDEBAR_SECTION_PREVIEW_COUNT}
+{#snippet showMore(sectionId: string, total: number, count = SIDEBAR_SECTION_PREVIEW_COUNT)}
+	{#if total > count}
 		<!-- only an opened section is long enough for its row to need to stick -->
 		<li class={uiStore.isSidebarSectionExpanded(sectionId) ? SIDEBAR_SHOW_MORE_ROW_CLASS : 'p-0'}>
 			<SidebarNavigationShowMore
@@ -306,16 +376,16 @@
 
 {#snippet pinnedSection()}
 	<SidebarNavigationDropZone
-		class="flex flex-col gap-4 md:gap-0"
+		class="flex flex-col"
 		holds={(convId) => isPinned(convId)}
 		onDrop={handleDropPinned}
 		sectionId={SIDEBAR_SECTION_IDS.PINNED}
+		tinted
 	>
 		{#snippet heading()}
 			<div class="whitespace-nowrap {className}">
 				<SidebarNavigationSectionHeading
 					dragId={SIDEBAR_SECTION_IDS.PINNED}
-					icon={Pin}
 					label="Pinned"
 					onToggle={() => uiStore.toggleSidebarSection(SIDEBAR_SECTION_IDS.PINNED)}
 					open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.PINNED)}
@@ -325,7 +395,9 @@
 
 		<Collapsible.Root open={uiStore.isSidebarSectionOpen(SIDEBAR_SECTION_IDS.PINNED)}
 			><Collapsible.Content>
-				<ul class="flex w-full min-w-0 flex-col {SIDEBAR_FLUSH_ROWS_CLASS} {className}">
+				<ul
+					class="flex w-full min-w-0 flex-col {SIDEBAR_SECTION_LIST_CLASS} {SIDEBAR_FLUSH_ROWS_CLASS} {className}"
+				>
 					{#each previewOf(SIDEBAR_SECTION_IDS.PINNED, pinnedConversations) as { conversation, depth } (conversation.id)}
 						<li
 							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.PINNED)}
@@ -384,11 +456,12 @@
 			><Collapsible.Content>
 				<!-- the empty note is no row, so it keeps its own height -->
 				<ul
-					class="flex w-full min-w-0 flex-col {conversations.length
+					bind:this={recentList}
+					class="flex w-full min-w-0 flex-col {SIDEBAR_SECTION_LIST_CLASS} {conversations.length
 						? SIDEBAR_FLUSH_ROWS_CLASS
 						: ''}"
 				>
-					{#each previewOf(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations) as { conversation, depth } (conversation.id)}
+					{#each previewOf(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations, recentPreviewCount) as { conversation, depth } (conversation.id)}
 						<li
 							transition:fade={uiStore.sidebarRowTransition(SIDEBAR_SECTION_IDS.RECENT)}
 							class="group/item relative p-0"
@@ -403,7 +476,11 @@
 						</li>
 					{/if}
 
-					{@render showMore(SIDEBAR_SECTION_IDS.RECENT, unpinnedConversations.length)}
+					{@render showMore(
+						SIDEBAR_SECTION_IDS.RECENT,
+						unpinnedConversations.length,
+						recentPreviewCount
+					)}
 				</ul>
 			</Collapsible.Content></Collapsible.Root
 		>

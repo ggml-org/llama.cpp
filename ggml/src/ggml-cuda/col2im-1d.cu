@@ -15,6 +15,8 @@ static __global__ void col2im_1d_kernel(
         const int OC, const int K, const int K_OC,
         const int s0, const int p0, const int total) {
 
+    GGML_UNUSED(OC);
+
     const int idx = threadIdx.x + blockIdx.x * blockDim.x;
     if (idx >= total) return;
 

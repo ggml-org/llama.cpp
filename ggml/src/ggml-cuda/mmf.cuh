@@ -200,7 +200,7 @@ static __global__ void mul_mat_f(
 #pragma unroll
         for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
 #pragma unroll
-            for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
+            for (int i1 = 0; i1 < (int) (sizeof(sum)/sizeof(sum[0])); ++i1) {
                 const int i = i0 + i1*warp_size + threadIdx.x;
 
                 sum[i1] += buf_iw[j*kiw + i];
@@ -208,7 +208,7 @@ static __global__ void mul_mat_f(
         }
 
 #pragma unroll
-        for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
+        for (int i0 = 0; i0 < (int) (sizeof(sum)/sizeof(sum[0])); ++i0) {
             dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
         }
     }
@@ -474,7 +474,7 @@ static __global__ void mul_mat_f_ids(
 #pragma unroll
         for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
 #pragma unroll
-            for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
+            for (int i1 = 0; i1 < (int) (sizeof(sum)/sizeof(sum[0])); ++i1) {
                 const int i = i0 + i1*warp_size + threadIdx.x;
 
                 sum[i1] += buf_iw[j * kiw + i];
@@ -488,7 +488,7 @@ static __global__ void mul_mat_f_ids(
             if (token < ncols_dst_total) {
                 const int slot = (int) qrm.y;
 #pragma unroll
-                for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
+                for (int i0 = 0; i0 < (int) (sizeof(sum)/sizeof(sum[0])); ++i0) {
                     dst[slot * stride_channel_dst + token * stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
                 }
             }
@@ -796,22 +796,22 @@ static void mul_mat_f_switch_rows_per_block(
 #define DECL_MMF_CASE_EXTERN(cols) DECL_MMF_CASE_ALL(extern, cols)
 #define DECL_MMF_CASE(cols)        DECL_MMF_CASE_ALL(, cols)
 
-DECL_MMF_CASE_EXTERN(1);
-DECL_MMF_CASE_EXTERN(2);
-DECL_MMF_CASE_EXTERN(3);
-DECL_MMF_CASE_EXTERN(4);
-DECL_MMF_CASE_EXTERN(5);
-DECL_MMF_CASE_EXTERN(6);
-DECL_MMF_CASE_EXTERN(7);
-DECL_MMF_CASE_EXTERN(8);
-DECL_MMF_CASE_EXTERN(9);
-DECL_MMF_CASE_EXTERN(10);
-DECL_MMF_CASE_EXTERN(11);
-DECL_MMF_CASE_EXTERN(12);
-DECL_MMF_CASE_EXTERN(13);
-DECL_MMF_CASE_EXTERN(14);
-DECL_MMF_CASE_EXTERN(15);
-DECL_MMF_CASE_EXTERN(16);
+DECL_MMF_CASE_EXTERN(1)
+DECL_MMF_CASE_EXTERN(2)
+DECL_MMF_CASE_EXTERN(3)
+DECL_MMF_CASE_EXTERN(4)
+DECL_MMF_CASE_EXTERN(5)
+DECL_MMF_CASE_EXTERN(6)
+DECL_MMF_CASE_EXTERN(7)
+DECL_MMF_CASE_EXTERN(8)
+DECL_MMF_CASE_EXTERN(9)
+DECL_MMF_CASE_EXTERN(10)
+DECL_MMF_CASE_EXTERN(11)
+DECL_MMF_CASE_EXTERN(12)
+DECL_MMF_CASE_EXTERN(13)
+DECL_MMF_CASE_EXTERN(14)
+DECL_MMF_CASE_EXTERN(15)
+DECL_MMF_CASE_EXTERN(16)
 #else
 #define DECL_MMF_CASE(ncols_dst)
 #endif

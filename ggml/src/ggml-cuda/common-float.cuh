@@ -32,6 +32,20 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
+#elif defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA))
+    // Prefer v_ldexp_f32 over 32-bit literals in VGPRs to preserve occupancy; RDNA uses bit-construct because v_ldexp_f32 is quarter-rate.
+    // Zero decodes naturally. Remap only 0x7F so the unrolled columns can share the weight decode.
+    x = x == 0x7Fu ? 0u : x;
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const float man = (float) ((x & 7u) | (exp ? 8u : 0u));
+    return ldexpf(man, max((int) exp - 11, -10));
+#elif defined(GGML_USE_HIP)
+    const uint32_t mag = x & 0x7Fu;
+    const uint32_t normal_bits = (mag << 20) + (119u << 23);
+    float normal;
+    memcpy(&normal, &normal_bits, sizeof(float));
+    const float res = (mag < 8u) ? (float) mag * (1.0f / 1024.0f) : normal;
+    return (x == 0x7Fu) ? 0.0f : res;
 #else
     if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
         return 0.0f;
@@ -54,6 +68,20 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
     __nv_fp8_e4m3 xf;
     xf.__x = x;
     return static_cast<float>(xf);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    // Use v_ldexp_f32 and inline constant -1 (0xFFFFFFFFu quiet NaN) to avoid holding 32-bit literals in VGPRs.
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const float man = (float) ((x & 7u) | (exp ? 8u : 0u));
+    float out = ldexpf(man, max((int) exp - 10, -9));
+    uint32_t out_bits;
+    memcpy(&out_bits, &out, sizeof(float));
+    out_bits |= uint32_t(x & 0x80u) << 24;
+    out_bits = ((x & 0x7Fu) == 0x7Fu) ? 0xFFFFFFFFu : out_bits;
+    memcpy(&out, &out_bits, sizeof(float));
+    return out;
+#elif defined(GGML_USE_HIP)
+    // Host side of a HIP build.
+    return ggml_f8_e4m3_to_fp32(x);
 #else
     const uint8_t magnitude = x & 0x7F;
     if (magnitude == 0x7F) {
@@ -120,6 +148,7 @@ static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {
 #else
      GGML_UNUSED(x);
      NO_DEVICE_CODE; // Used only for NVFP4 Scales for Activations, only for Blackwell
+     return 0;
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
 

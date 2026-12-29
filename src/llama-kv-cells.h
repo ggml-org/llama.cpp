@@ -452,7 +452,7 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
-    // get the lists of the cells that contain any of the sequences of each slice, in cell order
+    // list cells in position order for a single sequence, in cell order for a union of sequences
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped
     LLAMA_ATTRIBUTE_NOINLINE
@@ -468,6 +468,41 @@ public:
 
             int32_t * dst = data + s*n_per_seq;
             int32_t * end = dst + n_per_seq;
+
+            // reusing a freed cell must not change the order of the attention sum
+            if (slices[s].seq_ids.size() == 1) {
+                const llama_seq_id seq_id = slices[s].seq_ids.front();
+                const auto & sp = seq_pos[seq_id];
+
+                std::fill(dst, end, -1);
+                if (sp.empty()) {
+                    continue;
+                }
+
+                const llama_pos base = sp.begin()->first;
+                bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == int64_t(sp.size());
+                if (dense) {
+                    GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
+                    const auto & bits = seq_bits[seq_id];
+                    for (uint32_t w = 0; w < n_words; ++w) {
+                        for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                            const int32_t i = 64*w + ctz64(b);
+                            const int32_t j = pos[i] - base;
+                            dense &= dst[j] < 0;
+                            dst[j] = i;
+                        }
+                    }
+                }
+
+                // gaps and repeated positions can cancel out in the range check above
+                if (!dense) {
+                    for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+                        GGML_ASSERT(dst < end);
+                        *dst++ = it->second;
+                    }
+                }
+                continue;
+            }
 
             for (uint32_t w = 0; w < n_words; ++w) {
                 uint64_t word = 0;

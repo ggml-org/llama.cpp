@@ -272,7 +272,8 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
             }
             return result;
         }
-    } else if (is_val<value_array>(right_val)) {
+    }
+    if (is_val<value_array>(right_val)) {
         // case: 1 in [0, 1, 2]
         bool member = test_is_in();
         if (op.value == "in") {

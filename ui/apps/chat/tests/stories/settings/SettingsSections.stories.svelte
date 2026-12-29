@@ -23,9 +23,4 @@
 
 <Story args={{ initialSection: SETTINGS_SECTIONS.IMPORT_EXPORT.slug, open: true }} name="Data" />
 
-<Story
-	args={{ initialSection: SETTINGS_SECTIONS.SAMPLING_PENALTIES.slug, open: true }}
-	name="Sampling & Penalties"
-/>
-
 <Story args={{ initialSection: SETTINGS_SECTIONS.DEVELOPER.slug, open: true }} name="Developer" />

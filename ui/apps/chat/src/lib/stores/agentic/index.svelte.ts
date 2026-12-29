@@ -22,12 +22,7 @@ import {
 	type ToolContext,
 	type ToolResult
 } from '@ggml-org/llama-harness';
-import {
-	COMPACTION,
-	DEFAULT_AGENTIC_CONFIG,
-	NEWLINE,
-	SETTINGS_KEYS
-} from '#lib/constants/index.ts';
+import { COMPACTION, DEFAULT_AGENTIC_CONFIG, IMAGE, NEWLINE } from '#lib/constants/index.ts';
 import {
 	AUDIO_MIME_TO_EXTENSION,
 	DATA_URI_BASE64_REGEX,
@@ -740,7 +735,7 @@ class AgenticStore {
 					audio: modelsStore.props.modelSupportsAudio(effectiveModel),
 					vision: modelsStore.props.modelSupportsVision(effectiveModel)
 				},
-				settingsStore.getConfig(SETTINGS_KEYS.MAX_IMAGE_RESOLUTION)
+				IMAGE.MAX_MEGAPIXELS
 			)
 		};
 	}

@@ -98,6 +98,30 @@ Depending on the model configuration, tokenizer, code and tensors layout, you wi
 
 NOTE: Tensor names must end with `.weight` or `.bias` suffixes, that is the convention and several tools like `quantize` expect this to proceed the weights.
 
+#### BPE pre-tokenizer regex
+
+Compare the `pre_tokenizer` regex in `tokenizer.json` with the patterns in `llama_vocab_get_bpe_pre()` in [src/llama-vocab.cpp](../../src/llama-vocab.cpp). Most models use a similar pattern for contractions, words, numbers, punctuation and whitespace. For example, `llama3` and `qwen2` differ only in how they group digits.
+
+Reuse an existing pattern if it matches. Otherwise, start from the closest one and translate each alternative to C++ in the original order. Use `+` for concatenation and `|` for alternatives. Keep the original regex above each alternative, as in this excerpt from `llama3`:
+
+```cpp
+// [^\r\n\p{L}\p{N}]?\p{L}+
+(prefix + plus(L))
+    // \p{N}{1,3}
+    | rep(N, 1, 3)
+```
+
+The shared `spaces` pattern shows how to translate a negative lookahead. For example, given three spaces before a word, `\s+(?!\S)` matches the first two and leaves the third for the word:
+
+```cpp
+// \s*[\r\n]+
+(star(space) + plus(crlf))
+    // \s+(?!\S)
+    | (plus(space) + not_ahead(not_space))
+    // \s+
+    | plus(space)
+```
+
 ### 2. Define the model architecture in `llama.cpp`
 
 The model params and tensors layout must be defined in `llama.cpp` source files:
