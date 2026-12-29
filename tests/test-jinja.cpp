@@ -1132,9 +1132,48 @@ static void test_filters(testing & t) {
 
     test_template(t, "replace empty string between UTF-8 codepoints",
         "{{ s|replace('', '-') }}|{{ s.replace('', '-', 2) }}",
-        {{"s", "\u4e2d\u00e9a"}},
-        "-\u4e2d-\u00e9-a-|-\u4e2d-\u00e9a"
+        {{"s", "\u4e2d\u00e9\U0001F642a"}},
+        "-\u4e2d-\u00e9-\U0001F642-a-|-\u4e2d-\u00e9\U0001F642a"
     );
+
+    test_template(t, "replace complete UTF-8 matches with and without count",
+        "{{ s|replace(face, '') }}|{{ s.replace(face, 'x', 1) }}",
+        {{"s", "\U0001F642\u4e2d\U0001F642"}, {"face", "\U0001F642"}},
+        "\u4e2d|x\u4e2d\U0001F642"
+    );
+
+    if (!g_python_mode) {
+        // Raw UTF-8 fragments cannot be passed through JSON to Python.
+        test_template(t, "replace skips matches starting or ending inside a codepoint",
+            "{{ s|replace(lead, 'a') }}|{{ s.replace(tail, 'a') }}",
+            {{"s", "\u4e2d"}, {"lead", "\xe4"}, {"tail", "\xb8\xad"}},
+            "\u4e2d|\u4e2d"
+        );
+
+        test_template(t, "replace skips the last byte of a four-byte codepoint",
+            "{{ s.replace(tail, 'a') == s }}",
+            {{"s", "\U0001F642"}, {"tail", "\x82"}},
+            "True"
+        );
+
+        test_template(t, "replace skips the first three bytes of a four-byte codepoint",
+            "{{ (s|replace(prefix, 'a')) == s }}",
+            {{"s", "\U0001F642"}, {"prefix", "\xf0\x9f\x99"}},
+            "True"
+        );
+
+        test_template(t, "replace counts only matches at UTF-8 boundaries",
+            "{{ s.replace(lead, 'x', 1) }}",
+            {{"s", "\u4e2d\xe4"}, {"lead", "\xe4"}},
+            "\u4e2dx"
+        );
+
+        test_template(t, "replace empty string keeps a truncated UTF-8 sequence together",
+            "{{ s|replace('', '-') }}",
+            {{"s", "\xf0\x9f\x99"}},
+            "-\xf0\x9f\x99-"
+        );
+    }
 
     test_template(t, "length (count alias) list",
         "{{ items|count }}",

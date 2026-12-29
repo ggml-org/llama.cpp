@@ -804,6 +804,20 @@ static bool string_endswith(const std::string & str, const std::string & suffix)
     return str.compare(str.length() - suffix.length(), suffix.length(), suffix) == 0;
 }
 
+static bool is_utf8_boundary(std::string_view str, size_t pos) {
+    if (pos == str.size() || (str[pos] & 0xc0) != 0x80) {
+        return true;
+    }
+
+    // A stray continuation byte is a boundary unless a preceding sequence consumes it.
+    for (size_t back = 1; back <= 3 && back <= pos; ++back) {
+        if ((str[pos - back] & 0xc0) != 0x80) {
+            return common_parse_utf8_codepoint(str, pos - back).bytes_consumed <= back;
+        }
+    }
+    return true;
+}
+
 [[noreturn]] static value string_join_not_implemented(const func_args &) {
     throw not_implemented_exception("String join builtin not implemented");
 }
@@ -970,19 +984,32 @@ const func_builtins & value_string_t::get_builtins() const {
                             break;
                         }
                         const auto cp = common_parse_utf8_codepoint(str, pos);
-                        const size_t len = cp.status == utf8_parse_result::SUCCESS ? cp.bytes_consumed : 1;
-                        new_res.append(str, pos, len);
-                        pos += len;
+                        new_res.append(str, pos, cp.bytes_consumed);
+                        pos += cp.bytes_consumed;
                     }
                     new_res.append(str, pos);
                     str.swap(new_res);
                 } else {
+                    // Check boundaries in the original string, independent of the replacement text.
+                    std::string new_res;
+                    size_t last = 0;
                     while (count != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
-                        str.replace(pos, old_str.length(), new_str);
-                        pos += new_str.length();
+                        const size_t end = pos + old_str.size();
+                        if (!is_utf8_boundary(str, pos) || !is_utf8_boundary(str, end)) {
+                            ++pos;
+                            continue;
+                        }
+                        new_res.append(str, last, pos - last);
+                        new_res += new_str;
+                        last = end;
+                        pos = end;
                         if (count > 0) {
                             --count;
                         }
+                    }
+                    if (last != 0) {
+                        new_res.append(str, last);
+                        str.swap(new_res);
                     }
                 }
             }
