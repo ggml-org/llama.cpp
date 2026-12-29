@@ -715,9 +715,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
 
-    std::vector<int32_t> ids_to_sorted_host;
-    ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1);
+    std::vector<int32_t> ids_buf_host(2*ne_get_rows);
+    int32_t * ids_to_sorted_host   = ids_buf_host.data() + 0*ne_get_rows;
+    int32_t * ids_from_sorted_host = ids_buf_host.data() + 1*ne_get_rows;
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
@@ -731,48 +731,42 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    int64_t ne_sorted = 0;
-    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+    for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-            assert(expert_to_use >= -1 && expert_to_use < ne02);
+            GGML_ASSERT(expert_to_use >= -1 && expert_to_use < ne02);
             if (expert_to_use >= 0) {
                 tokens_per_expert[expert_to_use]++;
-                ne_sorted++;
             }
         }
     }
-    std::vector<int32_t> expert_offsets(ne02, 0);
-    int32_t acc = 0;
-    for (int64_t i02 = 0; i02 < ne02; ++i02) {
-        expert_offsets[i02] = acc;
-        acc += tokens_per_expert[i02];
+
+    std::vector<int32_t> expert_offsets(ne02);
+    int64_t ne_sorted = 0;
+    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
+        expert_offsets[i02] = ne_sorted;
+        ne_sorted += tokens_per_expert[i02];
     }
-    // the skipped slots have no sorted row, they take the zero row after the sorted rows
     GGML_ASSERT(ne_sorted <= ne_get_rows);
-    ids_to_sorted_host.resize(ne_get_rows, 0);
+
+    // the skipped slots have no sorted row, they take the zero row after the sorted rows
     for (int64_t i12 = 0; i12 < ne12; ++i12) {
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
             if (expert_to_use >= 0) {
                 const int32_t pos = expert_offsets[expert_to_use]++;
                 ids_from_sorted_host[i12*n_expert_used + iex] = pos;
-                ids_to_sorted_host[pos] = (int32_t)(i12*ne11 + iex % ne11);
+                ids_to_sorted_host[pos] = i12*ne11 + iex % ne11;
+            } else {
+                ids_from_sorted_host[i12*n_expert_used + iex] = ne_sorted;
             }
-        }
-    }
-    for (int32_t & id : ids_from_sorted_host) {
-        if (id < 0) {
-            id = ne_sorted;
         }
     }
     if (ne_sorted < ne_get_rows) {
         CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_sorted*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
     }
 
-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
-
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_buf_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
