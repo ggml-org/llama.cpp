@@ -2515,6 +2515,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     uint32_t l_align, m_align, s_align;
 
+    std::vector<uint32_t> l_warptile_xe2;
+    std::array<uint32_t, 3> l_wg_denoms_xe2 = {};
+
     // RDNA3.5 preferred wave32 here
     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
                                 device->subgroup_size_control &&
@@ -2694,6 +2697,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (device->architecture == INTEL_XE2 && device->subgroup_size_control && device->subgroup_min_size <= 16) {
                 // SIMD16, 16x16 output per subgroup. The SIMD32 tile spills registers with f32 accumulators.
                 s_warptile = { 64, 32, 32, 16, 16, 16, 2, tm_s, tn_s, tk_s, 16 };
+            }
+
+            constexpr uint32_t sg = 16;
+            if (device->architecture == INTEL_XE2 &&
+                device->driver_id == vk::DriverId::eIntelOpenSourceMESA &&
+                device->subgroup_size_control &&
+                device->subgroup_min_size <= sg && sg <= device->subgroup_max_size &&
+                tm_l == 8 && tn_l == 16 && tk_l == 16) {
+                // SIMD16 L tile matching Xe2 native 8x16x16 coopmat width.
+                // Regresses MUL_MAT_ID, f32, and f16 f32acc, so applied opt-in to cm1 f16_f16acc and bf16 MUL_MAT only.
+                // BK=16 applies to bf16 (f16 uses #define BK 32 in mul_mm.comp).
+                const uint32_t bm = 128, bn = 128, wm = 32, wn = 32;
+                l_warptile_xe2  = { (bm / wm) * (bn / wn) * sg, bm, bn, 16, wm, wn, 2, tm_l, tn_l, tk_l, sg };
+                l_wg_denoms_xe2 = { bm, bn, 1 };
             }
         }
 
@@ -3283,6 +3300,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     };
 
     std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_wg_denoms, m_align}, {l_warptile, l_wg_denoms, l_align}};
+    std::vector<vk_tile_config> tc_mm_xe2 = tc_mm;
+    if (!l_warptile_xe2.empty()) {
+        tc_mm_xe2[2] = { l_warptile_xe2, l_wg_denoms_xe2, l_align }; // [2] == l
+    }
     std::vector<vk_tile_config> tc_mmq = {{s_warptile_mmq, s_mmq_wg_denoms, s_align}, {m_warptile_mmq, m_mmq_wg_denoms, m_align}, {l_warptile_mmq, l_mmq_wg_denoms, l_align}};
 
     // N-first improves the GCN prefill sweep for these types.
@@ -3580,15 +3601,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f32_f32",     MATMUL_SHADERS(matmul_f32_f32_cm1),     sizeof(vk_mat_mat_push_constants), 3);
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16",     MATMUL_SHADERS(matmul_f32_f16_cm1),     sizeof(vk_mat_mat_push_constants), 3);
         if (device->coopmat_acc_f16_support) {
-            cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm, "matmul_f16_f16acc", MATMUL_SHADERS(matmul_f16_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
-            cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, true},  tc_mm, "matmul_f16_f32_f16acc", MATMUL_SHADERS(matmul_f16_f32_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm_xe2, "matmul_f16_f16acc", MATMUL_SHADERS(matmul_f16_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, true},  tc_mm_xe2, "matmul_f16_f32_f16acc", MATMUL_SHADERS(matmul_f16_f32_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
         }
         if (device->coopmat_acc_f32_support) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f16",      MATMUL_SHADERS(matmul_f16_cm1),      sizeof(vk_mat_mat_push_constants), 3);
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f16_f32",  MATMUL_SHADERS(matmul_f16_f32_cm1),  sizeof(vk_mat_mat_push_constants), 3);
         }
         if (device->coopmat_bf16_support) {
-            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native_cm1, matmul_bf16_cm1), sizeof(vk_mat_mat_push_constants), 3);
+            cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm_xe2, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native_cm1, matmul_bf16_cm1), sizeof(vk_mat_mat_push_constants), 3);
         }
         for (const auto type : non_lut_quant_types) {
             if (device->coopmat_acc_f16_support) {
