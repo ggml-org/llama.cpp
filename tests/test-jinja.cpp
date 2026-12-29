@@ -1130,6 +1130,12 @@ static void test_filters(testing & t) {
         "-a-b-c-"
     );
 
+    test_template(t, "replace empty string between UTF-8 codepoints",
+        "{{ s|replace('', '-') }}|{{ s.replace('', '-', 2) }}",
+        {{"s", "\u4e2d\u00e9a"}},
+        "-\u4e2d-\u00e9-a-|-\u4e2d-\u00e9a"
+    );
+
     test_template(t, "length (count alias) list",
         "{{ items|count }}",
         {{"items", json::array({1, 2, 3})}},

@@ -959,21 +959,23 @@ const func_builtins & value_string_t::get_builtins() const {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
-                    size_t n_insert = str.length() + 1; // before each char and at the end
+                    size_t n_insert = str.length() + 1; // upper bound for UTF-8
                     if (count > 0) {
                         n_insert = (size_t) std::min<uint64_t>(n_insert, count);
                     }
                     new_res.reserve(str.length() + new_str.length() * n_insert);
-                    for (size_t i = 0; i < str.length(); ++i) {
-                        if (i < n_insert) {
-                            new_res += new_str;
-                        }
-                        new_res.push_back(str[i]);
-                    }
-                    if (n_insert > str.length()) {
+                    for (size_t i = 0; i < n_insert; ++i) {
                         new_res += new_str;
+                        if (pos == str.size()) {
+                            break;
+                        }
+                        const auto cp = common_parse_utf8_codepoint(str, pos);
+                        const size_t len = cp.status == utf8_parse_result::SUCCESS ? cp.bytes_consumed : 1;
+                        new_res.append(str, pos, len);
+                        pos += len;
                     }
-                    str = new_res;
+                    new_res.append(str, pos);
+                    str.swap(new_res);
                 } else {
                     while (count != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
                         str.replace(pos, old_str.length(), new_str);
