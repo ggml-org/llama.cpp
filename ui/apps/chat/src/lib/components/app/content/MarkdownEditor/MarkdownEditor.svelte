@@ -23,7 +23,8 @@
 		defaultKeymap,
 		history,
 		historyKeymap,
-		insertNewlineAndIndent
+		insertNewlineAndIndent,
+		isolateHistory
 	} from '@codemirror/commands';
 	import {
 		insertNewlineContinueMarkup,
@@ -265,6 +266,32 @@
 	/** The editor's content element, once mounted (e.g. to follow its height). */
 	export function getContentDOM(): HTMLElement | undefined {
 		return view?.contentDOM;
+	}
+
+	let dictatedDoc: EditorState['doc'] | undefined;
+
+	export function beginDictation() {
+		dictatedDoc = undefined;
+
+		return view?.state.selection.main;
+	}
+
+	export function writeDictation(next: string) {
+		if (!view || next === docText) return;
+
+		// Join a stream as one composition until the user edits the document.
+		const continuing = view.state.doc === dictatedDoc;
+		const changes = changeBetween(docText, next);
+
+		docText = next;
+		view.dispatch({
+			annotations: continuing
+				? valueSync.of(true)
+				: [valueSync.of(true), isolateHistory.of('before')],
+			changes,
+			userEvent: continuing ? 'input.type.compose' : 'input.type.compose.start'
+		});
+		dictatedDoc = view.state.doc;
 	}
 
 	/** Where the cursor is on screen, e.g. to place a popover by it. */

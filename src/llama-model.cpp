@@ -1343,12 +1343,14 @@ static const std::map<std::string, std::pair<llm_ffn_op_type, llm_ffn_op_type>> 
     { "swish",             { LLM_FFN_SWIGLU,    LLM_FFN_SILU } },
     { "swiglu",            { LLM_FFN_SWIGLU,    LLM_FFN_SWIGLU } },
     { "relu",              { LLM_FFN_REGLU,     LLM_FFN_RELU } },
+    { "relu2",             { LLM_FFN_RELU_SQR,  LLM_FFN_RELU_SQR } },
     { "reglu",             { LLM_FFN_REGLU,     LLM_FFN_REGLU } },
 };
 
 // transformers names, "gelu" is the exact (erf) variant
 static const std::map<std::string, ggml_unary_op> LLM_CLS_ACT_TYPES_FROM_STRING = {
     { "gelu", GGML_UNARY_OP_GELU_ERF },
+    { "relu", GGML_UNARY_OP_RELU     },
     { "silu", GGML_UNARY_OP_SILU     },
     { "tanh", GGML_UNARY_OP_TANH     },
 };
@@ -3275,6 +3277,8 @@ llama_model::memory_layers llama_model::get_memory_layers_trunk() const {
 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
+
+    llm->build_out_f32();
 
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);

@@ -5448,6 +5448,77 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Spark2.6 keeps the Spark2.5 tagged format and adds reasoning effort instructions.
+    {
+        auto tst = peg_tester("models/templates/Spark2.6.jinja", detailed_debug);
+
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .expect(message_assist)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>")
+            .enable_thinking(false)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "I'm\nthinking</think>"
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "<tool_call>magic_int"
+               "<arg_key>ref</arg_key><arg_value>42</arg_value>"
+               "<arg_key>name</arg_key><arg_value>上海</arg_value>"
+               "</tool_call>"
+               "<tool_call>toggle"
+               "<arg_key>enabled</arg_key><arg_value>true</arg_value>"
+               "</tool_call>"
+               "<tool_call>empty_args"
+               "</tool_call>")
+            .enable_thinking(false)
+            .parallel_tool_calls(true)
+            .tools({ magic_int_tool, toggle_tool, empty_args_tool })
+            .expect_tool_calls({
+                { "magic_int", R"({"ref": 42, "name": "上海"})", {} },
+                { "toggle", R"({"enabled": true})", {} },
+                { "empty_args", "{}", {} },
+            })
+            .expect_reconstruction()
+            .run();
+
+        for (const char * effort : { R"("low")", R"("high")" }) {
+            tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+                .enable_thinking(true)
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .chat_template_kwargs({ { "reasoning_effort", effort } })
+                .expect(message_assist_thoughts)
+                .expect_reconstruction()
+                .run();
+        }
+    }
+
     // Verify the throw path produces a readable error message, not std::out_of_range.
     // #20424 introduced effective_input = generation_prompt + input, but the throw
     // uses input.substr(result.end) where result.end is in effective_input space.
@@ -8965,6 +9036,33 @@ static void test_template_generation_prompt() {
     }
 
     {
+        auto tmpls = read_templates("models/templates/Spark2.6.jinja");
+        check(tmpls, basic(),                  "<｜start▁of▁sentence｜><|Bot|><think>");
+        check(tmpls, continuation_content(),   "<｜start▁of▁sentence｜><|Bot|><think>I'm thinking</think>Hello, ");
+        check(tmpls, continuation_reasoning(), "<｜start▁of▁sentence｜><|Bot|><think>I'm");
+
+        common_chat_templates_inputs effort_inputs;
+        effort_inputs.messages = { system_msg, message_user };
+        effort_inputs.chat_template_kwargs["reasoning_effort"] = R"("low")";
+        auto low_params = common_chat_templates_apply(tmpls.get(), effort_inputs);
+        assert_contains(low_params.prompt.str(), "thinking_effort=low");
+
+        effort_inputs.chat_template_kwargs["reasoning_effort"] = R"("high")";
+        auto high_params = common_chat_templates_apply(tmpls.get(), effort_inputs);
+        assert_contains(high_params.prompt.str(), "thinking_effort=high");
+
+        common_chat_templates_inputs default_inputs;
+        default_inputs.messages = { system_msg, message_user };
+        auto default_params = common_chat_templates_apply(tmpls.get(), default_inputs);
+        assert_contains(default_params.prompt.str(), "thinking_effort=high");
+
+        auto non_thinking_inputs = default_inputs;
+        non_thinking_inputs.enable_thinking = false;
+        auto non_thinking_params = common_chat_templates_apply(tmpls.get(), non_thinking_inputs);
+        assert_not_contains(non_thinking_params.prompt.str(), "thinking_effort");
+    }
+
+    {
         auto tmpls = read_templates("models/templates/swiss-ai-Apertus-v1.5.jinja");
         common_chat_templates_inputs tool_inputs;
         tool_inputs.messages = { message_user };
@@ -10189,6 +10287,7 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/muse-glimmer.jinja", true);
     assert_supports_effort("models/templates/muse-glimmer-1.5.jinja", true);
     assert_supports_effort("models/templates/muse-spark.jinja", true);
+    assert_supports_effort("models/templates/Spark2.6.jinja", true);
     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
     assert_supports_effort("models/templates/openai-gpt-oss-120b.jinja", true);
     assert_supports_effort("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", true);
@@ -10197,6 +10296,7 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/Cohere2MoE.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
+    assert_supports_effort("models/templates/Spark2.5.jinja", false);
 
     auto assert_effort_levels = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -10208,6 +10308,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/IFM-K2-Horizon.jinja", { "low", "medium", "high" });
     assert_effort_levels("models/templates/tencent-Hy3.jinja", { "low", "high" });
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
+    assert_effort_levels("models/templates/Spark2.6.jinja", { "low", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
     assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/muse-glimmer-1.5.jinja", { "low", "medium", "high", "xhigh" });
@@ -10218,6 +10319,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
+    assert_effort_levels("models/templates/Spark2.5.jinja", {});
 
     auto assert_effort_rejected = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -10229,6 +10331,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/muse-glimmer.jinja", { "minimal", "max" });
     assert_effort_rejected("models/templates/muse-glimmer-1.5.jinja", { "minimal", "max" });
     assert_effort_rejected("models/templates/muse-spark.jinja", {});
+    assert_effort_rejected("models/templates/Spark2.6.jinja", { "minimal", "medium", "xhigh", "max" });
     assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "minimal", "xhigh", "max" });

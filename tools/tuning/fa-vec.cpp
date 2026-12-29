@@ -9,10 +9,55 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <random>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
+
+// grid and criteria shared by the sweep, --pool and --evaluate
+struct shape_t {
+    int dk, dv;
+};
+
+static const shape_t shapes[] = {
+    { 32,  32  },
+    { 64,  64  },
+    { 96,  96  },
+    { 128, 128 },
+    { 192, 192 },
+    { 192, 128 },
+    { 256, 256 },
+    { 320, 256 },
+    { 512, 512 },
+    { 576, 512 }
+};
+
+// nsg is a pipeline specialization constant (1 up to ne11=2048, 2 up to 4096, 4 above), so ne11
+// bucket 1 takes two samples to cover both of its regimes. Bucket 0 is not sampled at all: the
+// runtime leaves short KV at baseline, so no measurement there can reach the table.
+static const int ne11_rep[] = { 2048, 3072, 8192, 32768 };
+static const int ne01_rep[] = { 1, 2, 3, 4, 5, 6, 7, 8, 16 };  // point buckets (1-4) + tail mod-4 cycle + anchor
+
+struct dtype_t {
+    ggml_type    type;
+    const char * token;
+};
+
+static const dtype_t dtypes[] = {
+    { GGML_TYPE_F16,  "GGML_TYPE_F16"  },
+    { GGML_TYPE_Q4_0, "GGML_TYPE_Q4_0" },
+    { GGML_TYPE_Q4_1, "GGML_TYPE_Q4_1" },
+    { GGML_TYPE_Q5_0, "GGML_TYPE_Q5_0" },
+    { GGML_TYPE_Q5_1, "GGML_TYPE_Q5_1" },
+    { GGML_TYPE_Q8_0, "GGML_TYPE_Q8_0" },
+};
+
+static const double TUNE_TAU   = 0.05;  // max POINTWISE regret to ride a domain default
+static const double TUNE_THETA = 1.05;  // min AGGREGATE bucket speedup vs baseline to tune at all
+
+// ---- sweep ----
 
 // GQA spec-decode shape: enough query heads to keep the GPU busy so the Q>1 K/V-reuse
 // benefit is visible. nh KV heads, nr2 query heads each, nr3 batches.
@@ -173,19 +218,14 @@ static void fa_init_tensors(ggml_context * ctx, const fa_shape & s, unsigned bas
 
 using set_override_t   = void (*)(int, int);
 using clear_override_t = void (*)(void);
-using bucket_t         = int (*)(int64_t);
-using baseline_ne_t    = int (*)(int, int);
 using device_token_t   = const char * (*) (ggml_backend_dev_t);
 
 struct fa_procs {
-    set_override_t   set_ov      = nullptr;
-    clear_override_t clr_ov      = nullptr;
-    bucket_t         ne11_bucket = nullptr;
-    bucket_t         ne01_bucket = nullptr;
-    baseline_ne_t    baseline_ne = nullptr;
-    device_token_t   dev_token   = nullptr;
+    set_override_t   set_ov    = nullptr;
+    clear_override_t clr_ov    = nullptr;
+    device_token_t   dev_token = nullptr;
 
-    bool ok() const { return set_ov && clr_ov && ne11_bucket && ne01_bucket && baseline_ne && dev_token; }
+    bool ok() const { return set_ov && clr_ov && dev_token; }
 };
 
 static fa_procs fa_resolve_procs(ggml_backend_dev_t dev) {
@@ -195,10 +235,6 @@ static fa_procs fa_resolve_procs(ggml_backend_dev_t dev) {
     p.set_ov = (set_override_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tuning_set_fa_vec_override");
     p.clr_ov =
         (clear_override_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tuning_clear_fa_vec_override");
-    p.ne11_bucket = (bucket_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tuning_fa_vec_ne11_bucket");
-    p.ne01_bucket = (bucket_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tuning_fa_vec_ne01_bucket");
-    p.baseline_ne =
-        (baseline_ne_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tuning_fa_vec_baseline_ne");
     p.dev_token = (device_token_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_tuning_device_token");
 
     return p;
@@ -214,18 +250,9 @@ static bool fa_filter_has(const char * filter, const char * name) {
     return f.find(std::string(",") + name + ",") != std::string::npos;
 }
 
-struct fa_cand {
-    int Q, NE;
-};
-
-struct fa_point {
-    int                 dk, dv, ne11, ne01;
-    std::vector<double> t;
-};
-
 // base_i identifies the (Q=1, baseline NE) anchor configuration.
-static std::vector<fa_cand> fa_build_cands(const fa_procs & procs, int dk, int dv, int & base_i) {
-    const int base_ne = procs.baseline_ne(dk, dv);
+static std::vector<fa_cand> fa_build_cands(int dk, int dv, int & base_i) {
+    const int base_ne = ggml_metal_tuning::fa_vec_baseline_ne(dk, dv);
 
     std::vector<fa_cand> cands;
     base_i = -1;
@@ -250,45 +277,6 @@ bool tuner_fa_vec_run(ggml_backend_t backend, ggml_backend_dev_t dev, const tune
     }
 
     const char * dev_token = procs.dev_token(dev);
-
-    struct shape_t {
-        int dk, dv;
-    };
-
-    const shape_t shapes[] = {
-        { 32,  32  },
-        { 64,  64  },
-        { 96,  96  },
-        { 128, 128 },
-        { 192, 192 },
-        { 192, 128 },
-        { 256, 256 },
-        { 320, 256 },
-        { 512, 512 },
-        { 576, 512 }
-    };
-    // nsg is a pipeline specialization constant (1 up to ne11=2048, 2 up to 4096, 4 above), so ne11
-    // bucket 1 takes two samples to cover both of its regimes. Bucket 0 is not sampled at all: the
-    // runtime leaves short KV at baseline, so no measurement there can reach the table.
-    const int ne11_rep[] = { 2048, 3072, 8192, 32768 };
-    const int ne01_rep[] = { 1, 2, 3, 4, 5, 6, 7, 8, 16 };  // point buckets (1-4) + tail mod-4 cycle + anchor
-
-    struct dtype_t {
-        ggml_type    type;
-        const char * token;
-    };
-
-    const dtype_t dtypes[] = {
-        { GGML_TYPE_F16,  "GGML_TYPE_F16"  },
-        { GGML_TYPE_Q4_0, "GGML_TYPE_Q4_0" },
-        { GGML_TYPE_Q4_1, "GGML_TYPE_Q4_1" },
-        { GGML_TYPE_Q5_0, "GGML_TYPE_Q5_0" },
-        { GGML_TYPE_Q5_1, "GGML_TYPE_Q5_1" },
-        { GGML_TYPE_Q8_0, "GGML_TYPE_Q8_0" },
-    };
-
-    const double TUNE_TAU   = 0.05;  // max POINTWISE regret to ride a domain default
-    const double TUNE_THETA = 1.05;  // min AGGREGATE bucket speedup vs baseline to tune at all
 
     const cooldown_opts cool = {
         opts.cooldown, opts.cool_drift, opts.cool_eps, opts.cool_max_wait, opts.cool_max_retry,
@@ -317,7 +305,7 @@ bool tuner_fa_vec_run(ggml_backend_t backend, ggml_backend_dev_t dev, const tune
             }
 
             int                  base_i = 0;
-            std::vector<fa_cand> cands  = fa_build_cands(procs, s.dk, s.dv, base_i);
+            std::vector<fa_cand> cands  = fa_build_cands(s.dk, s.dv, base_i);
 
             for (int ne11 : ne11_rep) {
                 for (int ne01 : ne01_rep) {
@@ -379,255 +367,12 @@ bool tuner_fa_vec_run(ggml_backend_t backend, ggml_backend_dev_t dev, const tune
                         fprintf(stderr, "  => baseline\n");
                     }
 
-                    pts.push_back({ s.dk, s.dv, ne11, ne01, r.t });
+                    pts.push_back({ type_kv, s.dk, s.dv, ne11, ne01, r.t });
                 }
             }
         }
 
-        // compress into pasteable rows. per (dk,dv) and ne01 domain {decode==1, batch>=2},
-        // emit one ne11-collapsed default cfg (ne11_b=-1) plus a per-bucket exception wherever the
-        // default's pointwise regret vs the bucket target exceeds TUNE_TAU, or the default is not
-        // admissible for that bucket (see never_slower / admissible below).
-        std::vector<std::string> rows_out;
-        char                     rbuf[192];
-
-        for (auto s : shapes) {
-            if (!fa_filter_has(opts.dk_filter, std::to_string(s.dk).c_str())) {
-                continue;
-            }
-
-            int                  base_i = 0;
-            std::vector<fa_cand> cands  = fa_build_cands(procs, s.dk, s.dv, base_i);
-
-            struct bkt_t {
-                int                           b11, b01, Ti;
-                std::vector<double>           agg;
-                std::vector<const fa_point *> bp;
-            };
-
-            // A config may represent a bucket only if it is no slower than baseline at every point that
-            // bucket covers. The aggregate gate below sums absolute times, so it can pass on the aligned
-            // and deep points while a misaligned ne01 pays the mod-Q padding. Nothing measured, nothing
-            // proven: a bucket with no surviving sample admits baseline only.
-            auto never_slower = [&](const std::vector<const fa_point *> & bp, int i) {
-                if (i == base_i) {
-                    return true;
-                }
-                if (bp.empty()) {
-                    return false;
-                }
-                for (const auto * p : bp) {
-                    if (p->t[i] <= 0.0 || p->t[base_i] <= 0.0 || p->t[i] > p->t[base_i]) {
-                        return false;
-                    }
-                }
-                return true;
-            };
-
-            // The padded-row waste ceil(n/Q)*Q/n is largest at the smallest ne01 of each residue class
-            // mod Q, so one of a bucket's first Q values carries the worst padding it can ever see, and
-            // that value has to be sampled. Otherwise the bucket bounds nothing: a config picked on the
-            // aligned ne01=8,16 says nothing about ne01=9. This covers the padding term only - the
-            // per-row cost varies with ne01 too - so it is a floor on the evidence, not a proof.
-            auto admissible = [&](const std::vector<const fa_point *> & bp, int b01, int i) {
-                if (!never_slower(bp, i)) {
-                    return false;
-                }
-                const int Q = cands[i].Q;
-                if (Q == 1) {
-                    return true;  // one row per threadgroup, no padding to witness
-                }
-                int lo = bp[0]->ne01;
-                for (const auto * p : bp) {
-                    lo = std::min(lo, p->ne01);
-                }
-                while (lo > 1 && procs.ne01_bucket(lo - 1) == b01) {
-                    lo--;  // walk down to where this bucket's runtime domain starts
-                }
-                int    wit  = lo;
-                double wmax = 0.0;
-                for (int n = lo; n < lo + Q && procs.ne01_bucket(n) == b01; ++n) {
-                    const int    padded = ((n + Q - 1) / Q) * Q;
-                    const double w      = (double) padded / n;
-                    if (w > wmax) {
-                        wmax = w;
-                        wit  = n;
-                    }
-                }
-                for (const auto * p : bp) {
-                    if (p->ne01 == wit) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-
-            std::set<std::pair<int, int>> buckets;
-            for (int ne11 : ne11_rep) {
-                const int b11 = procs.ne11_bucket(ne11);
-                if (b11 == 0) {
-                    continue;
-                }
-                for (int ne01 : ne01_rep) {
-                    buckets.insert({ b11, procs.ne01_bucket(ne01) });
-                }
-            }
-
-            std::vector<bkt_t> bks;
-            for (const auto & bb : buckets) {
-                const int b11 = bb.first, b01 = bb.second;
-
-                std::vector<const fa_point *> bp;
-                for (const auto & p : pts) {
-                    if (p.dk == s.dk && p.dv == s.dv && procs.ne11_bucket(p.ne11) == b11 &&
-                        procs.ne01_bucket(p.ne01) == b01) {
-                        bp.push_back(&p);
-                    }
-                }
-
-                fprintf(stderr, "# bucket dk=%d dv=%d ne11_b=%d ne01_b=%d samples=%zu\n", s.dk, s.dv, b11, b01,
-                        bp.size());
-                if (bp.empty()) {
-                    // nothing to check a config against, so pin the bucket to baseline instead of
-                    // letting the ne11-collapsed domain default ride in unmeasured
-                    fprintf(stderr, "# WARN empty bucket dk=%d dv=%d ne11_b=%d ne01_b=%d -> baseline\n", s.dk, s.dv,
-                            b11, b01);
-                    bks.push_back({ b11, b01, base_i, std::vector<double>(cands.size(), 0.0), {} });
-                    continue;
-                }
-
-                std::vector<double> agg(cands.size(), 0.0), worst(cands.size(), 0.0);
-                for (const auto * p : bp) {
-                    double bestt = 0.0;
-                    for (size_t i = 0; i < cands.size(); ++i) {
-                        if (p->t[i] > 0.0 && (bestt == 0.0 || p->t[i] < bestt)) {
-                            bestt = p->t[i];
-                        }
-                    }
-                    for (size_t i = 0; i < cands.size(); ++i) {
-                        agg[i] += p->t[i];
-                        if (p->t[i] > 0.0 && bestt > 0.0) {
-                            worst[i] = std::max(worst[i], p->t[i] / bestt);
-                        }
-                    }
-                }
-
-                int robust = -1, oracle_pick = -1;
-                for (size_t i = 0; i < cands.size(); ++i) {
-                    auto tighter = [&](int j) {
-                        return j < 0 || worst[i] < worst[j] ||
-                               (worst[i] == worst[j] && (cands[i].Q < cands[j].Q ||
-                                                         (cands[i].Q == cands[j].Q && cands[i].NE < cands[j].NE)));
-                    };
-                    if (tighter(oracle_pick)) {
-                        oracle_pick = (int) i;
-                    }
-                    if (admissible(bp, b01, (int) i) && tighter(robust)) {
-                        robust = (int) i;
-                    }
-                }
-
-                const bool tune = robust != base_i && agg[base_i] > 0.0 && agg[robust] > 0.0 &&
-                                  agg[base_i] / agg[robust] >= TUNE_THETA;
-
-                // report what the no-harm rule cost this bucket, but only when it changed the outcome:
-                // a sweep on another machine then shows where the winner loses, instead of just
-                // emitting a smaller table
-                const bool refused = oracle_pick != robust && oracle_pick != base_i && agg[base_i] > 0.0 &&
-                                     agg[oracle_pick] > 0.0 && agg[base_i] / agg[oracle_pick] >= TUNE_THETA;
-                if (refused) {
-                    double over = 0.0;
-                    int    at11 = 0, at01 = 0;
-                    for (const auto * p : bp) {
-                        if (p->t[base_i] > 0.0 && p->t[oracle_pick] / p->t[base_i] - 1.0 > over) {
-                            over = p->t[oracle_pick] / p->t[base_i] - 1.0;
-                            at11 = p->ne11;
-                            at01 = p->ne01;
-                        }
-                    }
-                    if (over > 0.0) {
-                        fprintf(stderr,
-                                "# reject dk=%d dv=%d ne11_b=%d ne01_b=%d Q%dNE%d: +%.2f%% vs baseline at "
-                                "ne11=%d ne01=%d\n",
-                                s.dk, s.dv, b11, b01, cands[oracle_pick].Q, cands[oracle_pick].NE, 100.0 * over, at11,
-                                at01);
-                    } else {
-                        fprintf(stderr, "# reject dk=%d dv=%d ne11_b=%d ne01_b=%d Q%dNE%d: no padding witness\n", s.dk,
-                                s.dv, b11, b01, cands[oracle_pick].Q, cands[oracle_pick].NE);
-                    }
-                }
-
-                bks.push_back({ b11, b01, tune ? robust : base_i, agg, bp });
-            }
-
-            // pointwise regret of default cfg d vs the bucket target: a ratio-of-sums lets a
-            // default that wins on aligned ne01 hide a large penalty on a misaligned point
-            auto reg_pointwise = [&](const bkt_t * b, int d) {
-                double r = 0.0;
-                for (const auto * p : b->bp) {
-                    const double td = p->t[d], tT = p->t[b->Ti];
-                    if (td > 0.0 && tT > 0.0) {
-                        r = std::max(r, td / tT - 1.0);
-                    }
-                }
-                return r;
-            };
-
-            for (int dom = 0; dom <= 1; ++dom) {  // 0 = decode (ne01==1), 1 = batch (ne01>=2)
-                std::vector<const bkt_t *> db;
-                for (const auto & b : bks) {
-                    if ((dom == 0) == (b.b01 == 0)) {
-                        db.push_back(&b);
-                    }
-                }
-                if (db.empty()) {
-                    continue;
-                }
-
-                // default cfg = the one minimizing (#rows, total achieved time, Q, NE)
-                int    bestD = -1, bestRows = 1 << 30;
-                double bestTot = 0.0;
-                for (size_t d = 0; d < cands.size(); ++d) {
-                    int    rows = ((int) d != base_i) ? 1 : 0;
-                    double tot  = 0.0;
-                    for (const auto * b : db) {
-                        if (reg_pointwise(b, (int) d) > TUNE_TAU || !admissible(b->bp, b->b01, (int) d)) {
-                            rows++;
-                            tot += b->agg[b->Ti];
-                        } else {
-                            tot += b->agg[d];
-                        }
-                    }
-                    const bool better =
-                        bestD < 0 || rows < bestRows ||
-                        (rows == bestRows &&
-                         (tot < bestTot ||
-                          (tot == bestTot && (cands[d].Q < cands[bestD].Q ||
-                                              (cands[d].Q == cands[bestD].Q && cands[d].NE < cands[bestD].NE)))));
-                    if (better) {
-                        bestD    = (int) d;
-                        bestRows = rows;
-                        bestTot  = tot;
-                    }
-                }
-
-                if (bestD != base_i) {
-                    snprintf(rbuf, sizeof(rbuf), "    { { %s, %s, %d, %d, -1, %d }, { %d, %d } },", dev_token,
-                             dtype.token, s.dk, s.dv, dom, cands[bestD].Q, cands[bestD].NE);
-                    rows_out.emplace_back(rbuf);
-                }
-                for (const auto * b : db) {
-                    if (reg_pointwise(b, bestD) <= TUNE_TAU && admissible(b->bp, b->b01, bestD)) {
-                        continue;
-                    }
-                    snprintf(rbuf, sizeof(rbuf), "    { { %s, %s, %d, %d, %d, %d }, { %d, %d } },", dev_token,
-                             dtype.token, s.dk, s.dv, b->b11, b->b01, cands[b->Ti].Q, cands[b->Ti].NE);
-                    rows_out.emplace_back(rbuf);
-                }
-            }
-        }
-
-        for (const auto & r : rows_out) {
+        for (const std::string & r : fa_emit_rows(dev_token, type_kv, pts, true)) {
             printf("%s\n", r.c_str());
         }
         fflush(stdout);
@@ -636,6 +381,711 @@ bool tuner_fa_vec_run(ggml_backend_t backend, ggml_backend_dev_t dev, const tune
     if (n_untrusted > 0) {
         fprintf(stderr, "\n%d cells excluded as untrusted (see DROP lines above)\n", n_untrusted);
     }
+
+    return true;
+}
+
+// ---- emit criteria ----
+
+static const char * fa_dtype_token(ggml_type type_kv) {
+    for (const auto & dtype : dtypes) {
+        if (dtype.type == type_kv) {
+            return dtype.token;
+        }
+    }
+
+    return nullptr;
+}
+
+std::vector<std::string> fa_emit_rows(const char *                  row_tag,
+                                      ggml_type                     type_kv,
+                                      const std::vector<fa_point> & pts_all,
+                                      bool                          verbose) {
+    const char * dtype_token = fa_dtype_token(type_kv);
+    if (dtype_token == nullptr) {
+        return {};
+    }
+
+    // callers may hand us a pooled set spanning every dtype
+    std::vector<fa_point> pts;
+    for (const fa_point & p : pts_all) {
+        if (p.type_kv == type_kv) {
+            pts.push_back(p);
+        }
+    }
+
+    // compress into pasteable rows. per (dk,dv) and ne01 domain {decode==1, batch>=2},
+    // emit one ne11-collapsed default cfg (ne11_b=-1) plus a per-bucket exception wherever the
+    // default's pointwise regret vs the bucket target exceeds TUNE_TAU, or the default is not
+    // admissible for that bucket (see never_slower / admissible below).
+    std::vector<std::string> rows_out;
+    char                     rbuf[192];
+
+    for (auto s : shapes) {
+        const bool swept =
+            std::any_of(pts.begin(), pts.end(), [&](const fa_point & p) { return p.dk == s.dk && p.dv == s.dv; });
+        if (!swept) {
+            continue;  // e.g. left out with --dk
+        }
+
+        int                  base_i = 0;
+        std::vector<fa_cand> cands  = fa_build_cands(s.dk, s.dv, base_i);
+
+        struct bkt_t {
+            int                           b11, b01, Ti;
+            std::vector<double>           agg;
+            std::vector<const fa_point *> bp;
+        };
+
+        // A config may represent a bucket only if it is no slower than baseline at every point that
+        // bucket covers. The aggregate gate below sums absolute times, so it can pass on the aligned
+        // and deep points while a misaligned ne01 pays the mod-Q padding. Nothing measured, nothing
+        // proven: a bucket with no surviving sample admits baseline only.
+        auto never_slower = [&](const std::vector<const fa_point *> & bp, int i) {
+            if (i == base_i) {
+                return true;
+            }
+            if (bp.empty()) {
+                return false;
+            }
+            for (const auto * p : bp) {
+                if (p->t[i] <= 0.0 || p->t[base_i] <= 0.0 || p->t[i] > p->t[base_i]) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // The padded-row waste ceil(n/Q)*Q/n is largest at the smallest ne01 of each residue class
+        // mod Q, so one of a bucket's first Q values carries the worst padding it can ever see, and
+        // that value has to be sampled. Otherwise the bucket bounds nothing: a config picked on the
+        // aligned ne01=8,16 says nothing about ne01=9. This covers the padding term only - the
+        // per-row cost varies with ne01 too - so it is a floor on the evidence, not a proof.
+        auto admissible = [&](const std::vector<const fa_point *> & bp, int b01, int i) {
+            if (!never_slower(bp, i)) {
+                return false;
+            }
+            const int Q = cands[i].Q;
+            if (Q == 1) {
+                return true;  // one row per threadgroup, no padding to witness
+            }
+            int lo = bp[0]->ne01;
+            for (const auto * p : bp) {
+                lo = std::min(lo, p->ne01);
+            }
+            while (lo > 1 && ggml_metal_tuning::fa_vec_ne01_bucket(lo - 1) == b01) {
+                lo--;  // walk down to where this bucket's runtime domain starts
+            }
+            int    wit  = lo;
+            double wmax = 0.0;
+            for (int n = lo; n < lo + Q && ggml_metal_tuning::fa_vec_ne01_bucket(n) == b01; ++n) {
+                const int    padded = ((n + Q - 1) / Q) * Q;
+                const double w      = (double) padded / n;
+                if (w > wmax) {
+                    wmax = w;
+                    wit  = n;
+                }
+            }
+            for (const auto * p : bp) {
+                if (p->ne01 == wit) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::set<std::pair<int, int>> buckets;
+        for (int ne11 : ne11_rep) {
+            const int b11 = ggml_metal_tuning::fa_vec_ne11_bucket(ne11);
+            if (b11 == 0) {
+                continue;
+            }
+            for (int ne01 : ne01_rep) {
+                buckets.insert({ b11, ggml_metal_tuning::fa_vec_ne01_bucket(ne01) });
+            }
+        }
+
+        std::vector<bkt_t> bks;
+        for (const auto & bb : buckets) {
+            const int b11 = bb.first, b01 = bb.second;
+
+            std::vector<const fa_point *> bp;
+            for (const auto & p : pts) {
+                if (p.dk == s.dk && p.dv == s.dv && ggml_metal_tuning::fa_vec_ne11_bucket(p.ne11) == b11 &&
+                    ggml_metal_tuning::fa_vec_ne01_bucket(p.ne01) == b01) {
+                    bp.push_back(&p);
+                }
+            }
+
+            if (verbose) {
+                fprintf(stderr, "# bucket dk=%d dv=%d ne11_b=%d ne01_b=%d samples=%zu\n", s.dk, s.dv, b11, b01,
+                        bp.size());
+            }
+            if (bp.empty()) {
+                // nothing to check a config against, so pin the bucket to baseline instead of
+                // letting the ne11-collapsed domain default ride in unmeasured
+                if (verbose) {
+                    fprintf(stderr, "# WARN empty bucket dk=%d dv=%d ne11_b=%d ne01_b=%d -> baseline\n", s.dk, s.dv,
+                            b11, b01);
+                }
+                bks.push_back({ b11, b01, base_i, std::vector<double>(cands.size(), 0.0), {} });
+                continue;
+            }
+
+            std::vector<double> agg(cands.size(), 0.0), worst(cands.size(), 0.0);
+            for (const auto * p : bp) {
+                double bestt = 0.0;
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (p->t[i] > 0.0 && (bestt == 0.0 || p->t[i] < bestt)) {
+                        bestt = p->t[i];
+                    }
+                }
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    agg[i] += p->t[i];
+                    if (p->t[i] > 0.0 && bestt > 0.0) {
+                        worst[i] = std::max(worst[i], p->t[i] / bestt);
+                    }
+                }
+            }
+
+            int robust = -1, oracle_pick = -1;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                auto tighter = [&](int j) {
+                    return j < 0 || worst[i] < worst[j] ||
+                           (worst[i] == worst[j] && (cands[i].Q < cands[j].Q ||
+                                                     (cands[i].Q == cands[j].Q && cands[i].NE < cands[j].NE)));
+                };
+                if (tighter(oracle_pick)) {
+                    oracle_pick = (int) i;
+                }
+                if (admissible(bp, b01, (int) i) && tighter(robust)) {
+                    robust = (int) i;
+                }
+            }
+
+            const bool tune = robust != base_i && agg[base_i] > 0.0 && agg[robust] > 0.0 &&
+                              agg[base_i] / agg[robust] >= TUNE_THETA;
+
+            // report what the no-harm rule cost this bucket, but only when it changed the outcome:
+            // a sweep on another machine then shows where the winner loses, instead of just
+            // emitting a smaller table
+            const bool refused = oracle_pick != robust && oracle_pick != base_i && agg[base_i] > 0.0 &&
+                                 agg[oracle_pick] > 0.0 && agg[base_i] / agg[oracle_pick] >= TUNE_THETA;
+            if (refused && verbose) {
+                double over = 0.0;
+                int    at11 = 0, at01 = 0;
+                for (const auto * p : bp) {
+                    if (p->t[base_i] > 0.0 && p->t[oracle_pick] / p->t[base_i] - 1.0 > over) {
+                        over = p->t[oracle_pick] / p->t[base_i] - 1.0;
+                        at11 = p->ne11;
+                        at01 = p->ne01;
+                    }
+                }
+                if (over > 0.0) {
+                    fprintf(stderr,
+                            "# reject dk=%d dv=%d ne11_b=%d ne01_b=%d Q%dNE%d: +%.2f%% vs baseline at "
+                            "ne11=%d ne01=%d\n",
+                            s.dk, s.dv, b11, b01, cands[oracle_pick].Q, cands[oracle_pick].NE, 100.0 * over, at11,
+                            at01);
+                } else {
+                    fprintf(stderr, "# reject dk=%d dv=%d ne11_b=%d ne01_b=%d Q%dNE%d: no padding witness\n", s.dk,
+                            s.dv, b11, b01, cands[oracle_pick].Q, cands[oracle_pick].NE);
+                }
+            }
+
+            bks.push_back({ b11, b01, tune ? robust : base_i, agg, bp });
+        }
+
+        // pointwise regret of default cfg d vs the bucket target: a ratio-of-sums lets a
+        // default that wins on aligned ne01 hide a large penalty on a misaligned point
+        auto reg_pointwise = [&](const bkt_t * b, int d) {
+            double r = 0.0;
+            for (const auto * p : b->bp) {
+                const double td = p->t[d], tT = p->t[b->Ti];
+                if (td > 0.0 && tT > 0.0) {
+                    r = std::max(r, td / tT - 1.0);
+                }
+            }
+            return r;
+        };
+
+        for (int dom = 0; dom <= 1; ++dom) {  // 0 = decode (ne01==1), 1 = batch (ne01>=2)
+            std::vector<const bkt_t *> db;
+            for (const auto & b : bks) {
+                if ((dom == 0) == (b.b01 == 0)) {
+                    db.push_back(&b);
+                }
+            }
+            if (db.empty()) {
+                continue;
+            }
+
+            // default cfg = the one minimizing (#rows, total achieved time, Q, NE)
+            int    bestD = -1, bestRows = 1 << 30;
+            double bestTot = 0.0;
+            for (size_t d = 0; d < cands.size(); ++d) {
+                int    rows = ((int) d != base_i) ? 1 : 0;
+                double tot  = 0.0;
+                for (const auto * b : db) {
+                    if (reg_pointwise(b, (int) d) > TUNE_TAU || !admissible(b->bp, b->b01, (int) d)) {
+                        rows++;
+                        tot += b->agg[b->Ti];
+                    } else {
+                        tot += b->agg[d];
+                    }
+                }
+                const bool better =
+                    bestD < 0 || rows < bestRows ||
+                    (rows == bestRows &&
+                     (tot < bestTot ||
+                      (tot == bestTot && (cands[d].Q < cands[bestD].Q ||
+                                          (cands[d].Q == cands[bestD].Q && cands[d].NE < cands[bestD].NE)))));
+                if (better) {
+                    bestD    = (int) d;
+                    bestRows = rows;
+                    bestTot  = tot;
+                }
+            }
+
+            if (bestD != base_i) {
+                snprintf(rbuf, sizeof(rbuf), "    { { %s, %s, %d, %d, -1, %d }, { %d, %d } },", row_tag,
+                         dtype_token, s.dk, s.dv, dom, cands[bestD].Q, cands[bestD].NE);
+                rows_out.emplace_back(rbuf);
+            }
+            for (const auto * b : db) {
+                if (reg_pointwise(b, bestD) <= TUNE_TAU && admissible(b->bp, b->b01, bestD)) {
+                    continue;
+                }
+                snprintf(rbuf, sizeof(rbuf), "    { { %s, %s, %d, %d, %d, %d }, { %d, %d } },", row_tag,
+                         dtype_token, s.dk, s.dv, b->b11, b->b01, cands[b->Ti].Q, cands[b->Ti].NE);
+                rows_out.emplace_back(rbuf);
+            }
+        }
+    }
+
+    return rows_out;
+}
+
+// ---- log parsing ----
+
+// only the swept dtypes, so a log from another grid is rejected rather than half-read
+static ggml_type fa_type_from_name(const char * name) {
+    for (const auto & dtype : dtypes) {
+        if (strcmp(ggml_type_name(dtype.type), name) == 0) {
+            return dtype.type;
+        }
+    }
+
+    return GGML_TYPE_COUNT;
+}
+
+static fa_log_device & fa_device_for(std::vector<fa_log_device> & devs,
+                                     const std::string &          token,
+                                     int                          family,
+                                     const char *                 path) {
+    for (fa_log_device & d : devs) {
+        if (d.token == token) {
+            if (d.family == 0) {
+                d.family = family;
+            }
+            if (std::find(d.sources.begin(), d.sources.end(), path) == d.sources.end()) {
+                d.sources.push_back(path);
+            }
+            return d;
+        }
+    }
+
+    devs.push_back({ token, family, { path }, {}, 0 });
+
+    return devs.back();
+}
+
+bool fa_parse_log(const char * path, std::vector<fa_log_device> & devs) {
+    FILE * f = fopen(path, "r");
+    if (f == nullptr) {
+        fprintf(stderr, "error: cannot open %s\n", path);
+        return false;
+    }
+
+    std::string token;
+    int         family = 0;
+    char        line[8192];
+
+    while (fgets(line, sizeof(line), f)) {
+        int fam = 0;
+        if (sscanf(line, "ggml_metal_device_init: GPU family: MTLGPUFamilyApple%d", &fam) == 1) {
+            family = fam;
+            continue;
+        }
+
+        char tok[128];
+        if (sscanf(line, "device token: %127s", tok) == 1) {
+            token = tok;
+            continue;
+        }
+
+        int dk = 0, dv = 0, ne11 = 0, ne01 = 0;
+        if (sscanf(line, "# DROP untrusted cell dk=%d dv=%d ne11=%d ne01=%d", &dk, &dv, &ne11, &ne01) == 4) {
+            if (!token.empty()) {
+                fa_device_for(devs, token, family, path).n_dropped++;
+            }
+            continue;
+        }
+
+        char dtype[32];
+        int  nch = 0;
+        if (sscanf(line, "# dtype=%31s dk=%d dv=%d ne11=%d ne01=%d:%n", dtype, &dk, &dv, &ne11, &ne01, &nch) != 5) {
+            continue;
+        }
+
+        if (token.empty()) {
+            fprintf(stderr, "error: %s has measurements before any 'device token:' line\n", path);
+            fclose(f);
+            return false;
+        }
+
+        const ggml_type type_kv = fa_type_from_name(dtype);
+        if (type_kv == GGML_TYPE_COUNT) {
+            fprintf(stderr, "error: %s: unknown dtype '%s'\n", path, dtype);
+            fclose(f);
+            return false;
+        }
+
+        // map each Q/NE back to its fa_build_cands slot rather than trusting print order
+        int                        base_i = 0;
+        const std::vector<fa_cand> cands  = fa_build_cands(dk, dv, base_i);
+        std::vector<double>        t(cands.size(), 0.0);
+
+        const char * p = line + nch;
+        for (;;) {
+            int    Q = 0, NE = 0, adv = 0;
+            double v = 0.0;
+            if (sscanf(p, " Q%dNE%d=%lf%n", &Q, &NE, &v, &adv) != 3) {
+                break;
+            }
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (cands[i].Q == Q && cands[i].NE == NE) {
+                    t[i] = v;
+                    break;
+                }
+            }
+            p += adv;
+            if (*p == '*') {
+                p++;
+            }
+        }
+
+        fa_device_for(devs, token, family, path).pts.push_back({ type_kv, dk, dv, ne11, ne01, t });
+    }
+
+    fclose(f);
+
+    return true;
+}
+
+static auto fa_cell_key(const fa_point & p) {
+    return std::tie(p.type_kv, p.dk, p.dv, p.ne11, p.ne01);
+}
+
+// Sorts each device's cells and rejects one measured twice, e.g. a shard concatenated twice.
+static bool fa_log_finalize(std::vector<fa_log_device> & devs) {
+    for (fa_log_device & d : devs) {
+        std::sort(d.pts.begin(), d.pts.end(),
+                  [](const fa_point & a, const fa_point & b) { return fa_cell_key(a) < fa_cell_key(b); });
+
+        for (size_t i = 1; i < d.pts.size(); ++i) {
+            const fa_point & p = d.pts[i];
+            if (fa_cell_key(d.pts[i - 1]) == fa_cell_key(p)) {
+                fprintf(stderr, "error: %s measures %s dk=%d dv=%d ne11=%d ne01=%d more than once; keep one shard\n",
+                        d.token.c_str(), ggml_type_name(p.type_kv), p.dk, p.dv, p.ne11, p.ne01);
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+// ---- offline entries ----
+
+// Load every log, merge by device, and keep only the points --family / --dtype / --dk select.
+static bool fa_load_pool(const std::vector<std::string> & logs,
+                         const tuner_opts &               opts,
+                         std::vector<fa_log_device> &     devs) {
+    for (const std::string & path : logs) {
+        if (!fa_parse_log(path.c_str(), devs)) {
+            return false;
+        }
+    }
+
+    if (!fa_log_finalize(devs)) {
+        return false;
+    }
+
+    for (const fa_log_device & d : devs) {
+        if (d.family <= 0) {
+            fprintf(stderr,
+                    "error: %s has no 'MTLGPUFamilyApple<N>' line; re-run the sweep keeping the backend "
+                    "init output, or add the line by hand\n",
+                    d.token.c_str());
+            return false;
+        }
+    }
+
+    if (opts.family_filter != 0) {
+        devs.erase(std::remove_if(devs.begin(), devs.end(),
+                                  [&](const fa_log_device & d) { return d.family != opts.family_filter; }),
+                   devs.end());
+    }
+
+    size_t n_pts = 0;
+    for (fa_log_device & d : devs) {
+        d.pts.erase(std::remove_if(d.pts.begin(), d.pts.end(),
+                                   [&](const fa_point & p) {
+                                       return !fa_filter_has(opts.dtype_filter, ggml_type_name(p.type_kv)) ||
+                                              !fa_filter_has(opts.dk_filter, std::to_string(p.dk).c_str());
+                                   }),
+                    d.pts.end());
+        n_pts += d.pts.size();
+    }
+
+    if (n_pts == 0) {
+        fprintf(stderr, "error: no measured cells in the given logs%s\n",
+                (opts.family_filter || opts.dtype_filter || opts.dk_filter) ? " match --family / --dtype / --dk" : "");
+        return false;
+    }
+
+    return true;
+}
+
+bool tuner_fa_vec_pool(const std::vector<std::string> & logs, const tuner_opts & opts) {
+    std::vector<fa_log_device> devs;
+    if (!fa_load_pool(logs, opts, devs)) {
+        return false;
+    }
+
+    std::map<int, std::vector<const fa_log_device *>> by_family;
+    for (const fa_log_device & d : devs) {
+        by_family[d.family].push_back(&d);
+    }
+
+    for (const auto & fam_devs : by_family) {
+        const int fam = fam_devs.first;
+
+        // sorted so the segment header does not depend on the order the logs were listed in
+        std::vector<std::string> names;
+        std::vector<fa_point>    pooled;
+        for (const fa_log_device * d : fam_devs.second) {
+            for (const std::string & src : d->sources) {
+                names.push_back(src.substr(src.find_last_of("/\\") + 1));
+            }
+            pooled.insert(pooled.end(), d->pts.begin(), d->pts.end());
+        }
+        std::sort(names.begin(), names.end());
+        names.erase(std::unique(names.begin(), names.end()), names.end());
+
+        std::string sources;
+        for (const std::string & n : names) {
+            sources += (sources.empty() ? "" : ", ");
+            sources += n;
+        }
+
+        fprintf(stderr, "\n### Apple%d: %zu device(s), %zu cells\n", fam, fam_devs.second.size(), pooled.size());
+
+        printf("    // Apple%d - %s\n", fam, sources.c_str());
+
+        char tag[16];
+        snprintf(tag, sizeof(tag), "%d", fam);
+
+        for (const auto & dtype : dtypes) {
+            for (const std::string & r : fa_emit_rows(tag, dtype.type, pooled, true)) {
+                printf("%s\n", r.c_str());
+            }
+        }
+
+        fflush(stdout);
+    }
+
+    return true;
+}
+
+static ggml_type fa_dtype_from_token(const char * token) {
+    for (const auto & dtype : dtypes) {
+        if (strcmp(dtype.token, token) == 0) {
+            return dtype.type;
+        }
+    }
+
+    return GGML_TYPE_COUNT;
+}
+
+// index of cfg in this cell's candidate list, or -1
+static int fa_cand_index(int dk, int dv, ggml_metal_tuning::fa_vec_cfg_t cfg) {
+    int                        base_i = 0;
+    const std::vector<fa_cand> cands  = fa_build_cands(dk, dv, base_i);
+
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (cands[i].Q == cfg.Q && cands[i].NE == cfg.NE) {
+            return (int) i;
+        }
+    }
+
+    return -1;
+}
+
+// one row as fa_emit_rows prints it; false unless it parses and names a legal config
+static bool fa_parse_row(const char * line, ggml_metal_tuning::fa_vec_entry_t & e) {
+    int  fam = 0, dk = 0, dv = 0, b11 = 0, b01 = 0, Q = 0, NE = 0;
+    char tok[64];
+    if (sscanf(line, " { { %d, %63[A-Z0-9_], %d, %d, %d, %d }, { %d, %d } },", &fam, tok, &dk, &dv, &b11, &b01, &Q,
+               &NE) != 8) {
+        return false;
+    }
+
+    const ggml_type type_kv = fa_dtype_from_token(tok);
+    if (type_kv == GGML_TYPE_COUNT) {
+        return false;
+    }
+
+    e.key.family = (int8_t) fam;
+    e.key.dtype  = (int8_t) type_kv;
+    e.key.dk     = (int16_t) dk;
+    e.key.dv     = (int16_t) dv;
+    e.key.ne11_b = (int8_t) b11;
+    e.key.ne01_b = (int8_t) b01;
+    e.cfg.Q      = (int8_t) Q;
+    e.cfg.NE     = (int8_t) NE;
+
+    return fa_cand_index(dk, dv, e.cfg) >= 0;
+}
+
+// The rows of ggml-metal-tuning.cpp or of --pool output. Every line that starts with '{' is
+// taken for a row, so one that does not parse fails the whole table.
+static bool fa_parse_table(const char * path, std::vector<ggml_metal_tuning::fa_vec_entry_t> & out) {
+    FILE * f = fopen(path, "r");
+    if (f == nullptr) {
+        fprintf(stderr, "error: cannot open %s\n", path);
+        return false;
+    }
+
+    bool ok = true;
+    int  ln = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        ln++;
+        if (line[strspn(line, " \t")] != '{') {
+            continue;
+        }
+
+        ggml_metal_tuning::fa_vec_entry_t e{};
+        if (!fa_parse_row(line, e)) {
+            fprintf(stderr, "error: %s:%d: not a valid table row: %s", path, ln, line);
+            ok = false;
+            break;
+        }
+        out.push_back(e);
+    }
+
+    fclose(f);
+
+    return ok;
+}
+
+// baseline time over picked time at every point of one device the table can reach
+static bool fa_replay(const fa_log_device &                                  dev,
+                      const std::vector<ggml_metal_tuning::fa_vec_entry_t> & tbl,
+                      std::vector<double> &                                  out) {
+    for (const fa_point & p : dev.pts) {
+        if (ggml_metal_tuning::fa_vec_ne11_bucket(p.ne11) == 0) {
+            continue;  // short KV never reaches the table
+        }
+
+        const ggml_metal_tuning::fa_vec_cfg_t cfg = ggml_metal_tuning::fa_vec_pick_in(
+            tbl.data(), tbl.size(), dev.family, p.type_kv, p.dk, p.dv, p.ne11, p.ne01);
+
+        const int bi = fa_cand_index(p.dk, p.dv, ggml_metal_tuning::fa_vec_baseline_cfg(p.dk, p.dv));
+        const int ci = fa_cand_index(p.dk, p.dv, cfg);
+        GGML_ASSERT(bi >= 0 && ci >= 0);  // fa_parse_row rejects illegal configs
+
+        if (p.t[bi] <= 0.0 || p.t[ci] <= 0.0) {
+            fprintf(stderr, "error: %s: %s dk=%d dv=%d ne11=%d ne01=%d lacks a time the score needs\n",
+                    dev.token.c_str(), ggml_type_name(p.type_kv), p.dk, p.dv, p.ne11, p.ne01);
+            return false;
+        }
+
+        out.push_back(p.t[bi] / p.t[ci]);
+    }
+
+    return true;
+}
+
+static double fa_geomean(const std::vector<double> & v) {
+    double s = 0.0;
+    for (double x : v) {
+        s += std::log(x);
+    }
+
+    return std::exp(s / (double) v.size());
+}
+
+bool tuner_fa_vec_evaluate(const char * table_path, const std::vector<std::string> & logs, const tuner_opts & opts) {
+    std::vector<ggml_metal_tuning::fa_vec_entry_t> tbl;
+    if (!fa_parse_table(table_path, tbl)) {
+        return false;
+    }
+    if (tbl.empty()) {
+        fprintf(stderr, "error: no table rows found in %s\n", table_path);
+        return false;
+    }
+
+    std::vector<fa_log_device> devs;
+    if (!fa_load_pool(logs, opts, devs)) {
+        return false;
+    }
+
+    std::vector<double> got, oracle;
+
+    for (const fa_log_device & d : devs) {
+        if (!fa_replay(d, tbl, got)) {
+            return false;
+        }
+
+        // the same criteria, fed this one device: the best a per-device table could do
+        char tag[16];
+        snprintf(tag, sizeof(tag), "%d", d.family);
+
+        std::vector<ggml_metal_tuning::fa_vec_entry_t> per_dev;
+        for (const auto & dtype : dtypes) {
+            for (const std::string & r : fa_emit_rows(tag, dtype.type, d.pts, false)) {
+                ggml_metal_tuning::fa_vec_entry_t e{};
+                GGML_ASSERT(fa_parse_row(r.c_str(), e));
+                per_dev.push_back(e);
+            }
+        }
+
+        if (!fa_replay(d, per_dev, oracle)) {
+            return false;
+        }
+    }
+
+    if (got.empty()) {
+        fprintf(stderr, "error: none of the selected cells reaches the table\n");
+        return false;
+    }
+
+    const double g = fa_geomean(got);
+    const double o = fa_geomean(oracle);
+
+    // more than 2% slower than baseline
+    const int harm = (int) std::count_if(got.begin(), got.end(), [](double v) { return v < 0.98; });
+
+    printf("rows     = %zu\n", tbl.size());
+    printf("points   = %zu\n", got.size());
+    printf("geo      = %.4f\n", g);
+    printf("oracle   = %.4f\n", o);
+    printf("geoRatio = %.1f%%\n", 100.0 * g / o);
+    printf("harm     = %d\n", harm);
+    printf("worst    = %.3f\n", *std::min_element(got.begin(), got.end()));
 
     return true;
 }

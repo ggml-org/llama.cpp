@@ -985,6 +985,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // find the slot that has at least n% prompt similarity
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
+        int32_t n_keep = 0;
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -1020,6 +1021,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
+                n_keep = lcp_len;
 
                 ret = &slot;
             }
@@ -1027,16 +1029,19 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
         if (ret != nullptr) {
             // empty slot: nothing to keep, avoid 0/0
-            const float f_keep = ret->prompt->tokens.size() > 0 ?
-                (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size() : 0.0f;
+            const int32_t n_tokens = ret->prompt->n_tokens();
+            const float f_keep = n_tokens > 0 ? float(n_keep) / n_tokens : 0.0f;
 
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                         f_sim_best, slot_prompt_similarity, f_keep);
             }
 
-            // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // without the last user message of the slot, the task belongs to another conversation
+            const bool is_other = n_keep < ret->prompt->last_user_end && n_tokens - n_keep >= n_save_min;
+
+            // if we are about to lose another conversation or a large portion of the existing context - save it in the prompt cache
+            if (is_other || f_keep < 0.5f) {
                 update_cache = true;
             }
         }

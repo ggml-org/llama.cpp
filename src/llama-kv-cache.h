@@ -182,6 +182,9 @@ public:
             const llama_kv_layer_mut_view * layers,
             uint32_t n_layers) const override;
 
+    // see swa_keep_all
+    void set_swa_keep_all(bool value) { swa_keep_all = value; }
+
     //
     // llama_kv_cache specific API
     //
@@ -442,6 +445,9 @@ private:
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
+
+    // full-size SWA cache (--swa-full): do not recycle or skip cells outside the window, the attention mask still uses n_swa
+    bool swa_keep_all = false;
 
     // SWA
     const uint32_t n_swa = 0;
