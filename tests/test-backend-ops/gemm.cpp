@@ -582,6 +582,57 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// MUL_MAT and MUL_MAT_ID mat-vec where b has pad_b extra elements after each batch
+struct test_mul_mat_strided_b : public test_case {
+    const ggml_type type_a;
+    const ggml_type type_b;
+    const int64_t m;
+    const int64_t k;
+    const int64_t n_batch;
+    const int64_t pad_b;
+    const bool id;
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, type_b, m, k, n_batch, pad_b, id);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_strided_b(ggml_type type_a, ggml_type type_b, int64_t m, int64_t k, int64_t n_batch, int64_t pad_b, bool id)
+        : type_a(type_a), type_b(type_b), m(m), k(k), n_batch(n_batch), pad_b(pad_b), id(id) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k, m, id ? 4 : 1);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, type_b, k + pad_b, n_batch);
+        ggml_set_name(b, "b");
+        b = ggml_view_3d(ctx, b, k, 1, n_batch, ggml_row_size(type_b, k), b->nb[1], 0);
+        ggml_set_name(b, "view_of_b");
+
+        ggml_tensor * out;
+        if (id) {
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_batch);
+            ggml_set_name(ids, "ids");
+            out = ggml_mul_mat_id(ctx, a, b, ids);
+        } else {
+            out = ggml_mul_mat(ctx, a, b);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (id) {
+            init_mul_mat_id_tensors(ctx, 4, false);
+        } else {
+            test_case::initialize_tensors(ctx);
+        }
+    }
+};
+
 // MUL_MAT_ID with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_id_compute_type : public test_mul_mat_id {
     const ggml_type type_dst;
@@ -1984,6 +2035,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // n_used == n_mats, so every expert can be skipped
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
+
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int64_t pad_b : {1, 2}) {
+            for (bool id : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_strided_b(type_a, GGML_TYPE_F32, 64, 512, 4, pad_b, id));
+            }
+        }
+    }
 
     // multi-token (2 <= n <= 8) MoE MMVQ edge cases: strided experts (m_v > m), ids_offset, skip, and non-512-multiple k
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
