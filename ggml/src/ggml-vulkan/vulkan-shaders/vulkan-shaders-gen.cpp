@@ -60,7 +60,7 @@ enum MatMulIdType {
 std::string to_uppercase(const std::string& input) {
     std::string result = input;
     for (char& c : result) {
-        c = std::toupper(c);
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     }
     return result;
 }
