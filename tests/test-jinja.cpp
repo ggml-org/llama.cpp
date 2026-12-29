@@ -1310,6 +1310,12 @@ static void test_filters(testing & t) {
         "xyz"
     );
 
+    test_template(t, "join items of all types",
+        "{{ ['a', 1, 1.5, true, false, none, [1, 'x'], (1, 'x'), {'k': 1}, missing, 'b']|join(' | ') }}",
+        json::object(),
+        "a | 1 | 1.5 | True | False | None | [1, 'x'] | (1, 'x') | {'k': 1} |  | b"
+    );
+
     test_template(t, "abs",
         "{{ -5|abs }}",
         json::object(),
