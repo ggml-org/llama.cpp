@@ -107,6 +107,40 @@ static inline int8x16_t ggml_q1_0_unpack_pair(uint8_t bits0, uint8_t bits1) {
 #endif
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__ARM_FEATURE_DOTPROD)
+// Replicate the low/high 64-bit half of a 16-byte vector into both halves.
+static inline int8x16_t ggml_dup_low_s64(int8x16_t v) {
+    return vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(v), vreinterpretq_s64_s8(v)));
+}
+
+static inline int8x16_t ggml_dup_high_s64(int8x16_t v) {
+    return vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(v), vreinterpretq_s64_s8(v)));
+}
+
+// Emit smlal2/smull2 directly on Clang. The generic intrinsics lower to
+// ext + smlal/smull when the other operand is a duplicated vector; GCC
+// already emits smlal2/smull2. The asm is pure register arithmetic with
+// no memory clobber.
+#if defined(__clang__)
+static inline int16x8_t ggml_vmlal_high_s8(int16x8_t acc, int8x16_t a, int8x16_t b) {
+    __asm__("smlal2 %0.8h, %1.16b, %2.16b" : "+w"(acc) : "w"(a), "w"(b));
+    return acc;
+}
+
+static inline int16x8_t ggml_vmull_high_s8(int8x16_t a, int8x16_t b) {
+    int16x8_t out;
+    __asm__("smull2 %0.8h, %1.16b, %2.16b" : "=w"(out) : "w"(a), "w"(b));
+    return out;
+}
+#else
+static inline int16x8_t ggml_vmlal_high_s8(int16x8_t acc, int8x16_t a, int8x16_t b) {
+    return vmlal_high_s8(acc, a, b);
+}
+
+static inline int16x8_t ggml_vmull_high_s8(int8x16_t a, int8x16_t b) {
+    return vmull_high_s8(a, b);
+}
+#endif
+
 // Split repacked q4_0 bytes into sign-extended low and high nibbles
 static inline void ggml_q4_0x4_unpack(int8x16_t b, int8x16_t * lo, int8x16_t * hi) {
     *lo = vshrq_n_s8(vshlq_n_s8(b, 4), 4);
@@ -116,7 +150,7 @@ static inline void ggml_q4_0x4_unpack(int8x16_t b, int8x16_t * lo, int8x16_t * h
 // w holds 8 bytes of 2 columns, a holds the same 8 bytes twice: acc[c] += column c * a
 static inline void ggml_mla_2x8_s16(int16x8_t * acc, int8x16_t w, int8x16_t a) {
     acc[0] = vmlal_s8(acc[0], vget_low_s8(w), vget_low_s8(a));
-    acc[1] = vmlal_high_s8(acc[1], w, a);
+    acc[1] = ggml_vmlal_high_s8(acc[1], w, a);
 }
 
 // w holds 8 bytes of 2 columns, a holds 8 bytes of 2 rows: r0[c] += column c * row 0, r1[c] += column c * row 1
@@ -132,10 +166,10 @@ static inline void ggml_mla_2x2x8_s16(int16x8_t * r0, int16x8_t * r1, int8x16_t 
 // Same as ggml_mla_2x8_s16 for two chunks, widened to int32
 static inline void ggml_dot2_2x8_s32(int32x4_t * acc, int8x16_t w0, int8x16_t a0, int8x16_t w1, int8x16_t a1) {
     int16x8_t p0 = vmull_s8(vget_low_s8(w0), vget_low_s8(a0));
-    int16x8_t p1 = vmull_high_s8(w0, a0);
+    int16x8_t p1 = ggml_vmull_high_s8(w0, a0);
 
     p0 = vmlal_s8(p0, vget_low_s8(w1), vget_low_s8(a1));
-    p1 = vmlal_high_s8(p1, w1, a1);
+    p1 = ggml_vmlal_high_s8(p1, w1, a1);
 
     acc[0] = vpadalq_s16(acc[0], p0);
     acc[1] = vpadalq_s16(acc[1], p1);
@@ -168,6 +202,37 @@ static inline int32x4_t ggml_hsum_4x_s16(const int16x8_t * acc) {
 static inline int32x4_t ggml_hsum_4x_s32(const int32x4_t * acc) {
     return vpaddq_s32(vpaddq_s32(acc[0], acc[1]), vpaddq_s32(acc[2], acc[3]));
 }
+
+#if defined(__clang__)
+// One k iteration of the q4_0 4x8 GEMM block. k is a compile-time constant
+// when called from the unrolled loop.
+static inline void ggml_gemm_q4_0_k(int16x8_t sum[4][4],
+                                    const block_q4_0x4 * b,
+                                    const block_q8_0x4 * a,
+                                    int k) {
+    int8x16_t w01l, w01h, w23l, w23h;
+    const int8x16x2_t w = vld1q_s8_x2(b->qs + 32 * k);
+    ggml_q4_0x4_unpack(w.val[0], &w01l, &w01h);
+    ggml_q4_0x4_unpack(w.val[1], &w23l, &w23h);
+
+    const int8x16x2_t al = vld1q_s8_x2(a->qs + 32 * k);
+    const int8x16x2_t ah = vld1q_s8_x2(a->qs + 64 + 32 * k);
+    const int8x16_t a01l = al.val[0];
+    const int8x16_t a23l = al.val[1];
+    const int8x16_t a01h = ah.val[0];
+    const int8x16_t a23h = ah.val[1];
+
+    ggml_mla_2x2x8_s16(&sum[0][0], &sum[1][0], w01l, a01l);
+    ggml_mla_2x2x8_s16(&sum[0][2], &sum[1][2], w23l, a01l);
+    ggml_mla_2x2x8_s16(&sum[2][0], &sum[3][0], w01l, a23l);
+    ggml_mla_2x2x8_s16(&sum[2][2], &sum[3][2], w23l, a23l);
+
+    ggml_mla_2x2x8_s16(&sum[0][0], &sum[1][0], w01h, a01h);
+    ggml_mla_2x2x8_s16(&sum[0][2], &sum[1][2], w23h, a01h);
+    ggml_mla_2x2x8_s16(&sum[2][0], &sum[3][0], w01h, a23h);
+    ggml_mla_2x2x8_s16(&sum[2][2], &sum[3][2], w23h, a23h);
+}
+#endif
 #endif
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_SVE) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD))
@@ -509,20 +574,34 @@ void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
         for (int b = 0; b < nb; b++) {
             int16x8_t sum[4] = { vdupq_n_s16(0), vdupq_n_s16(0), vdupq_n_s16(0), vdupq_n_s16(0) };
 
-            for (int k = 0; k < 2; k++) {
-                const int8x8_t  al8 = vld1_s8(a_ptr->qs + 8 * k);
-                const int8x8_t  ah8 = vld1_s8(a_ptr->qs + qk/2 + 8 * k);
-                const int8x16_t al  = vcombine_s8(al8, al8);
-                const int8x16_t ah  = vcombine_s8(ah8, ah8);
+            const int8x16x2_t w0 = vld1q_s8_x2(b_ptr->qs + 0);
+            const int8x16x2_t w1 = vld1q_s8_x2(b_ptr->qs + 32);
+            const int8x16x2_t a  = vld1q_s8_x2(a_ptr->qs);
+            const int8x16_t al0 = ggml_dup_low_s64(a.val[0]);
+            const int8x16_t al1 = ggml_dup_high_s64(a.val[0]);
+            const int8x16_t ah0 = ggml_dup_low_s64(a.val[1]);
+            const int8x16_t ah1 = ggml_dup_high_s64(a.val[1]);
+            {
                 int8x16_t wl, wh;
 
-                ggml_q4_0x4_unpack(vld1q_s8(b_ptr->qs + 32 * k), &wl, &wh);
-                ggml_mla_2x8_s16(&sum[0], wl, al);
-                ggml_mla_2x8_s16(&sum[0], wh, ah);
+                ggml_q4_0x4_unpack(w0.val[0], &wl, &wh);
+                ggml_mla_2x8_s16(&sum[0], wl, al0);
+                ggml_mla_2x8_s16(&sum[0], wh, ah0);
 
-                ggml_q4_0x4_unpack(vld1q_s8(b_ptr->qs + 32 * k + 16), &wl, &wh);
-                ggml_mla_2x8_s16(&sum[2], wl, al);
-                ggml_mla_2x8_s16(&sum[2], wh, ah);
+                ggml_q4_0x4_unpack(w0.val[1], &wl, &wh);
+                ggml_mla_2x8_s16(&sum[2], wl, al0);
+                ggml_mla_2x8_s16(&sum[2], wh, ah0);
+            }
+            {
+                int8x16_t wl, wh;
+
+                ggml_q4_0x4_unpack(w1.val[0], &wl, &wh);
+                ggml_mla_2x8_s16(&sum[0], wl, al1);
+                ggml_mla_2x8_s16(&sum[0], wh, ah1);
+
+                ggml_q4_0x4_unpack(w1.val[1], &wl, &wh);
+                ggml_mla_2x8_s16(&sum[2], wl, al1);
+                ggml_mla_2x8_s16(&sum[2], wh, ah1);
             }
 
             const float32x4_t bd = vcvt_f32_f16(vld1_f16((const __fp16 *) b_ptr->d));
@@ -2909,17 +2988,21 @@ void ggml_gemv_q8_0_4x8_q8_0(int                        n,
         for (int b = 0; b < nb; b++) {
             int32x4_t sum[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
 
-            for (int k = 0; k < 4; k += 2) {
-                const int8x8_t  a08 = vld1_s8(a_ptr->qs + 8 * k);
-                const int8x8_t  a18 = vld1_s8(a_ptr->qs + 8 * (k + 1));
-                const int8x16_t a0  = vcombine_s8(a08, a08);
-                const int8x16_t a1  = vcombine_s8(a18, a18);
-
-                const int8_t * w0 = b_ptr->qs + 32 * k;
-                const int8_t * w1 = b_ptr->qs + 32 * (k + 1);
-
-                ggml_dot2_2x8_s32(&sum[0], vld1q_s8(w0), a0, vld1q_s8(w1), a1);
-                ggml_dot2_2x8_s32(&sum[2], vld1q_s8(w0 + 16), a0, vld1q_s8(w1 + 16), a1);
+            // Unrolled k = 0,1 and k = 2,3.
+            const int8x16x4_t w0 = vld1q_s8_x4(b_ptr->qs + 0);
+            const int8x16x4_t w1 = vld1q_s8_x4(b_ptr->qs + 64);
+            const int8x16x2_t a  = vld1q_s8_x2(a_ptr->qs);
+            const int8x16_t a0_0 = ggml_dup_low_s64(a.val[0]);
+            const int8x16_t a0_1 = ggml_dup_high_s64(a.val[0]);
+            const int8x16_t a1_0 = ggml_dup_low_s64(a.val[1]);
+            const int8x16_t a1_1 = ggml_dup_high_s64(a.val[1]);
+            {
+                ggml_dot2_2x8_s32(&sum[0], w0.val[0], a0_0, w0.val[2], a0_1);
+                ggml_dot2_2x8_s32(&sum[2], w0.val[1], a0_0, w0.val[3], a0_1);
+            }
+            {
+                ggml_dot2_2x8_s32(&sum[0], w1.val[0], a1_0, w1.val[2], a1_1);
+                ggml_dot2_2x8_s32(&sum[2], w1.val[1], a1_0, w1.val[3], a1_1);
             }
 
             const float32x4_t bd = vcvt_f32_f16(vld1_f16((const __fp16 *) b_ptr->d));
@@ -3983,6 +4066,11 @@ void ggml_gemm_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     }
                 }
 
+#if defined(__clang__)
+                ggml_gemm_q4_0_k(sum, &b_ptr[l], &a_ptr[l], 0);
+                ggml_gemm_q4_0_k(sum, &b_ptr[l], &a_ptr[l], 1);
+#else
+                // GCC already unrolls this loop; explicit unrolling spills registers.
                 for (int k = 0; k < 2; k++) {
                     int8x16_t w01l, w01h, w23l, w23h;
                     ggml_q4_0x4_unpack(vld1q_s8(b_ptr[l].qs + 32 * k), &w01l, &w01h);
@@ -4003,6 +4091,7 @@ void ggml_gemm_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
                     ggml_mla_2x2x8_s16(&sum[2][0], &sum[3][0], w01h, a23h);
                     ggml_mla_2x2x8_s16(&sum[2][2], &sum[3][2], w23h, a23h);
                 }
+#endif
 
                 const float32x4_t b_d = vcvt_f32_f16(vld1_f16((const __fp16 *) b_ptr[l].d));
                 const float32x4_t a_d = vcvt_f32_f16(vld1_f16((const __fp16 *) a_ptr[l].d));
