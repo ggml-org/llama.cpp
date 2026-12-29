@@ -2,6 +2,7 @@
 
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
+#include "../tools/server/server-context.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-queue.h"
 #include "../tools/server/server-realtime.h"
@@ -1929,6 +1930,54 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_mongrelkv_thinking_guard(testing & t) {
+    std::string err;
+
+    // Plain / explicitly disabled requests pass
+    t.assert_true("plain request allowed",
+        server_mongrelkv_check_thinking_disabled(json::object(), err));
+    t.assert_true("explicitly disabled thinking allowed",
+        server_mongrelkv_check_thinking_disabled(json{
+            {"enable_thinking", false},
+            {"reasoning_effort", "none"},
+            {"reasoning_budget_tokens", 0},
+            {"thinking", {{"type", "disabled"}, {"budget_tokens", 0}}},
+            {"reasoning", {{"enabled", false}}},
+            {"chat_template_kwargs", {{"enable_thinking", false}, {"reasoning_effort", "off"}}},
+        }, err));
+
+    // Active thinking/reasoning controls fail closed
+    const std::vector<json> bad_cases = {
+        json{{"enable_thinking", true}},
+        json{{"enable_thinking", "false"}},
+        json{{"thinking_forced_open", true}},
+        json{{"reasoning_control", true}},
+        json{{"reasoning_effort", "high"}},
+        json{{"effort", "medium"}},
+        json{{"effort_name", "low"}},
+        json{{"reasoning_budget_tokens", 64}},
+        json{{"reasoning_budget_tokens", -1}},
+        json{{"thinking_budget_tokens", 16}},
+        json{{"max_thinking_tokens", 1}},
+        json{{"thinking", true}},
+        json{{"thinking", {{"type", "enabled"}, {"budget_tokens", 128}}}},
+        json{{"thinking", {{"type", "disabled"}, {"budget_tokens", 16}}}},
+        json{{"reasoning", json::object()}},
+        json{{"reasoning", {{"enabled", true}}}},
+        json{{"reasoning", {{"effort", "high"}}}},
+        json{{"output_config", {{"effort", "high"}}}},
+        json{{"chat_template_kwargs", {{"enable_thinking", true}}}},
+        json{{"chat_template_kwargs", {{"reasoning_effort", "high"}}}},
+        json{{"chat_template_kwargs", {{"thinking", {{"type", "enabled"}}}}}},
+        json{{"chat_template_kwargs", "not_an_object"}},
+    };
+    for (size_t i = 0; i < bad_cases.size(); ++i) {
+        err.clear();
+        t.assert_true("reject thinking case " + std::to_string(i),
+            !server_mongrelkv_check_thinking_disabled(bad_cases[i], err) && !err.empty());
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1972,6 +2021,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("mongrelkv_thinking_guard",        test_mongrelkv_thinking_guard);
 
     return t.summary();
 }

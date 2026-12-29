@@ -6031,6 +6031,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 res->error(format_error_response("cannot specify both mongrel_kv_page_handle and mongrel_kv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
+            {
+                std::string think_err;
+                if (!server_mongrelkv_check_thinking_disabled(data, think_err)) {
+                    res->error(format_error_response(think_err, ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
 
             if (has_off) {
                 const auto & v = data.at("mongrel_kv_pos_offset");
@@ -6671,6 +6678,137 @@ static bool has_disallowed_mongrelkv_fields(const json & raw) {
     return false;
 }
 
+bool server_mongrelkv_check_thinking_disabled(const json & body, std::string & err) {
+    if (!body.is_object()) {
+        return true;
+    }
+    auto lower_ascii = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+        return s;
+    };
+    auto is_off_effort = [&](const json & v) -> bool {
+        if (!v.is_string()) {
+            return false;
+        }
+        const std::string s = lower_ascii(v.get<std::string>());
+        return s.empty() || s == "none" || s == "off";
+    };
+    auto check_zero_budget = [&](const json & obj, const char * key) -> bool {
+        if (!obj.contains(key) || obj.at(key).is_null()) {
+            return true;
+        }
+        const auto & v = obj.at(key);
+        if (!v.is_number_integer() || v.get<int64_t>() != 0) {
+            err = std::string("MongrelKV injection requires thinking/reasoning disabled (") + key + " must be 0)";
+            return false;
+        }
+        return true;
+    };
+    auto check_thinking_obj = [&](const json & obj, const char * key) -> bool {
+        if (!obj.contains(key) || obj.at(key).is_null()) {
+            return true;
+        }
+        const auto & v = obj.at(key);
+        if (v.is_boolean()) {
+            if (v.get<bool>()) {
+                err = std::string("MongrelKV injection cannot be combined with ") + key + "=true";
+                return false;
+            }
+            return true;
+        }
+        if (v.is_object()) {
+            const std::string k(key);
+            if (k == "thinking") {
+                if (!v.contains("type") || !v.at("type").is_string() || lower_ascii(v.at("type").get<std::string>()) != "disabled") {
+                    err = "MongrelKV injection requires thinking.type == \"disabled\"";
+                    return false;
+                }
+                return check_zero_budget(v, "budget_tokens");
+            }
+            if (k == "reasoning") {
+                if (v.empty()) {
+                    err = "MongrelKV injection cannot be combined with active reasoning object";
+                    return false;
+                }
+                if (v.contains("enabled") && !v.at("enabled").is_null()) {
+                    if (!v.at("enabled").is_boolean() || v.at("enabled").get<bool>()) {
+                        err = "MongrelKV injection cannot be combined with reasoning.enabled=true";
+                        return false;
+                    }
+                }
+                if (v.contains("effort") && !v.at("effort").is_null() && !is_off_effort(v.at("effort"))) {
+                    err = "MongrelKV injection cannot be combined with active reasoning.effort";
+                    return false;
+                }
+                if (!check_zero_budget(v, "max_tokens") || !check_zero_budget(v, "budget_tokens")) {
+                    return false;
+                }
+                const bool has_explicit_off =
+                    (v.contains("enabled") && v.at("enabled").is_boolean() && !v.at("enabled").get<bool>()) ||
+                    (v.contains("effort") && !v.at("effort").is_null() && is_off_effort(v.at("effort")));
+                if (!has_explicit_off) {
+                    err = "MongrelKV injection requires reasoning explicitly disabled";
+                    return false;
+                }
+                return true;
+            }
+            if (k == "output_config") {
+                if (v.contains("effort") && !v.at("effort").is_null() && !is_off_effort(v.at("effort"))) {
+                    err = "MongrelKV injection cannot be combined with active output_config.effort";
+                    return false;
+                }
+                return true;
+            }
+        }
+        err = std::string("MongrelKV injection rejected invalid ") + key + " thinking/reasoning control";
+        return false;
+    };
+    auto check_container = [&](const json & obj) -> bool {
+        if (!obj.is_object()) {
+            return true;
+        }
+        for (const char * k : { "enable_thinking", "thinking_forced_open", "reasoning_control" }) {
+            if (obj.contains(k) && !obj.at(k).is_null()) {
+                if (!obj.at(k).is_boolean() || obj.at(k).get<bool>()) {
+                    err = std::string("MongrelKV injection cannot be combined with ") + k;
+                    return false;
+                }
+            }
+        }
+        for (const char * k : { "reasoning_effort", "effort", "effort_name" }) {
+            if (obj.contains(k) && !obj.at(k).is_null() && !is_off_effort(obj.at(k))) {
+                err = std::string("MongrelKV injection cannot be combined with active ") + k;
+                return false;
+            }
+        }
+        for (const char * k : { "reasoning_budget_tokens", "thinking_budget_tokens", "max_thinking_tokens", "budget_tokens" }) {
+            if (!check_zero_budget(obj, k)) {
+                return false;
+            }
+        }
+        for (const char * k : { "thinking", "reasoning", "output_config" }) {
+            if (!check_thinking_obj(obj, k)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!check_container(body)) {
+        return false;
+    }
+    if (body.contains("chat_template_kwargs") && !body.at("chat_template_kwargs").is_null()) {
+        if (!body.at("chat_template_kwargs").is_object()) {
+            err = "chat_template_kwargs must be a JSON object";
+            return false;
+        }
+        if (!check_container(body.at("chat_template_kwargs"))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void server_routes::init_routes() {
     // IMPORTANT: all lambda functions must start with create_response()
     // this is to ensure that the server_res_generator can handle sleeping case correctly
@@ -7160,6 +7298,26 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        if (has_disallowed_mongrelkv_fields(body)) {
+            std::string think_err;
+            if (!server_mongrelkv_check_thinking_disabled(body, think_err)) {
+                res->error(format_error_response(think_err, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (!body.contains("chat_template_kwargs") || body.at("chat_template_kwargs").is_null()) {
+                body["chat_template_kwargs"] = json::object();
+            }
+            if (body.at("chat_template_kwargs").is_object()) {
+                body["chat_template_kwargs"]["enable_thinking"] = false;
+            }
+            if (!body.contains("reasoning_budget_tokens") || body.at("reasoning_budget_tokens").is_null()) {
+                body["reasoning_budget_tokens"] = 0;
+            }
+            if ((!body.contains("reasoning_effort") || body.at("reasoning_effort").is_null()) &&
+                meta && meta->chat_params.chat_template_kwargs.count("reasoning_effort") > 0) {
+                body["reasoning_effort"] = "none";
+            }
+        }
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -7560,6 +7718,10 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files; // dummy, unused
         common_chat_session session;   // dummy, unused
         json body = json::parse(req.body);
+        if (has_disallowed_mongrelkv_fields(body)) {
+            res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
         json data = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
@@ -8462,6 +8624,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     auto res = create_response();
     std::vector<raw_buffer> files;
     json body = json::parse(req.body);
+    if (has_disallowed_mongrelkv_fields(body)) {
+        res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     bool is_oai = false;
 
     switch (res_type) {

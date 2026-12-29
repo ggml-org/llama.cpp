@@ -191,3 +191,6 @@ private:
     // call right before sleep to update the cached responses
     void update_cached_responses(bool is_sleeping);
 };
+
+// Fail-closed validation rejecting active thinking/reasoning controls on MongrelKV requests.
+bool server_mongrelkv_check_thinking_disabled(const json & body, std::string & err);

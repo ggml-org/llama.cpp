@@ -5701,31 +5701,33 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
-bool llama_context_get_rope_params_layer(
-        const struct llama_context * ctx,
-        int32_t                      il,
-        float                      * out_freq_base,
-        float                      * out_freq_scale,
-        uint32_t                   * out_n_rot,
-        int32_t                    * out_n_offs,
-        int32_t                    * out_rope_type,
-        float                      * out_ext_factor,
-        bool                       * out_has_k_norm_after_rope,
-        float                      * out_factors,
-        uint32_t                     max_factors,
-        uint32_t                   * out_n_factors) {
-    if (!ctx || il < 0) {
+bool llama_resolve_rope_params_layer(
+        const llama_model   & model,
+        const llama_cparams & cparams,
+        int32_t               il,
+        float               * out_freq_base,
+        float               * out_freq_scale,
+        uint32_t            * out_n_rot,
+        int32_t             * out_n_offs,
+        int32_t             * out_rope_type,
+        float               * out_ext_factor,
+        bool                * out_has_k_norm_after_rope,
+        float               * out_factors,
+        uint32_t              max_factors,
+        uint32_t            * out_n_factors) {
+    if (il < 0 || (uint32_t) il >= model.hparams.n_layer_all || (uint32_t) il >= model.layers.size()) {
         return false;
     }
-    const auto & model = ctx->get_model();
-    if ((uint32_t) il >= model.hparams.n_layer_all || (uint32_t) il >= model.layers.size()) {
-        return false;
-    }
-    const llama_rope_params rp = model.get_rope_params(ctx->get_cparams(), il);
+    const llama_rope_params rp = model.get_rope_params(cparams, il);
+    const bool is_nope =
+        !model.hparams.has_rope((uint32_t) il) ||
+        llama_model_rope_type(&model) == LLAMA_ROPE_TYPE_NONE ||
+        rp.type == LLAMA_ROPE_TYPE_NONE ||
+        rp.n_rot == 0;
 
     // Validate rp.factors BEFORE mutating any caller output pointer so errors stay atomic.
     uint32_t n_factors = 0;
-    if (rp.factors != nullptr) {
+    if (!is_nope && rp.factors != nullptr) {
         if (rp.factors->type != GGML_TYPE_F32 || rp.factors->ne[0] <= 0 ||
             !rp.factors->buffer || !rp.factors->data) {
             return false;
@@ -5744,13 +5746,36 @@ bool llama_context_get_rope_params_layer(
 
     if (out_freq_base)             { *out_freq_base             = rp.freq_base;  }
     if (out_freq_scale)            { *out_freq_scale            = rp.freq_scale; }
-    if (out_n_rot)                 { *out_n_rot                 = rp.n_rot;      }
-    if (out_n_offs)                { *out_n_offs                = rp.n_offs;     }
-    if (out_rope_type)             { *out_rope_type             = (int32_t) rp.type; }
-    if (out_ext_factor)            { *out_ext_factor            = rp.ext_factor; }
-    if (out_has_k_norm_after_rope) { *out_has_k_norm_after_rope = (rp.k_norm != nullptr); }
+    if (out_n_rot)                 { *out_n_rot                 = is_nope ? 0u : rp.n_rot; }
+    if (out_n_offs)                { *out_n_offs                = is_nope ? 0  : rp.n_offs; }
+    if (out_rope_type)             { *out_rope_type             = is_nope ? (int32_t) LLAMA_ROPE_TYPE_NONE : (int32_t) rp.type; }
+    if (out_ext_factor)            { *out_ext_factor            = is_nope ? 0.0f : rp.ext_factor; }
+    if (out_has_k_norm_after_rope) { *out_has_k_norm_after_rope = is_nope ? false : (rp.k_norm != nullptr); }
     if (out_n_factors)             { *out_n_factors             = n_factors;     }
     return true;
+}
+
+bool llama_context_get_rope_params_layer(
+        const struct llama_context * ctx,
+        int32_t                      il,
+        float                      * out_freq_base,
+        float                      * out_freq_scale,
+        uint32_t                   * out_n_rot,
+        int32_t                    * out_n_offs,
+        int32_t                    * out_rope_type,
+        float                      * out_ext_factor,
+        bool                       * out_has_k_norm_after_rope,
+        float                      * out_factors,
+        uint32_t                     max_factors,
+        uint32_t                   * out_n_factors) {
+    if (!ctx) {
+        return false;
+    }
+    return llama_resolve_rope_params_layer(
+            ctx->get_model(), ctx->get_cparams(), il,
+            out_freq_base, out_freq_scale, out_n_rot, out_n_offs, out_rope_type,
+            out_ext_factor, out_has_k_norm_after_rope,
+            out_factors, max_factors, out_n_factors);
 }
 
 bool llama_memory_supports_sparse_kv(llama_memory_t mem) {

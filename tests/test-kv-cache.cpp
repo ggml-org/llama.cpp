@@ -1,3 +1,4 @@
+#include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory-hybrid.h"
@@ -832,11 +833,24 @@ int main() {
                 GGML_ASSERT(llama_model_n_rot_layer(m.get(), 5) == 0);
                 GGML_ASSERT(llama_model_n_rot_layer(m.get(), -1) == 0);
                 GGML_ASSERT(llama_model_n_rot_layer(m.get(), 6) == 0);
+                {
+                    llama_cparams cp = {};
+                    cp.yarn_ext_factor = 1.0f;
+                    uint32_t nr = 99u, nf = 99u;
+                    int32_t no = 99, rt = 99;
+                    float ef = 99.0f;
+                    bool kn = true;
+                    GGML_ASSERT(llama_resolve_rope_params_layer(*m, cp, 2, nullptr, nullptr, &nr, &no, &rt, &ef, &kn, nullptr, 0, &nf));
+                    GGML_ASSERT(nr == 0u && no == 0 && rt == LLAMA_ROPE_TYPE_NONE && ef == 0.0f && !kn && nf == 0u);
+                    GGML_ASSERT(!llama_resolve_rope_params_layer(*m, cp, -1, nullptr, nullptr, &nr, &no, &rt, &ef, &kn, nullptr, 0, &nf));
+                    GGML_ASSERT(!llama_resolve_rope_params_layer(*m, cp, 6, nullptr, nullptr, &nr, &no, &rt, &ef, &kn, nullptr, 0, &nf));
+                }
 
                 // RoPE-enabled arch must still honor per-layer rope_pattern and router_layer NoPE guards
                 {
                     std::unique_ptr<llama_model> m_rope(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
                     init_model(*m_rope, 3);
+                    m_rope->hparams.rope_type = LLAMA_ROPE_TYPE_NORM;
                     m_rope->hparams.n_rot_full = 64;
                     m_rope->hparams.rope_pattern.fill(1);
                     m_rope->hparams.rope_pattern[1] = 0; // per-layer NoPE
@@ -845,6 +859,22 @@ int main() {
                     GGML_ASSERT(llama_model_n_rot_layer(m_rope.get(), 0) == 64);
                     GGML_ASSERT(llama_model_n_rot_layer(m_rope.get(), 1) == 0);
                     GGML_ASSERT(llama_model_n_rot_layer(m_rope.get(), 2) == 0);
+
+                    llama_cparams cp = {};
+                    cp.yarn_ext_factor = 0.0f;
+                    uint32_t nr = 99u, nf = 99u;
+                    int32_t no = 99, rt = 99;
+                    float ef = 99.0f;
+                    bool kn = true;
+                    GGML_ASSERT(llama_resolve_rope_params_layer(*m_rope, cp, 0, nullptr, nullptr, &nr, &no, &rt, &ef, &kn, nullptr, 0, &nf));
+                    GGML_ASSERT(nr == 64u && rt == LLAMA_ROPE_TYPE_NORM && nf == 0u);
+                    // Per-layer NoPE (rope_pattern[1] == 0) and router_layer (2) must normalize to n_rot == 0, LLAMA_ROPE_TYPE_NONE
+                    cp.yarn_ext_factor = 1.0f;
+                    for (int32_t nope_il : { 1, 2 }) {
+                        nr = 99u; no = 99; rt = 99; ef = 99.0f; kn = true; nf = 99u;
+                        GGML_ASSERT(llama_resolve_rope_params_layer(*m_rope, cp, nope_il, nullptr, nullptr, &nr, &no, &rt, &ef, &kn, nullptr, 0, &nf));
+                        GGML_ASSERT(nr == 0u && no == 0 && rt == LLAMA_ROPE_TYPE_NONE && ef == 0.0f && !kn && nf == 0u);
+                    }
                 }
 
                 // Verify model getters distinguish Mamba2 vs MoE-only vs Attention!
