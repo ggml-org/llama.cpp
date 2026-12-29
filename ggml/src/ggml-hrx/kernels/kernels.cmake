@@ -10,6 +10,7 @@ set(GGML_HRX_KERNEL_SOURCES
     elementwise/swiglu_f32.loom
     elementwise/unary_f32.loom
     norm/l2_norm_f32.loom
+    norm/norm_f32.loom
     norm/rms_norm_f32.loom
     rope/rope_f32.loom
     rows/get_rows_f32.loom
