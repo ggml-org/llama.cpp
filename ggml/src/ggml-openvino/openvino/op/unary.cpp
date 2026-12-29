@@ -3,19 +3,23 @@
 #include "../utils.h"
 #include "ggml-openvino/ggml-openvino-extra.h"
 
+#include <cstring>
 #include <memory>
 #include <openvino/op/abs.hpp>
 #include <openvino/op/add.hpp>
+#include <openvino/op/ceiling.hpp>
 #include <openvino/op/clamp.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/exp.hpp>
+#include <openvino/op/floor.hpp>
 #include <openvino/op/gelu.hpp>
 #include <openvino/op/greater.hpp>
 #include <openvino/op/hard_sigmoid.hpp>
 #include <openvino/op/less.hpp>
 #include <openvino/op/less_eq.hpp>
 #include <openvino/op/log.hpp>
+#include <openvino/op/minimum.hpp>
 #include <openvino/op/multiply.hpp>
 #include <openvino/op/negative.hpp>
 #include <openvino/op/relu.hpp>
@@ -136,6 +140,52 @@ OutputVector translate_unary_expm1(const NodeContext & context) {
     auto exp = std::make_shared<ov::op::v0::Exp>(x);
     auto one = ov::op::v0::Constant::create(type, ov::Shape{}, {1.0f});
     ov::Output<ov::Node> res = std::make_shared<ov::op::v1::Subtract>(exp, one);
+    if (type != input.get_element_type()) {
+        res = std::make_shared<ov::op::v0::Convert>(res, input.get_element_type());
+    }
+    return rename_outputs_with_suffix({res}, context.get_name());
+}
+
+OutputVector translate_unary_trunc(const NodeContext & context) {
+    num_inputs_check(context, 1, 1);
+    auto input = process_view_input_new(context, 0);
+    auto zero = ov::op::v0::Constant::create(input.get_element_type(), ov::Shape{}, {0.0f});
+    auto res = std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Less>(input, zero),
+                                                    std::make_shared<ov::op::v0::Ceiling>(input),
+                                                    std::make_shared<ov::op::v0::Floor>(input));
+    return rename_outputs_with_suffix({res}, context.get_name());
+}
+
+OutputVector translate_unary_xielu(const NodeContext & context) {
+    num_inputs_check(context, 1, 1);
+    // op_params: [1] alpha_n, [2] alpha_p, [3] beta, [4] eps
+    float params[4];
+    std::memcpy(params, context.get_output_op_params() + 1, sizeof(params));
+    const float alpha_n = params[0];
+    const float alpha_p = params[1];
+    const float beta = params[2];
+    const float eps = params[3];
+
+    // compute in f32 like the ggml reference (NPU cannot take the f32 path)
+    auto input = process_view_input_new(context, 0);
+    const auto type = ggml_openvino_is_npu() ? input.get_element_type() : ov::element::f32;
+    ov::Output<ov::Node> x = input;
+    if (type != input.get_element_type()) {
+        x = std::make_shared<ov::op::v0::Convert>(input, type);
+    }
+    auto c = [&](float v) {
+        return ov::op::v0::Constant::create(type, ov::Shape{}, {v});
+    };
+
+    // x > 0: alpha_p * x * x + beta * x, else: (expm1(min(x, eps)) - x) * alpha_n + beta * x
+    auto beta_x = std::make_shared<ov::op::v1::Multiply>(x, c(beta));
+    auto pos = std::make_shared<ov::op::v1::Add>(
+        std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v1::Multiply>(x, c(alpha_p)), x), beta_x);
+    auto em1 = expm1_accurate(std::make_shared<ov::op::v1::Minimum>(x, c(eps)));
+    auto neg = std::make_shared<ov::op::v1::Add>(
+        std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v1::Subtract>(em1, x), c(alpha_n)), beta_x);
+    ov::Output<ov::Node> res =
+        std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Greater>(x, c(0.0f)), pos, neg);
     if (type != input.get_element_type()) {
         res = std::make_shared<ov::op::v0::Convert>(res, input.get_element_type());
     }
