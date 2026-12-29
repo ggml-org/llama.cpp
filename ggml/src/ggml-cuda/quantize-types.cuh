@@ -212,10 +212,72 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ3_S> {
     static constexpr int bs = sizeof(block_iq3_s);
 };
 
-enum mmq_q8_1_ds_layout {
-    MMQ_Q8_1_DS_LAYOUT_D4,
-    MMQ_Q8_1_DS_LAYOUT_DS4,
+// The format in which MMQ reads src1: block_q8_1_mmq with one of its scale layouts, or block_fp4_mmq (native FP4 MMA).
+enum mmq_src1_format {
+    MMQ_SRC1_FORMAT_Q8_1_D4,   // q8_1, 4 scales per block
+    MMQ_SRC1_FORMAT_Q8_1_DS4,  // q8_1, 4 scales + partial sums per block
+    MMQ_SRC1_FORMAT_MXFP4,     // block_fp4_mmq, E8M0 scales
+    MMQ_SRC1_FORMAT_NVFP4,     // block_fp4_mmq, UE4M3 sub-block scales + a scale per column
 };
+
+static constexpr __host__ __device__ bool mmq_src1_format_is_q8_1(const mmq_src1_format format) {
+    return format == MMQ_SRC1_FORMAT_Q8_1_D4 || format == MMQ_SRC1_FORMAT_Q8_1_DS4;
+}
+
+// prec_src1: the src1 precision MMQ uses (ggml_cuda_mmq_get_prec_src1), GGML_PREC_Q4 for native FP4
+static mmq_src1_format mmq_get_src1_format(const ggml_type type_x, const ggml_prec prec_src1) {
+    if (prec_src1 == GGML_PREC_Q4) {
+        switch (type_x) {
+            case GGML_TYPE_MXFP4:
+                return MMQ_SRC1_FORMAT_MXFP4;
+            case GGML_TYPE_NVFP4:
+                return MMQ_SRC1_FORMAT_NVFP4;
+            default:
+                GGML_ABORT("fatal error");
+        }
+    }
+    switch (type_x) {
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+            return MMQ_SRC1_FORMAT_Q8_1_DS4;
+        case GGML_TYPE_Q5_0:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_Q5_1:
+            return MMQ_SRC1_FORMAT_Q8_1_DS4;
+        case GGML_TYPE_Q8_0:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_MXFP4:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_NVFP4:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_Q2_K:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_Q3_K:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            return MMQ_SRC1_FORMAT_Q8_1_DS4;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        case GGML_TYPE_IQ1_S:
+            return MMQ_SRC1_FORMAT_Q8_1_DS4;
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+            return MMQ_SRC1_FORMAT_Q8_1_D4;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
 
 static constexpr int QK8_1_MMQ  = 4*QK8_1;
 static constexpr int QK_FP4_MMQ = 2*QK8_1_MMQ;

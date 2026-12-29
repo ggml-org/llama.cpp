@@ -32,7 +32,7 @@ static constexpr int MMQ_FEW_Q8_1_INT4 = 4*WARP_SIZE + 4*4; // int4 per 256 valu
 
 // nvfp4_order: the value order of block_nvfp4 within 16 values, see quantize_mmq_few_q8_1.
 void quantize_mmq_few_q8_1_cuda(
-        const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, bool nvfp4_order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        const void * x, ggml_type type_src1, void * vy, mmq_src1_format ds_layout, bool nvfp4_order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 // src1 of the few-row MMQ for NVFP4 src0 with 4-bit src1 (Blackwell), quantized like quantize_mmq_nvfp4: a float scale per column, E2M1 values with a UE4M3 scale per 16 values.
@@ -41,10 +41,11 @@ void quantize_mmq_few_q8_1_cuda(
 //   qs: int4[2][32], [h][lane] holds the B fragments of the blocks 2h and 2h+1 of lane (g, t): ints t and t + 4 of column g.
 //   sc: int4[8], [g] holds the scales of the 4 blocks of column g.
 // The column scales are a float array per channel, ne1 padded to a multiple of MMQ_FEW_NCOLS.
+// input_scale: the static scale of the activations for all columns (device pointer), nullptr: the amax of each column / (6*448).
 static constexpr int MMQ_FEW_FP4_INT4 = 2*WARP_SIZE + MMQ_FEW_NCOLS; // int4 per 256 values and column group
 
 void quantize_mmq_few_nvfp4_cuda(
-        const void * x, ggml_type type_src1, void * vy, float * y_scale, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        const void * x, ggml_type type_src1, void * vy, float * y_scale, const float * input_scale, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 // src1 of the few-row MMQ for F8_E4M3 src0 (FP16 m16n8k16 MMA): FP16 values with a power of 2 scale per 256 values and column.
@@ -76,7 +77,7 @@ static inline bool quantize_mmq_few_id_use_hash(const int64_t n_experts, const i
 
 // The dst rows of the skipped slots (id -1) are zeroed here: dst has the type type_dst, its strides are in units of its values.
 void quantize_mmq_few_id_q8_1_cuda(
-        const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
+        const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_src1_format ds_layout, int64_t ne00, int64_t s11, int64_t s12,
         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max,
         void * dst, int64_t nrows_dst, int64_t stride_channel_dst, int64_t stride_col_dst, ggml_type type_dst, cudaStream_t stream);
 
@@ -104,14 +105,16 @@ static constexpr int MMQ_FEW_HIP_ORDER_Q6_K   = 1;
 static constexpr int MMQ_FEW_HIP_ORDER_NARROW = 2;
 
 void quantize_mmq_few_hip_q8_1_cuda(
-        const void * x, ggml_type type_src1, void * vy, ggml_type type_src0, bool narrow, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        const void * x, ggml_type type_src1, void * vy, ggml_type type_src0, bool narrow, mmq_src1_format ds_layout, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// NVFP4: scale gets the per-column scales, input_scale is the static scale of the activations (device pointer) or nullptr (the amax of each column)
 void quantize_mmq_fp4_cuda(const void *    x,
                              ggml_type       type_src1,
                              const int32_t * ids,
                              void *          vy,
                              float *         scale,
+                             const float *   input_scale,
                              ggml_type       type_src0,
                              bool            use_aligned_float8,
                              int64_t         ne00,
@@ -130,6 +133,7 @@ void quantize_scatter_mmq_fp4_cuda(const void *    x,
                                    const int32_t * ids_src1_inv,
                                    void *          vy,
                                    float *         scale,
+                                   const float *   input_scale,
                                    ggml_type       type_src0,
                                    bool            use_aligned_float8,
                                    int64_t         ne00,

@@ -52,8 +52,8 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
 }
 
 // Q4_K and Q5_K also need the src1 sums for their mins.
-static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
+static constexpr __host__ __device__ mmq_src1_format mmq_few_ds_layout(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMQ_SRC1_FORMAT_Q8_1_DS4 : MMQ_SRC1_FORMAT_Q8_1_D4;
 }
 
 // Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
@@ -160,9 +160,9 @@ static __device__ __forceinline__ int2 mmq_few_get_b(const mmq_few_y_frag & yf, 
     return s % 2 == 0 ? make_int2(q.x, q.y) : make_int2(q.z, q.w);
 }
 
-template <mmq_q8_1_ds_layout ds_layout>
+template <mmq_src1_format ds_layout>
 static __device__ __forceinline__ float2 mmq_few_get_d(const mmq_few_y_frag & yf, const int s) {
-    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+    if constexpr (ds_layout == MMQ_SRC1_FORMAT_Q8_1_D4) {
         const float * d = (const float *) &yf.ds[s/2];
         return make_float2(d[2*(s % 2) + 0], d[2*(s % 2) + 1]);
     } else {
@@ -2058,7 +2058,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
         ggml_cuda_pool_alloc<int4>  src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_FP4_INT4);
         ggml_cuda_pool_alloc<float> y_scale(ctx.pool(), int64_t(ne12)*ne13*ncg*MMQ_FEW_NCOLS);
-        quantize_mmq_few_nvfp4_cuda(src1->data, src1->type, src1_q.get(), y_scale.get(), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
+        const ggml_tensor * input_scale = ggml_cuda_nvfp4_input_scale(dst, fusion);
+        quantize_mmq_few_nvfp4_cuda(src1->data, src1->type, src1_q.get(), y_scale.get(),
+            input_scale ? (const float *) input_scale->data : nullptr, ne10, nb11/nb10, nb12/nb10, nb13/nb10,
             ne11, ne12, ne13, stream);
         launch_mul_mat_q_few_switch_ncg<GGML_TYPE_NVFP4, true>(src0, src1, dst, src1_q.get(), y_scale.get(), x_scale_d, nullptr, 0, ncg, stream);
         return;
