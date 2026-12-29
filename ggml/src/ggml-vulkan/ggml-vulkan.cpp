@@ -199,7 +199,7 @@ static bool ggml_vk_lightning_indexer_shmem_support(const vk_device& device, uin
     const uint32_t total_size = k_tile + q_tile + w_tile + kvalues;
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
-    VK_LOG_DEBUG("ggml_vk_lightning_indexer_shmem_support(fp16=" << device->fp16 << ", BK=" << bk << ", total_size=" << total_size << ", supported=" << supported);
+    VK_LOG_DEBUG("ggml_vk_lightning_indexer_shmem_support(fp16=" << device->fp16 << ", BK=" << bk << ", total_size=" << total_size << ", supported=" << supported << ")");
 
     return supported;
 }
