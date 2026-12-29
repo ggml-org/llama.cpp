@@ -54,8 +54,16 @@ class Exaone4Model(TextModel):
         hparams = self.hparams
         self.gguf_writer.add_vocab_size(hparams["vocab_size"])
 
-        if hparams.get("sliding_window") is not None:
-            self.gguf_writer.add_sliding_window(hparams["sliding_window"])
+        sliding_window = hparams.get("sliding_window")
+        if (sliding_windows := hparams.get("sliding_windows")) is not None:
+            # one window per layer, 0 for full attention. without `mtp_sliding_windows`, the MTP layers use full attention
+            n_nextn = self.block_count - hparams["num_hidden_layers"]
+            sliding_windows = sliding_windows + (hparams.get("mtp_sliding_windows") or [0] * n_nextn)
+            windows = {window for window in sliding_windows if window}
+            sliding_window = sliding_windows if len(windows) > 1 else next(iter(windows), None)
+
+        if sliding_window is not None:
+            self.gguf_writer.add_sliding_window(sliding_window)
             if "layer_types" in hparams:
                 layer_types = hparams["layer_types"] + (hparams.get("mtp_layer_types") or [])
                 self.gguf_writer.add_sliding_window_pattern([t == "sliding_attention" for t in layer_types])

@@ -1712,6 +1712,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     std::fill(hparams.rope_sections.begin(), hparams.rope_sections.end(), 0);
     std::fill(hparams.rope_pattern.begin(),  hparams.rope_pattern.end(), 1);
     std::fill(hparams.is_swa_impl.begin(),   hparams.is_swa_impl.end(), 0);
+    std::fill(hparams.n_swa_impl.begin(),    hparams.n_swa_impl.end(), 0);
     std::fill(hparams.is_recr_impl.begin(),  hparams.is_recr_impl.end(),  llm_arch_is_recurrent(ml.get_arch()) ? 1 : 0);
     std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 0);
     std::iota(hparams.kv_source_impl.begin(), hparams.kv_source_impl.end(), 0);
@@ -3949,6 +3950,15 @@ void llama_model_base::load_swa_pattern(llama_model_loader & ml, uint32_t n_patt
 
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, n_pattern, false);
     hparams.set_swa_pattern(n_pattern, dense_first);
+}
+
+bool llama_model_base::load_swa_window(llama_model_loader & ml, bool required) {
+    if (ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa_impl, false)) {
+        hparams.n_swa = *std::max_element(hparams.n_swa_impl.begin(), hparams.n_swa_impl.end());
+        return true;
+    }
+
+    return ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, required);
 }
 
 const int32_t * llama_model_target_layer_ids(const struct llama_model * model) {

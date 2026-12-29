@@ -399,6 +399,7 @@ struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
     uint32_t      n_kv = 0;
+    uint32_t      n_swa = 0; // window applied by the mask, 0 -> the one of the KV cache
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
@@ -595,6 +596,8 @@ public:
     ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
     ggml_tensor * get_v_idxs_swa() const { return self_v_idxs_swa; }
 
+    const llm_attn_mask & get_attn_mask(int il) const;
+
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
@@ -602,6 +605,9 @@ public:
 
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
+
+    // one more mask per window smaller than hparams.n_swa, see llama_hparams::n_swa_layer()
+    std::vector<llm_attn_mask> self_attn_masks_swa_small;
 
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;

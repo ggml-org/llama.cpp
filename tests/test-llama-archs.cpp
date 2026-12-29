@@ -341,6 +341,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_layer = 2;
     if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
+    } else if (arch == LLM_ARCH_EXAONE_MOE) {
+        n_layer = 4; // two window sizes and a full attention layer
     } else if (arch == LLM_ARCH_MAION_CODER) {
         n_head = 4;
         n_layer = 4; // dense and MoE layers, each with local and full attention
@@ -600,7 +602,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>({1, 0, 1, 0, 0}));
     }
-    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
+    if (arch == LLM_ARCH_EXAONE_MOE) {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,     std::vector<uint32_t>({n_ctx/8, n_ctx/32, n_ctx/32, 0}));
+    } else {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,     n_ctx/8);
+    }
 
     if (arch == LLM_ARCH_AION) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0, 1, 1});
@@ -646,6 +652,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_LFM3) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>({0, 0, 1}));
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,               10000.0f);
+    } else if (arch == LLM_ARCH_EXAONE_MOE) {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>({1, 1, 1, 0}));
     } else if (arch == LLM_ARCH_QUARK) {
         // three local layers, then a global one
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>({1, 1, 1, 0}));

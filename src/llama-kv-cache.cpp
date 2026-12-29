@@ -2106,7 +2106,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.ubatch           =*/ ubatch,
             /*.v_cells          =*/ v_cells,
             /*.seq_to_stream    =*/ seq_to_stream,
-            /*.n_swa            =*/ n_swa,
+            /*.n_swa            =*/ attn_mask.n_swa > 0 ? attn_mask.n_swa : n_swa,
             /*.swa_type         =*/ swa_type,
             /*.n_kv             =*/ n_kv,
             /*.n_stream         =*/ n_stream,

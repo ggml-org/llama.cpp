@@ -911,6 +911,21 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    for (const auto & mask : self_attn_masks_swa_small) {
+        mctx->get_swa()->set_input_attn_mask(mask, ubatch, cparams.causal_attn);
+    }
+}
+
+const llm_attn_mask & llm_graph_input_attn_kv_iswa::get_attn_mask(int il) const {
+    if (!hparams.is_swa(il)) {
+        return self_attn_mask;
+    }
+    for (const auto & mask : self_attn_masks_swa_small) {
+        if (mask.n_swa == hparams.n_swa_layer(il)) {
+            return mask;
+        }
+    }
+    return self_attn_mask_swa;
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -938,6 +953,12 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+    }
+
+    for (const auto & mask : self_attn_masks_swa_small) {
+        if (mask.raw->buffer) {
+            res &= can_reuse_attn_mask(mask, mctx->get_swa(), params.ubatch, params.cparams);
+        }
     }
 
     return res;
@@ -4208,12 +4229,9 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla,
             float     kq_scale,
             int       il) const {
-    const bool is_swa = hparams.is_swa(il);
+    const auto & attn_mask = inp->get_attn_mask(il);
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
-    const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
-
-    return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
+    return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, attn_mask.rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
 }
 
 ggml_tensor * llm_graph_context::build_attn(
@@ -4440,6 +4458,16 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            const uint32_t n_swa = hparams.n_swa_layer(il);
+            if (!hparams.is_swa(il) || n_swa == hparams.n_swa || inp->get_attn_mask(il).n_swa == n_swa) {
+                continue;
+            }
+
+            auto & mask = inp->self_attn_masks_swa_small.emplace_back(build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams));
+            mask.n_swa = n_swa;
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
