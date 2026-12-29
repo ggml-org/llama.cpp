@@ -2796,6 +2796,14 @@ static void test_string_methods(testing & t) {
         "True,False,False,True,True,True,True,False,False,True"
     );
 
+    // start/end are byte offsets, not codepoints: 'é' is 2 bytes in UTF-8,
+    // while python uses codepoint offsets -- the divergence is expected here
+    test_template(t, "string.startswith() and endswith() multibyte start/end are byte offsets",
+        "{{ 'éa'.startswith('a', 1) }},{{ 'éa'.startswith('a', 2) }},{{ 'éa'.endswith('é', 0, 1) }}",
+        json::object(),
+        g_python_mode ? "True,False,True" : "False,True,False"
+    );
+
     test_template_error(t, "string.startswith() rejects non-string tuple element",
         "{{ 'abc'.startswith(('x', 1)) }}",
         "startswith() tuple must only contain strings"

@@ -888,6 +888,7 @@ const func_builtins & value_float_t::get_builtins() const {
 }
 
 // python slice semantics for the optional start/end arguments of startswith/endswith
+// FIXME: start/end are byte offsets; python uses codepoint offsets
 static void string_slice_bounds(const func_args & args, size_t len, int64_t & start, int64_t & end) {
     auto norm = [&](size_t pos, int64_t dflt) -> int64_t {
         if (pos >= args.count()) {
