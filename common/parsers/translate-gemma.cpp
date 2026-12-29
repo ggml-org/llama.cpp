@@ -2,9 +2,19 @@
 #include "log.h"
 
 // TranslateGemma does not support tools or reasoning, it only needs user messages in its own content schema
-common_chat_params common_chat_params_init_translate_gemma(
+namespace {
+
+struct translate_gemma_dialect final : common_chat_dialect {
+    const char * name() const override { return "TranslateGemma"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params translate_gemma_dialect::init(
         const common_chat_template & tmpl,
-        const autoparser::generation_params & inputs) {
+        const autoparser::generation_params & inputs) const {
 
     common_chat_params data;
 
@@ -59,4 +69,16 @@ common_chat_params common_chat_params_init_translate_gemma(
     });
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_translate_gemma(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // TranslateGemma - user content must follow a custom schema with language codes
+    if (src.find("[source_lang_code]") != std::string::npos &&
+        src.find("[target_lang_code]") != std::string::npos) {
+        return std::make_unique<translate_gemma_dialect>();
+    }
+    return nullptr;
 }

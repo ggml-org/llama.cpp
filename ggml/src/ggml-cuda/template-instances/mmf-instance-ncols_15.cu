@@ -2,4 +2,4 @@
 
 #include "../mmf.cuh"
 
-DECL_MMF_CASE(15);
+DECL_MMF_CASE(15)

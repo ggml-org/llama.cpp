@@ -5,8 +5,19 @@
 // - Tool calls: <ifm|tool_calls><ifm|tool_call>...</ifm|tool_call>...</ifm|tool_calls>, one call per <ifm|tool_call>:
 //   xml (default): name <ifm|arg_key>k</ifm|arg_key> [<ifm|arg_type>t</ifm|arg_type>] <ifm|arg_value>v</ifm|arg_value> ...
 //   json:          {"name": "...", "arguments": {...}}
-common_chat_params common_chat_params_init_k2_horizon(const common_chat_template &          tmpl,
-                                                      const autoparser::generation_params & inputs) {
+namespace {
+
+struct k2_horizon_dialect final : common_chat_dialect {
+    const char * name() const override { return "K2 Horizon"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params k2_horizon_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     // The template requires a thinking field on every assistant message
@@ -48,6 +59,11 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
     data.thinking_start_tag = THINK_START;
     data.thinking_end_tags  = { THINK_END };
 
+    // The models sometimes close medium/low reasoning with the generic </ifm|think>
+    if (think != "ifm|think") {
+        data.thinking_end_tags.push_back("</ifm|think>");
+    }
+
     data.preserved_tokens = data.thinking_end_tags;
     data.preserved_tokens.insert(data.preserved_tokens.end(), {
         THINK_START, SECTION_START, SECTION_END, CALL_START, CALL_END,
@@ -66,6 +82,10 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
+    // A tool call may start before the thought is closed, the real closers stay first, the budget sampler forces them
+    const auto think_closers = data.thinking_end_tags;
+    data.thinking_end_tags.push_back(SECTION_START);
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -81,12 +101,13 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
         auto generation_prompt = p.literal(GEN_PREFIX);
 
         auto think_end = p.choice();
-        for (const auto & tag : data.thinking_end_tags) {
+        for (const auto & tag : think_closers) {
             think_end |= p.literal(tag);
         }
         auto think_body  = p.until_one_of(data.thinking_end_tags);
         auto think_block = [&](const common_peg_parser & body) {
-            return p.optional(THINK_START + p.space() + p.ac(body + think_end, data.thinking_end_tags));
+            // Peek only, because the tool call rule will consume <ifm|tool_calls>
+            return p.optional(THINK_START + p.space() + body + (think_end | p.peek(p.literal(SECTION_START))));
         };
         auto reasoning = extract_reasoning ? think_block(p.reasoning(think_body)) : p.eps();
 
@@ -105,7 +126,7 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
             tool_choice = p.standard_json_tools(CALL_START, CALL_END, inputs.tools, false, true);
         } else {
             auto arg_close  = p.tool_arg_close(p.literal(ARG_VAL_END));
-            auto arg_string = p.rule("xml-arg-string", p.ac(p.tool_arg_string_value(p.until(ARG_VAL_END)) + arg_close, ARG_VAL_END));
+            auto arg_string = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until(ARG_VAL_END)), arg_close));
 
             // The models leave out <ifm|arg_type> even when asked for xml_typed
             auto arg_type = call_format == "xml_typed" ? p.optional(ARG_TYPE + p.until(ARG_TYPE_END) + ARG_TYPE_END + p.space()) : p.eps();
@@ -188,4 +209,17 @@ common_chat_params common_chat_params_init_k2_horizon(const common_chat_template
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_k2_horizon(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // K2 Horizon - <|ifm|im_start|> turns, <ifm|think*> reasoning picked by reasoning_effort and
+    // <ifm|tool_calls> sections; the three think tag pairs defeat the autoparser's reasoning detection
+    if (src.find("<|ifm|im_start|>") != std::string::npos &&
+        src.find("<ifm|tool_calls>") != std::string::npos) {
+        return std::make_unique<k2_horizon_dialect>();
+    }
+    return nullptr;
 }

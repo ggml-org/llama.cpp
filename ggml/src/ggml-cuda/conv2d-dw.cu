@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "conv2d-dw.cuh"
 #include "convert.cuh"
 

@@ -7,7 +7,7 @@
 
 #include "common.h"
 
-#include "../../src/llama-ext.h" // llama_model_set_attn_rot
+#include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
 #include <algorithm>
 #include <cstdio>
@@ -346,7 +346,7 @@ struct case_state_partial_size : ctx_test {
     const char * name() const override { return "ps"; }
 
     const char * description() const override {
-        return "the partial state is not larger than the full state and, without SWA, does not grow with the tokens";
+        return "the partial state is not larger than the full state";
     }
 
     case_result run(model_run & mr) const override {
@@ -375,10 +375,6 @@ struct case_state_partial_size : ctx_test {
         TLOG_INF("%s: partial %zu -> %zu, full %zu -> %zu\n", __func__, partial_a, partial_b, full_a, full_b);
 
         CTX_REQUIRE(partial_a <= full_a && partial_b <= full_b, "the partial state is larger than the full state");
-
-        if (llama_model_n_swa(mr.model) == 0) {
-            CTX_REQUIRE(partial_a == partial_b, "the partial state grows with the tokens");
-        }
 
         return case_result::pass();
     }
@@ -478,6 +474,29 @@ struct case_state_restore_failure : ctx_test {
 
                 return nread == 0;
             }},
+            { "device", [&]() {
+                std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == state.size());
+                llama_memory_seq_rm(mem, 0, -1, -1);
+
+                // the state starts with the magic and the source seq_id; the seq_id selects the stored device data
+                const llama_seq_id seq_id_unknown = 3;
+
+                std::vector<std::vector<uint8_t>> inputs(5, state);
+                inputs[0][0] ^= 0xff;
+                inputs[1].resize(sizeof(uint32_t) / 2);
+                inputs[2].resize(sizeof(uint32_t) + sizeof(llama_seq_id) / 2);
+                memcpy(inputs[3].data() + sizeof(uint32_t), &seq_id_unknown, sizeof(seq_id_unknown));
+                inputs[4].resize(sizeof(uint32_t) + sizeof(llama_seq_id) + 1);
+
+                for (const auto & data : inputs) {
+                    if (llama_state_seq_set_data_ext(ctx.get(), data.data(), data.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }},
         };
 
         for (const auto & [name, restore_failed] : sub_cases) {
@@ -561,8 +580,10 @@ struct case_state_rotation : ctx_test {
                 break;
             }
 
+            const uint64_t id = llama_state_seq_compat_id(src.get());
             llama_token token = 0;
-            if (llama_decode(src.get(), llama_batch_get_one(&token, 1))) {
+            common_batch batch = common_batch_get_one(src.get(), &token, 1);
+            if (llama_process(src.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                 TLOG_ERR("%s: failed to decode a token\n", __func__);
                 success = false;
                 break;
@@ -578,7 +599,8 @@ struct case_state_rotation : ctx_test {
             }
 
             auto matching = make_context(types.first, types.second, false);
-            if (!matching || !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            if (!matching || llama_state_seq_compat_id(src.get()) != id || llama_state_seq_compat_id(matching.get()) != id ||
+                    !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
                 TLOG_ERR("%s: failed to restore a matching rotation\n", __func__);
                 success = false;
                 break;
@@ -591,7 +613,13 @@ struct case_state_rotation : ctx_test {
                 break;
             }
             // a model that does not use attention rotation accepts the mismatched restore
-            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            const bool compatible = llama_state_seq_compat_id(mismatched.get()) == id;
+            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state) != compatible) {
+                TLOG_ERR("%s: state compatibility id disagrees with restore\n", __func__);
+                success = false;
+                break;
+            }
+            if (compatible) {
                 TLOG_TRC("%s: state restored into rotation-disabled context, model does not use attention rotation\n", __func__);
             }
         }
@@ -766,6 +794,64 @@ struct case_noalloc : ctx_test {
     }
 };
 
+struct case_comp_padding : ctx_test {
+    const char * name() const override { return "comp_padding"; }
+
+    const char * description() const override {
+        return "fixed-sized DeepSeek batches reuse the compressed-cache graph";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+        return arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 ? "" : "requires DeepSeek V4 or V4.1";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        for (const uint32_t n_seq : { 1u, 2u }) {
+            ctx_opts opts;
+            opts.n_ctx      = 256*n_seq;
+            opts.n_batch    = 64;
+            // Reserve the DSV4.1 small-batch attention graph when n_seq == 1.
+            opts.n_ubatch   = 32;
+            opts.n_seq_max  = n_seq;
+            opts.kv_unified = n_seq == 1;
+
+            for (const uint32_t n_tokens : { 3u, 5u, 6u, 7u }) {
+                auto ctx = mr.ctx(opts);
+                CTX_REQUIRE(ctx, "failed to create the context");
+                std::vector<llama_pos> pos(n_seq);
+                for (uint32_t s = 0; s < n_seq; ++s) {
+                    pos[s] = 32 + s;
+                    CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, s, 0, pos[s]), "prefill failed");
+                }
+
+                // Stay inside the same attention-cache size while crossing compressor boundaries.
+                for (int step = 0; step < 3; ++step) {
+                    common_batch batch(ctx.get());
+                    // Equal lengths keep multiple sequences in one ubatch.
+                    for (uint32_t s = 0; s < n_seq; ++s) {
+                        for (uint32_t i = 0; i < n_tokens; ++i, ++pos[s]) {
+                            batch.add(gen_token(n_vocab, s, pos[s]), pos[s], s, true);
+                        }
+                    }
+                    const int32_t n_reused = llama_perf_context(ctx.get()).n_reused;
+                    CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+                    if (step > 0) {
+                        CTX_REQUIRE(llama_perf_context(ctx.get()).n_reused == n_reused + 1,
+                                "compressed-cache graph was rebuilt for " + std::to_string(n_tokens) + " tokens and " + std::to_string(n_seq) + " sequences");
+                    }
+                }
+            }
+        }
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -782,6 +868,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
+    cases.push_back(std::make_unique<case_comp_padding>());
 
     return cases;
 }

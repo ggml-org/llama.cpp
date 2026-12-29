@@ -6,7 +6,9 @@
 // we can remove it in the future when we figure out a better way to define inputs using jinja::value
 #include "json.h"
 
+#include <algorithm>
 #include <functional>
+#include <optional>
 #include <sstream>
 
 #define FILENAME "jinja-caps"
@@ -26,10 +28,32 @@ void caps_apply_preserve_reasoning(jinja::context & ctx, bool enabled) {
     ctx.set_val("drop_thinking",             mk_val<value_bool>(!enabled));
 }
 
+static const char * const reasoning_effort_candidates[] = {
+    "none", "minimal", "low", "medium", "high", "xhigh", "max"
+};
+
 void caps_apply_reasoning_effort(jinja::context & ctx, const std::string & effort) {
     value var = mk_val<value_string>(effort); // bind to the same value for stats
     ctx.set_val("reasoning_effort",   var);
     ctx.set_val("reasoning_strength", var);
+}
+
+void caps_set_reasoning_effort_levels(caps & c, const std::vector<std::string> & levels) {
+    c.supports_reasoning_effort = !levels.empty();
+    c.reasoning_effort_levels   = levels;
+    c.reasoning_effort_rejected.clear();
+    if (levels.empty()) {
+        return;
+    }
+    for (const std::string level : reasoning_effort_candidates) {
+        // "none" also turns thinking off, so the server does not answer it with an error
+        if (level == "none") {
+            continue;
+        }
+        if (std::find(levels.begin(), levels.end(), level) == levels.end()) {
+            c.reasoning_effort_rejected.push_back(level);
+        }
+    }
 }
 
 static void caps_try_execute(jinja::program & prog,
@@ -184,6 +208,10 @@ caps caps_get(jinja::program & prog) {
                     {
                         {"role", "user"},
                         {"content", json::array({
+                            {
+                                {"type", "text"},
+                                {"text", content_marker}
+                            }
                         })}
                     }
                 });
@@ -583,6 +611,69 @@ caps caps_get(jinja::program & prog) {
             result.supports_reasoning_effort = effort->stats.used;
         }
     );
+
+    if (result.supports_reasoning_effort) {
+        JJ_DEBUG("%s\n", ">>> Running capability check: reasoning effort levels");
+
+        // renders a single user turn with the given effort, nothing when the template raises
+        const auto render = [&](const std::string & effort) {
+            std::optional<std::string> rendered;
+            caps_try_execute(
+                prog,
+                [&]() {
+                    // messages
+                    return json::array({
+                        {
+                            {"role", "user"},
+                            {"content", "User message"}
+                        },
+                    });
+                },
+                [&](context & ctx) {
+                    ctx.set_val("enable_thinking", mk_val<value_bool>(true));
+                    caps_apply_reasoning_effort(ctx, effort);
+                },
+                nullptr, // tools_fn
+                [&](context &, bool success, value &, value &, const std::string & output) {
+                    if (success) {
+                        rendered = output;
+                    }
+                }
+            );
+            return rendered;
+        };
+
+        // an unknown level shows the render of the template fallback, a level that renders the same is not honored
+        // levels sharing a render are aliases and the highest one is kept
+        const auto unknown = render("REASONING_EFFORT_UNKNOWN");
+        std::vector<std::string> renders;
+        std::vector<std::string> rejected;
+        for (const std::string level : reasoning_effort_candidates) {
+            const auto rendered = render(level);
+            if (!rendered) {
+                // "none" also turns thinking off, so the server does not answer it with an error
+                if (level != "none") {
+                    rejected.push_back(level);
+                }
+                continue;
+            }
+            if (rendered == unknown) {
+                continue;
+            }
+            const auto it = std::find(renders.begin(), renders.end(), *rendered);
+            if (it != renders.end()) {
+                result.reasoning_effort_levels[it - renders.begin()] = level;
+            } else {
+                renders.push_back(*rendered);
+                result.reasoning_effort_levels.push_back(level);
+            }
+        }
+
+        // a template that renders no level fails the probe for another reason, so its failures say nothing about the levels
+        if (!result.reasoning_effort_levels.empty()) {
+            result.reasoning_effort_rejected = rejected;
+        }
+    }
 
     JJ_DEBUG("%s\n", result.to_string().c_str());
 

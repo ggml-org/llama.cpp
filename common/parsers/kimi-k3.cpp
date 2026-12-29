@@ -5,8 +5,19 @@
 //   assistant := [think] [response] [tools] close_tag(message) <|end_of_msg|>
 // the generation prompt already opens the think (or response) section, so the
 // section opener is optional here - same as Kimi K2 Thinking
-common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &          tmpl,
-                                                          const autoparser::generation_params & inputs) {
+namespace {
+
+struct kimi_k3_dialect final : common_chat_dialect {
+    const char * name() const override { return "Kimi K3"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params kimi_k3_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -163,4 +174,16 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_kimi_k3(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Kimi K3 - the <|open|>/<|close|>/<|end_of_msg|> markers are unique to it
+    if (src.find("<|open|>") != std::string::npos && src.find("<|close|>") != std::string::npos &&
+        src.find("<|end_of_msg|>") != std::string::npos) {
+        return std::make_unique<kimi_k3_dialect>();
+    }
+    return nullptr;
 }

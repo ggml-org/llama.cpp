@@ -31,20 +31,21 @@ __kernel void kernel_gemv_moe_q4_1_f32_ns(
     ulong         offsetd,
     int           ne00,
     int           ne01,
-    int           ne11
+    int           ne11,
+    int           ne20,
+    int           ids_stride
 ) {
     uint i01  = get_global_id(0);
     uint i20  = get_global_id(2);
     uint sgid = get_local_id(1);
     uint slid = get_sub_group_local_id();
 
-    if (i01 >= ne01) {
-        return;
-    }
+    const bool row_valid = i01 < (uint)ne01;
 
-    uint i11 = i20 % ne11;
+    // i20 runs over n_tokens x n_expert_used; src1 has ne11 = 1 (shared) or ne20 rows per token
+    uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
 
-    uint expert_id = src2[i20];
+    uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
     if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
         return;
     }
@@ -53,7 +54,8 @@ __kernel void kernel_gemv_moe_q4_1_f32_ns(
     __private float sum = 0.0f; // each thread calculate partial sum of one output
 
     // loop along ne00 in block granularity, skip 4 blocks every iter
-    for (uint ib00 = sgid; ib00 < (ne00 / QK_Q4_1); ib00 += N_SIMDGROUP) {
+    const uint num_blocks = row_valid ? ne00 / QK_Q4_1 : 0;
+    for (uint ib00 = sgid; ib00 < num_blocks; ib00 += N_SIMDGROUP) {
 
         // load one block of q
         uint4 regQ;
@@ -118,7 +120,7 @@ __kernel void kernel_gemv_moe_q4_1_f32_ns(
     if (sgid == 0) sum += reduceLM[SIMDGROUP_WIDTH * 2 + slid];
 
     // 1 outputs per thread in subgroup 0
-    if (sgid == 0) {
+    if (sgid == 0 && row_valid) {
         dst = dst + (offsetd >> 2);
         dst[i01 + i20 * ne01] = sum;
     }

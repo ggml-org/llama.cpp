@@ -112,7 +112,7 @@ class LazyBase(ABC, metaclass=LazyMeta):
             return o
 
     @classmethod
-    def _wrap_fn(cls, fn: Callable, *, use_self: LazyBase | None = None, meta_noop: bool | DTypeLike | tuple[DTypeLike, Callable[[tuple[int, ...]], tuple[int, ...]]] = False) -> Callable[[Any], Any]:
+    def _wrap_fn(cls, fn: Callable, *, use_self: LazyBase | None = None, meta_noop: bool | DTypeLike | tuple[DTypeLike, Callable[[tuple[int, ...]], tuple[int, ...]]] = False) -> Callable[..., Any]:
         def wrapped_fn(*args, **kwargs):
             if kwargs is None:
                 kwargs = {}
@@ -138,7 +138,7 @@ class LazyBase(ABC, metaclass=LazyMeta):
                     if isinstance(meta_noop, tuple):
                         dtype, shape = meta_noop
                         assert callable(shape)
-                        res = cls.meta_with_dtype_and_shape(dtype, shape(res.shape))  # ty: ignore[call-top-callable]
+                        res = cls.meta_with_dtype_and_shape(dtype, shape(res.shape))
                     else:
                         res = cls.meta_with_dtype_and_shape(meta_noop, res.shape)
 
@@ -277,7 +277,7 @@ class LazyChunkedTensor:
         return LazyChunkedTensor(self._chunks, self.shape, self.dtype, self._qtype, not self._byteswap)
 
     def tofile(self, *args, **kwargs) -> None:
-        from .quants import quantize
+        from .quants import byteswap, quantize
 
         written = 0
         for load_chunk in self._chunks:
@@ -286,7 +286,7 @@ class LazyChunkedTensor:
                 # exact only because chunks split on rows, and blocks never cross one
                 chunk = quantize(chunk, self._qtype)
             if self._byteswap:
-                chunk = chunk.byteswap(inplace=False)
+                chunk = byteswap(chunk, self._qtype)
             chunk.tofile(*args, **kwargs)
             written += chunk.nbytes
             del chunk

@@ -15,6 +15,9 @@ void llama_model_plamo2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH,   hparams.n_embd_head_k_full, false);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH, hparams.n_embd_head_v_full, false);
 
+    hparams.n_rot_full = hparams.n_embd_head_k_full;
+    ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT, hparams.n_rot_full, false);
+
     for (uint32_t i = 0; i < hparams.n_layer(); ++i) {
         hparams.is_recr_impl[i] = hparams.n_head_kv(i) == 0;
     }
@@ -104,10 +107,10 @@ void llama_model_plamo2::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_plamo2::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
-llama_model_plamo2::graph::graph(const llama_model & model, const llm_graph_params & params) :
+llama_model_plamo2::graph::graph(const llm_graph_params & params) :
     llm_build_mamba_base(params) {
     ggml_tensor * cur;
     ggml_tensor * inpL;
@@ -136,10 +139,10 @@ llama_model_plamo2::graph::graph(const llama_model & model, const llm_graph_para
 
         if (is_mamba_layer) {
             // PLaMo-2 Mamba layer
-            cur = build_plamo2_mamba_layer(inp_hybrid->get_recr(), cur, model, ubatch, il);
+            cur = build_plamo2_mamba_layer(inp_hybrid->get_recr(), cur, ubatch, il);
         } else {
             // PLaMo-2 Attention layer
-            cur = build_plamo2_attn_layer(inp_hybrid->get_attn(), inp_pos, cur, model, il);
+            cur = build_plamo2_attn_layer(inp_hybrid->get_attn(), inp_pos, cur, il);
         }
 
         if (il == n_layer - 1 && inp_out_ids) {
@@ -162,9 +165,9 @@ llama_model_plamo2::graph::graph(const llama_model & model, const llm_graph_para
 
         // feed-forward network
         cur = build_ffn(cur,
-                model.layers[il].ffn_up, NULL, NULL,
-                NULL, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up, NULL,
+                NULL, NULL,
+                model.layers[il].ffn_down, NULL,
                 NULL, LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
         cb(cur, "ffn_out", il);
 
@@ -189,7 +192,7 @@ llama_model_plamo2::graph::graph(const llama_model & model, const llm_graph_para
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
 
     // Explicitly mark as output tensor to ensure proper backend assignment
@@ -201,7 +204,6 @@ llama_model_plamo2::graph::graph(const llama_model & model, const llm_graph_para
 ggml_tensor * llama_model_plamo2::graph::build_plamo2_attn_layer(llm_graph_input_attn_kv * inp,
                                                         ggml_tensor *             inp_pos,
                                                         ggml_tensor *             cur,
-                                                        const llama_model &       model,
                                                         int                       il) {
     // self-attention
     {
@@ -234,17 +236,15 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_attn_layer(llm_graph_input
         Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
         cb(Qcur, "Qcur_normed", il);
 
-        Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                             ext_factor, attn_factor, beta_fast, beta_slow);
+        Qcur = build_rope(Qcur, inp_pos, il);
 
         Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
         cb(Kcur, "Kcur_normed", il);
 
-        Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                             ext_factor, attn_factor, beta_fast, beta_slow);
+        Kcur = build_rope(Kcur, inp_pos, il);
 
         cur = build_attn(inp,
-            model.layers[il].wo, NULL, model.layers[il].wo_s,
+            model.layers[il].wo, NULL,
             Qcur, Kcur, Vcur, NULL, NULL, NULL, 1.0f / sqrtf(float(n_embd_head_v)), il);
     }
 
@@ -255,7 +255,6 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_attn_layer(llm_graph_input
 
 ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_input_rs * inp,
                                                          ggml_tensor *        cur,
-                                                         const llama_model &  model,
                                                          const llama_ubatch & ubatch,
                                                          int                  il) {
     const auto * mctx_cur = inp->mctx;
@@ -322,7 +321,6 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_inpu
                                                             (d_conv - 1) * (d_inner + 2 * n_group * d_state) * (n_seqs),
                                                             kv_head * (d_conv - 1) * (d_inner + 2 * n_group * d_state) *
                                                                 ggml_element_size(conv_states_all))));
-        cb(conv_states_all, "mamba_conv1d_state", il);
 
         // 1D convolution
         x = ggml_ssm_conv(ctx0, conv_x, model.layers[il].ssm_conv1d);
@@ -394,7 +392,6 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_inpu
                                  n_heads * head_dim * n_seq_tokens * n_seqs * ggml_element_size(y_ssm)),
                     ggml_view_1d(ctx0, ssm_states_all, n_heads * head_dim * d_state * n_seqs,
                                  kv_head * n_seqs * n_heads * head_dim * d_state * ggml_element_size(ssm_states_all))));
-        cb(ssm_states_all, "mamba_ssm_states", il);
 
         ggml_tensor * y = ggml_view_4d(ctx0, y_ssm, head_dim, n_heads, n_seq_tokens, n_seqs,
                                        head_dim * ggml_element_size(x), head_dim * n_heads * ggml_element_size(x),
@@ -412,7 +409,18 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_mamba_layer(llm_graph_inpu
 
         // out_proj: {d_inner, n_embd} @ {d_inner, n_seq_tokens, n_seqs} => {n_embd, n_seq_tokens, n_seqs}
         y   = ggml_view_3d(ctx0, y, head_dim * n_heads, n_seq_tokens, n_seqs, y->nb[2], y->nb[3], 0);
-        cur = build_lora_mm(model.layers[il].ssm_out, y);
+
+        ggml_tensor * ssm_out = model.layers[il].ssm_out;
+        if (ssm_out->type == GGML_TYPE_F32 || ssm_out->type == GGML_TYPE_BF16) {
+            cur = build_lora_mm(ssm_out, y);
+        } else {
+            // y can be far above the range of a half float, which the matmul uses for F16 and quantized weights
+            // out_proj is linear: divide each token by its mean magnitude and multiply the result back
+            // the scale is at least 1, so that a token of zeros is not divided by zero
+            ggml_tensor * y_scale = ggml_clamp(ctx0, ggml_mean(ctx0, ggml_abs(ctx0, y)), 1.0f, INFINITY);
+            cur = build_lora_mm(ssm_out, ggml_div(ctx0, y, y_scale));
+            cur = ggml_mul(ctx0, cur, y_scale);
+        }
         cb(cur, "mamba_out_proj", il);
     }
 

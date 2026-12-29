@@ -110,7 +110,7 @@ ls: cannot access '/usr/lib64/libcuda.so.1': No such file or directory
 ```
 
 **Explanation:**
-The host dose not supply the CUDA drivers, **install them now:**
+The host does not supply the CUDA drivers, **install them now:**
 
 #### Install the Nvidia Driver Libraries on Guest:
 

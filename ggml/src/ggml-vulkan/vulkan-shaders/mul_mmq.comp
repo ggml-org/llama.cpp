@@ -38,6 +38,13 @@ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+#if defined(DATA_D_BF16)
+layout (binding = 5) readonly buffer SCALE {float data_scale[];};
+#endif
+#else
+#if defined(DATA_D_BF16)
+layout (binding = 4) readonly buffer SCALE {float data_scale[];};
+#endif
 #endif
 
 layout (push_constant) uniform parameter
@@ -60,6 +67,8 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -68,6 +77,8 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint scale_per_expert;
+    uint scale_ne0;
 #endif
 } p;
 
@@ -82,6 +93,11 @@ layout (constant_id = 7) const uint TM = 4;
 layout (constant_id = 8) const uint TN = 2;
 layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
 layout (constant_id = 10) const uint WARP = 32;
+// Use the mixed signedness dot product, for devices that accelerate only that one
+layout (constant_id = 11) const bool MMQ_SUDOT = false;
+#ifndef MUL_MAT_ID
+layout (constant_id = 12) const bool MMQ_N_FIRST = false;
+#endif
 
 #define BK 32
 
@@ -102,8 +118,17 @@ shared block_b_cache buf_b[BN * BK_STEP];
 block_a_cache cache_a[WMITER * TM];
 block_b_cache cache_b;
 
+#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
+// These quants are signed. MMQ_SUDOT gives them a bias and uses the sum of each half of the q8_1 block to remove it.
+#define MMQ_B_SUMS
+shared int32_t buf_b_qsum[MMQ_SUDOT ? BN * BK_STEP * 2 : 1];
+int32_t cache_b_qsum[2];
+#endif
+
 #define LOAD_VEC_A (4 * QUANT_R_MMQ)
 #define LOAD_VEC_B 16
+
+#include "mul_weight_scale.glsl"
 
 
 #include "mul_mm_id_funcs.glsl"
@@ -119,8 +144,6 @@ void main() {
     const uint row_begin = tile_idx * BN;
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
-#else
-    const uint ic = gl_WorkGroupID.y;
 #endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
@@ -138,9 +161,22 @@ void main() {
     const uint batch_idx_a = i03 * p.ne02 + i02;
 #endif
 
+    uint tile_mk = gl_WorkGroupID.x;
+#ifndef MUL_MAT_ID
+    uint ic = gl_WorkGroupID.y;
+    const uint blocks_n = gl_NumWorkGroups.y;
+    if (MMQ_N_FIRST && blocks_n > 1) {
+        // Bound the distance between uses of the same activation tile.
+        const uint stripe_start = (gl_WorkGroupID.y / 8u) * 8u;
+        const uint stripe_n = min(8u, blocks_n - stripe_start);
+        const uint tile_idx = (gl_WorkGroupID.y - stripe_start) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        tile_mk = tile_idx / stripe_n;
+        ic = stripe_start + tile_idx % stripe_n;
+    }
+#endif
     const uint blocks_m = (p.M + BM - 1) / BM;
-    const uint ir = gl_WorkGroupID.x % blocks_m;
-    const uint ik = gl_WorkGroupID.x / blocks_m;
+    const uint ir = tile_mk % blocks_m;
+    const uint ik = tile_mk / blocks_m;
 
     const uint WNITER = (WM * WN) / (WARP * TM * TN * WMITER);
     const uint WSUBM = WM / WMITER;
@@ -279,11 +315,11 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * TM + wsir * TM + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = FLOAT_TO_D(apply_weight_scale(sums[sums_idx].x, dr_warp + cr, expert_idx));
                     }
 #else
                     if (dr_warp + cr < p.M && dc_warp + cc < p.N) {
-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + cr] = D_TYPE(sums[sums_idx].x);
+                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + cr] = FLOAT_TO_D(apply_weight_scale(sums[sums_idx].x, dr_warp + cr, 0));
                     }
 #endif // MUL_MAT_ID
                 }

@@ -1,5 +1,13 @@
+#pragma once
+
 #include "common.cuh"
+#include "common-float.cuh"
 #include "convert.cuh"
+
+typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
+
+template<typename dst_t>
+using dequantize_kq_t = void (*)(const void * vx, const int64_t ib, dst_t * y, const int tid);
 
 static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q1_0 * x = (const block_q1_0 *) vx;
@@ -41,6 +49,46 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
 
     v.x = (c0 - 1) * d;
     v.y = (c1 - 1) * d;
+}
+
+static __device__ __forceinline__ int tq1_0_symbol(const block_tq1_0 * x, const int e) {
+    constexpr int pow3[5] = {1, 3, 9, 27, 81};
+    int b;
+    int n;
+
+    if (e < 160) {
+        b = x->qs[e % 32];
+        n = e / 32;
+    } else if (e < 240) {
+        b = x->qs[32 + (e - 160) % 16];
+        n = (e - 160) / 16;
+    } else {
+        b = x->qh[(e - 240) % 4];
+        n = (e - 240) / 4;
+    }
+
+    const int y = (b * pow3[n]) & 0xFF;
+    return ((y * 3) >> 8) - 1;
+}
+
+static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_tq1_0 * x = (const block_tq1_0 *) vx;
+
+    const float d = x[ib].d;
+
+    v.x = tq1_0_symbol(x + ib, iqs + 0) * d;
+    v.y = tq1_0_symbol(x + ib, iqs + 1) * d;
+}
+
+static __device__ __forceinline__ void dequantize_tq2_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_tq2_0 * x = (const block_tq2_0 *) vx;
+
+    const float d = x[ib].d;
+    const int shift = 2 * ((iqs >> 5) & 3);
+    const int base  = 32 * (iqs >> 7) + (iqs & 31);
+
+    v.x = (((x[ib].qs[base + 0] >> shift) & 3) - 1) * d;
+    v.y = (((x[ib].qs[base + 1] >> shift) & 3) - 1) * d;
 }
 
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){

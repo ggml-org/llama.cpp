@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-cpp.h"
 
 #include "llama-arch.h"
 #include "llama-cparams.h"
@@ -34,6 +35,12 @@ struct llama_ubatch {
         return type != nullptr;
     }
 
+    bool has_embd() const {
+        return embd || (data && data->embd_tensor);
+    }
+
+    void set_input_embd(ggml_tensor * dst) const;
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?
@@ -52,6 +59,7 @@ struct llama_ubatch {
     llama_token  *  token;      // [n_tokens]               | i   | id, token
     float        *  embd;       // [n_embd, n_tokens]       | i   | embd
     float        *  embd_state; // [n_embd_state, n_tokens] | i   | hidden state carried over from a previous stage (e.g. MTP)
+    int32_t      *  embd_row;   // [n_tokens]               | i   | embd is this row of ctx_other's layer input device buffer
     llama_pos    *  pos;        // [n_tokens*n_pos]         | i   | pos
     int32_t      *  n_seq_id;   // [n_tokens]         | i   | -
     llama_seq_id ** seq_id;     // [n_tokens]         | s   | s0, s1, seq_id
@@ -59,12 +67,17 @@ struct llama_ubatch {
     int32_t      *  seq_idx;    // [LLAMA_MAX_SEQ]    | -   | seq_idx
     int8_t       *  output;     // [n_tokens]         | i   | -
     int8_t       *  type;       // [n_tokens]         | i   | -     (mixed ubatch only, 0 - token, 1 - embd)
-    int32_t      *  decision_order; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_decision_order()
+    int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
+    int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
+    int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
 
     struct data_t {
+        const ggml_tensor * embd_tensor = nullptr;
         std::vector<llama_token>    token;
         std::vector<float>          embd;
         std::vector<float>          embd_state;
+        std::vector<int32_t>        embd_row;
+        std::vector<int32_t>        embd_state_row; // the state is this row of ctx_state_src's h_nextn device buffer, empty if none
         std::vector<llama_pos>      pos;
         std::vector<int32_t>        n_seq_id;
         std::vector<llama_seq_id *> seq_id;      // these point into the seq_id_data below
@@ -73,7 +86,9 @@ struct llama_ubatch {
         std::vector<int8_t>         output;
         std::vector<int8_t>         type;
         std::vector<int32_t>        batch_idxs;  // original batch index for each token
-        std::vector<int32_t>        decision_order;
+        std::vector<int32_t>        span;
+        std::vector<int32_t>        span_type;
+        std::vector<int32_t>        attn_scope;
 
         std::vector<llama_seq_id> seq_id_data;
     };
@@ -81,6 +96,17 @@ struct llama_ubatch {
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
 };
+
+// a span of a ubatch, see llama_batch_ext_set_pool_span()
+struct llama_ubatch_span {
+    int32_t id;
+    int32_t type;  // see llama_pool_span_type
+    int32_t start; // [start, end) in ubatch token indices
+    int32_t end;
+};
+
+// the spans of the ubatch, in the order of their first token
+std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatch);
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
 #define ASSERT_EMBD_OR_TOKEN(ubatch) GGML_ASSERT(!(ubatch).is_mixed() && "mixed token/embd ubatch is not supported here")
@@ -91,7 +117,7 @@ struct llama_hparams;
 // Other batches carry token embeddings (n_embd_inp size).
 size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch arch, const llama_hparams & hparams);
 
-// MTP contexts also take the target model's hidden state (n_embd_out size), 0 = no state input
+// MTP contexts also take the target model's hidden state (n_embd_nextn size), 0 = no state input
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams);
 
 struct llama_batch_ext {
@@ -110,18 +136,30 @@ struct llama_batch_ext {
 
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
-        bool         has_embd = false; // whether embd_off is set
+        bool         has_embd = false;
         size_t       embd_off = 0; // index offset in the embd array
         bool         has_state = false; // whether state_off is set
         size_t       state_off = 0; // index offset in the state array
+        int32_t      embd_row = -1; // row of ctx_other's layer input device buffer used as embd, -1 if none
+        int32_t      state_row = -1; // row of ctx_state_src's h_nextn device buffer used as state, -1 if none
         bool         output = false; // TODO: have dedicated output flags
-        int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
+        int32_t      span = 0; // see llama_batch_ext_set_pool_span()
+        int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
     std::vector<token> tokens;
+    ggml_backend_dev_t embd_dev = nullptr;
+    ggml_context_ptr embd_ctx;
+    ggml_backend_buffer_ptr embd_buf;
+    ggml_tensor * embd_tensor = nullptr;
+
+    bool has_device_embd() const {
+        return embd_tensor && ggml_backend_buffer_get_type(embd_buf.get()) != ggml_backend_cpu_buffer_type();
+    }
     std::vector<float> embd;
     std::vector<float> state;
+    std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
 
     llama_batch_ext(llama_context * ctx);
 
@@ -145,9 +183,13 @@ struct llama_batch_ext {
     bool set_token_id(int32_t idx, llama_token id);
     bool set_token_embd(int32_t idx, llama_embd embd_in);
     bool set_token_state(int32_t idx, llama_embd state_in);
+    bool set_token_embd_row(int32_t idx, int32_t row);
+    bool set_token_state_row(int32_t idx, int32_t row);
     bool set_token_pos(int32_t idx, const llama_pos * pos_in);
     bool set_output(int32_t idx, bool output_last);
-    bool set_decision_order(int32_t idx, int32_t order);
+    bool set_span(int32_t idx, int32_t span);
+    bool set_span_type(int32_t span, int32_t type);
+    bool set_attn_scope(int32_t idx, int32_t scope);
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -166,6 +208,9 @@ public:
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;
+
+    bool     has_spans()   const;
+    uint32_t get_n_spans() const;
 
     // the array of output indices in the order they were encountered during the ubatch splitting
     std::vector<int32_t> & get_out_ids();
@@ -221,8 +266,11 @@ private:
 
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext
+    const ggml_tensor *         embd_tensor = nullptr;
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
+    std::vector<int32_t>        embd_row_vec; // owned embd rows built from llama_batch_ext, llama_batch has no slot for them
+    std::vector<int32_t>        state_row_vec; // owned state rows built from llama_batch_ext, llama_batch has no slot for them
     std::vector<llama_seq_id>   seq_id_data;  // flat storage for seq_id pointers below
 
     std::vector<llama_pos>      pos;
@@ -231,7 +279,10 @@ private:
     std::vector<llama_seq_id>   seq_id_unq;
     std::vector<int32_t>        seq_idx;
     std::vector<int8_t>         output;
-    std::vector<int32_t>        decision_order; // empty if no entry has one
+    std::vector<int32_t>        span;       // empty if no entry has one
+    uint32_t                    n_spans = 0;
+    std::vector<int32_t>        span_type;  // empty if no entry has a span
+    std::vector<int32_t>        attn_scope; // empty if no entry has one
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;

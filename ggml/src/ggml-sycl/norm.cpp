@@ -1,4 +1,6 @@
 #include "norm.hpp"
+
+#include "fusion.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/presets.hpp"
 
@@ -38,7 +40,7 @@ static void norm_f32(const float* x, float* dst, const int ncols,
         if (wi_in_sg == 0) {
             s_sum[sg_id] = mean_var;
         }
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
         mean_var = 0.f;
         const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
         for (size_t i = 0; i < nreduce; i += 1)
@@ -57,22 +59,23 @@ static void norm_f32(const float* x, float* dst, const int ncols,
     }
 }
 
-static void group_norm_f32(const float* x, float* dst, const int group_size, const int ne_elements, const float eps,
+static void group_norm_f32(const float* x, float* dst, const int64_t group_size, const int64_t sample_size, const float eps,
     const sycl::nd_item<3>& item_ct1, float* s_sum, int block_size) {
-    int start = item_ct1.get_group(2) * group_size;
-    int end = start + group_size;
-    const int nthreads = item_ct1.get_local_range(2);
-    const int nwarps = nthreads / WARP_SIZE;
-    start += item_ct1.get_local_id(2);
-    size_t nreduce = nwarps / WARP_SIZE;
-
-    if (end >= ne_elements) {
-        end = ne_elements;
+    const int64_t group_start = item_ct1.get_group(2) * group_size;
+    if (group_start >= sample_size) {
+        return;
     }
+    const int64_t count = sycl::min(group_size, sample_size - group_start);
+    const int64_t offset = item_ct1.get_group(1) * sample_size + group_start;
+    x += offset;
+    dst += offset;
+
+    const int tid = item_ct1.get_local_id(2);
+    const int nwarps = block_size / WARP_SIZE;
 
     float tmp = 0.0f; // partial sum for thread in warp
 
-    for (int j = start; j < end; j += block_size) {
+    for (int64_t j = tid; j < count; j += block_size) {
         tmp += x[j];
     }
 
@@ -84,28 +87,22 @@ static void group_norm_f32(const float* x, float* dst, const int group_size, con
         if (lane_id == 0) {
             s_sum[warp_id] = tmp;
         }
-        /*
-        DPCT1118:1: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065:54: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        sycl::group_barrier(item_ct1.get_group());
         tmp = 0.f;
-        for (size_t i = 0; i < nreduce; i += 1)
-        {
-            tmp += s_sum[lane_id + i * WARP_SIZE];
+        for (int i = lane_id; i < nwarps; i += WARP_SIZE) {
+            tmp += s_sum[i];
         }
         tmp = warp_reduce_sum(tmp, item_ct1);
     }
 
-    float mean = tmp / group_size;
+    float mean = tmp / count;
+    if (block_size > WARP_SIZE) {
+        // All subgroups must finish reading the mean before reusing the scratch space for variance.
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+    }
     tmp = 0.0f;
 
-    for (int j = start; j < end; j += block_size) {
+    for (int64_t j = tid; j < count; j += block_size) {
         float xi = x[j] - mean;
         dst[j] = xi;
         tmp += xi * xi;
@@ -119,27 +116,17 @@ static void group_norm_f32(const float* x, float* dst, const int group_size, con
         if (lane_id == 0) {
             s_sum[warp_id] = tmp;
         }
-        /*
-        DPCT1118:2: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065:55: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier();
+        sycl::group_barrier(item_ct1.get_group());
         tmp = 0.f;
-        for (size_t i = 0; i < nreduce; i += 1)
-        {
-            tmp += s_sum[lane_id + i * WARP_SIZE];
+        for (int i = lane_id; i < nwarps; i += WARP_SIZE) {
+            tmp += s_sum[i];
         }
         tmp = warp_reduce_sum(tmp, item_ct1);
     }
 
-    float variance = tmp / group_size;
+    float variance = tmp / count;
     float scale = sycl::rsqrt(variance + eps);
-    for (int j = start; j < end; j += block_size) {
+    for (int64_t j = tid; j < count; j += block_size) {
         dst[j] *= scale;
     }
 }
@@ -188,9 +175,28 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
 
     float tmp = 0.0f; // partial sum for thread in warp
 
-    for (int col = tid; col < ncols; col += block_size) {
-        const float xi = x[col * src_stride_col];
-        tmp += xi * xi;
+    // float4 path for contiguous, 16-byte aligned rows (decode), views and odd lengths stay strided
+    bool contig = src_stride_col == 1 && dst_stride_col == 1 && ncols % 4 == 0 && (uintptr_t) x % 16 == 0 &&
+                  (uintptr_t) dst % 16 == 0;
+    if constexpr (do_multiply) {
+        contig = contig && (uintptr_t) mul % 16 == 0;
+    }
+    if constexpr (do_add) {
+        contig = contig && (uintptr_t) add % 16 == 0;
+    }
+    const int n4 = ncols / 4;
+
+    if (contig) {
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        for (int i = tid; i < n4; i += block_size) {
+            const sycl::float4 v = x4[i];
+            tmp += sycl::dot(v, v);
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = x[col * src_stride_col];
+            tmp += xi * xi;
+        }
     }
 
     // sum up partial sums
@@ -203,7 +209,7 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
             s_sum[sg_id] = tmp;
         }
 
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
         const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
         tmp = 0.f;
         for (size_t i = 0; i < nreduce; i += 1)
@@ -216,17 +222,37 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const float mean = tmp / ncols;
     const float scale = sycl::rsqrt(mean + eps);
 
-    for (int col = tid; col < ncols; col += block_size) {
-        if constexpr (do_multiply && do_add) {
-            dst[col * dst_stride_col] = scale * x[col * src_stride_col] * mul[col] + add[col];
-        } else if constexpr (do_multiply) {
-            dst[col * dst_stride_col] = scale * x[col * src_stride_col] * mul[col];
-        } else {
-            // folded epilogue of a fused GGML_OP_SCALE consumer (qwen35 GDN l2 norms);
-            // the explicit temporary keeps the float evaluation order identical to
-            // running rms_norm and scale as two separate kernels
-            const float v = scale * x[col * src_stride_col];
-            dst[col * dst_stride_col] = v * scale_mul;
+    if (contig) {
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+        const sycl::float4 * m4 = reinterpret_cast<const sycl::float4 *>(mul);
+        const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(add);
+        for (int i = tid; i < n4; i += block_size) {
+            const sycl::float4 v = x4[i];
+            if constexpr (do_multiply && do_add) {
+                const sycl::float4 m = m4[i];
+                const sycl::float4 a = a4[i];
+                d4[i]                = scale * v * m + a;
+            } else if constexpr (do_multiply) {
+                const sycl::float4 m = m4[i];
+                d4[i]                = scale * v * m;
+            } else {
+                d4[i] = scale * v * scale_mul;
+            }
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            if constexpr (do_multiply && do_add) {
+                dst[col * dst_stride_col] = scale * x[col * src_stride_col] * mul[col] + add[col];
+            } else if constexpr (do_multiply) {
+                dst[col * dst_stride_col] = scale * x[col * src_stride_col] * mul[col];
+            } else {
+                // folded epilogue of a fused GGML_OP_SCALE consumer (qwen35 GDN l2 norms);
+                // the explicit temporary keeps the float evaluation order identical to
+                // running rms_norm and scale as two separate kernels
+                const float v             = scale * x[col * src_stride_col];
+                dst[col * dst_stride_col] = v * scale_mul;
+            }
         }
     }
 }
@@ -307,26 +333,26 @@ static void norm_f32_sycl(const float * x, float * dst, const int ncols, const i
 }
 
 static void group_norm_f32_sycl(const float* x, float* dst,
-    const int num_groups, const float eps, const int group_size,
-    const int ne_elements, queue_ptr stream, int device) {
+    const int num_groups, const float eps, const int64_t group_size,
+    const int64_t sample_size, const int64_t batch_size, queue_ptr stream, int device) {
+    const sycl::range<3> groups(1, batch_size, num_groups);
     if (group_size < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
         stream->submit([&](sycl::handler& cgh) {
             const float eps_ct4 = eps;
             cgh.parallel_for(
-                sycl::nd_range<3>(sycl::range<3>(1, 1, num_groups) * block_dims,
-                    block_dims),
+                sycl::nd_range<3>(groups * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1)
                 [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                     group_norm_f32(
-                        x, dst, group_size, ne_elements, eps_ct4, item_ct1,
+                        x, dst, group_size, sample_size, eps_ct4, item_ct1,
                         nullptr, WARP_SIZE);
                 });
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+        const int max_work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+        const int work_group_size = max_work_group_size / WARP_SIZE * WARP_SIZE;
         const sycl::range<3> block_dims(1, 1, work_group_size);
         /*
         DPCT1049:18: The work-group size passed to the SYCL kernel may exceed
@@ -341,11 +367,10 @@ static void group_norm_f32_sycl(const float* x, float* dst,
             const float eps_ct4 = eps;
 
             cgh.parallel_for(
-                sycl::nd_range<3>(sycl::range<3>(1, 1, num_groups) * block_dims,
-                    block_dims),
+                sycl::nd_range<3>(groups * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1)
                 [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    group_norm_f32(x, dst, group_size, ne_elements,
+                    group_norm_f32(x, dst, group_size, sample_size,
                         eps_ct4, item_ct1,
                         get_pointer(s_sum_acc_ct1), work_group_size);
                 });
@@ -684,21 +709,25 @@ void ggml_sycl_op_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
 
 void ggml_sycl_op_group_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
 
-    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+    const ggml_tensor * src0 = dst->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(dst));
 
     int num_groups = dst->op_params[0];
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
 
-    const float * src0_dd = static_cast<const float *>(dst->src[0]->data);
+    const float * src0_dd = static_cast<const float *>(src0->data);
     float *       dst_dd  = static_cast<float *>(dst->data);
 
     float eps;
     memcpy(&eps, dst->op_params + 1, sizeof(float));
 
-    int group_size = dst->src[0]->ne[0] * dst->src[0]->ne[1] * ((dst->src[0]->ne[2] + num_groups - 1) / num_groups);
-    group_norm_f32_sycl(src0_dd, dst_dd, num_groups, eps, group_size, dst->src[0]->ne[0] * dst->src[0]->ne[1] * dst->src[0]->ne[2], main_stream, ctx.device);
+    const int64_t channel_size = src0->ne[0] * src0->ne[1];
+    const int64_t group_size = channel_size * ((src0->ne[2] + num_groups - 1) / num_groups);
+    const int64_t sample_size = channel_size * src0->ne[2];
+    group_norm_f32_sycl(src0_dd, dst_dd, num_groups, eps, group_size, sample_size, src0->ne[3], main_stream, ctx.device);
 }
 
 void ggml_sycl_op_rms_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -918,6 +947,127 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
         add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples, eps, main_stream, ctx.device);
 }
 
+// ADD(a, b) -> RMS_NORM -> MUL(w) in one launch. The sum (read by a later residual add) and
+// normed * w are written after a barrier, as mul->data may alias a.
+static void add_rms_norm_mul_f32(const float *            a,
+                                 const float *            b,
+                                 float *                  sum,
+                                 const float *            mul,
+                                 float *                  dst,
+                                 const int                ncols,
+                                 const float              eps,
+                                 const sycl::nd_item<3> & item_ct1,
+                                 float *                  s_sum,
+                                 const int                block_size) {
+    const int    row = item_ct1.get_group(2);
+    const size_t off = (size_t) row * ncols;
+    const int    tid = item_ct1.get_local_id(2);
+    const int    n4  = ncols / 4;
+
+    const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(a + off);
+    const sycl::float4 * b4 = reinterpret_cast<const sycl::float4 *>(b + off);
+
+    sycl::float4 v[2];
+    float        tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            const sycl::float4 va = a4[i];
+            const sycl::float4 vb = b4[i];
+            v[k]                  = va + vb;
+            tmp += sycl::dot(v[k], v[k]);
+        }
+    }
+
+    const int nwarps = block_size / WARP_SIZE;
+    tmp              = warp_reduce_sum(tmp, item_ct1);
+    if (block_size > WARP_SIZE) {
+        const auto sub_group = item_ct1.get_sub_group();
+        if (sub_group.get_local_linear_id() == 0) {
+            s_sum[sub_group.get_group_linear_id()] = tmp;
+        }
+        sycl::group_barrier(item_ct1.get_group());
+        const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
+        tmp                  = 0.0f;
+        for (size_t i = 0; i < nreduce; i += 1) {
+            tmp += s_sum[sub_group.get_local_linear_id() + i * WARP_SIZE];
+        }
+        tmp = warp_reduce_sum(tmp, item_ct1);
+    }
+
+    const float mean  = tmp / ncols;
+    const float scale = sycl::rsqrt(mean + eps);
+
+    sycl::float4 *       s4 = reinterpret_cast<sycl::float4 *>(sum + off);
+    sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst + off);
+    const sycl::float4 * m4 = reinterpret_cast<const sycl::float4 *>(mul);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            const sycl::float4 m = m4[i];
+            const sycl::float4 u = scale * v[k] * m;
+            s4[i]                = v[k];
+            d4[i]                = u;
+        }
+    }
+}
+
+static void add_rms_norm_mul_f32_sycl(const float * a,
+                                      const float * b,
+                                      float *       sum,
+                                      const float * mul,
+                                      float *       dst,
+                                      const int     ncols,
+                                      const int     nrows,
+                                      const float   eps,
+                                      queue_ptr     stream,
+                                      int           device) {
+    const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+    GGML_ASSERT(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+    const sycl::range<3> global_dims(1, 1, nrows);
+    const sycl::range<3> block_dims(1, 1, work_group_size);
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
+        cgh.parallel_for(sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             add_rms_norm_mul_f32(a, b, sum, mul, dst, ncols, eps, item_ct1, get_pointer(s_sum),
+                                                  work_group_size);
+                         });
+    });
+}
+
+bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
+                                     ggml_tensor *               add,
+                                     ggml_tensor *               rms,
+                                     ggml_tensor *               mul) {
+    ggml_tensor * a     = add->src[0];
+    ggml_tensor * b     = add->src[1];
+    ggml_tensor * w     = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const int64_t ncols = add->ne[0];
+    const int     wg    = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    // whole rows of float4, at most two per work-item, from 16-byte aligned contiguous tensors
+    if (add->ne[2] != 1 || add->ne[3] != 1 || ncols < 1024 || ncols % 4 != 0 || ncols > 8 * (int64_t) wg ||
+        w->ne[1] != 1) {
+        return false;
+    }
+    for (const ggml_tensor * t : { a, b, add, mul, w }) {
+        if (!ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    if (!(eps >= 0.0f)) {
+        return false;
+    }
+    add_rms_norm_mul_f32_sycl((const float *) a->data, (const float *) b->data, (float *) add->data,
+                              (const float *) w->data, (float *) mul->data, (int) ncols, (int) add->ne[1], eps,
+                              ctx.stream(), ctx.device);
+    return true;
+}
+
 void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
@@ -1036,7 +1186,7 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_tensor * d
                         l_xx[sg_id] = xx;
                         l_xg[sg_id] = xg;
                     }
-                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(item_ct1.get_group());
 
                     if (sg_id == 0) {
                         const unsigned wi_u = wi_in_sg;

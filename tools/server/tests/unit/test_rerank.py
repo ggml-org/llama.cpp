@@ -1,6 +1,8 @@
 import pytest
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.jina_reranker_tiny()
 
 
@@ -42,6 +44,7 @@ def test_rerank():
 
 
 @pytest.mark.parametrize("kv_unified", [False, True])
+@pytest.mark.fresh_server
 def test_rerank_skips_prompt_cache(kv_unified, tmp_path):
     global server
     server.n_slots = 2

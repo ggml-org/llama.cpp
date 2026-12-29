@@ -1,18 +1,21 @@
 #include "../node_context.h"
 #include "../op_table.h"
 #include "../utils.h"
+#include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <climits>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
 #include <numeric>
+#include <openvino/core/shape.hpp>
 #include <openvino/frontend/exception.hpp>
 #include <openvino/op/add.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
+#include <openvino/op/divide.hpp>
 #include <openvino/op/gather.hpp>
+#include <openvino/op/mod.hpp>
 #include <openvino/op/multiply.hpp>
 #include <openvino/op/negative.hpp>
 #include <openvino/op/range.hpp>
@@ -22,6 +25,7 @@
 #include <openvino/op/slice.hpp>
 #include <openvino/op/squeeze.hpp>
 #include <openvino/op/subtract.hpp>
+#include <openvino/op/unsqueeze.hpp>
 #include <vector>
 
 namespace ov {
@@ -29,23 +33,108 @@ namespace frontend {
 namespace ggml {
 namespace op {
 
+static Output<Node> cpy_buffer(const NodeContext & context) {
+    // A static VIEW can already be a Slice. The write offset is relative to the original buffer.
+    const auto name = context.get_inplace_op_src();
+    return context.has_input(name) ? context.get_input(name) : context.get_input(1);
+}
+
+static Output<Node> scatter_cpy(const Output<Node> & base, const Output<Node> & data,
+                                const Output<Node> & begin, const Output<Node> & end) {
+    auto indices = std::make_shared<ov::op::v4::Range>(
+        std::make_shared<ov::op::v0::Squeeze>(begin), std::make_shared<ov::op::v0::Squeeze>(end),
+        ov::op::v0::Constant::create(ov::element::i64, {}, {1}), ov::element::i64);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
+    return std::make_shared<ov::op::v3::ScatterUpdate>(base, indices, data, axis);
+}
+
+static OutputVector cpy_buffer_outputs(const NodeContext & context, const Output<Node> & data,
+                                       const Output<Node> & updated) {
+    if (context.get_output_names().size() == 1) {
+        return rename_outputs_with_suffix({updated}, context.get_name());
+    }
+
+    // Readers of CPY see the converted block in the destination view's shape, not the full buffer.
+    const auto shape = context.get_output_shape().to_shape();
+    auto block = std::make_shared<ov::op::v1::Reshape>(
+        data, ov::op::v0::Constant::create(ov::element::i64, {shape.size()}, shape), false);
+    return rename_outputs_with_suffix({block, updated}, context.get_name());
+}
+
 OutputVector translate_cpy(const NodeContext & context) {
     auto op_case = context.get_op_case();
     auto input_shape = context.get_input_shape(0);
     auto output_shape = context.get_input_shape(1);
 
-    if (op_case == 4) {
+    if (op_case == 11 || op_case == 12) {
+        auto base = context.get_input(1);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
+        auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto feature = ov::op::v0::Constant::create(ov::element::i64, {4},
+            std::vector<int64_t>{1, 1, -1, output_shape[3].get_length()});
+        ov::Output<ov::Node> state_part = context.get_input(0);
+        if (op_case == 11) {
+            auto source_rows = std::make_shared<ov::op::v8::Gather>(
+                std::make_shared<ov::op::v3::ShapeOf>(context.get_input(0), ov::element::i64), axis,
+                ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+            auto source_indices = std::make_shared<ov::op::v4::Range>(
+                std::make_shared<ov::op::v0::Squeeze>(context.get_input("rs_src_begin_" + context.get_name())),
+                std::make_shared<ov::op::v0::Squeeze>(source_rows),
+                std::make_shared<ov::op::v0::Squeeze>(one), ov::element::i64);
+            state_part = std::make_shared<ov::op::v8::Gather>(context.get_input(0), source_indices,
+                ov::op::v0::Constant::create(ov::element::i64, {}, {2}));
+        }
+        auto states = std::make_shared<ov::op::v1::Reshape>(state_part, feature, false);
+        auto rows =
+            std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(states, ov::element::i64), axis,
+                                                 ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+        auto indices = std::make_shared<ov::op::v4::Range>(
+            std::make_shared<ov::op::v0::Squeeze>(zero), std::make_shared<ov::op::v0::Squeeze>(rows),
+            std::make_shared<ov::op::v0::Squeeze>(one), ov::element::i64);
+        auto seq_count = context.get_input("rs_seq_count_" + context.get_name());
+        auto plane = std::make_shared<ov::op::v1::Divide>(indices, seq_count);
+        auto sequence = std::make_shared<ov::op::v1::Mod>(indices, seq_count);
+        auto slots = std::make_shared<ov::op::v1::Add>(
+            std::make_shared<ov::op::v1::Multiply>(plane, context.get_input("rs_snapshot_stride_" + context.get_name())),
+            std::make_shared<ov::op::v1::Add>(sequence, context.get_input("rs_slot_begin_" + context.get_name())));
+        auto updated = std::make_shared<ov::op::v3::ScatterUpdate>(
+            std::make_shared<ov::op::v1::Reshape>(base, feature, false), slots, states, axis);
+        auto result = std::make_shared<ov::op::v1::Reshape>(
+            updated, std::make_shared<ov::op::v3::ShapeOf>(base, ov::element::i64), false);
+        return rename_outputs_with_suffix({result}, context.get_name());
+    }
+
+    if (op_case == 13) {
+        // SSM_SCAN final-state writeback: output the written state block and the full updated cache
         auto src = process_view_input_new(context, 0);
         auto base = context.get_input(1);
-
-        int64_t n_elems = 1;
-        for (const auto & dim : context.get_output_shape().to_shape()) {
-            n_elems *= static_cast<int64_t>(dim);
+        if (src.get_element_type() != context.get_output_type()) {
+            src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }
+        auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto int_max = ov::op::v0::Constant::create(ov::element::i64, {1}, {INT_MAX});
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
+        auto begin = context.get_input("rs_slot_begin_" + context.get_name());
+        auto src_len = std::make_shared<ov::op::v8::Gather>(
+            std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
+            ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+        auto end = std::make_shared<ov::op::v1::Add>(begin, src_len);
+        auto head_part = std::make_shared<ov::op::v8::Slice>(base, zero, begin, one, axis);
+        auto tail_part = std::make_shared<ov::op::v8::Slice>(base, end, int_max, one, axis);
+        auto updated = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head_part, src, tail_part}, 2);
+        return rename_outputs_with_suffix({src, updated}, context.get_name());
+    }
+
+    if (op_case == 4) {
+        auto src = process_view_input_new(context, 0);
+        auto base = cpy_buffer(context);
+        const int64_t n_elems = static_cast<int64_t>(ov::shape_size(context.get_output_shape().to_shape()));
 
         const auto output_stride = context.get_output_stride();
         const size_t elem_size = output_stride.empty() ? context.get_output_type().size() : output_stride.back();
-        FRONT_END_OP_CONVERSION_CHECK(elem_size > 0, "CPY conv state view update has invalid element size");
+        FRONT_END_OP_CONVERSION_CHECK(elem_size > 0, "CPY view update has invalid element size");
 
         const int64_t begin_val = static_cast<int64_t>(context.get_output_op_offset() / elem_size);
         const int64_t end_val = begin_val + n_elems;
@@ -56,27 +145,35 @@ OutputVector translate_cpy(const NodeContext & context) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }
 
-        auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto flat_base = std::make_shared<ov::op::v1::Reshape>(base, flat_shape, false);
         auto begin = ov::op::v0::Constant::create(ov::element::i64, {1}, {begin_val});
         auto end = ov::op::v0::Constant::create(ov::element::i64, {1}, {end_val});
-        auto int_max = ov::op::v0::Constant::create(ov::element::i64, {1}, {INT_MAX});
-        auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
-
-        auto head_part = std::make_shared<ov::op::v8::Slice>(base, zero, begin, one, axis);
-        auto tail_part = std::make_shared<ov::op::v8::Slice>(base, end, int_max, one, axis);
-        auto res = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head_part, src, tail_part}, 3);
-        return rename_outputs_with_suffix({res}, context.get_name());
+        Output<Node> updated;
+        if (context.get_output_names().size() == 2) {
+            // On NPU a Convert shared by Concat and a graph output can leave that output zeroed.
+            updated = scatter_cpy(flat_base, src, begin, end);
+        } else {
+            // A write without local readers needs no per-element indices.
+            auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+            auto int_max = ov::op::v0::Constant::create(ov::element::i64, {1}, {INT_MAX});
+            auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+            auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
+            auto head_part = std::make_shared<ov::op::v8::Slice>(flat_base, zero, begin, one, axis);
+            auto tail_part = std::make_shared<ov::op::v8::Slice>(flat_base, end, int_max, one, axis);
+            updated = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head_part, src, tail_part}, 3);
+        }
+        auto res = std::make_shared<ov::op::v1::Reshape>(
+            updated, std::make_shared<ov::op::v3::ShapeOf>(base, ov::element::i64), false);
+        return cpy_buffer_outputs(context, src, res);
     }
 
     // Recurrent state cache writeback into a slot block of the cache. Where the block starts is a
     // runtime input, so the cached model works for any kv head and active sequence count. The
     // result is the full updated cache.
     // op_case 1: gated-delta-net state, op_case 2: conv state, op_case 3: defrag remainder.
-    if (op_case == 3) {
-        // With -np 1 (and generally whenever there is no defrag remainder) this GET_ROWS gathers
-        // zero rows: nothing to write back, and the cache is unchanged. NPU rejects zero-size
-        // tensors, so short-circuit instead of building a degenerate Slice/Concat chain.
+    if (op_case == 3 && context.is_static()) {
+        // A statically empty remainder leaves the cache unchanged at any slot capacity.
+        // NPU rejects zero-size tensors, so avoid a degenerate Slice/Concat chain.
         bool is_empty = false;
         if (input_shape.rank().is_static()) {
             for (const auto & d : input_shape) {
@@ -90,24 +187,13 @@ OutputVector translate_cpy(const NodeContext & context) {
             return {context.get_input(1)};
         }
     }
-    // op_case 7/8/9 are the single-slot variants; op_case 10 writes native GDN state into a
-    // multi-slot cache without rollback snapshots.
-    const bool single_slot_assign = op_case >= 7 && op_case <= 9;
-    const bool direct_gdn_state = op_case == 7 || op_case == 10;
-    int writeback_case = op_case;
-    if (op_case == 10) {
-        writeback_case = 1;
-    } else if (single_slot_assign) {
-        writeback_case = op_case - 6;
-    }
+    // op_case 10 consumes native GDN state without rollback snapshots.
+    const bool direct_gdn_state = op_case == 10;
+    const int writeback_case = direct_gdn_state ? 1 : op_case;
     const std::string slot_begin_name = "rs_slot_begin_" + context.get_name();
     const bool slice_assign = writeback_case >= 1 && writeback_case <= 3 &&
-                              (single_slot_assign || context.has_input(slot_begin_name));
+                              context.has_input(slot_begin_name);
     if (slice_assign) {
-        if (single_slot_assign && writeback_case == 3) {
-            return {context.get_input(1)};
-        }
-
         const int64_t slot_axis = 2;
         auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
         auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
@@ -117,15 +203,12 @@ OutputVector translate_cpy(const NodeContext & context) {
                                                     std::vector<int64_t>{1, 1, -1, output_shape[3].get_length()});
 
         ov::Output<ov::Node> src;
-        ov::Output<ov::Node> begin;
-        if (!single_slot_assign) {
-            begin = context.get_input(slot_begin_name);
-        }
+        auto begin = context.get_input(slot_begin_name);
         auto base = context.get_input(1);
         if (writeback_case == 1) {
             if (direct_gdn_state) {
                 // Non-rollback GDN publishes state directly as [active_slots, heads, value_dim,
-                // key_dim]. Flatten each active slot before replacing or updating the cache.
+                // key_dim]. Flatten each active slot before updating the cache.
                 src = std::make_shared<ov::op::v1::Reshape>(context.get_input(0), feature, false);
             } else {
                 // Multi-slot rollback still consumes GGML's packed [attention | state snapshots]
@@ -143,11 +226,23 @@ OutputVector translate_cpy(const NodeContext & context) {
             ov::Output<ov::Node> window;
             auto col_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
             const std::string src_begin_name = "rs_src_begin_" + context.get_name();
+            const auto conv_input_shape = context.get_input(0).get_partial_shape();
+            const bool conv_input_is_one_token_wider =
+                conv_input_shape.rank().is_static() && conv_input_shape.rank().get_length() == 4 &&
+                conv_input_shape[3].is_static() && conv_input_shape[3].get_length() == window_size + 1;
             if (context.has_input(src_begin_name)) {
                 auto src_begin = context.get_input(src_begin_name);
-                auto src_end = std::make_shared<ov::op::v1::Add>(
-                    src_begin, ov::op::v0::Constant::create(ov::element::i64, {1}, {window_size}));
-                window = std::make_shared<ov::op::v8::Slice>(context.get_input(0), src_begin, src_end, one, col_axis);
+                std::vector<int64_t> offsets(window_size);
+                std::iota(offsets.begin(), offsets.end(), 0);
+                auto indices = std::make_shared<ov::op::v1::Add>(
+                    src_begin, ov::op::v0::Constant::create(ov::element::i64, {size_t(window_size)}, offsets));
+                window = std::make_shared<ov::op::v8::Gather>(context.get_input(0), indices,
+                    ov::op::v0::Constant::create(ov::element::i64, {}, {3}));
+            } else if (context.is_static() && !context.is_prefill() && conv_input_is_one_token_wider) {
+                // single-token decode: the window is always the last columns, a constant Slice
+                auto window_begin = ov::op::v0::Constant::create(ov::element::i64, {1}, {-window_size});
+                window =
+                    std::make_shared<ov::op::v8::Slice>(context.get_input(0), window_begin, int_max, one, col_axis);
             } else if (context.has_input("chunk_valid_len")) {
                 std::vector<int64_t> offsets(window_size);
                 std::iota(offsets.begin(), offsets.end(), 0);
@@ -170,6 +265,8 @@ OutputVector translate_cpy(const NodeContext & context) {
                                           "CPY conv state cache update requires static source feature view");
 
             const int64_t full_feature_size = base_shape[3].get_length();
+            FRONT_END_OP_CONVERSION_CHECK(full_feature_size > 0,
+                                          "CPY conv state cache update requires a non-empty base cache feature size");
             const int64_t update_feature_size = input_shape[2].get_length() * input_shape[3].get_length();
             const auto output_stride = context.get_output_stride();
             const size_t elem_size = output_stride.empty() ? context.get_output_type().size() : output_stride.back();
@@ -181,20 +278,16 @@ OutputVector translate_cpy(const NodeContext & context) {
             FRONT_END_OP_CONVERSION_CHECK(feature_begin >= 0 && feature_end <= full_feature_size,
                                           "CPY conv state cache update feature range is out of bounds");
 
-            auto partial_feature = ov::op::v0::Constant::create(
-                ov::element::i64, {4}, std::vector<int64_t>{1, 1, -1, update_feature_size});
+            auto partial_feature = ov::op::v0::Constant::create(ov::element::i64, {4},
+                                                                std::vector<int64_t>{1, 1, -1, update_feature_size});
             src = std::make_shared<ov::op::v1::Reshape>(window, partial_feature, false);
             if (src.get_element_type() != context.get_output_type()) {
                 src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
             }
 
-            if (single_slot_assign) {
-                return rename_outputs_with_suffix({src}, context.get_name());
-            }
-
-            auto src_len = std::make_shared<ov::op::v8::Gather>(
-                std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
-                ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+            auto src_len =
+                std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
+                                                     ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
             auto slot_end = std::make_shared<ov::op::v1::Add>(begin, src_len);
             auto active_slots = std::make_shared<ov::op::v8::Slice>(base, begin, slot_end, one, axis);
 
@@ -209,14 +302,24 @@ OutputVector translate_cpy(const NodeContext & context) {
         } else {
             // op_case 3: gathered remainder rows already have the cache slot layout [1, 1, extra, feature]
             src = context.get_input(0);
+            if (context.get_view_input_size(0) > 0 && !context.is_static()) {
+                // build_rs gathers active and extra rows together. The remainder boundary moves
+                // with the active sequences, so do not capture the first batch's VIEW offset.
+
+                // gathered rows can be [1, rows, feature]; add the slot axis
+                const auto src_rank = src.get_partial_shape().rank();
+                if (src_rank.is_static() && src_rank.get_length() == 3) {
+                    src = std::make_shared<ov::op::v0::Unsqueeze>(src, zero);
+                }
+                src = std::make_shared<ov::op::v8::Slice>(src,
+                    context.get_input("rs_src_begin_" + context.get_name()), int_max, one, axis);
+            } else {
+                src = process_view_input_new(context, 0);
+            }
         }
 
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
-        }
-
-        if (single_slot_assign) {
-            return rename_outputs_with_suffix({src}, context.get_name());
         }
 
         auto src_len =
@@ -231,15 +334,31 @@ OutputVector translate_cpy(const NodeContext & context) {
 
     auto input = process_view_input_new(context, 0);
 
+    // K shift of a q8_0 / q4_0 KV cache (llama_kv_cache::build_rope_shift): the whole cache is cast to f32, rotated and copied back. The cache is i8 bytes in the ggml block layout (see GgmlOvDecoder::is_quantized_kvcache).
+    const auto src_type = (ggml_type) context.get_input_ggml_type(0);
+    const auto dst_type = (ggml_type) context.get_output_ggml_type();
+    if (ggml_is_quantized(src_type) && context.get_input_type(0) == ov::element::i8) {
+        auto res =
+            std::make_shared<ov::op::v0::Convert>(dequantize_kv_rows(input, src_type), context.get_output_type());
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+    if (ggml_is_quantized(dst_type) && context.get_output_type() == ov::element::i8) {
+        std::vector<int64_t> rows_shape;
+        for (const auto & dim : context.get_output_shape()) {
+            rows_shape.push_back(dim.is_static() ? dim.get_length() : -1);
+        }
+        rows_shape.back() = rows_shape.back() / ggml_type_size(dst_type) * ggml_blck_size(dst_type);
+        auto rows = std::make_shared<ov::op::v1::Reshape>(
+            input, ov::op::v0::Constant::create(ov::element::i64, {rows_shape.size()}, rows_shape), false);
+        return rename_outputs_with_suffix({quantize_kv_rows(rows, dst_type)}, context.get_name());
+    }
+
     if (op_case == 5 || op_case == 6) {
-        auto input_shape = context.get_input_shape(0);
-        auto output_shape = context.get_output_shape();
-        auto dst_ggml_shape = context.get_view_input_ggml_shape(1, 0);
         auto dst_stride = context.get_view_input_stride(1, 0);
         size_t offset_bytes = context.get_view_input_offset(1, 0);
         auto n_state = (int64_t) context.get_input_shape(0)[3].get_length();
         auto n_state_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {n_state});
-        auto kv_buf = context.get_input(1);  // shape {1,1,1,N}
+        auto kv_buf = cpy_buffer(context);  // shape {1,1,1,N}
 
         Output<Node> token_len_per_seq;
         Output<Node> n_write_dyn;
@@ -247,13 +366,15 @@ OutputVector translate_cpy(const NodeContext & context) {
             token_len_per_seq = context.get_input("token_len_per_seq");
             n_write_dyn = std::make_shared<ov::op::v1::Multiply>(token_len_per_seq, n_state_c);
         } else {
-            n_write_dyn = ov::op::v0::Constant::create(ov::element::i64, {1}, {(int64_t) dst_ggml_shape[3]});
+            // A flat buffer can have a multi-dimensional destination view.
+            const auto count = static_cast<int64_t>(ov::shape_size(context.get_output_shape().to_shape()));
+            n_write_dyn = ov::op::v0::Constant::create(ov::element::i64, {1}, {count});
         }
         size_t elem_size = dst_stride[3];
         FRONT_END_OP_CONVERSION_CHECK(elem_size > 0, "CPY KV cache view update has invalid element size");
         int64_t start_elem = (int64_t) (offset_bytes / elem_size);
-        // op_case 5: decoder self-attention – write offset advances each step.
-        // op_case 6: encoder self-attn or cross-attn – offset fixed at compile time.
+        // op_case 5: decoder self-attention - write offset advances each step.
+        // op_case 6: encoder self-attn or cross-attn - offset fixed at compile time.
         const bool is_decoder_self_attn = (op_case == 5);
         auto ones_c = ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{1, 1, 1});
         auto new_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ones_c, n_write_dyn}, 0);
@@ -265,7 +386,12 @@ OutputVector translate_cpy(const NodeContext & context) {
         // dynamically from the model inputs: start = (attention_size - token_len_per_seq) * n_state.
         // For encoder self-attn and cross-attn the offset is fixed at graph-compile time.
         ov::Output<ov::Node> start;
-        if (is_decoder_self_attn && context.has_input("attention_size") && context.has_input("token_len_per_seq")) {
+        const std::string write_start_name = "kv_write_start_n" + std::to_string(context.get_node_idx());
+        if (is_decoder_self_attn && context.has_input(write_start_name)) {
+            // the element where the batch's KV slot starts, given at run time (see add_extra_inputs)
+            start = context.get_input(write_start_name);
+        } else if (is_decoder_self_attn && context.has_input("attention_size") &&
+                   context.has_input("token_len_per_seq")) {
             auto attention_size_in = context.get_input("attention_size");
             auto token_len_in = context.get_input("token_len_per_seq");
             auto past_tokens = std::make_shared<ov::op::v1::Subtract>(attention_size_in, token_len_in);
@@ -275,17 +401,8 @@ OutputVector translate_cpy(const NodeContext & context) {
         } else {
             start = ov::op::v0::Constant::create(ov::element::i64, {1}, {start_elem});
         }
-        auto start_squeezed = std::make_shared<ov::op::v0::Squeeze>(start);
-        auto end = std::make_shared<ov::op::v1::Add>(start_squeezed, n_write_dyn);
-        auto end_squeezed = std::make_shared<ov::op::v0::Squeeze>(end);
-        auto step = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-        auto step_squeezed = std::make_shared<ov::op::v0::Squeeze>(step);
-        auto indices =
-            std::make_shared<ov::op::v4::Range>(start_squeezed, end_squeezed, step_squeezed, ov::element::i64);
-        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
-
-        auto kv_updated = std::make_shared<ov::op::v3::ScatterUpdate>(kv_buf, indices, data, axis);
-        return rename_outputs_with_suffix({kv_updated}, context.get_name());
+        auto end = std::make_shared<ov::op::v1::Add>(start, n_write_dyn);
+        return cpy_buffer_outputs(context, data, scatter_cpy(kv_buf, data, start, end));
     }
 
     if (input_shape != output_shape) {

@@ -70,6 +70,7 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
+void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_fp16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
@@ -206,7 +207,7 @@ inline static void ggml_vec_dot_f16_unroll(const int n, const int xs, float * GG
         sumf[0] = ggml_sve_sum_f32x2(sum_0_lo, sum_0_hi);
         sumf[1] = ggml_sve_sum_f32x2(sum_1_lo, sum_1_hi);
         np = n;
-    #elif defined(__riscv_v_intrinsic)
+    #elif defined(__riscv_v)
         #if defined(__riscv_zvfh)
             size_t vl = __riscv_vsetvlmax_e32m4();
 
@@ -223,15 +224,15 @@ inline static void ggml_vec_dot_f16_unroll(const int n, const int xs, float * GG
 
             // unroll by 2 along the row dimension
             for (int i = 0; i < np; i += step) {
-                vfloat16m2_t ay0 = __riscv_vle16_v_f16m2((const _Float16 *)(y + i), epr);
-                vfloat16m2_t ax0_0 = __riscv_vle16_v_f16m2((const _Float16 *)(x[0] + i), epr);
-                vfloat16m2_t ax1_0 = __riscv_vle16_v_f16m2((const _Float16 *)(x[1] + i), epr);
+                vfloat16m2_t ay0 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(y + i), epr);
+                vfloat16m2_t ax0_0 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(x[0] + i), epr);
+                vfloat16m2_t ax1_0 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(x[1] + i), epr);
                 vsum0_0 = __riscv_vfwmacc_vv_f32m4(vsum0_0, ax0_0, ay0, epr);
                 vsum1_0 = __riscv_vfwmacc_vv_f32m4(vsum1_0, ax1_0, ay0, epr);
 
-                vfloat16m2_t ay1 = __riscv_vle16_v_f16m2((const _Float16 *)(y + i + epr), epr);
-                vfloat16m2_t ax0_1 = __riscv_vle16_v_f16m2((const _Float16 *)(x[0] + i + epr), epr);
-                vfloat16m2_t ax1_1 = __riscv_vle16_v_f16m2((const _Float16 *)(x[1] + i + epr), epr);
+                vfloat16m2_t ay1 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(y + i + epr), epr);
+                vfloat16m2_t ax0_1 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(x[0] + i + epr), epr);
+                vfloat16m2_t ax1_1 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(x[1] + i + epr), epr);
                 vsum0_1 = __riscv_vfwmacc_vv_f32m4(vsum0_1, ax0_1, ay1, epr);
                 vsum1_1 = __riscv_vfwmacc_vv_f32m4(vsum1_1, ax1_1, ay1, epr);
             }
@@ -242,9 +243,9 @@ inline static void ggml_vec_dot_f16_unroll(const int n, const int xs, float * GG
             // leftovers
             for (int i = np; i < n; i += vl) {
                 vl = __riscv_vsetvl_e16m2(n - i);
-                vfloat16m2_t ay = __riscv_vle16_v_f16m2((const _Float16 *)(y + i), vl);
-                vfloat16m2_t ax0 = __riscv_vle16_v_f16m2((const _Float16 *)(x[0] + i), vl);
-                vfloat16m2_t ax1 = __riscv_vle16_v_f16m2((const _Float16 *)(x[1] + i), vl);
+                vfloat16m2_t ay = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(y + i), vl);
+                vfloat16m2_t ax0 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(x[0] + i), vl);
+                vfloat16m2_t ax1 = __riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)(x[1] + i), vl);
 
                 vsum0 = __riscv_vfwmacc_vv_f32m4(vsum0, ax0, ay, vl);
                 vsum1 = __riscv_vfwmacc_vv_f32m4(vsum1, ax1, ay, vl);
@@ -396,7 +397,7 @@ inline static void ggml_vec_mad_f32(const int n, float * GGML_RESTRICT y, const 
 
             svst1_f32(pg, y + np2, ay1);
         }
-    #elif defined(__riscv_v_intrinsic)
+    #elif defined(__riscv_v)
         for (int i = 0, avl; i < n; i += avl) {
             avl = __riscv_vsetvl_e32m8(n - i);
             vfloat32m8_t ax = __riscv_vle32_v_f32m8(&x[i], avl);
@@ -433,6 +434,41 @@ inline static void ggml_vec_mad_f32(const int n, float * GGML_RESTRICT y, const 
         y[i] += x[i]*v;
     }
 #endif
+}
+
+// y (F32) += x (F16)*v
+// on AVX512, AVX with F16C, NEON and RVV, x is widened to F32 in-register and fused into the multiply-add
+inline static void ggml_vec_mad_f16_f32(const int n, float * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float v) {
+    int i = 0;
+#if defined(__AVX512F__)
+    const __m512 vx = _mm512_set1_ps(v);
+    for (; i + 16 <= n; i += 16) {
+        const __m512 ax = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(x + i)));
+        _mm512_storeu_ps(y + i, _mm512_fmadd_ps(ax, vx, _mm512_loadu_ps(y + i)));
+    }
+#elif defined(__AVX__) && defined(__F16C__)
+    const __m256 vx = _mm256_set1_ps(v);
+    for (; i + 8 <= n; i += 8) {
+        const __m256 ax = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(x + i)));
+        _mm256_storeu_ps(y + i, GGML_F32x8_FMA(_mm256_loadu_ps(y + i), ax, vx));
+    }
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && defined(__ARM_FP16_FORMAT_IEEE)
+    const float32x4_t vx = vdupq_n_f32(v);
+    for (; i + 8 <= n; i += 8) {
+        const float16x8_t ax = vld1q_f16((const __fp16 *)(x + i));
+        vst1q_f32(y + i + 0, vfmaq_f32(vld1q_f32(y + i + 0), vcvt_f32_f16(vget_low_f16 (ax)), vx));
+        vst1q_f32(y + i + 4, vfmaq_f32(vld1q_f32(y + i + 4), vcvt_f32_f16(vget_high_f16(ax)), vx));
+    }
+#elif defined(__riscv_v) && defined(__riscv_zvfhmin)
+    for (int vl; i < n; i += vl) {
+        vl = __riscv_vsetvl_e16m2(n - i);
+        const vfloat32m4_t ax = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2((const ggml_riscv_f16_t *)x + i, vl), vl);
+        __riscv_vse32_v_f32m4(y + i, __riscv_vfmacc_vf_f32m4(__riscv_vle32_v_f32m4(y + i, vl), v, ax, vl), vl);
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] += GGML_CPU_FP16_TO_FP32(x[i])*v;
+    }
 }
 
 inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, const ggml_fp16_t * GGML_RESTRICT x, const float v) {
@@ -513,10 +549,9 @@ inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, 
         svst1_f16(pg, (__fp16 *)(y + np2), hy);
     }
     np = n;
-#elif defined(__riscv_v_intrinsic) // implies __riscv_v_intrinsic
+#elif defined(__riscv_v)
     #if defined (__riscv_zvfh)
-        const ggml_fp16_t s = GGML_CPU_FP32_TO_FP16(v);
-        const _Float16 scale = *(const _Float16*)(&s);
+        const ggml_riscv_f16_t scale = (ggml_riscv_f16_t) v;
 
         // calculate step size
         const int epr = __riscv_vsetvlmax_e16m4();
@@ -525,16 +560,16 @@ inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, 
 
         // unroll by 2
         for (int i = 0; i < np; i += step) {
-            vfloat16m4_t ax0 = __riscv_vle16_v_f16m4((const _Float16*)x + i, epr);
-            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const _Float16*)y + i, epr);
+            vfloat16m4_t ax0 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)x + i, epr);
+            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)y + i, epr);
             ay0 = __riscv_vfmacc_vf_f16m4(ay0, scale, ax0, epr);
-            __riscv_vse16_v_f16m4((_Float16*)y + i, ay0, epr);
+            __riscv_vse16_v_f16m4((ggml_riscv_f16_t*)y + i, ay0, epr);
             __asm__ __volatile__ ("" ::: "memory");
 
-            vfloat16m4_t ax1 = __riscv_vle16_v_f16m4((const _Float16*)x + i + epr, epr);
-            vfloat16m4_t ay1 = __riscv_vle16_v_f16m4((const _Float16*)y + i + epr, epr);
+            vfloat16m4_t ax1 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)x + i + epr, epr);
+            vfloat16m4_t ay1 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)y + i + epr, epr);
             ay1 = __riscv_vfmacc_vf_f16m4(ay1, scale, ax1, epr);
-            __riscv_vse16_v_f16m4((_Float16*)y + i + epr, ay1, epr);
+            __riscv_vse16_v_f16m4((ggml_riscv_f16_t*)y + i + epr, ay1, epr);
             __asm__ __volatile__ ("" ::: "memory");
         }
 
@@ -542,10 +577,10 @@ inline static void ggml_vec_mad_f16(const int n, ggml_fp16_t * GGML_RESTRICT y, 
         int vl;
         for (int i = np; i < n; i += vl) {
             vl = __riscv_vsetvl_e16m4(n - i);
-            vfloat16m4_t ax0 = __riscv_vle16_v_f16m4((const _Float16*)x + i, vl);
-            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const _Float16*)y + i, vl);
+            vfloat16m4_t ax0 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)x + i, vl);
+            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)y + i, vl);
             ay0 = __riscv_vfmacc_vf_f16m4(ay0, scale, ax0, vl);
-            __riscv_vse16_v_f16m4((_Float16*)y + i, ay0, vl);
+            __riscv_vse16_v_f16m4((ggml_riscv_f16_t*)y + i, ay0, vl);
         }
         np = n;
     #else
@@ -599,7 +634,7 @@ inline static void ggml_vec_mad_f32_unroll(const int n, const int xs, const int 
                 y[i] += x[k][i]*v[k][0];
             }
         }
-    #elif defined(__riscv_v_intrinsic)
+    #elif defined(__riscv_v)
         for (int i = 0, avl; i < n; i += avl) {
             avl = __riscv_vsetvl_e32m8(n - i);
             vfloat32m8_t ay = __riscv_vle32_v_f32m8(&y[i], avl);
@@ -660,7 +695,7 @@ inline static void ggml_vec_mad1_f32(const int n, float * y, const float * x, co
         for (int i = 0; i < n; ++i) {
             y[i] = x[i]*s + b;
         }
-    #elif defined(__riscv_v_intrinsic)
+    #elif defined(__riscv_v)
         for (int i = 0, avl; i < n; i += avl) {
             avl = __riscv_vsetvl_e32m8(n - i);
             vfloat32m8_t ax = __riscv_vle32_v_f32m8(&x[i], avl);
@@ -729,7 +764,7 @@ inline static void ggml_vec_scale_f32(const int n, float * y, const float   v) {
             ay1 = svmul_f32_m(pg, ay1, vx);
             svst1_f32(pg, y + i, ay1);
         }
-    #elif defined(__riscv_v_intrinsic)
+    #elif defined(__riscv_v)
         for (int i = 0, avl; i < n; i += avl) {
             avl = __riscv_vsetvl_e32m8(n - i);
             vfloat32m8_t ay = __riscv_vle32_v_f32m8(&y[i], avl);
@@ -793,10 +828,9 @@ inline static void ggml_vec_scale_f16(const int n, ggml_fp16_t * y, const float 
         svst1_f16(pg, (__fp16 *)(y + np), out);
     }
     np = n;
-#elif defined(__riscv_v_intrinsic)
+#elif defined(__riscv_v)
     #if defined(__riscv_zvfh)
-        const ggml_fp16_t s = GGML_CPU_FP32_TO_FP16(v);
-        const _Float16 scale = *(const _Float16*)(&s);
+        const ggml_riscv_f16_t scale = (ggml_riscv_f16_t) v;
 
         // calculate step size
         const int epr = __riscv_vsetvlmax_e16m4();
@@ -805,14 +839,14 @@ inline static void ggml_vec_scale_f16(const int n, ggml_fp16_t * y, const float 
 
         // unroll by 2
         for (int i = 0; i < np; i += step) {
-            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const _Float16*)y + i, epr);
+            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)y + i, epr);
             ay0 = __riscv_vfmul_vf_f16m4(ay0, scale, epr);
-            __riscv_vse16_v_f16m4((_Float16*)y + i, ay0, epr);
+            __riscv_vse16_v_f16m4((ggml_riscv_f16_t*)y + i, ay0, epr);
             __asm__ __volatile__ ("" ::: "memory");
 
-            vfloat16m4_t ay1 = __riscv_vle16_v_f16m4((const _Float16*)y + i + epr, epr);
+            vfloat16m4_t ay1 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)y + i + epr, epr);
             ay1 = __riscv_vfmul_vf_f16m4(ay1, scale, epr);
-            __riscv_vse16_v_f16m4((_Float16*)y + i + epr, ay1, epr);
+            __riscv_vse16_v_f16m4((ggml_riscv_f16_t*)y + i + epr, ay1, epr);
             __asm__ __volatile__ ("" ::: "memory");
         }
 
@@ -820,9 +854,9 @@ inline static void ggml_vec_scale_f16(const int n, ggml_fp16_t * y, const float 
         int vl;
         for (int i = np; i < n; i += vl) {
             vl = __riscv_vsetvl_e16m4(n - i);
-            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const _Float16*)y + i, vl);
+            vfloat16m4_t ay0 = __riscv_vle16_v_f16m4((const ggml_riscv_f16_t*)y + i, vl);
             ay0 = __riscv_vfmul_vf_f16m4(ay0, scale, vl);
-            __riscv_vse16_v_f16m4((_Float16*)y + i, ay0, vl);
+            __riscv_vse16_v_f16m4((ggml_riscv_f16_t*)y + i, ay0, vl);
         }
         np = n;
     #else
@@ -926,12 +960,6 @@ inline static void ggml_vec_relu_f16 (const int n, ggml_fp16_t * y, const ggml_f
     }
 }
 inline static void ggml_vec_leaky_relu_f32 (const int n, float * y, const float * x, const float ns) { for (int i = 0; i < n; ++i) y[i] = ((x[i] > 0.f) ? x[i] : 0.f) + ns * ((x[i] < 0.0f) ? x[i] : 0.f); }
-inline static void ggml_vec_leaky_relu_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const float ns) {
-    for (int i = 0; i < n; ++i) {
-        float v = GGML_CPU_FP16_TO_FP32(x[i]);
-        y[i] = GGML_CPU_FP32_TO_FP16(((v > 0.f) ? v : 0.f) + ns * ((v < 0.0f) ? v : 0.f));
-    }
-}
 inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i])); }
 inline static void ggml_vec_sigmoid_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
@@ -981,10 +1009,19 @@ inline static void ggml_vec_gelu_bf16(const int n, ggml_bf16_t * y, const ggml_b
     }
 }
 
+// 1.0f + erff(x) cancels below about -5.54 and the result collapses to 0.
+// erfcf(-x) has no subtraction but costs more, so it is only taken there.
+inline static float ggml_gelu_erf_f32(float x) {
+    if (x < -5.5f) {
+        return 0.5f*x*erfcf(-x*SQRT_2_INV);
+    }
+    return 0.5f*x*(1.0f + erff(x*SQRT_2_INV));
+}
+
 inline static void ggml_vec_gelu_erf_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         float xi = GGML_CPU_FP16_TO_FP32(x[i]);
-        float res = 0.5f*xi*(1.0f + erff(xi*SQRT_2_INV));
+        float res = ggml_gelu_erf_f32(xi);
         y[i] = GGML_CPU_FP32_TO_FP16(res);
     }
 }
@@ -992,7 +1029,7 @@ inline static void ggml_vec_gelu_erf_f16(const int n, ggml_fp16_t * y, const ggm
 inline static void ggml_vec_gelu_erf_bf16(const int n, ggml_bf16_t * y, const ggml_bf16_t * x) {
     for (int i = 0; i < n; ++i) {
         float xi = GGML_BF16_TO_FP32(x[i]);
-        y[i] = GGML_FP32_TO_BF16(0.5f*xi*(1.0f + erff(xi*SQRT_2_INV)));
+        y[i] = GGML_FP32_TO_BF16(ggml_gelu_erf_f32(xi));
     }
 }
 
@@ -1022,7 +1059,7 @@ inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
 inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
     for (int i = 0; i < n; ++i) {
         float xi = x[i];
-        y[i] = 0.5f*xi*(1.0f + erff(xi*SQRT_2_INV));
+        y[i] = ggml_gelu_erf_f32(xi);
     }
 }
 
@@ -1411,7 +1448,7 @@ inline static float32x4_t ggml_v_gelu_quick(float32x4_t x) {
     return vec_div(x, vec_add(one, exp_cx));
 }
 
-#elif defined(__riscv_v_intrinsic)
+#elif defined(__riscv_v)
 
 // adapted from arm limited optimized routine
 // the maximum error is 1.45358 plus 0.5 ulps
@@ -1469,7 +1506,7 @@ inline static vfloat32m2_t ggml_v_gelu_quick_m2(vfloat32m2_t x, int vl) {
     return __riscv_vfdiv_vv_f32m2(x, __riscv_vfadd_vf_f32m2(exp_cx, 1.0f, vl), vl);
 }
 
-#endif // __ARM_NEON / __AVX2__ / __SSE2__ / __VXE__ / __riscv_v_intrinsic
+#endif // __ARM_NEON / __AVX2__ / __SSE2__ / __VXE__ / __riscv_v
 
 inline static void ggml_vec_silu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
@@ -1503,6 +1540,29 @@ inline static void ggml_vec_silu_backward_f32(const int n, float * dx, const flo
 inline static void ggml_vec_silu_backward_f16(const int n, ggml_fp16_t * dx, const ggml_fp16_t * x, const ggml_fp16_t * dy) {
     for (int i = 0; i < n; ++i) {
         dx[i] = ggml_silu_backward_f16(x[i], dy[i]);
+    }
+}
+
+inline static float ggml_sigmoid_backward_f32(float x, float dy) {
+    const float s = 1.0f/(1.0f + expf(-x));
+    return dy*s*(1.0f - s);
+}
+
+inline static ggml_fp16_t ggml_sigmoid_backward_f16(ggml_fp16_t x, ggml_fp16_t dy) {
+    const float v = GGML_CPU_FP16_TO_FP32(x);
+    const float s = 1.0f/(1.0f + expf(-v));
+    return GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(dy)*s*(1.0f - s));
+}
+
+inline static void ggml_vec_sigmoid_backward_f32(const int n, float * dx, const float * x, const float * dy) {
+    for (int i = 0; i < n; ++i) {
+        dx[i] = ggml_sigmoid_backward_f32(x[i], dy[i]);
+    }
+}
+
+inline static void ggml_vec_sigmoid_backward_f16(const int n, ggml_fp16_t * dx, const ggml_fp16_t * x, const ggml_fp16_t * dy) {
+    for (int i = 0; i < n; ++i) {
+        dx[i] = ggml_sigmoid_backward_f16(x[i], dy[i]);
     }
 }
 
@@ -1584,7 +1644,7 @@ inline static void ggml_vec_swiglu_bf16(const int n, ggml_bf16_t * y, const ggml
 inline static void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g) {
     for (int i = 0; i < n; ++i) {
         float xi = x[i];
-        y[i] = 0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * g[i];
+        y[i] = ggml_gelu_erf_f32(xi) * g[i];
     }
 }
 
@@ -1592,7 +1652,7 @@ inline static void ggml_vec_geglu_erf_f16(const int n, ggml_fp16_t * y, const gg
     for (int i = 0; i < n; ++i) {
         float xi = GGML_CPU_FP16_TO_FP32(x[i]);
         float gi = GGML_CPU_FP16_TO_FP32(g[i]);
-        y[i] = GGML_CPU_FP32_TO_FP16(0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * gi);
+        y[i] = GGML_CPU_FP32_TO_FP16(ggml_gelu_erf_f32(xi) * gi);
     }
 }
 
@@ -1600,7 +1660,7 @@ inline static void ggml_vec_geglu_erf_bf16(const int n, ggml_bf16_t * y, const g
     for (int i = 0; i < n; ++i) {
         float xi = GGML_BF16_TO_FP32(x[i]);
         float gi = GGML_BF16_TO_FP32(g[i]);
-        y[i] = GGML_FP32_TO_BF16(0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * gi);
+        y[i] = GGML_FP32_TO_BF16(ggml_gelu_erf_f32(xi) * gi);
     }
 }
 
