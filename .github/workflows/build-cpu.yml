@@ -269,6 +269,7 @@ jobs:
           PREFIX="$(pwd)"/inst
           cmake -S . -B build \
                 -DCMAKE_PREFIX_PATH="$PREFIX" \
+                -DGGML_NATIVE=OFF \
                 -DLLAMA_OPENSSL=OFF \
                 -DLLAMA_BUILD_TESTS=OFF \
                 -DLLAMA_BUILD_TOOLS=OFF \
