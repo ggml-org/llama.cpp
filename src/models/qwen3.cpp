@@ -24,6 +24,7 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
     }
+    prec_policy.set_acc(output, GGML_PREC_F32);
 
     // output rerank head
     cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);
