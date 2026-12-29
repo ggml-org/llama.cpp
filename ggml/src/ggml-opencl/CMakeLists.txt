@@ -7,6 +7,10 @@ ggml_add_backend_library(${TARGET_NAME}
                          ggml-opencl.cpp
                          cl-common.h
                          cl-common.cpp
+                         Conv3D_GMEM.cpp
+                         Conv3D_GMEM.h
+                         cl-recordable-queue.h
+                         opencl_profiling_info.h
                          ops.h
                          repack.cpp
                          unpack.cpp
@@ -65,6 +69,7 @@ ggml_add_backend_library(${TARGET_NAME}
                          ops/im2col.cpp
                          ops/im2col_3d.cpp
                          ops/col2im_1d.cpp
+                         ops/pool_1d.cpp
                          ops/pool_2d.cpp
                          ops/argmax.cpp
                          ops/lightning_indexer.cpp
@@ -278,6 +283,7 @@ set(GGML_OPENCL_KERNELS
     im2col_3d_f32
     im2col_3d_f16
     col2im_1d
+    pool_1d
     pool_2d
     mean
     mul_mv_f16_f16

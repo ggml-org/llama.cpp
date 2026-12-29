@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "sampling.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -8,6 +9,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -297,6 +301,107 @@ static void test_sampler_queue(const size_t n_vocab, const std::string & sampler
            samplers_sequence.c_str(), n_vocab, top_k, top_p, min_p);
 }
 
+static std::vector<llama_token_data> apply_top_k(std::vector<llama_token_data> cur, int32_t k) {
+    llama_token_data_array arr = { cur.data(), cur.size(), -1, false };
+
+    llama_sampler * smpl = llama_sampler_init_top_k(k);
+    llama_sampler_apply(smpl, &arr);
+    llama_sampler_free(smpl);
+
+    return std::vector<llama_token_data>(arr.data, arr.data + arr.size);
+}
+
+static bool same_token_data(const std::vector<llama_token_data> & a, const std::vector<llama_token_data> & b) {
+    return a.size() == b.size() && (a.empty() || memcmp(a.data(), b.data(), a.size()*sizeof(llama_token_data)) == 0);
+}
+
+// the top k of the logits that common_sampler_top_k_logits keeps must be the top k of all logits
+static void test_top_k_logits(const std::vector<float> & logits, int32_t k, bool expect_ok, size_t n_keep = 0) {
+    std::vector<llama_token_data> out;
+    const bool ok = common_sampler_top_k_logits(logits.data(), (int32_t) logits.size(), k, out);
+    if (ok != expect_ok) {
+        fprintf(stderr, "top-k logits n=%zu k=%d: got %d, want %d\n", logits.size(), k, ok, expect_ok);
+        GGML_ASSERT(false);
+    }
+    if (ok) {
+        std::vector<llama_token_data> all(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            all[i] = { (llama_token) i, logits[i], 0.0f };
+        }
+        GGML_ASSERT(same_token_data(apply_top_k(out, k), apply_top_k(all, k)));
+        GGML_ASSERT(n_keep == 0 || out.size() == n_keep);
+    }
+}
+
+static void test_top_k_logits() {
+    std::mt19937 rng(42);
+
+    for (int32_t n : { 200, 4096 }) {
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        std::vector<float> logits(n);
+
+        for (int rep = 0; rep < 16; ++rep) {
+            for (auto & l : logits) {
+                l = nd(rng);
+                if (rep % 2 == 1) {
+                    l = std::round(4.0f*l)/4.0f; // many ties
+                }
+            }
+            for (int32_t k : { 1, 2, 20, 40, 127, 128 }) {
+                test_top_k_logits(logits, k, true);
+            }
+        }
+
+        // ascending ids: every logit is kept
+        for (int32_t i = 0; i < n; ++i) {
+            logits[i] = 1e-3f*i;
+        }
+        test_top_k_logits(logits, 20, true, n);
+
+        // all equal: no logit after the first k is kept
+        std::fill(logits.begin(), logits.end(), 0.5f);
+        test_top_k_logits(logits, 20, true, 20);
+
+        // fewer than k finite logits
+        std::fill(logits.begin(), logits.end(), -INFINITY);
+        for (int32_t i = 1; i < 20; ++i) {
+            logits[(i*7919) % n] = (float) i;
+        }
+        test_top_k_logits(logits, 20, true);
+    }
+
+    // descending ids: no logit after the first k is kept
+    const int32_t n = 4096;
+    std::vector<float> logits(n);
+    for (int32_t i = 0; i < n; ++i) {
+        logits[i] = -1.0f - (float) i;
+    }
+    test_top_k_logits(logits, 20, true, 20);
+
+    // +0 and -0 are equal, the result keeps the sign
+    {
+        std::vector<float> l(logits);
+        l[5]     =  0.0f;
+        l[9]     = -0.0f;
+        l[n - 1] =  0.0f;
+        test_top_k_logits(l, 20, true);
+    }
+
+    // NaN in the first k logits or after them, in blocks with no other logit above the threshold
+    for (int32_t at : { 0, 5, 19, 20, 1000, n - 1 }) {
+        std::vector<float> l(logits);
+        l[at] = std::numeric_limits<float>::quiet_NaN();
+        test_top_k_logits(l, 20, false);
+    }
+
+    // arguments the helper does not take
+    test_top_k_logits(logits, 0, false);
+    test_top_k_logits(logits, 128, true);
+    test_top_k_logits(logits, 129, false);
+    test_top_k_logits({ 1.0f, 2.0f, 3.0f }, 3, false);
+    test_top_k_logits({ 1.0f, 2.0f, 3.0f }, 4, false);
+}
+
 static void bench(llama_sampler * cnstr, const char * cnstr_name, const std::vector<llama_token_data> & data, int n_iter) {
     std::vector<llama_token_data> cur(data.size());
     std::copy(data.begin(), data.end(), cur.begin());
@@ -423,6 +528,8 @@ int main(void) {
     test_sampler_queue(10000, "pmk", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mkp", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
+
+    test_top_k_logits();
 
     printf("OK\n");
 
