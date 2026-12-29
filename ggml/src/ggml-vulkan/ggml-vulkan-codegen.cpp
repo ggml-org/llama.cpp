@@ -1224,7 +1224,7 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
         return it->second;
     }
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data());
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt);
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         cache[std::string()] = nullptr;
@@ -1291,7 +1291,7 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
 
     const auto t_start = std::chrono::steady_clock::now();
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), epilogue, ep.tensors.size());
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {
@@ -1369,14 +1369,29 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
     switch (node->op) {
         case GGML_OP_MUL_MAT:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+                if (ggml_vk_can_use_mul_mat_small_k(ctx->device, node)) {
+                    return { node->src[2] ? 0 : sizeof(vk_op_mul_mat_small_k_push_constants), 3 };
+                }
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
             }
-            return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+            switch (ggml_vk_mul_mat_path(ctx, node)) {
+                case VK_MUL_MAT_VEC:
+                    return { scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
+                // These paths apply weight scales in a later dispatch.
+                case VK_MUL_MAT_VEC_P021:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_p021_push_constants), 4 };
+                case VK_MUL_MAT_VEC_NC:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_nc_push_constants), 4 };
+                case VK_MUL_MAT_SMALL_K:
+                    return { node->src[2] ? 0 : sizeof(vk_op_mul_mat_small_k_push_constants), 3 };
+                default:
+                    return { 0, 0 };
+            }
         case GGML_OP_MUL_MAT_ID:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
@@ -1385,6 +1400,8 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
             return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
+        case GGML_OP_OUT_PROD:
+            return { sizeof(vk_op_binary_push_constants), 3 };
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1596,7 +1613,14 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     // Compile before skipping graph nodes or recording their memory dependencies.
     const ggml_tensor * node = ep.anchor;
     vk_pipeline anchor;
-    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+    const vk_mul_mat_path path = node->op == GGML_OP_MUL_MAT ? ggml_vk_mul_mat_path(ctx, node) : VK_MUL_MAT_VEC;
+    if (path == VK_MUL_MAT_VEC_P021) {
+        anchor = ggml_vk_mat_vec_p021_pipeline(ctx, node);
+    } else if (path == VK_MUL_MAT_VEC_NC) {
+        anchor = ggml_vk_mat_vec_nc_pipeline(ctx, node);
+    } else if (path == VK_MUL_MAT_SMALL_K) {
+        anchor = ctx->device->pipeline_mul_mat_small_k[node->src[0]->type];
+    } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
     } else {
@@ -1727,14 +1751,16 @@ int vk_epilogue_planner::first_hazard(int anchor, const placement & p, const std
     return -1;
 }
 
-// graph_compute only finds a node as the reader of a view if the view comes first, so the views are placed too.
+// The views that the fused nodes read are placed with them, so that each view comes before the node that reads it.
+// graph_compute and the meta backend rely on this order. This includes views that come before the anchor in the
+// graph, since they may not have been placed yet.
 std::vector<int> vk_epilogue_planner::nodes_to_place(int anchor, const placement & p, const std::vector<int> & fused) const {
     std::vector<int> pulled = fused;
     for (int k : fused) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             for (const ggml_tensor * v = graph->nodes[k]->src[s]; v && ggml_op_is_empty(v->op); v = v->src[0]) {
                 auto it = node_index.find(v);
-                if (it == node_index.end() || it->second <= anchor || p.used[it->second] || in_current_set(p, it->second)) {
+                if (it == node_index.end() || p.used[it->second] || in_current_set(p, it->second)) {
                     break;
                 }
                 pulled.push_back(it->second);

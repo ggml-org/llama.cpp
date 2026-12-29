@@ -31,7 +31,6 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
                                                            std::shared_ptr<ov::Node> inp_pos,
                                                            std::shared_ptr<ov::Node> rope_freqs_weight = nullptr,
                                                            int mode = 0,
-                                                           bool stateful = false,
                                                            int64_t head_dim = 0);
 
 // If `weights` is a dequantization chain from make_int{2,4,8}_weights, rebuild it with `indices` gathered from the leaf Constants, so a row lookup reads and dequantizes only the packed rows. Returns nullptr if it is not such a chain, or is too small to be worth it.
@@ -39,7 +38,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(int32_t * rope_params
 std::shared_ptr<ov::Node> gather_compressed_rows(const ov::Output<ov::Node> & weights,
                                                  const ov::Output<ov::Node> & indices);
 
-ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_index, int slice_len = 0, int axis = -1);
+ov::Output<ov::Node> process_view_input(const NodeContext & context, int input_index, int slice_len, int axis);
 
 ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int input_index);
 

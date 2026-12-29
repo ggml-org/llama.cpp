@@ -11,7 +11,8 @@
 class GgmlOvDecoder;
 
 // Base config for every NPU graph, built once at backend init. GGML_OPENVINO_NPU_CONFIG ("K=V,...") is
-// applied last, so it overrides the defaults and the named aliases.
+// applied last, so it overrides the defaults and the named aliases. NPUW_LLM_GENERATE_HINT in it is removed from
+// the base config and selects the decode graph properties (ggml_openvino_npu_decode_config()).
 ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir);
 
 // Cacheless (encoder) graphs compile on the plain NPU plugin: drop every NPUW key.
@@ -35,5 +36,6 @@ ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base);
 ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlOvDecoder & decoder);
 
 // Static decode graph. With GGML_OPENVINO_NPU_DECODE_UNFOLD, unfolds NPUW function calls into separate infer
-// requests, unless NPUW_UNFOLD_IREQS is already set.
+// requests, unless NPUW_UNFOLD_IREQS is already set. With NPUW_LLM_GENERATE_HINT=BEST_PERF, compiles the graph as one
+// NPUW subgraph (NPUW_ONLINE_PIPELINE=NONE), as the NPUW LLM pipeline does, unless NPUW_ONLINE_PIPELINE is already set.
 ov::AnyMap ggml_openvino_npu_decode_config(const ov::AnyMap & base, const std::string & device);

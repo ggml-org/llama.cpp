@@ -61,3 +61,6 @@ export const STREAM_QUERY_PARAMS = {
 
 /** CORS proxy endpoint path */
 export const CORS_PROXY_ENDPOINT = '/cors-proxy';
+
+/** The settings llama-server keeps in ~/.config/llama/ui.json: `GET` reads `{ writable, path?, settings? }`, `POST` writes them */
+export const API_STORAGE_SETTINGS = '/storage/settings';

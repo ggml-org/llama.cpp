@@ -86,6 +86,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
     ret.back().model_lazy = llama_model_lazy_size(model);
+    ret.back().moe_host_experts = llama_model_moe_cache_host_experts_size(model);
     for (size_t i = 0; i < nd; i++) {
         ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
         ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
@@ -158,12 +159,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         devs.push_back(llama_model_get_device(model, i));
     }
 
-    hp_ngl         = llama_model_n_layer(model);
-    if (mparams->load_mtp) {
-        hp_ngl    += llama_model_n_layer_nextn(model);
-    }
     // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
     hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
+    hp_ngl         = llama_model_n_layer_offload(model) - hp_ngl_skip;
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
 
@@ -273,6 +271,7 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
         ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_host_experts = impl[i].moe_host_experts;
         ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
         ret[i].moe_borrow = impl[i].moe_borrow;
         ret[i].compute_shareable = impl[i].compute_shareable;
