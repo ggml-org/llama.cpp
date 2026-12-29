@@ -2267,7 +2267,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
         // non-contiguous rows of a
-        test_cases.emplace_back(new test_mul_mat_padded_b(GGML_TYPE_F16, GGML_TYPE_F32, 64, 512, 4, pad_b, 4, false));
+        for (int64_t pad_a : {1, 4}) {
+            for (int64_t k : {512, 514}) {
+                test_cases.emplace_back(new test_mul_mat_padded_b(GGML_TYPE_F16, GGML_TYPE_F32, 64, k, 4, pad_b, pad_a, false));
+            }
+        }
     }
 
     // multi-token (2 <= n <= 8) MoE MMVQ edge cases: strided experts (m_v > m), ids_offset, skip, and non-512-multiple k
