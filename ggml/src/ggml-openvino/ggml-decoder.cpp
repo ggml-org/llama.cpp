@@ -76,6 +76,7 @@ GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph,
     set_input_output();
     compute_node_dynamic_dims();
     detect_flat_kv_patterns();
+    detect_fused_sdpa_patterns();
     compute_model_inputs();
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
@@ -97,6 +98,7 @@ void GgmlOvDecoder::update_io(ggml_cgraph * cgraph) {
     set_input_output();
     compute_node_dynamic_dims();
     detect_flat_kv_patterns();
+    detect_fused_sdpa_patterns();
     compute_model_inputs();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         m_node_info_list[i].node_op_case = compute_op_case(m_node_info_list[i].node, i);
@@ -738,11 +740,13 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
         // op_case 5 flattens to [x, n_tokens]; a deeper dynamic dim means the size match above held only because
         // there is one token, e.g. the last-layer expert groups with a single output row. op_case 3 ([n] -> [1, n])
         // matches the same way, e.g. the last-layer expert probabilities [n_expert, 1] -> [1, n_expert, 1]
-        if (op_case == 1 || op_case == 2 || op_case == 3 || (op_case == 5 && dynamic_dim > 1)) {
+        if (op_case == 1 || op_case == 2 || op_case == 3 || (op_case == 5 && dynamic_dim != -1 && dynamic_dim != 1)) {
             // The rules above read the token dim off a 2D source. With a deeper source, e.g. the MoE expert groups
             // [n_exp_per_group, n_groups, n_tokens], the tracked dynamic dim is the reliable one:
-            // op_case 2 marks ggml dim 1, op_case 1 dim 2, op_case 8 dim 3
-            if (dynamic_dim == 1) {
+            // op_case 0 marks ggml dim 0, op_case 2 dim 1, op_case 1 dim 2, op_case 8 dim 3
+            if (dynamic_dim == 0) {
+                op_case = 0;
+            } else if (dynamic_dim == 1) {
                 op_case = 2;
             } else if (dynamic_dim == 2) {
                 op_case = 1;
@@ -848,7 +852,11 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node, int node_idx) const
         break;
     }
     case GGML_OP_MUL_MAT: {
-        if (node->src[1]->op == GGML_OP_SOFT_MAX) {
+        if (node_idx >= 0 && m_fused_sdpa_info.count(node_idx) != 0) {
+            op_case = 5;
+        } else if (node_idx >= 0 && m_flat_kv_read_info.count({node_idx, 0}) != 0) {
+            op_case = node->src[1]->op == GGML_OP_SOFT_MAX ? 4 : 3;
+        } else if (node->src[1]->op == GGML_OP_SOFT_MAX) {
             // In the case of `-fa off`, softmax is used, v_trans=true, the dynamic dim is ne[0] for cache_v
             op_case = 2;
         }
@@ -1408,6 +1416,11 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                 node->src[0]->src[0]->src[0]->op == GGML_OP_PERMUTE) {
                 return 3;
             }
+            // case 4: whisper (-nfa) - K is a direct non-contiguous VIEW_3D of a flat self-attention KV cache
+            if (kq != nullptr && node->src[1] != nullptr && kq->op == GGML_OP_MUL_MAT && kq->src[0] != nullptr &&
+                kq->src[1] != nullptr && kq->src[0]->op == GGML_OP_VIEW && kq->src[0]->view_src != nullptr) {
+                return 4;
+            }
             break;
         }
         default:
@@ -1598,10 +1611,12 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                 mask = node->src[1];
                 break;
             case 4: {
-                // whisper: K is a direct VIEW_3D of kv_self.k, no PERMUTE node
-                auto * cache_k_view = node->src[1];
-                auto * q_tensor = node->src[0];
-                const ggml_tensor * mask_src = node->src[3];
+                // whisper: K is a direct VIEW_3D of kv_self.k, no PERMUTE node (-fa and -nfa)
+                const bool is_fa = node->op == GGML_OP_FLASH_ATTN_EXT;
+                const ggml_tensor * kq = is_fa ? nullptr : softmax_scores_source(node->src[0]);
+                auto * cache_k_view = is_fa ? node->src[1] : kq->src[0];
+                auto * q_tensor = is_fa ? node->src[0] : kq->src[1];
+                const ggml_tensor * mask_src = is_fa ? node->src[3] : node->src[1];
                 model_params.head_size = static_cast<int>(cache_k_view->ne[0]);
                 model_params.n_heads_kv = static_cast<int>(cache_k_view->ne[2]);
                 model_params.n_seq = 1;
@@ -2520,9 +2535,43 @@ bool GgmlOvDecoder::node_is_used_as_src(const int node_idx) {
     return false;
 }
 
+bool GgmlOvDecoder::is_flat_kv_transposed_v_write(const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_CPY || node->view_src == nullptr || node->src[0] == nullptr ||
+        node->src[1] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * base = node->view_src;
+    if (base->op != GGML_OP_NONE || base->view_src != nullptr || base->ne[0] <= 0 || base->ne[1] != 1 ||
+        base->ne[2] != 1 || base->ne[3] != 1 || base->buffer == nullptr ||
+        base->buffer->usage != GGML_BACKEND_BUFFER_USAGE_ANY || !ggml_backend_buffer_is_openvino(base->buffer) ||
+        ggml_is_quantized(base->type)) {
+        return false;
+    }
+    const size_t elem_sz = ggml_type_size(base->type);
+    if (elem_sz == 0) {
+        return false;
+    }
+    const ggml_tensor * dst = node->src[1];
+    if (dst->op != GGML_OP_VIEW || dst->view_src != base || dst->type != base->type || dst->ne[2] != 1 ||
+        dst->ne[3] != 1 || dst->nb[0] != elem_sz || dst->nb[1] == 0 || dst->nb[1] % elem_sz != 0 ||
+        dst->nb[1] < static_cast<size_t>(dst->ne[0]) * elem_sz) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    return src0->op == GGML_OP_TRANSPOSE && src0->src[0] != nullptr && ggml_is_contiguous(src0->src[0]) &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[0] == dst->ne[0] && src0->ne[1] == dst->ne[1];
+}
+
+void GgmlOvDecoder::mark_flat_kv_transposed_writes() const {
+    for (const auto * base : m_flat_kv_transposed_write_bases) {
+        ggml_openvino_mark_flat_kv_token_major(base, true);
+    }
+}
+
 void GgmlOvDecoder::detect_flat_kv_patterns() {
     m_flat_kv_scratch_buffers.clear();
     m_flat_kv_bases.clear();
+    m_flat_kv_transposed_write_bases.clear();
     m_flat_kv_scratch_writes.clear();
     m_flat_kv_scratch_reads.clear();
     m_flat_kv_slices.clear();
@@ -2541,6 +2590,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         size_t view_offs = 0;
         int64_t n_state = 0;
         int64_t n_tokens = 0;
+        bool is_transposed = false;
+        int64_t stride_ctx = 0;
     };
     struct ReadRec {
         int node_idx = -1;
@@ -2550,9 +2601,23 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         int64_t head_size = 0;
         int64_t n_kv = 0;
         int64_t n_heads = 0;
+        bool is_transposed = false;
+        int64_t stride_ctx = 0;
     };
 
-    // Collect candidate flat 1-D KV buffers referenced via VIEW by CPY or FLASH_ATTN_EXT.
+    // Map KQ MUL_MAT nodes feeding SOFT_MAX to whether that SOFT_MAX has a mask (-nfa).
+    std::unordered_map<const ggml_tensor *, bool> kq_softmax_has_mask;
+    for (int i = 0; i < m_cgraph->n_nodes; ++i) {
+        const auto * node = m_cgraph->nodes[i];
+        if (node->op == GGML_OP_SOFT_MAX) {
+            const ggml_tensor * kq = softmax_scores_source(node->src[0]);
+            if (kq != nullptr && kq->op == GGML_OP_MUL_MAT) {
+                kq_softmax_has_mask[kq] = (node->src[1] != nullptr);
+            }
+        }
+    }
+
+    // Collect candidate flat 1-D KV buffers referenced via VIEW by CPY, FLASH_ATTN_EXT, or MUL_MAT (-nfa).
     std::set<const ggml_tensor *> candidates;
     for (int i = 0; i < m_cgraph->n_nodes; ++i) {
         const auto * node = m_cgraph->nodes[i];
@@ -2573,13 +2638,15 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         } else if (node->op == GGML_OP_FLASH_ATTN_EXT) {
             check_view(node->src[1]);
             check_view(node->src[2]);
+        } else if (node->op == GGML_OP_MUL_MAT) {
+            check_view(node->src[0]);
         }
     }
     if (candidates.empty()) {
         return;
     }
 
-    // Track whether a VIEW over a candidate is used only by CPY(src[1]) or FLASH_ATTN_EXT(src[1]/src[2]).
+    // Track whether a VIEW over a candidate is used only by CPY(src[1]), FLASH_ATTN_EXT(src[1]/src[2]), or MUL_MAT(src[0]).
     std::unordered_map<const ggml_tensor *, std::vector<WriteRec>> writes_by_base;
     std::unordered_map<const ggml_tensor *, std::vector<ReadRec>> reads_by_base;
     std::unordered_set<const ggml_tensor *> disqualified;
@@ -2604,7 +2671,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 }
                 const bool ok_cpy_dst = (node->op == GGML_OP_CPY && j == 1);
                 const bool ok_fa_kv = (node->op == GGML_OP_FLASH_ATTN_EXT && (j == 1 || j == 2));
-                if (!ok_cpy_dst && !ok_fa_kv) {
+                const bool ok_mulmat_kv = (node->op == GGML_OP_MUL_MAT && j == 0);
+                if (!ok_cpy_dst && !ok_fa_kv && !ok_mulmat_kv) {
                     disqualified.insert(base);
                     continue;
                 }
@@ -2615,10 +2683,39 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                         continue;
                     }
                     const auto * src0 = node->src[0];
-                    if (src0 != nullptr && ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
-                        src->ne[1] == 1 && src->ne[2] == 1 && src->ne[3] == 1 && src->nb[0] == base_elem_sz &&
-                        src->type == base->type && src->ne[0] == src0->ne[0] * src0->ne[1]) {
-                        writes_by_base[base].push_back({i, src->view_offs, src0->ne[0], src0->ne[1]});
+                    if (is_flat_kv_transposed_v_write(node)) {
+                        writes_by_base[base].push_back(
+                            {i, src->view_offs, src->ne[1], src->ne[0], true,
+                             static_cast<int64_t>(src->nb[1] / base_elem_sz)});
+                    } else if (src0 != nullptr && ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                               src->ne[1] == 1 && src->ne[2] == 1 && src->ne[3] == 1 && src->nb[0] == base_elem_sz &&
+                               src->type == base->type && src->ne[0] == src0->ne[0] * src0->ne[1]) {
+                        writes_by_base[base].push_back({i, src->view_offs, src0->ne[0], src0->ne[1], false, 0});
+                    } else {
+                        disqualified.insert(base);
+                        continue;
+                    }
+                } else if (ok_mulmat_kv) {
+                    if (node->src[1] != nullptr && node->src[1]->op == GGML_OP_SOFT_MAX) {
+                        if (src->ne[3] != 1 || src->type != base->type || src->nb[0] != base_elem_sz ||
+                            src->nb[1] < static_cast<size_t>(src->ne[0]) * base_elem_sz ||
+                            src->nb[1] % base_elem_sz != 0 ||
+                            src->nb[2] != src->nb[1] * static_cast<size_t>(src->ne[1])) {
+                            disqualified.insert(base);
+                            continue;
+                        }
+                        reads_by_base[base].push_back(
+                            {i, 0, src->view_offs, node->src[1]->src[1] != nullptr, src->ne[1], src->ne[0], src->ne[2],
+                             true, static_cast<int64_t>(src->nb[1] / base_elem_sz)});
+                    } else if (auto sm_it = kq_softmax_has_mask.find(node); sm_it != kq_softmax_has_mask.end()) {
+                        if (src->ne[3] != 1 || src->type != base->type || src->nb[0] != base_elem_sz ||
+                            src->nb[2] != static_cast<size_t>(src->ne[0]) * base_elem_sz ||
+                            src->nb[1] != static_cast<size_t>(src->ne[0] * src->ne[2]) * base_elem_sz) {
+                            disqualified.insert(base);
+                            continue;
+                        }
+                        reads_by_base[base].push_back(
+                            {i, 0, src->view_offs, sm_it->second, src->ne[0], src->ne[1], src->ne[2], false, 0});
                     } else {
                         disqualified.insert(base);
                         continue;
@@ -2631,7 +2728,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                         continue;
                     }
                     reads_by_base[base].push_back(
-                        {i, j, src->view_offs, node->src[3] != nullptr, src->ne[0], src->ne[1], src->ne[2]});
+                        {i, j, src->view_offs, node->src[3] != nullptr, src->ne[0], src->ne[1], src->ne[2], false, 0});
                 }
             }
         }
@@ -2649,6 +2746,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
     int shared_write_len = -1;
     bool self_kv_conflict = false;
     std::vector<const ggml_tensor *> self_kv_bases;
+    std::vector<const ggml_tensor *> self_kv_trans_bases;
 
     for (const auto * base : candidates) {
         if (disqualified.count(base) != 0) {
@@ -2671,13 +2769,14 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 is_scratch = false;
             }
             for (const auto & w : writes) {
-                if (w.view_offs != 0 || w.n_state != expected_state || w.n_tokens != expected_tokens) {
+                if (w.is_transposed || w.view_offs != 0 || w.n_state != expected_state ||
+                    w.n_tokens != expected_tokens) {
                     is_scratch = false;
                     break;
                 }
             }
             for (const auto & r : reads) {
-                if (r.has_mask || r.view_offs != 0 || r.n_heads * r.head_size != expected_state ||
+                if (r.is_transposed || r.has_mask || r.view_offs != 0 || r.n_heads * r.head_size != expected_state ||
                     r.n_kv != expected_tokens) {
                     is_scratch = false;
                     break;
@@ -2752,19 +2851,37 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 }
             }
             const int64_t n_ctx = ok ? static_cast<int64_t>(layer_stride_bytes / row_bytes) : 0;
+            const bool is_trans = reads[0].is_transposed;
+            if (ok && is_trans && !ggml_backend_buffer_is_openvino(base->buffer)) {
+                ok = false;
+            }
             int64_t kv_head = -1;
             if (ok && n_kv <= n_ctx) {
                 for (size_t il = 0; il < n_layers; ++il) {
                     const auto & r = reads[il];
                     const auto & w = writes[il];
-                    if (!r.has_mask || r.n_heads != n_heads || r.head_size != head_size || r.n_kv != n_kv ||
+                    if (r.is_transposed != is_trans || w.is_transposed != is_trans || !r.has_mask ||
+                        r.n_heads != n_heads || r.head_size != head_size || r.n_kv != n_kv ||
                         r.view_offs != il * layer_stride_bytes || w.n_state != n_state || w.n_tokens != n_tokens ||
-                        w.node_idx >= r.node_idx || w.view_offs < r.view_offs ||
-                        (w.view_offs - r.view_offs) % row_bytes != 0) {
+                        w.node_idx >= r.node_idx || w.view_offs < r.view_offs) {
                         ok = false;
                         break;
                     }
-                    const int64_t cur_head = static_cast<int64_t>((w.view_offs - r.view_offs) / row_bytes);
+                    int64_t cur_head = -1;
+                    if (is_trans) {
+                        if (r.stride_ctx != n_ctx || w.stride_ctx != n_ctx ||
+                            (w.view_offs - r.view_offs) % elem_sz != 0) {
+                            ok = false;
+                            break;
+                        }
+                        cur_head = static_cast<int64_t>((w.view_offs - r.view_offs) / elem_sz);
+                    } else {
+                        if ((w.view_offs - r.view_offs) % row_bytes != 0) {
+                            ok = false;
+                            break;
+                        }
+                        cur_head = static_cast<int64_t>((w.view_offs - r.view_offs) / row_bytes);
+                    }
                     if (il == 0) {
                         kv_head = cur_head;
                     } else if (cur_head != kv_head) {
@@ -2790,6 +2907,9 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                 if (!self_kv_conflict) {
                     m_flat_kv_bases.insert(base);
                     self_kv_bases.push_back(base);
+                    if (is_trans) {
+                        self_kv_trans_bases.push_back(base);
+                    }
                     const int64_t kv_window = (m_is_static && m_compute_params.attention_size > 0) ?
                                                   std::min<int64_t>(m_compute_params.attention_size, n_ctx) :
                                                   n_ctx;
@@ -2815,11 +2935,10 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                             m_flat_kv_append_outputs[out_port_name] = port_name;
                         }
                         m_flat_kv_write_info[w.node_idx] = {port_name, n_heads, head_size, out_port_name,
-                                                            /*pre_transposed=*/false, /*is_transposed_v=*/false,
-                                                            /*is_self=*/true};
+                                                            /*pre_transposed=*/false, is_trans, /*is_self=*/true};
                         m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, n_heads, head_size, out_port_name,
-                                                                          /*pre_transposed=*/false,
-                                                                          /*is_transposed_v=*/false, /*is_self=*/true};
+                                                                          /*pre_transposed=*/false, is_trans,
+                                                                          /*is_self=*/true};
                     }
                     continue;
                 }
@@ -2834,7 +2953,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
             size_t prev_end = 0;
             for (const auto & r : reads) {
                 const size_t slice_bytes = static_cast<size_t>(r.n_kv * r.n_heads * r.head_size) * elem_sz;
-                if (r.has_mask || slice_bytes == 0 || r.view_offs < prev_end || r.view_offs + slice_bytes > total_bytes) {
+                if (r.has_mask || slice_bytes == 0 || r.view_offs < prev_end || r.view_offs + slice_bytes > total_bytes ||
+                    (r.is_transposed && (r.stride_ctx != r.n_kv || !ggml_openvino_is_flat_kv_token_major(base)))) {
                     ok = false;
                     break;
                 }
@@ -2868,7 +2988,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                                                    ""};
                     m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, r.n_heads, r.head_size, "",
                                                                       /*pre_transposed=*/use_kv_heads,
-                                                                      /*is_transposed_v=*/false, /*is_self=*/false};
+                                                                      r.is_transposed, /*is_self=*/false};
                 }
                 continue;
             }
@@ -2878,16 +2998,23 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         if (reads.empty() && !writes.empty()) {
             bool ok = true;
             size_t prev_end = 0;
+            bool any_trans = false;
             for (const auto & w : writes) {
                 const size_t slice_bytes = static_cast<size_t>(w.n_tokens * w.n_state) * elem_sz;
-                if (slice_bytes == 0 || w.view_offs < prev_end || w.view_offs + slice_bytes > total_bytes) {
+                if (slice_bytes == 0 || w.view_offs < prev_end || w.view_offs + slice_bytes > total_bytes ||
+                    (w.is_transposed && (w.stride_ctx != w.n_tokens || !ggml_backend_buffer_is_openvino(base->buffer)))) {
                     ok = false;
                     break;
                 }
+                any_trans = any_trans || w.is_transposed;
                 prev_end = w.view_offs + slice_bytes;
             }
             if (ok) {
                 m_flat_kv_bases.insert(base);
+                if (any_trans) {
+                    m_flat_kv_transposed_write_bases.push_back(base);
+                    ggml_openvino_mark_flat_kv_token_major(base, true);
+                }
                 for (size_t il = 0; il < writes.size(); ++il) {
                     const auto & w = writes[il];
                     const std::string port_name = base_name + "_layer_" + std::to_string(il);
@@ -2904,8 +3031,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                         /*pre_transposed=*/false,
                         ""};
                     m_flat_kv_write_info[w.node_idx] = {port_name, 0, w.n_state, "",
-                                                        /*pre_transposed=*/false, /*is_transposed_v=*/false,
-                                                        /*is_self=*/false};
+                                                        /*pre_transposed=*/false, w.is_transposed, /*is_self=*/false};
                 }
                 continue;
             }
@@ -2942,11 +3068,149 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         m_compute_params.flat_kv_write_head = -1;
         m_compute_params.flat_kv_write_len = -1;
     } else if (shared_write_head >= 0 && shared_write_len > 0) {
+        for (const auto * base : self_kv_trans_bases) {
+            m_flat_kv_transposed_write_bases.push_back(base);
+            ggml_openvino_mark_flat_kv_token_major(base, true);
+        }
         m_compute_params.flat_kv_write_head = shared_write_head;
         m_compute_params.flat_kv_write_len = shared_write_len;
     } else {
         m_compute_params.flat_kv_write_head = -1;
         m_compute_params.flat_kv_write_len = -1;
+    }
+}
+
+void GgmlOvDecoder::detect_fused_sdpa_patterns() {
+    m_fused_sdpa_info.clear();
+    m_fused_sdpa_skipped_nodes.clear();
+
+    if (m_naive || m_is_stateful || m_model_is_splitted || m_cgraph == nullptr) {
+        return;
+    }
+
+    std::unordered_map<const ggml_tensor *, int> tensor_to_idx;
+    tensor_to_idx.reserve(static_cast<size_t>(m_cgraph->n_nodes));
+    for (int i = 0; i < m_cgraph->n_nodes; ++i) {
+        tensor_to_idx[m_cgraph->nodes[i]] = i;
+    }
+
+    auto use_count = [this](const ggml_tensor * t) -> int {
+        const size_t hash_idx = ggml_hash_find(&m_cgraph->visited_hash_set, t);
+        if (hash_idx == GGML_HASHSET_FULL) {
+            return -1;
+        }
+        return m_cgraph->use_counts[hash_idx];
+    };
+
+    auto is_perm = [](const ggml_tensor * t, int p0, int p1, int p2, int p3) {
+        return t != nullptr && t->op == GGML_OP_PERMUTE && t->op_params[0] == p0 && t->op_params[1] == p1 &&
+               t->op_params[2] == p2 && t->op_params[3] == p3;
+    };
+
+    // Map each single-consumer tensor to its sole consumer node for output_f16 checking.
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> sole_consumer;
+    sole_consumer.reserve(static_cast<size_t>(m_cgraph->n_nodes));
+    for (int i = 0; i < m_cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = m_cgraph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (n->src[j] != nullptr && use_count(n->src[j]) == 1) {
+                sole_consumer[n->src[j]] = n;
+            }
+        }
+    }
+
+    for (int node_idx = 0; node_idx < m_cgraph->n_nodes; ++node_idx) {
+        const ggml_tensor * node = m_cgraph->nodes[node_idx];
+        if (node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr || node->src[1] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * sm = node->src[1];
+        if (sm->op != GGML_OP_SOFT_MAX || sm->src[0] == nullptr || sm->src[2] != nullptr ||
+            use_count(sm) != 1 || (sm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        auto sm_it = tensor_to_idx.find(sm);
+        if (sm_it == tensor_to_idx.end()) {
+            continue;
+        }
+        float sm_scale = 1.0f;
+        float max_bias = 0.0f;
+        std::memcpy(&sm_scale, reinterpret_cast<const float *>(sm->op_params) + 0, sizeof(float));
+        std::memcpy(&max_bias, reinterpret_cast<const float *>(sm->op_params) + 1, sizeof(float));
+        if (max_bias != 0.0f) {
+            continue;
+        }
+
+        const ggml_tensor * kq = sm->src[0];
+        if (kq->op != GGML_OP_MUL_MAT || kq->src[0] == nullptr || kq->src[1] == nullptr ||
+            use_count(kq) != 1 || (kq->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        auto kq_it = tensor_to_idx.find(kq);
+        if (kq_it == tensor_to_idx.end()) {
+            continue;
+        }
+
+        const ggml_tensor * Q = kq->src[1];
+        const ggml_tensor * K = kq->src[0];
+        const ggml_tensor * V = node->src[0];
+        if (Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 ||
+            Q->ne[2] != K->ne[2] || K->ne[2] != V->ne[2] ||
+            Q->ne[0] != K->ne[0] || K->ne[0] != V->ne[1] ||
+            K->ne[1] != V->ne[0]) {
+            continue;
+        }
+
+        ov::frontend::ggml::FusedSdpaInfo info;
+        bool matched = false;
+
+        // Mode A: flat-KV K/V reads (Whisper decoder self/cross attention).
+        auto rk = m_flat_kv_read_info.find({kq_it->second, 0});
+        auto rv = m_flat_kv_read_info.find({node_idx, 0});
+        if (rk != m_flat_kv_read_info.end() && rv != m_flat_kv_read_info.end() &&
+            rk->second.is_self == rv->second.is_self) {
+            info.q_name = get_tensor_ov_name(m_cgraph, Q);
+            info.k_flat_kv = rk->second;
+            info.v_flat_kv = rv->second;
+            info.scale = sm_scale;
+            if (sm->src[1] != nullptr) {
+                info.mask_name = (sm->src[1]->flags & GGML_TENSOR_FLAG_INPUT) ?
+                                     get_tensor_graph_input_ov_name(this, m_cgraph, sm->src[1], sm) :
+                                     get_tensor_ov_name(m_cgraph, sm->src[1]);
+            }
+            matched = true;
+        }
+
+        // Mode B: cacheless Whisper encoder attention (no mask, f16 K and transposed f16 V).
+        if (!matched && sm->src[1] == nullptr && is_perm(Q, 0, 2, 1, 3) && is_perm(K, 0, 2, 1, 3) &&
+            K->type == GGML_TYPE_F16 && V->op == GGML_OP_CPY && V->type == GGML_TYPE_F16 &&
+            is_perm(V->src[0], 1, 2, 0, 3)) {
+            info.q_name = get_tensor_ov_name(m_cgraph, Q);
+            info.k_name = get_tensor_ov_name(m_cgraph, K);
+            info.v_name = get_tensor_ov_name(m_cgraph, V);
+            info.scale = sm_scale;
+            info.v_is_transposed = true;
+            matched = true;
+        }
+
+        if (!matched) {
+            continue;
+        }
+
+        if (use_count(node) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            if (auto c1 = sole_consumer.find(node); c1 != sole_consumer.end() &&
+                is_perm(c1->second, 0, 2, 1, 3) && use_count(c1->second) == 1 &&
+                !(c1->second->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                if (auto c2 = sole_consumer.find(c1->second); c2 != sole_consumer.end() &&
+                    c2->second->op == GGML_OP_CONT && c2->second->type == GGML_TYPE_F32) {
+                    info.output_f16 = true;
+                }
+            }
+        }
+
+        m_fused_sdpa_info[node_idx] = std::move(info);
+        m_fused_sdpa_skipped_nodes.insert(kq_it->second);
+        m_fused_sdpa_skipped_nodes.insert(sm_it->second);
     }
 }
 
@@ -4270,35 +4534,21 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 auto dynamic_dim_value = node->src[0]->ne[dynamic_dim_idx];
                 auto dynamic_dim_stride = node->src[0]->nb[dynamic_dim_idx];
                 bool same_size = false;
+                int stride_match = -1;
                 for (int i = 0; i < GGML_MAX_DIMS; i++) {
                     if (node->nb[i] != dynamic_dim_stride) {
                         continue;
                     }
                     // all matching dims before the last one have size 1
-                    m_node_dynamic_dims[node] = i;
+                    stride_match = i;
                     if (node->ne[i] == dynamic_dim_value) {
+                        m_node_dynamic_dims[node] = i;
                         same_size = true;
                         break;
                     }
                 }
                 if (!same_size) {
-                    // The dynamic dim is merged with static dims, e.g. llama_mul_mat_hadamard reshapes [head_size, n_heads, T] to [n_rot, head_size * n_heads * T / n_rot] and back; the stride match above then finds a static dim. When the dynamic dim is the outermost non-1 dim of the source, it stays in the outermost non-1 dim of the result.
-                    auto outermost = [](const ggml_tensor * t) {
-                        int d = 0;
-                        for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                            if (t->ne[i] > 1) {
-                                d = i;
-                            }
-                        }
-                        return d;
-                    };
-                    if (outermost(node->src[0]) == dynamic_dim_idx) {
-                        m_node_dynamic_dims[node] = outermost(node);
-                    }
-                }
-                if (m_node_dynamic_dims[node] == -1) {
-                    // A reshape can also split or merge the dynamic axis (e.g. the blockwise Hadamard rotation: [T, K] <-> [T * K / block, block]), so the stride match above finds nothing.
-                    // Take the output axis that spans the same elements: the axes above it are static, and the axes up to and including it hold as many elements as in the source.
+                    // A reshape can also split or merge the dynamic axis (e.g. the blockwise Hadamard rotation: [T, K] <-> [T * K / block, block], or DTW aheads_KQs: [1500, T, 8, 1] <-> [1500*T, 8, 1, 1]), so check the element span first.
                     int64_t src_below = 1;
                     for (int i = 0; i < dynamic_dim_idx; i++) {
                         src_below *= node->src[0]->ne[i];
@@ -4320,6 +4570,23 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                             break;
                         }
                         dst_below *= node->ne[i];
+                    }
+                }
+                if (m_node_dynamic_dims[node] == -1) {
+                    // Fallback when the dynamic dim is merged with static dims and spans no clean output axis: if it is the outermost non-1 dim of the source, keep it on the outermost non-1 dim of the result.
+                    auto outermost = [](const ggml_tensor * t) {
+                        int d = 0;
+                        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+                            if (t->ne[i] > 1) {
+                                d = i;
+                            }
+                        }
+                        return d;
+                    };
+                    if (outermost(node->src[0]) == dynamic_dim_idx) {
+                        m_node_dynamic_dims[node] = outermost(node);
+                    } else if (stride_match != -1) {
+                        m_node_dynamic_dims[node] = stride_match;
                     }
                 }
                 if (m_node_dynamic_dims[node] == -1) {

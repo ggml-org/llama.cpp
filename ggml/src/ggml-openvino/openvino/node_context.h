@@ -179,6 +179,10 @@ public:
         return m_decoder->get_flat_kv_node_info(m_node_idx, input_idx);
     }
 
+    std::optional<FusedSdpaInfo> get_fused_sdpa_info() const {
+        return m_decoder->get_fused_sdpa_info(m_node_idx);
+    }
+
 private:
     std::shared_ptr<GgmlDecoder> m_decoder;
     std::shared_ptr<TensorMap> & m_tensor_map;

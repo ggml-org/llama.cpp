@@ -133,13 +133,18 @@ struct graph_key {
                     }
                 }
             }
-            // The inputs for whisper's flat K and V depend on the kind of their buffer (see GgmlOvDecoder::find_flat_kv_rows).
+            // The inputs for whisper's flat K and V depend on the kind of their buffer (pre-transposed kv_heads vs raw rows).
             if (node->op == GGML_OP_FLASH_ATTN_EXT) {
                 for (const auto * src : {node->src[1], node->src[2]}) {
                     const auto * buf = src->view_src;
                     if (buf != nullptr && ggml_n_dims(buf) == 1 && !GgmlOvDecoder::can_keep_kv_heads(buf)) {
                         input_srcs.push_back("flat_kv_rows_" + std::to_string(i));
                     }
+                }
+            } else if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[0]->view_src != nullptr) {
+                const auto * buf = node->src[0]->view_src;
+                if (ggml_n_dims(buf) == 1 && !GgmlOvDecoder::can_keep_kv_heads(buf)) {
+                    input_srcs.push_back("flat_kv_rows_" + std::to_string(i));
                 }
             }
             if (GgmlOvDecoder::is_sampling_view(node)) {

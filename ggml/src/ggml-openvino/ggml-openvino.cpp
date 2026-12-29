@@ -405,6 +405,8 @@ struct ggml_backend_openvino_buffer_context {
     mutable std::mutex extras_mutex;
     std::map<const void *, uint64_t> weight_fingerprints;
     std::vector<ggml_openvino_source_mapping> source_mappings;
+    // Flat 1-D transposed-V KV tensors written in OpenVINO token-major layout (-nfa).
+    std::unordered_set<const void *> flat_kv_token_major_ptrs;
 
     // data is in the weight buffer registry
     bool weight_registered = false;
@@ -1484,6 +1486,7 @@ static void ggml_backend_openvino_buffer_memset_tensor(ggml_backend_buffer_t buf
     GGML_ASSERT(tensor != nullptr && tensor->data != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     ctx->n_writes++;
+    ctx->flat_kv_token_major_ptrs.erase(tensor->data);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, tensor, offset, nullptr, size, false);
     }
@@ -1738,6 +1741,7 @@ static void ggml_backend_openvino_buffer_set_tensor(ggml_backend_buffer_t buffer
         }
     } else {
         // Non-weight tensor (KV cache, activations, etc.) - copy data. test-backend-ops also goes here
+        ctx->flat_kv_token_major_ptrs.erase(tensor->data);
         if (is_weight_buffer) {
             ggml_openvino_spill_before_weight_write(ctx, data, size);
         }
@@ -1856,6 +1860,7 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
     GGML_ASSERT(src != nullptr && dst != nullptr);
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     ctx->n_writes++;
+    ctx->flat_kv_token_major_ptrs.erase(dst->data);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, dst, 0, nullptr, ggml_nbytes(dst), false);
     }
@@ -1892,6 +1897,7 @@ static bool ggml_backend_openvino_buffer_cpy_tensor(ggml_backend_buffer_t buffer
 static void ggml_backend_openvino_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_openvino_buffer_context * ctx = (ggml_backend_openvino_buffer_context *) buffer->context;
     ctx->n_writes++;
+    ctx->flat_kv_token_major_ptrs.clear();
     GGML_ASSERT(ctx->data != nullptr);
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !ctx->is_remote) {
         ggml_openvino_record_weight_write(buffer, nullptr, 0, nullptr, ctx->size, false);
@@ -2215,6 +2221,28 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
     std::vector<ggml_openvino_source_mapping> mappings;
     return g_fallback_fingerprints[key] =
                ggml_openvino_source_fingerprint(tensor->name, tensor->data, ggml_nbytes(tensor), mappings);
+}
+
+void ggml_openvino_mark_flat_kv_token_major(const ggml_tensor * base, bool token_major) {
+    if (base == nullptr || base->data == nullptr || base->buffer == nullptr ||
+        !ggml_backend_buffer_is_openvino(base->buffer)) {
+        return;
+    }
+    auto * ctx = static_cast<ggml_backend_openvino_buffer_context *>(base->buffer->context);
+    if (token_major) {
+        ctx->flat_kv_token_major_ptrs.insert(base->data);
+    } else {
+        ctx->flat_kv_token_major_ptrs.erase(base->data);
+    }
+}
+
+bool ggml_openvino_is_flat_kv_token_major(const ggml_tensor * base) {
+    if (base == nullptr || base->data == nullptr || base->buffer == nullptr ||
+        !ggml_backend_buffer_is_openvino(base->buffer)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_openvino_buffer_context *>(base->buffer->context);
+    return ctx->flat_kv_token_major_ptrs.count(base->data) != 0;
 }
 
 static void ggml_backend_openvino_free(ggml_backend_t backend) {
@@ -2894,7 +2922,8 @@ static bool cpy_output_view_is_supported(const ggml_tensor * op) {
     }
 
     return ggml_nbytes(op) == 0 || ggml_is_contiguous(op) || GgmlOvDecoder::is_conv_state_writeback(op) ||
-           GgmlOvDecoder::is_gdn_snapshot_writeback(op) || GgmlOvDecoder::is_ssm_state_writeback(op) || is_replay_input_store(op);
+           GgmlOvDecoder::is_gdn_snapshot_writeback(op) || GgmlOvDecoder::is_ssm_state_writeback(op) ||
+           is_replay_input_store(op) || GgmlOvDecoder::is_flat_kv_transposed_v_write(op);
 }
 
 // SET_ROWS writes whole rows of a contiguous destination. Other destination views (e.g. a permuted view of a
@@ -3279,6 +3308,7 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             return {false, "MUL_MAT quantized benchmark test case on GPU is not supported"};
         }
         if (ggml_openvino_is_gpu() && op->type == GGML_TYPE_F32 && op->ne[0] == 1 && op->ne[1] == 1 &&
+            op->ne[2] == 1 && op->ne[3] == 1 &&
             (op->src[0]->buffer == nullptr || op->src[0]->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
             return {false, "MUL_MAT scalar dot product with non-weight src[0] on GPU is not supported"};
         }

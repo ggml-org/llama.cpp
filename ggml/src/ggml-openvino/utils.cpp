@@ -3015,6 +3015,7 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
             throw;
         }
         const auto ov_raw_infer_end = ggml_time_us();
+        ggml_decoder->mark_flat_kv_transposed_writes();
         for (const auto & [bank, updated] : compact_host_outputs) {
             const size_t expected = compact_row_plan->count * bank->nb[1];
             OPENVINO_ASSERT(updated.get_byte_size() == expected, "Invalid compact output size for ", bank->name);
@@ -4195,9 +4196,14 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                     const bool axis2_match = expected_shape[2] == chunk_sz &&
                                              ggml_tensor->ne[1] == inp_len &&
                                              expected_shape[3] == static_cast<size_t>(ggml_tensor->ne[0]);
-                    if (axis2_match) {
-                        const size_t outer_planes = expected_shape[0] * expected_shape[1];
-                        const size_t inner_bytes = expected_shape[3] * out_type.size();
+                    const bool axis3_match = !axis2_match && expected_shape[3] == chunk_sz &&
+                                             ggml_tensor->ne[0] == inp_len &&
+                                             expected_shape[2] == static_cast<size_t>(ggml_tensor->ne[1]);
+                    if (axis2_match || axis3_match) {
+                        const size_t outer_planes = axis2_match ?
+                                                        expected_shape[0] * expected_shape[1] :
+                                                        expected_shape[0] * expected_shape[1] * expected_shape[2];
+                        const size_t inner_bytes = axis2_match ? expected_shape[3] * out_type.size() : out_type.size();
                         const size_t row_bytes = outer_planes * inner_bytes;
                         if (ggml_bytes != static_cast<size_t>(inp_len) * row_bytes) {
                             throw std::runtime_error("ggml-openvino: static prefill output " +
@@ -4435,6 +4441,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             }
         }
     }
+
+    ggml_decoder->mark_flat_kv_transposed_writes();
 
     if (kv_grew) {
         GGML_LOG_INFO("ggml-openvino: on-demand KV storage moved to cover a %zu-row window\n", kv_rows);

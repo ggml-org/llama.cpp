@@ -490,6 +490,18 @@ public:
         return it == m_flat_kv_read_info.end() ? std::nullopt : std::optional(it->second);
     }
 
+    virtual std::optional<ov::frontend::ggml::FusedSdpaInfo> get_fused_sdpa_info(int node_idx) const override {
+        auto it = m_fused_sdpa_info.find(node_idx);
+        return it == m_fused_sdpa_info.end() ? std::nullopt : std::optional(it->second);
+    }
+
+    virtual bool is_fused_sdpa_skipped(int node_idx) const override {
+        return m_fused_sdpa_skipped_nodes.count(node_idx) != 0;
+    }
+
+    static bool is_flat_kv_transposed_v_write(const ggml_tensor * node);
+    void mark_flat_kv_transposed_writes() const;
+
     // Reuse a cached ov::Tensor for a virtual flat-KV slice (keyed by port name and backing pointer).
     template <typename Make>
     ov::Tensor cached_kv_slice_tensor_ptr(const std::string & port_name,
@@ -952,6 +964,7 @@ private:
     void compute_model_inputs();
     void compute_model_outputs();
     void detect_flat_kv_patterns();
+    void detect_fused_sdpa_patterns();
 
     // True if tensor is the inp->s_copy index leaf gathered by a recurrent state cache GET_ROWS
     // (possibly through a VIEW), so it gets a dynamic [1,1,1,-1] graph-input shape.
@@ -987,12 +1000,15 @@ private:
     std::set<const ggml_tensor *> m_kvcache_4d;
     std::set<const ggml_tensor *> m_flat_kv_scratch_buffers;
     std::set<const ggml_tensor *> m_flat_kv_bases;
+    std::vector<const ggml_tensor *> m_flat_kv_transposed_write_bases;
     std::set<int> m_flat_kv_scratch_writes;
     std::set<int> m_flat_kv_scratch_reads;
     std::map<std::string, FlatKvSliceInfo> m_flat_kv_slices;
     std::map<std::string, std::string> m_flat_kv_append_outputs;
     std::map<int, ov::frontend::ggml::FlatKvNodeInfo> m_flat_kv_write_info;
     std::map<std::pair<int, int>, ov::frontend::ggml::FlatKvNodeInfo> m_flat_kv_read_info;
+    std::map<int, ov::frontend::ggml::FusedSdpaInfo> m_fused_sdpa_info;
+    std::set<int> m_fused_sdpa_skipped_nodes;
     // The expert-plane VIEWs and inner ADDs of the expert sums that translate_moe_tiled replaces. They are not
     // used, and are translated as pass-throughs: building them can fail, e.g. a VIEW of the last layer whose row
     // count (the output rows) differs from the one its static shape was derived with.

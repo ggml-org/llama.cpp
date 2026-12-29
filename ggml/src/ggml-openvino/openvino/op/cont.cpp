@@ -4,6 +4,7 @@
 #include "../utils.h"
 
 #include <memory>
+#include <openvino/op/convert.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/slice.hpp>
 
@@ -37,6 +38,10 @@ OutputVector translate_cont(const NodeContext & context) {
 
     if (context.get_op_dynamic_dim() != -1) {
         dst_shape[3 - context.get_op_dynamic_dim()] = -1;
+    }
+
+    if (input.get_element_type() != context.get_output_type()) {
+        input = std::make_shared<ov::op::v0::Convert>(input, context.get_output_type());
     }
 
     ov::Output<Node> res;

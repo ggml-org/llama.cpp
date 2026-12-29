@@ -14,8 +14,10 @@
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/matmul.hpp>
+#include <openvino/op/maximum.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
+#include <openvino/op/scaled_dot_product_attention.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
@@ -32,6 +34,119 @@ OutputVector translate_mulmat(const NodeContext & context) {
     num_inputs_check(context, 2, 2);
 
     int op_case = context.get_op_case();
+
+    if (op_case == 5) {
+        // Fused -nfa attention: MUL_MAT(K, Q) -> SOFT_MAX -> MUL_MAT(V, probs) lowered to SDPA.
+        auto info = context.get_fused_sdpa_info();
+        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing fused SDPA metadata for MUL_MAT op_case 5");
+
+        auto q = convert_q_to_f16(context.get_input(info->q_name));
+
+        ov::Output<ov::Node> k;
+        ov::Output<ov::Node> v;
+        if (info->k_flat_kv.has_value() && info->v_flat_kv.has_value()) {
+            ov::Output<ov::Node> shared_perm;
+            ov::Output<ov::Node> shared_split_lengths;
+            if (info->k_flat_kv->is_self && context.is_static()) {
+                shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+            } else if (info->k_flat_kv->is_self && !context.is_static()) {
+                shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
+                    ov::OutputVector{context.get_input("attention_size"),
+                                     ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
+                    0);
+            }
+            k = read_flat_kv_tensor(context, *info->k_flat_kv, shared_perm, shared_split_lengths);
+            v = read_flat_kv_tensor(context, *info->v_flat_kv, shared_perm, shared_split_lengths);
+            if (k.get_element_type() != ov::element::f16) {
+                k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
+            }
+            if (v.get_element_type() != ov::element::f16) {
+                v = std::make_shared<ov::op::v0::Convert>(v, ov::element::f16);
+            }
+        } else {
+            k = context.get_input(info->k_name);
+            if (k.get_element_type() != ov::element::f16) {
+                k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
+            }
+            auto v_raw = context.get_input(info->v_name);
+            if (info->v_is_transposed) {
+                ov::Output<ov::Node> v_cur = v_raw;
+                if (auto conv = ov::as_type_ptr<ov::op::v0::Convert>(v_cur.get_node_shared_ptr())) {
+                    v_cur = conv->input_value(0);
+                }
+                bool unwrapped = false;
+                if (auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(v_cur.get_node_shared_ptr())) {
+                    if (auto perm_c = ov::as_type_ptr<ov::op::v0::Constant>(tr->input_value(1).get_node_shared_ptr());
+                        perm_c && perm_c->cast_vector<int64_t>() == std::vector<int64_t>{0, 2, 3, 1}) {
+                        ov::Output<ov::Node> v_in = tr->input_value(0);
+                        if (v_in.get_element_type() != ov::element::f16) {
+                            v_in = std::make_shared<ov::op::v0::Convert>(v_in, ov::element::f16);
+                        }
+                        v = std::make_shared<ov::op::v1::Transpose>(
+                            v_in, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+                        unwrapped = true;
+                    }
+                }
+                if (!unwrapped) {
+                    if (v_raw.get_element_type() != ov::element::f16) {
+                        v_raw = std::make_shared<ov::op::v0::Convert>(v_raw, ov::element::f16);
+                    }
+                    v = std::make_shared<ov::op::v1::Transpose>(
+                        v_raw, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
+                }
+            } else {
+                v = v_raw.get_element_type() == ov::element::f16 ?
+                        v_raw :
+                        std::make_shared<ov::op::v0::Convert>(v_raw, ov::element::f16);
+            }
+        }
+
+        auto scale_node =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<float>{info->scale});
+        ov::Output<ov::Node> mask;
+        if (!info->mask_name.empty()) {
+            const std::string mask_key = "__fused_sdpa_mask_f16_" + info->mask_name;
+            if (context.has_input(mask_key)) {
+                mask = context.get_input(mask_key);
+            } else {
+                mask = context.get_input(info->mask_name);
+                if (mask.get_element_type() != ov::element::f16) {
+                    mask = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
+                }
+                if (ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()) {
+                    mask = std::make_shared<ov::op::v1::Maximum>(
+                        mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+                }
+                context.put_shared(mask_key, mask);
+            }
+        } else {
+            mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
+        }
+
+        ov::Output<ov::Node> res =
+            std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, /*causal=*/false);
+        if (!info->output_f16 && res.get_element_type() != context.get_output_type()) {
+            res = std::make_shared<ov::op::v0::Convert>(res, context.get_output_type());
+        }
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
+
+    if (op_case == 3 || op_case == 4) {
+        // Unfused flat-KV K (op_case 3, transpose_b=true) or token-major V (op_case 4, transpose_b=false) read.
+        auto kv_info = context.get_flat_kv_node_info(0);
+        FRONT_END_OP_CONVERSION_CHECK(kv_info.has_value(), "Missing flat KV slice metadata for MUL_MAT op_case ",
+                                      op_case);
+        ov::Output<ov::Node> B_kv = read_flat_kv_tensor(context, *kv_info);
+        ov::Output<ov::Node> A_kv = process_view_input_new(context, 1);
+        if (A_kv.get_element_type() != B_kv.get_element_type()) {
+            B_kv = std::make_shared<ov::op::v0::Convert>(B_kv, A_kv.get_element_type());
+        }
+        ov::Output<ov::Node> res = std::make_shared<ov::op::v0::MatMul>(A_kv, B_kv, false, op_case == 3);
+        if (res.get_element_type() != context.get_output_type()) {
+            res = std::make_shared<ov::op::v0::Convert>(res, context.get_output_type());
+        }
+        return rename_outputs_with_suffix({res}, context.get_name());
+    }
 
     ov::Output<ov::Node> B = process_view_input_new(context, 0);
     ov::Output<ov::Node> A = process_view_input_new(context, 1);
