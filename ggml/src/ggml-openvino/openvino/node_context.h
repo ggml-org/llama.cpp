@@ -175,6 +175,10 @@ public:
 
     int get_ctx_size() const { return m_decoder->get_ctx_size(); }
 
+    std::optional<FlatKvNodeInfo> get_flat_kv_node_info(int input_idx = -1) const {
+        return m_decoder->get_flat_kv_node_info(m_node_idx, input_idx);
+    }
+
 private:
     std::shared_ptr<GgmlDecoder> m_decoder;
     std::shared_ptr<TensorMap> & m_tensor_map;

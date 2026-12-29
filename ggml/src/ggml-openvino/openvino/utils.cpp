@@ -43,6 +43,7 @@
 #include <openvino/op/subtract.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/variadic_split.hpp>
 #include <openvino/op/util/precision_sensitive_attribute.hpp>
 #include <string>
 
@@ -1890,6 +1891,52 @@ ov::Output<ov::Node> dequantize_kv_rows(const ov::Output<ov::Node> & bytes,
             values, i64_values({shape[0].get_length(), -1, shape[2].get_length(), n_blocks * 32}), false);
     }
     return values;
+}
+
+ov::Output<ov::Node> read_flat_kv_tensor(const NodeContext & context,
+                                         const FlatKvNodeInfo & info,
+                                         const ov::Output<ov::Node> & shared_perm,
+                                         const ov::Output<ov::Node> & shared_split_lengths) {
+    if (!info.is_self && info.pre_transposed) {
+        // Read-only cross-attention rows are already in attention layout [1, n_heads, n_kv, head_size].
+        return context.get_input(info.port_name);
+    }
+    auto perm = shared_perm.get_node() ? shared_perm :
+                                         ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+    if (info.is_self) {
+        if (context.is_static()) {
+            FRONT_END_OP_CONVERSION_CHECK(!info.write_port_name.empty(),
+                                          "Static self-attention flat-KV slice missing append output port");
+            auto kv_all = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{context.get_input(info.port_name), context.get_input(info.write_port_name)}, 1);
+            return std::make_shared<ov::op::v1::Transpose>(kv_all, perm);
+        }
+        auto split_lengths = shared_split_lengths.get_node() ?
+                                 shared_split_lengths :
+                                 std::make_shared<ov::op::v0::Concat>(
+                                     ov::OutputVector{context.get_input("attention_size"),
+                                                      ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
+                                     0);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(context.get_input(info.port_name), axis, split_lengths);
+        return std::make_shared<ov::op::v1::Transpose>(split->output(0), perm);
+    }
+    return std::make_shared<ov::op::v1::Transpose>(context.get_input(info.port_name), perm);
+}
+
+ov::Output<ov::Node> convert_q_to_f16(const ov::Output<ov::Node> & q_raw) {
+    if (auto q_t = ov::as_type_ptr<ov::op::v1::Transpose>(q_raw.get_node_shared_ptr())) {
+        if (auto perm_c = ov::as_type_ptr<ov::op::v0::Constant>(q_t->input_value(1).get_node_shared_ptr())) {
+            ov::Output<ov::Node> q_in = q_t->input_value(0);
+            if (q_in.get_element_type() != ov::element::f16) {
+                q_in = std::make_shared<ov::op::v0::Convert>(q_in, ov::element::f16);
+            }
+            return std::make_shared<ov::op::v1::Transpose>(q_in, std::make_shared<ov::op::v0::Constant>(*perm_c));
+        }
+    }
+    return q_raw.get_element_type() == ov::element::f16 ?
+               q_raw :
+               std::make_shared<ov::op::v0::Convert>(q_raw, ov::element::f16);
 }
 
 }  // namespace ggml

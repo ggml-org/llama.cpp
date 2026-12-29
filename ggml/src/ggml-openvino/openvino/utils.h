@@ -68,6 +68,15 @@ ov::Output<ov::Node> dequantize_kv_rows(const ov::Output<ov::Node> & bytes,
                                         const ov::Output<ov::Node> & cache = {},
                                         const ov::Output<ov::Node> & tokens = {});
 
+// Read a per-layer 4-D virtual flat-KV slice as [1, n_heads, n_kv, head_size] for SDPA / MUL_MAT.
+ov::Output<ov::Node> read_flat_kv_tensor(const NodeContext & context,
+                                         const FlatKvNodeInfo & info,
+                                         const ov::Output<ov::Node> & shared_perm = {},
+                                         const ov::Output<ov::Node> & shared_split_lengths = {});
+
+// Convert Q to f16, hoisting the Convert ahead of a leading Transpose when present.
+ov::Output<ov::Node> convert_q_to_f16(const ov::Output<ov::Node> & q_raw);
+
 // A stateless KV cache in the [1, ctx, n_heads_kv, head_size] layout (GgmlOvDecoder::is_kvcache_4d), as opposed to
 // [1, n_seq, ctx, n_heads_kv * head_size]
 inline bool is_kvcache_4d_shape(const ov::PartialShape & shape) {

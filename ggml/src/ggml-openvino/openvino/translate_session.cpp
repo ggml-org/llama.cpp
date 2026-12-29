@@ -309,6 +309,10 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         }
 
         const auto & node_output_names = decoder->get_output_names(node_idx);
+        if (operation_type == "GGML_OP_VIEW" && decoder->get_op_case(node_idx) == 7) {
+            // Virtual/scratch flat-KV view: its base buffer is excluded from model inputs and consumed directly.
+            return ov::OutputVector{};
+        }
         if (operation_type == "GGML_OP_VIEW" && decoder->get_op_case(node_idx) == 2 && node_output_names.size() == 1) {
             auto direct_output = tensor_map->find(node_output_names[0]);
             if (direct_output != tensor_map->end()) {

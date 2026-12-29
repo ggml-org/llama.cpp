@@ -73,33 +73,56 @@ OutputVector translate_cpy(const NodeContext & context) {
     auto op_case = context.get_op_case();
 
     if (op_case == 7) {
-        // whisper: new rows for one layer of the flat KV buffer (see GgmlOvDecoder::find_flat_kv_rows). The first output is the rows alone, in the shape of the 1-D view they are written through; the model output is bound over their place in the buffer.
+        // Per-layer scratch flat KV buffer write (e.g. Whisper encoder kv_pad): keep [1, 1, n_ctx, n_state] directly.
         auto src = process_view_input_new(context, 0);
-        ov::Output<ov::Node> rows = std::make_shared<ov::op::v1::Reshape>(
-            src, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, 1, -1}), false);
-        if (rows.get_element_type() != context.get_output_type()) {
-            rows = std::make_shared<ov::op::v0::Convert>(rows, context.get_output_type());
+        if (src.get_element_type() != context.get_output_type()) {
+            src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
         }
-        OutputVector outputs{rows};
-        const auto & names = context.get_output_names();
-        for (size_t i = 1; i + 1 < names.size(); i += 2) {
-            // An attention of this graph reads these rows among its own, [1, n_kv, n_head, head_size]: put the new rows in, at the row whisper picked (kv_head), which with beam search is often inside the cache instead of at its end.
-            auto cache = context.get_input(names[i]);
-            const auto cache_shape = cache.get_partial_shape();
-            auto new_rows = std::make_shared<ov::op::v1::Reshape>(
-                rows,
-                ov::op::v0::Constant::create(
-                    ov::element::i64, {4},
-                    std::vector<int64_t>{1, -1, cache_shape[2].get_length(), cache_shape[3].get_length()}),
-                false);
-            auto indices = context.get_input(names[0] + "@" + names[i]);
-            auto updated = std::make_shared<ov::op::v3::ScatterUpdate>(
-                cache, indices, new_rows, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
-            outputs.push_back(updated);
-            outputs.push_back(updated);
-        }
-        return outputs;
+        return rename_outputs_with_suffix({src}, context.get_name());
     }
+
+    if (op_case == 8) {
+        // Per-layer 4-D virtual slice write into a flat multi-layer self-attention KV buffer (e.g. Whisper kv_self).
+        // Static NPU mode outputs the new KV rows directly for host writeback (avoiding SHAVE ScatterUpdate).
+        // Dynamic GPU mode emits ScatterUpdate(past, kv_write_indices, [1, -1, n_heads, head_size], {1}) for StatelessKVFusion.
+        auto info = context.get_flat_kv_node_info(-1);
+        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 8");
+        auto src = process_view_input_new(context, 0);
+        if (src.get_element_type() != context.get_output_type()) {
+            src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
+        }
+        auto data_4d = std::make_shared<ov::op::v1::Reshape>(
+            src,
+            ov::op::v0::Constant::create(ov::element::i64, {4},
+                                         std::vector<int64_t>{1, -1, info->n_heads, info->head_size}),
+            false);
+        if (context.is_static() && !info->write_port_name.empty()) {
+            data_4d->set_friendly_name(info->write_port_name);
+            return {data_4d};
+        }
+        auto past = context.get_input(info->port_name);
+        auto indices = context.get_input("kv_write_indices");
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto updated = std::make_shared<ov::op::v3::ScatterUpdate>(past, indices, data_4d, axis);
+        updated->set_friendly_name(info->port_name);
+        return {updated->output(0)};
+    }
+
+    if (op_case == 9) {
+        // Write-only per-layer slice of a flat multi-layer KV buffer (e.g. Whisper cross precomputation).
+        auto info = context.get_flat_kv_node_info(-1);
+        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 9");
+        auto input = process_view_input_new(context, 0);
+        auto src = input;
+        if (src.get_element_type() != context.get_output_type()) {
+            src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
+        }
+        if (src.get_node_shared_ptr() != input.get_node_shared_ptr()) {
+            src.get_node_shared_ptr()->set_friendly_name(info->port_name);
+        }
+        return {src};
+    }
+
     auto input_shape = context.get_input_shape(0);
     auto output_shape = context.get_input_shape(1);
 

@@ -436,8 +436,15 @@ bool ggml_openvino_buffer_is_usm_host(const ggml_tensor * tensor);
 // Count a write into the tensor's buffer that does not go through the buffer interface (a graph output).
 void ggml_openvino_buffer_mark_written(const ggml_tensor * tensor);
 
-// The rows of one layer of whisper's flat KV buffer in attention layout, [1, n_head, rows, head_size]. `view` is the K or V of an attention, [head_size, rows, n_head] over memory laid out as [rows][n_head][head_size]. The buffer keeps the copy and fills it again after a write into the buffer.
-ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * view, const ov::element::Type & type);
+// The rows of one layer of a flat KV buffer in attention layout, [1, n_head, rows, head_size], copied from
+// [rows][n_head][head_size] at |byte_offset| in |buf|. The buffer keeps the copy and refreshes it after a write.
+ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * buf,
+                                         size_t byte_offset,
+                                         size_t n_head,
+                                         size_t rows,
+                                         size_t head_size,
+                                         const ov::element::Type & type,
+                                         const void ** out_data = nullptr);
 
 // Register an extra with the tensor's OpenVINO buffer context for proper lifetime management.
 // This sets tensor->extra and tracks the extra in the buffer context for cleanup.

@@ -6,6 +6,7 @@
 #include <openvino/core/partial_shape.hpp>
 #include <openvino/core/shape.hpp>
 #include <openvino/frontend/decoder.hpp>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -28,6 +29,17 @@ struct ModelExtraInputInfo {
     int64_t shape_axis = -1;
     // Optional model shape for runtime controls whose allocation changes per compute.
     PartialShape parameter_shape = PartialShape::dynamic();
+};
+
+// Per-layer virtual slice metadata for flat 1-D multi-layer KV buffers (e.g. Whisper).
+struct FlatKvNodeInfo {
+    std::string port_name;
+    int64_t n_heads = 0;
+    int64_t head_size = 0;
+    std::string write_port_name;   // non-empty for static append outputs (no ScatterUpdate)
+    bool pre_transposed = false;   // true when read-only cross-KV is pre-transposed to [1, n_heads, n_kv, head_size]
+    bool is_transposed_v = false;  // true when ggml CPY/MUL_MAT uses transposed V layout (-nfa)
+    bool is_self = false;          // true for Pattern A (self-attn), false for Pattern B/C (cross-attn)
 };
 
 class GgmlDecoder : public DecoderBase {
@@ -145,6 +157,11 @@ public:
     virtual int32_t get_op_dynamic_dim(int node_idx) const = 0;
     virtual int32_t get_view_input_dynamic_dim(int node_idx, const std::string & name, size_t view_index) const = 0;
     virtual std::vector<int64_t> get_vision_reshape_pattern(int node_idx) const = 0;
+    virtual std::optional<FlatKvNodeInfo> get_flat_kv_node_info(int node_idx, int input_idx = -1) const {
+        (void) node_idx;
+        (void) input_idx;
+        return std::nullopt;
+    }
 };
 
 }  // namespace ggml

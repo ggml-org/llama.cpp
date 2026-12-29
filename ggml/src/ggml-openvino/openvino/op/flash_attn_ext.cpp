@@ -116,13 +116,18 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     const bool has_sink = context.get_input_size() == 5;
 
     auto q_f32 = context.get_input(0);
-    auto k = context.get_input(1);
-    auto v = context.get_input(2);
+    const int op_case = context.get_op_case();
+    ov::Output<ov::Node> k;
+    ov::Output<ov::Node> v;
+    if (op_case != 4 && op_case != 5) {
+        k = context.get_input(1);
+        v = context.get_input(2);
+    }
     const auto k_cache = k;
     const auto v_cache = v;
-    const int op_case = context.get_op_case();
 
     if (op_case == 1 || op_case == 2) {
+        // Whole-buffer flat KV fallback (e.g. split graphs)
         int64_t n_state_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[3];
         int64_t n_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[1];
         size_t nb1 = context.get_view_input_stride(1, 0)[2];
@@ -135,21 +140,44 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         }
         k = reshape_flat_kv(k, offset, nb1, n_head, n_state_head, attention_size);
         v = reshape_flat_kv(v, offset, nb1, n_head, n_state_head, attention_size);
-    }
-
-    // op_case 4 needs nothing here: K and V are inputs in attention layout already, [1, n_head, n_kv, head_size].
-    if (op_case == 3) {
-        // whisper: K and V are the rows of one layer, [1, n_kv, n_head, head_size] (see GgmlOvDecoder::find_flat_kv_rows)
-        auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
-        k = std::make_shared<ov::op::v1::Transpose>(k, perm);
-        v = std::make_shared<ov::op::v1::Transpose>(v, perm);
+    } else if (op_case == 3) {
+        // Scratch flat KV buffer (e.g. Whisper encoder kv_pad): K and V are already [1, 1, n_ctx, n_state].
+        int64_t n_state_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[3];
+        int64_t n_head = (int64_t) context.get_view_input_ggml_shape(1, 0)[1];
+        auto reshape_kv_scratch = [&](const ov::Output<ov::Node> & src) {
+            auto new_shape = ov::op::v0::Constant::create(ov::element::i64, {4},
+                                                          std::vector<int64_t>{1, -1, n_head, n_state_head});
+            auto perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+            return std::make_shared<ov::op::v1::Transpose>(std::make_shared<ov::op::v1::Reshape>(src, new_shape, false),
+                                                           perm);
+        };
+        k = reshape_kv_scratch(k);
+        v = reshape_kv_scratch(v);
+    } else if (op_case == 4 || op_case == 5) {
+        // Per-layer 4-D virtual flat-KV slice: self-attention (op_case 4) or read-only cross-attention (op_case 5).
+        auto k_info = context.get_flat_kv_node_info(1);
+        auto v_info = context.get_flat_kv_node_info(2);
+        FRONT_END_OP_CONVERSION_CHECK(k_info.has_value() && v_info.has_value(),
+                                      "Missing flat KV slice metadata for FLASH_ATTN_EXT op_case ", op_case);
+        ov::Output<ov::Node> shared_perm;
+        ov::Output<ov::Node> shared_split_lengths;
+        if (op_case == 4 && context.is_static()) {
+            shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+        } else if (op_case == 4) {
+            shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{context.get_input("attention_size"),
+                                 ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
+                0);
+        }
+        k = read_flat_kv_tensor(context, *k_info, shared_perm, shared_split_lengths);
+        v = read_flat_kv_tensor(context, *v_info, shared_perm, shared_split_lengths);
     }
 
     float * params = reinterpret_cast<float *>(context.get_output_op_params());
     float scale = params[0];
     const float logit_softcap = params[2];
 
-    auto q = std::make_shared<ov::op::v0::Convert>(q_f32, ov::element::f16);
+    auto q = convert_q_to_f16(q_f32);
     // a BF16 KV cache is converted to f16 like Q, as an f32 cache is by llama: values above 65504 become inf
     if (k.get_element_type() == ov::element::bf16) {
         k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
@@ -172,8 +200,8 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     ov::Output<ov::Node> sink;
     if (has_sink) {
         sink = context.get_input(4);
-        if (sink.get_element_type() != q->get_element_type()) {
-            sink = std::make_shared<ov::op::v0::Convert>(sink, q->get_element_type());
+        if (sink.get_element_type() != q.get_element_type()) {
+            sink = std::make_shared<ov::op::v0::Convert>(sink, q.get_element_type());
         }
         sink = std::make_shared<ov::op::v1::Reshape>(
             sink,

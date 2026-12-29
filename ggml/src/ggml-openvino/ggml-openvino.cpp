@@ -2096,21 +2096,24 @@ void ggml_openvino_buffer_mark_written(const ggml_tensor * tensor) {
     }
 }
 
-ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * view, const ov::element::Type & type) {
-    const ggml_tensor * buf = view->view_src;
+ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * buf,
+                                         size_t byte_offset,
+                                         size_t n_head,
+                                         size_t rows,
+                                         size_t head_size,
+                                         const ov::element::Type & type,
+                                         const void ** out_data) {
     GGML_ASSERT(buf != nullptr && buf->buffer != nullptr && ggml_backend_buffer_is_openvino(buf->buffer));
     auto * ctx = static_cast<ggml_backend_openvino_buffer_context *>(buf->buffer->context);
     GGML_ASSERT(!ctx->is_remote);
-    const size_t head_size = view->ne[0];
-    const size_t rows = view->ne[1];
-    const size_t n_head = view->ne[2];
     const ov::Shape shape{1, n_head, rows, head_size};
 
     // Another audio context length moves the rows of every layer, so the copies of the old layout are not read again.
     if (!ctx->kv_heads.empty() && ctx->kv_heads.begin()->second.n_rows != rows) {
         ctx->kv_heads.clear();
     }
-    auto & copy = ctx->kv_heads[(const char *) view->data - (const char *) ctx->data];
+    const char * src = static_cast<const char *>(buf->data) + byte_offset;
+    auto & copy = ctx->kv_heads[src - static_cast<const char *>(ctx->data)];
     copy.n_rows = rows;
     const bool is_new = !copy.tensor || copy.tensor.get_element_type() != type || copy.tensor.get_shape() != shape;
     if (is_new) {
@@ -2127,15 +2130,17 @@ ov::Tensor ggml_openvino_kv_heads_tensor(const ggml_tensor * view, const ov::ele
         }
     }
     if (is_new || copy.n_writes != ctx->n_writes) {
-        const size_t head_bytes = head_size * ggml_type_size(view->type);
-        const char * src = (const char *) view->data;
-        char * dst = (char *) copy.data;
+        const size_t head_bytes = head_size * ggml_type_size(buf->type);
+        char * dst = static_cast<char *>(copy.data);
         for (size_t h = 0; h < n_head; h++) {
             for (size_t r = 0; r < rows; r++) {
                 memcpy(dst + (h * rows + r) * head_bytes, src + (r * n_head + h) * head_bytes, head_bytes);
             }
         }
         copy.n_writes = ctx->n_writes;
+    }
+    if (out_data != nullptr) {
+        *out_data = copy.data;
     }
     return copy.tensor;
 }
@@ -2182,12 +2187,20 @@ uint64_t ggml_backend_openvino_weight_fingerprint(const ggml_tensor * tensor) {
         if (it != ctx->weight_fingerprints.end()) {
             return it->second;
         }
-        if (!ctx->is_remote) {
+        if (ctx->external_memory) {
             // GGML_OPENVINO_SELF_CONTAINED_MMAP wraps the GGUF mmap, so the weights are never uploaded
             // through set_tensor. Identify them from the same mapping set_tensor saw on the cold run.
-            // set_tensor does not identify a weight that is uploaded in parts before the buffer is marked as weights either. The data is as uploaded until the first conversion, which can repack it in place, so keep the value of the first call.
             const uint64_t fp =
                 ggml_openvino_source_fingerprint(tensor->name, tensor->data, ggml_nbytes(tensor), ctx->source_mappings);
+            ctx->weight_fingerprints[tensor->data] = fp;
+            return fp;
+        }
+        if (!ctx->is_remote && !ggml_openvino_model_cache_only() && tensor->data != nullptr) {
+            // Weights uploaded in parts or written before the buffer is marked as weights (e.g. whisper.cpp) have no
+            // upload-time entry yet. Hash raw host bytes directly to avoid Windows VirtualQuery PTE walks on
+            // VirtualAlloc buffers and temporary spill files under GGML_OPENVINO_COMPILE_MEM_SPILL. The first conversion
+            // can repack the data in place, so keep the value of the first call.
+            const uint64_t fp = ggml_openvino_content_fingerprint(tensor->name, tensor->data, ggml_nbytes(tensor));
             ctx->weight_fingerprints[tensor->data] = fp;
             return fp;
         }

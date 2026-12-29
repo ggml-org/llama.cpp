@@ -66,6 +66,15 @@ MoveScaleBeforeMatMul::MoveScaleBeforeMatMul() {
             const size_t act_idx = weight_1 ? 0 : 1;
 
             const auto act = matmul->input_value(act_idx);
+            size_t matmul_consumers = 0;
+            for (const auto & target : act.get_target_inputs()) {
+                if (ov::is_type<ov::op::v0::MatMul>(target.get_node())) {
+                    matmul_consumers++;
+                }
+            }
+            if (matmul_consumers > 1) {
+                return false;
+            }
             auto scaled_act = std::make_shared<ov::op::v1::Multiply>(
                 act, ov::op::v0::Constant::create(act.get_element_type(), ov::Shape{}, {s}));
             auto inputs = matmul->input_values();

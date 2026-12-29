@@ -373,6 +373,19 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
     return nullptr;
 }
 
+uint64_t ggml_openvino_content_fingerprint(const char * name, const void * data, size_t size) {
+    uint64_t h = FNV_OFFSET;
+    // Two LoRA adapters can differ in a few experts only, so hash the whole tensor.
+    const size_t sample = strstr(name, ".lora_") != nullptr ? size : WEIGHT_SAMPLE_BYTES;
+    const size_t head = std::min(size, sample);
+    h = fnv1a(h, data, head);
+    if (size > head) {
+        const size_t tail = std::min(size - head, sample);
+        h = fnv1a(h, static_cast<const uint8_t *>(data) + size - tail, tail);
+    }
+    return h;
+}
+
 uint64_t ggml_openvino_source_fingerprint(const char * name,
                                           const void * data,
                                           size_t size,
@@ -386,16 +399,7 @@ uint64_t ggml_openvino_source_fingerprint(const char * name,
     if (ggml_openvino_model_cache_only() && size > MAX_UNMAPPED_WEIGHT_BYTES) {
         GGML_ABORT("ggml-openvino: could not identify mapped GGUF weight; use --load-mode mmap");
     }
-    uint64_t h = FNV_OFFSET;
-    // Two LoRA adapters can differ in a few experts only, so hash the whole tensor.
-    const size_t sample = strstr(name, ".lora_") != nullptr ? size : WEIGHT_SAMPLE_BYTES;
-    const size_t head = std::min(size, sample);
-    h = fnv1a(h, data, head);
-    if (size > head) {
-        const size_t tail = std::min(size - head, sample);
-        h = fnv1a(h, static_cast<const uint8_t *>(data) + size - tail, tail);
-    }
-    return h;
+    return ggml_openvino_content_fingerprint(name, data, size);
 }
 
 std::string ggml_openvino_model_cache_dir() {
@@ -547,10 +551,12 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     const bool hash_params = graph_signature != "weights";
     bool has_gdn = false;
     bool has_moe = false;
+    char cname_buf[GGML_MAX_NAME];
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
-        h = fnv1a(h, node->name, strlen(node->name));
+        const std::string_view cname = ggml_openvino_canonical_node_name(node, cname_buf);
+        h = fnv1a(h, cname.data(), cname.size());
         if (hash_params) {
             h = fnv1a(h, node->op_params, ggml_openvino_n_constant_op_params(node) * sizeof(node->op_params[0]));
         }
