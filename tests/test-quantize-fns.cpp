@@ -401,19 +401,23 @@ static int test_mxfp6_e2m3(bool verbose) {
         check(q[0] == 127, "rounding scale", 0);
         for (int i = 0; i < 16; ++i) {
             check(out[i] == expected[i], "rounding", i);
+            check(expected[i] != 0.0f || code_at(q, i) == 0, "zero is never -0", i);
         }
     }
 
-    // scale range: a zero block has a finite scale, a tiny amax gets the minimum scale, a huge amax does not overflow
+    // scale range: a zero block has only zero bytes, a tiny amax gets the minimum scale, a huge amax does not overflow
     {
         float in[96] = {};
         in[32] = 1e-40f;
         in[64] = 3.0e38f;
         uint8_t q[3*bs];
+        memset(q, 0xAA, sizeof(q));
         float out[96];
         traits_cpu->from_float(in, q, 96);
         traits->to_float(q, out, 96);
-        check(q[0] != 0xFF && out[0] == 0.0f, "zero block", 0);
+        for (int j = 0; j < bs; ++j) {
+            check(q[j] == 0, "zero block", j);
+        }
         check(q[bs] == 0 && out[32] == 0.0f, "minimum scale", 0);
         check(q[2*bs] == 252 && std::isfinite(out[64]), "large scale", 0);
     }
@@ -463,7 +467,7 @@ static int test_mxfp6_e2m3(bool verbose) {
         a[32*2 + 0]  = INFINITY;
         a[32*3 + 31] = -INFINITY;
 
-        std::vector<uint8_t> q(bs*nb);
+        std::vector<uint8_t> q(bs*nb, 0xAA); // not zero, to see that the quantizer clears the codes
         ggml_quantize_chunk(GGML_TYPE_MXFP6_E2M3, a.data(), q.data(), 0, 1, 32*nb, nullptr);
         check(q[0] != 0xFF, "finite block scale", 0);
         for (int blk = 1; blk < nb; ++blk) {
