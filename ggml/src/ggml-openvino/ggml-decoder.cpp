@@ -124,9 +124,36 @@ static std::vector<const ggml_tensor *> get_graph_tensors(const ggml_cgraph * cg
 
 // llama keeps separate graphs for batches with and without outputs, so a cache hit can come from a
 // graph built in other memory. The decoder then still points at the old graph's tensors.
-// A graph built in the memory of an earlier one can have the same nodes and other inputs, so compare all tensors.
+// Compare all nodes, their sources, and view bases in place (zero allocation), plus flat-KV view
+// geometry so same-arena rebuilds (e.g. whisper-server changing audio_ctx) trigger update_io().
 bool GgmlOvDecoder::is_bound_to(const ggml_cgraph * cgraph) const {
-    return m_cgraph == cgraph && m_graph_tensors == get_graph_tensors(cgraph);
+    if (m_cgraph != cgraph) {
+        return false;
+    }
+    size_t idx = 0;
+    const size_t n = m_graph_tensors.size();
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (idx >= n || m_graph_tensors[idx++] != cgraph->nodes[i]) {
+            return false;
+        }
+        for (const ggml_tensor * src : cgraph->nodes[i]->src) {
+            for (const ggml_tensor * t = src; t != nullptr; t = t->op == GGML_OP_VIEW ? t->src[0] : t->view_src) {
+                if (idx >= n || m_graph_tensors[idx++] != t) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (idx != n) {
+        return false;
+    }
+    for (const auto & b : m_flat_kv_view_bindings) {
+        if (b.tensor->view_offs != b.view_offs || b.tensor->nb[1] != b.nb1 ||
+            (b.ne0 != 0 && b.tensor->ne[0] != b.ne0) || (b.ne1 != 0 && b.tensor->ne[1] != b.ne1)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 GgmlOvDecoder::GgmlOvDecoder(ggml_cgraph * cgraph, std::map<std::string, std::shared_ptr<ov::Node>> & model_weights) {
@@ -2574,6 +2601,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
     m_flat_kv_transposed_write_bases.clear();
     m_flat_kv_scratch_writes.clear();
     m_flat_kv_scratch_reads.clear();
+    m_flat_kv_view_bindings.clear();
     m_flat_kv_slices.clear();
     m_flat_kv_append_outputs.clear();
     m_flat_kv_write_info.clear();
@@ -2747,6 +2775,7 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
     bool self_kv_conflict = false;
     std::vector<const ggml_tensor *> self_kv_bases;
     std::vector<const ggml_tensor *> self_kv_trans_bases;
+    std::vector<FlatKvViewBinding> self_kv_view_bindings;
 
     for (const auto * base : candidates) {
         if (disqualified.count(base) != 0) {
@@ -2939,6 +2968,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                         m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, n_heads, head_size, out_port_name,
                                                                           /*pre_transposed=*/false, is_trans,
                                                                           /*is_self=*/true};
+                        const ggml_tensor * rv = m_cgraph->nodes[r.node_idx]->src[r.input_idx];
+                        self_kv_view_bindings.push_back({rv, /*ne0=*/0, /*ne1=*/0, rv->nb[1], rv->view_offs});
                     }
                     continue;
                 }
@@ -2989,6 +3020,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                     m_flat_kv_read_info[{r.node_idx, r.input_idx}] = {port_name, r.n_heads, r.head_size, "",
                                                                       /*pre_transposed=*/use_kv_heads,
                                                                       r.is_transposed, /*is_self=*/false};
+                    const ggml_tensor * rv = m_cgraph->nodes[r.node_idx]->src[r.input_idx];
+                    m_flat_kv_view_bindings.push_back({rv, rv->ne[0], rv->ne[1], rv->nb[1], rv->view_offs});
                 }
                 continue;
             }
@@ -3032,6 +3065,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
                         ""};
                     m_flat_kv_write_info[w.node_idx] = {port_name, 0, w.n_state, "",
                                                         /*pre_transposed=*/false, w.is_transposed, /*is_self=*/false};
+                    const ggml_tensor * wv = m_cgraph->nodes[w.node_idx]->src[1];
+                    m_flat_kv_view_bindings.push_back({wv, wv->ne[0], wv->ne[1], wv->nb[1], wv->view_offs});
                 }
                 continue;
             }
@@ -3068,6 +3103,8 @@ void GgmlOvDecoder::detect_flat_kv_patterns() {
         m_compute_params.flat_kv_write_head = -1;
         m_compute_params.flat_kv_write_len = -1;
     } else if (shared_write_head >= 0 && shared_write_len > 0) {
+        m_flat_kv_view_bindings.insert(m_flat_kv_view_bindings.end(), self_kv_view_bindings.begin(),
+                                       self_kv_view_bindings.end());
         for (const auto * base : self_kv_trans_bases) {
             m_flat_kv_transposed_write_bases.push_back(base);
             ggml_openvino_mark_flat_kv_token_major(base, true);

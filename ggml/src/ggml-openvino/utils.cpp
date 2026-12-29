@@ -3429,6 +3429,7 @@ struct static_graph_args {
     ov::Core & core;
     const std::string & device;
     ggml_cgraph * cgraph;
+    const graph_key & key;
     const ModelParams & m_params;
     const ComputeParams & c_params;
     int chunk;
@@ -3525,8 +3526,13 @@ static uint64_t static_variant_fp(const static_graph_args & a,
         }
     }
     if (a.m_params.is_cacheless_attn) {
-        // so is the length of the pooling index (cls)
+        // so is the length of the pooling index (cls) and static input shapes (e.g. Whisper mel / audio_ctx)
         signature += " rows=" + std::to_string(a.m_params.cacheless_output_rows);
+    }
+    if (a.m_params.is_cacheless_attn || a.c_params.flat_kv_write_head >= 0) {
+        for (const auto & src : a.key.input_srcs) {
+            signature += " " + src;
+        }
     }
     const int chunk = k.prefill && k.prefill_chunk > 0 ? k.prefill_chunk : a.chunk;
     return ggml_openvino_model_fingerprint(a.cgraph, a.device, true, a.m_params.rope_params, 16,
@@ -4032,6 +4038,7 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     const static_graph_args args{core,
                                  device,
                                  cgraph,
+                                 key,
                                  m_params,
                                  c_params,
                                  prefill_chunk_size,

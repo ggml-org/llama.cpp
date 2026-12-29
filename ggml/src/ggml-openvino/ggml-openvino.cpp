@@ -1375,8 +1375,8 @@ static enum ggml_status ggml_backend_openvino_buffer_init_tensor(ggml_backend_bu
                                  strcmp(tensor->name, "layer_inp_dev") == 0 || strcmp(tensor->name, "h_nextn_dev") == 0;
     // Only the first tensor of a buffer moves it: the tensors set up before it would keep pointers into the old
     // allocation. A cache tensor that shares a buffer with other tensors stays in host memory.
-    if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !is_stateful_enabled() &&
-        tensor->data == ctx->data && ctx->tensor_extras.empty()) {
+    if (is_device_state && !ctx->is_remote && ggml_openvino_is_gpu() && !ggml_openvino_is_static() &&
+        !is_stateful_enabled() && tensor->data == ctx->data && ctx->tensor_extras.empty()) {
         if (!ggml_openvino_swap_buffer_context(buffer, ctx, tensor, true, false)) {
             return GGML_STATUS_ALLOC_FAILED;
         }
