@@ -517,10 +517,28 @@ static void test_loops(testing & t) {
         "112321233123123"
     );
 
+    test_template(t, "for over array with changed (no args)",
+        "{% for i in items %}{% if loop.changed() %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3})}},
+        "1"
+    );
+
     test_template(t, "for over array with changed (multiple args)",
         "{% for i in items %}{% if loop.changed(loop.previtem|string, i) %}{{ i }}{% endif %}{% endfor %}",
         {{"items", json::array({1, 2, 3, 3, 3})}},
         "1233"
+    );
+
+    test_template(t, "for over array with changed (mixed args)",
+        "{% for i in items %}{% if loop.changed() %}{{ i }}{% endif %}{% if loop.changed(i) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "11223333"
+    );
+
+    test_template(t, "for over array with changed outside scope",
+        "{% set ns = namespace() %}{% for i in items %}{% if not loop.changed(i) %}{% set ns.l = loop %}{% endif %}{% endfor %}{{ ns.l.changed(3) }}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "False"
     );
 
     test_template(t, "for over dict items",

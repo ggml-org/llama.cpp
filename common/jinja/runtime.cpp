@@ -3,6 +3,7 @@
 #include "value.h"
 #include "utils.h"
 
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <vector>
@@ -664,13 +665,15 @@ value for_statement::execute_impl(context & ctx) const {
 
     auto result = mk_val<value_array>();
 
-    std::vector<value> changed_args;
-    auto changed_fn = mk_val<value_func>("changed", [&changed_args](const func_args & args) -> value {
+    auto changed_args = std::make_shared<std::vector<value>>();
+    auto changed_fn = mk_val<value_func>("loop.changed", [first_call = true, changed_args = std::move(changed_args)](const func_args & args) mutable -> value {
+        args.ensure_kwargs();
         auto & updated_args = args.get_args();
-        bool changed = !std::equal(changed_args.begin(), changed_args.end(), updated_args.begin(), updated_args.end(), [](const value & a, const value & b) { return *a == *b; });
+        bool changed = first_call || !std::equal((*changed_args).begin(), (*changed_args).end(), updated_args.begin(), updated_args.end(), [](const value & a, const value & b) { return *a == *b; });
 
+        first_call = false;
         if (changed) {
-            changed_args = updated_args;
+            *changed_args = updated_args;
         }
 
         return mk_val<value_bool>(changed);
