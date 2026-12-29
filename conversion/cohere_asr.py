@@ -50,21 +50,47 @@ class CohereAsrV2Model(TextModel):
 
     def set_vocab(self):
         # sentencepiece-style BPE with byte fallback, the llama tokenizer merges by score
-        vocab = gguf.LlamaHfVocab(self.dir_model)
+        # tokenizer.json has byte_fallback=True and decoder=Sequence, so we parse directly
         with open(self.dir_model / "tokenizer.json", encoding="utf-8") as f:
-            merges = json.load(f)["model"]["merges"]
+            tokenizer_json = json.load(f)
+
+        vocab_dict = tokenizer_json["model"]["vocab"]
+        merges = tokenizer_json["model"]["merges"]
+        added_tokens = {item["content"]: item["id"] for item in tokenizer_json.get("added_tokens", [])}
+
+        # Build rank dict for merge scores
         rank: dict[str, int] = {}
         for i, m in enumerate(merges):
             a, b = m.split(" ", 1) if isinstance(m, str) else m
             rank.setdefault(a + b, i)
 
-        tokens, scores, toktypes = [], [], []
-        for text, _, toktype in vocab.all_tokens():
-            tokens.append(text)
-            r = rank.get(text.decode("utf-8"))
+        # Build token list in vocab order
+        tokens = [None] * len(vocab_dict)
+        for text, idx in vocab_dict.items():
+            tokens[idx] = text
+
+        # Add special tokens at their IDs
+        for text, idx in added_tokens.items():
+            if idx >= len(tokens):
+                tokens.extend([None] * (idx - len(tokens) + 1))
+            tokens[idx] = text
+
+        # Compute scores from merge ranks
+        scores = []
+        toktypes = []
+        for i, text in enumerate(tokens):
+            if text is None:
+                # shouldn't happen, but handle gracefully
+                scores.append(0.0)
+                toktypes.append(gguf.TokenType.NORMAL)
+                continue
+            r = rank.get(text)
             scores.append(-float(r + 1) if r is not None else 0.0)
-            toktypes.append(toktype)
-        assert len(tokens) == vocab.vocab_size
+            # determine token type
+            if i in added_tokens.values():
+                toktypes.append(gguf.TokenType.CONTROL)
+            else:
+                toktypes.append(gguf.TokenType.NORMAL)
 
         self.gguf_writer.add_tokenizer_model("llama")
         self.gguf_writer.add_tokenizer_pre("default")
