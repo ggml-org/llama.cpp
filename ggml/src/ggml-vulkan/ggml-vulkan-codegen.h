@@ -65,26 +65,24 @@ struct vk_epilogue_step {
 // The maximum number of nodes after the anchor that an epilogue can cover.
 #define VK_EPILOGUE_MAX_NODES 20
 
-// Describes which elements of the trunk's value a view selects. Element (i0, i1, i2, i3) of the
-// view is element offset + i0*stride[0] + i1*stride[1] + i2*stride[2] + i3*stride[3] of the
-// trunk's value, which is contiguous.
+// A contiguous view needs only the offset and length in elements.
+// Other views use ne and stride to map each element back to the trunk.
 struct vk_epilogue_view {
     int64_t offset;
+    int64_t contiguous_size; // in elements, zero for strided or permuted views
     int64_t ne[GGML_MAX_DIMS];
     int64_t stride[GGML_MAX_DIMS];
 };
 
 // A branch reads the trunk's value, or a view of it such as a slice or a permutation, applies its
-// own steps, and stores the result of its last node. A branch with no view and no steps stores the
-// trunk's value as it is (e.g. because a node outside the fusion also reads it).
+// own steps, and stores the result of its last node. A branch with no steps stores the
+// trunk's value or the prefix that other nodes read.
 struct vk_epilogue_branch {
     bool             has_view = false;
     vk_epilogue_view view = {};
     int              last_step = -1; // index into vk_epilogue::steps of its last step, -1 if it has none
     int              out = -1;       // the output, as an index into vk_epilogue::tensors
     int              out_node = 0;   // index of the output node in the graph, relative to the anchor
-    int64_t          n_stored = 0;   // if not 0, only the first n_stored elements are stored, because
-                                     // nothing reads the others
 };
 
 // A tensor the generated code reads or writes. Each entry has its own element offset in the push

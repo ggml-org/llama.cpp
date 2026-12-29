@@ -397,6 +397,10 @@ static bool view_of(const ggml_tensor * v, const ggml_tensor * x, vk_epilogue_vi
         return false;
     }
     view.offset = (int64_t) ((v->view_offs - base_offs) / esize);
+    view.contiguous_size = ggml_is_contiguous(v) ? ggml_nelements(v) : 0;
+    if (view.contiguous_size) {
+        return view.contiguous_size <= ggml_nelements(x) - view.offset;
+    }
     int order[GGML_MAX_DIMS];
     int n = 0;
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
@@ -419,12 +423,6 @@ static bool view_of(const ggml_tensor * v, const ggml_tensor * x, vk_epilogue_vi
         span += view.stride[d] * (view.ne[d] - 1);
     }
     return view.offset + span < ggml_nelements(x);
-}
-
-// The end of the elements of x that its view v contains, as an element index in x.
-static int64_t view_end(const ggml_tensor * v, const ggml_tensor * x) {
-    const size_t x_offs = x->view_src ? x->view_offs : 0;
-    return (int64_t) ((v->view_offs - x_offs + ggml_nbytes(v)) / ggml_type_size(x->type));
 }
 
 // State of the epilogue search for one anchor.
@@ -607,37 +605,37 @@ static bool finish_branches(epilogue_search & s, int x_idx, const std::vector<br
         return reads;
     };
     // Go backwards, so that a view of a view is decided before the view it reads.
-    bool    x_needed = (x->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
-    int     x_reads  = 0; // how many of the views of x that nodes outside the fusion read are read from x directly
-    int64_t x_end    = 0; // the end of the elements of x that these views contain
+    int outside_views = 0; // direct views of x used outside the fusion
+    size_t view_end = 0;   // end of the last byte range read through those views
     for (auto v = values.rbegin(); v != values.rend(); ++v) {
         if (v->t != x && v->branch < 0) {
             if (reads_by_fused(v->t) == s.use_count(v->idx)) {
                 idxs.push_back(v->idx);
             } else {
-                x_needed = true; // a node outside the fusion reads the trunk's result through this view
-                x_reads += v->t->src[0] == x;
-                x_end    = std::max(x_end, view_end(v->t, x));
+                outside_views += v->t->src[0] == x;
+                view_end = std::max(view_end, v->t->view_offs + ggml_nbytes(v->t));
             }
         }
     }
-    x_needed = x_needed || reads_by_fused(x) != s.use_count(x_idx);
-    // whether nodes outside the fusion only read x through the views above
-    const bool only_views = !(x->flags & GGML_TENSOR_FLAG_OUTPUT) && reads_by_fused(x) + x_reads == s.use_count(x_idx);
-    const bool has_view_branch = std::any_of(s.ep.branches.begin(), s.ep.branches.end(), [](const vk_epilogue_branch & b) { return b.has_view; });
 
+    bool has_view_branch = false;
     std::vector<int> outputs;
     for (vk_epilogue_branch & branch : s.ep.branches) {
+        has_view_branch |= branch.has_view;
         const int last = s.ep.steps[branch.last_step].node;
         branch.out      = s.ep.add_tensor(s.node(s.anchor_idx + last), -1);
         branch.out_node = last;
         outputs.push_back(s.anchor_idx + last);
     }
-    if (x_needed) {
+    const bool full_store = (x->flags & GGML_TENSOR_FLAG_OUTPUT) || reads_by_fused(x) + outside_views != s.use_count(x_idx);
+    if (full_store || outside_views) {
         add_store_branch(s, x_idx, outputs);
-        // When a branch stores a part of x elsewhere (e.g. the new state of GATED_DELTA_NET), don't store it twice.
-        if (only_views && has_view_branch && !s.rules.plan && x_end < ggml_nelements(x)) {
-            s.ep.branches.back().n_stored = x_end;
+        // Store only the prefix read by other nodes when a branch writes the state elsewhere.
+        // An in-place result can also be read through the original tensor.
+        if (!full_store && has_view_branch && !x->view_src && !s.rules.plan && view_end < ggml_nbytes(x)) {
+            vk_epilogue_branch & store = s.ep.branches.back();
+            store.has_view = true;
+            store.view.contiguous_size = view_end / ggml_type_size(x->type);
         }
     }
     std::sort(idxs.begin(), idxs.end()); // can_fuse needs them in graph order
@@ -1039,14 +1037,8 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
 // block, idx is its flat index within the view. E.g. for the slice [8, 12) of a row, element 10
 // of the anchor's result is element 2 of the view.
 static void emit_view_select(std::ostringstream & c, const vk_epilogue_view & v, const std::string & in) {
-    int64_t n = 1;
-    bool contiguous = true; // whether v is a contiguous slice of the trunk's result
-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-        contiguous = contiguous && (v.ne[d] == 1 || v.stride[d] == n);
-        n *= v.ne[d];
-    }
-    if (contiguous) {
-        c << in << "if (anchor_element - " << u32(v.offset) << " < " << u32(n) << ") {\n" <<
+    if (v.contiguous_size) {
+        c << in << "if (anchor_element - " << u32(v.offset) << " < " << u32(v.contiguous_size) << ") {\n" <<
              in << "    const uint idx = anchor_element - " << u32(v.offset) << ";\n";
         return;
     }
@@ -1216,9 +1208,6 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
             if (branch.has_view) {
                 emit_view_select(c, branch.view, in);
                 in += "    ";
-            } else if (branch.n_stored) {
-                c << in << "if (anchor_element < " << u32(branch.n_stored) << ") {\n";
-                in += "    ";
             }
             c << in << "float x = trunk;\n";
             for (const vk_epilogue_step & s : ep.steps) {
@@ -1227,7 +1216,7 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
                 }
             }
             emit_store(c, ep, branch_last_step(ep, (int) b), branch.out, in);
-            if (branch.has_view || branch.n_stored) {
+            if (branch.has_view) {
                 c << "        }\n";
             }
             c << "    }\n";
@@ -1288,7 +1277,6 @@ static std::string epilogue_signature(const vk_epilogue & ep) {
         append(&b.has_view, sizeof(b.has_view));
         append(&b.view, sizeof(b.view));
         append(&b.out, sizeof(b.out));
-        append(&b.n_stored, sizeof(b.n_stored));
     }
     for (const vk_epilogue_tensor & t : ep.tensors) {
         append(&t.tensor->type, sizeof(t.tensor->type));
@@ -1554,7 +1542,8 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
     // and later writes the same elements, so that is safe if the states match.
     auto stores_state_in_place = [&](int s, const vk_epilogue_branch & b, const ggml_tensor * out) {
         const ggml_tensor * state = anchor->src[s];
-        if (out->op != GGML_OP_CPY || !b.has_view || state->type != out->type || !ggml_is_contiguous(state)) {
+        if (out->op != GGML_OP_CPY || !b.view.contiguous_size ||
+            state->type != out->type || !ggml_is_contiguous(state)) {
             return false;
         }
         if (anchor->op == GGML_OP_GATED_DELTA_NET && s == 5) {
@@ -1564,17 +1553,27 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
         if (anchor->op == GGML_OP_SSM_SCAN && s == 0) {
             // The op reads one cell of the cache per sequence and writes one or more cells. Only the ids know which cell is
             // read, but with one sequence an invocation accesses the same elements of any cell.
-            const size_t cell = state->nb[3];
-            return anchor->src[6]->ne[0] == 1 && b.view.offset == ggml_nelements(anchor->src[1]) &&
-                   ggml_row_size(out->type, out->ne[0]) == cell && out->nb[1] % cell == 0 && out->nb[2] % cell == 0 &&
-                   (vk_tensor_offset(out) + out->view_offs - vk_tensor_offset(state) - state->view_offs) % cell == 0;
+            const int64_t cell_elements = state->ne[0] * state->ne[1] * state->ne[2];
+            const size_t cell = ggml_row_size(state->type, cell_elements);
+            if (anchor->src[6]->ne[0] != 1 || b.view.offset != ggml_nelements(anchor->src[1]) ||
+                state->nb[3] != cell || out->ne[0] != cell_elements || !ggml_is_contiguous_rows(out)) {
+                return false;
+            }
+            for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                if (out->ne[d] > 1 && out->nb[d] % cell != 0) {
+                    return false;
+                }
+            }
+            // Subtracting the offsets can wrap when the output precedes the input.
+            return (vk_tensor_offset(out) + out->view_offs) % cell == (vk_tensor_offset(state) + state->view_offs) % cell;
         }
         return false;
     };
     for (size_t bi = 0; bi < ep.branches.size(); ++bi) {
         const vk_epilogue_branch & b = ep.branches[bi];
         const ggml_tensor * out = ep.tensors[b.out].tensor;
-        const bool elementwise_store = !b.has_view && out->op != GGML_OP_SET_ROWS && out->op != GGML_OP_CONCAT;
+        // A branch without steps stores the trunk at the original indices, even for a prefix.
+        const bool elementwise_store = (!b.has_view || b.last_step < 0) && out->op != GGML_OP_SET_ROWS && out->op != GGML_OP_CONCAT;
         for (size_t i = 0; i < ep.tensors.size(); ++i) {
             const vk_epilogue_tensor & t = ep.tensors[i];
             if ((int) i != b.out && ggml_vk_tensors_overlap(t.tensor, out, false)) {
@@ -1796,16 +1795,12 @@ bool vk_epilogue_planner::search(int anchor, const placement & p, vk_epilogue_ru
         // A recurrent state is written to the cache after the cells of other sequences have been copied. Place those copies
         // with the fused nodes. They have no rows if there are no such cells, and then graph_compute can fuse across them.
         if (graph->nodes[hazard]->op == GGML_OP_CPY) {
-            std::vector<int> placed = fused;
-            int next = hazard;
             int copy = dep;
-            while (next >= 0 && copy > anchor && (graph->nodes[copy]->op == GGML_OP_GET_ROWS || graph->nodes[copy]->op == GGML_OP_CPY)) {
-                placed.insert(std::upper_bound(placed.begin(), placed.end(), copy), copy);
-                next = first_hazard(anchor, p, placed, copy);
-            }
-            if (next < 0) {
-                fused = placed;
-                return true;
+            while (copy > anchor && (graph->nodes[copy]->op == GGML_OP_GET_ROWS || graph->nodes[copy]->op == GGML_OP_CPY)) {
+                fused.insert(std::upper_bound(fused.begin(), fused.end(), copy), copy);
+                if (first_hazard(anchor, p, fused, copy) < 0) {
+                    return true;
+                }
             }
         }
         if (dep < anchor && anchor != p.first_unused) {
