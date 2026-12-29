@@ -681,7 +681,11 @@ namespace ggml_cuda_mma {
         static constexpr int         J  = J_;
         static constexpr data_layout dl = DATA_LAYOUT_I_MAJOR_SCRAMBLED;
 
+#if (!defined(GGML_USE_HIP) && defined(__CUDA_ARCH__)) || defined(__HIP_DEVICE_COMPILE__)
         static constexpr int ne = I * J / ggml_cuda_get_physical_warp_size();
+#else
+        static constexpr int ne = I * J / WARP_SIZE;
+#endif // (!defined(GGML_USE_HIP) && defined(__CUDA_ARCH__)) || defined(__HIP_DEVICE_COMPILE__)
         half2 x[ne] = {{0.0f, 0.0f}};
 
         static constexpr __device__ bool supported() {
