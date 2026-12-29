@@ -248,7 +248,7 @@ llama_model_granite_switch::graph::graph(const llm_graph_params & params) : llm_
 
     // embed the substituted ids directly; build_inp_embd would embed the raw tokens
     ggml_tensor * inpL = ggml_get_rows(ctx0, model.tok_embd, sub_tokens);
-    if (hparams.f_embedding_scale != 0.0f) {
+    if (hparams.f_embedding_scale && hparams.f_embedding_scale != 1.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }
     cb(inpL, "inp_embd", -1);
@@ -389,7 +389,7 @@ ggml_tensor * llama_model_granite_switch::graph::build_layer_ffn(
     const auto & layer = model.layers[il];
     const auto & sl    = layer.switch_lora;
 
-    if (hparams.f_residual_scale) {
+    if (hparams.f_residual_scale && hparams.f_residual_scale != 1.0f) {
         cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
     }
     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
@@ -405,7 +405,7 @@ ggml_tensor * llama_model_granite_switch::graph::build_layer_ffn(
     cur = build_switched_lora_mm(layer.ffn_down, sl.a_down, sl.b_down, gu, adapter_ids);
     cb(cur, "ffn_out", il);
 
-    if (hparams.f_residual_scale) {
+    if (hparams.f_residual_scale && hparams.f_residual_scale != 1.0f) {
         cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
     }
     cur = ggml_add(ctx0, cur, ffn_inp);

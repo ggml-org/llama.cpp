@@ -705,8 +705,58 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_save(testing & t) {
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = i < n_same ? (llama_token) i : (llama_token) (seed + i);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.n_save_min = 64;
+
+    server_prompt_cache cache(0, 0);
+
+    // system prompt [0, 600), last user message [600, 800), generated [800, 1000)
+    server_prompt prompt;
+    prompt.tokens        = make_tokens(1000, 1000, 0);
+    prompt.n_system      = 600;
+    prompt.last_user_pos = 600;
+    prompt.last_user_end = 800;
+
+    server_slot_info slot;
+    slot.id     = 0;
+    slot.prompt = &prompt;
+
+    auto is_saved = [&](size_t n_same, size_t n) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, n, 5000);
+        return sched.select({ slot }, task, {}, &cache).update_cache;
+    };
+
+    t.assert_true("other conversation, same system prompt", is_saved(600, 900));
+    t.assert_true("other conversation, same start of the user message", is_saved(603, 900));
+    t.assert_true("less than half is kept", is_saved(400, 900));
+    t.assert_true("next turn", !is_saved(1000, 1200));
+    t.assert_true("next turn, the generated tokens are not sent back", !is_saved(800, 1200));
+
+    prompt.tokens = make_tokens(660, 660, 0);
+    t.assert_true("too few tokens are lost", !is_saved(600, 900));
+    prompt.tokens = make_tokens(700, 700, 0);
+    t.assert_true("the user message was partly processed", is_saved(600, 900));
+    t.assert_true("the same user message goes on", !is_saved(700, 900));
+
+    prompt.tokens = make_tokens(1000, 1000, 0);
+    prompt.last_user_end = -1;
+    t.assert_true("no message spans", !is_saved(600, 900));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("save", test_server_slot_sched_save);
 }
 
 //

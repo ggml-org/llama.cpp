@@ -1227,12 +1227,12 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     if (!can_use) {
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
-                        // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        // SWA mask (never recycle masked cells in a full-size SWA cache)
+                        if (!swa_keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = true;
                         }
                     }
-                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                } else if (!can_use && !swa_keep_all && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
                     const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 
@@ -2423,6 +2423,10 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
     const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
 
+    // the cached K already carries the magnitude factor of its first RoPE, the shift must only rotate it
+    // with ext_factor != 0 ggml multiplies by attn_factor*(1 + 0.1*log(1/freq_scale)), so cancel that part
+    const float attn_factor = rp.ext_factor != 0.0f ? 1.0f/(1.0f + 0.1f*logf(1.0f/rp.freq_scale)) : 1.0f;
+
     if (!ggml_is_quantized(k->type) && !ggml_needs_scale(k->type) && !rot && !rp.k_norm) {
         // we rotate only the n_rot dimensions
         ggml_tensor * k_rope =
@@ -2434,7 +2438,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
         return ggml_rope_ext_inplace(ctx, k_rope,
                 shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+                rp.ext_factor, attn_factor, rp.beta_fast, rp.beta_slow);
     }
 
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
@@ -2452,7 +2456,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
     tmp = ggml_rope_ext(ctx, tmp,
             shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-            rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+            rp.ext_factor, attn_factor, rp.beta_fast, rp.beta_slow);
     if (rp.n_offs > 0) {
         tmp = ggml_rope_set_offset(tmp, rp.n_offs);
     }
@@ -2556,8 +2560,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             add_cell = add_cell && !cells.is_empty(i);
             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
 
-            // check the cell is not SWA-masked
-            if (add_cell && seq_id != -1) {
+            // check the cell is not SWA-masked (a full-size SWA cache writes every cell)
+            if (add_cell && seq_id != -1 && !swa_keep_all) {
                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;

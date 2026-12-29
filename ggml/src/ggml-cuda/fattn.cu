@@ -499,7 +499,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols1(const int cc, const int n
     if (turing_mma_available(cc) && ne11 <= 8/ncols2) {
         return 8/ncols2;
     }
-    if (ne11 <= 16/ncols2) {
+    if (!volta_mma_available(cc) && ne11 <= 16/ncols2) {
         return 16/ncols2;
     }
     if (ne11 <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||

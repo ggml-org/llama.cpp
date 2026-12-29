@@ -683,6 +683,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             cp_async_commit_group();
         }
     }
+    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
     // For MLA K and V have the same data.
     // Therefore, iterate over K in reverse and later re-use the data if possible.
@@ -1093,7 +1094,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
     }
-
+    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
     if constexpr (pipe_V) {
         fattn_fused_load<warp_size, fused_V, nwarps, nbatch_fa, nbatch_V2, stride_tile_V, use_sparse, true, swz>::stage(

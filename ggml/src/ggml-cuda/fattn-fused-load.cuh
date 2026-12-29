@@ -40,18 +40,6 @@ template<int nbatch2, int block_bytes>
 static constexpr __device__ bool ggml_cuda_fattn_mma_fused_stage_pipelined() {
     return nbatch2 % 32 == 0 && (nbatch2 / 2 / 16) * block_bytes % 16 == 0;
 }
-// 8 B cp.async variant for the fused DKQ=DV=128 staging: q8_0/q4_0 rows of a 128-value head are 136/72 B (≡ 8 mod 16), never 16 B
-// aligned like the cache row pitch they read from. .ca supports 4/8/16 B transfers (.cg upstream only 16 B); both pointers need 8 B alignment.
-static __device__ __forceinline__ void cp_async_ca_8(const unsigned int dst, const void * src) {
-#ifdef CP_ASYNC_AVAILABLE
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
-        : : "r"(dst), "l"(src));
-#else
-    GGML_UNUSED(dst);
-    GGML_UNUSED(src);
-    NO_DEVICE_CODE;
-#endif // CP_ASYNC_AVAILABLE
-}
 // Linear staging area for raw quantized tiles, located right after the mask tiles.
 // Shared by flash_attn_ext_f16_process_tile and flash_attn_ext_f16_iter so the two can't drift apart.
 template<int ncols1, int nbatch_fa>

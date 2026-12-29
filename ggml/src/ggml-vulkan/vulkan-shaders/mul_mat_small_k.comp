@@ -22,6 +22,9 @@ layout(push_constant) uniform parameter
     uint M_mp; uint ne11_mp; uint ne12_mp; uint r2_mp; uint r3_mp;
     uint M_L; uint ne11_L; uint ne12_L; uint r2_L; uint r3_L;
     uint total;
+#ifdef EPILOGUE
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 } p;
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
@@ -35,6 +38,9 @@ layout(binding = 1, std430) readonly buffer B { float data_b[]; };
 layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
 
 #include "dequant_funcs.glsl"
+
+#define STORE_DEFAULT(idx, value) data_d[p.d_offset + (idx)] = (value)
+#include "store_hook.glsl"
 
 void main() {
     const uint step = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
@@ -65,6 +71,6 @@ void main() {
                 b_idx += p.nb10;
             }
         }
-        data_d[p.d_offset + idx] = sum;
+        store_result(idx, sum);
     }
 }
