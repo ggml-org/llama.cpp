@@ -1154,13 +1154,13 @@ server_tokens process_mtmd_prompt(
 server_tokens tokenize_chat_prompt(
         const llama_vocab * vocab,
         mtmd_context * mctx,
-        const common_chat_session & session,
+        const common_chat_params & chat,
         const std::vector<raw_buffer> & files,
         bool chat_input_special,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
     // with chat_input_special, the whole prompt is one template part
-    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(chat.prompt.str()) : chat.prompt;
 
     if (mctx == nullptr) {
         // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
@@ -1186,7 +1186,7 @@ server_tokens tokenize_chat_prompt(
         bool        is_media;
     };
     std::vector<segment> segs;
-    const std::string & marker = session.media_marker();
+    const std::string & marker = chat.media_marker;
     for (const auto & part : prompt.parts) {
         size_t start = 0;
         if (!marker.empty()) {
@@ -1544,7 +1544,7 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session,
+    common_chat_params & out_chat,
     bool allow_media_marker_parts)
 {
     json llama_params;
@@ -1730,12 +1730,11 @@ json oaicompat_chat_params_parse(
     inputs.force_pure_content = opt.force_pure_content;
 
     // Apply chat template to the list of messages
-    common_chat_session_params session_params;
-    session_params.echo = json_value(body, "echo", false);
-    session_params.media_marker = media_marker;
-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    out_chat = common_chat_templates_apply(opt.tmpls.get(), inputs, vocab);
+    out_chat.echo         = json_value(body, "echo", false);
+    out_chat.media_marker = media_marker;
 
-    llama_params["prompt"] = out_session.prompt().str();
+    llama_params["prompt"] = out_chat.prompt.str();
 
     // Reasoning budget: pass parameters through to sampling layer
     {
@@ -1745,10 +1744,10 @@ json oaicompat_chat_params_parse(
             reasoning_budget = opt.reasoning_budget;
         }
 
-        if (!out_session.thinking_end_tags().empty()) {
+        if (!out_chat.thinking_end_tags.empty()) {
             llama_params["reasoning_budget_tokens"] = reasoning_budget;
-            llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
-            llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
+            llama_params["reasoning_budget_start_tag"] = out_chat.thinking_start_tag;
+            llama_params["reasoning_budget_end_tags"] = out_chat.thinking_end_tags;
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
             llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
         }
@@ -1775,11 +1774,11 @@ json oaicompat_chat_params_parse(
         }
     }
 
-    // the session owns these, the server applies them with server_task::apply_chat_session()
+    // the chat params own these, the server applies them with server_task::apply_chat()
     for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {
         llama_params.erase(key);
     }
-    if (!out_session.grammar().empty()) {
+    if (!out_chat.grammar.empty()) {
         llama_params.erase("grammar");
         llama_params.erase("json_schema");
     }

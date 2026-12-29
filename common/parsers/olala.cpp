@@ -25,7 +25,6 @@ common_chat_params olala_dialect::init(
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
     data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs);
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
     data.thinking_start_tag = "<|channel_start|>analysis<|content|>";

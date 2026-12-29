@@ -266,7 +266,7 @@ struct realtime_conversation {
     }
 
     // sampling of a response: the server defaults, with the tool call grammar of chat
-    common_params_sampling response_sampling(const common_chat_session * chat) const {
+    common_params_sampling response_sampling(const common_chat_params * chat) const {
         common_params_sampling sampling = deps.params.sampling;
         if (chat) {
             chat->apply_sampling(sampling);
@@ -637,7 +637,7 @@ struct realtime_conversation {
         response.voice    = out_voice;
 
         // with tools, the output goes through the tool call parser of the chat template and its grammar
-        std::optional<common_chat_session> chat;
+        std::optional<common_chat_params> chat;
         if (!tools.empty()) {
             common_chat_msg user;
             user.role    = "user";
@@ -646,7 +646,7 @@ struct realtime_conversation {
             inputs.tool_choice         = choice;
             inputs.parallel_tool_calls = true;
             try {
-                chat.emplace(deps.meta.chat_params.tmpls.get(), deps.vocab, inputs);
+                chat = common_chat_templates_apply(deps.meta.chat_params.tmpls.get(), inputs, deps.vocab);
             } catch (const std::exception & e) {
                 send_error(std::string("response.create: ") + e.what(), "server_error");
                 return;
@@ -666,7 +666,7 @@ struct realtime_conversation {
     }
 
     // the results that follow belong to a new response
-    void open_response(mtmd_helper_gen_audio_out_mode mode, common_chat_session * chat = nullptr) {
+    void open_response(mtmd_helper_gen_audio_out_mode mode, const common_chat_params * chat = nullptr) {
         std::lock_guard<std::mutex> lock(mutex);
         response_id      = "resp_" + random_string();
         response_item_id = "item_" + random_string();
@@ -679,7 +679,7 @@ struct realtime_conversation {
         call_items.clear();
         parse.reset();
         if (chat) {
-            parse.emplace(std::move(*chat));
+            parse.emplace(chat->start_session());
         }
         send_event({{"type", "response.created"}, {"response", {{"id", response_id}, {"object", "realtime.response"},
                     {"status", "in_progress"}, {"output_modalities", output_modalities_json(mode)}, {"output", json::array()}}}});

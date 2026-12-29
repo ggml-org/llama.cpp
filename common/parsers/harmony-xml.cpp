@@ -25,7 +25,6 @@ common_chat_params harmony_xml_dialect::init(
         { COMMON_CHAT_ROLE_SYSTEM,    "<|start|>system"    },
     };
 
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
     data.thinking_start_tag = "<|channel|>analysis<|message|>";

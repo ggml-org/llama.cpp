@@ -52,7 +52,6 @@ common_chat_params gpt_oss_dialect::init(
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>functions" },
     };
 
-    data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
     data.thinking_start_tag = "<|channel|>analysis<|message|>";

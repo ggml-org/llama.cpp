@@ -535,18 +535,18 @@ void server_response_reader::post_task(server_task && task, bool front) {
     queue_tasks.post(std::move(task), front);
 }
 
-void server_response_reader::post_tasks(std::vector<server_task> && tasks, const common_chat_session & session, bool front) {
+void server_response_reader::post_tasks(std::vector<server_task> && tasks, const common_chat_params & chat, bool front) {
     GGML_ASSERT(id_tasks.empty() && "post_tasks() can only be called once per reader");
     id_tasks = server_task::get_list_id(tasks);
     states.reserve(tasks.size());
     size_t index = 0;
     for (auto & task : tasks) {
         task.index = index++;
-        states.push_back(task_result_state(session));
+        states.emplace_back(chat.start_session());
         // for child tasks
         for (auto & child_task : task.child_tasks) {
             child_task.index = index++;
-            states.push_back(task_result_state(session));
+            states.emplace_back(chat.start_session());
         }
     }
     GGML_ASSERT(states.size() == id_tasks.size());

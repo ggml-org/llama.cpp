@@ -14,7 +14,7 @@ describe('ParameterSyncService', () => {
 			};
 			const result = ParameterSyncService.extractServerDefaults({
 				...mockServerParams,
-				chat_format: '',
+				chat_dialect: '',
 				dry_allowed_length: 2,
 				dry_base: 1.75,
 				dry_multiplier: 0.0,
@@ -76,7 +76,7 @@ describe('ParameterSyncService', () => {
 			};
 			const result = ParameterSyncService.extractServerDefaults({
 				...mockServerParams,
-				chat_format: '',
+				chat_dialect: '',
 				dry_allowed_length: 2,
 				dry_base: 1.75,
 				dry_multiplier: 0.0,

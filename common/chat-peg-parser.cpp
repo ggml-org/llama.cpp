@@ -5,6 +5,7 @@
 #include "peg-parser.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 
 using ordered_json = common_json;
@@ -67,8 +68,7 @@ static int json_brace_depth(const std::string & s) {
     return depth;
 }
 
-// JSON-escape a string and return the inner content (without surrounding quotes).
-static std::string escape_json_string_inner(const std::string & s) {
+std::string common_chat_escape_json_string_inner(const std::string & s) {
     std::string escaped = ordered_json(s).dump();
     if (escaped.size() >= 2 && escaped.front() == '"' && escaped.back() == '"') {
         return escaped.substr(1, escaped.size() - 2);
@@ -133,7 +133,7 @@ static std::string normalize_quotes_to_json(const std::string & input) {
 
         // Models can emit raw control characters inside string literals; escape them to keep the JSON valid.
         if ((in_single_quoted || in_double_quoted) && static_cast<unsigned char>(c) < 0x20) {
-            result += escape_json_string_inner(std::string(1, c));
+            result += common_chat_escape_json_string_inner(std::string(1, c));
             continue;
         }
 
@@ -421,7 +421,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
                 value_to_add          = "\"";
                 closing_quote_pending = true;
             }
-            value_to_add += escape_json_string_inner(value_content);
+            value_to_add += common_chat_escape_json_string_inner(value_content);
         } else if (!value_content.empty()) {
             // Pythonic scalars/containers -> JSON.
             value_to_add += normalize_container_value(value_content);
@@ -972,278 +972,63 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
     return force_tool_calls ? section : optional(section);
 }
 
-void common_chat_peg_gemma4_mapper::from_ast(const common_peg_ast_arena & arena, const common_peg_parse_result & result) {
-    for (const auto & node : result.nodes) {
-        visit(arena, node);
-    }
+static const common_peg_arena & default_peg_arena() {
+    static const auto arena =
+        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
+    return arena;
 }
 
-using gemma4 = common_chat_peg_gemma4_mapper;
+common_chat_parser::common_chat_parser(common_peg_arena arena, common_chat_ast_mapper mapper) :
+    arena_(arena.empty() ? default_peg_arena() : std::move(arena)),
+    mapper_(std::move(mapper)) {}
 
-// Collects the nearest descendants carrying tag, looking through the rules the parser
-// wraps around the tagged nodes.
-static void gemma4_collect(const common_peg_ast_arena & arena, const common_peg_ast_node & node, const std::string & tag, std::vector<common_peg_ast_id> & out) {
-    for (auto child_id : node.children) {
-        const auto & child = arena.get(child_id);
-        if (child.tag == tag) {
-            out.push_back(child_id);
+common_chat_parse_result common_chat_parser::parse(const common_chat_input & input,
+                                                   bool                      is_partial,
+                                                   bool                      debug) {
+    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    if (!is_partial) {
+        flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+    }
+    if (debug) {
+        flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
+    }
+
+    common_peg_parse_context ctx(input.text, input.tokens, flags);
+    auto parse_result = arena_.parse(ctx);
+
+    auto map_ast = [&](common_chat_msg & msg) {
+        if (mapper_) {
+            mapper_(msg, ctx.ast, parse_result);
         } else {
-            gemma4_collect(arena, child, tag, out);
+            common_chat_peg_mapper(msg).from_ast(ctx.ast, parse_result);
         }
-    }
-}
+    };
 
-static std::string gemma4_to_json(const common_peg_ast_arena & arena, common_peg_ast_id id) {
-    const auto & node = arena.get(id);
+    if (parse_result.fail()) {
+        // During partial parsing, return partial results if any AST nodes were captured
+        // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
+        if (is_partial && parse_result.end > 0) {
+            common_chat_msg msg;
+            msg.role = "assistant";
+            map_ast(msg);
 
-    if (node.text.empty()) {
-        return "";
-    }
-
-    if (node.tag == gemma4::NUMBER || node.tag == gemma4::BOOL || node.tag == gemma4::NULL_) {
-        return std::string(node.text);
-    }
-
-    if (node.tag == gemma4::STRING_CONTENT) {
-        return escape_json_string_inner(node.sanitized_text());
-    }
-
-    if (node.tag == gemma4::STRING) {
-        std::string result = "\"";
-        for (auto child_id : node.children) {
-            result += gemma4_to_json(arena, child_id);
-        }
-        if (!node.is_partial) {
-            result += "\"";
-        }
-        return result;
-    }
-
-    if (node.tag == gemma4::ARRAY) {
-        std::string result = "[";
-        for (size_t i = 0; i < node.children.size(); i++) {
-            if (i > 0) {
-                result += ',';
+            if (ctx.is_debug()) {
+                fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
+                fflush(stderr);
             }
-            result += gemma4_to_json(arena, node.children[i]);
+            return { std::move(msg), true, 0 };
         }
-        if (!node.is_partial) {
-            result += ']';
-        }
-        return result;
+        return { {}, false, parse_result.end };
     }
 
-    if (node.tag == gemma4::DICT_KEY) {
-        auto name_id = arena.find_by_tag(node, gemma4::DICT_KEY_NAME);
+    common_chat_msg msg;
+    msg.role = "assistant";
+    map_ast(msg);
 
-        std::string result = "\"";
-        if (name_id != COMMON_PEG_INVALID_AST_ID) {
-            result += escape_json_string_inner(std::string(arena.get(name_id).text));
-        }
-        if (!node.is_partial) {
-            result += "\":";
-        }
-        return result;
+    if (ctx.is_debug()) {
+        fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
+        fflush(stderr);
     }
 
-    if (node.tag == gemma4::DICT) {
-        std::vector<common_peg_ast_id> members;
-        gemma4_collect(arena, node, gemma4::DICT_KV, members);
-
-        std::string result = "{";
-        for (size_t i = 0; i < members.size(); i++) {
-            if (i > 0) {
-                result += ',';
-            }
-            result += gemma4_to_json(arena, members[i]);
-        }
-        if (!node.is_partial) {
-            result += '}';
-        }
-        return result;
-    }
-
-    // members, rules and other wrappers
-    std::string result;
-    for (auto child_id : node.children) {
-        result += gemma4_to_json(arena, child_id);
-    }
-    return result;
-}
-
-void common_chat_peg_gemma4_mapper::visit(const common_peg_ast_arena & arena, common_peg_ast_id id) {
-    const auto & node = arena.get(id);
-
-    if (node.tag == "reasoning") {
-        result.reasoning_content += node.sanitized_text();
-        return;
-    }
-
-    if (node.tag == "content") {
-        result.content += node.sanitized_text();
-        return;
-    }
-
-    if (node.tag == "tool") {
-        auto name_id = arena.find_by_tag(node, "tool-name");
-        auto args_id = arena.find_by_tag(node, "tool-args");
-
-        if (name_id != COMMON_PEG_INVALID_AST_ID && args_id != COMMON_PEG_INVALID_AST_ID) {
-            const auto & name_node = arena.get(name_id);
-            const auto & args_node = arena.get(args_id);
-
-            if (!name_node.is_partial) {
-                common_chat_tool_call call;
-                call.name = std::string(name_node.text);
-                if (!args_node.children.empty()) {
-                    call.arguments = gemma4_to_json(arena, args_node.children[0]);
-                }
-                result.tool_calls.push_back(call);
-            }
-        }
-
-        return;
-    }
-
-    for (auto child_id : node.children) {
-        visit(arena, child_id);
-    }
-}
-
-static void minimax_m3_collect(const common_peg_ast_arena &     arena,
-                               const common_peg_ast_node &      node,
-                               const std::string &              tag,
-                               std::vector<common_peg_ast_id> & out) {
-    for (auto child_id : node.children) {
-        const auto & child = arena.get(child_id);
-        if (child.tag == tag) {
-            out.push_back(child_id);
-        } else {
-            minimax_m3_collect(arena, child, tag, out);
-        }
-    }
-}
-
-static common_peg_ast_id minimax_m3_value_of(const common_peg_ast_arena & arena, const common_peg_ast_node & node) {
-    for (auto child_id : node.children) {
-        const auto & tag = arena.get(child_id).tag;
-        if (tag == common_chat_peg_builder::TOOL_ARG_VALUE ||
-            tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE ||
-            tag == common_chat_peg_minimax_m3_mapper::TOOL_ARG_OBJECT ||
-            tag == common_chat_peg_minimax_m3_mapper::TOOL_ARG_ARRAY) {
-            return child_id;
-        }
-    }
-    return COMMON_PEG_INVALID_AST_ID;
-}
-
-static std::string minimax_m3_value_to_json(const common_peg_ast_arena & arena, common_peg_ast_id id, bool closed);
-
-static std::string minimax_m3_member_to_json(const common_peg_ast_arena & arena, const common_peg_ast_node & node) {
-    auto name_id = arena.find_by_tag(node, common_chat_peg_builder::TOOL_ARG_NAME);
-    if (name_id == COMMON_PEG_INVALID_AST_ID) {
-        return "";
-    }
-
-    return ordered_json(arena.get(name_id).text).dump() + ":" +
-           minimax_m3_value_to_json(arena, minimax_m3_value_of(arena, node), !node.is_partial);
-}
-
-static std::string minimax_m3_container_to_json(const common_peg_ast_arena & arena,
-                                                const common_peg_ast_node & node,
-                                                bool                        is_object,
-                                                bool                        closed) {
-    const std::string tag = is_object ? common_chat_peg_builder::TOOL_ARG
-                                      : common_chat_peg_minimax_m3_mapper::TOOL_ARG_ITEM;
-
-    std::vector<common_peg_ast_id> entries;
-    minimax_m3_collect(arena, node, tag, entries);
-
-    std::string result = is_object ? "{" : "[";
-
-    bool add_comma = false;
-    for (auto entry_id : entries) {
-        const auto & entry = arena.get(entry_id);
-
-        std::string text;
-        if (is_object) {
-            text = minimax_m3_member_to_json(arena, entry);
-        } else {
-            text = minimax_m3_value_to_json(arena, minimax_m3_value_of(arena, entry), !entry.is_partial);
-        }
-
-        if (text.empty()) {
-            continue;
-        }
-
-        if (add_comma) {
-            result += ",";
-        }
-        add_comma = true;
-        result += text;
-    }
-
-    if (closed) {
-        result += is_object ? "}" : "]";
-    }
-    return result;
-}
-
-static std::string minimax_m3_value_to_json(const common_peg_ast_arena & arena, common_peg_ast_id id, bool closed) {
-    if (id == COMMON_PEG_INVALID_AST_ID) {
-        return "";
-    }
-
-    const auto & node = arena.get(id);
-
-    if (node.tag == common_chat_peg_minimax_m3_mapper::TOOL_ARG_OBJECT) {
-        return minimax_m3_container_to_json(arena, node, /* is_object = */ true, closed);
-    }
-
-    if (node.tag == common_chat_peg_minimax_m3_mapper::TOOL_ARG_ARRAY) {
-        return minimax_m3_container_to_json(arena, node, /* is_object = */ false, closed);
-    }
-
-    if (node.tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE) {
-        return "\"" + escape_json_string_inner(node.sanitized_text()) + (closed ? "\"" : "");
-    }
-
-    // Numbers and booleans are written verbatim by the template
-    return std::string(node.text);
-}
-
-void common_chat_peg_minimax_m3_mapper::from_ast(const common_peg_ast_arena &    arena,
-                                                 const common_peg_parse_result & result) {
-    for (const auto & node : result.nodes) {
-        visit(arena, node);
-    }
-}
-
-void common_chat_peg_minimax_m3_mapper::visit(const common_peg_ast_arena & arena, common_peg_ast_id id) {
-    const auto & node = arena.get(id);
-
-    if (node.tag == common_chat_peg_builder::REASONING) {
-        result.reasoning_content += node.sanitized_text();
-        return;
-    }
-
-    if (node.tag == common_chat_peg_builder::CONTENT) {
-        result.content += node.sanitized_text();
-        return;
-    }
-
-    if (node.tag == common_chat_peg_builder::TOOL) {
-        auto name_id = arena.find_by_tag(node, common_chat_peg_builder::TOOL_NAME);
-        if (name_id != COMMON_PEG_INVALID_AST_ID) {
-            common_chat_tool_call call;
-            call.name      = std::string(arena.get(name_id).text);
-            call.arguments = minimax_m3_container_to_json(arena, node, /* is_object = */ true, !node.is_partial);
-            result.tool_calls.push_back(call);
-        }
-        return;
-    }
-
-    for (auto child_id : node.children) {
-        visit(arena, child_id);
-    }
+    return { std::move(msg), true, 0 };
 }
