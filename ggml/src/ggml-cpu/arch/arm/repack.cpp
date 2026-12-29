@@ -116,10 +116,7 @@ static inline int8x16_t ggml_dup_high_s64(int8x16_t v) {
     return vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(v), vreinterpretq_s64_s8(v)));
 }
 
-// Emit smlal2/smull2 directly on Clang. The generic intrinsics lower to
-// ext + smlal/smull when the other operand is a duplicated vector; GCC
-// already emits smlal2/smull2. The asm is pure register arithmetic with
-// no memory clobber.
+// Clang 18 inserts ext for duplicated operands; use high-half instructions directly.
 #if defined(__clang__)
 static inline int16x8_t ggml_vmlal_high_s8(int16x8_t acc, int8x16_t a, int8x16_t b) {
     __asm__("smlal2 %0.8h, %1.16b, %2.16b" : "+w"(acc) : "w"(a), "w"(b));
@@ -204,8 +201,7 @@ static inline int32x4_t ggml_hsum_4x_s32(const int32x4_t * acc) {
 }
 
 #if defined(__clang__)
-// One k iteration of the q4_0 4x8 GEMM block. k is a compile-time constant
-// when called from the unrolled loop.
+// One k iteration of the q4_0 4x8 GEMM block, with constant k.
 static inline void ggml_gemm_q4_0_k(int16x8_t sum[4][4],
                                     const block_q4_0x4 * b,
                                     const block_q8_0x4 * a,
@@ -2988,7 +2984,6 @@ void ggml_gemv_q8_0_4x8_q8_0(int                        n,
         for (int b = 0; b < nb; b++) {
             int32x4_t sum[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
 
-            // Unrolled k = 0,1 and k = 2,3.
             const int8x16x4_t w0 = vld1q_s8_x4(b_ptr->qs + 0);
             const int8x16x4_t w1 = vld1q_s8_x4(b_ptr->qs + 64);
             const int8x16x2_t a  = vld1q_s8_x2(a_ptr->qs);
