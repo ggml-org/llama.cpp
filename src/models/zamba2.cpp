@@ -14,7 +14,7 @@ void llama_model_zamba2::load_arch_hparams(llama_model_loader & ml) {
     switch (hparams.n_layer()) {
         case 38: type = LLM_TYPE_1B; break;
         case 54: type = LLM_TYPE_3B; break;
-        case 76: type = LLM_TYPE_7B; break;
+        case 81: type = LLM_TYPE_7B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
 
