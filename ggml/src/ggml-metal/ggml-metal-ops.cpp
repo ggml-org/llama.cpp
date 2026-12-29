@@ -823,6 +823,33 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_f32_pair(ggml_metal_op_t ctx, int idx, const ggml_metal_fusion * fusion) {
+    const ggml_tensor * a = ctx->node(idx);
+    const ggml_tensor * b = ctx->node(idx + 1);
+    const bool sigmoid_mul = ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SIGMOID_MUL;
+    const ggml_tensor * y = sigmoid_mul ? b->src[0] : a->src[1];
+
+    ctx->count_fusions(fusion);
+
+    auto enc = ctx->enc;
+    auto pipeline = ggml_metal_library_get_pipeline_f32_pair(ctx->lib, sigmoid_mul);
+    uint32_t count = (uint32_t) ggml_nelements(b);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &count, sizeof(count), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(y), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(b), 3);
+    if (!sigmoid_mul) {
+        float scale = ggml_get_op_params_f32(b, 0);
+        ggml_metal_encoder_set_bytes(enc, &scale, sizeof(scale), 4);
+    }
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (count + 255) / 256, 1, 1, 256, 1, 1);
+
+    return 2;
+}
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -831,6 +858,9 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SIGMOID_MUL) {
+            return ggml_metal_op_f32_pair(ctx, idx, fusion);
+        }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
             return ggml_metal_op_topk_moe(ctx, idx);
         }
@@ -4534,6 +4564,10 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         int n = 1;
         fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
         n_fuse = n;
+
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_ADD_SCALE) {
+            return ggml_metal_op_f32_pair(ctx, idx, fusion);
+        }
 
         // snake activation autofuse: mul -> sin -> sqr -> mul -> add
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SNAKE) {

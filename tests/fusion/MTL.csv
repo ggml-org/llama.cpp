@@ -4,6 +4,7 @@ afmoe               ,1   ,any     ,MUL+ADD                     ,      2
 afmoe               ,1   ,any     ,RMS_NORM+MUL                ,      9
 afmoe               ,1   ,any     ,RMS_NORM+MUL+ADD            ,      4
 afmoe               ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+afmoe               ,1   ,any     ,UNARY+MUL                   ,      2
 aion                ,0   ,any     ,RMS_NORM+MUL                ,     17
 apertus             ,0   ,any     ,RMS_NORM+MUL                ,      9
 arcee               ,0   ,any     ,RMS_NORM+MUL                ,      5
@@ -26,6 +27,7 @@ bailingmoe3         ,1   ,any     ,RMS_NORM+MUL                ,      8
 bailingmoe3         ,1   ,any     ,RMS_NORM+SCALE              ,      2
 bailingmoe3         ,1   ,any     ,SSM_CONV+UNARY              ,      3
 bailingmoe3         ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+bailingmoe3         ,1   ,any     ,UNARY+MUL                   ,      1
 beam                ,1   ,any     ,MUL+ADD                     ,      6
 beam                ,1   ,any     ,RMS_NORM+MUL                ,     25
 bienenelfe1         ,1   ,any     ,MUL+ADD                     ,      4
@@ -45,6 +47,7 @@ cogvlm              ,0   ,any     ,RMS_NORM+MUL                ,      5
 cohere2             ,0   ,any     ,ADD+ADD                     ,      1
 cohere2             ,0   ,any     ,NORM+MUL                    ,      3
 cohere2moe          ,1   ,any     ,ADD+ADD                     ,      1
+cohere2moe          ,1   ,any     ,ADD+SCALE                   ,      1
 cohere2moe          ,1   ,any     ,MUL+ADD                     ,      2
 cohere2moe          ,1   ,any     ,RMS_NORM+MUL                ,      3
 command-r           ,0   ,any     ,ADD+ADD                     ,      1
@@ -137,20 +140,30 @@ glm5-next           ,1   ,any     ,NORM+MUL+ADD                ,      1
 glm5-next           ,1   ,any     ,RMS_NORM+MUL                ,      8
 glm5-next           ,1   ,any     ,RMS_NORM+SCALE              ,      2
 glm5-next           ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+glm5-next           ,1   ,any     ,UNARY+MUL                   ,      1
 gpt-oss             ,1   ,any     ,MUL+ADD                     ,      4
 gpt-oss             ,1   ,any     ,RMS_NORM+MUL                ,      5
 gpt2                ,0   ,any     ,NORM+MUL+ADD                ,      5
 gptneox             ,0   ,any     ,NORM+MUL+ADD                ,      5
+granite             ,0   ,decode  ,ADD+SCALE                   ,      3
 granite             ,0   ,any     ,RMS_NORM+MUL                ,      5
+granite             ,1   ,prefill ,ADD+SCALE                   ,      2
+granite             ,1   ,decode  ,ADD+SCALE                   ,      3
 granite             ,1   ,any     ,MUL+ADD                     ,      4
 granite             ,1   ,any     ,RMS_NORM+MUL                ,      5
 granite             ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
+granite_swa         ,0   ,decode  ,ADD+SCALE                   ,      3
 granite_swa         ,0   ,any     ,RMS_NORM+MUL                ,      5
+granitehybrid       ,0   ,decode  ,ADD+SCALE                   ,      3
 granitehybrid       ,0   ,any     ,RMS_NORM+MUL                ,      6
+granitemoe          ,0   ,decode  ,ADD+SCALE                   ,      3
 granitemoe          ,0   ,any     ,RMS_NORM+MUL                ,      5
+granitemoe          ,1   ,prefill ,ADD+SCALE                   ,      2
+granitemoe          ,1   ,decode  ,ADD+SCALE                   ,      3
 granitemoe          ,1   ,any     ,MUL+ADD                     ,      4
 granitemoe          ,1   ,any     ,RMS_NORM+MUL                ,      5
 granitemoe          ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
+grok                ,1   ,any     ,ADD+SCALE                   ,      2
 grok                ,1   ,any     ,MUL+ADD                     ,      4
 grok                ,1   ,any     ,RMS_NORM+MUL                ,      5
 grok                ,1   ,any     ,RMS_NORM+MUL+ADD            ,      4
@@ -158,6 +171,7 @@ grok                ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,
 grovemoe            ,1   ,any     ,ADD+ADD                     ,      2
 grovemoe            ,1   ,any     ,MUL+ADD                     ,      8
 grovemoe            ,1   ,any     ,RMS_NORM+MUL                ,      9
+hrm_text            ,0   ,any     ,UNARY+MUL                   ,      6
 hunyuan-dense       ,0   ,any     ,RMS_NORM+MUL                ,      9
 hunyuan-moe         ,1   ,any     ,ADD+ADD                     ,      2
 hunyuan-moe         ,1   ,any     ,MUL+ADD                     ,      4
@@ -172,12 +186,16 @@ hy_v4               ,1   ,any     ,MUL+ADD                     ,      2
 hy_v4               ,1   ,any     ,NORM+MUL+ADD                ,      1
 hy_v4               ,1   ,any     ,RMS_NORM+MUL                ,      9
 hy_v4               ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      1
+hy_v4               ,1   ,any     ,UNARY+MUL                   ,      2
 hy_v4_flash         ,1   ,any     ,MUL+ADD                     ,      6
 hy_v4_flash         ,1   ,any     ,RMS_NORM+MUL                ,     32
 hy_v4_flash         ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      3
+hy_v4_flash         ,1   ,any     ,UNARY+MUL                   ,      4
+inkling2            ,1   ,any     ,ADD+SCALE                   ,     12
 inkling2            ,1   ,any     ,MUL+ADD                     ,      6
 inkling2            ,1   ,any     ,RMS_NORM+MUL                ,     10
 inkling2            ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+SCALE+DIV+SCALE,      3
+inkling2            ,1   ,any     ,UNARY+MUL                   ,      3
 internlm2           ,0   ,any     ,RMS_NORM+MUL                ,      5
 jais                ,0   ,any     ,NORM+MUL+ADD                ,      5
 jais2               ,0   ,any     ,NORM+MUL+ADD                ,      5
@@ -192,18 +210,21 @@ kimi-k3             ,1   ,any     ,MUL+ADD                     ,      2
 kimi-k3             ,1   ,any     ,RMS_NORM+MUL                ,     17
 kimi-k3             ,1   ,any     ,RMS_NORM+SCALE              ,      2
 kimi-k3             ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+kimi-k3             ,1   ,any     ,UNARY+MUL                   ,      5
 kimi-k31            ,1   ,any     ,GATED_DELTA_NET+CPY         ,      1
 kimi-k31            ,1   ,any     ,MUL+ADD                     ,      2
 kimi-k31            ,1   ,any     ,NORM+MUL+ADD                ,      1
 kimi-k31            ,1   ,any     ,RMS_NORM+MUL                ,     17
 kimi-k31            ,1   ,any     ,RMS_NORM+SCALE              ,      2
 kimi-k31            ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
+kimi-k31            ,1   ,any     ,UNARY+MUL                   ,      5
 kimi-linear         ,1   ,any     ,ADD+ADD                     ,      1
 kimi-linear         ,1   ,any     ,GATED_DELTA_NET+CPY         ,      1
 kimi-linear         ,1   ,any     ,MUL+ADD                     ,      2
 kimi-linear         ,1   ,any     ,RMS_NORM+MUL                ,      7
 kimi-linear         ,1   ,any     ,RMS_NORM+SCALE              ,      2
 kimi-linear         ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      1
+kimi-linear         ,1   ,any     ,UNARY+MUL                   ,      1
 laguna              ,1   ,any     ,ADD+ADD                     ,      1
 laguna              ,1   ,any     ,MUL+ADD                     ,      2
 laguna              ,1   ,any     ,RMS_NORM+MUL                ,      9
@@ -242,7 +263,9 @@ metis16             ,1   ,any     ,RMS_NORM+MUL                ,     11
 mimo2               ,1   ,any     ,MUL+ADD                     ,      4
 mimo2               ,1   ,any     ,RMS_NORM+MUL                ,      5
 mimo2               ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
+minicpm             ,0   ,decode  ,ADD+SCALE                   ,      3
 minicpm             ,0   ,any     ,RMS_NORM+MUL                ,      5
+minicpm             ,1   ,decode  ,ADD+SCALE                   ,      1
 minicpm             ,1   ,any     ,MUL+ADD                     ,      4
 minicpm             ,1   ,any     ,RMS_NORM+MUL                ,      5
 minicpm             ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
@@ -251,6 +274,7 @@ minicpm5_moe        ,1   ,any     ,ADD+ADD                     ,      1
 minicpm5_moe        ,1   ,any     ,MUL+ADD                     ,      2
 minicpm5_moe        ,1   ,any     ,RMS_NORM+MUL                ,      5
 minicpm5_moe        ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV+SCALE,      1
+minicpm5_moe        ,1   ,any     ,UNARY+MUL                   ,      2
 minimax-01          ,1   ,any     ,MUL+ADD                     ,      4
 minimax-01          ,1   ,any     ,RMS_NORM+MUL                ,      6
 minimax-01          ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
@@ -277,10 +301,12 @@ moshi               ,0   ,any     ,RMS_NORM+MUL                ,      5
 mpt                 ,0   ,any     ,NORM+MUL+ADD                ,      5
 muse-glimmer        ,0   ,any     ,RMS_NORM+MUL                ,      9
 muse-glimmer        ,0   ,any     ,RMS_NORM+MUL+ADD            ,      4
+muse-glimmer        ,0   ,any     ,UNARY+MUL                   ,      2
 muse-spark          ,1   ,any     ,MUL+ADD                     ,      2
 muse-spark          ,1   ,any     ,RMS_NORM+MUL                ,     11
 muse-spark          ,1   ,any     ,RMS_NORM+MUL+ADD            ,      4
 muse-spark          ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
+muse-spark          ,1   ,any     ,UNARY+MUL                   ,      2
 nanbeige            ,0   ,any     ,RMS_NORM+MUL                ,      5
 nemotron            ,0   ,any     ,NORM+MUL+ADD                ,      5
 nemotron_h          ,0   ,any     ,RMS_NORM+MUL                ,      5
@@ -350,15 +376,18 @@ qwen4exp            ,1   ,any     ,RMS_NORM+MUL                ,     13
 qwen4exp            ,1   ,any     ,RMS_NORM+SCALE              ,      2
 qwen4exp            ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
 qwen4exp            ,1   ,any     ,SSM_CONV+UNARY              ,      1
+qwen4exp            ,1   ,any     ,UNARY+MUL                   ,      2
 raon1               ,1   ,any     ,ADD+ADD+ADD                 ,      1
 raon1               ,1   ,any     ,GATED_DELTA_NET+CPY         ,      1
 raon1               ,1   ,any     ,MUL+ADD                     ,      2
 raon1               ,1   ,any     ,RMS_NORM+MUL                ,      8
 raon1               ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS+SUM_ROWS+SCALE+DIV,      1
+raon1               ,1   ,any     ,UNARY+MUL                   ,      5
 refact              ,0   ,any     ,RMS_NORM+MUL                ,      5
 refact              ,1   ,any     ,RMS_NORM+MUL                ,      5
 ricursive           ,0   ,any     ,RMS_NORM+MUL                ,      9
 ricursive           ,0   ,any     ,RMS_NORM+MUL+ADD            ,      4
+ricursive           ,0   ,any     ,UNARY+MUL                   ,      2
 rnd1                ,1   ,any     ,MUL+ADD                     ,      4
 rnd1                ,1   ,any     ,RMS_NORM+MUL                ,      9
 rnd1                ,1   ,any     ,SOFT_MAX+ARGSORT+GET_ROWS+SUM_ROWS+CLAMP+DIV,      2
@@ -377,6 +406,7 @@ xing4_0             ,1   ,any     ,MUL+ADD                     ,      2
 xing4_0             ,1   ,any     ,RMS_NORM+MUL                ,      9
 xing4_0             ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
 xverse              ,0   ,any     ,RMS_NORM+MUL                ,      5
+zaya1               ,1   ,decode  ,ADD+SCALE                   ,      2
 zaya1               ,1   ,any     ,RMS_NORM+MUL                ,      7
 zonos3              ,1   ,any     ,GATED_DELTA_NET+CPY         ,      1
 zonos3              ,1   ,any     ,MUL+ADD                     ,      2
