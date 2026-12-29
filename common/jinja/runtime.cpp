@@ -665,11 +665,10 @@ value for_statement::execute_impl(context & ctx) const {
 
     auto result = mk_val<value_array>();
 
-    auto changed_args = std::make_shared<std::vector<value>>();
-    auto changed_fn = mk_val<value_func>("loop.changed", [first_call = true, changed_args = std::move(changed_args)](const func_args & args) mutable -> value {
+    auto changed_fn = mk_val<value_func>("loop.changed", [first_call = true, changed_args = std::make_shared<std::vector<value>>()](const func_args & args) mutable -> value {
         args.ensure_kwargs();
         auto & updated_args = args.get_args();
-        bool changed = first_call || !std::equal((*changed_args).begin(), (*changed_args).end(), updated_args.begin(), updated_args.end(), [](const value & a, const value & b) { return *a == *b; });
+        bool changed = first_call || !std::equal((*changed_args).begin(), (*changed_args).end(), updated_args.begin(), updated_args.end(), value_equivalence());
 
         first_call = false;
         if (changed) {
