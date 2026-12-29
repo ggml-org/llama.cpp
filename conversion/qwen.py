@@ -206,6 +206,10 @@ class Qwen3Model(Qwen2Model):
         if self._is_qwen3_reranker():
             self._find_rerank_config()
 
+    def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
+        yield from super().generate_extra_tensors()
+        yield from self.generate_llama3_rope_freqs()
+
     def _is_qwen3_reranker(self) -> bool:
         readme_path = self.dir_model / "README.md"
         readme_text = ""
