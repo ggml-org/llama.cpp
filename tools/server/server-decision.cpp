@@ -722,12 +722,12 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && !body.at("state").is_string()) {
         throw std::invalid_argument("\"state\" must be the OCR text");
     }
-    if (body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
+    if (!can_use_videos() && body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
         throw std::invalid_argument("\"videos\" is not supported");
     }
     const size_t max_files = is_lfm3_d1() ? DECISION_MAX_MEDIA_D1 : DECISION_MAX_IMAGES;
-    // "images" and "audio" are aliases of "files"
-    for (const char * key : {"files", "images", "audio"}) {
+    // "images", "audio" and "videos" are aliases of "files", the media are then read grouped by kind
+    for (const char * key : {"files", "images", "audio", "videos"}) {
         if (!body.contains(key) || body.at(key).is_null()) {
             continue;
         }
@@ -766,7 +766,7 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
             } else if (part.is_object() && json_value(part, "type", std::string()) == "input_audio" && part.contains("input_audio")) {
                 const json input_audio = json_value(part, "input_audio", json::object());
                 decision_load_audio(input_audio.contains("data") ? input_audio.at("data") : json_value(input_audio, "url", json()), files, max_files);
-            } else if (is_lfm3_d1() && part.is_object() && json_value(part, "type", std::string()) == "video_url" && part.contains("video_url")) {
+            } else if ((is_lfm3_d1() || can_use_videos()) && part.is_object() && json_value(part, "type", std::string()) == "video_url" && part.contains("video_url")) {
                 const json & video_url = part.at("video_url");
                 decision_load_image(video_url.is_object() && video_url.contains("url") ? video_url.at("url") : video_url, files, max_files);
             } else {
@@ -1824,10 +1824,15 @@ void server_decision_context::fill_task(
         type == COMMON_DECISION_TYPE_H2O_LIGHTNING || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
         if (!media.empty()) {
             // the d1 reference sees the frames of a video as stored, not its soundtrack, and resamples audio with a sinc
+            // the d3 reference decodes a video with OpenCV, which also reads the frames as stored
             mtmd_helper_init_opt opt = init_opt;
             opt.video_params.no_soundtrack   = is_lfm3_d1();
-            opt.video_params.no_pixel_aspect = is_lfm3_d1();
+            opt.video_params.no_pixel_aspect = is_lfm3_d1() || can_use_videos();
             opt.audio_resample_sinc          = is_lfm3_d1();
+            if (can_use_videos()) {
+                // d3 reads its images, then its videos, whichever field they came in
+                media = decision_order_media(media, opt, true);
+            }
             task.tokens = process_mtmd_prompt(mctx, prompt, media, opt);
             set_label_pos();
             return;

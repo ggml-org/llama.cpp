@@ -380,6 +380,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -394,6 +395,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
+        if (arch == LLM_ARCH_GLM_LOOP) {
+            n_layer = 5;
+        }
         if (arch == LLM_ARCH_MISTRAL_LARGE4) {
             n_layer = 4; // cover NoPE, shared indexer and KV sharing layers
         }
@@ -481,9 +485,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_per_layer.reserve(n_layer);
         for (uint32_t il = 0; il < n_layer; il++) {
             // hy_v4_flash: the odd layers are sliding-window, with twice the heads
+            // plamo2: the first layer is recurrent, like in the released models
             n_head_per_layer.push_back(arch == LLM_ARCH_HY_V4_FLASH
                     ? (il % 2 ? 2*n_head : n_head)
-                    : (il == 1 ? 0 : n_head));
+                    : (il == (arch == LLM_ARCH_PLAMO2 ? 0u : 1u) ? 0 : n_head));
         }
         // GLM5 next KDA heads come from the uniform head count, only head_count_kv is per layer.
         if (arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_RAON1_MINI) {
@@ -520,6 +525,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head);
+    } else if (arch == LLM_ARCH_PLAMO2) {
+        // no heads on the first layer, the head size comes from the metadata
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
     } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
@@ -527,6 +536,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -584,6 +594,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>({1, 0, 1, 0, 0}));
+    }
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
     if (arch == LLM_ARCH_AION) {
@@ -1078,7 +1094,7 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
@@ -1087,6 +1103,7 @@ static llama_model_ptr get_model(
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.no_host = no_host;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1102,8 +1119,10 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
+        const size_t moe_cache_host_size = 0) {
+    // a host tier is not used for experts in pinned memory, where a model that is not mapped has its host experts
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1116,6 +1135,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         // the MoE cache is only used for small ubatches
         ctx_params.moe_cache_size = moe_cache_size;
         ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
+        ctx_params.moe_cache_host_size = moe_cache_host_size;
         ctx_params.n_ubatch = 2;
     }
 
@@ -1347,6 +1367,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_BAILINGMOE:
         case LLM_ARCH_BAILINGMOE2:
@@ -1575,11 +1596,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         const llama_model_tensor_buft_override * experts; // where to keep the experts instead of the devices, see host_experts_test
         size_t                          moe_cache_size;
         float                           moe_cache_cpu_share;
+        size_t                          moe_cache_host_size;
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
-                float moe_cache_cpu_share = 0.0f)
+                float moe_cache_cpu_share = 0.0f, size_t moe_cache_host_size = 0)
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts), moe_cache_size(moe_cache_size),
-              moe_cache_cpu_share(moe_cache_cpu_share) {}
+              moe_cache_cpu_share(moe_cache_cpu_share), moe_cache_host_size(moe_cache_host_size) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
@@ -1638,6 +1660,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // once the cache is full, the CPU computes half of the misses from the host experts
                 // the experts of the CPU read zero slots, which take part of the budget: 5 slots are left
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, CPU share", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 2304*1024, 0.5f);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // the misses are read into a host tier between the cache and the experts, which also evicts (6 slots of 288 KiB)
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, host tier", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it, the budget is split between the GPUs
                 if (devices_meta.size() > 1) {
@@ -1724,23 +1749,33 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        if (arch == LLM_ARCH_GLM_LOOP) {
+                            GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 7);
+                            GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 5);
+                        }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";
-                        ggml_backend_reg_t reg = dc.devs.size() == 1 ? ggml_backend_dev_backend_reg(dc.devs.front()) : nullptr;
-                        const bool nemochonk_webgpu = arch == LLM_ARCH_NEMOCHONK && reg != nullptr &&
-                            strcmp(ggml_backend_reg_name(reg), "WebGPU") == 0;
                         // hrm_text repeats its stacks, which accumulates rounding error
-                        const double nmse_max = arch == LLM_ARCH_HRM_TEXT || nemochonk_webgpu ? 5e-4 : 1e-4;
+                        const double nmse_max = arch == LLM_ARCH_HRM_TEXT ? 5e-4 : 1e-4;
                         if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+                        // the host tier served the misses: every expert that was uploaded went through it
+                        if (dc.moe_cache_host_size > 0) {
+                            const auto info = llama_test_get_moe_cache_host_info(model_and_ctx_dev.second.get());
+                            if (info.n_slots == 0 || info.misses == 0 || info.hits + info.misses + info.fallback != info.device_misses) {
+                                test_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m";
+                                snprintf(nmse_str, sizeof(nmse_str), "(tier)");
+                            }
                         }
 
                         // chunked decode matches a single batch only with causal attention over a memory
@@ -1796,7 +1831,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
                                  arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
@@ -1819,7 +1854,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
@@ -2032,7 +2067,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     for (const llm_arch & arch : llama_arch_all()) {
         max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
     }
-    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%6s|%10s|%10s|%10s|%10s|%s\n";
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%7s|%10s|%10s|%10s|%10s|%s\n";
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
@@ -2050,14 +2085,17 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
         if (encode) {
             continue;
         }
-        for (bool moe : {false, true}) {
+        for (int config = 0; config < 4; config++) {
+            const bool moe  = config & 1;
+            // YaRN scales the rotated dims by mscale, which the cached K already carries, a shift must only rotate
+            const bool yarn = config & 2;
             if (moe && !moe_implemented(arch)) {
                 continue;
             }
             if (!moe && moe_mandatory(arch)) {
                 continue;
             }
-            const char * config_name = moe ? "MoE" : "Dense";
+            const char * config_name = yarn ? (moe ? "MoE/Y" : "Dense/Y") : (moe ? "MoE" : "Dense");
 
             // the hidden states of the prefix depend on the absolute position:
             // hunyuan/maincoder apply q/k norm weights after RoPE
@@ -2072,6 +2110,8 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             // different bases, so that a shift using the wrong one is caught
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE).c_str(),     20000.0f);
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
+            // a magnitude factor without YaRN, as in LongRoPE models
+            gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_SCALING_ATTN_FACTOR).c_str(), 1.25f);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
@@ -2091,7 +2131,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
                 continue;
             }
 
-            LOG("|%*s|%6s|", (int) max_arch_name_length, llama_arch_name(arch), config_name);
+            LOG("|%*s|%7s|", (int) max_arch_name_length, llama_arch_name(arch), config_name);
             fflush(stdout);
 
             llama_context_params ctx_params = llama_context_default_params();
@@ -2104,7 +2144,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             ctx_params.type_v          = GGML_TYPE_F32;
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
             // differs from the SWA default, so that a shift using the wrong scale is caught
-            ctx_params.rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_LINEAR;
+            ctx_params.rope_scaling_type = yarn ? LLAMA_ROPE_SCALING_TYPE_YARN : LLAMA_ROPE_SCALING_TYPE_LINEAR;
             ctx_params.rope_freq_scale   = 0.5f;
             kq_capture cap;
             ctx_params.cb_eval           = kq_capture_cb;

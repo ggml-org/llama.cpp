@@ -327,9 +327,10 @@ struct mtmd_model_loader {
                     } break;
                 case PROJECTOR_TYPE_MINICPMV4_6:
                 case PROJECTOR_TYPE_MINICPMV4_7:
+                case PROJECTOR_TYPE_MINICPMO5_5:
                 case PROJECTOR_TYPE_MINICPM_OCR_1_0:
                     {
-                        // MiniCPM-V 4.6/4.7 unified merger projector
+                        // MiniCPM-V 4.6/4.7 and MiniCPM-o 5.5 unified merger projector
                         // ViT merger 2x2 + final merger 2x2 = 4x spatial merge per dimension
                         hparams.n_merge = 4;
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
@@ -1853,6 +1854,7 @@ struct mtmd_model_loader {
                     || model.proj_type == PROJECTOR_TYPE_MINICPMV
                     || model.proj_type == PROJECTOR_TYPE_MINICPMV4_6
                     || model.proj_type == PROJECTOR_TYPE_MINICPMV4_7
+                    || model.proj_type == PROJECTOR_TYPE_MINICPMO5_5
                     || model.proj_type == PROJECTOR_TYPE_MINICPM_OCR_1_0
                 ) && layer.ff_up_w && layer.ff_down_w && layer.ff_down_w->ne[0] == hparams.n_embd;
             if (is_ffn_swapped) {
@@ -2094,6 +2096,7 @@ struct mtmd_model_loader {
                 } break;
             case PROJECTOR_TYPE_MINICPMV4_6:
             case PROJECTOR_TYPE_MINICPMV4_7:
+            case PROJECTOR_TYPE_MINICPMO5_5:
             case PROJECTOR_TYPE_MINICPM_OCR_1_0:
                 {
                     const bool merger_required = hparams.n_merge == 4;
@@ -2126,7 +2129,8 @@ struct mtmd_model_loader {
                     model.mm_ffn_up_b     = get_tensor(mtmd_format(TN_MM_UP,   "bias"), false);
                     model.mm_ffn_down_w   = get_tensor(mtmd_format(TN_MM_DOWN, "weight"));
                     model.mm_ffn_down_b   = get_tensor(mtmd_format(TN_MM_DOWN, "bias"), false);
-                    model.tok_embd_sep    = get_tensor(TN_TOK_EMBD_SEP, model.proj_type == PROJECTOR_TYPE_MINICPMV4_7);
+                    model.tok_embd_sep    = get_tensor(TN_TOK_EMBD_SEP,
+                        model.proj_type == PROJECTOR_TYPE_MINICPMV4_7 || model.proj_type == PROJECTOR_TYPE_MINICPMO5_5);
                 } break;
             case PROJECTOR_TYPE_GLM_EDGE:
                 {
@@ -5028,6 +5032,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) con
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
+        case PROJECTOR_TYPE_MINICPMO5_5:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
         case PROJECTOR_TYPE_INKLING2V:
             return img->nx() / (params.patch_size * params.n_merge);
@@ -5070,6 +5075,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) con
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
+        case PROJECTOR_TYPE_MINICPMO5_5:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
         case PROJECTOR_TYPE_INKLING2V:
             return img->ny() / (params.patch_size * params.n_merge);
@@ -5153,6 +5159,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const
             } break;
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
+        case PROJECTOR_TYPE_MINICPMO5_5:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
             {
                 n_patches /= params.n_merge * params.n_merge;
@@ -5534,6 +5541,7 @@ int mtmd_model::n_mmproj_embd() const {
             return mm_model_proj->ne[1];
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
+        case PROJECTOR_TYPE_MINICPMO5_5:
         case PROJECTOR_TYPE_MINICPM_OCR_1_0:
             return mm_ffn_down_w->ne[1];
         case PROJECTOR_TYPE_GLM_EDGE:

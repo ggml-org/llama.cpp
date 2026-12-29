@@ -61,8 +61,9 @@ interface UseChatFormVoiceOptions {
 	recorder: VoiceRecorderLike;
 	getValue: () => string;
 	/** Writes the message as dictation changes it; not a user edit. */
-	setValue: (value: string) => void;
+	setValue: (value: string, isDictation: boolean) => void;
 	getCaretOffset: () => number;
+	getSelection: () => { from: number; to: number } | undefined;
 	/** Puts the caret after the dictated text once it is final. */
 	setCaretOffset: (offset: number) => void;
 	addVoiceFile: (file: ChatUploadedFile) => void;
@@ -130,7 +131,7 @@ export function useChatFormVoice(options: UseChatFormVoiceOptions) {
 					(error instanceof Error ? error.message : VOICE_MODE_MESSAGE.transcriptionFailed)
 			),
 		setCaretOffset: options.setCaretOffset,
-		setValue: options.setValue
+		setValue: (next) => options.setValue(next, recordingMode === VoiceMode.DICTATION)
 	});
 	const recorder = options.recorder;
 	const unavailableReason = $derived(
@@ -226,7 +227,11 @@ export function useChatFormVoice(options: UseChatFormVoiceOptions) {
 		recordingMode = mode;
 		state = ChatFormVoiceState.STARTING;
 
-		if (mode === VoiceMode.DICTATION) dictation.begin();
+		if (mode === VoiceMode.DICTATION) {
+			const selection = options.getSelection();
+
+			dictation.begin({ at: selection?.from, to: selection?.to });
+		}
 
 		const run = ++generation;
 

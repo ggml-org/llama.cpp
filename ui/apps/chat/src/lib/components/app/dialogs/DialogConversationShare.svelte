@@ -7,7 +7,12 @@
 	import { CONVERSATION_SHARE_TEXT as TEXT, HUGGING_FACE_ENABLED } from '#lib/constants/index.ts';
 	import { ConversationShareScope } from '#lib/enums/index.ts';
 	import { ConversationTransferService } from '#lib/services/conversation-transfer.service.ts';
-	import { conversationsStore, huggingFace, uiStore } from '#lib/stores/index.ts';
+	import {
+		conversationsStore,
+		huggingFace,
+		signOutOfHuggingFace,
+		uiStore
+	} from '#lib/stores/index.ts';
 	import {
 		buildConversationTrace,
 		buildTracePreview,
@@ -126,6 +131,7 @@
 		{buildTrace}
 		onCopyLink={(url) => void copyToClipboard(url, TEXT.LINK_COPIED)}
 		onShared={() => toast.success(TEXT.SHARED)}
+		onSignOut={() => void signOutOfHuggingFace()}
 		{scopes}
 		{sharedMessages}
 		{signIn}

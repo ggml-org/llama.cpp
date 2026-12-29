@@ -70,7 +70,8 @@ shared u8vec4 Qf8[Br * qstride8];
 shared float qs_sh[Br];
 #else
 const uint32_t qstride = HSK_pad / 4 + 2;
-shared FLOAT_TYPEV4 Qf[Q_IN_REGS ? 1 : (Br * qstride)];
+// unused shared arrays keep 16 B, so the following ones stay 16-B aligned for coopmat load/store
+shared FLOAT_TYPEV4 Qf[Q_IN_REGS ? 2 : (Br * qstride)];
 #endif
 
 #if defined(FA_FP8)
@@ -96,7 +97,7 @@ const uint32_t kvsh_stride = (SHMEM_STAGING != 0 ? D_pad : MatBr) / 4 + 2;
 const uint v_cols = MatBc / 4 * col_sgs; // total cols, 4 vec4s per MatBc * number of column subgroups
 const uint vsh_stride = v_cols;
 const bool kvsh_used = SHMEM_STAGING != 0 || USE_DECODE_K || USE_DECODE_V || KV_bounds_check || GATHER_KV || HSK != HSK_pad;
-shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 1 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];
+shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 2 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];
 
 shared ACC_TYPE slope[Br];
 
@@ -761,7 +762,7 @@ void main() {
                         Psh[col * psh_stride + row / 4][row % 4] = FLOAT_TYPE(0.0f);
                     } else {
                         const FLOAT_TYPE Pf = FLOAT_TYPE(exp(float(sfsh[row / 4 + col * sfshstride][row % 4]) - Mf[r]));
-                        Lf[r] += Pf;
+                        Lf[r] += float(Pf);
                         Psh[col * psh_stride + row / 4][row % 4] = Pf;
                     }
                 }
@@ -789,7 +790,7 @@ void main() {
                     const vec4 mfvec = vec4(Mf[r], Mf[r + 1], Mf[r + 2], Mf[r + 3]);
                     const FLOAT_TYPEV4 Pf = FLOAT_TYPEV4(exp(vec4(sfsh[row / 4 + col * sfshstride]) - mfvec));
                     [[unroll]] for (uint32_t vec_idx = 0; vec_idx < 4; ++vec_idx) {
-                        Lf[r + vec_idx] += Pf[vec_idx];
+                        Lf[r + vec_idx] += float(Pf[vec_idx]);
                     }
                     Psh[col * psh_stride + row / 4] = Pf;
 #endif

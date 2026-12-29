@@ -35,7 +35,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
         // Precompute the multiplier and lookup values for 4 sub-blocks
         [[unroll]] for (uint l = 0; l < 4; ++l) {
             dl_cache[l] = FLOAT_TYPE(d * (2 * bitfieldExtract(sc, 3 * int(l / 2), 3) + 1));
-            const uint qh = data_a[ibi].qh[qh_base + l / 2] >> (4 * (l & 1));
+            const uint qh = uint(data_a[ibi].qh[qh_base + l / 2]) >> (4 * (l & 1));
             const uint qs = data_a[ibi].qs[qs_base + l];
             gvf_cache[l] = iq1s_grid[qs | ((qh & 7) << 8)];
             delta_cache[l] = ((qh & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
