@@ -1227,6 +1227,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
     }
 
+    // MXFP6 with strided rows (a K view), broadcast and permuted batches and a BF16 b, through the matrix-vector kernel and the dequantization for BLAS
+    for (int64_t n : {1, 16}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32,   64, n,  256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 512));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32,   64, n, 2048, {2, 3}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32,   64, n, 2048, {3, 1}, {1, 1}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_BF16, 256, n, 4096, {1, 1}, {1, 1}));
+    }
+    // MXFP6 MUL_MAT_ID with long rows, below, at and above the largest matrix-vector batch (8)
+    for (int64_t n : {2, 8, 9}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 16, 4, false, 512, n, 4096));
+    }
+
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int64_t k : {16, 32, 48}) {
