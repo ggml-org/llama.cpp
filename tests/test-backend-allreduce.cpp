@@ -3,6 +3,7 @@
 //   - native:   ggml_backend_comm_allreduce_tensor of the device backend (all devices must share one backend reg)
 //   - nccl:     CUDA/HIP comm with GGML_CUDA_ALLREDUCE=nccl (only if built with NCCL/RCCL)
 //   - internal: CUDA/HIP comm with GGML_CUDA_ALLREDUCE=internal
+//   - auto:     CUDA/HIP comm with GGML_CUDA_ALLREDUCE=auto, NCCL and internal together (only if built with NCCL/RCCL)
 //   - generic:  copy + ADD butterfly with the public backend API, same as the meta backend fallback
 // "test" mode compares the result on every rank with a reference sum, "perf" mode measures the throughput.
 
@@ -83,10 +84,14 @@ static std::vector<ar_method> group_methods(const std::vector<ggml_backend_t> & 
     if (reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_init") != nullptr) {
         if (reg_is_cuda(reg)) {
             // the CUDA backend only exports comm_init_rank if it is built with NCCL/RCCL
-            if (ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_init_rank") != nullptr) {
+            const bool has_nccl = ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_init_rank") != nullptr;
+            if (has_nccl) {
                 methods.push_back({"nccl", true, "nccl"});
             }
             methods.push_back({"internal", true, "internal"});
+            if (has_nccl) {
+                methods.push_back({"auto", true, "auto"});
+            }
         } else {
             methods.push_back({"native", true, nullptr});
         }
@@ -481,7 +486,7 @@ static void usage(char ** argv) {
     printf("  -d <dev,...>       devices to build the groups from, a device can be given more than once\n");
     printf("                     (default: all GPU devices)\n");
     printf("  -n <n,...>         group sizes to test (default: 2 up to the number of devices)\n");
-    printf("  -m <method,...>    methods to test: native, nccl, internal, generic (default: all available)\n");
+    printf("  -m <method,...>    methods to test: native, nccl, internal, auto, generic (default: all available)\n");
     printf("  -t <type,...>      tensor types: f32, f16, bf16 (default: all)\n");
     printf("  -s <ne,...>        number of elements per tensor (default: depends on mode)\n");
     printf("  --perf-time <ms>   target time per perf case (default: 200)\n");

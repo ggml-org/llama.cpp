@@ -8,10 +8,13 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <utility>
+#include <mutex>
+#include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // AllReduce for tensor-parallel inference across two GPUs (CUDA or
@@ -67,6 +70,16 @@ static __device__ __forceinline__ void ggml_cuda_ar_signal_set(int * p, int toke
 }
 static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
     return *(const volatile int *)p;
+}
+static __device__ __forceinline__ void ggml_cuda_ar_spin_sleep() {
+#ifdef GGML_USE_HIP
+    // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
+    __builtin_amdgcn_s_sleep(4);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    __nanosleep(100);
+#else
+    NO_DEVICE_CODE;
+#endif // GGML_USE_HIP
 }
 
 // Byte spacing between adjacent arrival ints.  64 bytes (one cache line)
@@ -166,14 +179,7 @@ static __global__ void ggml_cuda_ar_kernel(
         __threadfence_system(); // make our signal visible system-wide
 
         while (ggml_cuda_ar_signal_get(other_slot) != token) {
-#ifdef GGML_USE_HIP
-            // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
-            __builtin_amdgcn_s_sleep(4);
-#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-            __nanosleep(100);
-#else
-            NO_DEVICE_CODE;
-#endif // GGML_USE_HIP
+            ggml_cuda_ar_spin_sleep();
         }
     }
 
@@ -259,84 +265,58 @@ static constexpr int GGML_CUDA_AR_COPY_MAX_CHUNKS =
     static_cast<int>((GGML_CUDA_AR_COPY_MAX_BYTES + GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN - 1) /
                     GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
 
-// ---------------------------------------------------------------------------
-// Tuning tables
-//
-// Chunked kernel grid and copy-engine threshold per device pair and mailbox.
-// A chunk uses the first column of GGML_CUDA_AR_TUNING_BYTES that is >= its
-// wire size.  Measure new values with scripts/allreduce-tune.py.
-// GGML_CUDA_AR_BLOCKS, GGML_CUDA_AR_THREADS and GGML_CUDA_AR_COPY_THRESHOLD
-// override the table.
-// ---------------------------------------------------------------------------
-
-static constexpr int    GGML_CUDA_AR_TUNING_COLS = 9;
-static constexpr size_t GGML_CUDA_AR_TUNING_BYTES[GGML_CUDA_AR_TUNING_COLS] = {
-    4*1024, 8*1024, 16*1024, 32*1024, 64*1024, 128*1024, 256*1024, 512*1024, 1024*1024,
+enum ggml_cuda_ar_method {
+    GGML_CUDA_AR_METHOD_KERNEL_HOST, // chunked kernel, pinned host mailbox
+    GGML_CUDA_AR_METHOD_KERNEL_P2P,  // chunked kernel, P2P mailbox
+    GGML_CUDA_AR_METHOD_COPY_HOST,   // copy engine through pinned host memory
+    GGML_CUDA_AR_METHOD_COPY_P2P,    // peer pull kernel
+    GGML_CUDA_AR_METHOD_EXT,         // ext_fn (NCCL/RCCL)
+    GGML_CUDA_AR_METHOD_COUNT,
 };
-static_assert(GGML_CUDA_AR_TUNING_BYTES[GGML_CUDA_AR_TUNING_COLS - 1] == GGML_CUDA_AR_MAX_BYTES,
-              "the last tuning column must cover the largest chunk");
+
+static const char * const ggml_cuda_ar_method_names[GGML_CUDA_AR_METHOD_COUNT] = {
+    "kernel-host", "kernel-p2p", "copy-host", "copy-p2p", "nccl",
+};
+
+static bool ggml_cuda_ar_method_is_copy(ggml_cuda_ar_method m) {
+    return m == GGML_CUDA_AR_METHOD_COPY_HOST || m == GGML_CUDA_AR_METHOD_COPY_P2P;
+}
+
+static bool ggml_cuda_ar_method_is_p2p(ggml_cuda_ar_method m) {
+    return m == GGML_CUDA_AR_METHOD_KERNEL_P2P || m == GGML_CUDA_AR_METHOD_COPY_P2P;
+}
+
+// finer steps for the small sizes of token generation, where the best grid changes fast with the size
+static constexpr int    GGML_CUDA_AR_N_CLASSES = 9;
+static constexpr size_t GGML_CUDA_AR_CLASS_BYTES[GGML_CUDA_AR_N_CLASSES] = {
+    4*1024, 8*1024, 16*1024, 32*1024, 64*1024, 256*1024, 1024*1024, 4*1024*1024, 16*1024*1024,
+};
+// classes with a tuned chunked kernel grid, larger tensors run as chunks of GGML_CUDA_AR_MAX_BYTES
+static constexpr int    GGML_CUDA_AR_N_GRID_CLASSES = 7;
+static_assert(GGML_CUDA_AR_CLASS_BYTES[GGML_CUDA_AR_N_GRID_CLASSES - 1] == GGML_CUDA_AR_MAX_BYTES,
+              "the last grid class must be the largest chunk");
+
+struct ggml_cuda_ar_grid {
+    int blocks;
+    int threads;
+};
 
 struct ggml_cuda_ar_tuning {
-    size_t copy_threshold;                    // wire bytes from which the copy engine is used, 0 = never
-    int    blocks [GGML_CUDA_AR_TUNING_COLS]; // chunked kernel blocks, at most GGML_CUDA_AR_MAX_BLOCKS
-    int    threads[GGML_CUDA_AR_TUNING_COLS]; // chunked kernel threads per block
+    ggml_cuda_ar_grid   grid[2][GGML_CUDA_AR_N_GRID_CLASSES];  // [0: host mailbox, 1: P2P mailbox]
+    ggml_cuda_ar_method best         [GGML_CUDA_AR_N_CLASSES];
+    ggml_cuda_ar_method best_internal[GGML_CUDA_AR_N_CLASSES];  // used for the tensors ext_fn declines
+    ggml_cuda_ar_method best_kernel  [GGML_CUDA_AR_N_CLASSES];  // used with GGML_CUDA_AR_COPY_THRESHOLD
+    ggml_cuda_ar_method best_copy  [GGML_CUDA_AR_N_CLASSES];  // used with GGML_CUDA_AR_COPY_THRESHOLD
 };
 
-enum ggml_cuda_ar_tuning_id {
-    GGML_CUDA_AR_TUNING_DEFAULT,
-    GGML_CUDA_AR_TUNING_CDNA_CDNA,  // any two CDNA GPUs
-    GGML_CUDA_AR_TUNING_CDNA_RDNA3,
-    GGML_CUDA_AR_TUNING_CDNA_RDNA4,
-    GGML_CUDA_AR_TUNING_RDNA_RDNA,  // any two RDNA GPUs
-    GGML_CUDA_AR_TUNING_COUNT,
-};
-
-static const char * const ggml_cuda_ar_tuning_names[GGML_CUDA_AR_TUNING_COUNT] = {
-    "DEFAULT", "CDNA_CDNA", "CDNA_RDNA3", "CDNA_RDNA4", "RDNA_RDNA",
-};
-
-// [id][0]: host mailbox, [id][1]: P2P mailbox
-static constexpr ggml_cuda_ar_tuning ggml_cuda_ar_tunings[GGML_CUDA_AR_TUNING_COUNT][2] = {
-    { // DEFAULT
-        { 1024*1024,   { 8, 8, 8, 8, 8, 8, 8, 8, 8 }, { 256, 256, 256, 256, 256, 256, 256, 256, 256 } },
-        { 2*1024*1024, { 8, 8, 8, 8, 8, 8, 8, 8, 8 }, { 256, 256, 256, 256, 256, 256, 256, 256, 256 } },
-    },
-    { // CDNA_CDNA, measured on 2x MI100
-        { 8*1024*1024, {  8,  8, 64, 64, 64, 64, 64, 32, 32 }, { 128, 128, 128, 128, 1024, 1024, 1024, 1024, 1024 } },
-        { 0,           { 32,  8, 16, 64, 64, 64, 64, 64, 64 }, {  64, 128, 128, 128,  128,  128,  256,  512,  512 } },
-    },
-    { // CDNA_RDNA3, measured on MI100 + RX 7900 XTX
-        { 8*1024*1024, { 16, 16, 64, 64,  4, 16, 16, 32, 16 }, {  64,  64, 128, 128, 1024, 1024, 1024, 1024, 1024 } },
-        { 0,           { 16, 16, 16, 16, 64, 64, 64, 64, 64 }, {  64,  64, 128, 128,  128,  128,  256,  512,  512 } },
-    },
-    { // CDNA_RDNA4, measured on MI100 + AI PRO R9700
-        { 8*1024*1024, {  8,  4,  8,  2,  4,  4,  8, 16, 16 }, {  64, 128, 128, 1024, 1024, 1024, 1024, 1024, 1024 } },
-        { 0,           {  4,  4,  4, 16,  8, 16, 16, 32, 32 }, {  64, 128, 256,  64,  256,  128,  256,  128,  256 } },
-    },
-    { // RDNA_RDNA, measured on RX 7900 XTX + AI PRO R9700
-        { 4*1024*1024, {  2,  4,  4,  8,  8, 16, 32, 32, 32 }, { 128, 128, 256, 128, 256, 128, 128, 128, 128 } },
-        { 4*1024*1024, {  4,  8,  4,  8,  8, 16, 16, 32, 32 }, {  64,  64, 256, 128, 128, 128, 128, 128, 128 } },
-    },
-};
-
-static ggml_cuda_ar_tuning_id ggml_cuda_ar_select_tuning(int cc0, int cc1) {
-    // CDNA sorts before RDNA
-    if (cc0 > cc1) {
-        std::swap(cc0, cc1);
+static int ggml_cuda_ar_size_class(size_t nbytes) {
+    // the boundary between two classes is their geometric mean
+    int c = 0;
+    while (c < GGML_CUDA_AR_N_CLASSES - 1 &&
+           (double) nbytes * nbytes > (double) GGML_CUDA_AR_CLASS_BYTES[c] * GGML_CUDA_AR_CLASS_BYTES[c + 1]) {
+        c++;
     }
-    if (GGML_CUDA_CC_IS_CDNA(cc0) && GGML_CUDA_CC_IS_CDNA(cc1)) {
-        return GGML_CUDA_AR_TUNING_CDNA_CDNA;
-    }
-    if (GGML_CUDA_CC_IS_RDNA(cc0) && GGML_CUDA_CC_IS_RDNA(cc1)) {
-        return GGML_CUDA_AR_TUNING_RDNA_RDNA;
-    }
-    if (GGML_CUDA_CC_IS_CDNA(cc0) && GGML_CUDA_CC_IS_RDNA3(cc1)) {
-        return GGML_CUDA_AR_TUNING_CDNA_RDNA3;
-    }
-    if (GGML_CUDA_CC_IS_CDNA(cc0) && GGML_CUDA_CC_IS_RDNA4(cc1)) {
-        return GGML_CUDA_AR_TUNING_CDNA_RDNA4;
-    }
-    return GGML_CUDA_AR_TUNING_DEFAULT;
+    return c;
 }
 
 struct ggml_cuda_ar_event_slot {
@@ -385,14 +365,17 @@ struct ggml_cuda_ar_pipeline {
     int      devices[GGML_CUDA_MAX_DEVICES];
     size_t   buf_bytes;    // bytes per device in host_buf[]
     size_t   copy_bytes;   // bytes per device in host_large[] / dev_tmp[]
-    size_t   copy_threshold;
+    bool     copy_threshold_set; // GGML_CUDA_AR_COPY_THRESHOLD is set, it then picks chunked kernel or copy engine
+    size_t   copy_threshold;     // wire bytes from which the copy engine is used, 0 = never
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
-    int      kernel_blocks;  // chunked kernel: fixed block count, 0 = from the tuning table
-    int      kernel_threads; // chunked kernel: fixed threads per block, 0 = from the tuning table
-    ggml_cuda_ar_tuning_id      tuning_id;
-    const ggml_cuda_ar_tuning * tuning; // set once the mailbox is known
+    int      kernel_blocks;  // chunked kernel: fixed block count, 0 = autotuned
+    int      kernel_threads; // chunked kernel: fixed threads per block, 0 = autotuned
+    ggml_cuda_ar_tuning tuning;
     uint64_t call_count;
+
+    ggml_cuda_ar_ext_fn ext_fn;
+    void *              ext_ctx;
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
@@ -420,8 +403,8 @@ struct ggml_cuda_ar_pipeline {
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
 
-    // P2P mailbox (HIP): uncached VRAM per device, written by the peer, read by the owner.
-    // When p2p is set, the chunked kernel uses these instead of host_buf / arrival.
+    // P2P mailbox: VRAM per device (uncached on HIP), written by the peer, read by the owner.
+    // When p2p is set, the methods with P2P use these and peer access instead of host_buf / arrival / host_large.
     bool      p2p;
     uint8_t * p2p_buf[GGML_CUDA_MAX_DEVICES];      // POOL_SIZE * buf_bytes
     uint8_t * p2p_arrival[GGML_CUDA_MAX_DEVICES];  // POOL_SIZE * MAX_BLOCKS * ARRIVAL_STRIDE
@@ -435,18 +418,10 @@ static int * ggml_cuda_ar_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot,
     return reinterpret_cast<int *>(p->arrival.dev + offset);
 }
 
-struct ggml_cuda_ar_grid {
-    int blocks;
-    int threads;
-};
-
 // Grid of the chunked kernel for a chunk of wire_bytes.  Both GPUs compute the same value.
-static ggml_cuda_ar_grid ggml_cuda_ar_kernel_grid(const ggml_cuda_ar_pipeline * p, size_t wire_bytes) {
-    int col = 0;
-    while (col < GGML_CUDA_AR_TUNING_COLS - 1 && wire_bytes > GGML_CUDA_AR_TUNING_BYTES[col]) {
-        col++;
-    }
-    ggml_cuda_ar_grid g = { p->tuning->blocks[col], p->tuning->threads[col] };
+static ggml_cuda_ar_grid ggml_cuda_ar_kernel_grid(const ggml_cuda_ar_pipeline * p, bool p2p, size_t wire_bytes) {
+    const int c = std::min(ggml_cuda_ar_size_class(wire_bytes), GGML_CUDA_AR_N_GRID_CLASSES - 1);
+    ggml_cuda_ar_grid g = p->tuning.grid[p2p ? 1 : 0][c];
     if (p->kernel_threads > 0) {
         g.threads = p->kernel_threads;
     }
@@ -523,9 +498,17 @@ static void ggml_cuda_ar_p2p_free(ggml_cuda_ar_pipeline * p) {
     p->p2p = false;
 }
 
-// Sets up the P2P mailbox. Returns false if it cannot be used, the pinned host mailbox is used then.
-static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p, bool peer_access) {
+static cudaError_t ggml_cuda_ar_p2p_malloc(uint8_t ** ptr, size_t size) {
 #if defined(GGML_USE_HIP)
+    // the owner reads the peer's stores from its own VRAM, its L2 must not hold stale lines
+    return hipExtMallocWithFlags(reinterpret_cast<void **>(ptr), size, hipDeviceMallocUncached);
+#else
+    return cudaMalloc(reinterpret_cast<void **>(ptr), size);
+#endif // defined(GGML_USE_HIP)
+}
+
+// Sets up the P2P mailbox. Returns false if it cannot be used, only the pinned host methods are used then.
+static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p, bool peer_access) {
     GGML_ASSERT(p->n_devices == 2);
 
     if (!peer_access) {
@@ -552,10 +535,10 @@ static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p, bool peer_access) {
     const size_t arrival_bytes = (size_t) GGML_CUDA_AR_POOL_SIZE * GGML_CUDA_AR_MAX_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
     for (int i = 0; i < 2; ++i) {
         ggml_cuda_set_device(p->devices[i]);
-        if (hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_buf[i]), buf_total, hipDeviceMallocUncached) != hipSuccess ||
-            hipExtMallocWithFlags(reinterpret_cast<void **>(&p->p2p_arrival[i]), arrival_bytes, hipDeviceMallocUncached) != hipSuccess) {
-            (void) hipGetLastError();
-            GGML_LOG_WARN("%s: uncached allocation failed on device %d, using the host mailbox\n", __func__, p->devices[i]);
+        if (ggml_cuda_ar_p2p_malloc(&p->p2p_buf[i], buf_total) != cudaSuccess ||
+            ggml_cuda_ar_p2p_malloc(&p->p2p_arrival[i], arrival_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: mailbox allocation failed on device %d, using the host mailbox\n", __func__, p->devices[i]);
             ggml_cuda_ar_p2p_free(p);
             return false;
         }
@@ -569,14 +552,13 @@ static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p, bool peer_access) {
         CUDA_CHECK(cudaDeviceSynchronize());
     }
     return true;
-#else
-    GGML_UNUSED(p);
-    GGML_UNUSED(peer_access);
-    return false;
-#endif // defined(GGML_USE_HIP)
 }
 
-ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices, bool peer_access) {
+static void ggml_cuda_ar_autotune(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends);
+
+ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
+        ggml_backend_t * backends, const int * devices, size_t n_devices, bool peer_access,
+        ggml_cuda_ar_ext_fn ext_fn, void * ext_ctx) {
 
     if (n_devices != 2) {
         GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
@@ -611,11 +593,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
-    // Tuning and diagnostics: fixed chunked-kernel grid.  0 = use the tuning table.
+    // Diagnostics: fixed chunked-kernel grid.  0 = autotuned.
     p->kernel_blocks    = (int) std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_BLOCKS", 0), GGML_CUDA_AR_MAX_BLOCKS);
     p->kernel_threads   = (int) std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_THREADS", 0), 1024) / 64 * 64;
-    p->tuning_id        = ggml_cuda_ar_select_tuning(ggml_cuda_info().devices[devices[0]].cc,
-                                                     ggml_cuda_info().devices[devices[1]].cc);
+    p->ext_fn           = ext_fn;
+    p->ext_ctx          = ext_ctx;
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -714,20 +696,19 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
-    // The host mailbox above stays allocated as the fallback, the copy-engine path always uses host_large.
+    // The host mailbox and host_large above stay allocated, the autotuning compares them with the P2P methods.
     p->p2p = ggml_cuda_ar_p2p_init(p, peer_access);
 
-    p->tuning = &ggml_cuda_ar_tunings[p->tuning_id][p->p2p ? 1 : 0];
-    for (int col = 0; col < GGML_CUDA_AR_TUNING_COLS; ++col) {
-        GGML_ASSERT(p->tuning->blocks[col] >= 1 && p->tuning->blocks[col] <= GGML_CUDA_AR_MAX_BLOCKS);
-        GGML_ASSERT(p->tuning->threads[col] >= 64 && p->tuning->threads[col] <= 1024);
-    }
-    p->copy_threshold = ggml_cuda_ar_env_u64("GGML_CUDA_AR_COPY_THRESHOLD", p->tuning->copy_threshold);
-
     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
-                  "%zu KB chunked kernel staging (%s) + %zu MB copy-engine staging per GPU, tuning %s\n",
-                  __func__, n_devices, p->buf_bytes >> 10, p->p2p ? "P2P mailbox in uncached VRAM" : "pinned host",
-                  p->copy_bytes >> 20, ggml_cuda_ar_tuning_names[p->tuning_id]);
+                  "%zu KB chunked kernel staging (%s) + %zu MB copy-engine staging per GPU\n",
+                  __func__, n_devices, p->buf_bytes >> 10, p->p2p ? "pinned host and P2P mailbox" : "pinned host",
+                  p->copy_bytes >> 20);
+
+    ggml_cuda_ar_autotune(p, backends);
+
+    // read after the autotuning, which must not be limited by it
+    p->copy_threshold_set = getenv("GGML_CUDA_AR_COPY_THRESHOLD") != nullptr;
+    p->copy_threshold     = ggml_cuda_ar_env_u64("GGML_CUDA_AR_COPY_THRESHOLD", 0);
 
     return p;
 }
@@ -1007,7 +988,8 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
         T_src * const           src_buf[GGML_CUDA_MAX_DEVICES],
         T_dst * const           dst_buf[GGML_CUDA_MAX_DEVICES],
         const bool              compute[GGML_CUDA_MAX_DEVICES],
-        int64_t                 ne) {
+        int64_t                 ne,
+        bool                    p2p) {
     const int64_t outer_max_elems = (int64_t) (p->copy_bytes / sizeof(T_src));
     GGML_ASSERT(outer_max_elems > 0);
 
@@ -1022,7 +1004,7 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
             src[i] = src_buf[i] + outer_start;
             dst[i] = dst_buf[i] + outer_start;
         }
-        if (p->p2p) {
+        if (p2p) {
             ok = ggml_cuda_ar_allreduce_peer_copy_impl<T_src, T_dst>(
                 p, backends, src, dst, compute, outer_ne, outer_nbytes);
         } else {
@@ -1064,17 +1046,28 @@ bool ggml_cuda_ar_allreduce(
     GGML_ASSERT(p->buf_bytes >= type_size);
     const size_t    nbytes      = (size_t) ne * type_size;
 
+    const int c = ggml_cuda_ar_size_class(nbytes);
+    ggml_cuda_ar_method method = p->tuning.best[c];
+    if (p->copy_threshold_set) {
+        const bool copy = p->copy_threshold > 0 && nbytes >= p->copy_threshold;
+        method = copy ? p->tuning.best_copy[c] : p->tuning.best_kernel[c];
+    }
+    if (method == GGML_CUDA_AR_METHOD_EXT) {
+        if (p->ext_fn(p->ext_ctx, tensors)) {
+            return true;
+        }
+        method = p->tuning.best_internal[c];
+    }
+    const bool p2p = ggml_cuda_ar_method_is_p2p(method);
+    GGML_ASSERT(!p2p || p->p2p);
+
     bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
     for (int i = 0; i < n; ++i) {
         compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
     }
 
-    // Decide between copy-engine and chunked kernel paths based on the working
-    // type's actual byte count.  No upper bound: copy_outer slices reductions
-    // larger than copy_bytes into copy_bytes-sized pieces.
-    const bool use_copy_engine =
-        p->copy_threshold > 0 &&
-        nbytes >= p->copy_threshold;
+    // No upper bound: copy_outer slices reductions larger than copy_bytes into copy_bytes-sized pieces.
+    const bool use_copy_engine = ggml_cuda_ar_method_is_copy(method);
 
     // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
     // (chunked kernel path) and the combined add kernel (copy_engine path)
@@ -1139,7 +1132,7 @@ bool ggml_cuda_ar_allreduce(
                 dst[i] = static_cast<float *>(tensors[i]->data);
             }
             ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, float>(
-                p, backends, src, dst, inner_compute, ne);
+                p, backends, src, dst, inner_compute, ne, p2p);
         } else {
             switch (kernel_type) {
                 case GGML_TYPE_F32: {
@@ -1148,7 +1141,7 @@ bool ggml_cuda_ar_allreduce(
                         buf[i] = static_cast<float *>(tensors[i]->data);
                     }
                     ok = ggml_cuda_ar_allreduce_copy_outer<float, float>(
-                        p, backends, buf, buf, inner_compute, ne);
+                        p, backends, buf, buf, inner_compute, ne, p2p);
                     break;
                 }
                 case GGML_TYPE_BF16: {
@@ -1157,7 +1150,7 @@ bool ggml_cuda_ar_allreduce(
                         buf[i] = static_cast<nv_bfloat16 *>(tensors[i]->data);
                     }
                     ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, nv_bfloat16>(
-                        p, backends, buf, buf, inner_compute, ne);
+                        p, backends, buf, buf, inner_compute, ne, p2p);
                     break;
                 }
                 case GGML_TYPE_F16: {
@@ -1166,7 +1159,7 @@ bool ggml_cuda_ar_allreduce(
                         buf[i] = static_cast<half *>(tensors[i]->data);
                     }
                     ok = ggml_cuda_ar_allreduce_copy_outer<half, half>(
-                        p, backends, buf, buf, inner_compute, ne);
+                        p, backends, buf, buf, inner_compute, ne, p2p);
                     break;
                 }
                 default:
@@ -1190,7 +1183,7 @@ bool ggml_cuda_ar_allreduce(
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
-            const ggml_cuda_ar_grid grid = ggml_cuda_ar_kernel_grid(p, chunk_elems * type_size);
+            const ggml_cuda_ar_grid grid = ggml_cuda_ar_kernel_grid(p, p2p, chunk_elems * type_size);
 
             for (int i = 0; i < n; ++i) {
                 const int peer = 1 - i;  // valid for n == 2 only
@@ -1214,7 +1207,7 @@ bool ggml_cuda_ar_allreduce(
                 const uint8_t * mbox_recv    = p->host_buf[peer].dev + (size_t) slot * p->buf_bytes;
                 int           * arrival_send = ggml_cuda_ar_arrival_ptr(p, slot, i);
                 int           * arrival_wait = ggml_cuda_ar_arrival_ptr(p, slot, peer);
-                if (p->p2p) {
+                if (p2p) {
                     mbox_send    = p->p2p_buf[peer] + (size_t) slot * p->buf_bytes;
                     mbox_recv    = p->p2p_buf[i]    + (size_t) slot * p->buf_bytes;
                     arrival_send = ggml_cuda_ar_p2p_arrival_ptr(p, slot, peer);
@@ -1253,6 +1246,338 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
+static __global__ void ggml_cuda_ar_gate_kernel(const int * flag, int value) {
+    for (int i = 0; i < (1 << 20) && ggml_cuda_ar_signal_get(flag) != value; ++i) {
+        ggml_cuda_ar_spin_sleep();
+    }
+}
+
+struct ggml_cuda_ar_tuner {
+    ggml_cuda_ar_pipeline *   p          = nullptr;
+    ggml_backend_t *          backends   = nullptr;
+    void *                    buf[2]     = {};
+    ggml_tensor               tensors[2] = {};
+    ggml_cuda_ar_host_mapping gate;
+    int                       gate_value = 0;
+    cudaEvent_t               ev_start[2] = {};
+    cudaEvent_t               ev_end[2]   = {};
+    bool                      had_stream[2] = {};
+    bool                      had_pool[2]   = {};
+
+    ggml_backend_cuda_context * cuda_ctx(int i) const {
+        return static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+    }
+
+    bool init(size_t buf_bytes) {
+        for (int i = 0; i < 2; ++i) {
+            const ggml_backend_cuda_context * ctx = cuda_ctx(i);
+            had_stream[i] = ctx->streams[ctx->device][ctx->curr_stream_no] != nullptr;
+            had_pool[i]   = ctx->pools  [ctx->device][ctx->curr_stream_no] != nullptr;
+        }
+        if (gate.alloc(sizeof(int)) != cudaSuccess) {
+            return false;
+        }
+        *(volatile int *) gate.host = gate_value;
+        for (int i = 0; i < 2; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (cudaMalloc(&buf[i], buf_bytes) != cudaSuccess ||
+                cudaMemset(buf[i], 0, buf_bytes) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_start[i], cudaEventDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_end[i], cudaEventDefault) != cudaSuccess) {
+                return false;
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        return true;
+    }
+
+    ~ggml_cuda_ar_tuner() {
+        for (int i = 0; i < 2; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaStreamSynchronize(p->streams[i]));
+
+            // drop the backend stream and pool if only the autotuning created them, so that the backend
+            // creates them on first use as without the autotuning and does not keep the tuning buffers
+            ggml_backend_cuda_context * ctx = cuda_ctx(i);
+            cudaStream_t & stream = ctx->streams[ctx->device][ctx->curr_stream_no];
+            if (stream != nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            if (!had_pool[i]) {
+                ctx->pools[ctx->device][ctx->curr_stream_no].reset();
+            }
+            if (!had_stream[i] && stream != nullptr) {
+                CUDA_CHECK(cudaStreamDestroy(stream));
+                stream = nullptr;
+            }
+
+            if (buf[i]) {
+                CUDA_CHECK(cudaFree(buf[i]));
+            }
+            if (ev_start[i]) {
+                CUDA_CHECK(cudaEventDestroy(ev_start[i]));
+            }
+            if (ev_end[i]) {
+                CUDA_CHECK(cudaEventDestroy(ev_end[i]));
+            }
+        }
+        gate.free();
+
+        // all work is done, the next AllReduce must not wait for events of a destroyed stream
+        p->host_large_read_done_valid = false;
+        p->dev_tmp_kernel_done_valid  = false;
+    }
+
+    // F32 tensors that reduce to wire_bytes on the wire
+    void set_size(size_t wire_bytes) {
+        const int64_t ne = wire_ne(p, wire_bytes);
+        for (int i = 0; i < 2; ++i) {
+            ggml_tensor & t = tensors[i];
+            t = {};
+            t.type  = GGML_TYPE_F32;
+            t.flags = GGML_TENSOR_FLAG_COMPUTE;
+            t.data  = buf[i];
+            t.ne[0] = ne;
+            t.ne[1] = t.ne[2] = t.ne[3] = 1;
+            t.nb[0] = sizeof(float);
+            t.nb[1] = t.nb[2] = t.nb[3] = ne * sizeof(float);
+        }
+    }
+
+    static int64_t wire_ne(const ggml_cuda_ar_pipeline * p, size_t wire_bytes) {
+        const bool bf16 = p->bf16_threshold > 0 && 2*wire_bytes >= p->bf16_threshold;
+        return (int64_t) (wire_bytes / (bf16 ? sizeof(nv_bfloat16) : sizeof(float)));
+    }
+
+    // time per AllReduce in us with the current p->tuning, FLT_MAX on failure
+    float measure(int n_iter, bool warmup) {
+        ggml_tensor * t[2] = { &tensors[0], &tensors[1] };
+
+        // not timed: grows the memory pools and lets NCCL connect before the streams are gated
+        if (warmup && !ggml_cuda_ar_allreduce(p, backends, t)) {
+            return FLT_MAX;
+        }
+        cudaStream_t streams[2];
+        for (int i = 0; i < 2; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            streams[i] = cuda_ctx(i)->stream();
+            CUDA_CHECK(cudaStreamSynchronize(streams[i]));
+        }
+
+        gate_value++;
+        for (int i = 0; i < 2; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            ggml_cuda_ar_gate_kernel<<<1, 1, 0, streams[i]>>>(reinterpret_cast<const int *>(gate.dev), gate_value);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(ev_start[i], streams[i]));
+        }
+        const int64_t t_start = ggml_time_us();
+        bool ok = true;
+        for (int it = 0; it < n_iter && ok; ++it) {
+            ok = ggml_cuda_ar_allreduce(p, backends, t);
+        }
+        const int64_t t_host = ggml_time_us() - t_start;
+        for (int i = 0; i < 2; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaEventRecord(ev_end[i], streams[i]));
+        }
+        *(volatile int *) gate.host = gate_value;
+
+        float t_gpu_ms = 0.0f;
+        for (int i = 0; i < 2; ++i) {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventSynchronize(ev_end[i]));
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start[i], ev_end[i]));
+            t_gpu_ms = std::max(t_gpu_ms, ms);
+        }
+        if (!ok) {
+            return FLT_MAX;
+        }
+        // a slow host is the limit when it cannot queue the work as fast as the GPUs run it
+        return std::max(1000.0f*t_gpu_ms, (float) t_host) / n_iter;
+    }
+
+    // coordinate descent, starts at the grid of the next smaller class; sets the best grid and returns its time
+    float tune_grid(int mailbox, int c, int n_iter) {
+        static constexpr int blocks [] = { 1, 2, 4, 8, 16, 32, 64 };
+        static constexpr int threads[] = { 64, 128, 256, 512, 1024 };
+        constexpr int nb = sizeof(blocks)  / sizeof(blocks[0]);
+        constexpr int nt = sizeof(threads) / sizeof(threads[0]);
+        static_assert(blocks[nb - 1] == GGML_CUDA_AR_MAX_BLOCKS, "blocks must cover GGML_CUDA_AR_MAX_BLOCKS");
+
+        ggml_cuda_ar_grid & grid = p->tuning.grid[mailbox][c];
+        float t[nb][nt];
+        for (auto & row : t) {
+            std::fill(std::begin(row), std::end(row), -1.0f);
+        }
+        bool warmup = true;
+        auto eval = [&](int bi, int ti) {
+            if (t[bi][ti] < 0.0f) {
+                grid = { blocks[bi], threads[ti] };
+                t[bi][ti] = measure(n_iter, warmup);
+                warmup = false;
+            }
+            return t[bi][ti];
+        };
+
+        int bb = 3; // 8 blocks
+        int tb = 2; // 256 threads
+        if (c > 0) {
+            const ggml_cuda_ar_grid prev = p->tuning.grid[mailbox][c - 1];
+            const int * b = std::find(blocks,  blocks  + nb, prev.blocks);
+            const int * h = std::find(threads, threads + nt, prev.threads);
+            bb = b != blocks  + nb ? (int) (b - blocks)  : bb;
+            tb = h != threads + nt ? (int) (h - threads) : tb;
+        }
+        eval(bb, tb);
+
+        // The time over threads can have more than one minimum, so all threads are tried.
+        // Blocks are hill climbed, also along the diagonals that keep blocks x threads.
+        static constexpr int moves[][2] = { { -1, 0 }, { 1, 0 }, { 1, -1 }, { -1, 1 } };
+        for (bool moved = true; moved; ) {
+            moved = false;
+            for (int ti = 0; ti < nt && p->kernel_threads == 0; ++ti) {
+                if (eval(bb, ti) < eval(bb, tb)) {
+                    tb    = ti;
+                    moved = true;
+                }
+            }
+            for (const auto & move : moves) {
+                if (p->kernel_blocks > 0 || (move[1] != 0 && p->kernel_threads > 0)) {
+                    continue; // fixed by the env
+                }
+                for (;;) {
+                    const int bi = bb + move[0];
+                    const int ti = tb + move[1];
+                    if (bi < 0 || bi >= nb || ti < 0 || ti >= nt || eval(bi, ti) >= eval(bb, tb)) {
+                        break;
+                    }
+                    bb    = bi;
+                    tb    = ti;
+                    moved = true;
+                }
+            }
+        }
+        grid = { blocks[bb], threads[tb] };
+        return t[bb][tb];
+    }
+};
+
+// everything the result of the autotuning depends on
+struct ggml_cuda_ar_tuning_key {
+    int    devices[2];
+    bool   p2p;
+    bool   ext;
+    size_t bf16_threshold;
+    int    kernel_blocks;
+    int    kernel_threads;
+
+    bool operator==(const ggml_cuda_ar_tuning_key & o) const {
+        return devices[0] == o.devices[0] && devices[1] == o.devices[1] && p2p == o.p2p && ext == o.ext &&
+               bf16_threshold == o.bf16_threshold && kernel_blocks == o.kernel_blocks && kernel_threads == o.kernel_threads;
+    }
+};
+
+static void ggml_cuda_ar_autotune(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends) {
+    // defaults in case the autotuning cannot run
+    for (auto & grids : p->tuning.grid) {
+        std::fill(std::begin(grids), std::end(grids), ggml_cuda_ar_grid{ 8, 256 });
+    }
+    for (int c = 0; c < GGML_CUDA_AR_N_CLASSES; ++c) {
+        p->tuning.best_kernel[c] = p->p2p ? GGML_CUDA_AR_METHOD_KERNEL_P2P : GGML_CUDA_AR_METHOD_KERNEL_HOST;
+        p->tuning.best_copy[c]   = p->p2p ? GGML_CUDA_AR_METHOD_COPY_P2P   : GGML_CUDA_AR_METHOD_COPY_HOST;
+        p->tuning.best[c] = GGML_CUDA_AR_CLASS_BYTES[c] > GGML_CUDA_AR_MAX_BYTES ? p->tuning.best_copy[c] : p->tuning.best_kernel[c];
+        p->tuning.best_internal[c] = p->tuning.best[c];
+    }
+
+    // contexts for the same GPUs are often created more than once per process
+    static std::mutex mutex;
+    static std::vector<std::pair<ggml_cuda_ar_tuning_key, ggml_cuda_ar_tuning>> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    const ggml_cuda_ar_tuning_key key = {
+        { p->devices[0], p->devices[1] }, p->p2p, p->ext_fn != nullptr, p->bf16_threshold, p->kernel_blocks, p->kernel_threads,
+    };
+    for (const auto & entry : cache) {
+        if (entry.first == key) {
+            p->tuning = entry.second;
+            return;
+        }
+    }
+
+    ggml_cuda_ar_tuner tu;
+    tu.p        = p;
+    tu.backends = backends;
+    if (!tu.init(ggml_cuda_ar_tuner::wire_ne(p, GGML_CUDA_AR_CLASS_BYTES[GGML_CUDA_AR_N_CLASSES - 1]) * sizeof(float))) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: cannot allocate the autotuning buffers, using default settings\n", __func__);
+        return;
+    }
+
+    const int64_t t_start = ggml_time_us();
+    std::string summary;
+    for (int c = 0; c < GGML_CUDA_AR_N_CLASSES; ++c) {
+        const int64_t t_class = ggml_time_us();
+        const int     n_meas  = tu.gate_value;
+        const size_t bytes  = GGML_CUDA_AR_CLASS_BYTES[c];
+        const int    n_iter = bytes < GGML_CUDA_AR_MAX_BYTES ? 16 : 4;
+        tu.set_size(bytes);
+
+        float t[GGML_CUDA_AR_METHOD_COUNT];
+        std::fill(std::begin(t), std::end(t), FLT_MAX);
+        for (int m = 0; m < GGML_CUDA_AR_METHOD_COUNT; ++m) {
+            const ggml_cuda_ar_method method = (ggml_cuda_ar_method) m;
+            if ((ggml_cuda_ar_method_is_p2p(method) && !p->p2p) || (method == GGML_CUDA_AR_METHOD_EXT && !p->ext_fn)) {
+                continue;
+            }
+            p->tuning.best[c] = method;
+            const bool kernel = method == GGML_CUDA_AR_METHOD_KERNEL_HOST || method == GGML_CUDA_AR_METHOD_KERNEL_P2P;
+            if (kernel && c < GGML_CUDA_AR_N_GRID_CLASSES) {
+                t[m] = tu.tune_grid(ggml_cuda_ar_method_is_p2p(method) ? 1 : 0, c, n_iter);
+            } else {
+                t[m] = tu.measure(n_iter, true);
+            }
+        }
+
+        auto fastest = [&](std::initializer_list<ggml_cuda_ar_method> methods) {
+            ggml_cuda_ar_method best = *methods.begin();
+            for (ggml_cuda_ar_method m : methods) {
+                if (t[m] < t[best]) {
+                    best = m;
+                }
+            }
+            return best;
+        };
+        p->tuning.best_kernel[c] = fastest({ GGML_CUDA_AR_METHOD_KERNEL_HOST, GGML_CUDA_AR_METHOD_KERNEL_P2P });
+        p->tuning.best_copy[c]   = fastest({ GGML_CUDA_AR_METHOD_COPY_HOST,   GGML_CUDA_AR_METHOD_COPY_P2P });
+        p->tuning.best_internal[c] = fastest({ p->tuning.best_kernel[c], p->tuning.best_copy[c] });
+        p->tuning.best[c]          = fastest({ p->tuning.best_internal[c], GGML_CUDA_AR_METHOD_EXT });
+
+        const int gc = std::min(c, GGML_CUDA_AR_N_GRID_CLASSES - 1);
+        GGML_LOG_DEBUG("%s: %8zu bytes (%d measurements, %.0f ms): kernel-host %.1f us (%dx%d), kernel-p2p %.1f us (%dx%d), copy-host %.1f us, copy-p2p %.1f us, nccl %.1f us\n",
+                       __func__, bytes, tu.gate_value - n_meas, (ggml_time_us() - t_class) / 1000.0,
+                       t[0] == FLT_MAX ? -1.0f : t[0], p->tuning.grid[0][gc].blocks, p->tuning.grid[0][gc].threads,
+                       t[1] == FLT_MAX ? -1.0f : t[1], p->tuning.grid[1][gc].blocks, p->tuning.grid[1][gc].threads,
+                       t[2] == FLT_MAX ? -1.0f : t[2], t[3] == FLT_MAX ? -1.0f : t[3], t[4] == FLT_MAX ? -1.0f : t[4]);
+
+        const ggml_cuda_ar_method best = p->tuning.best[c];
+        char buf[64];
+        if (best == GGML_CUDA_AR_METHOD_KERNEL_HOST || best == GGML_CUDA_AR_METHOD_KERNEL_P2P) {
+            const ggml_cuda_ar_grid g = p->tuning.grid[ggml_cuda_ar_method_is_p2p(best) ? 1 : 0][gc];
+            snprintf(buf, sizeof(buf), " %zu%s %s %dx%d,", bytes >= 1024*1024 ? bytes >> 20 : bytes >> 10, bytes >= 1024*1024 ? "M" : "K",
+                     ggml_cuda_ar_method_names[best], g.blocks, g.threads);
+        } else {
+            snprintf(buf, sizeof(buf), " %zu%s %s,", bytes >= 1024*1024 ? bytes >> 20 : bytes >> 10, bytes >= 1024*1024 ? "M" : "K",
+                     ggml_cuda_ar_method_names[best]);
+        }
+        summary += buf;
+    }
+    summary.pop_back();
+
+    GGML_LOG_INFO("%s: autotuned in %.0f ms:%s\n", __func__, (ggml_time_us() - t_start) / 1000.0, summary.c_str());
+    cache.emplace_back(key, p->tuning);
+}
+
 #else // defined(GGML_USE_MUSA)
 
 // MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
@@ -1261,7 +1586,7 @@ bool ggml_cuda_ar_allreduce(
 // AllReduce is unavailable there. The dispatcher in ggml-cuda.cu treats
 // a nullptr pipeline as "init failed" and silently falls back to the meta
 // backend's generic AllReduce.
-ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t, bool) {
+ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(ggml_backend_t *, const int *, size_t, bool, ggml_cuda_ar_ext_fn, void *) {
     return nullptr;
 }
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {

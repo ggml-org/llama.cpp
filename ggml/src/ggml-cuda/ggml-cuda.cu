@@ -1668,6 +1668,10 @@ static bool ggml_backend_cuda_comm_allreduce_nccl(
 
     return true;
 }
+
+static bool ggml_backend_cuda_comm_allreduce_nccl_ext(void * comm_ctx, struct ggml_tensor ** tensors) {
+    return ggml_backend_cuda_comm_allreduce_nccl(static_cast<ggml_backend_cuda_comm_context *>(comm_ctx), tensors);
+}
 #endif // GGML_USE_NCCL
 
 // Run the internal AR pipeline.  Returns false on unsupported / failed input
@@ -1751,14 +1755,23 @@ static void ggml_backend_cuda_comm_free(void * comm_ctx_v) {
 
 // ---------------------------------------------------------------------------
 // Init -- chained nccl -> internal -> none.  Each step tries to bring up its
-// resource; on failure it warns and recurses into the next step.
+// resource; on failure it warns and recurses into the next step.  auto sets
+// up NCCL and the internal AllReduce together.
 // ---------------------------------------------------------------------------
 static void ggml_backend_cuda_comm_init_none(ggml_backend_cuda_comm_context * ret) {
     ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_butterfly;
 }
 
+// If the NCCL communicators exist, the internal AllReduce uses NCCL for the tensor sizes where its autotuning finds NCCL faster.
 static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context * ret) {
-    ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->dev_ids.data(), ret->dev_ids.size(), ggml_cuda_p2p_enabled());
+    ggml_cuda_ar_ext_fn ext_fn = nullptr;
+#ifdef GGML_USE_NCCL
+    if (!ret->comms.empty()) {
+        ext_fn = ggml_backend_cuda_comm_allreduce_nccl_ext;
+    }
+#endif // GGML_USE_NCCL
+    ret->ar_pipeline = ggml_cuda_ar_pipeline_init(ret->backends.data(), ret->dev_ids.data(), ret->dev_ids.size(),
+                                                  ggml_cuda_p2p_enabled(), ext_fn, ret);
     if (ret->ar_pipeline) {
         ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_internal;
         return;
@@ -1766,44 +1779,64 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
 
     // Clear sticky CUDA error from the failed init.
     (void) cudaGetLastError();
+#ifdef GGML_USE_NCCL
+    if (!ret->comms.empty()) {
+        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+        return;
+    }
+#endif // GGML_USE_NCCL
     GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
                   "falling back to meta-backend butterfly\n");
     ggml_backend_cuda_comm_init_none(ret);
 }
 
-static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * ret) {
+// Sets up the NCCL communicators.  Returns false if NCCL cannot be used.
+static bool ggml_backend_cuda_comm_nccl_create(ggml_backend_cuda_comm_context * ret) {
 #ifdef GGML_USE_NCCL
     // Disabling NCCL path when CUDA virtual devices are in use since NCCL requires one distinct physical GPU per rank.
     const ggml_cuda_device_info & info = ggml_cuda_info();
     if (info.device_count > info.physical_device_count) {
         GGML_LOG_WARN("NCCL disabled: virtual devices in use; "
                       "falling back to internal AllReduce\n");
-        ggml_backend_cuda_comm_init_internal(ret);
-        return;
+        return false;
     }
 
     const size_t n = ret->dev_ids.size();
     ret->comms.resize(n);
     ncclResult_t rc = ncclCommInitAll(ret->comms.data(), (int) n, ret->dev_ids.data());
     if (rc == ncclSuccess) {
-        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
-        return;
+        return true;
     }
 
     ret->comms.clear();
     GGML_LOG_WARN("NCCL init failed (%s); falling back to internal AllReduce\n",
                   ncclGetErrorString(rc));
 #else // GGML_USE_NCCL
+    GGML_UNUSED(ret);
 #ifndef GGML_USE_HIP
     GGML_LOG_WARN("NCCL not compiled in; falling back to internal AllReduce.  "
                   "Recompile with -DGGML_CUDA_NCCL=ON for best multi-GPU performance.\n");
 #endif // !GGML_USE_HIP
 #endif // GGML_USE_NCCL
+    return false;
+}
 
+static void ggml_backend_cuda_comm_init_nccl(ggml_backend_cuda_comm_context * ret) {
+    if (ggml_backend_cuda_comm_nccl_create(ret)) {
+#ifdef GGML_USE_NCCL
+        ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_nccl;
+        return;
+#endif // GGML_USE_NCCL
+    }
     ggml_backend_cuda_comm_init_internal(ret);
 }
 
-// Top-level init.  Picks one of the three init paths based on
+static void ggml_backend_cuda_comm_init_auto(ggml_backend_cuda_comm_context * ret) {
+    ggml_backend_cuda_comm_nccl_create(ret);
+    ggml_backend_cuda_comm_init_internal(ret);
+}
+
+// Top-level init.  Picks one of the init paths based on
 // GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
 // any fallback.  Unrecognised env values warn and fall through to the
 // platform default.
@@ -1823,15 +1856,17 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
 
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
     if (!env) {
-        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
+        // Platform default: Linux uses NCCL and internal, otherwise (generally Windows) internal
 #if defined(__linux__)
-        ggml_backend_cuda_comm_init_nccl(ret);
+        ggml_backend_cuda_comm_init_auto(ret);
 #else
         ggml_backend_cuda_comm_init_internal(ret);
 #endif // defined(__linux__)
     } else {
         std::string env_str(env);
-        if (env_str == "nccl") {
+        if (env_str == "auto") {
+            ggml_backend_cuda_comm_init_auto(ret);
+        } else if (env_str == "nccl") {
             ggml_backend_cuda_comm_init_nccl(ret);
         } else if (env_str == "internal") {
             ggml_backend_cuda_comm_init_internal(ret);
