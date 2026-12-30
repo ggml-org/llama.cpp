@@ -85,6 +85,12 @@ public:
 
     bool supports_sparse_kv() const override;
 
+    bool get_kv_layer_types(
+            uint32_t layer_idx,
+            ggml_type * out_type_k,
+            ggml_type * out_type_v,
+            bool * out_v_trans) const override;
+
     int32_t seq_inject_sparse_kv(
             llama_seq_id seq_id,
             llama_pos pos_offset,
@@ -131,7 +137,8 @@ private:
             const llama_token * tok_hist,
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
-            bool allow_ple_tok_hist);
+            bool allow_ple_tok_hist,
+            bool prevalidated = false);
 
     int32_t validate_sparse_extract_ex(
             llama_seq_id seq_id,

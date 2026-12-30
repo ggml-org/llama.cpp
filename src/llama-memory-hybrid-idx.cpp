@@ -431,7 +431,7 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         const int32_t rc = get_mem_attn()->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, /*prevalidated=*/true);
         if (rc != 0) {
             return rc;
         }

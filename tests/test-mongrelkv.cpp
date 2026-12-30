@@ -1760,6 +1760,525 @@ static void test_conformance_fixtures_if_present() {
     std::printf("CONFORMANCE_ALL_FIXTURES_PASSED (11 positive + 33 negative + 1 crc32 + 3 RoPE vectors)\n");
 }
 
+static void test_fast_sha256_parity() {
+    // 1. Empty / null inputs & NIST FIPS 180-4 vectors
+    {
+        const auto d_null = mongrelkv_sha256(nullptr, 0u);
+        const auto d_ref  = hash_sha256("", 0u);
+        CHECK(d_null == d_ref, "mongrelkv_sha256(nullptr, 0) mismatch");
+        CHECK(mongrelkv_sha256_hex(nullptr, 0u) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "empty SHA-256 NIST vector mismatch");
+
+        const char * abc = "abc";
+        CHECK(mongrelkv_sha256_hex(abc, 3u) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              "abc SHA-256 NIST vector mismatch");
+
+        const char * nist2 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        CHECK(mongrelkv_sha256_hex(nist2, 56u) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+              "56-byte SHA-256 NIST vector mismatch");
+    }
+
+    // 2. Block-boundary lengths + unaligned offsets vs vendor/hash reference
+    const size_t lens[] = {
+        0u, 1u, 2u, 3u, 7u, 15u, 31u, 54u, 55u, 56u, 57u, 63u, 64u, 65u,
+        119u, 120u, 121u, 127u, 128u, 129u, 191u, 192u, 193u, 1024u, 4097u,
+    };
+    std::vector<uint8_t> buf(4097u + 32u);
+    for (size_t i = 0; i < buf.size(); ++i) {
+        buf[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+    for (size_t off : { 0u, 1u, 3u, 7u, 15u }) {
+        for (size_t len : lens) {
+            const auto got = mongrelkv_sha256(buf.data() + off, len);
+            const auto ref = hash_sha256(buf.data() + off, len);
+            CHECK(got == ref, "mongrelkv_sha256 diverged from hash_sha256 on boundary/unaligned input");
+            const auto got_hex = mongrelkv_sha256_hex(buf.data() + off, len);
+            const auto ref_hex = hash_sha256_hex(buf.data() + off, len);
+            CHECK(got_hex == ref_hex, "mongrelkv_sha256_hex diverged from hash_sha256_hex");
+        }
+    }
+
+    // 3. Multi-MB buffer parity (8 MiB + 13 bytes)
+    {
+        std::vector<uint8_t> big(8u * 1024u * 1024u + 13u);
+        uint32_t x = 0x12345678u;
+        for (size_t i = 0; i < big.size(); ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            big[i] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        CHECK(mongrelkv_sha256(big.data(), big.size()) == hash_sha256(big.data(), big.size()),
+              "mongrelkv_sha256 diverged from hash_sha256 on 8 MiB buffer");
+    }
+}
+
+static void test_direct_native_staging_and_parallel_validation() {
+    std::string err;
+
+    auto f32_to_ref_bytes = [](const std::vector<float> & f32, ggml_type t) {
+        std::vector<uint8_t> out;
+        if (t == GGML_TYPE_F16) {
+            out.resize(f32.size() * 2u);
+            std::vector<ggml_fp16_t> tmp(f32.size());
+            ggml_fp32_to_fp16_row(f32.data(), tmp.data(), static_cast<int64_t>(f32.size()));
+            std::memcpy(out.data(), tmp.data(), out.size());
+        } else if (t == GGML_TYPE_BF16) {
+            out.resize(f32.size() * 2u);
+            std::vector<ggml_bf16_t> tmp(f32.size());
+            ggml_fp32_to_bf16_row_ref(f32.data(), tmp.data(), static_cast<int64_t>(f32.size()));
+            std::memcpy(out.data(), tmp.data(), out.size());
+        } else {
+            const auto * tr = ggml_get_type_traits(t);
+            const size_t n_blocks = f32.size() / 32u;
+            out.resize(n_blocks * 34u);
+            tr->from_float_ref(f32.data(), out.data(), static_cast<int64_t>(f32.size()));
+        }
+        return out;
+    };
+
+    // 1. MKKV direct native staging bit-exact parity across BF16 / INT8_G32 / INT4_G32 / mixed v2, F16 & BF16 targets, pos_offset == 0 & > 0 (NEOX, NORM, Gemma4 proportional), multi-chunk parallel
+    {
+        const uint16_t n_kv_heads = 2u;
+        const uint32_t n_tokens   = 300u; // 300 * 2 * 512 = 307,200 elems/plane -> triggers parallel multi-chunk path
+        const uint16_t head_dim   = 512u;
+        const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+        const uint16_t lids[4]    = { 5u, 11u, 17u, 23u };
+        const mongrelkv_quant quants[4] = {
+            MONGRELKV_QUANT_INT4_G32,
+            MONGRELKV_QUANT_BF16,
+            MONGRELKV_QUANT_INT4_G32,
+            MONGRELKV_QUANT_INT8_G32,
+        };
+
+        std::vector<std::vector<float>> k_src(4, std::vector<float>(elems));
+        std::vector<std::vector<float>> v_src(4, std::vector<float>(elems));
+        for (int l = 0; l < 4; ++l) {
+            for (size_t i = 0; i < elems; ++i) {
+                const float ph = static_cast<float>((l + 1) * 19 + (i % 251)) * 0.0234375f;
+                k_src[l][i] = std::sin(ph) * 2.5f;
+                v_src[l][i] = std::cos(ph * 1.17f) * 1.75f;
+            }
+            // Inject subnormal, zero, and negative values into early & late chunks
+            k_src[l][0]         = 0.0f;
+            k_src[l][1]         = -0.0f;
+            k_src[l][elems - 1] = -3.125e-5f;
+        }
+
+        std::vector<mongrelkv_layer_encode_input> enc(4);
+        for (int l = 0; l < 4; ++l) {
+            enc[l] = { lids[l], head_dim, quants[l], k_src[l].data(), v_src[l].data() };
+        }
+        std::vector<uint8_t> blob;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, blob, err), err.c_str());
+
+        mongrelkv_parsed parsed;
+        CHECK(mongrelkv_parse(blob.data(), blob.size(), parsed, err), err.c_str());
+        CHECK(mongrelkv_validate_numeric(parsed, err), err.c_str());
+
+        // Prepare Gemma 4 proportional RoPE factors: [1.0 x 64, 1e30 x 192]
+        std::vector<float> prop_ff(head_dim / 2u, 1e30f);
+        for (size_t j = 0; j < 64u; ++j) {
+            prop_ff[j] = 1.0f;
+        }
+
+        struct stage_case {
+            ggml_type dst_k;
+            ggml_type dst_v;
+            mongrelkv_rope_rebase_params rope;
+        };
+        std::vector<stage_case> cases;
+        cases.push_back({ GGML_TYPE_F16,  GGML_TYPE_F16,  {} });
+        cases.push_back({ GGML_TYPE_BF16, GGML_TYPE_BF16, {} });
+        cases.push_back({ GGML_TYPE_F16,  GGML_TYPE_BF16, { true, 128u, 1000000.0, 1.0, LLAMA_ROPE_TYPE_NEOX, 73, nullptr, 0u } });
+        cases.push_back({ GGML_TYPE_F16,  GGML_TYPE_F16,  { true, 128u, 10000.0,   0.5, LLAMA_ROPE_TYPE_NORM, 41, nullptr, 0u } });
+        cases.push_back({ GGML_TYPE_BF16, GGML_TYPE_F16,  { true, 512u, 1000000.0, 1.0, LLAMA_ROPE_TYPE_NEOX, 64, prop_ff.data(), static_cast<uint32_t>(prop_ff.size()) } });
+
+        for (const auto & sc : cases) {
+            for (int l = 0; l < 4; ++l) {
+                std::vector<float> k_ref_f32, v_ref_f32;
+                CHECK(mongrelkv_dequant_layer(parsed.layers[l], n_tokens, n_kv_heads, k_ref_f32, v_ref_f32, err), err.c_str());
+                if (sc.rope.enabled) {
+                    CHECK(mongrelkv_rebase_rope_f32(
+                            k_ref_f32.data(), static_cast<size_t>(n_tokens) * n_kv_heads, head_dim,
+                            sc.rope.rope_dim, sc.rope.rope_base, sc.rope.freq_factors, sc.rope.n_freq_factors,
+                            sc.rope.delta_pos, err, sc.rope.rope_type, sc.rope.freq_scale), err.c_str());
+                }
+                const auto k_ref = f32_to_ref_bytes(k_ref_f32, sc.dst_k);
+                const auto v_ref = f32_to_ref_bytes(v_ref_f32, sc.dst_v);
+
+                std::vector<uint8_t> k_nat, v_nat;
+                CHECK(mongrelkv_stage_mkkv_layer_native(
+                        parsed.layers[l], n_tokens, n_kv_heads, sc.dst_k, sc.dst_v,
+                        sc.rope.enabled ? &sc.rope : nullptr, k_nat, v_nat, err), err.c_str());
+                CHECK(k_nat == k_ref, "MKKV direct native K staging diverged from FP32 reference");
+                CHECK(v_nat == v_ref, "MKKV direct native V staging diverged from FP32 reference");
+            }
+        }
+
+        // Single-element corruption in the LAST chunk must fail parallel mongrelkv_validate_numeric!
+        {
+            auto bad = blob;
+            // Last 2 bytes of layer 23 v_scales_f16 -> +Inf FP16 scale
+            bad[bad.size() - 2u] = 0x00u;
+            bad[bad.size() - 1u] = 0x7Cu;
+            mongrelkv_parsed bp;
+            CHECK(mongrelkv_parse(bad.data(), bad.size(), bp, err), err.c_str());
+            CHECK(!mongrelkv_validate_numeric(bp, err), "corrupted tail scale must fail parallel mongrelkv_validate_numeric");
+        }
+    }
+
+    // 2. MKKV F16 rounding boundary & fail-closed rejection checks (NaN/Inf, FP16 overflow, -128, negative/zero scale, RoPE overflow)
+    {
+        // BF16 layer with values testing FP16 boundary (65504 -> finite; 65536 -> FP16 Inf overflow)
+        std::vector<float> vals(64u, 0.0f);
+        vals[0] = 65504.0f;      // max finite FP16 (exact in BF16: 0x477F8000 -> wait 65280 in BF16; 65536 is 0x47800000)
+        vals[1] = -65280.0f;     // finite in both BF16 & FP16
+        vals[2] = 6.1035156e-5f; // min normal FP16
+        vals[3] = 5.9604645e-8f; // min subnormal FP16
+        vals[4] = -0.0f;
+        std::vector<mongrelkv_layer_encode_input> enc = {{ 23u, 64u, MONGRELKV_QUANT_BF16, vals.data(), vals.data() }};
+        std::vector<uint8_t> blob;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc, blob, err), err.c_str());
+        mongrelkv_parsed p;
+        CHECK(mongrelkv_parse(blob.data(), blob.size(), p, err), err.c_str());
+        std::vector<uint8_t> kn, vn;
+        // 65504 rounds to 65536 in BF16 -> exceeds FP16 max (65504)! Must succeed for BF16 target, fail for F16 target!
+        CHECK(mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_BF16, GGML_TYPE_BF16, nullptr, kn, vn, err), err.c_str());
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_F16, GGML_TYPE_F16, nullptr, kn, vn, err),
+              "BF16 65536 overflowing F16 target must fail closed");
+        CHECK(kn.empty() && vn.empty(), "failed native staging must leave output buffers empty");
+
+        // Now with 65280 (exact in BF16, finite in F16) -> must succeed and match ggml_fp32_to_fp16_row bit-for-bit!
+        vals[0] = 65280.0f;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc, blob, err), err.c_str());
+        CHECK(mongrelkv_parse(blob.data(), blob.size(), p, err), err.c_str());
+        std::vector<float> ref_k, ref_v;
+        CHECK(mongrelkv_dequant_layer(p.layers[0], 1u, 1u, ref_k, ref_v, err), err.c_str());
+        CHECK(mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_F16, GGML_TYPE_F16, nullptr, kn, vn, err), err.c_str());
+        CHECK(kn == f32_to_ref_bytes(ref_k, GGML_TYPE_F16), "BF16->F16 boundary staging diverged from ggml reference");
+
+        // INT8_G32 & INT4_G32 FP16 overflow (scale = 60000 -> q * scale > 65504) must fail for F16, succeed for BF16; canonical INT8 checks must still reject!
+        std::vector<float> unit(32u, 0.5f);
+        std::vector<mongrelkv_layer_encode_input> enc8 = {{ 23u, 32u, MONGRELKV_QUANT_INT8_G32, unit.data(), unit.data() }};
+        std::vector<uint8_t> b8;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc8, b8, err), err.c_str());
+        const size_t k_off  = MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES;
+        const size_t ks_off = k_off + 64u;
+        const uint16_t big_sc = mongrelkv_f32_to_f16_bits(60000.0f);
+        auto b8_ovf = b8;
+        b8_ovf[ks_off + 0] = static_cast<uint8_t>(big_sc & 0xFFu);
+        b8_ovf[ks_off + 1] = static_cast<uint8_t>((big_sc >> 8) & 0xFFu);
+        CHECK(mongrelkv_parse(b8_ovf.data(), b8_ovf.size(), p, err), err.c_str());
+        CHECK(mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_BF16, GGML_TYPE_BF16, nullptr, kn, vn, err), err.c_str());
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_F16, GGML_TYPE_F16, nullptr, kn, vn, err),
+              "INT8_G32 value overflowing F16 target must fail closed");
+
+        // Non-canonical -128 in INT8_G32 must reject in native staging (both F16 and BF16)
+        auto b8_min = b8;
+        b8_min[k_off + 5] = 0x80u;
+        CHECK(mongrelkv_parse(b8_min.data(), b8_min.size(), p, err), err.c_str());
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_F16, GGML_TYPE_F16, nullptr, kn, vn, err),
+              "INT8_G32 -128 must reject in F16 native staging");
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_BF16, GGML_TYPE_BF16, nullptr, kn, vn, err),
+              "INT8_G32 -128 must reject in BF16 native staging");
+
+        // Zero scale + non-zero code in INT8_G32 must reject
+        auto b8_znz = b8;
+        b8_znz[ks_off + 0] = 0x00u; b8_znz[ks_off + 1] = 0x00u;
+        b8_znz[k_off + 3] = 0x01u;
+        CHECK(mongrelkv_parse(b8_znz.data(), b8_znz.size(), p, err), err.c_str());
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_F16, GGML_TYPE_F16, nullptr, kn, vn, err),
+              "INT8_G32 zero scale with non-zero code must reject in F16 native staging");
+
+        // Negative FP16 scale in INT8_G32 must reject
+        auto b8_neg = b8;
+        b8_neg[ks_off + 1] |= 0x80u;
+        CHECK(mongrelkv_parse(b8_neg.data(), b8_neg.size(), p, err), err.c_str());
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_F16, GGML_TYPE_F16, nullptr, kn, vn, err),
+              "INT8_G32 negative scale must reject in F16 native staging");
+
+        // INT4_G32 scale=60000 overflowing F16 target must reject for F16, succeed for BF16
+        std::vector<mongrelkv_layer_encode_input> enc4 = {{ 23u, 32u, MONGRELKV_QUANT_INT4_G32, unit.data(), unit.data() }};
+        std::vector<uint8_t> b4;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc4, b4, err), err.c_str());
+        const size_t ks4_off = MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES + 32u;
+        auto b4_ovf = b4;
+        b4_ovf[ks4_off + 0] = static_cast<uint8_t>(big_sc & 0xFFu);
+        b4_ovf[ks4_off + 1] = static_cast<uint8_t>((big_sc >> 8) & 0xFFu);
+        CHECK(mongrelkv_parse(b4_ovf.data(), b4_ovf.size(), p, err), err.c_str());
+        CHECK(mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_BF16, GGML_TYPE_BF16, nullptr, kn, vn, err), err.c_str());
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_F16, GGML_TYPE_F16, nullptr, kn, vn, err),
+              "INT4_G32 value overflowing F16 target must fail closed");
+
+        // Null / truncated wire view must fail closed in mongrelkv_stage_mkkv_layer_native
+        auto bad_view = p.layers[0];
+        bad_view.k_len = 0u;
+        CHECK(!mongrelkv_stage_mkkv_layer_native(bad_view, 1u, 1u, GGML_TYPE_BF16, GGML_TYPE_BF16, nullptr, kn, vn, err),
+              "truncated wire view must fail closed in native staging");
+        bad_view = p.layers[0];
+        bad_view.k_scales_f16 = nullptr;
+        CHECK(!mongrelkv_stage_mkkv_layer_native(bad_view, 1u, 1u, GGML_TYPE_BF16, GGML_TYPE_BF16, nullptr, kn, vn, err),
+              "null scale pointer must fail closed in native staging");
+
+        // Chunked RoPE FP32 overflow on BF16 max value (~3.3895e38) rotated by 1 rad -> must fail closed!
+        std::vector<float> rope_ovf(64u, 0.0f);
+        rope_ovf[0]  =  3.38953139e38f; // max finite BF16 (0x7F7F)
+        rope_ovf[16] = -3.38953139e38f;
+        std::vector<mongrelkv_layer_encode_input> enc_ro = {{ 23u, 64u, MONGRELKV_QUANT_BF16, rope_ovf.data(), rope_ovf.data() }};
+        std::vector<uint8_t> b_ro;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_DONOR_23_ONLY, 1u, 1u, enc_ro, b_ro, err), err.c_str());
+        CHECK(mongrelkv_parse(b_ro.data(), b_ro.size(), p, err), err.c_str());
+        mongrelkv_rope_rebase_params rp_ovf = { true, 32u, 10000.0, 1.0, LLAMA_ROPE_TYPE_NEOX, 1, nullptr, 0u };
+        CHECK(!mongrelkv_stage_mkkv_layer_native(p.layers[0], 1u, 1u, GGML_TYPE_BF16, GGML_TYPE_BF16, &rp_ovf, kn, vn, err),
+              "chunked RoPE FP32 overflow must fail closed");
+        CHECK(kn.empty() && vn.empty(), "failed RoPE native staging must clear outputs");
+    }
+
+    // 3. Multi-layer parallel MHSP (30 GDN int8_g32 + 4 QSA Q8_0) & CHSP parallel validation + tail corruption checks
+    {
+        const uint32_t n_pos = 16u;
+        const uint32_t hidden = 32u;
+        const uint32_t n_gdn = 30u;
+        const uint32_t n_qsa = 4u;
+        const uint32_t n_layers = n_gdn + n_qsa;
+        const uint32_t n_kv_heads = 2u;
+        const uint32_t head_dim = 64u;
+        const uint32_t idx_hd = 16u;
+        const uint32_t idx_kpool = 4u;
+        const uint32_t n_pool = n_pos / idx_kpool;
+        const uint32_t gdn_nk = 2u, gdn_nv = 4u, gdn_dk = 32u, gdn_dv = 32u, gdn_dconv = 4u;
+        const size_t kv_el    = static_cast<size_t>(n_pos) * n_kv_heads * head_dim;
+        const size_t conv_el  = (gdn_dconv - 1u) * (2u * gdn_nk * gdn_dk + gdn_nv * gdn_dv);
+        const size_t state_el = gdn_nv * gdn_dk * gdn_dv; // 4096 elems/layer * 30 = 122,880 > parallel threshold
+
+        mongrelkv_mhsp_encode_input minp;
+        minp.rec_quant               = MONGRELKV_REC_INT8_G32;
+        minp.envelope.n_pos          = n_pos;
+        minp.envelope.tmax           = 64u;
+        minp.header.hidden           = hidden;
+        minp.header.n_layers         = n_layers;
+        minp.header.n_qsa            = n_qsa;
+        minp.header.n_gdn            = n_gdn;
+        minp.header.n_kv_heads       = n_kv_heads;
+        minp.header.head_dim         = head_dim;
+        minp.header.idx_hd           = idx_hd;
+        minp.header.idx_kpool        = idx_kpool;
+        minp.header.ple_index        = 0u;
+        minp.header.hc               = 1u;
+        minp.header.gdn_nk           = gdn_nk;
+        minp.header.gdn_nv           = gdn_nv;
+        minp.header.gdn_dk           = gdn_dk;
+        minp.header.gdn_dv           = gdn_dv;
+        minp.header.gdn_dconv        = gdn_dconv;
+        minp.header.ple_conv_k       = 2u;
+        minp.header.ple_ngram        = 1u;
+        minp.header.vocab            = 256u;
+        minp.header.kv_type          = MONGRELKV_HYBRID_KV_Q8_0;
+        minp.layers.resize(n_layers);
+        for (uint32_t il = 0; il < n_gdn; ++il) {
+            minp.layers[il].row = { static_cast<uint16_t>(il), MONGRELKV_MHSP_LAYER_GDN,
+                                    MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN, 1u, n_pos, 0u };
+            minp.layers[il].gdn_conv_f32.assign(conv_el, 0.125f * static_cast<float>((il % 5u) + 1u));
+            minp.layers[il].gdn_state_f32.assign(state_el, -0.25f * static_cast<float>((il % 3u) + 1u));
+        }
+        for (uint32_t qi = 0; qi < n_qsa; ++qi) {
+            const uint32_t il = n_gdn + qi;
+            minp.layers[il].row = { static_cast<uint16_t>(il), MONGRELKV_MHSP_LAYER_QSA,
+                                    MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, idx_kpool, n_pool, 0u };
+            minp.layers[il].k_f32.assign(kv_el, 0.5f);
+            minp.layers[il].v_f32.assign(kv_el, -0.5f);
+            minp.layers[il].idx_ring_f32.assign(MONGRELKV_MHSP_INDEXER_RING_ENTRIES * idx_hd, 0.25f);
+            minp.layers[il].idx_pooled_f32.assign(static_cast<size_t>(n_pool) * idx_hd, -0.25f);
+        }
+        minp.ple_conv_f32.assign(hidden, 0.0f);
+        minp.tok_hist.assign(n_pos, 7);
+        minp.last_h_nextn_f32.assign(hidden, 0.0f);
+
+        std::vector<uint8_t> mblob;
+        CHECK(mongrelkv_mhsp_encode(minp, mblob, err), err.c_str());
+        mongrelkv_mhsp_parsed mp;
+        CHECK(mongrelkv_mhsp_parse(mblob.data(), mblob.size(), mp, err), err.c_str());
+        CHECK(mongrelkv_mhsp_validate_numeric(mp, err), err.c_str());
+
+        // Corrupt last GDN layer int8_g32 code to -128 -> parallel validation must reject!
+        {
+            auto bad = mblob;
+            const size_t off = static_cast<size_t>(mp.layers[n_gdn - 1u].gdn_state_bytes - mblob.data()) + 2u;
+            bad[off] = 0x80u;
+            mongrelkv_mhsp_parsed bp;
+            CHECK(mongrelkv_mhsp_parse(bad.data(), bad.size(), bp, err), err.c_str());
+            CHECK(!mongrelkv_mhsp_validate_numeric(bp, err), "tail GDN -128 code must fail parallel MHSP validation");
+        }
+        // Corrupt last QSA layer Q8_0 V scale to NaN -> parallel validation must reject!
+        {
+            auto bad = mblob;
+            const size_t off = static_cast<size_t>(mp.layers[n_layers - 1u].v_bytes - mblob.data());
+            bad[off + 0u] = 0x01u;
+            bad[off + 1u] = 0x7Eu;
+            mongrelkv_mhsp_parsed bp;
+            CHECK(mongrelkv_mhsp_parse(bad.data(), bad.size(), bp, err), err.c_str());
+            CHECK(!mongrelkv_mhsp_validate_numeric(bp, err), "tail QSA NaN scale must fail parallel MHSP validation");
+        }
+
+        // Parallel CHSP validation (20 Mamba int8_g32 + 4 Attn F16) + tail corruption rejection
+        const uint32_t n_mamba = 20u, n_attn = 4u;
+        mongrelkv_chsp_encode_input cinp;
+        cinp.rec_quant               = MONGRELKV_REC_INT8_G32;
+        cinp.envelope.n_pos          = 64u;
+        cinp.envelope.tmax           = 128u;
+        cinp.header.hidden           = 32u;
+        cinp.header.n_mamba          = n_mamba;
+        cinp.header.n_attn           = n_attn;
+        cinp.header.n_heads          = 4u;
+        cinp.header.n_kv_heads       = 2u;
+        cinp.header.head_dim         = 64u;
+        cinp.header.rope_dim         = 0u;
+        cinp.header.ssm_conv_kernel  = 4u;
+        cinp.header.ssm_inner_size   = 64u;
+        cinp.header.ssm_n_groups     = 2u;
+        cinp.header.ssm_state_size   = 32u;
+        cinp.header.ssm_n_heads      = 4u;
+        cinp.header.ssm_head_dim     = 16u;
+        cinp.header.kv_type          = MONGRELKV_HYBRID_KV_F16;
+        cinp.header.position_contract = "pure_nope";
+        cinp.header.layer_pattern    = std::string(n_mamba, 'M') + std::string(n_attn, 'A');
+        const size_t c_conv_el = (4u - 1u) * (64u + 2u * 2u * 32u);
+        const size_t c_ssm_el  = 4u * 16u * 32u;
+        const size_t c_kv_el   = 64u * 2u * 64u;
+        cinp.mamba_conv_f32.assign(n_mamba, std::vector<float>(c_conv_el, 0.25f));
+        cinp.mamba_ssm_f32.assign(n_mamba, std::vector<float>(c_ssm_el, -0.5f));
+        cinp.attn_k_f32.assign(n_attn, std::vector<float>(c_kv_el, 0.75f));
+        cinp.attn_v_f32.assign(n_attn, std::vector<float>(c_kv_el, -0.75f));
+        cinp.last_hidden_f32.assign(32u, 0.125f);
+
+        std::vector<uint8_t> cblob;
+        CHECK(mongrelkv_chsp_encode(cinp, cblob, err), err.c_str());
+        mongrelkv_chsp_parsed cp;
+        CHECK(mongrelkv_chsp_parse(cblob.data(), cblob.size(), cp, err), err.c_str());
+        CHECK(mongrelkv_chsp_validate_numeric(cp, err), err.c_str());
+
+        // Corrupt last attn layer last F16 V value to +Inf -> must fail parallel CHSP validation!
+        {
+            auto bad = cblob;
+            const size_t off = static_cast<size_t>(cp.attn_layers[n_attn - 1u].v_bytes - cblob.data()) + cp.attn_layers[n_attn - 1u].kv_len - 2u;
+            bad[off + 0u] = 0x00u;
+            bad[off + 1u] = 0x7Cu;
+            mongrelkv_chsp_parsed bp;
+            CHECK(mongrelkv_chsp_parse(bad.data(), bad.size(), bp, err), err.c_str());
+            CHECK(!mongrelkv_chsp_validate_numeric(bp, err), "tail F16 Inf must fail parallel CHSP validation");
+        }
+    }
+
+    // 4. Hybrid (CHSP/MHSP) direct native KV staging bit-exact parity across all 6 (src, dst) pairs + unaligned pointers + fail-closed checks
+    {
+        const size_t n_elems = 307200u; // > 256K -> triggers parallel multi-chunk staging
+        std::vector<float> src_f32(n_elems);
+        for (size_t i = 0; i < n_elems; ++i) {
+            src_f32[i] = std::sin(static_cast<float>(i % 503) * 0.03125f) * 3.25f;
+        }
+        src_f32[0] = 0.0f;
+        src_f32[1] = -0.0f;
+        src_f32[2] = 6.1035156e-5f;
+
+        // Build wire F16 and wire Q8_0 (shifted +1 byte for unaligned UBSan coverage!)
+        std::vector<uint8_t> wire_f16(1u + n_elems * 2u, 0xCCu);
+        std::vector<float>   ref_f16_dec(n_elems);
+        for (size_t i = 0; i < n_elems; ++i) {
+            const uint16_t h = mongrelkv_f32_to_f16_bits(src_f32[i]);
+            wire_f16[1u + i * 2u + 0u] = static_cast<uint8_t>(h & 0xFFu);
+            wire_f16[1u + i * 2u + 1u] = static_cast<uint8_t>((h >> 8) & 0xFFu);
+            ref_f16_dec[i] = mongrelkv_f16_to_f32(h);
+        }
+
+        const size_t n_blocks = n_elems / 32u;
+        std::vector<uint8_t> wire_q8(1u + n_blocks * 34u, 0xDDu);
+        std::vector<float>   ref_q8_dec(n_elems);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            float amax = 0.0f;
+            for (size_t j = 0; j < 32u; ++j) {
+                amax = std::max(amax, std::fabs(src_f32[b * 32u + j]));
+            }
+            const uint16_t sb = amax > 0.0f ? mongrelkv_f32_to_f16_bits(amax / 127.0f) : 0u;
+            const float sc = mongrelkv_f16_to_f32(sb);
+            uint8_t * blk = wire_q8.data() + 1u + b * 34u;
+            blk[0] = static_cast<uint8_t>(sb & 0xFFu);
+            blk[1] = static_cast<uint8_t>((sb >> 8) & 0xFFu);
+            for (size_t j = 0; j < 32u; ++j) {
+                const int8_t q = sc > 0.0f ? static_cast<int8_t>(std::clamp<long>(std::lround(src_f32[b * 32u + j] / sc), -127L, 127L)) : 0;
+                blk[2u + j] = static_cast<uint8_t>(q);
+                ref_q8_dec[b * 32u + j] = static_cast<float>(q) * sc;
+            }
+        }
+
+        struct hybrid_case {
+            mongrelkv_hybrid_kv_type src_t;
+            const uint8_t *          src_p;
+            const std::vector<float> * ref_f32;
+            ggml_type                dst_t;
+        };
+        const hybrid_case hcases[] = {
+            { MONGRELKV_HYBRID_KV_F16,  wire_f16.data() + 1u, &ref_f16_dec, GGML_TYPE_F16  },
+            { MONGRELKV_HYBRID_KV_F16,  wire_f16.data() + 1u, &ref_f16_dec, GGML_TYPE_BF16 },
+            { MONGRELKV_HYBRID_KV_F16,  wire_f16.data() + 1u, &ref_f16_dec, GGML_TYPE_Q8_0 },
+            { MONGRELKV_HYBRID_KV_Q8_0, wire_q8.data()  + 1u, &ref_q8_dec,  GGML_TYPE_Q8_0 },
+            { MONGRELKV_HYBRID_KV_Q8_0, wire_q8.data()  + 1u, &ref_q8_dec,  GGML_TYPE_F16  },
+            { MONGRELKV_HYBRID_KV_Q8_0, wire_q8.data()  + 1u, &ref_q8_dec,  GGML_TYPE_BF16 },
+        };
+        for (const auto & hc : hcases) {
+            const size_t dst_b = (hc.dst_t == GGML_TYPE_Q8_0) ? (n_blocks * 34u) : (n_elems * 2u);
+            std::vector<uint8_t> dst_pad(1u + dst_b, 0xEEu);
+            CHECK(mongrelkv_stage_hybrid_kv_native(
+                    hc.src_p, n_elems, hc.src_t, hc.dst_t, dst_pad.data() + 1u, dst_b, "hybrid test", err), err.c_str());
+
+            std::vector<uint8_t> ref_b;
+            if (hc.src_t == MONGRELKV_HYBRID_KV_Q8_0 && hc.dst_t == GGML_TYPE_Q8_0) {
+                ref_b.assign(hc.src_p, hc.src_p + dst_b);
+            } else {
+                ref_b = f32_to_ref_bytes(*hc.ref_f32, hc.dst_t);
+            }
+            CHECK(ref_b.size() == dst_b && std::memcmp(dst_pad.data() + 1u, ref_b.data(), dst_b) == 0,
+                  "hybrid direct native KV staging diverged from FP32 reference");
+        }
+
+        // Damaged F16 (Inf in last chunk) must reject for all destinations
+        auto bad_f16 = wire_f16;
+        bad_f16[bad_f16.size() - 2u] = 0x00u;
+        bad_f16[bad_f16.size() - 1u] = 0x7Cu;
+        for (ggml_type dt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+            const size_t dst_b = (dt == GGML_TYPE_Q8_0) ? (n_blocks * 34u) : (n_elems * 2u);
+            std::vector<uint8_t> dst(dst_b);
+            CHECK(!mongrelkv_stage_hybrid_kv_native(bad_f16.data() + 1u, n_elems, MONGRELKV_HYBRID_KV_F16, dt, dst.data(), dst_b, "bad f16", err),
+                  "Inf in tail F16 chunk must fail closed");
+        }
+
+        // Q8_0 scale=60000 with q=2 -> decoded 120000 overflows F16 target (rejected), succeeds for Q8_0 & BF16!
+        auto ovf_q8 = wire_q8;
+        const uint16_t big_sc = mongrelkv_f32_to_f16_bits(60000.0f);
+        ovf_q8[1u + (n_blocks - 1u) * 34u + 0u] = static_cast<uint8_t>(big_sc & 0xFFu);
+        ovf_q8[1u + (n_blocks - 1u) * 34u + 1u] = static_cast<uint8_t>((big_sc >> 8) & 0xFFu);
+        ovf_q8[1u + (n_blocks - 1u) * 34u + 2u] = 2u;
+        {
+            std::vector<uint8_t> dst_f16(n_elems * 2u), dst_bf16(n_elems * 2u), dst_q8(n_blocks * 34u);
+            CHECK(!mongrelkv_stage_hybrid_kv_native(ovf_q8.data() + 1u, n_elems, MONGRELKV_HYBRID_KV_Q8_0, GGML_TYPE_F16, dst_f16.data(), dst_f16.size(), "q8 ovf", err),
+                  "Q8_0 decoded overflow must reject when staging to F16");
+            CHECK(mongrelkv_stage_hybrid_kv_native(ovf_q8.data() + 1u, n_elems, MONGRELKV_HYBRID_KV_Q8_0, GGML_TYPE_BF16, dst_bf16.data(), dst_bf16.size(), "q8 bf16", err), err.c_str());
+            CHECK(mongrelkv_stage_hybrid_kv_native(ovf_q8.data() + 1u, n_elems, MONGRELKV_HYBRID_KV_Q8_0, GGML_TYPE_Q8_0, dst_q8.data(), dst_q8.size(), "q8 passthrough", err), err.c_str());
+        }
+
+        // Q8_0 NaN scale in tail block must reject for all destinations
+        auto nan_q8 = wire_q8;
+        nan_q8[1u + (n_blocks - 1u) * 34u + 0u] = 0x01u;
+        nan_q8[1u + (n_blocks - 1u) * 34u + 1u] = 0x7Eu;
+        for (ggml_type dt : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+            const size_t dst_b = (dt == GGML_TYPE_Q8_0) ? (n_blocks * 34u) : (n_elems * 2u);
+            std::vector<uint8_t> dst(dst_b);
+            CHECK(!mongrelkv_stage_hybrid_kv_native(nan_q8.data() + 1u, n_elems, MONGRELKV_HYBRID_KV_Q8_0, dt, dst.data(), dst_b, "nan q8", err),
+                  "NaN scale in tail Q8_0 block must fail closed");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -1812,11 +2331,13 @@ int main(int argc, char ** argv) {
     test_mhsp_v1_v2_roundtrip_and_fail_closed();
     test_mkkv_conformance_hardening_and_rope_bounds();
     test_conformance_fixtures_if_present();
+    test_fast_sha256_parity();
+    test_direct_native_staging_and_parallel_validation();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (11/11 test suites)\n");
+    std::printf("test-mongrelkv PASSED (13/13 test suites)\n");
     return 0;
 }

@@ -461,6 +461,45 @@ bool mongrelkv_encode_v2(
         std::vector<uint8_t> & out_blob,
         std::string & err);
 
+// Runtime-dispatched hardware-accelerated SHA-256 (x86_64 SHA-NI / ARM64 SHA2) with vendor/hash fallback.
+std::array<uint8_t, 32> mongrelkv_sha256(const void * data, size_t len);
+std::string             mongrelkv_sha256_hex(const void * data, size_t len);
+
+// Optional per-layer RoPE rebase configuration for direct-to-native MKKV staging.
+struct mongrelkv_rope_rebase_params {
+    bool          enabled        = false;
+    uint32_t      rope_dim       = 0;
+    double        rope_base      = 0.0;
+    double        freq_scale     = 1.0;
+    int32_t       rope_type      = LLAMA_ROPE_TYPE_NEOX;
+    int64_t       delta_pos      = 0;
+    const float * freq_factors   = nullptr;
+    uint32_t      n_freq_factors = 0;
+};
+
+// Direct-to-native-type MKKV layer staging into F16 or BF16 with optional chunked RoPE rebase (no full-layer FP32 allocation).
+bool mongrelkv_stage_mkkv_layer_native(
+        const mongrelkv_layer_view & lv,
+        uint32_t n_tokens,
+        uint16_t n_kv_heads,
+        ggml_type dst_type_k,
+        ggml_type dst_type_v,
+        const mongrelkv_rope_rebase_params * rope_k,
+        std::vector<uint8_t> & k_out,
+        std::vector<uint8_t> & v_out,
+        std::string & err);
+
+// Direct-to-native-type hybrid (CHSP/MHSP) KV staging into F16, BF16, or Q8_0 without full-layer FP32 expansion.
+bool mongrelkv_stage_hybrid_kv_native(
+        const uint8_t * src,
+        size_t n_elems,
+        mongrelkv_hybrid_kv_type src_type,
+        ggml_type dst_type,
+        uint8_t * dst,
+        size_t dst_bytes,
+        const char * what,
+        std::string & err);
+
 // Decode, rebase (when pos_offset > 0 on MKKV global-only), and inject a MongrelKV (MKKV v1/v2, CHSP v1/v2, or MHSP v1/v2) blob into a llama_context's memory for seq_id.
 // Sets *out_kv_full = true (when provided) if injection failed transiently due to KV/state cache pressure.
 bool mongrelkv_inject_into_context(

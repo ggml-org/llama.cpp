@@ -358,16 +358,16 @@ int main() {
             std::vector<float> k0(2 * 32, 11.0f), v0(2 * 32, 12.0f);
             std::vector<float> k1(2 * 32, 21.0f), v1(2 * 32, 22.0f);
             llama_kv_layer_view good[2] = {
-                { 0, 1, 32, k0.data(), v0.data() },
-                { 1, 1, 32, k1.data(), v1.data() },
+                { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
             };
             GGML_ASSERT(kv.seq_inject_sparse_kv(0, 0, 2, good, 2) == 0);
 
             // Attempt injection passing alias layer 2 instead of owner layer 1 -> must fail & preserve seq 0
             std::vector<float> ka(2 * 32, 99.0f), va(2 * 32, 99.0f);
             llama_kv_layer_view bad_alias[2] = {
-                { 0, 1, 32, ka.data(), va.data() },
-                { 2, 1, 32, ka.data(), va.data() },
+                { 0, 1, 32, ka.data(), va.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 2, 1, 32, ka.data(), va.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
             };
             GGML_ASSERT(kv.seq_inject_sparse_kv(0, 0, 2, bad_alias, 2) == -1);
 
@@ -391,7 +391,7 @@ int main() {
             llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F32, GGML_TYPE_F32,
                     false, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
             std::vector<float> k(32, 1.0f), v(32, 2.0f);
-            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data() };
+            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
             GGML_ASSERT(kv.seq_inject_sparse_kv(2, 0, 1, &lv, 1) == -1);
             GGML_ASSERT(kv.seq_inject_sparse_kv(-1, 0, 1, &lv, 1) == -1);
             GGML_ASSERT(kv.seq_inject_sparse_kv(1, 0, 1, &lv, 1) == 0);
@@ -412,14 +412,31 @@ int main() {
             llama_kv_cache_iswa iswa(*m, false, m->hparams, GGML_TYPE_F32, GGML_TYPE_F32,
                     false, false, false, unified, 16, 2, 16, nullptr, nullptr, nullptr, nullptr);
             GGML_ASSERT(iswa.supports_sparse_kv());
+            {
+                ggml_type tk = GGML_TYPE_Q4_0, tv = GGML_TYPE_Q4_1;
+                bool vt = true;
+                GGML_ASSERT(llama_memory_get_kv_layer_types(&iswa, 0, &tk, &tv, &vt));
+                GGML_ASSERT(tk == GGML_TYPE_F32 && tv == GGML_TYPE_F32 && vt == false);
+                tk = GGML_TYPE_Q4_0; tv = GGML_TYPE_Q4_1; vt = true;
+                GGML_ASSERT(llama_memory_get_kv_layer_types(&iswa, 1, &tk, &tv, &vt));
+                GGML_ASSERT(tk == GGML_TYPE_F32 && tv == GGML_TYPE_F32 && vt == false);
+                GGML_ASSERT(!llama_memory_get_kv_layer_types(&iswa, 2, &tk, &tv, &vt));
+                GGML_ASSERT(tk == GGML_TYPE_F32 && tv == GGML_TYPE_F32 && vt == false);
+            }
 
             std::vector<float> kb0(2 * 32, 5.0f),  vb0(2 * 32, 6.0f);
             std::vector<float> ks0(2 * 32, 7.0f),  vs0(2 * 32, 8.0f);
             std::vector<float> kb1(2 * 32, 15.0f), vb1(2 * 32, 16.0f);
             std::vector<float> ks1(2 * 32, 33.0f), vs1(2 * 32, 34.0f);
 
-            llama_kv_layer_view full0[2] = { { 0, 1, 32, kb0.data(), vb0.data() }, { 1, 1, 32, ks0.data(), vs0.data() } };
-            llama_kv_layer_view full1[2] = { { 0, 1, 32, kb1.data(), vb1.data() }, { 1, 1, 32, ks1.data(), vs1.data() } };
+            llama_kv_layer_view full0[2] = {
+                { 0, 1, 32, kb0.data(), vb0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 1, 1, 32, ks0.data(), vs0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            };
+            llama_kv_layer_view full1[2] = {
+                { 0, 1, 32, kb1.data(), vb1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 1, 1, 32, ks1.data(), vs1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            };
             GGML_ASSERT(iswa.seq_inject_sparse_kv(0, 6, 2, full0, 2) == 0);
             GGML_ASSERT(iswa.seq_inject_sparse_kv(1, 15, 2, full1, 2) == 0);
 
@@ -435,17 +452,20 @@ int main() {
             }
 
             // P1-3: SWA-only injection must fail closed and preserve seq 0
-            llama_kv_layer_view swa_only[1] = { { 1, 1, 32, ks1.data(), vs1.data() } };
+            llama_kv_layer_view swa_only[1] = { { 1, 1, 32, ks1.data(), vs1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 } };
             GGML_ASSERT(iswa.seq_inject_sparse_kv(0, 0, 2, swa_only, 1) == -1);
             GGML_ASSERT(iswa.seq_pos_max(0) == 7);
 
             // P1-6: Preflight validation error on SWA layer (bad head_dim) must preserve seq 0
-            llama_kv_layer_view bad_geom[2] = { { 0, 1, 32, kb1.data(), vb1.data() }, { 1, 1, 16, ks1.data(), vs1.data() } };
+            llama_kv_layer_view bad_geom[2] = {
+                { 0, 1, 32, kb1.data(), vb1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 1, 1, 16, ks1.data(), vs1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            };
             GGML_ASSERT(iswa.seq_inject_sparse_kv(0, 0, 2, bad_geom, 2) == -1);
             GGML_ASSERT(iswa.seq_pos_max(0) == 7);
 
             // P1-2: Global-only snapshot of seq 0 restored over populated seq 1 must wipe seq 1's old SWA!
-            llama_kv_layer_view base_only[1] = { { 0, 1, 32, kb0.data(), vb0.data() } };
+            llama_kv_layer_view base_only[1] = { { 0, 1, 32, kb0.data(), vb0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 } };
             GGML_ASSERT(iswa.seq_inject_sparse_kv(0, 6, 2, base_only, 1) == 0);
             GGML_ASSERT(iswa.get_base()->seq_pos_max(0) == 7);
             GGML_ASSERT(iswa.get_swa ()->seq_pos_max(0) == -1);
@@ -483,7 +503,7 @@ int main() {
                     false, false, false /* separate streams */, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
 
             std::vector<float> k(2 * 32, 5.0f), v(2 * 32, 6.0f);
-            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data() };
+            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
             GGML_ASSERT(kv.seq_inject_sparse_kv(0, 6, 2, &lv, 1) == 0);
 
             // Queue pending cross-stream copy
@@ -502,7 +522,7 @@ int main() {
                     false, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
 
             std::vector<float> k(2 * 32, 5.0f), v(2 * 32, 6.0f);
-            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data() };
+            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
             GGML_ASSERT(kv.seq_inject_sparse_kv(0, 6, 2, &lv, 1) == 0);
 
             // Queue pending RoPE position shift
@@ -527,7 +547,7 @@ int main() {
                         false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
                 std::vector<float> k(32, 0.0f), v(32, 1.0f);
                 k[0] = FLT_MAX;
-                llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data() };
+                llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv.seq_inject_sparse_kv(0, 0, 1, &lv, 1) == -1);
                 GGML_ASSERT(kv.seq_pos_max(0) == -1);
             }
@@ -538,7 +558,7 @@ int main() {
                         false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
                 std::vector<float> k(32, 0.0f), v(32, 1.0f);
                 k[0] = 1e8f;
-                llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data() };
+                llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv.seq_inject_sparse_kv(0, 0, 1, &lv, 1) == -1);
                 GGML_ASSERT(kv.seq_pos_max(0) == -1);
             }
@@ -555,7 +575,7 @@ int main() {
                     k[32 + i] = std::sin((float) i * 0.25f) * 3.0f;
                     v[32 + i] = std::cos((float) i * 0.25f) * 2.0f;
                 }
-                llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data() };
+                llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv.seq_inject_sparse_kv(0, 3, 2, &lv, 1) == 0);
                 std::vector<float> ek(2 * 32), ev(2 * 32);
                 llama_kv_layer_mut_view ex = { 0, 1, 32, ek.data(), ev.data() };
@@ -590,7 +610,7 @@ int main() {
             llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F32, GGML_TYPE_F32,
                     false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
             std::vector<float> k(32, 1.0f), v(32, 2.0f);
-            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data() };
+            llama_kv_layer_view lv = { 0, 1, 32, k.data(), v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
             GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 1, &lv, 1) == 0);
             llama_kv_layer_mut_view ex_huge = { 0, 1, 32, k.data(), v.data() };
             // 2^28 tokens would be 1 GiB for pos_cells if unchecked; must reject immediately!
@@ -611,22 +631,22 @@ int main() {
                         false, false, true, 8, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
                 std::vector<float> k0(4 * 32, 3.5f), v0(4 * 32, -2.5f);
                 std::vector<float> k1(4 * 32, 7.0f), v1(4 * 32, 8.0f);
-                llama_kv_layer_view lv0 = { 0, 1, 32, k0.data(), v0.data() };
-                llama_kv_layer_view lv1 = { 0, 1, 32, k1.data(), v1.data() };
+                llama_kv_layer_view lv0 = { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                llama_kv_layer_view lv1 = { 0, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 4, &lv0, 1) == 0);
                 GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 1, 0, 4, &lv1, 1) == 0);
 
                 // Cache has 0 free cells; seq 0 owns 4 exclusive cells.
                 // Requesting 5 tokens for seq 0 must fail with -2 AND preserve seq 0!
                 std::vector<float> k5(5 * 32, 1.0f), v5(5 * 32, 1.0f);
-                llama_kv_layer_view lv5 = { 0, 1, 32, k5.data(), v5.data() };
+                llama_kv_layer_view lv5 = { 0, 1, 32, k5.data(), v5.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 5, &lv5, 1) == -2);
                 GGML_ASSERT(kv.seq_pos_max(0) == 3);
 
                 // Requesting NaN on seq 0 must fail with -1 AND preserve seq 0!
                 std::vector<float> knan(4 * 32, 1.0f), vnan(4 * 32, 1.0f);
                 knan[17] = std::numeric_limits<float>::quiet_NaN();
-                llama_kv_layer_view lvnan = { 0, 1, 32, knan.data(), vnan.data() };
+                llama_kv_layer_view lvnan = { 0, 1, 32, knan.data(), vnan.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 4, &lvnan, 1) == -1);
                 GGML_ASSERT(kv.seq_pos_max(0) == 3);
                 std::vector<float> ek(4 * 32), ev(4 * 32);
@@ -636,7 +656,7 @@ int main() {
 
                 // Replacing seq 0 with 4 finite tokens when free_cells == 0 must SUCCEED by reclaiming seq 0's 4 cells!
                 std::vector<float> krep(4 * 32, 9.25f), vrep(4 * 32, -4.75f);
-                llama_kv_layer_view lvrep = { 0, 1, 32, krep.data(), vrep.data() };
+                llama_kv_layer_view lvrep = { 0, 1, 32, krep.data(), vrep.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 2, 4, &lvrep, 1) == 0);
                 GGML_ASSERT(kv.seq_pos_min(0) == 2 && kv.seq_pos_max(0) == 5);
                 GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 2, 4, &ex, 1) == 0);
@@ -648,11 +668,11 @@ int main() {
                 llama_kv_cache kv_bf16(*m, false, m->hparams, GGML_TYPE_BF16, GGML_TYPE_BF16,
                         false, false, true, 8, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
                 std::vector<float> k_ok(32, 2.0f), v_ok(32, 4.0f);
-                llama_kv_layer_view lv_ok = { 0, 1, 32, k_ok.data(), v_ok.data() };
+                llama_kv_layer_view lv_ok = { 0, 1, 32, k_ok.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv_bf16.seq_inject_sparse_kv(0, 0, 1, &lv_ok, 1) == 0);
                 std::vector<float> k_ovf(32, 0.0f), v_ovf(32, 1.0f);
                 k_ovf[5] = FLT_MAX;
-                llama_kv_layer_view lv_ovf = { 0, 1, 32, k_ovf.data(), v_ovf.data() };
+                llama_kv_layer_view lv_ovf = { 0, 1, 32, k_ovf.data(), v_ovf.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv_bf16.seq_inject_sparse_kv(0, 0, 1, &lv_ovf, 1) == -1);
                 GGML_ASSERT(kv_bf16.seq_pos_max(0) == 0);
                 std::vector<float> ek(32), ev(32);
@@ -664,11 +684,11 @@ int main() {
                 llama_kv_cache kv_q8(*m, false, m->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
                         false, false, true, 8, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
                 std::vector<float> k_ok(32, 1.0f), v_ok(32, -1.0f);
-                llama_kv_layer_view lv_ok = { 0, 1, 32, k_ok.data(), v_ok.data() };
+                llama_kv_layer_view lv_ok = { 0, 1, 32, k_ok.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv_q8.seq_inject_sparse_kv(0, 0, 1, &lv_ok, 1) == 0);
                 std::vector<float> k_ovf(32, 0.0f), v_ovf(32, 1.0f);
                 k_ovf[3] = 1e8f;
-                llama_kv_layer_view lv_ovf = { 0, 1, 32, k_ovf.data(), v_ovf.data() };
+                llama_kv_layer_view lv_ovf = { 0, 1, 32, k_ovf.data(), v_ovf.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv_q8.seq_inject_sparse_kv(0, 0, 1, &lv_ovf, 1) == -1);
                 GGML_ASSERT(kv_q8.seq_pos_max(0) == 0);
             }
@@ -687,8 +707,8 @@ int main() {
             // Create fragmented layout: seq 0 occupies [0..4), seq 1 occupies [4..8), seq 0 removes [0..2)
             std::vector<float> k0(4 * 32, 1.0f), v0(4 * 32, 2.0f);
             std::vector<float> k1(4 * 32, 3.0f), v1(4 * 32, 4.0f);
-            llama_kv_layer_view lv0 = { 0, 1, 32, k0.data(), v0.data() };
-            llama_kv_layer_view lv1 = { 0, 1, 32, k1.data(), v1.data() };
+            llama_kv_layer_view lv0 = { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            llama_kv_layer_view lv1 = { 0, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
             GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 4, &lv0, 1) == 0);
             GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 1, 0, 4, &lv1, 1) == 0);
             GGML_ASSERT(kv.seq_rm(0, 0, 2)); // frees cells 0..1 while cells 2..7 remain used
@@ -699,7 +719,7 @@ int main() {
                 k2[i] = (float) ((int) (i % 19) - 9) * 0.25f;
                 v2[i] = (float) ((int) ((i * 3) % 23) - 11) * 0.25f;
             }
-            llama_kv_layer_view lv2 = { 0, 1, 32, k2.data(), v2.data() };
+            llama_kv_layer_view lv2 = { 0, 1, 32, k2.data(), v2.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
             GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 2, 10, 6, &lv2, 1) == 0);
             std::vector<float> ek(6 * 32, 0.0f), ev(6 * 32, 0.0f);
             llama_kv_layer_mut_view ex2 = { 0, 1, 32, ek.data(), ev.data() };
@@ -726,7 +746,7 @@ int main() {
                     k64[i] = std::sin((float) i * 0.2f);
                     v64[i] = std::cos((float) i * 0.2f);
                 }
-                llama_kv_layer_view lv64 = { 0, 1, 64, k64.data(), v64.data() };
+                llama_kv_layer_view lv64 = { 0, 1, 64, k64.data(), v64.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_hd64, 0, 0, 2, &lv64, 1) == 0);
                 std::vector<float> ek(2 * 64), ev(2 * 64);
                 llama_kv_layer_mut_view ex64 = { 0, 1, 64, ek.data(), ev.data() };
@@ -751,7 +771,7 @@ int main() {
             llama_kv_cache_iswa iswa(*m, false, m->hparams, GGML_TYPE_F32, GGML_TYPE_F32,
                     false, false, false, true, 16, 2, 16, nullptr, nullptr, nullptr, nullptr);
             std::vector<float> kb(2 * 32, 42.0f), vb(2 * 32, 43.0f);
-            llama_kv_layer_view base_only[1] = { { 0, 1, 32, kb.data(), vb.data() } };
+            llama_kv_layer_view base_only[1] = { { 0, 1, 32, kb.data(), vb.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 } };
             GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&iswa, 0, 0, 2, base_only, 1) == 0);
 
             std::vector<float> out_kb(2 * 32, -77.0f), out_vb(2 * 32, -88.0f);
@@ -903,6 +923,18 @@ int main() {
                 GGML_ASSERT(llama_memory_supports_sparse_kv(&mem));
                 GGML_ASSERT(llama_memory_supports_hybrid_state(&mem));
                 GGML_ASSERT(!llama_memory_has_idx_cache(&mem));
+                {
+                    ggml_type tk = GGML_TYPE_Q4_0, tv = GGML_TYPE_Q4_1;
+                    bool vt = true;
+                    GGML_ASSERT(!llama_memory_get_kv_layer_types(&mem, 0, &tk, &tv, &vt));
+                    GGML_ASSERT(!llama_memory_get_kv_layer_types(&mem, 1, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_Q4_0 && tv == GGML_TYPE_Q4_1 && vt == true);
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&mem, 2, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_F16 && vt == false);
+                    tk = GGML_TYPE_Q4_0; tv = GGML_TYPE_Q4_1; vt = true;
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&mem, 5, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_F16 && vt == false);
+                }
 
                 const uint32_t n_tok = 5;
                 const uint32_t kv_n = n_tok * 2 * 32;
@@ -930,8 +962,8 @@ int main() {
                 }
 
                 llama_kv_layer_view kv_views[2] = {
-                    { 2, 2, 32, k2.data(), v2.data() },
-                    { 5, 2, 32, k5.data(), v5.data() },
+                    { 2, 2, 32, k2.data(), v2.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                    { 5, 2, 32, k5.data(), v5.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
                 };
                 llama_recurrent_layer_view recr_views[2] = {
                     { 0, r_n, s_n, 0, r0.data(), s0.data(), nullptr },
@@ -1062,8 +1094,8 @@ int main() {
                 // KV has 32 cells, seq 0 & 1 use 10 cells (22 free); requesting 28 tokens for seq 0 needs 28 > 22+5=27 -> -2!
                 std::vector<float> kbig(28 * 2 * 32, 1.0f), vbig(28 * 2 * 32, 1.0f);
                 llama_kv_layer_view kv_big[2] = {
-                    { 2, 2, 32, kbig.data(), vbig.data() },
-                    { 5, 2, 32, kbig.data(), vbig.data() },
+                    { 2, 2, 32, kbig.data(), vbig.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                    { 5, 2, 32, kbig.data(), vbig.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
                 };
                 llama_hybrid_state_view st_big = { kv_big, 2, recr_views, 2, nullptr, 0, nullptr, 0 };
                 GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, 28, &st_big) == -2);
@@ -1179,6 +1211,14 @@ int main() {
                 GGML_ASSERT(llama_memory_supports_sparse_kv(&mem));
                 GGML_ASSERT(llama_memory_supports_hybrid_state(&mem));
                 GGML_ASSERT(llama_memory_has_idx_cache(&mem));
+                {
+                    ggml_type tk = GGML_TYPE_Q4_0, tv = GGML_TYPE_Q4_1;
+                    bool vt = true;
+                    GGML_ASSERT(!llama_memory_get_kv_layer_types(&mem, 0, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_Q4_0 && tv == GGML_TYPE_Q4_1 && vt == true);
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&mem, 3, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_F16 && vt == false);
+                }
 
                 // Mode A: Canonical MHSP v2 ring_f32 + pooled_f32 with ring wraparound (n_tokens = 70 > 64, kpool = 4 -> n_pool = 17, 2 tail)
                 const uint32_t n_tok = 70;
@@ -1228,7 +1268,7 @@ int main() {
                     }
                 }
 
-                llama_kv_layer_view kv_v = { 3, 1, 32, k3.data(), v3.data() };
+                llama_kv_layer_view kv_v = { 3, 1, 32, k3.data(), v3.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 llama_recurrent_layer_view recr_v[3] = {
                     { 0, r_n, s_n, 0,   r0.data(), s0.data(), nullptr },
                     { 1, r_n, s_n, p_n, r1.data(), s1.data(), p1.data() },
@@ -1332,7 +1372,7 @@ int main() {
                         kraw_1[i * 32 + d] = (float) ((int) ((i * 7 + d) % 19) - 9) * 0.25f;
                     }
                 }
-                llama_kv_layer_view kv_v1 = { 3, 1, 32, k3_1.data(), v3_1.data() };
+                llama_kv_layer_view kv_v1 = { 3, 1, 32, k3_1.data(), v3_1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 llama_idx_layer_view idx_v1 = { 3, 32, 4, 0, kraw_1.data(), nullptr, nullptr };
                 llama_hybrid_state_view st_b = { &kv_v1, 1, recr_v, 3, &idx_v1, 1, tok1.data(), n_tok1 };
 
@@ -1473,16 +1513,27 @@ int main() {
                 GGML_ASSERT(llama_memory_supports_sparse_kv(&mem));
                 GGML_ASSERT(llama_memory_supports_hybrid_state(&mem));
                 GGML_ASSERT(!llama_memory_has_idx_cache(&mem));
+                {
+                    ggml_type tk = GGML_TYPE_Q4_0, tv = GGML_TYPE_Q4_1;
+                    bool vt = true;
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&mem, 0, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F32 && tv == GGML_TYPE_F32 && vt == false);
+                    tk = GGML_TYPE_Q4_0; tv = GGML_TYPE_Q4_1; vt = true;
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&mem, 1, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F32 && tv == GGML_TYPE_F32 && vt == false);
+                    GGML_ASSERT(!llama_memory_get_kv_layer_types(&mem, 2, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F32 && tv == GGML_TYPE_F32 && vt == false);
+                }
 
                 const uint32_t n_tok = 3;
                 std::vector<float> k0(n_tok * 32, 1.25f), v0(n_tok * 32, -2.5f);
                 std::vector<float> k1(n_tok * 32, 3.75f), v1(n_tok * 32, -4.25f);
                 std::vector<float> r2(144, 0.5f), s2(128, -0.75f);
-                llama_kv_layer_view kv_base_only[1] = { { 0, 1, 32, k0.data(), v0.data() } };
-                llama_kv_layer_view kv_swa_only[1]  = { { 1, 1, 32, k1.data(), v1.data() } };
+                llama_kv_layer_view kv_base_only[1] = { { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 } };
+                llama_kv_layer_view kv_swa_only[1]  = { { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 } };
                 llama_kv_layer_view kv_both[2]      = {
-                    { 0, 1, 32, k0.data(), v0.data() },
-                    { 1, 1, 32, k1.data(), v1.data() },
+                    { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                    { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
                 };
                 llama_recurrent_layer_view recr_v = { 2, 144, 128, 0, r2.data(), s2.data(), nullptr };
 
@@ -1526,7 +1577,7 @@ int main() {
                 llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F32, GGML_TYPE_F32,
                         false, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
                 std::vector<float> k0(4 * 32, 2.0f), v0(4 * 32, -3.0f);
-                llama_kv_layer_view lv0 = { 0, 1, 32, k0.data(), v0.data() };
+                llama_kv_layer_view lv0 = { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
                 GGML_ASSERT(kv.seq_inject_sparse_kv(0, 0, 4, &lv0, 1) == 0);
                 // share pos [1, 3) with seq 1 so seq 0 owns two non-contiguous exclusive runs (pos 0 and pos 3)
                 kv.seq_cp(0, 1, 1, 3);
@@ -1538,6 +1589,253 @@ int main() {
                 llama_kv_layer_mut_view out1 = { 0, 1, 32, ek1.data(), ev1.data() };
                 GGML_ASSERT(kv.seq_extract_sparse_kv(1, 1, 2, &out1, 1) == 0);
                 GGML_ASSERT(ek1[0] == 2.0f && ev1[0] == -3.0f && ek1[63] == 2.0f && ev1[63] == -3.0f);
+            }
+
+            // Direct native-type k_raw / v_raw staging & llama_memory_get_kv_layer_types tests
+            {
+                // 1. Null & non-owner query atomicity
+                {
+                    ggml_type tk = GGML_TYPE_Q4_0, tv = GGML_TYPE_Q4_1;
+                    bool vt = true;
+                    GGML_ASSERT(!llama_memory_get_kv_layer_types(nullptr, 0, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_Q4_0 && tv == GGML_TYPE_Q4_1 && vt == true);
+
+                    std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                    init_model(*m, 3);
+                    m->hparams.n_embd_head_k_full = 32;
+                    m->hparams.n_embd_head_v_full = 32;
+                    llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_BF16,
+                            false, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr,
+                            [](uint32_t il) { return il == 2 ? 1 : -1; }, nullptr);
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&kv, 1, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_BF16 && vt == false);
+                    // Alias layer 2 is not a canonical owner; outputs must stay untouched
+                    GGML_ASSERT(!llama_memory_get_kv_layer_types(&kv, 2, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_BF16 && vt == false);
+                }
+
+                // 2. Bit-exact parity between k_raw/v_raw and k_f32/v_f32 across F16, BF16, Q8_0, asymmetric F16/Q8_0, fragmented runs, and unaligned raw pointers
+                struct type_pair { ggml_type tk; ggml_type tv; };
+                const type_pair pairs[] = {
+                    { GGML_TYPE_F16,  GGML_TYPE_F16  },
+                    { GGML_TYPE_BF16, GGML_TYPE_BF16 },
+                    { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+                    { GGML_TYPE_F16,  GGML_TYPE_Q8_0 },
+                };
+                for (const auto & tp : pairs) {
+                    std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                    init_model(*m, 1);
+                    m->hparams.n_embd_head_k_full = 32;
+                    m->hparams.n_embd_head_v_full = 32;
+
+                    llama_kv_cache kv_ref(*m, false, m->hparams, tp.tk, tp.tv,
+                            false, false, true, 16, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                    llama_kv_cache kv_raw(*m, false, m->hparams, tp.tk, tp.tv,
+                            false, false, true, 16, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                    ggml_type qtk = GGML_TYPE_F32, qtv = GGML_TYPE_F32;
+                    bool qvt = true;
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&kv_raw, 0, &qtk, &qtv, &qvt));
+                    GGML_ASSERT(qtk == tp.tk && qtv == tp.tv && qvt == false);
+
+                    // Create identical fragmented layout [0..2) and [8..12) on both caches
+                    std::vector<float> ka(4 * 32, 1.0f), va(4 * 32, 2.0f);
+                    std::vector<float> kb(4 * 32, 3.0f), vb(4 * 32, 4.0f);
+                    llama_kv_layer_view lva = { 0, 1, 32, ka.data(), va.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                    llama_kv_layer_view lvb = { 0, 1, 32, kb.data(), vb.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_ref, 0, 0, 4, &lva, 1) == 0);
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_ref, 1, 0, 4, &lvb, 1) == 0);
+                    GGML_ASSERT(kv_ref.seq_rm(0, 0, 2));
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_raw, 0, 0, 4, &lva, 1) == 0);
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_raw, 1, 0, 4, &lvb, 1) == 0);
+                    GGML_ASSERT(kv_raw.seq_rm(0, 0, 2));
+
+                    const uint32_t n_tok = 6;
+                    std::vector<float> k_src(n_tok * 32), v_src(n_tok * 32);
+                    for (size_t i = 0; i < k_src.size(); ++i) {
+                        k_src[i] = std::sin((float) i * 0.19f) * 2.75f;
+                        v_src[i] = std::cos((float) i * 0.23f) * 1.85f;
+                    }
+
+                    auto encode_native = [](ggml_type t, const std::vector<float> & src, uint32_t n_rows) {
+                        const size_t row_b = ggml_row_size(t, 32);
+                        // Shift by +1 byte to exercise unaligned-pointer safety under UBSan
+                        std::vector<uint8_t> buf(1u + (size_t) n_rows * row_b, 0xA5u);
+                        uint8_t * dst = buf.data() + 1u;
+                        if (t == GGML_TYPE_F16) {
+                            std::vector<ggml_fp16_t> tmp(src.size());
+                            ggml_fp32_to_fp16_row(src.data(), tmp.data(), (int64_t) src.size());
+                            std::memcpy(dst, tmp.data(), (size_t) n_rows * row_b);
+                        } else if (t == GGML_TYPE_BF16) {
+                            std::vector<ggml_bf16_t> tmp(src.size());
+                            ggml_fp32_to_bf16_row(src.data(), tmp.data(), (int64_t) src.size());
+                            std::memcpy(dst, tmp.data(), (size_t) n_rows * row_b);
+                        } else {
+                            const auto * tr = ggml_get_type_traits(t);
+                            std::vector<uint8_t> aligned_row(row_b);
+                            for (uint32_t r = 0; r < n_rows; ++r) {
+                                tr->from_float_ref(src.data() + (size_t) r * 32u, aligned_row.data(), 32);
+                                std::memcpy(dst + (size_t) r * row_b, aligned_row.data(), row_b);
+                            }
+                        }
+                        return buf;
+                    };
+
+                    const auto k_raw_pad = encode_native(tp.tk, k_src, n_tok);
+                    const auto v_raw_pad = encode_native(tp.tv, v_src, n_tok);
+
+                    llama_kv_layer_view lv_ref = { 0, 1, 32, k_src.data(), v_src.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                    llama_kv_layer_view lv_raw = { 0, 1, 32, nullptr, nullptr, k_raw_pad.data() + 1u, v_raw_pad.data() + 1u, tp.tk, tp.tv };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_ref, 2, 10, n_tok, &lv_ref, 1) == 0);
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_raw, 2, 10, n_tok, &lv_raw, 1) == 0);
+
+                    std::vector<float> ek_ref(n_tok * 32), ev_ref(n_tok * 32);
+                    std::vector<float> ek_raw(n_tok * 32), ev_raw(n_tok * 32);
+                    llama_kv_layer_mut_view ex_ref = { 0, 1, 32, ek_ref.data(), ev_ref.data() };
+                    llama_kv_layer_mut_view ex_raw = { 0, 1, 32, ek_raw.data(), ev_raw.data() };
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_ref, 2, 10, n_tok, &ex_ref, 1) == 0);
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_raw, 2, 10, n_tok, &ex_raw, 1) == 0);
+                    GGML_ASSERT(ek_ref == ek_raw && ev_ref == ev_raw);
+
+                    // Fail-closed pre-seq_rm preservation: NaN/Inf in raw buffer must return -1 and keep seq 2 intact!
+                    auto bad_k = k_raw_pad;
+                    if (tp.tk == GGML_TYPE_F16 || tp.tk == GGML_TYPE_Q8_0) {
+                        const uint16_t inf_f16 = 0x7C00u;
+                        std::memcpy(bad_k.data() + 1u, &inf_f16, 2u);
+                    } else {
+                        const uint16_t nan_bf16 = 0x7FC0u;
+                        std::memcpy(bad_k.data() + 1u, &nan_bf16, 2u);
+                    }
+                    llama_kv_layer_view lv_bad = { 0, 1, 32, nullptr, nullptr, bad_k.data() + 1u, v_raw_pad.data() + 1u, tp.tk, tp.tv };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_raw, 2, 10, n_tok, &lv_bad, 1) == -1);
+                    GGML_ASSERT(kv_raw.seq_pos_min(2) == 10 && kv_raw.seq_pos_max(2) == 15);
+                    std::fill(ek_raw.begin(), ek_raw.end(), 0.0f);
+                    std::fill(ev_raw.begin(), ev_raw.end(), 0.0f);
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_raw, 2, 10, n_tok, &ex_raw, 1) == 0);
+                    GGML_ASSERT(ek_ref == ek_raw && ev_ref == ev_raw);
+
+                    // Mismatched raw type without f32 fallback must fail closed and preserve seq 2
+                    const ggml_type wrong_t = (tp.tk == GGML_TYPE_F16) ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+                    llama_kv_layer_view lv_wrong_t = { 0, 1, 32, nullptr, nullptr, k_raw_pad.data() + 1u, v_raw_pad.data() + 1u, wrong_t, tp.tv };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_raw, 2, 10, n_tok, &lv_wrong_t, 1) == -1);
+                    GGML_ASSERT(kv_raw.seq_pos_max(2) == 15);
+
+                    // Unsupported raw type (Q4_0) without f32 fallback must fail closed
+                    llama_kv_layer_view lv_unsup = { 0, 1, 32, nullptr, nullptr, k_raw_pad.data() + 1u, v_raw_pad.data() + 1u, GGML_TYPE_Q4_0, tp.tv };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_raw, 2, 10, n_tok, &lv_unsup, 1) == -1);
+                }
+
+                // 3. v_trans == true: v_raw without v_f32 fails closed; k_raw + v_f32 succeeds and matches f32 reference!
+                {
+                    std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                    init_model(*m, 1);
+                    m->hparams.n_embd_head_k_full = 32;
+                    m->hparams.n_embd_head_v_full = 32;
+                    llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                            true /* v_trans */, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                    ggml_type tk = GGML_TYPE_F32, tv = GGML_TYPE_F32;
+                    bool vt = false;
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&kv, 0, &tk, &tv, &vt));
+                    GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_F16 && vt == true);
+
+                    std::vector<float> k_f(3 * 32), v_f(3 * 32);
+                    for (size_t i = 0; i < k_f.size(); ++i) {
+                        k_f[i] = (float) i * 0.0625f;
+                        v_f[i] = -(float) i * 0.03125f;
+                    }
+                    std::vector<ggml_fp16_t> k_h(k_f.size()), v_h(v_f.size());
+                    ggml_fp32_to_fp16_row(k_f.data(), k_h.data(), (int64_t) k_f.size());
+                    ggml_fp32_to_fp16_row(v_f.data(), v_h.data(), (int64_t) v_f.size());
+
+                    // v_raw without v_f32 must fail closed when v_trans == true
+                    llama_kv_layer_view lv_bad_vt = { 0, 1, 32, nullptr, nullptr, k_h.data(), v_h.data(), GGML_TYPE_F16, GGML_TYPE_F16 };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 3, &lv_bad_vt, 1) == -1);
+
+                    // k_raw + v_f32 (even with v_raw set) uses k_raw and falls back cleanly to v_f32
+                    llama_kv_layer_view lv_mix = { 0, 1, 32, nullptr, v_f.data(), k_h.data(), v_h.data(), GGML_TYPE_F16, GGML_TYPE_F16 };
+                    llama_kv_layer_view lv_ref = { 0, 1, 32, k_f.data(), v_f.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 3, &lv_mix, 1) == 0);
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 1, 0, 3, &lv_ref, 1) == 0);
+
+                    std::vector<float> ek0(3 * 32), ev0(3 * 32), ek1(3 * 32), ev1(3 * 32);
+                    llama_kv_layer_mut_view ex0 = { 0, 1, 32, ek0.data(), ev0.data() };
+                    llama_kv_layer_mut_view ex1 = { 0, 1, 32, ek1.data(), ev1.data() };
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, 3, &ex0, 1) == 0);
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 1, 0, 3, &ex1, 1) == 0);
+                    GGML_ASSERT(ek0 == ek1 && ev0 == ev1);
+                }
+
+                // 4. Hybrid memory get_kv_layer_types + raw KV injection + rollback preservation
+                {
+                    std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+                    init_model(*m, 2);
+                    m->hparams.n_embd_head_k_full = 32;
+                    m->hparams.n_embd_head_v_full = 32;
+                    m->hparams.ssm_d_conv  = 4;
+                    m->hparams.ssm_d_inner = 16;
+                    m->hparams.ssm_d_state = 8;
+                    m->hparams.ssm_dt_rank = 4;
+                    m->hparams.ssm_n_group = 2;
+                    m->hparams.n_head_arr.fill(0);
+                    m->hparams.n_head_kv_arr.fill(0);
+                    m->hparams.is_recr_impl.fill(0);
+                    m->hparams.is_recr_impl[0]  = 1;
+                    m->hparams.n_head_arr[1]    = 2;
+                    m->hparams.n_head_kv_arr[1] = 1;
+
+                    llama_memory_hybrid mem(
+                            *m, false,
+                            GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, 16, 0, LLAMA_SWA_TYPE_NONE,
+                            GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                            2, 0, false, false, true,
+                            [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                            [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+                    ggml_type tk = GGML_TYPE_F32, tv = GGML_TYPE_F32;
+                    bool vt = true;
+                    GGML_ASSERT(!llama_memory_get_kv_layer_types(&mem, 0, &tk, &tv, &vt)); // recurrent layer 0
+                    GGML_ASSERT(llama_memory_get_kv_layer_types(&mem, 1, &tk, &tv, &vt));  // attn layer 1
+                    GGML_ASSERT(tk == GGML_TYPE_Q8_0 && tv == GGML_TYPE_Q8_0 && vt == false);
+
+                    const uint32_t n_tok = 4;
+                    std::vector<float> k1(n_tok * 32), v1(n_tok * 32);
+                    for (size_t i = 0; i < k1.size(); ++i) {
+                        k1[i] = std::sin((float) i * 0.11f) * 2.0f;
+                        v1[i] = std::cos((float) i * 0.13f) * 1.5f;
+                    }
+                    const auto * tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+                    const size_t row_b = ggml_row_size(GGML_TYPE_Q8_0, 32);
+                    std::vector<uint8_t> k_q8(n_tok * row_b), v_q8(n_tok * row_b);
+                    for (uint32_t r = 0; r < n_tok; ++r) {
+                        tr->from_float_ref(k1.data() + (size_t) r * 32u, k_q8.data() + (size_t) r * row_b, 32);
+                        tr->from_float_ref(v1.data() + (size_t) r * 32u, v_q8.data() + (size_t) r * row_b, 32);
+                    }
+                    std::vector<float> r0(m->hparams.n_embd_r(), 0.25f), s0(m->hparams.n_embd_s(), -0.5f);
+                    llama_recurrent_layer_view rv = { 0, m->hparams.n_embd_r(), m->hparams.n_embd_s(), 0, r0.data(), s0.data(), nullptr };
+                    llama_kv_layer_view kv_raw_v = { 1, 1, 32, nullptr, nullptr, k_q8.data(), v_q8.data(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 };
+                    llama_kv_layer_view kv_f32_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                    llama_hybrid_state_view st_raw = { &kv_raw_v, 1, &rv, 1, nullptr, 0, nullptr, 0 };
+                    llama_hybrid_state_view st_f32 = { &kv_f32_v, 1, &rv, 1, nullptr, 0, nullptr, 0 };
+                    GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_raw) == 0);
+                    GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 1, 0, n_tok, &st_f32) == 0);
+
+                    std::vector<float> ek0(n_tok * 32), ev0(n_tok * 32), ek1(n_tok * 32), ev1(n_tok * 32);
+                    llama_kv_layer_mut_view ex0 = { 1, 1, 32, ek0.data(), ev0.data() };
+                    llama_kv_layer_mut_view ex1 = { 1, 1, 32, ek1.data(), ev1.data() };
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&mem, 0, 0, n_tok, &ex0, 1) == 0);
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&mem, 1, 0, n_tok, &ex1, 1) == 0);
+                    GGML_ASSERT(ek0 == ek1 && ev0 == ev1);
+
+                    // Corrupt Q8_0 block scale to NaN -> must reject and preserve seq 0!
+                    auto bad_q8 = k_q8;
+                    const uint16_t nan_f16 = 0x7E00u;
+                    std::memcpy(bad_q8.data(), &nan_f16, 2u);
+                    llama_kv_layer_view kv_bad = { 1, 1, 32, nullptr, nullptr, bad_q8.data(), v_q8.data(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 };
+                    llama_hybrid_state_view st_bad = { &kv_bad, 1, &rv, 1, nullptr, 0, nullptr, 0 };
+                    GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+                    GGML_ASSERT(mem.seq_pos_max(0) == (llama_pos) (n_tok - 1));
+                }
             }
         }
     }

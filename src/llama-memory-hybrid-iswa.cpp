@@ -218,6 +218,14 @@ bool llama_memory_hybrid_iswa::has_idx_cache() const {
     return false;
 }
 
+bool llama_memory_hybrid_iswa::get_kv_layer_types(
+        uint32_t layer_idx,
+        ggml_type * out_type_k,
+        ggml_type * out_type_v,
+        bool * out_v_trans) const {
+    return mem_attn ? mem_attn->get_kv_layer_types(layer_idx, out_type_k, out_type_v, out_v_trans) : false;
+}
+
 int32_t llama_memory_hybrid_iswa::seq_inject_sparse_kv(
         llama_seq_id seq_id,
         llama_pos pos_offset,
@@ -299,7 +307,7 @@ int32_t llama_memory_hybrid_iswa::seq_inject_hybrid_state(
         const int32_t rc = mem_attn->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, /*prevalidated=*/true);
         if (rc != 0) {
             return rc;
         }

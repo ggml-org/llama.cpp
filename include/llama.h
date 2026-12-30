@@ -916,11 +916,15 @@ extern "C" {
 
     // External sparse-layer KV state injection / extraction
     struct llama_kv_layer_view {
-        uint32_t      layer_idx;
-        uint32_t      n_kv_heads;
-        uint32_t      head_dim;
-        const float * k_f32; // [n_tokens * n_kv_heads * head_dim] row-major, post-RoPE
-        const float * v_f32; // [n_tokens * n_kv_heads * head_dim] row-major
+        uint32_t       layer_idx;
+        uint32_t       n_kv_heads;
+        uint32_t       head_dim;
+        const float  * k_f32;      // [n_tokens * n_kv_heads * head_dim] row-major, post-RoPE (used when k_raw == NULL or incompatible)
+        const float  * v_f32;      // [n_tokens * n_kv_heads * head_dim] row-major (used when v_raw == NULL, v_trans, or incompatible)
+        const void   * k_raw;      // optional pre-staged native-type K buffer [n_tokens, row_size(k_raw_type, n_kv_heads * head_dim)]
+        const void   * v_raw;      // optional pre-staged native-type V buffer [n_tokens, row_size(v_raw_type, n_kv_heads * head_dim)]
+        enum ggml_type k_raw_type; // ggml_type of k_raw (must match cache K type; supported: F16, BF16, Q8_0)
+        enum ggml_type v_raw_type; // ggml_type of v_raw (must match cache V type; supported: F16, BF16, Q8_0; requires !v_trans)
     };
 
     struct llama_kv_layer_mut_view {
@@ -933,6 +937,15 @@ extern "C" {
 
     // Check if the memory supports external KV storage import/export
     LLAMA_API bool llama_memory_supports_sparse_kv(llama_memory_t mem);
+
+    // Query the K/V storage ggml_type and whether V is transposed for a canonical KV-owning layer.
+    // Returns true on success (writing any non-null output pointers), false otherwise (leaving outputs unchanged).
+    LLAMA_API bool llama_memory_get_kv_layer_types(
+            llama_memory_t   mem,
+            uint32_t         layer_idx,
+            enum ggml_type * out_type_k,
+            enum ggml_type * out_type_v,
+            bool           * out_v_trans);
 
     // Replace seq_id's KV state at positions [pos_offset, pos_offset + n_tokens) with post-RoPE K/V tensors for canonical physical KV-owning layers.
     // - Ordinary KV caches require complete coverage of all physical layers.

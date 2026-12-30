@@ -6168,7 +6168,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 }
                 auto page = std::make_shared<mongrelkv_stored_page>();
                 page->tenant_id     = eff_tenant;
-                page->sha256        = hash_sha256_hex(blob.data(), blob.size());
+                page->sha256        = mongrelkv_sha256_hex(blob.data(), blob.size());
                 page->format        = summary.format;
                 page->scope_id      = summary.scope_id;
                 page->n_kv_heads    = summary.n_kv_heads;

@@ -274,6 +274,20 @@ bool llama_kv_cache_iswa::supports_sparse_kv() const {
     return supports_sparse_kv_ex(/*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
 }
 
+bool llama_kv_cache_iswa::get_kv_layer_types(
+        uint32_t layer_idx,
+        ggml_type * out_type_k,
+        ggml_type * out_type_v,
+        bool * out_v_trans) const {
+    if (kv_base && kv_base->owns_layer(layer_idx)) {
+        return kv_base->get_kv_layer_types(layer_idx, out_type_k, out_type_v, out_v_trans);
+    }
+    if (kv_swa && kv_swa->owns_layer(layer_idx)) {
+        return kv_swa->get_kv_layer_types(layer_idx, out_type_k, out_type_v, out_v_trans);
+    }
+    return false;
+}
+
 bool llama_kv_cache_iswa::supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_tok_hist) const {
     return kv_base->supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist) &&
            kv_swa ->supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist);
@@ -373,11 +387,14 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
         const llama_token * tok_hist,
         uint32_t n_tok_hist,
         bool allow_mrope_1d,
-        bool allow_ple_tok_hist) {
-    const int32_t vrc = validate_sparse_inject_ex(seq_id, pos_offset, n_tokens, layers, n_layers,
-            tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
-    if (vrc != 0) {
-        return vrc;
+        bool allow_ple_tok_hist,
+        bool prevalidated) {
+    if (!prevalidated) {
+        const int32_t vrc = validate_sparse_inject_ex(seq_id, pos_offset, n_tokens, layers, n_layers,
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
+        if (vrc != 0) {
+            return vrc;
+        }
     }
 
     std::vector<llama_kv_layer_view> base_layers;
@@ -416,7 +433,7 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
     {
         const int32_t rc = kv_base->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 base_layers.data(), (uint32_t) base_layers.size(),
-                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr);
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true);
         if (rc != 0) {
             return rc;
         }
@@ -425,7 +442,7 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
     if (!swa_layers.empty()) {
         const int32_t rc = kv_swa->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 swa_layers.data(), (uint32_t) swa_layers.size(),
-                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr);
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true);
         if (rc != 0) {
             return rc;
         }

@@ -166,6 +166,18 @@ struct llama_memory_i {
 
     virtual bool supports_sparse_kv() const { return false; }
 
+    virtual bool get_kv_layer_types(
+            uint32_t layer_idx,
+            ggml_type * out_type_k,
+            ggml_type * out_type_v,
+            bool * out_v_trans) const {
+        GGML_UNUSED(layer_idx);
+        GGML_UNUSED(out_type_k);
+        GGML_UNUSED(out_type_v);
+        GGML_UNUSED(out_v_trans);
+        return false;
+    }
+
     virtual int32_t seq_inject_sparse_kv(
             llama_seq_id seq_id,
             llama_pos pos_offset,

@@ -86,6 +86,12 @@ public:
     bool supports_hybrid_state() const override;
     bool has_idx_cache()         const override;
 
+    bool get_kv_layer_types(
+            uint32_t layer_idx,
+            ggml_type * out_type_k,
+            ggml_type * out_type_v,
+            bool * out_v_trans) const override;
+
     int32_t seq_inject_sparse_kv(
             llama_seq_id seq_id,
             llama_pos pos_offset,

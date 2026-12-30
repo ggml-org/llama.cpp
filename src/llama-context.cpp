@@ -5790,6 +5790,23 @@ bool llama_memory_supports_sparse_kv(llama_memory_t mem) {
     }
 }
 
+bool llama_memory_get_kv_layer_types(
+        llama_memory_t   mem,
+        uint32_t         layer_idx,
+        enum ggml_type * out_type_k,
+        enum ggml_type * out_type_v,
+        bool           * out_v_trans) {
+    if (!mem) {
+        return false;
+    }
+
+    try {
+        return mem->get_kv_layer_types(layer_idx, out_type_k, out_type_v, out_v_trans);
+    } catch (...) {
+        return false;
+    }
+}
+
 int32_t llama_memory_seq_inject_sparse_kv(
         llama_memory_t                     mem,
         llama_seq_id                       seq_id,
