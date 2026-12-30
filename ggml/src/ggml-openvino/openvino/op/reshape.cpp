@@ -26,12 +26,15 @@ OutputVector translate_reshape(const NodeContext & context) {
     }
 
     const int op_case = context.get_op_case();
+    auto input = (op_case != 4 && context.get_view_input_size(0) > 0) ?
+                     process_view_input_new(context, 0) :
+                     context.get_input(0);
     // The activations of a MUL_MAT_ID (case 1) are reshaped even with the same ggml shape: in a one-token graph
     // [n_embd, 1] -> [n_embd, 1, 1] keeps the shape, but the tokens that a static graph pads must still move from dim 1
     // to dim 2.
-    if (op_case != 1 && context.get_input(0).get_partial_shape().is_static() &&
+    if (op_case != 1 && input.get_partial_shape().is_static() &&
         context.get_input_shape(0) == context.get_output_shape()) {
-        return {context.get_input(0)};
+        return {input};
     }
 
     const auto output_shape = context.get_output_shape().to_shape();
@@ -104,7 +107,7 @@ OutputVector translate_reshape(const NodeContext & context) {
     if (!new_shape_node) {
         new_shape_node = ov::op::v0::Constant::create(ov::element::i64, {shape.size()}, shape);
     }
-    auto res = std::make_shared<ov::op::v1::Reshape>(context.get_input(0), new_shape_node, false);
+    auto res = std::make_shared<ov::op::v1::Reshape>(input, new_shape_node, false);
     return rename_outputs_with_suffix({res}, context.get_name());
 }
 

@@ -22,12 +22,9 @@ const ggml_tensor * cache_root(const ggml_tensor * node) {
 
 RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> & decoder,
                                              const std::shared_ptr<TensorMap> & tensors) :
-    m_decoder(decoder),
     m_tensors(tensors) {
     auto actual = std::dynamic_pointer_cast<GgmlOvDecoder>(decoder);
-    if (!actual || actual->m_naive || decoder->is_static() || decoder->is_stateful() || decoder->is_splited_model() ||
-        !ggml_openvino_is_gpu() || ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_FUSED_RECURRENCE") ||
-        !tensors->count("rs_replay_rows")) {
+    if (!actual || !actual->get_compute_params().replay) {
         return;
     }
     m_graph = actual->get_cgraph();
@@ -52,7 +49,8 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
             continue;
         }
         if (std::any_of(group.banks.begin(), group.banks.end(), [](const ggml_tensor * bank) {
-                return !bank || bank->type != GGML_TYPE_F32 || bank->ne[2] != 1 || bank->ne[3] != 1;
+                return !bank || bank->type != GGML_TYPE_F32 || bank->ne[2] != 1 || bank->ne[3] != 1 ||
+                       !ggml_is_contiguous(bank);
             })) {
             continue;
         }
@@ -112,9 +110,10 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
                 }
                 group.consumed.insert(t);
                 collect(t->src[1]);
-                group.consumed.insert(src);
                 if (extra) {
                     collect(src);
+                } else {
+                    group.consumed.insert(src);
                 }
             }
         }
@@ -134,7 +133,7 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
             }
             for (int port = 0; port < GGML_MAX_SRC; ++port) {
                 const auto src = t->src[port];
-                if (!src || is_bank(src) == false) {
+                if (!is_bank(cache_root(src))) {
                     continue;
                 }
                 if (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) {
@@ -161,7 +160,7 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
     }
 }
 
-OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & context) {
+OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & context, ParameterVector & params) {
     const auto found = m_nodes.find(index);
     if (found == m_nodes.end()) {
         return {};
@@ -193,22 +192,27 @@ OutputVector RecurrentReplayFusion::translate(int index, const NodeContext & con
         }
         FRONT_END_OP_CONVERSION_CHECK(ov::is_type<v0::Parameter>(source),
                                       "Replay banks require writable Parameter storage");
-        banks.push_back(input);
+        const auto name = std::string(replay_bank_input_prefix) + GgmlOvDecoder::get_tensor_name(m_graph, bank);
+        auto active_bank =
+            std::make_shared<v0::Parameter>(input.get_element_type(), PartialShape{1, 1, -1, bank->ne[0]});
+        active_bank->set_friendly_name(name);
+        active_bank->output(0).get_tensor().set_names({name});
+        params.push_back(active_bank);
+        banks.push_back(active_bank);
     }
-    auto rows = context.get_input("rs_replay_rows"), control = context.get_input("rs_replay_control"),
-         reset = context.get_input("rs_replay_reset");
+    const recurrent_replay::ActiveReplayInputs active{context.get_input("rs_replay_counts"),
+                                                      context.get_input("rs_replay_commit_live")};
     if (group.conv) {
         auto x = bank_input(group.current);
         const auto history = m_graph->nodes[index]->src[1]->ne[0] - 1;
         auto pattern =
             v0::Constant::create(element::i64, Shape{4}, std::vector<int64_t>{1, 1, group.current->ne[0], history + 1});
         auto weights = std::make_shared<v1::Reshape>(context.get_input(1), pattern, false);
-        auto replay = ov::recurrent_replay::build({banks[0], rows, x, weights, control, reset}, true);
+        auto replay = ov::recurrent_replay::build_conv(banks[0], x, weights, active);
         m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[0])] = replay[1];
         return {replay[0]};
     }
-    auto outputs = op::translate_recurrent_gated_delta_net_replay(
-        context, {banks[0], banks[1], banks[2], banks[3], rows, control, reset});
+    auto outputs = op::translate_recurrent_gated_delta_net_replay(context, banks, active);
     for (size_t i = 0; i < group.banks.size(); ++i) {
         m_updated_banks[GgmlOvDecoder::get_tensor_name(m_graph, group.banks[i])] = outputs[i + 1];
     }

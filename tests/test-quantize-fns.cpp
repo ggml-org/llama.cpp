@@ -392,6 +392,77 @@ static int test_vec_dot_q(bool verbose) {
     return num_failed;
 }
 
+// q8_0 nrc=2: bytes 0-7,16-23 and bytes 8-15,24-31 of a block nearly cancel (+-2e5 each, small block sum), so fp32 conversion of the partial sums loses precision.
+// Adjacent blocks use different scales, odd block count tests the tail.
+static int test_vec_dot_q8_0_nrc2_cancel(bool verbose) {
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+    if (qfns_cpu->nrows != 2) {
+        return 0;
+    }
+
+    struct block_q8_0 {
+        ggml_fp16_t d;
+        int8_t qs[32];
+    };
+
+    const int nb = 129;
+    const int n  = nb * 32;
+    GGML_ASSERT(ggml_row_size(GGML_TYPE_Q8_0, n) == nb * sizeof(block_q8_0));
+
+    uint32_t seed = 12345;
+    const auto rnd = [&seed](int lo, int hi) {
+        seed = seed * 1664525u + 1013904223u;
+        return lo + (int) ((seed >> 8) % (uint32_t) (hi - lo + 1));
+    };
+
+    std::vector<block_q8_0> x(2 * nb);
+    std::vector<block_q8_0> y(2 * nb);
+    for (int r = 0; r < 2; ++r) {
+        for (int i = 0; i < nb; ++i) {
+            block_q8_0 & bx = x[r * nb + i];
+            block_q8_0 & by = y[r * nb + i];
+            bx.d = ggml_fp32_to_fp16(0.01f * (1 + (i + r) % 7));
+            by.d = ggml_fp32_to_fp16(0.02f * (1 + (2 * i + r) % 5));
+            for (int j = 0; j < 32; ++j) {
+                bx.qs[j] = ((j / 8) % 2 ? -1 : 1) * rnd(100, 127);
+                by.qs[j] = rnd(100, 127);
+            }
+        }
+    }
+
+    const size_t bs = 16;
+    std::vector<float> s(bs + 2, INFINITY);
+    qfns_cpu->vec_dot(n, s.data(), bs, x.data(), nb * sizeof(block_q8_0), y.data(), nb * sizeof(block_q8_0), 2);
+
+    int num_failed = 0;
+    for (int ry = 0; ry < 2; ++ry) {
+        for (int rx = 0; rx < 2; ++rx) {
+            double ref = 0;
+            double ref_abs = 0;
+            for (int i = 0; i < nb; ++i) {
+                const block_q8_0 & bx = x[rx * nb + i];
+                const block_q8_0 & by = y[ry * nb + i];
+                int sumi = 0;
+                for (int j = 0; j < 32; ++j) {
+                    sumi += bx.qs[j] * by.qs[j];
+                }
+                const double c = (double) ggml_fp16_to_fp32(bx.d) * ggml_fp16_to_fp32(by.d) * sumi;
+                ref += c;
+                ref_abs += std::fabs(c);
+            }
+            const float got = s[ry * bs + rx];
+            const double err = std::fabs(got - ref) / ref_abs;
+            const bool failed = !(err < 1e-6);
+            num_failed += failed;
+            if (failed || verbose) {
+                printf(" q8_0 nrc=2 cancellation [%d][%d]:  %s (ref=%f got=%f rel_err=%g)\n", ry, rx, RESULT_STR[failed], ref, got, err);
+            }
+        }
+    }
+
+    return num_failed;
+}
+
 // In every group, all values with importance are equal, and the max (0) has none.
 // The scale search in make_qkx3_quants then fits min == max and passes inf/nan to nearest_int (#29804).
 static int test_quantize_imatrix_degenerate(bool verbose) {
@@ -511,6 +582,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
+    num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
 

@@ -96,7 +96,7 @@ static cl_kernel ggml_cl_fa_gmem_build(ggml_backend_opencl_context * backend_ctx
     }
 
     cl_kernel kernel = nullptr;
-    cl_program prog = build_program_from_source_ex(backend_ctx->context, backend_ctx->device, kernel_src.c_str(), opts, /*fatal=*/false, name);
+    cl_program prog = build_program_from_source_cached_ex(backend_ctx, kernel_src.c_str(), opts, /*fatal=*/false, name, nullptr);
     if (prog != nullptr) {
         cl_int err;
         CL_CHECK((kernel = clCreateKernel(prog, name, &err), err));
@@ -104,7 +104,7 @@ static cl_kernel ggml_cl_fa_gmem_build(ggml_backend_opencl_context * backend_ctx
 
         size_t sg_size = 0;
 #if CL_TARGET_OPENCL_VERSION >= 210
-        if (clGetKernelSubGroupInfo(kernel, backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof(lws), &lws, sizeof(sg_size), &sg_size, nullptr) != CL_SUCCESS) {
+        if (backend_ctx->get_kernel_sub_group_info && backend_ctx->get_kernel_sub_group_info(kernel, backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof(lws), &lws, sizeof(sg_size), &sg_size, nullptr) != CL_SUCCESS) {
             sg_size = 0;
         }
 #endif
@@ -160,8 +160,10 @@ static bool ggml_cl_fa_gmem_alloc_scratch(ggml_backend_opencl_context * backend_
     }
     cl_int err = CL_INVALID_OPERATION;
 #if GGML_OPENCL_TARGET_VERSION >= 300
-    cl_mem_properties props[] = { 0x41A2 /* CL_MEM_ONCHIP_GLOBAL_QCOM */, 1, 0x41A3 /* CL_MEM_ONCHIP_GLOBAL_OFFSET_QCOM */, 0, 0 };
-    gmem.buffer = clCreateBufferWithProperties(backend_ctx->context, props, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, backend_ctx->gmem_size, NULL, &err);
+    if (backend_ctx->create_buffer_with_properties) {
+        cl_mem_properties props[] = { 0x41A2 /* CL_MEM_ONCHIP_GLOBAL_QCOM */, 1, 0x41A3 /* CL_MEM_ONCHIP_GLOBAL_OFFSET_QCOM */, 0, 0 };
+        gmem.buffer = backend_ctx->create_buffer_with_properties(backend_ctx->context, props, CL_MEM_READ_WRITE | CL_MEM_HOST_NO_ACCESS, backend_ctx->gmem_size, NULL, &err);
+    }
 #endif
     if (err != CL_SUCCESS) {
         GGML_LOG_WARN("ggml_opencl: failed to allocate on-chip global memory (err=%d)\n", err);

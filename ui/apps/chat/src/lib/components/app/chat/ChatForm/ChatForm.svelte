@@ -339,6 +339,7 @@
 			onUploadedFilesChange?.(uploadedFiles);
 		},
 		getCaretOffset: () => inputRef?.getCaretOffset() ?? value.length,
+		getSelection: () => inputRef?.beginDictation(),
 		getValue: () => value,
 		onMicError: (message) => (micError = message),
 		recorder,
@@ -346,7 +347,9 @@
 		setCaretOffset: (offset) => {
 			if (!deviceStore.isMobile) inputRef?.setCaretOffset(offset);
 		},
-		setValue: (next) => {
+		setValue: (next, isDictation) => {
+			if (isDictation) inputRef?.writeDictation(next);
+
 			value = next;
 			onValueChange?.(next);
 		}
@@ -1268,8 +1271,8 @@
 					{/if}
 
 					{#if isModelSelectorShown && !deviceStore.isMobile}
-						<!-- the reasoning effort sits in the model picker, under the models -->
-						<div class="flex">
+						<!-- the model selector and its reasoning trigger -->
+						<div class="flex items-center gap-0">
 							<ModelsSelector
 								bind:this={modelSelectorRef}
 								{disabled}

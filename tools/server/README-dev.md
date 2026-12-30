@@ -313,7 +313,7 @@ The flow for downloading a new model:
 
 ### Service socket (`llama service`)
 
-The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket gets the same routes as the TCP port, minus the API key, plus `/service/*`. Only the socket serves those, so "spawn a process with these arguments" is reachable by the local user alone: the socket file inherits the permissions of the config directory.
+The service is the router with a second `server_http_context` bound to a UNIX socket (`--service-sock`, see `server-service.{h,cpp}`). The socket gets the same routes as the TCP port, minus the API key, plus `/service/*`. Only the socket serves those, so "spawn a process with these arguments" is reachable by the local user alone: the socket file lives in the data directory (`~/.llama` or `$LLAMA_HOME`, created with `0700` permissions on POSIX).
 
 `POST /service/spawn` goes to `server_models::spawn()`:
 - the args are parsed with `common_preset_context::load_from_args()`, the router-reserved options are dropped (`ROUTER_RESERVED_ARGS`), and the result is merged over the router's own args, so the request wins
@@ -323,7 +323,7 @@ The service is the router with a second `server_http_context` bound to a UNIX so
 
 Each child's stderr lines go through `server_models::on_child_log()` into a `server_log_ring` (one per instance, 2000 lines), which `GET /service/logs` drains.
 
-`llama serve` (`llama_serve()` in `app/service.cpp`) runs `llama_server()` when it has no model, when `-hf` names a preset repo, or for an option that prints something and exits (`--help`, ...). A router started by the `llama` binary starts its children with the hidden `llama serve-child`, which always runs `llama_server()`, so a child never goes through the service. With a model, `llama serve` starts the service if needed, posts the args, the cwd and `server_models_spawn_env()` to `/service/spawn`, and follows `/service/logs` until the model exits.
+`llama serve` (`llama_serve()` in `app/service.cpp`) runs the service in the foreground, like `llama service run`, when it has no model or when `-hf` names a preset repo. An option that prints something and exits (`--help`, ...) takes the same path and exits before the service starts. A router started by the `llama` binary starts its children with the hidden `llama serve-child`, which always runs `llama_server()`, so a child never goes through the service. With a model, `llama serve` starts the service if needed, posts the args, the cwd and `server_models_spawn_env()` to `/service/spawn`, and follows `/service/logs` until the model exits.
 
 That stream is opened with `lease=1` and counted per model in `server_service_leases`. Ctrl+C only exits the process: the service sees the stream end, whatever the reason (Ctrl+C, closed terminal, crash), and unloads the model when no other stream holds it.
 

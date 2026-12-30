@@ -622,9 +622,12 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
                 size, data, 0, NULL, NULL));
             return;
         }
-        // SoA extra lives on the parent tensor - follow view_src.
-        const ggml_tensor * extra_src = tensor->view_src != nullptr ? tensor->view_src : tensor;
-        ggml_tensor_extra_cl_q4_0 * extra = (ggml_tensor_extra_cl_q4_0 *)extra_src->extra;
+        // SoA extra and layout belong to the parent tensor - follow view_src.
+        if (tensor->view_src) {
+            offset += tensor->view_offs;
+            tensor = tensor->view_src;
+        }
+        ggml_tensor_extra_cl_q4_0 * extra = (ggml_tensor_extra_cl_q4_0 *)tensor->extra;
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
         if (use_adreno_moe_kernels(backend_ctx, tensor)) {
@@ -1104,9 +1107,12 @@ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const g
                 size, data, 0, NULL, NULL));
             return;
         }
-        // SoA extra lives on the parent - follow view_src.
-        const ggml_tensor * extra_src = tensor->view_src != nullptr ? tensor->view_src : tensor;
-        ggml_tensor_extra_cl_q8_0 * extra = (ggml_tensor_extra_cl_q8_0 *)extra_src->extra;
+        // SoA extra and layout belong to the parent tensor - follow view_src.
+        if (tensor->view_src) {
+            offset += tensor->view_offs;
+            tensor = tensor->view_src;
+        }
+        ggml_tensor_extra_cl_q8_0 * extra = (ggml_tensor_extra_cl_q8_0 *)tensor->extra;
 
         cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
         GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");

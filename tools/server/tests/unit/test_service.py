@@ -20,7 +20,7 @@ def create_server():
     server = ServerPreset.router()
     port = server.server_port
     server.service_sock = f"tmp/service-{port}.sock"
-    server.config_dir = f"tmp/config-{port}"
+    server.llama_home = f"tmp/home-{port}"
 
 
 def _find(model_id: str) -> dict | None:
@@ -59,7 +59,7 @@ def _spawn(args: list[str], **kwargs) -> ServerResponse:
 
 
 def _lock_path() -> str:
-    return os.path.join(server.config_dir, "llama.cpp", "service.json")
+    return os.path.join(server.llama_home, "service.json")
 
 
 def test_service_status_and_lock():
@@ -95,7 +95,7 @@ def test_service_second_router_is_refused():
     other = ServerPreset.router()
     other.server_port = server.server_port + 1
     other.service_sock = server.service_sock
-    other.config_dir = server.config_dir
+    other.llama_home = server.llama_home
     with pytest.raises(RuntimeError):
         other.start()
     other.stop()

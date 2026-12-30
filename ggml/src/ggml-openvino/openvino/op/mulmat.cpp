@@ -42,7 +42,35 @@ OutputVector translate_mulmat(const NodeContext & context) {
                                    zp_correction_it->second.as<std::shared_ptr<ov::Node>>() :
                                    std::shared_ptr<ov::Node>();
     // the stateful V cache with `-fa off` is not transposed (see permute)
-    const bool transpose_b = B_info.count(GGML_OV_V_TOKEN_MAJOR) == 0;
+    bool transpose_b = B_info.count(GGML_OV_V_TOKEN_MAJOR) == 0;
+
+    // Workaround for an OpenVINO GPU TransposeFusion defect: TransposeMatMulMatcher checks
+    // oneDNN's fusable-order whitelist before composing transpose_b=true, so {2,0,1,3} and
+    // {3,0,1,2} pass the check and then fail gemm_onednn with swapped order {2,0,3,1}/{3,0,2,1}.
+    // Fold transpose_b into the Transpose so TransposeFusion sees the composed order directly.
+    // Remove this when TransposeMatMulMatcher checks the composed order.
+    if (transpose_b && !zp_correction && ggml_openvino_is_gpu()) {
+        ov::Output<ov::Node> b_cur = B;
+        if (auto * reshape = ov::as_type<ov::op::v1::Reshape>(b_cur.get_node())) {
+            const auto in_ps = reshape->get_input_partial_shape(0);
+            const auto out_ps = reshape->get_output_partial_shape(0);
+            if (in_ps.is_static() && out_ps.is_static() && in_ps == out_ps) {
+                b_cur = reshape->input_value(0);
+            }
+        }
+        if (auto * tr = ov::as_type<ov::op::v1::Transpose>(b_cur.get_node())) {
+            if (auto * order_const = ov::as_type<ov::op::v0::Constant>(tr->get_input_node_ptr(1))) {
+                auto order = order_const->cast_vector<int64_t>();
+                if (order == std::vector<int64_t>{2, 0, 1, 3} || order == std::vector<int64_t>{3, 0, 1, 2}) {
+                    std::swap(order[2], order[3]);
+                    B = std::make_shared<ov::op::v1::Transpose>(
+                        tr->input_value(0),
+                        ov::op::v0::Constant::create(ov::element::i64, {order.size()}, order));
+                    transpose_b = false;
+                }
+            }
+        }
+    }
 
     // MUL_MAT stores the minimum src1 precision in op_params[3].
     const auto * params = context.get_output_op_params();

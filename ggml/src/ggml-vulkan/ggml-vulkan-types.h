@@ -372,8 +372,17 @@ struct vk_tile_config {
     uint32_t narrow_n_max = 0;
 };
 
+// Order of the Xe2 int8 coopmat tiles, matmul_id only has the first three
+enum vk_xe2_mmq_tile : uint32_t {
+    XE2_MMQ_TILE_S,
+    XE2_MMQ_TILE_M,
+    XE2_MMQ_TILE_L,
+    XE2_MMQ_TILE_L_HALF_N,       // half the columns of L
+    XE2_MMQ_TILE_L_2X_SUBGROUPS, // same size as L, twice the subgroups
+};
+
 using matmul_tile_selector_t = std::function<uint32_t(
-    uint32_t m, uint32_t n, uint32_t k, uint32_t shader_core_count,
+    ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
@@ -464,7 +473,10 @@ enum vk_device_architecture {
     AMD_RDNA2,
     AMD_RDNA3,
     AMD_RDNA4,
-    INTEL_XE1,
+    INTEL_XE_LP,
+    INTEL_XE_HPG,
+    INTEL_XE_LPG,
+    INTEL_XE_LPG_PLUS,
     INTEL_XE2,
     NVIDIA_PRE_TURING,
     NVIDIA_TURING,
@@ -530,21 +542,22 @@ struct vk_fa_pipeline_state {
 };
 
 struct vk_xe_fa_pipeline_state {
-    uint32_t HSK, HSV;
-    uint32_t qk_ratio, pv_ratio;
-    uint32_t decode_n;
-    bool unaligned_seq_len;
-    bool unaligned_q;
-    bool partial_row_mask;
-    bool multi_head_mask;
-    uint32_t bias_bins;
-    bool kv_rows;
+    uint32_t HSK = 0, HSV = 0;
+    uint32_t qk_ratio = 0, pv_ratio = 0;
+    uint32_t decode_n = 0;
+    bool unaligned_seq_len = false;
+    bool unaligned_q = false;
+    bool partial_row_mask = false;
+    bool multi_head_mask = false;
+    uint32_t bias_bins = 0;
+    bool kv_rows = false;
     ggml_type k_type = GGML_TYPE_F16;
     ggml_type v_type = GGML_TYPE_F16;
+    bool mask_enable = true;
 
     bool operator<(const vk_xe_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, bias_bins, kv_rows, k_type, v_type) <
-               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.bias_bins, b.kv_rows, b.k_type, b.v_type);
+        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, bias_bins, kv_rows, k_type, v_type, mask_enable) <
+               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.bias_bins, b.kv_rows, b.k_type, b.v_type, b.mask_enable);
     }
 };
 
@@ -609,6 +622,12 @@ static constexpr uint32_t num_topk_pipelines = 11;
 // top_k_rows: the workgroup size, and the most picks per row that the ungrouped path ranks in shared memory
 static constexpr uint32_t vk_top_k_rows_wg      = 256;
 static constexpr uint32_t vk_top_k_rows_max_top = 2048;
+
+// small-K mul_mat: A is read once per column of D, so it only beats the tiled paths for a few rows of A
+static constexpr int64_t mul_mat_small_k_max_k = 8;
+static constexpr int64_t mul_mat_small_k_max_m = 16;
+// GCN is faster on the mat-vec and matmul paths for more than 8 rows of A
+static constexpr int64_t mul_mat_small_k_max_m_gcn = 8;
 
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
@@ -788,10 +807,11 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_row
     { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
-static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
+static constexpr std::array<ggml_type, 10> lightning_indexer_k_types = {
     GGML_TYPE_F32,
     GGML_TYPE_F16,
     GGML_TYPE_BF16,
+    GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q5_1,
     GGML_TYPE_Q5_0,
@@ -851,6 +871,7 @@ struct vk_device_struct {
     bool subgroup_ballot;
     bool subgroup_clustered;
     bool subgroup_vote;
+    bool subgroup_quad;
     bool multi_add;
     bool shader_int64;
     bool buffer_device_address;
@@ -874,6 +895,7 @@ struct vk_device_struct {
     bool subgroup_size_control;
     uint32_t subgroup_min_size;
     uint32_t subgroup_max_size;
+    uint32_t max_workgroup_subgroups {};
     bool subgroup_require_full_support;
 
     // floor(log2(maxComputeWorkGroupInvocations))
@@ -910,6 +932,10 @@ struct vk_device_struct {
     bool coopmat2_bf16_support {};
     bool coopmat2_fp8_support {};
     uint32_t coopmat2_fp8_k {};
+    // e4m3 x e4m3 -> f32 granularities of the flash attention workgroup (128 invocations), 0 if unsupported
+    uint32_t coopmat2_fa_fp8_m {};
+    uint32_t coopmat2_fa_fp8_n {};
+    uint32_t coopmat2_fa_fp8_k {};
     bool coopmat2_gdn_support {};
     bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
@@ -984,8 +1010,9 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
-    vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
-    vk_pipeline pipeline_get_rows_f32[GGML_TYPE_COUNT];
+    // [vec4][short_rows][type]
+    vk_pipeline pipeline_get_rows[2][2][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_get_rows_f32[2][2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_back_f32;
     vk_pipeline pipeline_acc_f32;
     vk_pipeline pipeline_set_f32;
@@ -1105,6 +1132,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
+    vk_pipeline pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
@@ -1205,6 +1233,7 @@ struct vk_device_struct {
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
+    bool spirv_opt;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1216,7 +1245,8 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
-    bool xe_fa_support {};
+    bool xe_fa_prefill_support {};
+    bool xe_fa_decode_support {};
     bool disable_narrow_mul_mat;
 
     std::unique_ptr<vk_memory_logger> memory_logger;
@@ -1297,14 +1327,6 @@ struct vk_submission {
 };
 
 typedef std::vector<vk_submission> vk_sequence;
-
-#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
-
-#define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
-
-#define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
-
-#define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
 
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
@@ -1688,6 +1710,7 @@ struct vk_fa_tuning_params {
     bool q_in_regs;
     bool flip;
     bool flip_direct;
+    bool flip_no_prefetch;
     bool kv_rows;
     uint32_t limit_occupancy_shmem;
 
@@ -1695,7 +1718,7 @@ struct vk_fa_tuning_params {
         std::cerr << "path=" << path << " workgroup_size=" << workgroup_size << " subgroup_size=" << subgroup_size <<
                      " block_rows=" << block_rows << " block_cols=" << block_cols << " d_split=" << d_split <<
                      " row_split=" << row_split << " shmem_staging=" << shmem_staging << " disable_subgroups=" << disable_subgroups <<
-                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
+                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " flip_no_prefetch=" << flip_no_prefetch << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
     }
 };
 
