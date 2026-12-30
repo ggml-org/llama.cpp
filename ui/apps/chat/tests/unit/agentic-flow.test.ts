@@ -20,11 +20,13 @@ vi.mock('#lib/utils/cap-img-size.ts', () => ({
 
 import { activateBuiltInTools, BUILT_IN_TOOLS_ID } from '../helpers/built-in-tools';
 import { isContextOverflowError } from '@ggml-org/llama-harness';
-import { COMPACTION } from '#lib/constants/index.ts';
+import { COMPACTION, MODEL_PROPS_CACHE } from '#lib/constants/index.ts';
 import {
 	BuiltInTool,
 	ContentPartType,
 	MessageRole,
+	ServerModelStatus,
+	ServerRole,
 	ToolPermissionDecision,
 	ToolSource
 } from '#lib/enums/index.ts';
@@ -32,15 +34,17 @@ import type { Extension, ToolProvider } from '#lib/extensions/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
+import { PropsService } from '#lib/services/props.service.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatStore } from '#lib/stores/chat/index.svelte.ts';
+import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { AgenticFlowCallbacks } from '#lib/types/agentic.js';
-import type { ApiChatMessageData } from '#lib/types/api.js';
+import type { ApiChatMessageData, ApiLlamaCppServerProps } from '#lib/types/api.js';
 import type { ChatMessageTimings } from '#lib/types/chat.js';
 import type { DatabaseMessage } from '#lib/types/database.js';
 
@@ -584,6 +588,65 @@ describe('agentic flow', () => {
 
 		expect(isContextOverflowError(result.error)).toBe(true);
 		expect(named('createToolResultMessage')).toEqual([]);
+	});
+
+	it('still detects context-end overflow when model props TTL expires mid-turn', async () => {
+		const contextTotal = 16;
+		const modelId = 'org/model:Q4_K_M';
+		const prevRole = serverStore.role;
+		const prevRouterModels = modelsStore.routerModels;
+
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+
+		try {
+			serverStore.role = ServerRole.ROUTER;
+			modelsStore.routerModels = [
+				{
+					created: 0,
+					id: modelId,
+					in_cache: true,
+					object: 'model',
+					owned_by: 'llamacpp',
+					path: `/models/${modelId}`,
+					status: { value: ServerModelStatus.LOADED }
+				}
+			];
+			vi.spyOn(PropsService, 'fetchForModel').mockResolvedValue({
+				default_generation_settings: { n_ctx: contextTotal }
+			} as unknown as ApiLlamaCppServerProps);
+
+			await modelsStore.props.fetchModelProps(modelId);
+			vi.advanceTimersByTime(MODEL_PROPS_CACHE.TTL_MS + 1);
+
+			mockTools(ToolSource.BROWSER, BuiltInTool.BROWSER_GET_DATETIME);
+			mockTurns((options) => {
+				options.onChunk?.('par');
+				options.onComplete?.(
+					'par',
+					undefined,
+					{ predicted_n: contextTotal / 2 - 1, prompt_n: contextTotal / 2 },
+					toolCalls(BuiltInTool.BROWSER_GET_DATETIME),
+					COMPACTION.FINISH_CUT
+				);
+			});
+
+			const { callbacks, named } = recorder();
+			const result = await agenticStore.runAgenticFlow({
+				callbacks,
+				conversationId: CONV_ID,
+				messages: USER_MESSAGES,
+				options: { model: modelId }
+			});
+
+			expect(isContextOverflowError(result.error)).toBe(true);
+			expect(named('createToolResultMessage')).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+			modelsStore.props.invalidateModelProps(modelId);
+			serverStore.role = prevRole;
+			modelsStore.routerModels = prevRouterModels;
+		}
 	});
 
 	it('reports a tool call the output limit cut short', async () => {

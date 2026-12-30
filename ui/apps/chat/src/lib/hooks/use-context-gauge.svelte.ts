@@ -19,6 +19,7 @@ import {
 } from '#lib/stores/index.ts';
 import type { DatabaseMessage } from '#lib/types/index.ts';
 import { page } from '$app/state';
+import { untrack } from 'svelte';
 
 export interface UseContextGaugeReturn {
 	readonly activeModelId: string | null;
@@ -82,11 +83,9 @@ export function useContextGauge(): UseContextGaugeReturn {
 		const modelId = contextStatsStore.activeModelId;
 
 		if (modelId && contextStatsStore.isActiveModelLoaded) {
-			const cached = modelsStore.props.getModelProps(modelId);
-
-			if (!cached) {
+			untrack(() => {
 				void modelsStore.props.fetchModelProps(modelId);
-			}
+			});
 		}
 	});
 

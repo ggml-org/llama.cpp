@@ -126,7 +126,10 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 
 	/** The context window of the model the active conversation resolves to, null while unknown. */
 	get activeContextSize(): number | null {
-		return this.contextSizeOf(this.activeModelId);
+		return (
+			this.contextSizeOf(this.activeModelId) ??
+			(!serverStore.isRouterMode ? serverStore.contextSize : null)
+		);
 	}
 
 	/**
@@ -220,6 +223,23 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 	/** The context window of `model`, null while unknown. */
 	contextSizeOf(model: string | null | undefined): number | null {
 		return model ? this.props.getModelContextSize(model) : null;
+	}
+
+	/** Context window of `model` (or the active model), refreshing missing or expired model props. */
+	async ensureContextSizeOf(model?: string | null): Promise<number | null> {
+		const target = model ?? this.activeModelId;
+
+		if (!target) return !serverStore.isRouterMode ? serverStore.contextSize : null;
+
+		if (!serverStore.isRouterMode) {
+			const cached = this.contextSizeOf(target);
+
+			if (cached !== null) return cached;
+		}
+
+		await this.props.fetchModelProps(target);
+
+		return this.contextSizeOf(target);
 	}
 
 	/**

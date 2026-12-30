@@ -112,6 +112,15 @@ export class TTLCache<K extends string, V> {
 	}
 
 	/**
+	 * Check if key exists and is not expired, without evicting it.
+	 */
+	isFresh(key: K): boolean {
+		const entry = this.cache.get(key);
+
+		return entry !== undefined && Date.now() <= entry.expiresAt;
+	}
+
+	/**
 	 * Get all valid (non-expired) keys.
 	 */
 	keys(): K[] {
@@ -125,6 +134,19 @@ export class TTLCache<K extends string, V> {
 		}
 
 		return validKeys;
+	}
+
+	/**
+	 * Get a cached value even if its TTL has expired, without evicting it.
+	 */
+	peek(key: K): V | null {
+		const entry = this.cache.get(key);
+
+		if (!entry) return null;
+
+		entry.lastAccessed = Date.now();
+
+		return entry.value;
 	}
 
 	/**
