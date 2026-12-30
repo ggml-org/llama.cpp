@@ -563,16 +563,12 @@ value for_statement::execute_impl(context & ctx) const {
     }
 
     if (is_val<value_string>(iterable_val)) {
-        // FIXME: byte-based iteration splits UTF-8 codepoints in multibyte strings
-        // iterable_val is rebound below, so hold an explicit reference to the source
-        const value str_owner = iterable_val;
-        const auto * str_val = cast_val<value_string>(str_owner);
+        const std::string str = iterable_val->as_string().str();
+        const auto str_chars = utf8_chars(str);
         std::vector<value> chars;
-        chars.reserve(str_val->val_str.length());
-        for (size_t i = 0; i < str_val->val_str.length(); ++i) {
-            if (auto byte = str_val->val_str.byte_at(i)) {
-                chars.push_back(mk_val<value_string>(std::string(1, *byte)));
-            }
+        chars.reserve(str_chars.size());
+        for (const auto & c : str_chars) {
+            chars.push_back(mk_val<value_string>(std::string(c)));
         }
         iterable_val = mk_val<value_array>(std::move(chars));
     }
@@ -915,7 +911,7 @@ value member_expression::execute_impl(context & ctx) const {
             if (is_val<value_array>(object)) {
                 arr_size = static_cast<int64_t>(object->as_array().size());
             } else if (is_val<value_string>(object)) {
-                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.length());
+                arr_size = static_cast<int64_t>(utf8_length(object->as_string().str()));
             }
             auto s = cast_stmt<slice_expression>(this->property);
             value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_int>(1);
@@ -1001,9 +997,8 @@ value member_expression::execute_impl(context & ctx) const {
                     val = arr->as_array().at(static_cast<size_t>(index));
                 }
             } else { // value_string
-                // FIXME: byte-based indexing splits UTF-8 codepoints in multibyte strings
-                const auto * str = cast_val<value_string>(object);
-                const auto len = str->val_str.length();
+                const std::string str = object->as_string().str();
+                const auto len = utf8_length(str);
                 if (index < 0) {
                     // Avoid negating INT64_MIN.
                     const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
@@ -1012,10 +1007,9 @@ value member_expression::execute_impl(context & ctx) const {
                         : -1;
                 }
                 if (index >= 0 && static_cast<uint64_t>(index) < len) {
-                    const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
-                    if (byte) {
-                        val = mk_val<value_string>(std::string(1, *byte));
-                    }
+                    const auto i = static_cast<size_t>(index);
+                    // same length in bytes and characters: every character is one byte
+                    val = mk_val<value_string>(len == str.size() ? str.substr(i, 1) : std::string(utf8_char_at(str, i)));
                 }
             }
 

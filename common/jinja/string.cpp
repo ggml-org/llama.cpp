@@ -8,9 +8,52 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace jinja {
+
+// size in bytes of the character at pos
+static size_t utf8_char_size(std::string_view s, size_t pos) {
+    if (!(s[pos] & 0x80)) {
+        return 1;
+    }
+    const auto parsed = common_parse_utf8_codepoint(s, pos);
+    return parsed.status == utf8_parse_result::SUCCESS ? parsed.bytes_consumed : 1;
+}
+
+size_t utf8_length(std::string_view s) {
+    // no early exit, so that the compiler can vectorize the common ASCII case
+    unsigned char bits = 0;
+    for (const char c : s) {
+        bits |= static_cast<unsigned char>(c);
+    }
+    if (bits < 0x80) {
+        return s.size();
+    }
+    size_t len = 0;
+    for (size_t pos = 0; pos < s.size(); pos += utf8_char_size(s, pos)) {
+        ++len;
+    }
+    return len;
+}
+
+std::string_view utf8_char_at(std::string_view s, size_t index) {
+    size_t pos = 0;
+    while (index-- > 0) {
+        pos += utf8_char_size(s, pos);
+    }
+    return s.substr(pos, utf8_char_size(s, pos));
+}
+
+std::vector<std::string_view> utf8_chars(std::string_view s) {
+    std::vector<std::string_view> chars;
+    chars.reserve(utf8_length(s));
+    for (size_t pos = 0; pos < s.size(); pos += chars.back().size()) {
+        chars.push_back(s.substr(pos, utf8_char_size(s, pos)));
+    }
+    return chars;
+}
 
 //
 // string_part
@@ -60,16 +103,6 @@ bool string::empty() const {
         }
     }
     return true;
-}
-
-std::optional<char> string::byte_at(size_t index) const {
-    for (const auto & part : parts) {
-        if (index < part.val.size()) {
-            return part.val[index];
-        }
-        index -= part.val.size();
-    }
-    return {};
 }
 
 bool string::equals(const string & other) const {
