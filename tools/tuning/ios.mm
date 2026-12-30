@@ -38,13 +38,32 @@ static bool restore_stream(FILE * stream, int saved) {
     return ok && rc >= 0;
 }
 
+static NSArray<NSString *> * tuner_arguments(NSArray<NSString *> * args) {
+    // Skip only known Xcode settings so the CLI can report misspelled options.
+    NSArray<NSString *> * settings = @[
+        @"-AppleLanguages",
+        @"-AppleLocale",
+        @"-NSDocumentRevisionsDebugMode",
+        @"-com.apple.CoreData.SQLDebug",
+    ];
+
+    NSUInteger first = 1;
+    while (first + 1 < args.count && [settings containsObject:args[first]] && ![args[first + 1] hasPrefix:@"-"]) {
+        first += 2;
+    }
+    if (first < args.count && [args[first] isEqualToString:@"--"]) {
+        ++first;
+    }
+    return first < args.count ? [args subarrayWithRange:NSMakeRange(first, args.count - first)] : @[];
+}
+
 static int run_tuner(NSArray<NSString *> * args, NSURL * dir) {
-    std::vector<std::string> storage = { "ggml-metal-tuning" };
+    std::vector<std::string> argv_s = { "ggml-metal-tuning" };
     for (NSString * arg in args) {
-        storage.emplace_back(arg.UTF8String);
+        argv_s.emplace_back(arg.UTF8String);
     }
     std::vector<char *> argv;
-    for (auto & arg : storage) {
+    for (auto & arg : argv_s) {
         argv.push_back(arg.data());
     }
     argv.push_back(nullptr);
@@ -52,7 +71,7 @@ static int run_tuner(NSArray<NSString *> * args, NSURL * dir) {
     // Keep the CLI's two streams separate. The sweep log includes Metal's device initialization.
     int out = redirect_stream(stdout, [dir URLByAppendingPathComponent:@"rows.txt"]);
     int err = redirect_stream(stderr, [dir URLByAppendingPathComponent:@"sweep.log"]);
-    int rc = out >= 0 && err >= 0 ? metal_tuning_main((int) storage.size(), argv.data()) : EXIT_FAILURE;
+    int rc = out >= 0 && err >= 0 ? metal_tuning_main((int) argv_s.size(), argv.data()) : EXIT_FAILURE;
     bool out_ok = restore_stream(stdout, out);
     bool err_ok = restore_stream(stderr, err);
     return out_ok && err_ok ? rc : EXIT_FAILURE;
@@ -77,7 +96,7 @@ static int run_tuner(NSArray<NSString *> * args, NSURL * dir) {
     (void) options;
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.label = [UILabel new];
-    self.label.text = @"ggml-metal-tuning\n\nPass fa-vec arguments in Xcode or with devicectl.\n\nExample\nfa-vec --dtype q8_0 --dk 256";
+    self.label.text = @"ggml-metal-tuning\n\nPass a tuner name as a launch argument. Use --help to list tuners in rows.txt.";
     self.label.numberOfLines = 0;
     self.label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     self.label.adjustsFontForContentSizeCategory = YES;
@@ -105,17 +124,14 @@ static int run_tuner(NSArray<NSString *> * args, NSURL * dir) {
 
     NSProcessInfo * info = NSProcessInfo.processInfo;
     NSString * run = info.environment[@"GGML_TUNING_RUN"];
-    NSArray<NSString *> * args = info.arguments;
-
-    // Xcode may prepend its own arguments.
-    NSUInteger first = [args indexOfObject:@"fa-vec"];
-    if (first == NSNotFound) {
+    NSArray<NSString *> * args = tuner_arguments(info.arguments);
+    if (args.count == 0) {
         if (run) {
             exit(EXIT_FAILURE);
         }
         return;
     }
-    args = [args subarrayWithRange:NSMakeRange(first, args.count - first)];
+
     self.started = YES;
 
     NSUUID * uuid = run ? [[NSUUID alloc] initWithUUIDString:run] : NSUUID.UUID;
@@ -162,8 +178,9 @@ static int run_tuner(NSArray<NSString *> * args, NSURL * dir) {
                     // End the console session so the host can copy this shard.
                     exit(ok ? EXIT_SUCCESS : EXIT_FAILURE);
                 }
-                self.label.text = ok ? [NSString stringWithFormat:@"Finished. See Files > ggml-metal-tuning\n%@", uuid.UUIDString]
-                                     : @"Sweep failed or interrupted. Discard this run and retry.";
+                NSString * status = ok ? @"Finished." : @"Sweep failed or interrupted. Discard this run.";
+                self.label.text = saved ? [NSString stringWithFormat:@"%@ See Files > ggml-metal-tuning\n%@", status, uuid.UUIDString]
+                                        : @"Cannot save the results.";
             });
         }
     }];

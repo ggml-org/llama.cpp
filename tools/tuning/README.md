@@ -12,6 +12,11 @@ A non-zero exit code means bad arguments or a wrong environment (no Metal device
 
 ## Adding a device to the FA-vec table
 
+Before building, look up your GPU in the `k_metal_devices` table in [ggml-metal-device.m](../../ggml/src/ggml-metal/ggml-metal-device.m).
+Use the name Metal reports without the `Apple ` prefix. For example, `Apple A19 Pro GPU` becomes `A19 Pro GPU`.
+If your GPU is missing, add it to the table and to `enum ggml_metal_device_id` in [ggml-metal-device.h](../../ggml/src/ggml-metal/ggml-metal-device.h).
+Unregistered devices all report `GGML_METAL_DEVICE_GENERIC`, so `--pool` cannot tell them apart.
+
 For iOS, see [Running FA-vec on an iPhone](#running-fa-vec-on-an-iphone). On macOS, build on the target machine.
 
 ```bash
@@ -47,9 +52,6 @@ Then validate the numerics, where Metal is compared against the CPU reference:
 
 This forces every legal `(Q, NE)` on `dk=128` and `dk=576`.
 The tuner itself does no numerical checks, so the other head sizes have no automated numerical coverage.
-
-If the device is not in `enum ggml_metal_device_id` yet, register it in `ggml/src/ggml-metal/ggml-metal-device.{h,m}` first.
-The tuner emits whatever token the runtime reports for the machine, so an unregistered device emits `GGML_METAL_DEVICE_GENERIC` and its rows would apply to every unknown device.
 
 ## Pooling several devices into one family
 
@@ -122,10 +124,13 @@ Use it to reproduce a sweep taken without cooling.
 
 ## Running FA-vec on an iPhone
 
-On a Mac with Xcode, generate the iOS app from the repository root. Set `BUNDLE_ID` to an identifier you can sign.
+[Check that your GPU is registered](#adding-a-device-to-the-fa-vec-table) before building the app. A full sweep can take hours.
+
+On a Mac with Xcode, run the following commands from the repository root.
+Replace `yourname` with your GitHub username to give the app a unique bundle ID for Xcode signing.
 
 ```bash
-BUNDLE_ID=org.example.metal-tuning
+BUNDLE_ID=io.github.yourname.metal-tuning
 cmake -S . -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.4 \
     -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DBUILD_SHARED_LIBS=OFF \
@@ -136,16 +141,24 @@ cmake -S . -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iph
 open build-ios/llama.cpp.xcodeproj
 ```
 
-In Xcode, select the `ggml-metal-tuning` target, your signing team and a physical iPhone. Set the scheme's Run configuration to Release.
-In Scheme > Edit Scheme > Run > Arguments, add `fa-vec`, `--dtype`, `q8_0`, `--dk` and `256` as five separate arguments.
-Run the app and keep it in the foreground until it finishes. Without `fa-vec` the app stays idle.
+In Xcode, select the `ggml-metal-tuning` target and choose your team under Signing & Capabilities.
+Select the `ggml-metal-tuning` scheme and a physical iPhone. Set the scheme's Run configuration to Release.
+Both examples below sweep the full grid. To [run a single shard](#run-a-single-shard), use the same `--dtype` and `--dk` filters as on macOS.
+Keep the app in the foreground until it finishes.
+
+### Run from Xcode
+
+In Product > Scheme > Edit Scheme > Run > Arguments, add `fa-vec` as the only launch argument and run the app.
 In Files > On My iPhone > ggml-metal-tuning, open the folder named on screen.
 
-Each run writes `sweep.log` (stderr, including Metal initialization), `rows.txt` (stdout) and `result.json` (arguments, OS, commit, elapsed seconds, file sizes and status).
-Discard a run if `exit` is nonzero or `interrupted` is true. Losing the foreground invalidates a run even if the tuner finishes.
-Check the GPU name, family and device token in `sweep.log` before running more shards. If the token is `GGML_METAL_DEVICE_GENERIC`, register the device as described above and rebuild before collecting logs for the table.
+The app passes launch arguments to the same parser as the Mac tool.
+For a quick launch check without a sweep, use `--help` alone. The tuner list should appear in `rows.txt`.
+To check error handling, pass `-Dk 32 fa-vec --help` as four arguments. Expect a nonzero `exit` in `result.json` and an error about `-Dk` in `sweep.log`.
 
-To automate a shard, install the app once with Xcode and stop it. Use a new UUID per launch.
+### Run with `devicectl`
+
+Run the app once from Xcode without launch arguments to install it. It stays idle until you stop it.
+Use the same `BUNDLE_ID` as above and a new UUID per launch.
 Setting `GGML_TUNING_RUN` names the result folder and makes the app exit when the run finishes, so `--console` returns.
 
 ```bash
@@ -153,10 +166,11 @@ xcrun devicectl list devices
 DEVICE=your-device-identifier
 RUN=$(uuidgen)
 xcrun devicectl device process launch --console --device "$DEVICE" \
-    --environment-variables "{\"GGML_TUNING_RUN\":\"$RUN\"}" "$BUNDLE_ID" -- fa-vec --dtype q8_0 --dk 256
+    --environment-variables "{\"GGML_TUNING_RUN\":\"$RUN\"}" "$BUNDLE_ID" -- fa-vec
 ```
 
-Copy the results back to the Mac. If a copy fails, repeat this block with the same `RUN` without relaunching the app.
+Copy the results back to the Mac and check the run ID, status and file sizes.
+If a copy fails, repeat this block with the same `RUN` without relaunching the app.
 
 ```bash
 (
@@ -168,11 +182,36 @@ Copy the results back to the Mac. If a copy fails, repeat this block with the sa
             --domain-identifier "$BUNDLE_ID" --source "Documents/$RUN/$file" --destination "$out/$file"
     done
     plutil -p "$out/result.json"
-    wc -c "$out/sweep.log" "$out/rows.txt"
+    check_tuning_field() {
+        local key=$1 kind=$2 expected=$3 actual
+        if ! actual=$(plutil -extract "$key" raw -expect "$kind" "$out/result.json") || [ "$actual" != "$expected" ]; then
+            echo "Unexpected or missing $key in result.json (expected $expected)" >&2
+            exit 1
+        fi
+    }
+    check_tuning_field run string "$RUN"
+    check_tuning_field exit integer 0
+    check_tuning_field interrupted bool false
+    check_tuning_field 'sizes.sweep\.log' integer "$(stat -f %z "$out/sweep.log")"
+    check_tuning_field 'sizes.rows\.txt' integer "$(stat -f %z "$out/rows.txt")"
     grep -Ec '^# (dtype=|DROP )' "$out/sweep.log"
 )
 ```
 
-Check that both file sizes match `sizes` in `result.json`.
-A filter that matches no cells can still return exit code 0. For this shard, expect 36 measurement and DROP lines in total. Only the measurement lines contain usable timings.
+### Run a single shard
+
+For example, the `f16` shard with `dk=32` covers 36 cells.
+
+- In Xcode, enter `fa-vec`, `--dtype`, `f16`, `--dk` and `32` as five separate launch arguments.
+- With `devicectl`, replace `-- fa-vec` at the end of the launch command with `-- fa-vec --dtype f16 --dk 32`.
+
+### Check the results
+
+Each run writes `sweep.log` (stderr, including Metal initialization), `rows.txt` (stdout) and `result.json` (arguments, OS, commit, elapsed seconds, file sizes and status).
+Check `result.json` even if `devicectl --console` returns zero. A short run can fail before the console reports its exit status.
+Discard a run if `exit` is nonzero or `interrupted` is true. Losing the foreground invalidates a run even if the tuner finishes.
+For Xcode runs, compare both file sizes with `sizes` in `result.json`.
+For either method, verify the launch arguments in `result.json` and the GPU name, family and device token in `sweep.log`.
+For the full grid, expect 2160 measurement and `DROP` lines in total. Only the measurement lines contain usable timings.
+If you split the sweep, check the combined count across all shards. A filter that matches no cells can still return exit code 0.
 Use the Mac build for `--pool` and `--evaluate`.
