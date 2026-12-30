@@ -397,11 +397,6 @@ typedef std::shared_ptr<vk_buffer_struct> vk_buffer;
 
 typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
 
-struct ggml_backend_vk_buffer_type_context {
-    std::string name;
-    vk_device device;
-};
-
 struct vk_command_buffer {
     vk::CommandBuffer buf;
     uint64_t use_counter = 0;
@@ -832,6 +827,9 @@ struct vk_device_struct {
     // Lock order is device->mutex -> compile_mutex, never the reverse.
     std::mutex compile_mutex;
     std::condition_variable compile_cv;
+#ifndef _WIN32
+    std::once_flag register_exit_cleanup;
+#endif
 
     uint32_t debug_cmdbuf_idx {};
 
@@ -1230,7 +1228,7 @@ struct vk_device_struct {
 
     vk_buffer iq_grid_buf;
 
-    ggml_backend_buffer_type buffer_type;
+    ggml_backend_buffer_type_t buffer_type;
 
     bool disable_fusion;
     bool spirv_opt;
@@ -1826,4 +1824,10 @@ struct ggml_backend_vk_device_context {
     bool is_integrated_gpu;
     std::string pci_bus_id;
     int op_offload_min_batch_size;
+
+    // Public buffer type handles and their limits outlive the logical device.
+    ggml_backend_buffer_type buffer_type;
+    ggml_backend_buffer_type host_buffer_type;
+    size_t buffer_alignment, host_alignment, max_buffer_size;
+    vk_device logical_device;
 };

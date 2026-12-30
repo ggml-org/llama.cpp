@@ -956,11 +956,9 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     device->compile_cv.notify_all();
 
 #ifndef _WIN32
-    // Register after the first pipeline has been compiled: the driver loads its
-    // shader compiler library lazily and registers its exit handler then. A later
-    // registration runs before the driver's handlers (atexit is LIFO).
-    static std::once_flag register_cleanup;
-    std::call_once(register_cleanup, [] { std::atexit(ggml_vk_free_devices); });
+    // A driver may register exit handlers during its first pipeline compilation.
+    // Register after the first compile on each device, including devices used later.
+    std::call_once(device->register_exit_cleanup, [] { std::atexit(ggml_vk_free_devices); });
 #endif
 }
 
@@ -5623,11 +5621,18 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
 #ifndef _WIN32
 // Keep the instance alive for device queries from later static destructors.
 static void ggml_vk_free_devices() {
+    // Run at the most recent registration. Earlier callbacks can run after a driver has shut down.
+    static bool ran = false;
+    if (ran) {
+        return;
+    }
+    ran = true;
+
     for (vk_device & device : vk_instance.devices) {
         if (device == nullptr) {
             continue;
         }
-        // The device holds itself through its buffer type and the buffers it owns.
+        // Count the registry reference and the buffers owned by the device.
         // A backend, buffer or event may still need the device in a static destructor.
         const long n_self = 1 + (device->sync_staging ? 1 : 0) + (device->iq_grid_buf ? 1 : 0);
         if (device.use_count() != 1 + n_self) {
@@ -5641,8 +5646,8 @@ static void ggml_vk_free_devices() {
                 continue;
             }
         }
-        delete (ggml_backend_vk_buffer_type_context *) device->buffer_type.context;
-        device->buffer_type.context = nullptr;
+        auto * ctx = (ggml_backend_vk_device_context *) device->buffer_type->context;
+        ctx->logical_device.reset();
         ggml_vk_destroy_buffer(device->sync_staging);
         ggml_vk_destroy_buffer(device->iq_grid_buf);
         device.reset();
@@ -6758,12 +6763,12 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         ggml_vk_init_iq_grids(device);
 
-        device->buffer_type = {
-            /* .iface    = */ ggml_backend_vk_buffer_type_interface,
-            /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
-            /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
-        };
-
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx);
+        auto * ctx = (ggml_backend_vk_device_context *) dev->context;
+        ctx->buffer_alignment = device->properties.limits.minStorageBufferOffsetAlignment;
+        ctx->host_alignment = device->properties.limits.minMemoryMapAlignment;
+        ctx->max_buffer_size = device->suballocation_block_size;
+        device->buffer_type = &ctx->buffer_type;
         device->idx = idx;
 
         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
@@ -6787,6 +6792,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         // publish the device only when it is fully built
+        ctx->logical_device = device;
         vk_instance.devices[idx] = device;
 
         return device;
@@ -17341,6 +17347,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         ctx->transfer_cmd_pool.destroy(ctx->device->device);
     }
     if (vk_perf_logger_enabled) {
+        ctx->device->device.destroyQueryPool(ctx->query_pool);
         ctx->perf_logger->print_timings(true);
     }
 }
@@ -17532,36 +17539,37 @@ void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
 }
 
 const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
-    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *)buft->context;
+    auto * ctx = (ggml_backend_vk_device_context *) buft->context;
 
     return ctx->name.c_str();
 }
 
 ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
-    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    auto * ctx = (ggml_backend_vk_device_context *) buft->context;
 
+    vk_device device = ggml_vk_get_device(ctx->device);
     vk_buffer dev_buffer = nullptr;
     try {
-        dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
+        dev_buffer = ggml_vk_create_buffer_device(device, size);
     } catch (const vk::SystemError& e) {
         return nullptr;
     }
 
-    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
+    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(device, std::move(dev_buffer), ctx->name);
 
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    auto * ctx = (ggml_backend_vk_device_context *) buft->context;
     // Mat-muls were up to 15% slower when their activations started in the middle of a 32-byte sector.
-    return std::max<size_t>(128, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+    return std::max<size_t>(128, ctx->buffer_alignment);
 }
 
 size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
-    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
-    return ctx->device->suballocation_block_size;
+    auto * ctx = (ggml_backend_vk_device_context *) buft->context;
+    return ctx->max_buffer_size;
 }
 
 size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
@@ -17577,17 +17585,13 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
 
     vk_device dev = ggml_vk_get_device(dev_num);
 
-    return &dev->buffer_type;
+    return dev->buffer_type;
 }
 
 static const char * ggml_backend_vk_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
     return GGML_VK_NAME "_Host";
 
     UNUSED(buft);
-}
-
-static vk_device & ggml_backend_vk_host_buffer_type_device(ggml_backend_buffer_type_t buft) {
-    return vk_instance.devices[((ggml_backend_vk_device_context *) buft->device->context)->device];
 }
 
 static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -17599,7 +17603,9 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_type_alloc_buffer(" << size << ")");
 
     size += 32;  // Behave like the CPU buffer type
-    void * ptr = ggml_vk_host_malloc(ggml_backend_vk_host_buffer_type_device(buft), size);
+    auto * ctx = (ggml_backend_vk_device_context *) buft->context;
+    vk_device device = ggml_vk_get_device(ctx->device);
+    void * ptr = ggml_vk_host_malloc(device, size);
     if (ptr == nullptr) {
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory\n");
         // fallback to cpu buffer
@@ -17614,47 +17620,21 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
 }
 
 static size_t ggml_backend_vk_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
-    return ggml_backend_vk_host_buffer_type_device(buft)->properties.limits.minMemoryMapAlignment;
-}
-
-static size_t ggml_backend_vk_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
-    return ggml_backend_vk_host_buffer_type_device(buft)->suballocation_block_size;
+    return ((ggml_backend_vk_device_context *) buft->context)->host_alignment;
 }
 
 static ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type_for_device(size_t dev_idx) {
     ggml_vk_instance_init();
 
-    static std::vector<ggml_backend_buffer_type> bufts = [] {
-        std::vector<ggml_backend_buffer_type> res;
-        for (size_t i = 0; i < vk_instance.device_indices.size(); i++) {
-            res.push_back({
-                /* .iface    = */ {
-                    /* .get_name            = */ ggml_backend_vk_host_buffer_type_name,
-                    /* .alloc_buffer        = */ ggml_backend_vk_host_buffer_type_alloc_buffer,
-                    /* .alloc_buffer_n      = */ nullptr,
-                    /* .get_alignment       = */ ggml_backend_vk_host_buffer_type_get_alignment,
-                    /* .get_max_size        = */ ggml_backend_vk_host_buffer_type_get_max_size,
-                    /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
-                    /* .get_alloc_size_n    = */ NULL,
-                    /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
-                },
-                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), i),
-                /* .context  = */ nullptr,
-            });
-        }
-        return res;
-    }();
-
     // host memory is shared between devices if it can be imported
     if (vk_instance.multi_device) {
         dev_idx = 0;
     }
-    GGML_ASSERT(dev_idx < bufts.size());
+    GGML_ASSERT(dev_idx < vk_instance.device_indices.size());
 
     // Make sure the device is initialized
-    ggml_vk_get_device(dev_idx);
-
-    return &bufts[dev_idx];
+    vk_device device = ggml_vk_get_device(dev_idx);
+    return &((ggml_backend_vk_device_context *) device->buffer_type->context)->host_buffer_type;
 }
 
 ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
@@ -17680,7 +17660,7 @@ void ggml_backend_vk_free(ggml_backend_t backend) {
 static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_backend_t backend) {
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
-    return &ctx->device->buffer_type;
+    return ctx->device->buffer_type;
 }
 
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
@@ -20943,14 +20923,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 }
 
 static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
-        return false;
-    }
-
-    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
-    ggml_backend_vk_buffer_type_context * buft_ctx = (ggml_backend_vk_buffer_type_context *)buft->context;
-
-    return buft_ctx->device->idx == ctx->device;
+    return buft->iface.get_name == ggml_backend_vk_buffer_type_name && buft->device == dev;
 }
 
 static bool ggml_backend_vk_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
@@ -21108,6 +21081,21 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
                     /* .reg     = */ reg,
                     /* .context = */ ctx,
                 });
+                ctx->buffer_type = { ggml_backend_vk_buffer_type_interface, devices.back(), ctx };
+                ctx->host_buffer_type = {
+                    /* .iface    = */ {
+                        /* .get_name            = */ ggml_backend_vk_host_buffer_type_name,
+                        /* .alloc_buffer        = */ ggml_backend_vk_host_buffer_type_alloc_buffer,
+                        /* .alloc_buffer_n      = */ nullptr,
+                        /* .get_alignment       = */ ggml_backend_vk_host_buffer_type_get_alignment,
+                        /* .get_max_size        = */ ggml_backend_vk_buffer_type_get_max_size,
+                        /* .get_alloc_size      = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
+                        /* .get_alloc_size_n    = */ NULL,
+                        /* .is_host             = */ ggml_backend_cpu_buffer_type()->iface.is_host,
+                    },
+                    /* .device   = */ devices.back(),
+                    /* .context  = */ ctx,
+                };
             }
             initialized = true;
         }
