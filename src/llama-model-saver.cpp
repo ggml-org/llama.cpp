@@ -357,6 +357,7 @@ void llama_model_saver::add_kv_from_model() {
 
     if (model->arch == LLM_ARCH_ERNIE5_5) {
         add_kv(LLM_KV_LOGIT_MULTIMAX,                    hparams.ernie_multimax);
+        add_kv(LLM_KV_TARGET_LAYERS,                     model->target_layer_ids);
     }
 
     if (model->arch == LLM_ARCH_DEEPSEEK41) {

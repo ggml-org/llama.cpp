@@ -1568,6 +1568,18 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             llama_model_save_to_file(model.get(), path.c_str());
             const std::uintmax_t size = std::filesystem::file_size(path);
             LOG_CNT(" (%.2f MB)\n", (double) size / (1024.0 * 1024.0));
+            if (arch == LLM_ARCH_ERNIE5_5) {
+                gguf_context_ptr saved(gguf_init_from_file(path.c_str(), { true, nullptr }));
+                GGML_ASSERT(saved != nullptr);
+                const std::string key = llama_arch_kv_name(arch, LLM_KV_TARGET_LAYERS);
+                const int32_t id = gguf_find_key(saved.get(), key.c_str());
+                GGML_ASSERT(id >= 0 && "saved ERNIE 5.5 model is missing target_layers");
+                GGML_ASSERT(gguf_get_kv_type(saved.get(), id) == GGUF_TYPE_ARRAY);
+                GGML_ASSERT(gguf_get_arr_type(saved.get(), id) == GGUF_TYPE_INT32);
+                GGML_ASSERT(gguf_get_arr_n(saved.get(), id) == 2);
+                const int32_t * layers = (const int32_t *) gguf_get_arr_data(saved.get(), id);
+                GGML_ASSERT(layers[0] == 1 && layers[1] == 2);
+            }
         }
     }
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
