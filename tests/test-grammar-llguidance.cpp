@@ -134,6 +134,7 @@ static void test_simple_grammar() {
                 // Passing strings
                 {
                     "0",
+                    "-0",
                     "10",
                     "12",
                     "10000",
@@ -147,7 +148,6 @@ static void test_simple_grammar() {
                     // "100000000000000000000000000000000",
                     "00",
                     "01",
-                    "-0",
                 });
     test_schema("min 2",
                 // Schema
