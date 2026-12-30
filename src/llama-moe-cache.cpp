@@ -1161,6 +1161,7 @@ struct llama_moe_cache::impl {
             ggml_tensor * decay    = nullptr; // F32 moe_cache_lru::device_tables
             ggml_tensor * carry    = nullptr; // I32 [n_layer] layer::cpu_acc, if the device leaves misses to the host part
             bool    ok         = false; // the device looks up and fills the cache within the graph
+            bool    two_pass   = true;  // the device copies the misses next to the experts of the first pass (see build_lookup)
             bool    host_newer = true;  // the host changed the cache since the last upload
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
@@ -2298,6 +2299,8 @@ struct llama_moe_cache::impl {
         device & d = devices[g.id];
         g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
         g.dev.ok  = true;
+        // ROCm copies the misses on the stream of the graph (see ggml_cuda_internal_cache_fill), so a second pass only adds kernels
+        g.dev.two_pass = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend))), "ROCm") != 0;
         if (no_alloc) {
             d.buf_size += ggml_backend_alloc_ctx_tensors_from_buft_size(g.dev.ctx.get(), d.buft);
         } else {
@@ -3526,7 +3529,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        const bool two_pass = pimpl->groups[ig].dev.two_pass && !layer.biases && g.loras->empty();
 
         llama_moe_cache_lookup res;
         res.il    = il;
