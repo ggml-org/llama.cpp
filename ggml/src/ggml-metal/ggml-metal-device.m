@@ -1665,6 +1665,16 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     }
 
     switch (op->op) {
+        case GGML_OP_CUSTOM:
+            {
+                const char * name = ggml_internal_op_id(op);
+                const struct ggml_tensor * src = op->src[0];
+                int64_t fn;
+                memcpy(&fn, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(fn));
+                return dev->props.use_shared_buffers && name && strcmp(name, "ggml_internal_host_map") == 0 && fn &&
+                    src && !op->src[1] && src->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32 &&
+                    ggml_are_same_shape(src, op) && ggml_is_contiguous(src) && ggml_is_contiguous(op);
+            }
         case GGML_OP_SCALE:
             return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
         case GGML_OP_FILL:

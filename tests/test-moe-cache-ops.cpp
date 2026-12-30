@@ -1,6 +1,5 @@
 // MoE cache internal ops and compute buffer borrowing, against a reference on the host
-// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call and ggml_internal_host_add
-// (see ggml-cuda/internal-ops.cu)
+// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call, ggml_internal_host_add and ggml_internal_host_map
 
 #include "common.h"
 #include "ggml.h"
@@ -9,6 +8,10 @@
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+
+#ifdef GGML_USE_METAL
+#include "ggml-metal.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -689,6 +692,97 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
     return ok ? TEST_OK : TEST_FAIL;
 }
 
+static void map_ids(void * user, int32_t shift, int64_t n, const int32_t * src, int32_t * dst) {
+    ++*(int *) user;
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = (src[i] + shift) % 4;
+    }
+}
+
+// The device selects rows, the host remaps them, and the device uses the new IDs before the next call.
+static test_result test_host_map(ggml_backend_t backend, ggml_backend_dev_t, std::string & err) {
+    ggml_context_ptr ctx = make_context(16);
+    ggml_tensor * rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 4);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 3);
+    ggml_tensor * out  = x;
+    int calls = 0;
+    for (int shift : { 1, 2 }) {
+        ggml_tensor * ids = ggml_argmax(ctx.get(), out);
+        ggml_tensor * slots = ggml_custom_4d(ctx.get(), GGML_TYPE_I32, 3, 1, 1, 1, &ids, 1,
+            nullptr, 1, const_cast<char *>("ggml_internal_host_map"));
+        set_address(slots, 0, (const void *) map_ids);
+        set_address(slots, 1, &calls);
+        slots->op_params[GGML_INTERNAL_OP_PARAMS + 4] = shift;
+        out = ggml_get_rows(ctx.get(), rows, slots);
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+    ggml_tensor * slots = out->src[1];
+    ggml_tensor * copy = ggml_dup_tensor(ctx.get(), slots);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buf);
+    std::vector<float> data(16, 0.0f);
+    for (int i = 0; i < 4; ++i) {
+        data[i*4 + i] = 1.0f;
+    }
+    set_tensor(rows, data);
+
+#ifdef GGML_USE_METAL
+    if (ggml_backend_is_metal(backend)) {
+        set_tensor(x, std::vector<float>(12, 0.0f));
+        // Abort before either map or before the final get_rows, with a previous graph in flight.
+        for (int n = 0; n <= 2; ++n) {
+            const auto first = ggml_backend_graph_compute_async(backend, gf);
+            int remaining = n;
+            ggml_backend_metal_set_abort_callback(backend, [](void * p) { return (*(int *) p)-- == 0; }, &remaining);
+            const auto status = ggml_backend_graph_compute_async(backend, gf);
+            ggml_backend_metal_set_abort_callback(backend, nullptr, nullptr);
+            if (first != GGML_STATUS_SUCCESS || status != GGML_STATUS_ABORTED || calls != 2 + n) {
+                ggml_backend_synchronize(backend);
+                err = "aborting must finish only the submitted host maps";
+                return TEST_FAIL;
+            }
+            calls = 0;
+        }
+    }
+#endif
+
+    for (int run = 0; run < 3; ++run) {
+        std::vector<float> input(12, 0.0f);
+        std::vector<float> ref(12, 0.0f);
+        for (int i = 0; i < 3; ++i) {
+            input[4*i + (i + run) % 4] = 1.0f;
+            ref[4*i + (i + run + 3) % 4] = 1.0f;
+        }
+        set_tensor(x, input);
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS || calls != 2*(run + 1)) {
+            err = "host map did not run twice";
+            return TEST_FAIL;
+        }
+        if (!check(err, "remapped rows", out, ref)) {
+            return TEST_FAIL;
+        }
+    }
+
+    // A copy queued after a graph ending in a host map must see the new IDs.
+    ggml_graph_clear(gf);
+    ggml_build_forward_expand(gf, slots);
+    set_tensor(slots, std::vector<int32_t>(3, -1));
+    if (ggml_backend_graph_compute_async(backend, gf) != GGML_STATUS_SUCCESS) {
+        err = "failed to submit the final host map";
+        return TEST_FAIL;
+    }
+    ggml_backend_tensor_copy_async(backend, backend, slots, copy);
+    ggml_backend_synchronize(backend);
+    if (!check(err, "copied slots", copy, std::vector<int32_t>{ 1, 2, 3 })) {
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
 // a call of test_host: the function gets the arguments in the host memory and leaves rows after them
 struct host_call {
     uint8_t * host    = nullptr;
@@ -1269,6 +1363,7 @@ int main(void) {
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
 
+        { "host map", test_host_map },
         host_case(64,   8,  true),
         host_case(301,  5,  true),
         host_case(2048, 16, true),
