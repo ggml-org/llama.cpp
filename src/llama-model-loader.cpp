@@ -810,6 +810,13 @@ llama_model_loader::llama_model_loader(
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
 
+    for (int64_t i = 0; i < gguf_get_n_tensors(metadata); i++) {
+        if (strncmp(gguf_get_tensor_name(metadata, i), "blk.", 4) == 0) {
+            metadata_lists_blocks = true;
+            break;
+        }
+    }
+
     fver = (enum llama_fver) gguf_get_version(metadata);
 
     LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
@@ -1462,6 +1469,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const int64_t tid = gguf_find_tensor(metadata, tn.str().c_str());
         if (tid != -1) {
             type = gguf_get_tensor_type(metadata, tid);
+        } else if ((flags & TENSOR_NOT_REQUIRED) && metadata_lists_blocks) {
+            // a header that lists block tensors is complete: optional tensors it does not list are not created, like the file loader
+            // metadata without block tensors keeps the F32 fallback below
+            LLAMA_LOG_WARN("%s: optional tensor %s is absent from the metadata, not created\n", __func__, tn.str().c_str());
+            return nullptr;
         }
 
         // for tensors that are not required some of the dimensions can be invalid:

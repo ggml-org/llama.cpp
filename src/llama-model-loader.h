@@ -74,6 +74,9 @@ struct llama_model_loader {
     int n_tensors = 0;
     int n_created = 0;
 
+    // true if the metadata lists blk.* tensors, i.e. a complete header (see llama_model_init_from_user)
+    bool metadata_lists_blocks = false;
+
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
 
