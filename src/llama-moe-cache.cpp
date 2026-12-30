@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 
+#include "llama-adapter.h"
 #include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -3450,11 +3451,27 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.res->add_input(std::move(input));
     }
 
-    // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
+    bool has_expert_lora  = false;
+    bool has_rotated_exps = false;
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-        cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
+        if (w == nullptr) {
+            continue;
+        }
+        if (g.hdmd != nullptr && g.hdmd->rot.count(w) > 0) {
+            has_rotated_exps = true;
+        }
+        if (g.loras != nullptr) {
+            for (const auto & lora : *g.loras) {
+                if (lora.first->get_weight(w) != nullptr) {
+                    has_expert_lora = true;
+                    break;
+                }
+            }
+        }
     }
+
+    // part of the misses may be computed from the host experts, but not with weights before the FFN, expert LoRAs or rotated experts
+    const bool cpu_part = !layer.weight_before_ffn && !has_expert_lora && !has_rotated_exps;
 
     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
@@ -3525,8 +3542,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
-        // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        // and an expert LoRA adds its delta for all the selected experts
+        const bool two_pass = !layer.biases && !has_expert_lora;
 
         llama_moe_cache_lookup res;
         res.il    = il;
