@@ -281,12 +281,13 @@
 {#snippet selectorTriggerInner()}
 	<span class="{MODEL_TRIGGER_CONTENT_CLASS} flex min-w-0 items-center gap-0.5">
 		{#if selectedOption}
+			<!-- On phones extra tags can push the send button off screen. -->
 			<ModelId
 				class="min-w-0 overflow-hidden"
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 				hideQuantization={!showTriggerBadges}
-				hideTags={!showTriggerBadges}
+				hideTags
 				modelId={selectedOption.model}
 				showDraftQuant
 			/>

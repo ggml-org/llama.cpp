@@ -29,7 +29,7 @@ const other: ModelOption = {
 	name: 'Qwen3-8B-Instruct-Q8_0'
 };
 
-describe('model picker drawer on a phone', () => {
+describe('model picker', () => {
 	beforeEach(async () => {
 		serverStore.role = ServerRole.ROUTER;
 		// the two models differ only by their quantization, so its badge tells them apart
@@ -55,10 +55,11 @@ describe('model picker drawer on a phone', () => {
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 	});
 
-	it.each([PHONE, DESKTOP])(
-		'updates the variant badge on the model button when the name style changes at $width px',
-		async ({ height, width }) => {
-			await page.viewport(width, height);
+	it.each([ServerRole.ROUTER, ServerRole.MODEL])(
+		'updates the desktop variant badge when the name style changes in %s mode',
+		async (role) => {
+			serverStore.role = role;
+			await page.viewport(DESKTOP.width, DESKTOP.height);
 			const screen = render(ModelsSelectorWrapper);
 			const trigger = screen.getByRole('button');
 
@@ -75,6 +76,7 @@ describe('model picker drawer on a phone', () => {
 
 		// the button wears the chat model's quant, as the setting keeps it
 		await expect.element(screen.getByRole('button', { name: /Q4_K_M/ })).toBeVisible();
+		await expect.element(screen.getByRole('button')).not.toHaveTextContent('Instruct');
 
 		await screen.getByRole('button').click();
 
@@ -84,6 +86,7 @@ describe('model picker drawer on a phone', () => {
 		const sheet = screen.getByRole('dialog');
 
 		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Instruct')).toBeVisible();
 		await expect.element(sheet.getByText('Q8_0')).not.toBeInTheDocument();
 		await expect.element(screen.getByPlaceholder('Search models')).toBeVisible();
 	});
