@@ -173,16 +173,6 @@ class Keys:
         TARGET_LAYERS                     = "{arch}.target_layers"
         TARGET_HIDDEN_SIZE                = "{arch}.target_hidden_size"
         TARGET_FEATURE_TAP                = "{arch}.target_feature_tap"
-        DFLY_SCHEMA_VERSION               = "{arch}.schema_version"
-        DFLY_TARGET_KV_LAYERS             = "{arch}.target_kv_layers"
-        DFLY_TARGET_INDEX_LAYERS          = "{arch}.target_index_layers"
-        DFLY_TARGET_INDEX_TOP_K           = "{arch}.target_index_top_k"
-        DFLY_HIDDEN_CORRECTION_LENGTH     = "{arch}.hidden_correction_length"
-        DFLY_LOGIT_CORRECTION_RANK        = "{arch}.logit_correction_rank"
-        DFLY_MTP_FUSION                   = "{arch}.mtp_fusion"
-        DFLY_ROPE_LAYOUT                  = "{arch}.rope_layout"
-        DFLY_SOURCE_MROPE_SECTIONS        = "{arch}.source_mrope_sections"
-        DFLY_HAS_CONFIDENCE_HEAD          = "{arch}.has_confidence_head"
         BLOCK_SIZE                        = "{arch}.block_size"
         CONV_KERNEL_SIZE                  = "{arch}.conv_kernel_size"
         CONV_GROUP_SIZE                   = "{arch}.conv_group_size"
@@ -372,6 +362,17 @@ class Keys:
 
     class WKV:
         HEAD_SIZE = "{arch}.wkv.head_size"
+
+    class DFly:
+        SCHEMA_VERSION           = "{arch}.schema_version"
+        TARGET_KV_LAYERS         = "{arch}.target_kv_layers"
+        TARGET_INDEX_LAYERS      = "{arch}.target_index_layers"
+        TARGET_INDEX_TOP_K       = "{arch}.target_index_top_k"
+        HIDDEN_CORRECTION_LENGTH = "{arch}.hidden_correction_length"
+        LOGIT_CORRECTION_RANK    = "{arch}.logit_correction_rank"
+        MTP_FUSION               = "{arch}.mtp_fusion"
+        ROPE_LAYOUT              = "{arch}.rope_layout"
+        SOURCE_MROPE_SECTIONS    = "{arch}.source_mrope_sections"
 
     class LiliCorr:
         HIDDEN_SIZE     = "lilicorr.hidden_size"

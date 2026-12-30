@@ -617,7 +617,6 @@ class HYV4FlashDFlyModel(HYV4Model):
     def set_gguf_parameters(self):
         hparams = self.hparams
         w = self.gguf_writer
-        K = gguf.Keys.LLM
 
         logit_correction = bool(hparams.get("dfly_enable_logit_correction"))
         fusion = hparams["dfly_mtp_fusion"]
@@ -634,7 +633,7 @@ class HYV4FlashDFlyModel(HYV4Model):
         rope = next(hparams["rope_parameters"][t] for t in HYV4FlashModel.SPARSE_TYPES if t in hparams["rope_parameters"])
         n_embd_head_k = hparams["kv_lora_rank"] + hparams["qk_rope_head_dim"]
 
-        w.add_uint32(K.DFLY_SCHEMA_VERSION.format(arch=w.arch), 2 if logit_correction else 1)
+        w.add_dfly_schema_version(2 if logit_correction else 1)
         w.add_block_size(hparams["dfly_block_size"])
         w.add_causal_attention(True)
         w.add_block_count(self.block_count)
@@ -652,17 +651,17 @@ class HYV4FlashDFlyModel(HYV4Model):
         w.add_rope_dimension_count(hparams["qk_rope_head_dim"])
         w.add_rope_freq_base(float(rope["rope_theta"]))
         w.add_layer_norm_rms_eps(hparams["rms_norm_eps"])
-        w.add_array(K.DFLY_TARGET_KV_LAYERS.format(arch=w.arch), hparams["dfly_target_kv_layers"])
-        w.add_array(K.DFLY_TARGET_INDEX_LAYERS.format(arch=w.arch), hparams["dfly_target_index_layer"])
-        w.add_uint32(K.DFLY_TARGET_INDEX_TOP_K.format(arch=w.arch), hparams["dfly_target_index_topk"])
-        w.add_bool(K.DFLY_HAS_CONFIDENCE_HEAD.format(arch=w.arch), True)
-        w.add_string(K.DFLY_MTP_FUSION.format(arch=w.arch), fusion)
-        w.add_string(K.DFLY_ROPE_LAYOUT.format(arch=w.arch), "norm_adjacent")
-        w.add_array(K.DFLY_SOURCE_MROPE_SECTIONS.format(arch=w.arch), rope["mrope_section"])
+        w.add_dfly_target_kv_layers(hparams["dfly_target_kv_layers"])
+        w.add_dfly_target_index_layers(hparams["dfly_target_index_layer"])
+        w.add_dfly_target_index_top_k(hparams["dfly_target_index_topk"])
+        w.add_has_confidence_head(True)
+        w.add_dfly_mtp_fusion(fusion)
+        w.add_dfly_rope_layout("norm_adjacent")
+        w.add_dfly_source_mrope_sections(rope["mrope_section"])
         if logit_correction:
-            w.add_uint32(K.DFLY_LOGIT_CORRECTION_RANK.format(arch=w.arch), hparams["dfly_logit_correction_rank"])
+            w.add_dfly_logit_correction_rank(hparams["dfly_logit_correction_rank"])
         else:
-            w.add_uint32(K.DFLY_HIDDEN_CORRECTION_LENGTH.format(arch=w.arch), hparams["hidden_size"])
+            w.add_dfly_hidden_correction_length(hparams["hidden_size"])
         w.add_file_type(self.ftype)
 
     def _tensor_shape(self, name: str) -> tuple[int, ...]:
