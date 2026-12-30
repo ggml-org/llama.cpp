@@ -133,6 +133,11 @@ static inline uint8_t mkv4_nearest_idx(float z) {
     return z < 0.0f ? (uint8_t)(7u - p) : (uint8_t)(8u + p);
 }
 
+static inline float mkv_clamp_f16_scale(float scale) {
+    if (!(scale > 0.0f)) return 0.0f;
+    return scale > 65504.0f ? 65504.0f : scale;
+}
+
 void quantize_row_mkv2_ref(const float * GGML_RESTRICT x, block_mkv2 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MKV2;
     assert(k % qk == 0);
@@ -161,7 +166,7 @@ void quantize_row_mkv2_ref(const float * GGML_RESTRICT x, block_mkv2 * GGML_REST
             y[i].qs[b] = packed;
         }
         const float scale = (sigma > 0.0f) ? ((cc > 1e-12f) ? (cy / cc) : sigma) : 0.0f;
-        y[i].d = GGML_FP32_TO_FP16(scale);
+        y[i].d = GGML_FP32_TO_FP16(mkv_clamp_f16_scale(scale));
     }
 }
 
@@ -192,7 +197,7 @@ void quantize_row_mkv4_ref(const float * GGML_RESTRICT x, block_mkv4 * GGML_REST
             y[i].qs[b] = (uint8_t)(q0 | (q1 << 4));
         }
         const float scale = (sigma > 0.0f) ? ((cc > 1e-12f) ? (cy / cc) : sigma) : 0.0f;
-        y[i].d = GGML_FP32_TO_FP16(scale);
+        y[i].d = GGML_FP32_TO_FP16(mkv_clamp_f16_scale(scale));
     }
 }
 
