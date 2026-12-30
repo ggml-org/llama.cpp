@@ -1502,6 +1502,135 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+// PQ2_0 x Q8_0. Values are 2-bit codes q in 0..3, weight (q-1)*d. Split into
+// bit planes: (q-1)*y = b0*y + 2*b1*y - y, each plane summed with the same
+// conditional-negate idiom as q1_0 above. One 128-wide block covers 4 Q8_0 blocks.
+void ggml_vec_dot_pq2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_PQ2_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_pq2_0 * GGML_RESTRICT x = vx;
+    const block_q8_0  * GGML_RESTRICT y = vy;
+
+#if defined(__AVX2__)
+    const __m256i byte_shuf = _mm256_setr_epi8(
+             0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+             4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+    // even bits hold plane 0 of each 2-bit code, odd bits plane 1
+    const __m256i mask0 = _mm256_setr_epi8(
+            0x01, 0x04, 0x10, 0x40, 0x01, 0x04, 0x10, 0x40, 0x01, 0x04, 0x10, 0x40, 0x01, 0x04, 0x10, 0x40,
+            0x01, 0x04, 0x10, 0x40, 0x01, 0x04, 0x10, 0x40, 0x01, 0x04, 0x10, 0x40, 0x01, 0x04, 0x10, 0x40);
+    const __m256i mask1 = _mm256_slli_epi16(mask0, 1);
+    const __m256i ones_8  = _mm256_set1_epi8(1);
+    const __m256i ones_16 = _mm256_set1_epi16(1);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        __m256 acc_block = _mm256_setzero_ps();
+        for (int k = 0; k < 4; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*4 + k];
+            int64_t qw;
+            memcpy(&qw, &x[i].qs[k*8], sizeof(qw));
+            const __m256i qb = _mm256_shuffle_epi8(_mm256_set1_epi64x(qw), byte_shuf);
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)yb->qs);
+            const __m256i sm0 = _mm256_cmpeq_epi8(_mm256_and_si256(qb, mask0), zero);
+            const __m256i sm1 = _mm256_cmpeq_epi8(_mm256_and_si256(qb, mask1), zero);
+            const __m256i s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_8,
+                _mm256_sub_epi8(_mm256_xor_si256(qy, sm0), sm0)), ones_16);
+            const __m256i s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_8,
+                _mm256_sub_epi8(_mm256_xor_si256(qy, sm1), sm1)), ones_16);
+            const __m256i ys = _mm256_sad_epu8(qy, zero);
+            // T = B0 + 2*B1 - Y with s0 = 2*B0 - Y, s1 = 2*B1 - Y
+            const __m256i t = _mm256_add_epi32(_mm256_slli_epi32(s1, 1), _mm256_add_epi32(s0, ys));
+            const __m256i t01 = _mm256_add_epi32(_mm256_castsi128_si256(_mm256_castsi256_si128(t)),
+                                                 _mm256_castsi128_si256(_mm256_extractf128_si256(t, 1)));
+            acc_block = _mm256_fmadd_ps(_mm256_set1_ps(0.5f * d0 * GGML_CPU_FP16_TO_FP32(yb->d)),
+                _mm256_cvtepi32_ps(t01), acc_block);
+        }
+        acc = _mm256_add_ps(acc, acc_block);
+    }
+    *s = hsum_float_8(acc);
+#else
+    UNUSED(nb);
+    UNUSED(x);
+    UNUSED(y);
+    ggml_vec_dot_pq2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+// PTQ1_0 x Q8_0. Base-3 trits need scalar decode; the dot itself runs AVX2.
+void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_PTQ1_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_ptq1_0 * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+#if defined(__AVX2__)
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const size_t  stages[3] = {32, 16, 8};
+    const __m256i ones_16 = _mm256_set1_epi16(1);
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        int8_t q[QK_PTQ1_0];
+        int o = 0;
+        size_t j = 0;
+        for (size_t st = 0; st < 3; ++st) {
+            const size_t c = stages[st];
+            for (; j + c <= sizeof(x->qs); j += c) {
+                for (size_t nn = 0; nn < 5; ++nn) {
+                    for (size_t m = 0; m < c; ++m) {
+                        const uint8_t v  = x[i].qs[j + m] * pow3[nn];
+                        q[o++] = (int8_t)(((uint16_t)(v * 3) >> 8) - 1);
+                    }
+                }
+            }
+        }
+        for (size_t nn = 0; nn < 4; ++nn) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                const uint8_t v = x[i].qh[h] * pow3[nn];
+                q[o++] = (int8_t)(((uint16_t)(v * 3) >> 8) - 1);
+            }
+        }
+        assert(o == QK_PTQ1_0);
+        const __m256 d0 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
+        __m256 acc_block = _mm256_setzero_ps();
+        for (int k = 0; k < 4; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*4 + k];
+            const __m256i qv = _mm256_loadu_si256((const __m256i *)&q[k*32]);
+            const __m256i yv = _mm256_loadu_si256((const __m256i *)yb->qs);
+            const __m256i s32 = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_sign_epi8(qv, qv), _mm256_sign_epi8(yv, qv)), ones_16);
+            acc_block = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(yb->d)), _mm256_cvtepi32_ps(s32), acc_block);
+        }
+        acc = _mm256_fmadd_ps(d0, acc_block, acc);
+    }
+    *s = hsum_float_8(acc);
+#else
+    UNUSED(nb);
+    UNUSED(x);
+    UNUSED(y);
+    ggml_vec_dot_ptq1_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
