@@ -242,3 +242,35 @@ class HYV4Model(DeepseekV2Model):
             name += ".weight"
 
         yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("HYV4VLForConditionalGeneration")
+@ModelBase.example("tencent/Hy4")
+class HYV4VLModel(HYV4Model):
+    model_arch = gguf.MODEL_ARCH.HY_V4
+
+    DROP_PREFIXES = ("vit.", "model.dfly_layers.")
+
+    @classmethod
+    def filter_tensors(cls, item):
+        if item[0].startswith(cls.DROP_PREFIXES):
+            return None
+        return super().filter_tensors(item)
+
+    def set_gguf_parameters(self):
+        rope = self.hparams.get("rope_parameters") or {}
+        sections = rope.get("mrope_section")
+        if sections is not None:
+            if not rope.get("mrope_interleaved", False):
+                raise NotImplementedError(
+                    "HY_V4 VL expects mrope_interleaved = true, the graph implements the interleaved layout only")
+
+            rope_dim = self.hparams["qk_rope_head_dim"]
+            if len(sections) != 3 or 2 * sum(sections) != rope_dim:
+                raise ValueError(
+                    f"HY_V4 VL mrope_section {sections} must sum to qk_rope_head_dim / 2 ({rope_dim // 2})")
+
+        super().set_gguf_parameters()
+
+        if sections is not None:
+            logger.info("HY_V4 VL M-RoPE: sections %s over %d rope dims", sections, self.hparams["qk_rope_head_dim"])
