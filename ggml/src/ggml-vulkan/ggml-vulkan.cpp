@@ -687,7 +687,11 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
 }
 
 #ifndef _WIN32
-static void ggml_vk_free_devices();
+// Devices with a registered exit handler, in registration order. Handlers run in reverse order, each frees the last one.
+static size_t exit_cleanup_devices[GGML_VK_MAX_DEVICES];
+static size_t n_exit_cleanup_devices = 0;
+
+static void ggml_vk_free_device_at_exit();
 #endif
 
 static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipeline, size_t spv_size, const void* spv_data, const std::string entrypoint,
@@ -958,7 +962,14 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 #ifndef _WIN32
     // A driver may register exit handlers during its first pipeline compilation.
     // Register after the first compile on each device, including devices used later.
-    std::call_once(device->register_exit_cleanup, [] { std::atexit(ggml_vk_free_devices); });
+    std::call_once(device->register_exit_cleanup, [&] {
+        // Devices can get here on different threads. The list must match the order of the atexit calls.
+        static std::mutex mutex;
+        std::lock_guard<std::mutex> guard(mutex);
+        if (std::atexit(ggml_vk_free_device_at_exit) == 0) {
+            exit_cleanup_devices[n_exit_cleanup_devices++] = device->idx;
+        }
+    });
 #endif
 }
 
@@ -5619,39 +5630,32 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
 }
 
 #ifndef _WIN32
-// Keep the instance alive for device queries from later static destructors.
-static void ggml_vk_free_devices() {
-    // Run at the most recent registration. Earlier callbacks can run after a driver has shut down.
-    static bool ran = false;
-    if (ran) {
+// Free the device that registered this handler. Its driver has not shut down yet, but the drivers of
+// devices registered later may have. Keep the instance alive for device queries from later static destructors.
+static void ggml_vk_free_device_at_exit() {
+    vk_device & device = vk_instance.devices[exit_cleanup_devices[--n_exit_cleanup_devices]];
+    if (device == nullptr) {
         return;
     }
-    ran = true;
-
-    for (vk_device & device : vk_instance.devices) {
-        if (device == nullptr) {
-            continue;
-        }
-        // Count the registry reference and the buffers owned by the device.
-        // A backend, buffer or event may still need the device in a static destructor.
-        const long n_self = 1 + (device->sync_staging ? 1 : 0) + (device->iq_grid_buf ? 1 : 0);
-        if (device.use_count() != 1 + n_self) {
-            continue;
-        }
-
-        if (!device->device_lost) {
-            // Use the non-throwing API at exit. A lost device can still be destroyed.
-            const VkResult result = VULKAN_HPP_DEFAULT_DISPATCHER.vkDeviceWaitIdle(device->device);
-            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
-                continue;
-            }
-        }
-        auto * ctx = (ggml_backend_vk_device_context *) device->buffer_type->context;
-        ctx->logical_device.reset();
-        ggml_vk_destroy_buffer(device->sync_staging);
-        ggml_vk_destroy_buffer(device->iq_grid_buf);
-        device.reset();
+    // Count logical_device and the buffers owned by the device.
+    // A backend, buffer or event may still need the device in a static destructor.
+    const long n_self = 1 + (device->sync_staging ? 1 : 0) + (device->iq_grid_buf ? 1 : 0);
+    if (device.use_count() != 1 + n_self) {
+        return;
     }
+
+    if (!device->device_lost) {
+        // Use the non-throwing API at exit. A lost device can still be destroyed.
+        const VkResult result = VULKAN_HPP_DEFAULT_DISPATCHER.vkDeviceWaitIdle(device->device);
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+            return;
+        }
+    }
+    auto * ctx = (ggml_backend_vk_device_context *) device->buffer_type->context;
+    ctx->logical_device.reset();
+    ggml_vk_destroy_buffer(device->sync_staging);
+    ggml_vk_destroy_buffer(device->iq_grid_buf);
+    device.reset();
 }
 #endif
 
@@ -17548,7 +17552,11 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
     VK_LOG_MEMORY("ggml_backend_vk_buffer_type_alloc_buffer(" << size << ")");
     auto * ctx = (ggml_backend_vk_device_context *) buft->context;
 
-    vk_device device = ggml_vk_get_device(ctx->device);
+    vk_device device = ctx->logical_device;
+    if (device == nullptr) {
+        // released at exit
+        return nullptr;
+    }
     vk_buffer dev_buffer = nullptr;
     try {
         dev_buffer = ggml_vk_create_buffer_device(device, size);
@@ -17604,8 +17612,9 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
 
     size += 32;  // Behave like the CPU buffer type
     auto * ctx = (ggml_backend_vk_device_context *) buft->context;
-    vk_device device = ggml_vk_get_device(ctx->device);
-    void * ptr = ggml_vk_host_malloc(device, size);
+    vk_device device = ctx->logical_device;
+    // the device is null once it has been released at exit
+    void * ptr = device ? ggml_vk_host_malloc(device, size) : nullptr;
     if (ptr == nullptr) {
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory\n");
         // fallback to cpu buffer

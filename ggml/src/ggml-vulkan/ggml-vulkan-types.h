@@ -1829,5 +1829,6 @@ struct ggml_backend_vk_device_context {
     ggml_backend_buffer_type buffer_type;
     ggml_backend_buffer_type host_buffer_type;
     size_t buffer_alignment, host_alignment, max_buffer_size;
+    // Keeps the device alive until it is released at exit, null after that.
     vk_device logical_device;
 };
