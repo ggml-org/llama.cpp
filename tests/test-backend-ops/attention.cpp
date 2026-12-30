@@ -609,6 +609,45 @@ struct test_flash_attn_ext_mask_shared : public test_flash_attn_ext {
     }
 };
 
+// causal sequences of different lengths packed into one batch, the mask columns past the tokens are padding
+// the last token is a sequence of its own in the last KV cell, only the last row of the partial last Q tile reaches that KV block
+struct test_flash_attn_ext_packed_causal : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",packed_causal";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        static const int64_t seq_len[] = { 37, 3, 220, 64, 129, 1, 80, 17 };
+        constexpr int64_t n_seq_len = sizeof(seq_len)/sizeof(seq_len[0]);
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        for (int64_t i3 = 0; i3 < m->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < m->ne[2]; ++i2) {
+                int64_t is  = i3; // different packing per stream
+                int64_t is0 = 0;  // first token of the current sequence
+                for (int64_t i1 = 0; i1 < m->ne[1]; ++i1) {
+                    if (i1 - is0 >= seq_len[is % n_seq_len]) {
+                        is0 = i1;
+                        is++;
+                    }
+                    const bool last = i1 == m->ne[1] - 1;
+                    for (int64_t i0 = 0; i0 < m->ne[0]; ++i0) {
+                        const int64_t i = ((i3*m->ne[2] + i2)*m->ne[1] + i1)*m->ne[0] + i0;
+                        const bool visible = last ? i0 == m->ne[0] - 1 : i0 >= is0 && i0 <= i1;
+                        data[i] = ggml_fp32_to_fp16(visible ? 0.0f : -INFINITY);
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -2152,6 +2191,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+
+    // FLASH_ATTN_EXT: packed causal sequences, the query count is not a multiple of the tile size
+    for (int nr2 : { 1, 4 }) {
+        for (int nh : { 2, 8 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_packed_causal(128, 128, nh, {nr2, 2}, 1024,  300, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext_packed_causal(128, 128, nh, {nr2, 1}, 1536, 1100, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
+    }
+
     // lightning_indexer
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
