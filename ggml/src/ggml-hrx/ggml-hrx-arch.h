@@ -21,6 +21,12 @@ struct ggml_hrx_mul_mat_vec_tune {
     int64_t vec_depth;       // At most 4. Pipeline depth of the vec kernels.
 };
 
+struct ggml_hrx_norm_tune {
+    int64_t wg_size;   // Multiple of 64, at most 1024.
+    int64_t rows_max;  // Maximum width for packed rows. Zero disables packing.
+    int64_t lanes_max; // 16, 32 or 64 lanes per packed row.
+};
+
 // Op dispatch values for one architecture.
 struct ggml_hrx_tune {
     int nodes_per_submit;   // Nodes between stream flushes.
@@ -32,7 +38,7 @@ struct ggml_hrx_tune {
     ggml_hrx_mul_mat_vec_tune mul_mat_vec[GGML_TYPE_COUNT];
 
     int64_t elementwise_wg_size; // Multiple of 64, at most 1024.
-    int64_t norm_wg_size;        // Multiple of 64, at most 1024.
+    int64_t l2_norm_wg_size;     // Multiple of 64, at most 1024.
     int64_t concat_tile;         // 16, 32 or 64. Square tile of the transposed concat.
     // At most 16. Workgroup limit for each CU of the grid-stride copy kernel. 0 disables this kernel.
     int64_t stream_wg_per_cu;
@@ -42,8 +48,8 @@ struct ggml_hrx_tune {
     // Wide tile with 256 columns and 16 waves.
     int64_t mul_mat_wmma_c256;
 
-    int64_t rms_norm_rows_max;  // At most 2048.
-    int64_t rms_norm_lanes_max; // 16, 32 or 64. Lanes for each row of the rows kernel.
+    ggml_hrx_norm_tune norm;
+    ggml_hrx_norm_tune rms_norm;
 
     // SOFT_MAX: one workgroup of 64 to 1024 lanes for each row. A lane gets about this many values of a row. 1 or more.
     int64_t soft_max_values_per_lane;

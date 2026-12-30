@@ -95,7 +95,7 @@ class registry {
                     /* supports */ ggml_hrx_supports_norm,
                     /* kernels  */
                     // norm/norm_f32.loom
-                    ggml_hrx_symbol_norm_f32, ggml_hrx_symbol_norm_f32_wg);
+                    ggml_hrx_symbol_norm_f32, ggml_hrx_symbol_norm_f32_rows, ggml_hrx_symbol_norm_f32_wg);
         register_op({ GGML_OP_RMS_NORM },
                     /* compute  */ ggml_hrx_op_rms_norm,
                     /* supports */ ggml_hrx_supports_rms_norm,

@@ -23,6 +23,7 @@ set(GGML_HRX_KERNEL_LIBS
     matmul/lib/mm_core.loom
     matmul/lib/mm_vec.loom
     motifs/common.loom
+    motifs/norm.loom
     motifs/q4_0.loom
     matmul/lib/mm_wmma.loom
     motifs/wmma.loom

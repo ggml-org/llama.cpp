@@ -59,6 +59,7 @@ bool ggml_hrx_supports_norm(const ggml_hrx_device_context * dev, const ggml_tens
 bool ggml_hrx_op_norm(ggml_backend_hrx_context * ctx,
                       const ggml_tensor *        node,
                       const char *               norm_kernel,
+                      const char *               rows_kernel,
                       const char *               wg_kernel);
 bool ggml_hrx_supports_rms_norm(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_rms_norm(ggml_backend_hrx_context * ctx,
