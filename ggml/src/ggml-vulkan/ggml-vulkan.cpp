@@ -1536,12 +1536,9 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
 
     // Flipped ownership: each subgroup owns 16 Q rows.
     // uma, nvidia: K/V tiles staged in separate LDS buffers; discrete AMD GQA: K/V loaded directly from global memory.
-    // Xe2: 2 or 4 subgroups split the head dim, staged K/V.
     static const bool disable_flip = getenv("GGML_VK_DISABLE_FA_FLIP") != nullptr;
     static const char * force_flip = getenv("GGML_VK_FORCE_FA_FLIP");
-    const bool flip_xe2 = device->architecture == INTEL_XE2 && ggml_vk_fa_cm1_intel(device, result.subgroup_size) &&
-        k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16 && hsk % 32 == 0 && hsv % 32 == 0 && hsk <= 128 && hsv <= 128;
-    const bool flip_arch = force_flip != nullptr || device->vendor_id == VK_VENDOR_ID_NVIDIA || flip_xe2 ||
+    const bool flip_arch = force_flip != nullptr || device->vendor_id == VK_VENDOR_ID_NVIDIA ||
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
          !amd_coopmat_const_crash);
     if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
@@ -1552,7 +1549,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         // Direct loads re-read each K/V tile per subgroup, staged wins once K/V and workgroup drift outgrow the caches
         const double kv_mib = (double)n_kv * n_kv_heads * (hsk + hsv) * ggml_type_size(k_type) / (1024.0 * 1024.0);
         const bool kv_cached = kv_mib * std::sqrt((double)n_rows) < 6000.0;
-        result.flip_direct = !device->uma && qk_ratio > 1 && device->vendor_id != VK_VENDOR_ID_NVIDIA && !flip_xe2 && kv_cached;
+        result.flip_direct = !device->uma && qk_ratio > 1 && device->vendor_id != VK_VENDOR_ID_NVIDIA && kv_cached;
         if (force_flip != nullptr && strcmp(force_flip, "kvsep") == 0) {
             result.flip_direct = false;
         } else if (force_flip != nullptr && strcmp(force_flip, "direct") == 0) {
@@ -1560,15 +1557,6 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         }
         result.block_rows = num_subgroups * coopmat_block_rows;
         result.block_cols = (device->uma && (hsk >= 256 || hsv >= 256)) ? 16 : 32;
-        if (flip_xe2) {
-            // 2 (hs <= 64) or 4 subgroups share 16 rows and split the head dim, so O and Q fit in registers without spills
-            const uint32_t flip_split = std::max(hsk, hsv) <= 64 ? 2 : 4;
-            result.row_split = 16;
-            result.workgroup_size = 16 * result.subgroup_size;
-            result.block_rows = 16 / flip_split * coopmat_block_rows;
-            result.block_cols = 16;
-            result.flip_no_prefetch = flip_split == 4;
-        }
         // Direct coopmat loads require full 16x16 matrices in global memory.
         result.flip_direct = result.flip_direct && (hsk | hsv) % 16 == 0 && n_kv % result.block_cols == 0;
         result.q_in_regs = false;
@@ -1670,6 +1658,9 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
 static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 // cm1 and cm2: native fp8 QK and PV MMA, K/V read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8 = 4096;
+// cm1: flash_attn_cm1_tile_reuse shader
+static constexpr uint32_t FA_FLAG_TILE_REUSE = 8192;
+static constexpr uint32_t FA_FLAG_TILE_REUSE_GROUPED = 16384;
 
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
@@ -1685,13 +1676,46 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.q_in_regs  ? 32 : 0) |
                      (params.flip       ? 64 : 0) |
                      (params.flip_direct ? 128 : 0) |
-                     (params.flip_no_prefetch ? 2048 : 0) |
                      (use_kv_rows       ? 512 : 0) |
-                     (use_fp8           ? FA_FLAG_FP8 : 0);
+                     (use_fp8           ? FA_FLAG_FP8 : 0) |
+                     (params.tile_reuse  ? FA_FLAG_TILE_REUSE : 0);
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
     return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, bias_bins, gqa_tok};
+}
+
+// d_split packs the number of tiles fed by one K load and by one P load
+static vk_fa_tuning_params ggml_vk_fa_tile_reuse_params(const vk_device& device, vk_fa_tuning_params params, uint32_t hsk, uint32_t hsv, ggml_type k_type, ggml_type v_type) {
+    params.flip = false;
+    params.flip_direct = false;
+    params.block_rows = 32;
+    const uint32_t k_tiles = ROUNDUP_POW2(hsk, 16u) / 16;
+    const uint32_t v_tiles = ROUNDUP_POW2(hsv, 16u) / 16;
+    params.row_split = std::min(v_tiles, 16u);
+    while (v_tiles % params.row_split != 0) {
+        --params.row_split;
+    }
+    params.block_cols = params.row_split * 16;
+    params.workgroup_size = params.row_split * params.subgroup_size;
+    // bf16 output tiles are f32, with more than 256 dims a subgroup has registers for only one row tile
+    if (k_type == GGML_TYPE_BF16 && v_tiles > params.row_split) {
+        params.workgroup_size *= 2;
+    }
+    // two decoded K tiles next to 512 output dims spill registers
+    const bool k_16bit = k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_BF16;
+    const bool k_spills = !k_16bit && hsv > 256 && (hsk > 512 || params.kv_rows);
+    params.d_split = (ROUNDUP_POW2(hsk, 16u) % 32 == 0 && !k_spills ? 2 : 1) | (1 << 4);
+    params.shmem_staging = 0;
+    // only the iq4_nl build has the shared table
+    const uint32_t iq_shmem = k_type == GGML_TYPE_IQ4_NL || v_type == GGML_TYPE_IQ4_NL ? 16 * sizeof(ggml_fp16_t) : 0;
+    // the shader keeps at most 512 dims of Q in shared memory
+    const uint32_t shmem = params.block_rows * (std::min(ROUNDUP_POW2(hsk, 16u), 512u) + params.block_cols) * 2 + iq_shmem;
+    // Q dims past 512 have to fit in the P tiles
+    const bool q_fits = k_tiles <= 32 || (hsk % 16 == 0 && (k_tiles - 32) * 16 <= params.block_cols);
+    params.tile_reuse = hsk % 8 == 0 && hsv % 8 == 0 && q_fits && v_tiles / params.row_split <= 4 && shmem <= device->properties.limits.maxComputeSharedMemorySize &&
+                       device->properties.limits.maxComputeWorkGroupInvocations >= params.workgroup_size;
+    return params;
 }
 
 static uint32_t fa_block_bytes(ggml_type t) {
@@ -2979,10 +3003,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     shader_size = flash_attn_f32_f16_f8_cm1_len;
                     name = aligned ? "flash_attn_f32_f16_f8_aligned_cm1" : "flash_attn_f32_f16_f8_cm1";
                 }
+            } else if ((fa.first.flags & FA_FLAG_TILE_REUSE) && !bf16_kv) {
+                const bool iq4_nl = fa.first.k_type == GGML_TYPE_IQ4_NL || fa.first.v_type == GGML_TYPE_IQ4_NL;
+                shader_data = iq4_nl ? flash_attn_f32_f16_tile_reuse_cm1_iq4_nl_data : flash_attn_f32_f16_tile_reuse_cm1_data;
+                shader_size = iq4_nl ? flash_attn_f32_f16_tile_reuse_cm1_iq4_nl_len : flash_attn_f32_f16_tile_reuse_cm1_len;
+                if (iq4_nl) {
+                    name = aligned ? "flash_attn_f32_f16_aligned_tile_reuse_cm1_iq4_nl" : "flash_attn_f32_f16_tile_reuse_cm1_iq4_nl";
+                } else {
+                    name = aligned ? "flash_attn_f32_f16_aligned_tile_reuse_cm1" : "flash_attn_f32_f16_tile_reuse_cm1";
+                }
             } else if (bf16_kv) {
 #if defined(VK_KHR_shader_bfloat16)
                 if (!device->coopmat_bf16_support) continue;
-                if (flip) {
+                if (fa.first.flags & FA_FLAG_TILE_REUSE) {
+                    shader_data = flash_attn_f32_f16_bf16_tile_reuse_cm1_data;
+                    shader_size = flash_attn_f32_f16_bf16_tile_reuse_cm1_len;
+                    name = aligned ? "flash_attn_f32_bf16_aligned_tile_reuse_cm1" : "flash_attn_f32_bf16_tile_reuse_cm1";
+                } else if (flip) {
                     shader_data = flash_attn_f32_f16_bf16_flip_cm1_data;
                     shader_size = flash_attn_f32_f16_bf16_flip_cm1_len;
                     name = aligned ? "flash_attn_f32_bf16_aligned_flip_cm1" : "flash_attn_f32_bf16_flip_cm1";
@@ -2998,10 +3035,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #else
                 continue;
 #endif
-            } else if (flip && ggml_vk_fa_cm1_intel(device, fa_sgs)) {
-                if (f32acc) { shader_data = flash_attn_f32_f16_flip_cm1_intel_data;        shader_size = flash_attn_f32_f16_flip_cm1_intel_len; }
-                else        { shader_data = flash_attn_f32_f16_flip_f16acc_cm1_intel_data; shader_size = flash_attn_f32_f16_flip_f16acc_cm1_intel_len; }
-                name = aligned ? "flash_attn_f32_f16_aligned_flip_cm1_intel" : "flash_attn_f32_f16_flip_cm1_intel";
             } else if (flip) {
                 if (f32acc) { shader_data = flash_attn_f32_f16_flip_cm1_data;        shader_size = flash_attn_f32_f16_flip_cm1_len; }
                 else        { shader_data = flash_attn_f32_f16_flip_f16acc_cm1_data; shader_size = flash_attn_f32_f16_flip_f16acc_cm1_len; }
@@ -4487,7 +4520,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (auto &it : device->pipeline_fa_mask_opt) {
         auto BrBc = it.first;
-        ggml_vk_create_pipeline(device, it.second, "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {128, 128 / device->subgroup_size, BrBc.first, BrBc.second}, 1, true, true, device->subgroup_size);
+        // large blocks spill registers on Intel with fewer invocations
+        const uint32_t wg_size = device->vendor_id == VK_VENDOR_ID_INTEL && BrBc.first * BrBc.second >= 8192 ? 512 : 128;
+        ggml_vk_create_pipeline(device, it.second, "fa_mask_opt", fa_mask_opt_len, fa_mask_opt_data, "main", 2, sizeof(vk_op_flash_attn_mask_opt_push_constants), {1, 1, 1}, {wg_size, wg_size / device->subgroup_size, BrBc.first, BrBc.second}, 1, true, true, device->subgroup_size);
     }
 
     {
@@ -11379,10 +11414,6 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
         const bool p_in_sshf = k_type != GGML_TYPE_BF16;
         const uint32_t pshf = p_in_sshf ? 0 : params.row_split * 16 * (Bc / 4 + 2) * f16vec4;
         total_size = kvshf + sshf + pshf;
-        // head dim split: P slab per row tile and per-row alpha/scale
-        if (params.block_rows / 16 < params.row_split) {
-            total_size += Br * (Bc / 4 + 2) * f16vec4 + Br * 4;
-        }
     }
     const bool supported = total_size <= device->properties.limits.maxComputeSharedMemorySize;
 
@@ -11871,9 +11902,39 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         aligned = fa_aligned(tuning_params);
     }
 
+    auto tile_reuse_ok = [&](const vk_fa_tuning_params & tp) {
+        static const bool disable_tile_reuse = getenv("GGML_VK_DISABLE_FA_TILE_REUSE") != nullptr;
+        if (disable_tile_reuse || ctx->device->architecture != INTEL_XE2 || tp.path != FA_COOPMAT1 || fp8.mode != FA_FP8_NONE ||
+            !ggml_vk_fa_cm1_intel(ctx->device, tp.subgroup_size) || !ctx->device->coopmat_support_16x16x16_f32acc || !ctx->device->coopmat_support_16x16x16_f16acc) {
+            return false;
+        }
+        const bool k_16bit = k_type_eff == GGML_TYPE_F16 || k_type_eff == GGML_TYPE_BF16;
+        const bool v_16bit = v_type_eff == GGML_TYPE_F16 || v_type_eff == GGML_TYPE_BF16;
+        const bool strides_ok = q_stride_eff % 8 == 0 && (gqa_ratio == 1 || q_stride % 8 == 0) && (!k_16bit || k_stride % 8 == 0) && (!v_16bit || v_stride % 8 == 0);
+        uint64_t offsets = (uint64_t)nbq2 | nbq3;
+        if (k_16bit || v_16bit) {
+            offsets |= (uint64_t)nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff | (use_dequant_kv ? 0 : ((uintptr_t)k->data | (uintptr_t)v->data));
+        }
+        const bool rows_ok = gqa_ratio == 1 ? N >= 64 : neq1 * gqa_ratio >= 24;
+        return strides_ok && offsets % 16 == 0 && KV >= 16 && rows_ok;
+    };
+    if (tile_reuse_ok(tuning_params)) {
+        const vk_fa_tuning_params reuse_params = ggml_vk_fa_tile_reuse_params(ctx->device, tuning_params, HSK, HSV, k_type_eff, v_type_eff);
+        if (reuse_params.tile_reuse) {
+            tuning_params = reuse_params;
+            aligned = KV % tuning_params.block_cols == 0;
+            alignment = tuning_params.block_cols;
+            if (gqa_ratio > 1) {
+                gqa_tok = use_sparse || disable_qtok_fold ? 1 : tuning_params.block_rows / gqa_ratio;
+                N = gqa_tok * gqa_ratio;
+                workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
+            }
+        }
+    }
+
     // Intel cm1: 2 or 4 subgroups per column tile split its reduction, so each thread holds fewer O rows and K/V loads.
     // Without it, in-shader dequant (quant, bf16) and row lists spill registers.
-    if (is_intel && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip) {
+    if (is_intel && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip && !tuning_params.tile_reuse) {
         const bool kv_not_f16 = k_type_eff != GGML_TYPE_F16 || v_type_eff != GGML_TYPE_F16;
         uint32_t sg_split = (gqa_ratio > 1 || HSV > 128 || kv_not_f16) ? 2 : 1;
         const bool kv_q8_0 = k_type_eff == GGML_TYPE_Q8_0 && v_type_eff == GGML_TYPE_Q8_0;
@@ -11902,9 +11963,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
                         && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
-    vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
+    vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc || tuning_params.tile_reuse,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok, fp8.mode != FA_FP8_NONE);
+    if (tuning_params.tile_reuse && gqa_ratio > 1) {
+        fa_pipeline_state.flags |= FA_FLAG_TILE_REUSE_GROUPED;
+    }
     // GQA rows share one index row, the per-element bias is cheaper there
     if (bias_bins && gqa_ratio == 1 && !use_kv_rows && tuning_params.path == FA_COOPMAT2 && fp8.mode != FA_FP8_CM2 &&
         ggml_vk_flash_attn_cm2_bias_stage_shmem_support(ctx->device, tuning_params, f32acc)) {
@@ -12041,7 +12105,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (!use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
-        split_kv = ROUNDUP_POW2(std::max(1u, one_wave ? CEIL_DIV(KV, split_k) : KV / split_k), alignment);
+        split_kv = CEIL_DIV(std::max(1u, one_wave ? CEIL_DIV(KV, split_k) : KV / split_k), alignment) * alignment;
         split_k = CEIL_DIV(KV, split_kv);
     }
 

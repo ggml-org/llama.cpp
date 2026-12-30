@@ -441,8 +441,13 @@ void process_shaders() {
                 fa_flip_dict.erase("DATA_A_IQ4_NL");
                 string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
                     merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
-                string_to_spv("flash_attn_f32_f16_flip", "flash_attn_cm1_flip.comp",
-                    merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}, {"FLIP_INTEL", "1"}}), fp16, true, false, f16acc, "_intel");
+                if (!f16acc) {
+                    string_to_spv("flash_attn_f32_f16_tile_reuse", "flash_attn_cm1_tile_reuse.comp",
+                        merge_maps(fa_flip_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
+                    // the shared LUT slows down the other types
+                    string_to_spv("flash_attn_f32_f16_tile_reuse", "flash_attn_cm1_tile_reuse.comp",
+                        merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc, "_iq4_nl");
+                }
             }
 
             string_to_spv("flash_attn_f32_f16", "flash_attn.comp",
@@ -479,6 +484,10 @@ void process_shaders() {
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}, {"V_INTEL_LAYOUT", "1"}}),
         true, true, false, false, "_intel");
     string_to_spv("flash_attn_f32_f16_bf16_flip", "flash_attn_cm1_flip.comp",
+        merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
+        true, true, false, false);
+
+    string_to_spv("flash_attn_f32_f16_bf16_tile_reuse", "flash_attn_cm1_tile_reuse.comp",
         merge_maps(fa_bf16_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}),
         true, true, false, false);
 
