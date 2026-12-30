@@ -2511,21 +2511,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     );
 }
 
-llm_moe_router_result llm_graph_context::build_moe_router(
+ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
          ggml_tensor * gate_inp_b,
+         ggml_tensor * up_exps,
+         ggml_tensor * up_exps_b,
+         ggml_tensor * gate_exps,
+         ggml_tensor * gate_exps_b,
+         ggml_tensor * down_exps,
+         ggml_tensor * down_exps_b,
          ggml_tensor * exp_probs_b,
              int64_t   n_expert,
              int64_t   n_expert_used,
+     llm_ffn_op_type   type_op,
                 bool   norm_w,
                float   w_scale,
         llama_expert_gating_func_type gating_op,
                  int   il,
          ggml_tensor * probs_in,
-         ggml_tensor * selected_experts_in) const {
+         ggml_tensor * gate_up_exps,
+         ggml_tensor * gate_up_exps_b,
+         ggml_tensor * selected_experts_in,
+         ggml_tensor * post_exp_norm,
+               float   post_exp_norm_eps,
+         const std::function<void()> & before_experts) const {
     const llm_arch arch = model.arch;
+    const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
+    const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
     ggml_tensor * logits = nullptr;
 
@@ -2673,54 +2687,6 @@ llm_moe_router_result llm_graph_context::build_moe_router(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
-    return { selected_experts, weights, nullptr };
-}
-
-ggml_tensor * llm_graph_context::build_moe_ffn(
-         ggml_tensor * cur,
-         ggml_tensor * gate_inp,
-         ggml_tensor * gate_inp_b,
-         ggml_tensor * up_exps,
-         ggml_tensor * up_exps_b,
-         ggml_tensor * gate_exps,
-         ggml_tensor * gate_exps_b,
-         ggml_tensor * down_exps,
-         ggml_tensor * down_exps_b,
-         ggml_tensor * exp_probs_b,
-             int64_t   n_expert,
-             int64_t   n_expert_used,
-     llm_ffn_op_type   type_op,
-                bool   norm_w,
-               float   w_scale,
-        llama_expert_gating_func_type gating_op,
-                 int   il,
-         ggml_tensor * probs_in,
-         ggml_tensor * gate_up_exps,
-         ggml_tensor * gate_up_exps_b,
-         ggml_tensor * selected_experts_in,
-         ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps,
-         const llm_moe_router_result * router_in) const {
-    const llm_arch arch = model.arch;
-    const int64_t n_embd   = cur->ne[0];
-    const int64_t n_tokens = cur->ne[1];
-    const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
-
-    ggml_tensor * selected_experts = nullptr;
-    ggml_tensor * weights          = nullptr;
-    const llama_moe_cache_lookup * cache_in = nullptr;
-    if (router_in != nullptr) {
-        GGML_ASSERT(router_in->selected_experts != nullptr && router_in->weights != nullptr && !cparams.moe_random_routing);
-        selected_experts = router_in->selected_experts;
-        weights          = router_in->weights;
-        cache_in         = router_in->cache;
-    } else {
-        const llm_moe_router_result r = build_moe_router(cur, gate_inp, gate_inp_b, exp_probs_b, n_expert, n_expert_used,
-                norm_w, w_scale, gating_op, il, probs_in, selected_experts_in);
-        selected_experts = r.selected_experts;
-        weights          = r.weights;
-    }
-
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
@@ -2739,9 +2705,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = cache_in != nullptr ? *cache_in :
-        (moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts));
+    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+
+    if (before_experts) {
+        before_experts();
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 

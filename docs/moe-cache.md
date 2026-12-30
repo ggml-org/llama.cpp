@@ -78,5 +78,3 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size and the RAM that the host tier leaves, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
 | `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |
-| `LLAMA_MOE_CACHE_EARLY_ROUTE` | `0` | `1`: on `NemoChonk`, run the MoE router and start `cache_fill` before attention/recurrence (`build_gdp` / `build_mqa`). Helps PCIe-bound decode when the backend fills the cache asynchronously; keeps routing buffers live longer and slightly raises peak memory/power |
-| `LLAMA_MOE_CACHE_EARLY_SINGLE_PASS` | `0` | `1`: skip the two-pass cached/copied split on early-routed layers (with `LLAMA_MOE_CACHE_EARLY_ROUTE=1`). Removes extra kernel launches when early fill hides misses; may wait longer when misses dominate |

@@ -3425,17 +3425,6 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
     ggml_backend_sched_set_tensor_backend(g.sched, mm, backend);
 }
 
-bool llama_moe_cache::can_lookup_in_graph(const llm_graph_context & g, int32_t il, int64_t n_tokens, int64_t n_expert_used) const {
-    if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
-        return false;
-    }
-    const int32_t ig = pimpl->layers[il].ig;
-    if (ig < 0 || !pimpl->lookup_in_graph(g, ig)) {
-        return false;
-    }
-    return pimpl->get_slot_map(il, n_tokens, n_expert_used, false) != nullptr;
-}
-
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
@@ -3534,15 +3523,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             return ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), k*lookup->nb[1]);
         };
 
-        // LLAMA_MOE_CACHE_EARLY_SINGLE_PASS=1 skips the two-pass split on early-routed layers (see docs/moe-cache.md)
-        static const bool env_early_single_pass = []() {
-            const char * s = getenv("LLAMA_MOE_CACHE_EARLY_SINGLE_PASS");
-            return s != nullptr && atoi(s) != 0;
-        }();
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty() && !(layer.early && env_early_single_pass);
+        const bool two_pass = !layer.biases && g.loras->empty();
 
         llama_moe_cache_lookup res;
         res.il    = il;

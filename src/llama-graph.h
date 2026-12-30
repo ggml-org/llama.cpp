@@ -25,12 +25,6 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
-struct llama_moe_cache_lookup;
-struct llm_moe_router_result {
-    ggml_tensor * selected_experts       = nullptr;
-    ggml_tensor * weights                = nullptr;
-    const llama_moe_cache_lookup * cache = nullptr;
-};
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -1363,21 +1357,7 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f,
-             const llm_moe_router_result * router_in = nullptr) const;
-
-    llm_moe_router_result build_moe_router(
-             ggml_tensor * cur,
-             ggml_tensor * gate_inp,
-             ggml_tensor * gate_inp_b,
-             ggml_tensor * exp_probs_b,
-                 int64_t   n_expert,
-                 int64_t   n_expert_used,
-                    bool   norm_w,
-                   float   w_scale,
-            llama_expert_gating_func_type gating_op,
-                     int   il,
-             ggml_tensor * probs_in = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             const std::function<void()> & before_experts = {}) const;
 
     //
     // inputs
