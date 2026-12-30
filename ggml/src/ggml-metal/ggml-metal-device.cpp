@@ -487,9 +487,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
     char base[256];
     char name[256];
 
-    const char * suffix = "";
+    const bool is_short  = op->src[0]->ne[0] <= N_SHORT_ROW_NCOLS;
+    const bool is_online = op->src[0]->ne[0] >= 2048;
 
-    const bool is_short = op->src[0]->ne[0] <= N_SHORT_ROW_NCOLS;
+    const char * prefix = is_short ? "short_" : (is_online ? "online_" : "");
+    const char * suffix = "";
 
     if (op->src[0]->ne[0] % 4 == 0 && !is_short) {
         suffix = "_4";
@@ -497,7 +499,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
 
     const ggml_type tsrc1 = op->src[1] ? op->src[1]->type : GGML_TYPE_F32;
 
-    snprintf(base, 256, "kernel_soft_max_%s%s%s", is_short ? "short_" : "", ggml_type_name(tsrc1), suffix);
+    snprintf(base, 256, "kernel_soft_max_%s%s%s", prefix, ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -505,7 +507,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
     }
 
-    res.smem = is_short ? 0 : 32*sizeof(float);
+    res.smem = is_short ? 0 : (is_online ? 64*sizeof(float) : 32*sizeof(float));
 
     return res;
 }

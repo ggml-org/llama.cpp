@@ -1773,12 +1773,23 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
 
     int nth = 32; // SIMD width
 
-    if (ne00%4 == 0) {
-        while (nth < ne00/4 && nth*ne01*ne02*ne03 < 256) {
+    const int32_t ne_t    = ne00%4 == 0 ? ne00/4 : ne00;
+    const int64_t nrows   = (int64_t) ne01*ne02*ne03;
+    const int32_t max_nth = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+
+    // keep wide rows parallel even when there are many rows; cap at 512 to leave room for concurrent rows
+    if (ne00 >= 1024) {
+        while (nth < ne_t && 2*nth <= max_nth) {
+            if (nth >= 256 && ne_t < nth*4) {
+                break;
+            }
+            if (nrows >= 256 && nth >= 512) {
+                break;
+            }
             nth *= 2;
         }
     } else {
-        while (nth < ne00 && nth*ne01*ne02*ne03 < 256) {
+        while (nth < ne_t && nth*nrows < 256 && 2*nth <= max_nth) {
             nth *= 2;
         }
     }
