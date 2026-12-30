@@ -130,7 +130,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 // the window is rounded to T as the copy of the state to T does
 static constexpr int64_t conv_state_seg = 64;
 
-template <typename T, size_t split_d_inner, size_t d_conv>
+template <typename T, size_t split_d_inner, size_t d_conv, int n_tokens>
 static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, const float * w_ptr, const int src1_nb1,
                                       T * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
     ggml_cuda_pdl_lc();
@@ -138,9 +138,9 @@ static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, co
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
 
-    const int64_t t_begin = (int64_t) blockIdx.z * conv_state_seg;
-    const int64_t t_end   = min(n_t, t_begin + conv_state_seg);
-    if (t_begin >= n_t) {
+    const int64_t t_begin = n_tokens > 0 ? 0 : (int64_t) blockIdx.z * conv_state_seg;
+    const int64_t t_end   = n_tokens > 0 ? n_tokens : min(n_t, t_begin + conv_state_seg);
+    if (n_tokens == 0 && t_begin >= n_t) {
         return;
     }
 
@@ -177,34 +177,48 @@ static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, co
         return k < (int64_t) d_conv - 1 ? win[k] : ggml_cuda_cast<float>(x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st]);
     };
 
+    // Keep the sliding window in registers with constant indices.
+#pragma unroll
+    for (size_t j = 0; j < d_conv - 1; j++) {
+        x[j] = col(t_begin + j);
+    }
+
     const float b = 0.0f;
 
     for (int64_t i = t_begin; i < t_end; i++) {
+        x[d_conv - 1] = ggml_cuda_cast<float>(x_seq[i * args.x_st]);
+
         float sumf = 0.0f;
-
-        if (i == t_begin) {
-            for (size_t j = 0; j < d_conv; j++) {
-                x[(i + j) % d_conv] = col(i + j);
-            }
-        } else {
-            x[(i - 1) % d_conv] = col(i + d_conv - 1);
-        }
-
 #pragma unroll
         for (size_t j = 0; j < d_conv; j++) {
-            sumf += x[(i + j) % d_conv] * w[j];
+            sumf += x[j] * w[j];
         }
         sumf += b;
         y_block[i * stride_y + tid] = ggml_cuda_cast<T>(ggml_cuda_op_silu_single(sumf));
+
+#pragma unroll
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            x[j] = x[j + 1];
+        }
     }
 
     if (t_begin > 0) {
         return;
     }
     float *       store = args.store + bidx * args.store_ss + c * args.store_sc;
-    const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
-    for (int64_t k = 0; k < args.n_dst; k++) {
-        store[k * args.store_sj] = col(first + k);
+    const int64_t first = (int64_t) d_conv - 1 + (n_tokens > 0 ? n_tokens : n_t) - args.n_dst;
+    if constexpr (n_tokens > 0) {
+        // The last state can include part of the input window.
+#pragma unroll
+        for (int64_t j = 0; j < (int64_t) d_conv - 1 + n_tokens; j++) {
+            if (j >= first) {
+                store[(j - first) * args.store_sj] = col(j);
+            }
+        }
+    } else {
+        for (int64_t k = 0; k < args.n_dst; k++) {
+            store[k * args.store_sj] = col(first + k);
+        }
     }
 }
 
@@ -225,7 +239,10 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const dim3 blocks(n_s, nr / threads, (n_t + conv_state_seg - 1) / conv_state_seg);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
-    ggml_cuda_kernel_launch(ssm_conv_state<T, threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
+    const auto kernel = n_t == 1 ? ssm_conv_state<T, threads, 4, 1> :
+                        n_t == 2 ? ssm_conv_state<T, threads, 4, 2> :
+                                   ssm_conv_state<T, threads, 4, 0>;
+    ggml_cuda_kernel_launch(kernel, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
                             (T *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
 }
 
