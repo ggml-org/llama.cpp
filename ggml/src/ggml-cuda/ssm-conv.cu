@@ -129,7 +129,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 // the arithmetic of ssm_conv<T, true, ...>, column k of [window | x] is read from where it is stored
 // the window is rounded to T as the copy of the state to T does
 static constexpr int64_t conv_state_seg = 64;
-
+// n_tokens sets a fixed length. Use 0 to process n_t in tiles of conv_state_seg tokens.
 template <typename T, size_t split_d_inner, size_t d_conv, int n_tokens>
 static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, const float * w_ptr, const int src1_nb1,
                                       T * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
