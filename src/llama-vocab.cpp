@@ -3619,7 +3619,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                     || t.first == "<|calls|>"  // solar-open
                     || t.first == "<end_of_turn>"
                     || t.first == "<|endoftext|>"
-                    || t.first == "</s>"      // paddleocr
+                    || (t.first == "</s>" && (attr & LLAMA_TOKEN_ATTR_CONTROL)) // paddleocr, a normal token in other vocabs
                     || t.first == "<|eom_id|>"
                     || t.first == "<EOT>"
                     || t.first == "_<EOT>"
@@ -3725,37 +3725,6 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 attr = LLAMA_TOKEN_ATTR_USER_DEFINED;
 
                 LLAMA_LOG_WARN("%s: special_eog_ids contains both '<|return|>' and '<|call|>', or '<|calls|>' and '<|flush|>' tokens, removing '<|end|>' token from EOG list\n", __func__);
-            }
-        }
-
-        // gemma4, plamo and beam have a normal </s> token, unlike paddleocr
-        {
-            // beam's tool call marker is not an EOG token, so it is looked up in the whole vocab
-            bool has_normal_s_marker = token_to_id.count("<rfl:parameter name=\"") > 0;
-            bool has_s = false;
-
-            llama_token s_id = LLAMA_TOKEN_NULL;
-
-            for (auto tid : special_eog_ids) {
-                if (tid < 0 || tid >= (llama_token) id_to_token.size()) {
-                    continue;
-                }
-                const auto & text = id_to_token[tid].text;
-                if (text == "<|tool_response>" || text == "<|plamo:eos|>") {
-                    has_normal_s_marker = true;
-                } else if (text == "</s>") {
-                    has_s = true;
-                    s_id = tid;
-                }
-            }
-
-            if (has_normal_s_marker && has_s) {
-                special_eog_ids.erase(s_id);
-
-                auto & attr = id_to_token[s_id].attr;
-                attr = LLAMA_TOKEN_ATTR_NORMAL;
-
-                LLAMA_LOG_WARN("%s: '</s>' is a normal token here, removing it from EOG list\n", __func__);
             }
         }
     }
