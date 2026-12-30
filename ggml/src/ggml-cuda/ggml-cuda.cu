@@ -33,6 +33,7 @@
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
+#include "ggml-cuda/inkling2.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -3059,6 +3060,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+
+        // not part of ggml_cuda_fusion_add_alloc_deps, which can run twice: each add_scratch call reserves new memory
+        ggml_cuda_short_conv_add_scratch(cuda_ctx, cgraph, params);
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!ggml_cuda_graph_opt_enabled()) {

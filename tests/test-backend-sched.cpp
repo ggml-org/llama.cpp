@@ -1480,6 +1480,151 @@ static test_result test_mul_mat_shared_src1(ggml_backend_t backend, ggml_backend
     return TEST_OK;
 }
 
+// the Inkling 2 short conv as SHORT_CONV in test-backend-ops builds it, without the taps; with in_place, past is read from the state cell it is stored to
+// test-backend-ops does not run graph_optimize: on CUDA the runs of a sequence of more than 8 tokens read a copy of an in-place past in the scratch memory that graph_optimize reserves
+// the graph through the scheduler is compared with the same graph computed directly on the backend
+static test_result test_short_conv_past_copy(ggml_backend_t backend, ggml_backend_t cpu, int64_t C, int64_t Ts, int64_t S,
+        int64_t n_slots, bool in_place, bool res, bool use_device_host_buft) {
+    const int64_t K          = 4;
+    const int64_t K1         = K - 1;
+    const int64_t T          = Ts*S;
+    const int64_t n_planes   = std::max<int64_t>(1, n_slots);
+    const size_t  graph_size = 64;
+
+    ggml_context_ptr ctx_static(ggml_init({ 8*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * state  = ggml_new_tensor_2d(ctx_static.get(), GGML_TYPE_F32, K1*(C + 64), S*n_planes);
+    ggml_tensor * hist   = ggml_new_tensor_3d(ctx_static.get(), GGML_TYPE_F32, K1, C + 64, S);
+    ggml_tensor * cur_in = ggml_new_tensor_2d(ctx_static.get(), GGML_TYPE_F32, C, T);
+    ggml_tensor * w      = ggml_new_tensor_2d(ctx_static.get(), GGML_TYPE_F32, K, C);
+    ggml_tensor * resid  = ggml_new_tensor_2d(ctx_static.get(), GGML_TYPE_F32, C, T);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx_static.get(), backend));
+    GGML_ASSERT(buf != nullptr);
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> state_init;
+    for (ggml_tensor * t : { state, hist, cur_in, w, resid }) {
+        std::vector<float> data(ggml_nelements(t));
+        for (float & v : data) {
+            v = dist(rng);
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        if (t == state) {
+            state_init = data;
+        }
+    }
+
+    struct short_conv_graph {
+        ggml_cgraph * gf;
+        ggml_tensor * x;   // the CONCAT
+        ggml_tensor * out;
+    };
+    // the state store right after the CONCAT, as in the model graph
+    const auto build = [&](ggml_context * ctx) {
+        ggml_cgraph * gf       = ggml_new_graph_custom(ctx, graph_size, false);
+        const size_t  row_size = state->nb[1];
+
+        ggml_tensor * cur  = ggml_scale(ctx, cur_in, 0.5f);
+        ggml_tensor * past = in_place ?
+            ggml_view_3d(ctx, state, K1, C, S, K1*sizeof(float), row_size, 32*K1*sizeof(float)) :
+            ggml_view_3d(ctx, hist, K1, C, S, hist->nb[1], hist->nb[2], 32*hist->nb[1]);
+        ggml_tensor * x = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, Ts, S)), 0);
+
+        ggml_tensor * st;
+        if (n_slots == 0) {
+            ggml_tensor * tail = ggml_view_3d(ctx, x, K1, C, S, x->nb[1], x->nb[2], Ts*sizeof(float));
+            ggml_tensor * cell = ggml_view_2d(ctx, state, K1*C, S, row_size, 32*K1*sizeof(float));
+            st = ggml_cpy(ctx, tail, cell);
+        } else {
+            const int64_t kw = std::min(Ts, n_slots);
+            ggml_tensor * order = ggml_arange(ctx, 0.0f, (float) n_slots, 1.0f);
+            order = ggml_cast(ctx, ggml_scale_bias(ctx, order, -1.0f, (float) (n_slots - 1)), GGML_TYPE_I32);
+            order = ggml_view_1d(ctx, order, kw, (n_slots - kw)*sizeof(int32_t));
+            ggml_tensor * windows = ggml_view_4d(ctx, x, K1, kw, C, S, sizeof(float), x->nb[1], x->nb[2], (Ts - (kw - 1))*sizeof(float));
+            ggml_tensor * slots = ggml_view_4d(ctx, state, K1, n_slots, C, S, S*row_size, K1*sizeof(float), row_size, 32*K1*sizeof(float));
+            st = ggml_set_rows(ctx, slots, windows, order);
+        }
+        ggml_build_forward_expand(gf, st);
+
+        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T);
+        out = ggml_scale(ctx, ggml_add(ctx, cur, out), 0.5f);
+        if (res) {
+            out = ggml_add(ctx, resid, out);
+        }
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+        return short_conv_graph { gf, x, out };
+    };
+
+    const auto get = [](const ggml_tensor * t) {
+        std::vector<float> data(ggml_nelements(t));
+        ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+        return data;
+    };
+    const size_t ctx_size = 32*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false);
+
+    // the reference, computed directly on the backend: no graph_optimize, so no scratch memory
+    std::vector<float> ref_out;
+    std::vector<float> ref_state;
+    {
+        ggml_context_ptr ctx(ggml_init({ ctx_size, nullptr, true }));
+        const short_conv_graph g = build(ctx.get());
+        for (int i = 0; i < ggml_graph_n_nodes(g.gf); i++) {
+            const ggml_tensor * node = ggml_graph_node(g.gf, i);
+            if (!backend_supports_op(backend, node)) {
+                return skip("%s does not support %s", ggml_backend_name(backend), ggml_op_name(node->op));
+            }
+        }
+        ggml_backend_buffer_ptr buf_ref(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        if (!buf_ref) {
+            return fail("failed to allocate the reference graph");
+        }
+        if (ggml_backend_graph_compute(backend, g.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the reference graph");
+        }
+        ref_out   = get(g.out);
+        ref_state = get(state);
+    }
+    ggml_backend_tensor_set(state, state_init.data(), 0, ggml_nbytes(state));
+
+    ggml_context_ptr ctx(ggml_init({ ctx_size, nullptr, true }));
+    const short_conv_graph g = build(ctx.get());
+
+    ggml_backend_sched_ptr sched = create_test_scheduler({ backend, cpu }, graph_size, use_device_host_buft);
+    for (int i = 0; i < ggml_graph_n_nodes(g.gf); i++) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), ggml_graph_node(g.gf, i), backend);
+    }
+    if (!ggml_backend_sched_alloc_graph(sched.get(), g.gf)) {
+        return fail("failed to allocate the graph");
+    }
+    // graph_optimize has run: on CUDA the CONCAT of a CPY store keeps its scratch tensor in extra
+    const bool has_scratch = g.x->extra != nullptr;
+    if (ggml_backend_sched_graph_compute(sched.get(), g.gf) != GGML_STATUS_SUCCESS) {
+        return fail("failed to compute the graph");
+    }
+
+    const auto nmse = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double err = 0.0;
+        double sum = 0.0;
+        for (size_t i = 0; i < a.size(); i++) {
+            err += ((double) a[i] - b[i])*((double) a[i] - b[i]);
+            sum += (double) b[i]*b[i];
+        }
+        return err/sum;
+    };
+    const double err_out   = nmse(get(g.out), ref_out);
+    const double err_state = nmse(get(state), ref_state);
+    if (!(err_out <= 1e-7) || !(err_state <= 1e-7)) {
+        return fail("NMSE of out = %g, of the state = %g, expected <= 1e-7", err_out, err_state);
+    }
+
+    if (n_slots == 0 && !has_scratch &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "CUDA") == 0) {
+        return skip("CUDA did not reserve the short conv scratch (fusion disabled?)");
+    }
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1586,6 +1731,28 @@ int main(int argc, char ** argv) {
 
             case_begin("test_mul_mat_shared_src1              %-8s", name_backend);
             case_end(test_mul_mat_shared_src1(backend, cpu, use_device_host_buft));
+
+            struct short_conv_case { int64_t C, Ts, S, n_slots; bool in_place, res; };
+            std::vector<short_conv_case> short_conv_cases;
+            for (bool res : { false, true }) {
+                for (bool in_place : { false, true }) {
+                    short_conv_cases.push_back({ 1024, 100, 1, 0, in_place, res });
+                    short_conv_cases.push_back({ 256, 70, 2, 0, in_place, res });
+                }
+            }
+            // one thread per sequence up to 8 tokens, runs from 9
+            for (int64_t Ts : { 1, 8, 9 }) {
+                short_conv_cases.push_back({ 1024, Ts, 2, 0, true, true });
+            }
+            // more runs than grid rows: a block does the last run of the second sequence before the block of its first run
+            // starts, so an in-place past that is not copied is read after the new state overwrote it
+            short_conv_cases.push_back({ 128, 32768, 2, 0, true, true });
+            short_conv_cases.push_back({ 1024, 100, 2, 4, false, true });
+            for (const short_conv_case & c : short_conv_cases) {
+                case_begin("test_short_conv_past_copy             %-8s C = %4" PRId64 ", Ts = %5" PRId64 ", S = %" PRId64 ", n_slots = %" PRId64 ", in_place = %d, res = %d",
+                        name_backend, c.C, c.Ts, c.S, c.n_slots, c.in_place, c.res);
+                case_end(test_short_conv_past_copy(backend, cpu, c.C, c.Ts, c.S, c.n_slots, c.in_place, c.res, use_device_host_buft));
+            }
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {

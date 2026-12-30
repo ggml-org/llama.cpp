@@ -1,9 +1,13 @@
 #pragma once
 
 #include "common-context.cuh"
+#include "ggml-backend-impl.h"
 
 // fused op chains of the Inkling 2 graph
 int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+
+// graph_optimize: the alloc dep and the scratch memory of each fused short conv, the same for every ubatch
+void ggml_cuda_short_conv_add_scratch(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 struct ggml_cuda_depth_mix_match {
     const ggml_tensor * stack    = nullptr;
