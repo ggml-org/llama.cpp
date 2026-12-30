@@ -382,6 +382,24 @@ static value get_attribute(value val, const value & attr, value & default_val) {
     return val;
 }
 
+// like in jinja2, a string attribute can be a comma-separated list
+// example: items | sort(attribute="age,name")
+static std::vector<value> split_attributes(const value & attr) {
+    if (!is_val<value_string>(attr)) {
+        return { attr };
+    }
+    std::vector<value> result;
+    const std::string list = attr->as_string().str();
+    size_t start = 0;
+    size_t end;
+    do {
+        end = list.find(',', start);
+        result.push_back(mk_val<value_string>(list.substr(start, end - start)));
+        start = end + 1;
+    } while (end != std::string::npos);
+    return result;
+}
+
 template<bool is_reject, bool lookup_attr>
 static value select_or_reject(const func_args & args) {
     // example: array | select("odd") -> test_is_odd(item)
@@ -1445,17 +1463,27 @@ const func_builtins & value_array_t::get_builtins() const {
             const bool reverse = val_reverse->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             std::vector<value> arr = val->as_array(); // copy
+            const std::vector<value> attrs = split_attributes(attribute);
+            const value_compare_op op = reverse ? value_compare_op::gt : value_compare_op::lt;
             std::stable_sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
-                value val_a = a;
-                value val_b = b;
-                if (!attribute->is_undefined()) {
-                    val_a = get_attribute(a, attribute, undef);
-                    val_b = get_attribute(b, attribute, undef);
+                for (const auto & attr : attrs) {
+                    value val_a = a;
+                    value val_b = b;
+                    if (!attr->is_undefined()) {
+                        val_a = get_attribute(a, attr, undef);
+                        val_b = get_attribute(b, attr, undef);
+                    }
+                    val_a = normalize_case(val_a, case_sensitive);
+                    val_b = normalize_case(val_b, case_sensitive);
+                    if (value_compare(val_a, val_b, op)) {
+                        return true;
+                    }
+                    if (value_compare(val_b, val_a, op)) {
+                        return false;
+                    }
+                    // equal, try the next attribute
                 }
-                return value_compare(
-                    normalize_case(val_a, case_sensitive),
-                    normalize_case(val_b, case_sensitive),
-                    reverse ? value_compare_op::gt : value_compare_op::lt);
+                return false;
             });
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},

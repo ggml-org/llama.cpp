@@ -1326,6 +1326,36 @@ static void test_filters(testing & t) {
         "123"
     );
 
+    test_template(t, "sort with multiple attributes",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "q"}, {"g", "m"}}),
+            json({{"name", "r"}, {"g", "k"}}),
+            json({{"name", "p"}, {"g", "m"}}),
+        })}},
+        "rpq"
+    );
+
+    test_template(t, "sort with multiple attributes reverse",
+        "{{ items|sort(attribute='g,name', reverse=true)|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "p"}, {"g", "m"}}),
+            json({{"name", "r"}, {"g", "k"}}),
+            json({{"name", "q"}, {"g", "m"}}),
+        })}},
+        "qpr"
+    );
+
+    test_template(t, "sort with multiple dotted attributes",
+        "{{ items|sort(attribute='f.g,f.name')|join(attribute='f.name') }}",
+        {{"items", json::array({
+            json({{"f", {{"name", "r"}, {"g", 2}}}}),
+            json({{"f", {{"name", "q"}, {"g", 2}}}}),
+            json({{"f", {{"name", "s"}, {"g", 1}}}}),
+        })}},
+        "sqr"
+    );
+
     test_template(t, "sort with numeric attribute",
         "{{ items|sort(attribute=0)|join(attribute=1) }}",
         {{"items", json::array({
