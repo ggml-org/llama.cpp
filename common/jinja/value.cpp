@@ -1176,7 +1176,10 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             std::string indent;
             if (is_val<value_int>(val_width)) {
-                indent.assign(val_width->as_int(), ' ');
+                const int64_t width = val_width->as_int();
+                if (width > 0) {
+                    indent.assign(static_cast<size_t>(width), ' ');
+                }
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
