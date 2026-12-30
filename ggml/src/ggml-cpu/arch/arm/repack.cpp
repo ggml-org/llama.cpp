@@ -832,8 +832,7 @@ void ggml_gemv_mxfp4_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 }
 
 #if ! ((defined(_MSC_VER)) && ! defined(__clang__)) && defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
-// MXFP6: b_0 and b_1 hold the low 4 bits of the codes; fields 0, 1, 2, 3 of h hold the high 2 bits of
-// the low nibbles of b_0, the low nibbles of b_1, the high nibbles of b_0 and the high nibbles of b_1
+// MXFP6: b_0 and b_1 hold the low 4 bits of the codes, fields 0-3 of h the high 2 bits of the low nibbles of b_0, the low nibbles of b_1, the high nibbles of b_0 and the high nibbles of b_1
 static inline void ggml_mxfp6x4_decode(const int8x16x4_t & kvalues, uint8x16_t b_0, uint8x16_t b_1, uint8x16_t h,
                                        int8x16_t * b_0_lo, int8x16_t * b_0_hi, int8x16_t * b_1_lo, int8x16_t * b_1_hi) {
     const uint8x16_t m4b = vdupq_n_u8(0x0F);

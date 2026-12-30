@@ -777,7 +777,7 @@ static void ggml_gemv_mxfp6_NxN_q8_0_generic_impl(int n, float * GGML_RESTRICT s
                         const int v1 = mxfp6_value(q >> 4, h, 2 + k % 2);
                         sumi += ((v0 * a_ptr[l].qs[k * blocklen + i]) + (v1 * a_ptr[l].qs[k * blocklen + i + qk / 2]));
                     }
-                    sumf[j] += sumi * GGML_CPU_MXFP6_E2M3_SCALE(b_ptr[l].e[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d);
+                    sumf[j] += sumi * (GGML_CPU_MXFP6_E2M3_SCALE(b_ptr[l].e[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d));
                 }
             }
         }
@@ -813,7 +813,7 @@ static void ggml_gemm_mxfp6_NxN_q8_0_generic_impl(int n, float * GGML_RESTRICT s
                                 sumi += ((v0 * a_ptr[l].qs[k * 4 * blocklen + m * blocklen + i]) +
                                          (v1 * a_ptr[l].qs[k * 4 * blocklen + m * blocklen + i + qk / 2 * 4]));
                             }
-                            sumf[m][j] += sumi * GGML_CPU_MXFP6_E2M3_SCALE(b_ptr[l].e[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d[m]);
+                            sumf[m][j] += sumi * (GGML_CPU_MXFP6_E2M3_SCALE(b_ptr[l].e[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d[m]));
                         }
                     }
                 }
