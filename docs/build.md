@@ -434,6 +434,11 @@ You can download it from your Linux distro's package manager or from here: [ROCm
   If necessary, adapt `GPU_TARGETS` to the GPU arch you want to compile for. The above example uses `gfx1100` that corresponds to Radeon RX 7900XTX/XT/GRE. You can find a list of targets [here](https://llvm.org/docs/AMDGPUUsage.html#processors)
   Find your gpu version string by matching the most significant version information from `rocminfo | grep gfx | head -1 | awk '{print $2}'` with the list of processors, e.g. `gfx1035` maps to `gfx1030`.
 
+For a single GPU, use its native target for the shortest build and hardware-specific optimizations.
+To build one binary for multiple Radeon generations with ROCm 10, the Windows release uses
+`-DGPU_TARGETS="gfx10-1-generic;gfx10-3-generic;gfx11-generic;gfx12-generic"`.
+These [generic targets](https://rocm.docs.amd.com/projects/llvm-project/en/latest/conceptual/code-portability.html#generic-code-objects) share code across related GPUs.
+With HIP 7.0 or newer, `gfx11-generic` also builds native MMQ and MMVQ kernels for `gfx1150` through `gfx1153` to match the RDNA 3.5 launch settings.
 
 The environment variable [`HIP_VISIBLE_DEVICES`](https://rocm.docs.amd.com/en/latest/reference/system-optimization/gpu-isolation.html#hip-visible-devices) can be used to specify which GPU(s) will be used.
 If your GPU is not officially supported you can use the environment variable [`HSA_OVERRIDE_GFX_VERSION`] set to a similar GPU, for example 10.3.0 on RDNA2 (e.g. gfx1030, gfx1031, or gfx1035) or 11.0.0 on RDNA3. Note that [`HSA_OVERRIDE_GFX_VERSION`] is [not supported on Windows](https://github.com/ROCm/legacy-rocm-build/issues/2654)

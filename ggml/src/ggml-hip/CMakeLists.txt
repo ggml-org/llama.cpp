@@ -61,10 +61,23 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
-file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
+file(GLOB   MMQ_SRCS "../ggml-cuda/template-instances/mmq*.cu")
+list(APPEND GGML_SOURCES_ROCM ${MMQ_SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
+
+# gfx11-generic uses RDNA 3.0 kernel configurations. On RDNA 3.5 the host
+# selects different MMQ and MMVQ launch parameters, so these kernels need
+# native code objects. The other kernels can share the generic object.
+if (CXX_IS_HIPCC)
+    set(GGML_HIP_ARCHS ${GPU_TARGETS})
+else()
+    set(GGML_HIP_ARCHS ${CMAKE_HIP_ARCHITECTURES})
+endif()
+if ("gfx11-generic" IN_LIST GGML_HIP_ARCHS AND hip_VERSION VERSION_GREATER_EQUAL 7.0)
+    set_property(SOURCE ${MMQ_SRCS} "../ggml-cuda/mmvq.cu" APPEND PROPERTY COMPILE_OPTIONS
+                 --offload-arch=gfx1150 --offload-arch=gfx1151 --offload-arch=gfx1152 --offload-arch=gfx1153)
+endif()
 
 ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
