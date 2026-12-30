@@ -84,11 +84,8 @@
 		settingsStore.config[SETTINGS_KEYS.MODEL_NAME_STYLE] === ModelNameStyle.DETAILED
 	);
 	let showOrgName = $derived(isDetailed);
-	let isOffline = $derived(!!serverStore.error);
-
-	// the button carries the model's name alone unless names are detailed: then quantization and
-	// draft badges as a pair too, the list keeps them regardless
 	let showTriggerBadges = $derived(isDetailed);
+	let isOffline = $derived(!!serverStore.error);
 
 	/** A phone's trigger: a finger's size, and the body text a phone reads. */
 	const MODEL_TRIGGER_PHONE_CLASS = $derived([
@@ -289,7 +286,7 @@
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 				hideQuantization={!showTriggerBadges}
-				hideTags
+				hideTags={!showTriggerBadges}
 				modelId={selectedOption.model}
 				showDraftQuant
 			/>
@@ -451,7 +448,7 @@
 							draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 							hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 							hideQuantization={!showTriggerBadges}
-							hideTags
+							hideTags={!showTriggerBadges}
 							modelId={selectedOption.model}
 							showDraftQuant
 						/>
