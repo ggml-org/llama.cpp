@@ -217,6 +217,15 @@ uvec2 load64(const decode_buf_a a, const uint offset, const uint var) {
 }
 #endif
 
+// load64(a, offset, 0)[i]. The callbacks load both words, because the loads for other groups can use the other one.
+uint load64_word(const A_ADDR a, const uint offset, const uint i) {
+#if defined(DECODE_IN_CALLBACK)
+    return load64(a, offset, 0)[i];
+#else
+    return load32(a, offset, i * 4);
+#endif
+}
+
 // The first word from x, and the second one from x >> shift
 uvec2 words(const uint x, const uint shift) { return uvec2(x, x >> shift); }
 
@@ -499,8 +508,8 @@ float scale16_a(const uint block, const uint h) {
 // fp16 d, 32 grid indices of 8 values, 32 bytes of signs, 8 bytes with the high 2 bits of the indices, 8 bytes with the 4 bit scales of
 // 16 values
 uvec2 decode_a(const A_ADDR a, const uint group, const uint pair) {
-    const uint low   = (load64(a, 2 + group / 2 * 8, 0)[group % 2] >> (pair * 8)) & 255u;
-    const uint signs = load64(a, 34 + group / 2 * 8, 0)[group % 2] >> (pair * 8);
+    const uint low   = (load64_word(a, 2 + group / 2 * 8, group % 2) >> (pair * 8)) & 255u;
+    const uint signs = load64_word(a, 34 + group / 2 * 8, group % 2) >> (pair * 8);
     const uint high  = (load16(a, 66 + group / 2 * 2, 0) >> (group % 2 * 8 + pair * 2)) & 3u;
     return apply_signs(GRID(iq2s_grid, IQ2S_GRID_OFFSET / 8, low | (high << 8)), words(signs, 4));
 }
@@ -511,7 +520,7 @@ float scale16_a(const uint block, const uint h) {
 // fp16 d, 64 grid indices of 4 values, and for each group a word with 4 times 7 signs and the 4 bit scale
 uvec2 decode_a(const A_ADDR a, const uint group, const uint pair) {
     const uvec2 index = words(load16(a, 2 + group * 8, pair * 2), 8) & 255u;
-    const uint signs7 = (load64(a, 66 + group / 2 * 8, 0)[group % 2] >> (pair * 7)) & 127u;
+    const uint signs7 = (load64_word(a, 66 + group / 2 * 8, group % 2) >> (pair * 7)) & 127u;
     const uvec2 magnitudes = uvec2(GRID(iq3xxs_grid, IQ3XXS_GRID_OFFSET / 4, index.x), GRID(iq3xxs_grid, IQ3XXS_GRID_OFFSET / 4, index.y));
     return apply_signs(magnitudes, words(add_sign(signs7), 4));
 }
@@ -522,8 +531,8 @@ float scale_a(const uint block, const uint group) {
 // fp16 d, 64 grid indices of 4 values, 8 bytes with their high bits, 32 bytes of signs, 4 bytes with 4 bit scales
 #define PARTS_ARE_HALVES
 uvec2 decode_a(const A_ADDR a, const uint group, const uint pair) {
-    const uint bits  = load64(a, 66, 0)[group / 4] >> (group % 4 * 8 + pair);
-    const uint signs = load64(a, 74 + group / 2 * 8, 0)[group % 2] >> (pair * 4);
+    const uint bits  = load64_word(a, 66, group / 4) >> (group % 4 * 8 + pair);
+    const uint signs = load64_word(a, 74 + group / 2 * 8, group % 2) >> (pair * 4);
     const uvec2 low   = load64(a, 2 + group * 8, 0) >> (pair * 8);
     const uvec2 index = (low & 255u) | ((words(bits, 4) & 1u) << 8);
     const uvec2 magnitudes = uvec2(GRID(iq3s_grid, IQ3S_GRID_OFFSET / 4, index.x), GRID(iq3s_grid, IQ3S_GRID_OFFSET / 4, index.y));
