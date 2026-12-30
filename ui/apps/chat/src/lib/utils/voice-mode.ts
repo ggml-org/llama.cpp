@@ -35,9 +35,7 @@ export type VoiceModeResolution =
  * What a recording becomes for the conversation's model. Automatic sends the voice to a
  * chat model with audio input and dictates otherwise, also with a speech-to-text model
  * picked for the conversation: it writes down what is said and has nothing to answer a
- * voice message with. Dictation transcribes with the chat model when it can hear, else
- * (router mode) with the chosen transcription model or, on Automatic, a model with audio
- * input that is already loaded.
+ * voice message with. Dictation prefers an explicit choice, then a loaded speech-to-text model.
  */
 export function resolveVoiceMode(input: VoiceModeInput): VoiceModeResolution {
 	const { chatModel, chatModelHasAudio, isRouter, setting } = input;
@@ -48,14 +46,18 @@ export function resolveVoiceMode(input: VoiceModeInput): VoiceModeResolution {
 		return { mode: VoiceMode.VOICE_MESSAGE, separateModel: false, transcriptionModel: chatModel };
 	}
 
-	if (chatModelHasAudio) {
+	const transcriptionModel = dictationModelFor(input);
+	const preferSeparate =
+		transcriptionModel &&
+		(input.transcriptionModel.trim() !== VOICE_TRANSCRIPTION_MODEL_AUTO ||
+			isTranscriptionOnlyModel(transcriptionModel));
+
+	if (chatModelHasAudio && !preferSeparate) {
 		return { mode: VoiceMode.DICTATION, separateModel: false, transcriptionModel: chatModel };
 	}
 
 	// a single-model server has no other model to transcribe with
 	if (!isRouter) return { mode: VoiceMode.UNAVAILABLE, reason: VOICE_MODE_MESSAGE.unavailable };
-
-	const transcriptionModel = dictationModelFor(input);
 
 	if (transcriptionModel) {
 		return {
@@ -69,6 +71,13 @@ export function resolveVoiceMode(input: VoiceModeInput): VoiceModeResolution {
 	}
 
 	return { mode: VoiceMode.UNAVAILABLE, reason: VOICE_MODE_MESSAGE.unavailable };
+}
+
+export function preferredAudioModel(models: string[], active?: string | null): string | null {
+	return (
+		models.find(isTranscriptionOnlyModel) ??
+		(active && models.includes(active) ? active : (models[0] ?? null))
+	);
 }
 
 /** What the microphone button says it will do, or why it can't. */

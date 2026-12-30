@@ -1675,6 +1675,20 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     }
 }
 
+bool llm_arch_supports_act_bf16(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_mmid_down_bf16(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_MISTRAL4:
