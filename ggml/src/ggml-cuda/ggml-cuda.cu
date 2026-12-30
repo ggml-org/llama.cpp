@@ -3759,6 +3759,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_BF16:
                         return true;
+                    case GGML_TYPE_MXFP6_E2M3:
+                        // not tested on AMD and Moore Threads GPUs
+                        return GGML_CUDA_CC_IS_NVIDIA(cc_dev);
                     default:
                         return false;
                 }
@@ -3801,6 +3804,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         // 32-value sub-blocks, the row size does not guarantee
                         // the QK_K super-blocks the get_rows kernel iterates on
                         return op->src[0]->ne[0] % QK_K == 0;
+                    case GGML_TYPE_MXFP6_E2M3:
+                        // not tested on AMD and Moore Threads GPUs
+                        return GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[dev_ctx->device].cc);
                     default:
                         return false;
                 }
