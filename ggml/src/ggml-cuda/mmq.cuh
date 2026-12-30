@@ -318,8 +318,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_glu_q(
     extern __shared__ int data_mul_mat_q[];
     float * stage = (float *) (data_mul_mat_q + J);
 
-    const int tid = threadIdx.y*warp_size + threadIdx.x;
-    const int i0  = (threadIdx.y / ntx) * (ntx*tile_C::I);
+    const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
 
     const bool  y_scale_used = type == GGML_TYPE_NVFP4 && y_scale != nullptr;
     const float scale_up     = type == GGML_TYPE_NVFP4 && x_scale    ? *x_scale    : 1.0f;
@@ -361,6 +360,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_glu_q(
         constexpr int nsub = I_dst/QK_NVFP4_SUB; // sub-blocks in a column of the tile
         static_assert(I_dst % QK_NVFP4_SUB == 0, "a sub-block must not span tiles");
         const float col_scale = *q_out.input_scale;
+        const int   tid       = threadIdx.y*warp_size + threadIdx.x;
 #pragma unroll
         for (int l0 = 0; l0 < J*nsub; l0 += nthreads) {
             const int l = l0 + tid;
