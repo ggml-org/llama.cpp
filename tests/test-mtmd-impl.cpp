@@ -1948,7 +1948,7 @@ static void test_ctc_check_word(testing & t, const mtmd_timed_word & word, const
     t.assert_true(std::fabs(word.end_s - end) < 1e-9);
 }
 
-static llama_model_ptr test_make_decoder_vocab() {
+static llama_model_ptr test_make_decoder_vocab(bool omit_ko = false) {
     gguf_context_ptr gguf(gguf_init_empty());
     gguf_set_val_str(gguf.get(), "general.architecture", "llama");
     gguf_set_val_u32(gguf.get(), "llama.context_length", 256);
@@ -1960,18 +1960,29 @@ static llama_model_ptr test_make_decoder_vocab() {
     gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "llama");
     gguf_set_val_str(gguf.get(), "tokenizer.ggml.pre", "default");
     gguf_set_val_bool(gguf.get(), "tokenizer.ggml.add_space_prefix", true);
-    const std::vector<std::string> pieces = {
+    std::vector<std::string> pieces = {
         "<unk>", "\u2581", "\u3053", "\u3093", "\u306b", "\u3061", "\u306f", "\u4e16", "\u754c", "\u2581\u4e16", "\u2581\u4e16\u754c",
     };
+    if (omit_ko) {
+        pieces.erase(pieces.begin() + 2);
+    }
+    pieces.insert(pieces.end(), {"<0xE3>", "<0x81>", "<0x93>"});
     std::vector<const char *> ptrs;
     std::vector<float> scores(pieces.size(), 0.0f);
     std::vector<int32_t> types(pieces.size(), LLAMA_TOKEN_TYPE_NORMAL);
     for (size_t i = 0; i < pieces.size(); i++) {
         ptrs.push_back(pieces[i].c_str());
     }
-    scores[9] = -1.0f;
-    scores[10] = -2.0f;
+    if (!omit_ko) {
+        scores[9] = -1.0f;
+        scores[10] = -2.0f;
+    }
     types[0] = LLAMA_TOKEN_TYPE_UNKNOWN;
+    for (size_t i = 0; i < pieces.size(); i++) {
+        if (pieces[i].size() == 6 && pieces[i].compare(0, 3, "<0x") == 0) {
+            types[i] = LLAMA_TOKEN_TYPE_BYTE;
+        }
+    }
     gguf_set_arr_str(gguf.get(), "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
     gguf_set_arr_data(gguf.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
     gguf_set_arr_data(gguf.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
@@ -2055,6 +2066,20 @@ MAKE_TEST(test_mtmd_ctc_align_no_space_language) {
         test_ctc_check_word(t, words[4], "\u306f", 0.40, 0.48);
         test_ctc_check_word(t, words[5], "\u4e16", 0.48, 0.56);
         test_ctc_check_word(t, words[6], "\u754c", 0.56, 0.64);
+    }
+}
+
+MAKE_TEST(test_mtmd_ctc_align_byte_fallback) {
+    llama_model_ptr model = test_make_decoder_vocab(true);
+    t.assert_true(model != nullptr);
+    if (model == nullptr) {
+        return;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model.get());
+    const auto words = test_ctc_align("\u3053", 2, {{0, 28}, {1, 19}}, "", vocab);
+    t.assert_equal(size_t(1), words.size());
+    if (words.size() == 1) {
+        test_ctc_check_word(t, words[0], "\u3053", 0.08, 0.16);
     }
 }
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from pathlib import Path
 from typing import Any, Callable, Iterable, TYPE_CHECKING
@@ -87,11 +88,14 @@ class CohereAsrV2Model(TextModel):
             r = rank.get(text)
             scores.append(-float(r + 1) if r is not None else 0.0)
             # determine token type
-            if i in added_tokens.values():
+            if re.fullmatch(r"<0x[0-9A-Fa-f]{2}>", text):
+                toktypes.append(gguf.TokenType.BYTE)
+            elif i in added_tokens.values():
                 toktypes.append(gguf.TokenType.CONTROL)
             else:
                 toktypes.append(gguf.TokenType.NORMAL)
 
+        assert toktypes.count(gguf.TokenType.BYTE) == 256
         self.gguf_writer.add_tokenizer_model("llama")
         self.gguf_writer.add_tokenizer_pre("default")
         self.gguf_writer.add_token_list(tokens)
