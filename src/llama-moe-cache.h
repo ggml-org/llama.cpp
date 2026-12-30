@@ -10,6 +10,7 @@ struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
 struct llama_test_moe_cache_host_info;
+struct llama_moe_residency;
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -139,6 +140,8 @@ public:
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
     llama_test_moe_cache_host_info host_info() const;
+    // set the residency manager so the copy callback can record expert usage for persistence
+    void set_moe_residency(llama_moe_residency * residency);
 
 private:
     struct impl;

@@ -446,6 +446,7 @@ llama_context::llama_context(
     }
 
     cparams.moe_resident_size = params.moe_resident_size;
+    cparams.moe_resident_usage_file = params.moe_resident_usage_file;
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -684,7 +685,12 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_resident_size > 0) {
-            moe_residency = std::make_unique<llama_moe_residency>(model, cparams.moe_resident_size);
+            moe_residency = std::make_unique<llama_moe_residency>(model, cparams.moe_resident_size,
+                cparams.moe_resident_usage_file ? cparams.moe_resident_usage_file : nullptr);
+        }
+
+        if (moe_cache && moe_residency) {
+            moe_cache->set_moe_residency(moe_residency.get());
         }
 
         sched_reserve();
@@ -5134,6 +5140,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_host_size         =*/ 0,
         /*.moe_resident_size           =*/ 0,
         /*.kv_offload_dir              =*/ nullptr,
+        /*.moe_resident_usage_file     =*/ "",
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

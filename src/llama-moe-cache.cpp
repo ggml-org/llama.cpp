@@ -2,6 +2,7 @@
 
 #include "llama-ext.h"
 #include "llama-graph.h"
+#include "llama-moe-residency.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
@@ -1287,6 +1288,8 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
+
+    llama_moe_residency * residency = nullptr; // records expert usage for persistence (Colibri-style auto-pin)
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -2892,6 +2895,11 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // record which experts this turn selected, for usage persistence and auto-pin
+        if (residency != nullptr) {
+            residency->record_usage(il, ids.data(), ids.size());
+        }
+
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         const bool use_host_cache = !fills.empty() && prepare_host_cache(pil, g, fills);
@@ -3755,7 +3763,9 @@ llama_test_moe_cache_host_info llama_moe_cache::host_info() const {
     res.fallback      = pimpl->stats_host.fallback_experts;
     res.large_hits    = pimpl->stats_tier.hits;
     res.large_misses  = pimpl->stats_tier.misses;
-    return res;
+	}
+void llama_moe_cache::set_moe_residency(llama_moe_residency * residency) {
+    pimpl->residency = residency;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

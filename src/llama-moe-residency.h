@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 struct llama_model;
 
@@ -11,11 +12,15 @@ struct llama_model;
 // the released experts stream again from the GGUF file on the next access
 class llama_moe_residency {
 public:
-    llama_moe_residency(const llama_model & model, size_t budget);
+    llama_moe_residency(const llama_model & model, size_t budget, const char * usage_file = nullptr);
     ~llama_moe_residency();
 
     llama_moe_residency(const llama_moe_residency &) = delete;
     llama_moe_residency & operator=(const llama_moe_residency &) = delete;
+
+    // record that these experts of layer il were used in this turn
+    // used by the MoE cache copy callback to build a usage histogram for persistence
+    void record_usage(int32_t il, const int32_t * ids, size_t n);
 
     // sample the resident experts, pin the hot ones and release the cold ones to hold the budget
     // called after each graph compute, rate limited inside

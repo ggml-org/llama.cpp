@@ -72,6 +72,8 @@ struct llama_cparams {
 
     size_t moe_resident_size;
 
+    const char * moe_resident_usage_file;
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input

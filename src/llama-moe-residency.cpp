@@ -1,6 +1,7 @@
 #include "llama-moe-residency.h"
 
 #include "llama-impl.h"
+#include "llama-mmap.h"
 #include "llama-model.h"
 
 #include "ggml.h"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <fstream>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,9 @@ struct expert {
     size_t    size = 0; // bytes of the expert slice
     uint32_t  res  = 0; // resident pages in the last sample
     uint64_t  seen = 0; // last sample with resident pages
+    uint64_t  usage = 0; // historical usage count, loaded from and saved to the usage file
+    int32_t   il = -1; // layer index this expert belongs to
+    int32_t   e  = -1; // expert index within the layer
     bool      pinned = false;
 };
 
@@ -82,6 +87,7 @@ static size_t system_mem_total() {
 struct llama_moe_residency::impl {
     std::vector<expert> experts;
     std::vector<unsigned char> pages; // scratch buffer for mincore
+    std::vector<size_t> layer_start; // [n_layers+1] start index of each layer's expert entries in experts
 
     size_t page = 0;
 
@@ -94,6 +100,8 @@ struct llama_moe_residency::impl {
 
     int64_t last_ms = 0;
 
+    std::string usage_file; // sidecar file next to the model, persisted usage counts
+
     // stats
     uint64_t n_samples  = 0;
     uint64_t n_evicted  = 0;
@@ -105,7 +113,7 @@ struct llama_moe_residency::impl {
         return (int64_t) ts.tv_sec*1000 + ts.tv_nsec/1000000;
     }
 
-    impl(const llama_model & model, size_t budget) : budget(budget) {
+    impl(const llama_model & model, size_t budget, const char * usage_file) : budget(budget), usage_file(usage_file ? usage_file : "") {
         page = (size_t) sysconf(_SC_PAGESIZE);
 
         const size_t mem_total = system_mem_total();
@@ -117,8 +125,28 @@ struct llama_moe_residency::impl {
 
         const auto maps = load_file_mappings();
 
+        // load persisted usage counts from the sidecar file
+        std::vector<uint64_t> usage;
+        if (!this->usage_file.empty()) {
+            std::ifstream f(usage_file, std::ios::binary);
+            if (f) {
+                uint64_t n = 0;
+                f.read((char *) &n, sizeof(n));
+                usage.resize(n);
+                f.read((char *) usage.data(), n*sizeof(uint64_t));
+                if (f) {
+                    LLAMA_LOG_INFO("%s: loaded usage counts for %llu experts from %s\n",
+                        "llama_moe_residency", (unsigned long long) n, usage_file);
+                } else {
+                    usage.clear();
+                    LLAMA_LOG_WARN("%s: failed to read usage file %s\n", "llama_moe_residency", usage_file);
+                }
+            }
+        }
+
         size_t total = 0;
         size_t seen  = 0;
+        layer_start.push_back(0);
         for (const llama_layer & layer : model.layers) {
             for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
                 if (t == nullptr || t->data == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
@@ -132,9 +160,33 @@ struct llama_moe_residency::impl {
                         // the weights are not in a file mapping (no-mmap or direct io), madvise would destroy them
                         continue;
                     }
-                    experts.push_back({ addr, sz });
+                    expert ex;
+                    ex.addr  = addr;
+                    ex.size  = sz;
+                    ex.il    = -1; // fixed below after layer_start is complete
+                    ex.e     = (int32_t) e;
+                    experts.push_back(ex);
                     total += sz;
                 }
+            }
+            layer_start.push_back(experts.size());
+        }
+
+        // fix the layer index of each expert entry
+        {
+            size_t ei = 0;
+            for (size_t il = 0; il + 1 < layer_start.size(); ++il) {
+                for (; ei < layer_start[il + 1]; ++ei) {
+                    experts[ei].il = (int32_t) il;
+                }
+            }
+        }
+
+        // apply persisted usage counts to the matching expert entries, one count per expert slice
+        if (!usage.empty()) {
+            const size_t n = std::min(usage.size(), experts.size());
+            for (size_t ei = 0; ei < n; ++ei) {
+                experts[ei].usage = usage[ei];
             }
         }
 
@@ -151,6 +203,25 @@ struct llama_moe_residency::impl {
     }
 
     ~impl() {
+        // persist usage counts so the next startup can auto-pin the hot experts
+        if (!usage_file.empty() && !experts.empty()) {
+            std::ofstream f(usage_file, std::ios::binary | std::ios::trunc);
+            if (f) {
+                uint64_t n = (uint64_t) experts.size();
+                f.write((const char *) &n, sizeof(n));
+                for (const expert & ex : experts) {
+                    f.write((const char *) &ex.usage, sizeof(ex.usage));
+                }
+                if (f) {
+                    LLAMA_LOG_INFO("%s: saved usage counts for %llu experts to %s\n",
+                        "llama_moe_residency", (unsigned long long) n, usage_file.c_str());
+                } else {
+                    LLAMA_LOG_WARN("%s: failed to write usage file %s\n", "llama_moe_residency", usage_file.c_str());
+                }
+            } else {
+                LLAMA_LOG_WARN("%s: failed to open usage file %s for writing\n", "llama_moe_residency", usage_file.c_str());
+            }
+        }
         if (n_samples > 0) {
             LLAMA_LOG_INFO("%s: samples = %llu, evicted = %llu, released = %.2f GiB\n",
                 "llama_moe_residency", (unsigned long long) n_samples, (unsigned long long) n_evicted, bytes_out/1024.0/1024.0/1024.0);
@@ -158,6 +229,17 @@ struct llama_moe_residency::impl {
         for (expert & ex : experts) {
             if (ex.pinned) {
                 munlock(ex.addr, ex.size);
+            }
+        }
+    }
+
+    void record_usage(int32_t il, const int32_t * ids, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            for (expert & ex : experts) {
+                if (ex.il == il && ex.e == e) {
+                    ex.usage++;
+                }
             }
         }
     }
@@ -242,8 +324,30 @@ struct llama_moe_residency::impl {
             return;
         }
 
-        // pin the most recently used experts that fit the budget
-        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return experts[a].seen > experts[b].seen; });
+        // prefetch hot experts not yet resident, to avoid page-fault stalls on next access
+        {
+            std::vector<llama_memory_range> prefetch_ranges;
+            for (size_t i : ord) {
+                expert & ex = experts[i];
+                if (ex.res > 0 || ex.pinned) continue;
+                if (pinned_bytes + ex.size > budget) break;
+                const uintptr_t start = llama_moe_residency_detail::page_out_start((uintptr_t) ex.addr, page);
+                const uintptr_t last  = llama_moe_residency_detail::page_out_last((uintptr_t) ex.addr, ex.size, page);
+                prefetch_ranges.push_back({(const void *) start, last - start});
+            }
+            if (!prefetch_ranges.empty()) {
+                llama_prefetch(prefetch_ranges);
+            }
+        }
+
+        // pin the hot experts that fit the budget: historical usage first (auto-pin from the usage file),
+        // then recency as tiebreaker so recently used experts are not starved
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+            if (experts[a].usage != experts[b].usage) {
+                return experts[a].usage > experts[b].usage;
+            }
+            return experts[a].seen > experts[b].seen;
+        });
         for (size_t i : ord) {
             expert & ex = experts[i];
             if (ex.res == 0 || ex.pinned) {
@@ -263,11 +367,15 @@ struct llama_moe_residency::impl {
     }
 };
 
-llama_moe_residency::llama_moe_residency(const llama_model & model, size_t budget) :
-    pimpl(new impl(model, budget)) {
+llama_moe_residency::llama_moe_residency(const llama_model & model, size_t budget, const char * usage_file) :
+    pimpl(new impl(model, budget, usage_file)) {
 }
 
 llama_moe_residency::~llama_moe_residency() = default;
+
+void llama_moe_residency::record_usage(int32_t il, const int32_t * ids, size_t n) {
+    pimpl->record_usage(il, ids, n);
+}
 
 void llama_moe_residency::update() {
     pimpl->update();

@@ -420,6 +420,8 @@ extern "C" {
 
         size_t moe_resident_size; // residency target for the hottest mmap-backed MoE experts in RAM (not a guaranteed amount), 0 = disabled [EXPERIMENTAL]
 
+        const char * moe_resident_usage_file; // sidecar file to persist expert usage counts for auto-pin, NULL = disabled [EXPERIMENTAL]
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

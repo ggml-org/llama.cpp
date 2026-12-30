@@ -2382,6 +2382,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_resident_size = params.moe_resident_size;
 
+    cparams.moe_resident_usage_file = params.moe_resident_usage_file.c_str();
+
     return cparams;
 }
 

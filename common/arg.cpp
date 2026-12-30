@@ -2929,6 +2929,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_fit = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
+        {"--moe-resident-usage-file"}, "PATH",
+        "sidecar file to persist MoE expert usage counts so the next startup auto-pins the hottest experts (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.moe_resident_usage_file = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_RESIDENT_USAGE_FILE"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
