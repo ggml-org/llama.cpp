@@ -199,7 +199,7 @@
 
 <!-- the view toggle and the numbers it switches between, with room between them: the row this
      sits in owns the spacing to anything else, so the numbers add no padding of their own -->
-<div class="inline-flex items-center gap-1 text-caption text-muted-foreground">
+<div class="inline-flex max-w-full min-w-0 items-center gap-1 text-caption text-muted-foreground">
 	{#if isSwitchable}
 		<div
 			class="inline-flex items-center gap-0.5 rounded-md bg-(--surface-muted) p-0.5 shadow-(--elevation-inset)"
@@ -243,7 +243,9 @@
 
 	<!-- the row this sits in owns the spacing, so the numbers add no padding of their own to the
 	     gap between them and the model's name beside them -->
-	<div class="flex items-center gap-1 max-md:pt-1">
+	<div
+		class="flex items-center gap-1 whitespace-nowrap max-md:gap-3 max-md:overflow-x-auto max-md:overscroll-x-contain max-md:pt-1 max-md:*:shrink-0 md:flex-wrap"
+	>
 		{#if activeView === ChatMessageStatsView.GENERATION && hasGenerationStats}
 			<!-- the whole task first, what the turn cost end to end, then the inference that cost it -->
 			{#if formattedTaskTime !== undefined}

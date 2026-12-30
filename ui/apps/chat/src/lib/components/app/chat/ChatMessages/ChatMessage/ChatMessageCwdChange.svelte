@@ -22,13 +22,15 @@
 
 			<span class="text-foreground/80 text-label">Working directory cleared</span>
 		{:else}
-			<Folder class="text-muted-foreground/60 h-3.5 w-3.5 shrink-0" />
+			<Folder class="text-muted-foreground/60 mt-0.5 size-3.5 shrink-0 self-start" />
 
-			<span class="text-foreground/80 text-label">Set working directory to&nbsp;</span>
+			<div class="flex min-w-0 flex-wrap items-baseline gap-x-1">
+				<span class="text-foreground/80 text-label">Set working directory to</span>
 
-			<span class="font-mono text-foreground/90 text-body-sm break-all" title={info.path}>
-				{info.display}
-			</span>
+				<span class="font-mono text-foreground/90 text-body-sm wrap-anywhere" title={info.path}>
+					{info.display}
+				</span>
+			</div>
 		{/if}
 	</div>
 {/if}
