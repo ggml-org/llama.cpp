@@ -331,6 +331,10 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("mudd_")               == std::string::npos;
     }
 
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        quantize &= name.find("loop_gate_") != 0;
+    }
+
     // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         quantize &= name.find("_conv.weight")         == std::string::npos;
@@ -349,6 +353,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     if (arch == LLM_ARCH_ZAYA1) {
         quantize &= name.find("ffn_router_")  == std::string::npos;
         quantize &= name.find("cca_conv_grp") == std::string::npos;
+    }
+
+    // plamo2: the input of ssm_out is far above the range of F16, which the matmul uses for F16 and quantized weights
+    if (arch == LLM_ARCH_PLAMO2) {
+        quantize &= name.find("ssm_out.weight") == std::string::npos;
     }
 
     // do not quantize positional embeddings and token types (BERT)
@@ -832,8 +841,12 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
             new_type = manual_type;
         }
 
-        // otherwise, use the standard logic
-        if (!manual && !params->pure) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
+        // use the standard logic, also for manual overrides: it advances the
+        // per-category layer counters that the types of later tensors depend on
+        if (!params->pure) {
+            const ggml_type auto_type = llama_tensor_get_type_impl(qs, default_type, tensor, params->ftype, tm.category);
+            if (!manual) { new_type = auto_type; }
+        }
 
         // if incompatible tensor shape, fallback to a compatible type
         new_type = tensor_type_fallback(qs, tensor, new_type);

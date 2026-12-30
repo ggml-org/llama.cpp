@@ -211,6 +211,8 @@ class GGUFWriter:
         total_splits = len(self.fout)
         self.kv_data.extend({} for _ in range(len(self.kv_data), total_splits))
         for i, kv_data in enumerate(self.kv_data):
+            if self.data_alignment != GGUF_DEFAULT_ALIGNMENT:
+                kv_data[Keys.General.ALIGNMENT] = GGUFValue(self.data_alignment, GGUFValueType.UINT32)
             kv_data[Keys.Split.LLM_KV_SPLIT_NO] = GGUFValue(i, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_COUNT] = GGUFValue(total_splits, GGUFValueType.UINT16)
             kv_data[Keys.Split.LLM_KV_SPLIT_TENSORS_COUNT] = GGUFValue(total_tensors, GGUFValueType.INT32)

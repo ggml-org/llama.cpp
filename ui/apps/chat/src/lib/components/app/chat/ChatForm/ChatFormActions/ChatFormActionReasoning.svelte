@@ -3,9 +3,8 @@
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import * as DropdownMenu from '@ggml-org/llama-ui/ui/dropdown-menu';
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';
-	import { Check, Info, Lightbulb, LightbulbOff } from '@lucide/svelte';
+	import { Check, Info } from '@lucide/svelte';
 	import { ICON_CLASS_DEFAULT, REASONING_EFFORT_LABELS } from '#lib/constants/index.ts';
-	import { ReasoningEffort } from '#lib/enums/index.ts';
 	import { useReasoningMenu } from '#lib/hooks/use-reasoning-menu.svelte.ts';
 	import { deviceStore } from '#lib/stores/index.ts';
 	import type { ReasoningEffortLevel } from '#lib/types/index.ts';
@@ -14,8 +13,6 @@
 
 	let isOpen = $state(false);
 
-	// "Default" is the resting state, where the bulb alone carries the meaning
-	let isDefault = $derived(reasoning.currentEffort === ReasoningEffort.DEFAULT);
 	// a phone picks the level in a drawer, where a thumb reaches it
 	let isMobile = $derived(deviceStore.isMobile);
 
@@ -25,20 +22,14 @@
 		reasoning.select(level);
 		isOpen = false;
 	}
+
+	export function close() {
+		isOpen = false;
+	}
 </script>
 
 {#snippet triggerLabel()}
-	<span class="flex items-center gap-0.75 {reasoning.isOff ? 'text-muted-foreground' : ''}">
-		{#if reasoning.isOff}
-			<LightbulbOff class="size-3.25 max-md:size-icon-md shrink-0" />
-		{:else}
-			<Lightbulb class="size-3.25 max-md:size-icon-md shrink-0" />
-		{/if}
-
-		{#if !isDefault}
-			<span>{REASONING_EFFORT_LABELS[reasoning.currentEffort]}</span>
-		{/if}
-	</span>
+	<span class="text-muted-foreground">{REASONING_EFFORT_LABELS[reasoning.currentEffort]}</span>
 {/snippet}
 
 {#snippet levelRow(level: ReasoningEffortLevel)}
@@ -73,9 +64,7 @@
 {#if isMobile}
 	<Button
 		aria-label="Reasoning effort"
-		class="h-auto gap-1 rounded-sm bg-transparent! backdrop-blur-none! {isDefault
-			? 'px-1'
-			: 'px-1.75!'} py-1 text-caption max-md:h-8"
+		class="h-auto gap-1 rounded-sm bg-transparent! px-1.5 py-1 text-body-sm font-normal backdrop-blur-none! max-md:h-8"
 		onclick={() => (isOpen = true)}
 		variant="ghost"
 	>
@@ -96,15 +85,13 @@
 		</Drawer.Content>
 	</Drawer.Root>
 {:else}
-	<DropdownMenu.Root>
+	<DropdownMenu.Root bind:open={isOpen}>
 		<DropdownMenu.Trigger>
 			{#snippet child({ props })}
 				<Button
 					{...props}
 					aria-label="Reasoning effort"
-					class="-mr-px h-6 min-w-6 gap-1 rounded-sm bg-transparent backdrop-blur-none! {isDefault
-						? 'px-1'
-						: 'px-1.75!'} py-0 text-caption hover:bg-muted-foreground/15 data-[state=open]:bg-muted-foreground/15"
+					class="-mr-px h-6 min-w-6 gap-1 rounded-sm bg-transparent px-1.5 py-0 text-body-sm font-normal backdrop-blur-none! hover:bg-muted-foreground/15 data-[state=open]:bg-muted-foreground/15"
 					variant="ghost"
 				>
 					{@render triggerLabel()}

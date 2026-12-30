@@ -14,6 +14,7 @@ import { SettingsFieldType, VoiceInputMode, VoiceMode, VoiceModelRole } from '#l
 import {
 	dictationModelFor,
 	isTranscriptionOnlyModel,
+	preferredAudioModel,
 	resolveVoiceMode,
 	type VoiceModeInput,
 	voiceModeLabel,
@@ -55,7 +56,7 @@ describe('resolveVoiceMode', () => {
 		});
 	});
 
-	it('prefers the chat model over a chosen transcription model when it can hear', () => {
+	it('honors the chosen model even when the chat model hears', () => {
 		const result = resolveVoiceMode({
 			...base,
 			setting: VoiceInputMode.DICTATION,
@@ -63,7 +64,20 @@ describe('resolveVoiceMode', () => {
 			transcriptionModelHasAudio: true
 		});
 
-		expect(result).toMatchObject({ separateModel: false, transcriptionModel: 'gemma-3n' });
+		expect(result).toMatchObject({ separateModel: true, transcriptionModel: 'voxtral' });
+	});
+
+	it('prefers loaded speech-to-text models for dictation only', () => {
+		const loadedAudioModel = preferredAudioModel(['omni', 'org/cohere-transcribe-2-nano']);
+
+		expect(loadedAudioModel).toBe('org/cohere-transcribe-2-nano');
+		expect(
+			resolveVoiceMode({ ...base, loadedAudioModel, setting: VoiceInputMode.DICTATION })
+		).toMatchObject({ separateModel: false, transcriptionModel: loadedAudioModel });
+		expect(resolveVoiceMode({ ...base, loadedAudioModel })).toMatchObject({
+			mode: VoiceMode.VOICE_MESSAGE,
+			transcriptionModel: base.chatModel
+		});
 	});
 
 	it('dictates with the chosen model for a chat model without audio, in router mode', () => {

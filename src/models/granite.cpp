@@ -230,7 +230,7 @@ ggml_tensor * llama_model_granite::graph::build_layer_ffn(
     const int                 il) {
 
     // For Granite architectures - scale residual
-    if (hparams.f_residual_scale) {
+    if (hparams.f_residual_scale && hparams.f_residual_scale != 1.0f) {
         cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
     }
     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
@@ -290,7 +290,7 @@ ggml_tensor * llama_model_granite::graph::build_layer_ffn(
     }
 
     // For Granite architectures - scale residual
-    if (hparams.f_residual_scale) {
+    if (hparams.f_residual_scale && hparams.f_residual_scale != 1.0f) {
         cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
     }
     cur = ggml_add(ctx0, cur, ffn_inp);

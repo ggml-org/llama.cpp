@@ -94,7 +94,9 @@ python convert_hf_to_gguf.py path/to/pocket-tts/languages/english --mmproj --out
 Available params:
 - `--tts-voice` selects one of the voices stored in the mmproj. The converter always stores `default-voice.safetensors` as `default`, and also every `voices/<name>.safetensors` placed in the model directory (e.g. downloaded from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices))
 - `--tts-speaker-file` is not supported
-- Note: `lang` is not used, the language is a property of the weights. The text is not normalized (numbers, dates, ...), unlike the official runtime
+- `--tts-lang` only matters for Japanese: its text is spaced one character at a time, as the Japanese checkpoints were trained. A single-language checkpoint defaults to its own language, so `--tts-lang` is only needed with a multilingual one
+- The Japanese spacing is part of the chat template the converter writes, so a Phonon GGUF converted before it must be converted again to get it
+- Note: the language is otherwise a property of the weights. The text is not normalized (numbers, dates, ...), unlike the official runtime
 
 Example usage:
 

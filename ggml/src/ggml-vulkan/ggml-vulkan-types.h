@@ -372,8 +372,17 @@ struct vk_tile_config {
     uint32_t narrow_n_max = 0;
 };
 
+// Order of the Xe2 int8 coopmat tiles, matmul_id only has the first three
+enum vk_xe2_mmq_tile : uint32_t {
+    XE2_MMQ_TILE_S,
+    XE2_MMQ_TILE_M,
+    XE2_MMQ_TILE_L,
+    XE2_MMQ_TILE_L_HALF_N,       // half the columns of L
+    XE2_MMQ_TILE_L_2X_SUBGROUPS, // same size as L, twice the subgroups
+};
+
 using matmul_tile_selector_t = std::function<uint32_t(
-    uint32_t m, uint32_t n, uint32_t k, uint32_t shader_core_count,
+    ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
@@ -464,7 +473,10 @@ enum vk_device_architecture {
     AMD_RDNA2,
     AMD_RDNA3,
     AMD_RDNA4,
-    INTEL_XE1,
+    INTEL_XE_LP,
+    INTEL_XE_HPG,
+    INTEL_XE_LPG,
+    INTEL_XE_LPG_PLUS,
     INTEL_XE2,
     NVIDIA_PRE_TURING,
     NVIDIA_TURING,
@@ -530,15 +542,15 @@ struct vk_fa_pipeline_state {
 };
 
 struct vk_xe_fa_pipeline_state {
-    uint32_t HSK, HSV;
-    uint32_t qk_ratio, pv_ratio;
-    uint32_t decode_n;
-    bool unaligned_seq_len;
-    bool unaligned_q;
-    bool partial_row_mask;
-    bool multi_head_mask;
-    uint32_t bias_bins;
-    bool kv_rows;
+    uint32_t HSK = 0, HSV = 0;
+    uint32_t qk_ratio = 0, pv_ratio = 0;
+    uint32_t decode_n = 0;
+    bool unaligned_seq_len = false;
+    bool unaligned_q = false;
+    bool partial_row_mask = false;
+    bool multi_head_mask = false;
+    uint32_t bias_bins = 0;
+    bool kv_rows = false;
     ggml_type k_type = GGML_TYPE_F16;
     ggml_type v_type = GGML_TYPE_F16;
     bool mask_enable = true;
@@ -795,10 +807,11 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_row
     { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
-static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
+static constexpr std::array<ggml_type, 10> lightning_indexer_k_types = {
     GGML_TYPE_F32,
     GGML_TYPE_F16,
     GGML_TYPE_BF16,
+    GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q5_1,
     GGML_TYPE_Q5_0,
@@ -882,6 +895,7 @@ struct vk_device_struct {
     bool subgroup_size_control;
     uint32_t subgroup_min_size;
     uint32_t subgroup_max_size;
+    uint32_t max_workgroup_subgroups {};
     bool subgroup_require_full_support;
 
     // floor(log2(maxComputeWorkGroupInvocations))
@@ -1231,7 +1245,8 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
-    bool xe_fa_support {};
+    bool xe_fa_prefill_support {};
+    bool xe_fa_decode_support {};
     bool disable_narrow_mul_mat;
 
     std::unique_ptr<vk_memory_logger> memory_logger;
@@ -1312,14 +1327,6 @@ struct vk_submission {
 };
 
 typedef std::vector<vk_submission> vk_sequence;
-
-#define MAT_VEC_FUSION_FLAGS_BIAS0 0x1
-
-#define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
-
-#define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
-
-#define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
 
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
