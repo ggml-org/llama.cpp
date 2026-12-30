@@ -10,6 +10,7 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
 
@@ -155,6 +156,30 @@ task_result_state::task_result_state(common_chat_session session)
     , oai_resp_id("resp_" + random_string())
     , oai_resp_reasoning_id("rs_" + random_string())
     , oai_resp_message_id("msg_" + random_string()) {
+}
+
+static size_t anthropic_block_index(const std::vector<int32_t> & blocks, int32_t block) {
+    return std::find(blocks.begin(), blocks.end(), block) - blocks.begin();
+}
+
+void task_result_state::update_anthropic_blocks(const std::vector<common_chat_msg_diff> & diffs) {
+    auto add = [&](int32_t block) {
+        if (anthropic_block_index(anthropic_blocks, block) == anthropic_blocks.size()) {
+            anthropic_blocks.push_back(block);
+        }
+    };
+    // same order as in to_json_anthropic()
+    for (const auto & diff : diffs) {
+        if (!diff.reasoning_content_delta.empty()) {
+            add(ANTHROPIC_BLOCK_THINKING);
+        }
+        if (!diff.content_delta.empty()) {
+            add(ANTHROPIC_BLOCK_TEXT);
+        }
+        if (diff.tool_call_index != std::string::npos) {
+            add((int32_t) diff.tool_call_index);
+        }
+    }
 }
 
 common_chat_msg task_result_state::update_chat_msg(
@@ -882,22 +907,14 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
         stop_reason = oaicompat_msg.tool_calls.empty() ? "end_turn" : "tool_use";
     }
 
-    bool has_thinking = !oaicompat_msg.reasoning_content.empty();
-    bool has_text     = !oaicompat_msg.content.empty();
-    size_t num_tool_calls = oaicompat_msg.tool_calls.size();
-
-    // content block indices: thinking (0) -> text (0 or 1) -> tool_use (n+)
-    size_t thinking_block_index = 0;
-    size_t text_block_index     = has_thinking ? 1 : 0;
-
-    bool thinking_block_started = false;
-    bool text_block_started     = false;
-    std::unordered_set<size_t> tool_calls_started;
+    const size_t thinking_block_index = anthropic_block_index(anthropic_blocks, ANTHROPIC_BLOCK_THINKING);
+    const size_t text_block_index     = anthropic_block_index(anthropic_blocks, ANTHROPIC_BLOCK_TEXT);
+    size_t n_started = anthropic_n_started;
 
     for (const auto & diff : oaicompat_msg_diffs) {
         // handle thinking/reasoning content
         if (!diff.reasoning_content_delta.empty()) {
-            if (!thinking_block_started) {
+            if (thinking_block_index == n_started) {
                 events.push_back({
                     {"event", "content_block_start"},
                     {"data", {
@@ -909,7 +926,7 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
                         }}
                     }}
                 });
-                thinking_block_started = true;
+                n_started++;
             }
 
             events.push_back({
@@ -927,7 +944,7 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 
         // handle regular text content
         if (!diff.content_delta.empty()) {
-            if (!text_block_started) {
+            if (text_block_index == n_started) {
                 events.push_back({
                     {"event", "content_block_start"},
                     {"data", {
@@ -939,7 +956,7 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
                         }}
                     }}
                 });
-                text_block_started = true;
+                n_started++;
             }
 
             events.push_back({
@@ -957,9 +974,9 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
 
         // handle tool calls
         if (diff.tool_call_index != std::string::npos) {
-            size_t content_block_index = (has_thinking ? 1 : 0) + (has_text ? 1 : 0) + diff.tool_call_index;
+            const size_t content_block_index = anthropic_block_index(anthropic_blocks, (int32_t) diff.tool_call_index);
 
-            if (tool_calls_started.find(diff.tool_call_index) == tool_calls_started.end()) {
+            if (content_block_index == n_started) {
                 const auto & full_tool_call = oaicompat_msg.tool_calls[diff.tool_call_index];
 
                 events.push_back({
@@ -974,7 +991,7 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
                         }}
                     }}
                 });
-                tool_calls_started.insert(diff.tool_call_index);
+                n_started++;
             }
 
             if (!diff.tool_call_delta.arguments.empty()) {
@@ -994,46 +1011,27 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
     }
 
     // close content blocks in order
-    if (has_thinking) {
-        // Anthropic API requires a signature_delta before closing thinking blocks
-        // We use an empty signature since we can't generate a cryptographic signature for local models
-        events.push_back({
-            {"event", "content_block_delta"},
-            {"data", {
-                {"type", "content_block_delta"},
-                {"index", thinking_block_index},
-                {"delta", {
-                    {"type", "signature_delta"},
-                    {"signature", ""}
+    for (size_t i = 0; i < anthropic_blocks.size(); i++) {
+        if (anthropic_blocks[i] == ANTHROPIC_BLOCK_THINKING) {
+            // Anthropic API requires a signature_delta before closing thinking blocks
+            // We use an empty signature since we can't generate a cryptographic signature for local models
+            events.push_back({
+                {"event", "content_block_delta"},
+                {"data", {
+                    {"type", "content_block_delta"},
+                    {"index", i},
+                    {"delta", {
+                        {"type", "signature_delta"},
+                        {"signature", ""}
+                    }}
                 }}
-            }}
-        });
+            });
+        }
         events.push_back({
             {"event", "content_block_stop"},
             {"data", {
                 {"type", "content_block_stop"},
-                {"index", thinking_block_index}
-            }}
-        });
-    }
-
-    if (has_text) {
-        events.push_back({
-            {"event", "content_block_stop"},
-            {"data", {
-                {"type", "content_block_stop"},
-                {"index", text_block_index}
-            }}
-        });
-    }
-
-    for (size_t i = 0; i < num_tool_calls; i++) {
-        size_t content_block_index = (has_thinking ? 1 : 0) + (has_text ? 1 : 0) + i;
-        events.push_back({
-            {"event", "content_block_stop"},
-            {"data", {
-                {"type", "content_block_stop"},
-                {"index", content_block_index}
+                {"index", i}
             }}
         });
     }
@@ -1089,6 +1087,10 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
 
     // track if the accumulated message has any reasoning content
     anthropic_has_reasoning = !state.chat_msg.reasoning_content.empty();
+
+    anthropic_n_started = state.anthropic_blocks.size();
+    state.update_anthropic_blocks(oaicompat_msg_diffs);
+    anthropic_blocks = state.anthropic_blocks;
 
     if (res_type == TASK_RESPONSE_TYPE_OAI_RESP && !state.oai_resp_created && (is_progress || n_decoded == 1)) {
         state.oai_resp_created = true;
@@ -1432,8 +1434,6 @@ json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
 json server_task_result_cmpl_partial::to_json_anthropic() {
     json events = json::array();
     bool first = (n_decoded == 1);
-    // use member variables to track block state across streaming calls
-    // (anthropic_thinking_block_started, anthropic_text_block_started)
 
     if (first) {
         events.push_back({
@@ -1458,20 +1458,14 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
         });
     }
 
-    // content block indices: thinking (0) -> text (0 or 1) -> tool_use (n+)
-    size_t thinking_block_index = 0;
-    // use anthropic_has_reasoning (set in update()) to know if ANY reasoning was generated
-    size_t text_block_index     = anthropic_has_reasoning ? 1 : 0;
-
-    // use local copies of streaming state (copied from task_result_state in update())
-    // these reflect the state BEFORE this chunk was processed
-    bool thinking_started = thinking_block_started;
-    bool text_started     = text_block_started;
+    const size_t thinking_block_index = anthropic_block_index(anthropic_blocks, ANTHROPIC_BLOCK_THINKING);
+    const size_t text_block_index     = anthropic_block_index(anthropic_blocks, ANTHROPIC_BLOCK_TEXT);
+    size_t n_started = anthropic_n_started;
 
     for (const auto & diff : oaicompat_msg_diffs) {
         // handle thinking/reasoning content
         if (!diff.reasoning_content_delta.empty()) {
-            if (!thinking_started) {
+            if (thinking_block_index == n_started) {
                 events.push_back({
                     {"event", "content_block_start"},
                     {"data", {
@@ -1483,7 +1477,7 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
                         }}
                     }}
                 });
-                thinking_started = true;
+                n_started++;
             }
 
             events.push_back({
@@ -1501,7 +1495,7 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
 
         // handle regular text content
         if (!diff.content_delta.empty()) {
-            if (!text_started) {
+            if (text_block_index == n_started) {
                 events.push_back({
                     {"event", "content_block_start"},
                     {"data", {
@@ -1513,7 +1507,7 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
                         }}
                     }}
                 });
-                text_started = true;
+                n_started++;
             }
 
             events.push_back({
@@ -1531,10 +1525,9 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
 
         // handle tool calls
         if (diff.tool_call_index != std::string::npos) {
-            // use anthropic_has_reasoning for thinking block count (persists across calls)
-            size_t content_block_index = (anthropic_has_reasoning ? 1 : 0) + (text_started ? 1 : 0) + diff.tool_call_index;
+            const size_t content_block_index = anthropic_block_index(anthropic_blocks, (int32_t) diff.tool_call_index);
 
-            if (!diff.tool_call_delta.name.empty()) {
+            if (content_block_index == n_started) {
                 events.push_back({
                     {"event", "content_block_start"},
                     {"data", {
@@ -1547,6 +1540,7 @@ json server_task_result_cmpl_partial::to_json_anthropic() {
                         }}
                     }}
                 });
+                n_started++;
             }
 
             if (!diff.tool_call_delta.arguments.empty()) {
