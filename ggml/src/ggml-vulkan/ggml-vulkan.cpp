@@ -4866,10 +4866,43 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32, "soft_max_f32", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_wg512, "soft_max_f32_wg512", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512 }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_f16, "soft_max_f32_f16", soft_max_f32_f16_len, soft_max_f32_f16_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_f16_wg512, "soft_max_f32_f16_wg512", soft_max_f32_f16_len, soft_max_f32_f16_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512 }, 1);
+    const bool soft_max_subgroups = device->subgroup_arithmetic && device->subgroup_require_full_support;
+    const uint32_t soft_max_max_sg = device->subgroup_size_control ? device->subgroup_max_size : device->subgroup_size;
+    const uint32_t soft_max_req_sg = (soft_max_subgroups && device->subgroup_size_control &&
+                                      device->subgroup_min_size <= device->subgroup_size &&
+                                      device->subgroup_size <= device->subgroup_max_size &&
+                                      device->max_workgroup_subgroups >= 1)
+                                     ? device->subgroup_size : 0;
+    const bool soft_max_single_sg = soft_max_req_sg > 0;
+    const uint32_t soft_max_rows_per_wg = (soft_max_single_sg &&
+                                          device->max_workgroup_subgroups >= 4 &&
+                                          device->subgroup_size * 4 <= device->properties.limits.maxComputeWorkGroupInvocations &&
+                                          4 <= device->properties.limits.maxComputeWorkGroupSize[1])
+                                         ? 4u : 1u;
+    const bool soft_max_base_sg   = soft_max_single_sg || (soft_max_subgroups && (device->subgroup_size % soft_max_max_sg == 0));
+    const bool soft_max_wg128_sg  = soft_max_subgroups && (128u  % soft_max_max_sg == 0);
+    const bool soft_max_wg512_sg  = soft_max_subgroups && (512u  % soft_max_max_sg == 0);
+    const bool soft_max_wg1024_sg = soft_max_subgroups && (1024u % soft_max_max_sg == 0);
+#define SOFT_MAX_SHADER_SINGLE(name) (soft_max_single_sg ? name##_subgroup_single_len : (soft_max_base_sg ? name##_subgroup_len : name##_len)), \
+                                     (soft_max_single_sg ? name##_subgroup_single_data : (soft_max_base_sg ? name##_subgroup_data : name##_data))
+#define SOFT_MAX_SHADER_MULTI(cond, name) ((cond) ? name##_subgroup_len : name##_len), \
+                                          ((cond) ? name##_subgroup_data : name##_data)
+    ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32, "soft_max_f32", SOFT_MAX_SHADER_SINGLE(soft_max_f32), "main", 4, sizeof(vk_op_soft_max_push_constants), {soft_max_rows_per_wg, 1, 1}, { device->subgroup_size, soft_max_rows_per_wg }, 1, false, soft_max_base_sg, soft_max_req_sg);
+    ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32_wg128, "soft_max_f32_wg128", SOFT_MAX_SHADER_MULTI(soft_max_wg128_sg, soft_max_f32), "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128, 1 }, 1, false, soft_max_wg128_sg);
+    ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32_f16, "soft_max_f32_f16", SOFT_MAX_SHADER_SINGLE(soft_max_f32_f16), "main", 4, sizeof(vk_op_soft_max_push_constants), {soft_max_rows_per_wg, 1, 1}, { device->subgroup_size, soft_max_rows_per_wg }, 1, false, soft_max_base_sg, soft_max_req_sg);
+    ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32_f16_wg128, "soft_max_f32_f16_wg128", SOFT_MAX_SHADER_MULTI(soft_max_wg128_sg, soft_max_f32_f16), "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 128, 1 }, 1, false, soft_max_wg128_sg);
+    if (device->properties.limits.maxComputeWorkGroupInvocations >= 512 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 512) {
+        ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32_wg512, "soft_max_f32_wg512", SOFT_MAX_SHADER_MULTI(soft_max_wg512_sg, soft_max_f32), "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512, 1 }, 1, false, soft_max_wg512_sg);
+        ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32_f16_wg512, "soft_max_f32_f16_wg512", SOFT_MAX_SHADER_MULTI(soft_max_wg512_sg, soft_max_f32_f16), "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512, 1 }, 1, false, soft_max_wg512_sg);
+    }
+    if (device->properties.limits.maxComputeWorkGroupInvocations >= 1024 &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 1024) {
+        ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32_wg1024, "soft_max_f32_wg1024", SOFT_MAX_SHADER_MULTI(soft_max_wg1024_sg, soft_max_f32), "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 1024, 1 }, 1, false, soft_max_wg1024_sg);
+        ggml_vk_create_pipeline2(device, device->pipeline_soft_max_f32_f16_wg1024, "soft_max_f32_f16_wg1024", SOFT_MAX_SHADER_MULTI(soft_max_wg1024_sg, soft_max_f32_f16), "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 1024, 1 }, 1, false, soft_max_wg1024_sg);
+    }
+#undef SOFT_MAX_SHADER_SINGLE
+#undef SOFT_MAX_SHADER_MULTI
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_short_f32, "soft_max_short_f32", soft_max_short_f32_len, soft_max_short_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {256, 1, 1}, { 256 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_short_f32_f16, "soft_max_short_f32_f16", soft_max_short_f32_f16_len, soft_max_short_f32_f16_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {256, 1, 1}, { 256 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_back_f32, "soft_max_back_f32", soft_max_back_f32_len, soft_max_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
@@ -12882,17 +12915,30 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
             return ctx->device->pipeline_topk_moe[idx][use_push];
         }
 
-        if (src0->type == GGML_TYPE_F32 && (src1 == nullptr || src1->type == GGML_TYPE_F32) && dst->type == GGML_TYPE_F32) {
+        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            (src1 == nullptr || src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16)) {
+            const bool f16_mask = src1 != nullptr && src1->type == GGML_TYPE_F16;
             if (src0->ne[0] <= 8) {
-                return ctx->device->pipeline_soft_max_short_f32;
+                return f16_mask ? ctx->device->pipeline_soft_max_short_f32_f16 : ctx->device->pipeline_soft_max_short_f32;
             }
-            return src0->ne[0] > 1024 ? ctx->device->pipeline_soft_max_f32_wg512 : ctx->device->pipeline_soft_max_f32;
-        }
-        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-            if (src0->ne[0] <= 8) {
-                return ctx->device->pipeline_soft_max_short_f32_f16;
+            if (src0->ne[0] > 8192) {
+                const auto & wg1024 = f16_mask ? ctx->device->pipeline_soft_max_f32_f16_wg1024 : ctx->device->pipeline_soft_max_f32_wg1024;
+                if (wg1024) {
+                    return wg1024;
+                }
             }
-            return src0->ne[0] > 1024 ? ctx->device->pipeline_soft_max_f32_f16_wg512 : ctx->device->pipeline_soft_max_f32_f16;
+            if (src0->ne[0] > 2048) {
+                const auto & wg512 = f16_mask ? ctx->device->pipeline_soft_max_f32_f16_wg512 : ctx->device->pipeline_soft_max_f32_wg512;
+                if (wg512) {
+                    return wg512;
+                }
+                // The 128-thread kernel also handles rows larger than its private cache.
+                return f16_mask ? ctx->device->pipeline_soft_max_f32_f16_wg128 : ctx->device->pipeline_soft_max_f32_wg128;
+            }
+            if (src0->ne[0] > 16 * (int64_t)ctx->device->subgroup_size) {
+                return f16_mask ? ctx->device->pipeline_soft_max_f32_f16_wg128 : ctx->device->pipeline_soft_max_f32_wg128;
+            }
+            return f16_mask ? ctx->device->pipeline_soft_max_f32_f16 : ctx->device->pipeline_soft_max_f32;
         }
         return nullptr;
     case GGML_OP_SOFT_MAX_BACK:

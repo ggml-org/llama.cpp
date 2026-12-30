@@ -1,6 +1,10 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
+#if USE_SUBGROUP_OPS
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout (push_constant) uniform parameter
 {
@@ -26,21 +30,126 @@ layout (push_constant) uniform parameter
 #include "types.glsl"
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
-layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint ROWS_PER_WG = 1;
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer X {A_TYPE data_a[];};
 layout (binding = 1) readonly buffer Y {B_TYPE data_b[];};
 layout (binding = 2) readonly buffer Z {float data_c[];};
 layout (binding = 3) buffer D {D_TYPE data_d[];};
 
+#define NEG_INF uintBitsToFloat(0xFF800000u)
+
+#if USE_SUBGROUP_OPS && USE_SINGLE_SUBGROUP
+// One logical row per full subgroup. Local invocation coordinates need not follow subgroup order.
+FLOAT_TYPE wg_reduce_max(FLOAT_TYPE v) {
+    return subgroupMax(v);
+}
+
+FLOAT_TYPE wg_reduce_sum(FLOAT_TYPE v) {
+    return subgroupAdd(v);
+}
+#elif USE_SUBGROUP_OPS
+// Separate arrays avoid a barrier between the max and sum reductions.
+shared FLOAT_TYPE vals_max[BLOCK_SIZE];
+shared FLOAT_TYPE vals_sum[BLOCK_SIZE];
+
+FLOAT_TYPE wg_reduce_max(FLOAT_TYPE v) {
+    v = subgroupMax(v);
+    if (gl_NumSubgroups == 1u) {
+        return v;
+    }
+    if (subgroupElect()) {
+        vals_max[gl_SubgroupID] = v;
+    }
+    barrier();
+    v = FLOAT_TYPE(NEG_INF);
+    if (gl_NumSubgroups <= 4u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            v = max(v, vals_max[i]);
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            v = max(v, vals_max[i]);
+        }
+        v = subgroupMax(v);
+    }
+    return v;
+}
+
+FLOAT_TYPE wg_reduce_sum(FLOAT_TYPE v) {
+    v = subgroupAdd(v);
+    if (gl_NumSubgroups == 1u) {
+        return v;
+    }
+    if (subgroupElect()) {
+        vals_sum[gl_SubgroupID] = v;
+    }
+    barrier();
+    v = FLOAT_TYPE(0.0f);
+    if (gl_NumSubgroups <= 4u) {
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
+            v += vals_sum[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            v += vals_sum[i];
+        }
+        v = subgroupAdd(v);
+    }
+    return v;
+}
+#else
 shared FLOAT_TYPE vals[BLOCK_SIZE];
+
+FLOAT_TYPE wg_reduce_max(FLOAT_TYPE v) {
+    const uint tid = gl_LocalInvocationID.x;
+    vals[tid] = v;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            vals[tid] = max(vals[tid], vals[tid + s]);
+        }
+        barrier();
+    }
+    v = vals[0];
+    barrier();
+    return v;
+}
+
+FLOAT_TYPE wg_reduce_sum(FLOAT_TYPE v) {
+    const uint tid = gl_LocalInvocationID.x;
+    vals[tid] = v;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            vals[tid] += vals[tid + s];
+        }
+        barrier();
+    }
+    return vals[0];
+}
+#endif
 
 // num_iters is the number of BLOCK_SIZE loop iterations we need to iterate
 // over all the columns. The main function tries to pass a constant here,
 // as if it were a template function, to allow unrolling.
 void soft_max(uint num_iters) {
+    const uint first_row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x * ROWS_PER_WG;
+    if (first_row >= p.nrows_x) {
+        return;
+    }
+
+#if USE_SUBGROUP_OPS && USE_SINGLE_SUBGROUP
+    const uint tid = gl_SubgroupInvocationID;
+    const uint rowx = first_row + gl_SubgroupID;
+    // Keep the whole workgroup in both reductions, even in a partial last workgroup.
+    const uint ncols = rowx < p.nrows_x ? p.KX : 0u;
+#else
     const uint tid = gl_LocalInvocationID.x;
-    const uint rowx = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+    const uint rowx = first_row;
+    const uint ncols = p.KX;
+#endif
 
     const uint32_t i03 = rowx / (p.ne01 * p.ne02);
     const uint32_t i02 = (rowx - i03 * p.ne01 * p.ne02) / p.ne01;
@@ -49,10 +158,6 @@ void soft_max(uint num_iters) {
     uint rowy_start = 0;
     if (p.KY > 0) {
         rowy_start = i01 * p.nb11 + (i02 % p.ne12) * p.nb12 + (i03 % p.ne13) * p.nb13;
-    }
-
-    if (rowx >= p.nrows_x) {
-        return;
     }
 
     float slope = 1.0f;
@@ -68,7 +173,7 @@ void soft_max(uint num_iters) {
     }
 
     // Find max
-    FLOAT_TYPE max_val = p.has_sinks == 0 ? uintBitsToFloat(0xFF800000) : data_c[i02];
+    FLOAT_TYPE max_val = (ncols == 0u || p.has_sinks == 0) ? FLOAT_TYPE(NEG_INF) : FLOAT_TYPE(data_c[i02]);
 
     // Cache values while we compute the max, so we don't need to read them
     // again when we're ready to compute exp(x-max).
@@ -79,18 +184,18 @@ void soft_max(uint num_iters) {
         const uint col = col0 + tid;
 
         FLOAT_TYPE a = FLOAT_TYPE(0);
-        if (col < p.KX) {
+        if (col < ncols) {
             a = data_a[rowx * p.KX + col];
         }
 
         FLOAT_TYPE b = FLOAT_TYPE(0);
-        if (p.KY > 0 && col < p.KX) {
+        if (p.KY > 0 && col < ncols) {
             b = data_b[rowy_start + col];
         }
 
         FLOAT_TYPE v = a * p.scale + slope * b;
 
-        if (col < p.KX) {
+        if (col < ncols) {
             max_val = max(max_val, v);
         }
 
@@ -100,17 +205,7 @@ void soft_max(uint num_iters) {
     }
 
     // reduce across the workgroup
-    vals[tid] = max_val;
-    barrier();
-    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            vals[tid] = max(vals[tid], vals[tid + s]);
-        }
-        barrier();
-    }
-
-    max_val = vals[0];
-    barrier();
+    max_val = wg_reduce_max(max_val);
 
     FLOAT_TYPE sum = FLOAT_TYPE(0.0f);
 
@@ -118,7 +213,7 @@ void soft_max(uint num_iters) {
     [[unroll]] for (uint col0 = 0, idx = 0; idx < num_iters; col0 += BLOCK_SIZE, ++idx) {
         const uint col = col0 + tid;
 
-        if (col >= p.KX) {
+        if (col >= ncols) {
             break;
         }
 
@@ -140,15 +235,10 @@ void soft_max(uint num_iters) {
     }
 
     // reduce across the workgroup
-    vals[tid] = sum;
-    barrier();
-    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            vals[tid] += vals[tid + s];
-        }
-        barrier();
+    sum = wg_reduce_sum(sum);
+    if (ncols == 0u) {
+        return;
     }
-    sum = vals[0];
 
     if (p.has_sinks != 0) {
         sum += FLOAT_TYPE(exp(FLOAT_TYPE(data_c[i02]) - max_val));
@@ -159,7 +249,7 @@ void soft_max(uint num_iters) {
     [[unroll]] for (uint col0 = 0, idx = 0; idx < num_iters; col0 += BLOCK_SIZE, ++idx) {
         const uint col = col0 + tid;
 
-        if (col >= p.KX) {
+        if (col >= ncols) {
             continue;
         }
 
