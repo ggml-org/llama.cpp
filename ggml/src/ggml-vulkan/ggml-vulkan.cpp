@@ -10632,10 +10632,8 @@ static bool ggml_vk_moe_bias_ok(const ggml_tensor * add_id) {
            ggml_is_contiguous(add_id->src[1]);
 }
 
-// Whether the MoE kernel for mm uses integer dot products. The activations have to be quantized first, which takes about as long
-// for 8 tokens as for one. So for a single token this is only faster for the smallest types, where the arithmetic takes most of
-// the time. Only measured on NVIDIA.
-static bool ggml_vk_moe_use_int8(const vk_device & device, const ggml_tensor * mm) {
+// On NVIDIA, only the smallest quants offset the cost of quantizing a single token.
+static bool ggml_vk_moe_use_int8(const vk_device & device, const ggml_tensor * mm, const ggml_tensor * up = nullptr) {
     size_t len;
     const char * data;
     const ggml_type type = mm->src[0]->type;
@@ -10644,10 +10642,10 @@ static bool ggml_vk_moe_use_int8(const vk_device & device, const ggml_tensor * m
         return false;
     }
     // The kernels assign 16 lanes to each weight block.
-    return device->integer_dot_signed &&
+    return mm->type == GGML_TYPE_F32 && device->integer_dot_product && device->integer_dot_signed &&
            device->subgroup_size >= 16 &&
            (device->mmvq_mode == 1 || (device->mmvq_mode == 0 && device->vendor_id == VK_VENDOR_ID_NVIDIA)) &&
-           ggml_vk_src1_prec_allows_q8(mm) &&
+           ggml_vk_src1_prec_allows_q8(mm) && (!up || ggml_vk_src1_prec_allows_q8(up)) &&
            ggml_vk_moe_vec_int8_shader(type, len, data);
 }
 
@@ -10655,9 +10653,6 @@ static bool ggml_vk_moe_use_int8(const vk_device & device, const ggml_tensor * m
 // sum was faster up to 8 tokens. gate+up was faster up to 8 tokens with integer dot products, and up to 2 without. With more
 // tokens, the separate gate and up mat-vecs, which run concurrently, are faster.
 static constexpr int64_t VK_MOE_SUM_MAX_TOKENS = 8;
-static int64_t ggml_vk_moe_gate_up_max_tokens(const vk_device & device, const ggml_tensor * mm) {
-    return ggml_vk_moe_use_int8(device, mm) ? 8 : 2;
-}
 
 static bool ggml_vk_moe_vec_supported(const ggml_backend_vk_context * ctx, const ggml_tensor * mm) {
     const ggml_tensor * a = mm->src[0];
@@ -10902,17 +10897,18 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         const ggml_tensor * up = cgraph->nodes[node_idx + (bias ? 2 : 1)];
         const ggml_tensor * sg = ggml_get_src_scale(mm, 0);
         const ggml_tensor * su = ggml_get_src_scale(up, 0);
-        // Fused gate+up was slower when the regular mat-vec used MMVQ and the fused kernel didn't use integer dot products.
+        // Skip float gate+up fusion if the single-token heuristic favors MMVQ for either projection.
         const ggml_tensor * a = mm->src[0];
-        if (!ggml_vk_moe_use_int8(ctx->device, mm) &&
-            ctx->device->integer_dot_signed &&
-            ggml_vk_src1_prec_allows_q8(mm) &&
+        const bool use_int8 = ggml_vk_moe_use_int8(ctx->device, mm, up);
+        if (!use_int8 && ctx->device->integer_dot_product && ctx->device->integer_dot_signed &&
+            (ggml_vk_src1_prec_allows_q8(mm) || ggml_vk_src1_prec_allows_q8(up)) &&
             ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type)) {
             return false;
         }
+        const int64_t max_tokens = use_int8 ? 8 : 2;
         // Fused gate+up was slower for dense FFNs with n_ff > n_embd.
         // Both projections use the same shader and must match in weight type, shape and scale layout.
-        return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= ggml_vk_moe_gate_up_max_tokens(ctx->device, mm) : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
+        return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= max_tokens : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
                ggml_vk_moe_vec_supported(ctx, up) &&
                up->src[0]->type == mm->src[0]->type &&
                ggml_are_same_shape(up->src[0], mm->src[0]) &&
@@ -10987,7 +10983,7 @@ static const ggml_tensor * ggml_vk_moe_vec_scale(const ggml_tensor * mm, uint32_
 }
 
 // Quantizes the activations b to q8_1 in the scratch buffer, unless it already holds them.
-static vk_subbuffer ggml_vk_moe_quantize_b(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * b) {
+static vk_subbuffer ggml_vk_quantize_b(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * b) {
     vk_pipeline to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, b->type);
     const uint64_t n = ggml_nelements(b);
     const uint64_t size = ggml_vk_align_size(n, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
@@ -11043,7 +11039,7 @@ static void ggml_vk_moe_down_sum(ggml_backend_vk_context * ctx, vk_context & sub
     const vk_subbuffer bias_buf = ggml_vk_moe_subbuffer(ctx, add_id ? add_id->src[1] : nullptr, pc.bias_offset0, b_buf);
     const vk_subbuffer scale_buf = ggml_vk_moe_subbuffer(ctx, weight_scale, pc.scale_offset0, b_buf);
     vk_pipeline pipeline = ggml_vk_moe_vec_pipeline(ctx, key);
-    const vk_subbuffer b_in = key.int8 ? ggml_vk_moe_quantize_b(ctx, subctx, b) : b_buf;
+    const vk_subbuffer b_in = key.int8 ? ggml_vk_quantize_b(ctx, subctx, b) : b_buf;
     // The sum doesn't use the bindings of the up projection.
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { b_in, ggml_vk_tensor_subbuffer(ctx, ids), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, w),
@@ -11086,7 +11082,7 @@ static void ggml_vk_moe_gate_up(ggml_backend_vk_context * ctx, vk_context & subc
 
     const vk_moe_vec_key key = { a->type, b->type, dst->type, (uint32_t)a->ne[0], 0, (int32_t)ggml_get_glu_op(dst), bias_g != nullptr,
                                  ggml_vk_moe_gate_up_ksplit(ids == nullptr),
-                                 ggml_vk_moe_use_int8(ctx->device, mm) && ggml_vk_moe_use_int8(ctx->device, up) };
+                                 ggml_vk_moe_use_int8(ctx->device, mm, up) };
     const vk_moe_vec_config c = ggml_vk_moe_vec_config(key.sum_slots);
     GGML_ASSERT(pc.M % c.rows == 0);
     // KSPLIT subgroups for every ROWS gate rows of an expert, and KSPLIT for the up rows.
@@ -11100,7 +11096,7 @@ static void ggml_vk_moe_gate_up(ggml_backend_vk_context * ctx, vk_context & subc
     const vk_subbuffer scale_buf = ggml_vk_moe_subbuffer(ctx, weight_scale, pc.scale_offset0, b_buf);
     const vk_subbuffer up_scale_buf = ggml_vk_moe_subbuffer(ctx, up_scale, pc.scale_offset1, b_buf);
     vk_pipeline pipeline = ggml_vk_moe_vec_pipeline(ctx, key);
-    const vk_subbuffer b_in = key.int8 ? ggml_vk_moe_quantize_b(ctx, subctx, b) : b_buf;
+    const vk_subbuffer b_in = key.int8 ? ggml_vk_quantize_b(ctx, subctx, b) : b_buf;
     // gate+up doesn't use the routing weights.
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { b_in, ids ? ggml_vk_tensor_subbuffer(ctx, ids) : b_buf, ggml_vk_tensor_subbuffer(ctx, dst), b_buf,

@@ -6,8 +6,7 @@
 
 // A lane multiplies PARTS parts of a block, each with PART_WORDS words that have the same scale. It uses all bits of the bytes that it
 // loads. So for the types that store the values of several groups in the same bytes, the parts are in these groups.
-// Part n is in the group (part_quad() << 2) | part_group(), and part_pair() is its first pair of words. With an addition instead of the
-// or, the NVIDIA compiler doesn't see which parts are in the same bytes, and loads them more than once.
+// Part n is in the group (part_quad() << 2) | part_group(), and part_pair() is its first pair of words.
 #if defined(DATA_A_Q2_K) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
 #define BLOCK_LANES 16
 #define PARTS 4
@@ -87,8 +86,7 @@ void rows_dot_int8(const bool up, const uint ib_first, const uint b_base, const 
     const uint nb = K / QUANT_K;                    // blocks per row
     const uint bps = ROW_LANES / BLOCK_LANES;       // blocks per step
     const uint l = lane % BLOCK_LANES;
-    // decode_a() returns the two words of a pair. For the types with one word per part, the second one is the first one of an address
-    // 4 bytes further, and the other word isn't loaded.
+    // With one word per part, adjacent lanes split a pair. Odd lanes start 4 bytes later so both lanes get their word in q.x.
     const uint word = PART_WORDS == 1 ? l % 2 : 0;
     [[unroll]] for (uint step = 0; step < (nb + bps - 1) / bps; ++step) {
         const uint bk = step * bps + lane / BLOCK_LANES;
