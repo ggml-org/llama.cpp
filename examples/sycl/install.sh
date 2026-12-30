@@ -13,7 +13,6 @@ MARKER_BEGIN="# >>> llama.cpp SYCL installer >>>"
 MARKER_END="# <<< llama.cpp SYCL installer <<<"
 
 VERSION=""
-VARIANT="auto"
 INSTALL_DIR="${DEFAULT_INSTALL_DIR}"
 BIN_LINK_DIR="${DEFAULT_BIN_LINK_DIR}"
 UPDATE_PATH=1
@@ -30,8 +29,6 @@ or remove a previous installation.
 
 Options:
   -v, --version <tag>       Release tag to install (e.g. b13801). Default: latest SYCL release.
-      --variant <mode>      Ubuntu SYCL package variant: auto (default), fp16, or fp32.
-                            'auto' prefers a unified sycl package if available, otherwise fp16.
   -d, --dir <path>          Installation directory (default: ${DEFAULT_INSTALL_DIR}).
       --bin-dir <path>      Symlink directory on PATH (default: ${DEFAULT_BIN_LINK_DIR}).
       --no-path             Do not modify shell profile PATH entries or create symlinks.
@@ -41,9 +38,10 @@ Options:
   -h, --help                Show this help message and exit.
 
 Notes:
+  - Selects the unified Ubuntu SYCL package when available, otherwise the fp32 SYCL package.
+  - Queries https://github.com directly (no api.github.com calls) to avoid shared-proxy rate limits.
   - Ubuntu SYCL binary packages require matching Intel GPU drivers and Intel oneAPI runtime
-    libraries (source /opt/intel/oneapi/setvars.sh before running llama-cli / llama-server).
-  - After installation, download a GGUF model and launch llama-cli or llama-server manually.
+    libraries (source /opt/intel/oneapi/setvars.sh before running llama).
 EOF
 }
 
@@ -75,15 +73,6 @@ while [[ $# -gt 0 ]]; do
         -v|--version)
             [[ $# -ge 2 ]] || die "Missing value for $1"
             VERSION="$2"
-            shift 2
-            ;;
-        --variant)
-            [[ $# -ge 2 ]] || die "Missing value for $1"
-            VARIANT="$2"
-            case "${VARIANT}" in
-                auto|fp16|fp32) ;;
-                *) die "Invalid --variant '${VARIANT}' (expected: auto, fp16, fp32)" ;;
-            esac
             shift 2
             ;;
         -d|--dir)
@@ -174,120 +163,111 @@ fi
 need_cmd curl
 need_cmd tar
 
-resolve_release() {
-    local api_url
-    if [[ -n "${VERSION}" ]]; then
-        api_url="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
-    else
-        # llama.cpp publishes binary b-tags as pre-releases; query recent releases directly.
-        api_url="https://api.github.com/repos/${REPO}/releases?per_page=25"
+find_asset_in_tag() {
+    local tag="$1"
+    local assets_url="https://github.com/${REPO}/releases/expanded_assets/${tag}"
+    local html_tmp
+    html_tmp="$(mktemp)"
+
+    if ! curl -fsSL -H "User-Agent: llama.cpp-sycl-installer" "${assets_url}" -o "${html_tmp}"; then
+        rm -f "${html_tmp}"
+        return 1
     fi
 
-    local json_tmp
-    json_tmp="$(mktemp)"
-    local curl_args=(-fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: llama.cpp-sycl-installer")
-    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-        curl_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-    fi
-
-    if ! curl "${curl_args[@]}" "${api_url}" -o "${json_tmp}"; then
-        rm -f "${json_tmp}"
-        die "Failed to query GitHub releases API (${api_url}). Check network or --version tag."
-    fi
-
-    local resolved=""
-    if command -v python3 >/dev/null 2>&1; then
-        resolved="$(python3 - "${json_tmp}" "${VARIANT}" <<'PY'
-import json, re, sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    data = json.load(f)
-variant = sys.argv[2]
-
-releases = data if isinstance(data, list) else [data]
-
-if variant == "auto":
-    patterns = [
-        r"^llama-.*-bin-ubuntu-sycl-x64\.tar\.(gz|xz|zst)$",
-        r"^llama-.*-bin-ubuntu-sycl-fp16-x64\.tar\.(gz|xz|zst)$",
-        r"^llama-.*-bin-ubuntu-sycl-fp32-x64\.tar\.(gz|xz|zst)$",
-    ]
-elif variant == "fp16":
-    patterns = [
-        r"^llama-.*-bin-ubuntu-sycl-fp16-x64\.tar\.(gz|xz|zst)$",
-        r"^llama-.*-bin-ubuntu-sycl-x64\.tar\.(gz|xz|zst)$",
-    ]
-else:
-    patterns = [
-        r"^llama-.*-bin-ubuntu-sycl-fp32-x64\.tar\.(gz|xz|zst)$",
-        r"^llama-.*-bin-ubuntu-sycl-x64\.tar\.(gz|xz|zst)$",
-    ]
-
-for rel in releases:
-    if not isinstance(rel, dict) or rel.get("draft"):
-        continue
-    tag = rel.get("tag_name", "")
-    assets = rel.get("assets") or []
-    for pat in patterns:
-        for asset in assets:
-            name = asset.get("name", "")
-            url = asset.get("browser_download_url", "")
-            if re.match(pat, name) and url:
-                print(f"{tag}\t{name}\t{url}")
-                sys.exit(0)
-sys.exit(1)
-PY
-        )" || true
-    else
-        # Fallback without python3: extract matching browser_download_url directly.
-        local pat
-        case "${VARIANT}" in
-            auto) pat='https://github\.com/[^"]*bin-ubuntu-sycl(-fp16)?-x64\.tar\.gz' ;;
-            fp16) pat='https://github\.com/[^"]*bin-ubuntu-sycl(-fp16)?-x64\.tar\.gz' ;;
-            fp32) pat='https://github\.com/[^"]*bin-ubuntu-sycl-fp32-x64\.tar\.gz' ;;
-        esac
-        local url
-        url="$(grep -Eo "${pat}" "${json_tmp}" | head -n 1 || true)"
-        if [[ -n "${url}" ]]; then
-            local name tag
-            name="$(basename "${url}")"
-            tag="$(printf '%s' "${url}" | sed -E 's#.*/releases/download/([^/]+)/.*#\1#')"
-            resolved="${tag}"$'\t'"${name}"$'\t'"${url}"
+    local pat rel_path=""
+    for pat in \
+        "/${REPO}/releases/download/[^\"<> ]+/llama-[^\"<> ]*-bin-ubuntu-sycl-x64\\.tar\\.(gz|xz|zst)" \
+        "/${REPO}/releases/download/[^\"<> ]+/llama-[^\"<> ]*-bin-ubuntu-sycl-fp32-x64\\.tar\\.(gz|xz|zst)"; do
+        rel_path="$(grep -Eo "${pat}" "${html_tmp}" | head -n 1 || true)"
+        if [[ -n "${rel_path}" ]]; then
+            break
         fi
+    done
+
+    rm -f "${html_tmp}"
+    [[ -n "${rel_path}" ]] || return 1
+
+    local name
+    name="$(basename "${rel_path}")"
+    printf '%s\t%s\thttps://github.com%s\n' "${tag}" "${name}" "${rel_path}"
+    return 0
+}
+
+resolve_release() {
+    local resolved=""
+    if [[ -n "${VERSION}" ]]; then
+        resolved="$(find_asset_in_tag "${VERSION}" || true)"
+        [[ -n "${resolved}" ]] || die "No Ubuntu SYCL (unified or fp32) package found for tag '${VERSION}' on https://github.com/${REPO}/releases."
+        printf '%s\n' "${resolved}"
+        return 0
     fi
 
-    rm -f "${json_tmp}"
-    [[ -n "${resolved}" ]] || die "No Ubuntu SYCL release package found (version='${VERSION:-latest}', variant='${VARIANT}')."
-    printf '%s\n' "${resolved}"
+    # Query github.com release pages directly so shared proxies do not hit api.github.com rate limits.
+    local releases_url="https://github.com/${REPO}/releases"
+    local page_tmp
+    page_tmp="$(mktemp)"
+    if ! curl -fsSL -H "User-Agent: llama.cpp-sycl-installer" "${releases_url}" -o "${page_tmp}"; then
+        rm -f "${page_tmp}"
+        die "Failed to fetch ${releases_url}. Check network or proxy settings."
+    fi
+
+    local tags=()
+    local tag
+    while IFS= read -r tag; do
+        [[ -n "${tag}" ]] || continue
+        tags+=("${tag}")
+    done < <(grep -Eo "/${REPO}/releases/tag/[A-Za-z0-9._-]+" "${page_tmp}" | sed -E 's#.*/tag/##' | awk '!seen[$0]++')
+    rm -f "${page_tmp}"
+
+    local checked=0
+    for tag in "${tags[@]}"; do
+        if resolved="$(find_asset_in_tag "${tag}")"; then
+            printf '%s\n' "${resolved}"
+            return 0
+        fi
+        checked=$((checked + 1))
+        if [[ "${checked}" -ge 15 ]]; then
+            break
+        fi
+    done
+
+    die "No Ubuntu SYCL (unified or fp32) release package found in recent releases on https://github.com/${REPO}/releases."
+}
+
+run_with_oneapi() {
+    if [[ -f /opt/intel/oneapi/setvars.sh ]]; then
+        # Run in subshell so setvars.sh cannot alter installer environment.
+        (
+            set +u
+            # shellcheck disable=SC1091
+            source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
+            "$@" 2>/dev/null
+        )
+    else
+        "$@" 2>/dev/null
+    fi
 }
 
 detect_gpus() {
     log "Detecting Intel/SYCL GPUs..."
-    local ls_dev="${INSTALL_DIR}/bin/llama-ls-sycl-device"
-    if [[ ! -x "${ls_dev}" && -x "${INSTALL_DIR}/llama-ls-sycl-device" ]]; then
-        ls_dev="${INSTALL_DIR}/llama-ls-sycl-device"
+    local llama_bin=""
+    local llama_args=()
+
+    if [[ -x "${BIN_DIR}/llama" ]]; then
+        llama_bin="${BIN_DIR}/llama"
+        llama_args=(cli --list-devices)
+    elif [[ -x "${BIN_DIR}/llama-cli" ]]; then
+        llama_bin="${BIN_DIR}/llama-cli"
+        llama_args=(--list-devices)
     fi
 
-    if [[ -x "${ls_dev}" ]]; then
+    if [[ -n "${llama_bin}" ]]; then
         local sycl_out=""
-        if [[ -f /opt/intel/oneapi/setvars.sh ]]; then
-            # Run in subshell so setvars.sh cannot alter installer environment.
-            if sycl_out="$(
-                set +u
-                # shellcheck disable=SC1091
-                source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
-                "${ls_dev}" 2>/dev/null
-            )"; then
-                printf '%s\n' "${sycl_out}"
-                return 0
-            fi
-        else
-            if sycl_out="$("${ls_dev}" 2>/dev/null)"; then
-                printf '%s\n' "${sycl_out}"
-                return 0
-            fi
+        if sycl_out="$(run_with_oneapi "${llama_bin}" "${llama_args[@]}")" && [[ -n "${sycl_out}" ]]; then
+            printf '%s\n' "${sycl_out}"
+            return 0
         fi
-        log "llama-ls-sycl-device could not run (load Intel oneAPI via 'source /opt/intel/oneapi/setvars.sh' first); falling back to system GPU detection."
+        log "$(basename "${llama_bin}") ${llama_args[*]} could not list SYCL devices (load Intel oneAPI via 'source /opt/intel/oneapi/setvars.sh' first); falling back to system GPU detection."
     fi
 
     if command -v sycl-ls >/dev/null 2>&1; then
@@ -304,7 +284,7 @@ detect_gpus() {
             log "No GPU devices reported by lspci."
         fi
     else
-        log "Skipping GPU detection (neither llama-ls-sycl-device, sycl-ls, nor lspci runnable)."
+        log "Skipping GPU detection (neither llama, sycl-ls, nor lspci runnable)."
     fi
 }
 
@@ -315,7 +295,7 @@ update_shell_path() {
     local manifest="${INSTALL_DIR}/.installed-symlinks"
     : > "${manifest}"
     local exe
-    for exe in "${target_bin}"/llama-*; do
+    for exe in "${target_bin}/llama" "${target_bin}"/llama-*; do
         [[ -f "${exe}" && -x "${exe}" ]] || continue
         local name
         name="$(basename "${exe}")"
@@ -340,7 +320,7 @@ update_shell_path() {
         printf '%s\n' "${MARKER_END}"
     } >> "${rc_file}"
 
-    log "Linked llama-* tools in ${BIN_LINK_DIR} and updated ${rc_file}"
+    log "Linked llama tools in ${BIN_LINK_DIR} and updated ${rc_file}"
 }
 
 validate_install_dir "${INSTALL_DIR}"
@@ -405,9 +385,10 @@ Next steps:
   1. Ensure Intel GPU drivers and oneAPI runtime are loaded:
        source /opt/intel/oneapi/setvars.sh
   2. Reload your shell (or run: export PATH="${BIN_DIR}:\$PATH")
-  3. Download a GGUF model and run llama.cpp manually, for example:
-       llama-cli -m /path/to/model.gguf -ngl 99 -p "Hello"
-       llama-server -m /path/to/model.gguf -ngl 99 --port 8080
+  3. List devices or run a GGUF model, for example:
+       llama cli --list-devices
+       llama cli -m /path/to/model.gguf -ngl 99 -p "Hello"
+       llama server -m /path/to/model.gguf -ngl 99 --port 8080
 
 To uninstall later:
   $(basename "$0") --remove --dir "${INSTALL_DIR}"

@@ -4,14 +4,29 @@ Download and install the official llama.cpp SYCL binary release package on Windo
 
 .DESCRIPTION
 Downloads the latest (or specified) official llama.cpp Windows SYCL release archive
-from GitHub Releases, extracts it locally, optionally adds it to the user PATH, and
-optionally detects installed GPUs. Also supports clean removal via -Remove.
+directly from https://github.com (without api.github.com calls so shared proxies do
+not hit unauthenticated API rate limits), extracts it locally, optionally updates
+User PATH, and detects GPUs via `llama cli --list-devices`.
+
+Two installation modes are supported:
+- Default (`%LOCALAPPDATA%\Microsoft\WindowsApps`): installs SYCL binaries into the
+  Microsoft Store llama.cpp target folder so SYCL replaces `llama.exe` and can be
+  started from the llama.cpp toolbar. Tracks installed files in a manifest so
+  `-Remove` only deletes SYCL-installed files and never touches other WindowsApps
+  entries.
+- Standalone (`-Standalone` or custom `-InstallDir`): installs into a dedicated
+  directory (`%LOCALAPPDATA%\llama.cpp-sycl` by default) for manual startup.
 
 .PARAMETER Version
 Release tag to install (e.g. b13801). Defaults to the latest release containing a Windows SYCL asset.
 
 .PARAMETER InstallDir
-Destination directory. Defaults to %LOCALAPPDATA%\llama.cpp-sycl.
+Destination directory. Defaults to `%LOCALAPPDATA%\Microsoft\WindowsApps` (or
+`%LOCALAPPDATA%\llama.cpp-sycl` when `-Standalone` is passed).
+
+.PARAMETER Standalone
+Install into a dedicated `%LOCALAPPDATA%\llama.cpp-sycl` directory instead of
+`%LOCALAPPDATA%\Microsoft\WindowsApps`.
 
 .PARAMETER NoPath
 Skip updating the current user's PATH environment variable.
@@ -23,11 +38,16 @@ Skip optional GPU detection after installation.
 Resolve the release asset and display planned actions without downloading or modifying files.
 
 .PARAMETER Remove
-Uninstall llama.cpp SYCL binaries and remove the managed user PATH entry.
+Uninstall llama.cpp SYCL binaries cleanly (manifest-scoped for shared folders like
+WindowsApps, or full directory removal for standalone installs).
 
 .EXAMPLE
 .\install.ps1
-Installs the latest Windows SYCL binary release to %LOCALAPPDATA%\llama.cpp-sycl.
+Installs the latest Windows SYCL binary release into %LOCALAPPDATA%\Microsoft\WindowsApps.
+
+.EXAMPLE
+.\install.ps1 -Standalone
+Installs the latest Windows SYCL binary release into %LOCALAPPDATA%\llama.cpp-sycl.
 
 .EXAMPLE
 .\install.ps1 -Version b13801
@@ -35,7 +55,7 @@ Installs a specific release tag.
 
 .EXAMPLE
 .\install.ps1 -Remove
-Uninstalls llama.cpp SYCL binaries and cleans up the user PATH.
+Uninstalls llama.cpp SYCL binaries installed by this script.
 #>
 [CmdletBinding()]
 param(
@@ -43,8 +63,9 @@ param(
     [string]$Version = "",
 
     [Alias("d")]
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "llama.cpp-sycl"),
+    [string]$InstallDir = "",
 
+    [switch]$Standalone,
     [switch]$NoPath,
     [switch]$NoGpuDetect,
     [switch]$DryRun,
@@ -56,10 +77,29 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Repo = "ggml-org/llama.cpp"
+$WindowsAppsDir = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps"
+$StandaloneDir  = Join-Path $env:LOCALAPPDATA "llama.cpp-sycl"
+$StateDir       = Join-Path $env:LOCALAPPDATA "llama.cpp-sycl-state"
+
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = if ($Standalone) { $StandaloneDir } else { $WindowsAppsDir }
+}
 
 function Write-Log {
     param([string]$Message)
     Write-Host "[llama-sycl] $Message"
+}
+
+function Get-NormalizedPath {
+    param([string]$PathValue)
+    return [System.IO.Path]::GetFullPath($PathValue).TrimEnd('\')
+}
+
+function Test-IsSharedInstallDir {
+    param([string]$PathToCheck)
+    $full = Get-NormalizedPath $PathToCheck
+    $winApps = Get-NormalizedPath $WindowsAppsDir
+    return ($full -ieq $winApps)
 }
 
 function Assert-SafeInstallDir {
@@ -68,18 +108,26 @@ function Assert-SafeInstallDir {
     if ([string]::IsNullOrWhiteSpace($PathToCheck)) {
         throw "Install directory cannot be empty."
     }
-    $full = [System.IO.Path]::GetFullPath($PathToCheck).TrimEnd('\')
+    $full = Get-NormalizedPath $PathToCheck
     $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
     $unsafe = @(
         $root,
         $env:USERPROFILE,
         $env:LOCALAPPDATA,
         $env:SystemRoot
-    ) | Where-Object { $_ } | ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\') }
+    ) | Where-Object { $_ } | ForEach-Object { Get-NormalizedPath $_ }
 
     if ($unsafe -icontains $full) {
         throw "Refusing to use unsafe install directory: $PathToCheck"
     }
+}
+
+function Get-ManifestPath {
+    param([string]$TargetDir)
+    if (Test-IsSharedInstallDir $TargetDir) {
+        return Join-Path $StateDir "windowsapps-manifest.txt"
+    }
+    return Join-Path $TargetDir ".llama-sycl-manifest.txt"
 }
 
 function Show-Usage {
@@ -127,6 +175,26 @@ function Invoke-Uninstall {
     Assert-SafeInstallDir -PathToCheck $InstallDir
     Write-Log "Removing llama.cpp SYCL installation from $InstallDir"
 
+    if (Test-IsSharedInstallDir $InstallDir) {
+        $manifest = Get-ManifestPath -TargetDir $InstallDir
+        if (Test-Path $manifest) {
+            $removed = 0
+            Get-Content -Path $manifest | Where-Object { $_ -and $_.Trim() -ne "" } | ForEach-Object {
+                $itemPath = Join-Path $InstallDir $_
+                if (Test-Path $itemPath) {
+                    Remove-Item -Path $itemPath -Force -ErrorAction SilentlyContinue
+                    $removed++
+                }
+            }
+            Remove-Item -Path $manifest -Force -ErrorAction SilentlyContinue
+            Write-Log "Removed $removed SYCL file(s) from $InstallDir (left unrelated WindowsApps entries intact)."
+        } else {
+            Write-Log "No SYCL manifest found for $InstallDir; nothing deleted to keep WindowsApps safe."
+        }
+        Write-Log "Uninstall complete."
+        return
+    }
+
     $binCandidate = Join-Path $InstallDir "bin"
     Update-UserPath -Entry $binCandidate -Action Remove
     Update-UserPath -Entry $InstallDir -Action Remove
@@ -146,57 +214,91 @@ if ($Remove) {
     exit 0
 }
 
+function Get-WebContent {
+    param([string]$Uri)
+    $headers = @{ "User-Agent" = "llama.cpp-sycl-installer" }
+    $resp = Invoke-WebRequest -Uri $Uri -Headers $headers -UseBasicParsing
+    return $resp.Content
+}
+
+function Find-SyclAssetInTag {
+    param([string]$Tag)
+
+    $assetsUrl = "https://github.com/$Repo/releases/expanded_assets/$Tag"
+    try {
+        $html = Get-WebContent -Uri $assetsUrl
+    } catch {
+        return $null
+    }
+
+    $pattern = "/$([regex]::Escape($Repo))/releases/download/[^`"<> ]+/llama-[^`"<> ]*-bin-win-sycl-x64\.zip"
+    $m = [regex]::Match($html, $pattern)
+    if ($m.Success) {
+        $relPath = $m.Value
+        return [PSCustomObject]@{
+            Tag         = $Tag
+            AssetName   = [System.IO.Path]::GetFileName($relPath)
+            DownloadUrl = "https://github.com$relPath"
+        }
+    }
+    return $null
+}
+
 function Resolve-SyclRelease {
     param([string]$RequestedVersion)
 
-    $headers = @{
-        "Accept"     = "application/vnd.github+json"
-        "User-Agent" = "llama.cpp-sycl-installer"
-    }
-    if ($env:GITHUB_TOKEN) {
-        $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
-    }
-
     if ($RequestedVersion) {
-        $apiUrl = "https://api.github.com/repos/$Repo/releases/tags/$RequestedVersion"
-        $resp = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get
-        $releases = @($resp)
-    } else {
-        # llama.cpp publishes binary b-tags as pre-releases; query recent releases directly.
-        $apiUrl = "https://api.github.com/repos/$Repo/releases?per_page=25"
-        $raw = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get
-        # Unwrap cleanly across both Windows PowerShell 5.1 and PowerShell 7+.
-        $releases = @($raw | ForEach-Object { $_ })
+        $found = Find-SyclAssetInTag -Tag $RequestedVersion
+        if ($found) { return $found }
+        throw "No Windows SYCL release package found for tag '$RequestedVersion' on https://github.com/$Repo/releases."
     }
 
-    $pattern = '^llama-.*-bin-win-sycl-x64\.zip$'
-    foreach ($rel in $releases) {
-        if ($rel.draft) { continue }
-        foreach ($asset in @($rel.assets)) {
-            if ($asset.name -match $pattern -and $asset.browser_download_url) {
-                return [PSCustomObject]@{
-                    Tag         = $rel.tag_name
-                    AssetName   = $asset.name
-                    DownloadUrl = $asset.browser_download_url
-                }
-            }
+    # Query github.com directly so shared proxies do not hit api.github.com rate limits.
+    $releasesUrl = "https://github.com/$Repo/releases"
+    $html = Get-WebContent -Uri $releasesUrl
+    $tagPattern = "/$([regex]::Escape($Repo))/releases/tag/([A-Za-z0-9._-]+)"
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $tags = @()
+    foreach ($m in [regex]::Matches($html, $tagPattern)) {
+        $t = $m.Groups[1].Value
+        if ($seen.Add($t)) {
+            $tags += $t
         }
     }
 
-    $verLabel = if ($RequestedVersion) { $RequestedVersion } else { "latest" }
-    throw "No Windows SYCL release package found (Version='$verLabel')."
+    $checked = 0
+    foreach ($tag in $tags) {
+        $found = Find-SyclAssetInTag -Tag $tag
+        if ($found) { return $found }
+        $checked++
+        if ($checked -ge 15) { break }
+    }
+
+    throw "No Windows SYCL release package found in recent releases on https://github.com/$Repo/releases."
 }
 
 function Invoke-GpuDetection {
     param([string]$BinDir)
 
     Write-Log "Detecting Intel/SYCL GPUs..."
-    $lsDev = Join-Path $BinDir "llama-ls-sycl-device.exe"
-    if (Test-Path $lsDev) {
+    $llamaExe = Join-Path $BinDir "llama.exe"
+    $llamaCliExe = Join-Path $BinDir "llama-cli.exe"
+    $cmdExe = $null
+    $cmdArgs = @()
+
+    if (Test-Path $llamaExe) {
+        $cmdExe = $llamaExe
+        $cmdArgs = @("cli", "--list-devices")
+    } elseif (Test-Path $llamaCliExe) {
+        $cmdExe = $llamaCliExe
+        $cmdArgs = @("--list-devices")
+    }
+
+    if ($cmdExe) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $lsOut = & $lsDev 2>$null
+            $lsOut = & $cmdExe @cmdArgs 2>$null
             if ($LASTEXITCODE -eq 0 -and $lsOut) {
                 $lsOut | Write-Host
                 return
@@ -206,7 +308,7 @@ function Invoke-GpuDetection {
         } finally {
             $ErrorActionPreference = $prevEap
         }
-        Write-Log "llama-ls-sycl-device.exe could not list SYCL devices; falling back to Windows GPU detection."
+        Write-Log "$([System.IO.Path]::GetFileName($cmdExe)) $($cmdArgs -join ' ') could not list SYCL devices; falling back to Windows GPU detection."
     }
 
     try {
@@ -223,7 +325,11 @@ function Invoke-GpuDetection {
 }
 
 Assert-SafeInstallDir -PathToCheck $InstallDir
+$isSharedDir = Test-IsSharedInstallDir $InstallDir
 $resolved = Resolve-SyclRelease -RequestedVersion $Version
+$modeLabel = if ($isSharedDir) { "WindowsApps (overlay / MS Store compatible)" } else { "Standalone" }
+
+Write-Log "Mode             : $modeLabel"
 Write-Log "Resolved release : $($resolved.Tag)"
 Write-Log "Package          : $($resolved.AssetName)"
 Write-Log "Download URL     : $($resolved.DownloadUrl)"
@@ -269,21 +375,49 @@ try {
         $srcRoot = $topItems[0].FullName
     }
 
-    if (Test-Path $InstallDir) {
+    # For WindowsApps overlay installs, also flatten a nested bin\ subfolder so llama.exe lands directly in WindowsApps.
+    if ($isSharedDir -and (Test-Path (Join-Path $srcRoot "bin"))) {
+        $srcRoot = Join-Path $srcRoot "bin"
+    }
+
+    if (-not $isSharedDir -and (Test-Path $InstallDir)) {
         Remove-Item -Path $InstallDir -Recurse -Force
     }
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Copy-Item -Path (Join-Path $srcRoot "*") -Destination $InstallDir -Recurse -Force
 
-    Set-Content -Path (Join-Path $InstallDir ".version") -Value $resolved.Tag -Encoding UTF8
-    Set-Content -Path (Join-Path $InstallDir ".asset") -Value $resolved.AssetName -Encoding UTF8
+    $installedRelFiles = @()
+    $srcRootFull = Get-NormalizedPath $srcRoot
+    Get-ChildItem -Path $srcRoot -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($srcRootFull.Length).TrimStart('\')
+        $dest = Join-Path $InstallDir $rel
+        $destParent = Split-Path -Path $dest -Parent
+        if (-not (Test-Path $destParent)) {
+            New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+        }
+        Copy-Item -Path $_.FullName -Destination $dest -Force
+        $installedRelFiles += $rel
+    }
+
+    $manifestPath = Get-ManifestPath -TargetDir $InstallDir
+    $manifestParent = Split-Path -Path $manifestPath -Parent
+    if (-not (Test-Path $manifestParent)) {
+        New-Item -ItemType Directory -Path $manifestParent -Force | Out-Null
+    }
+    Set-Content -Path $manifestPath -Value $installedRelFiles -Encoding UTF8
+
+    if (-not $isSharedDir) {
+        Set-Content -Path (Join-Path $InstallDir ".version") -Value $resolved.Tag -Encoding UTF8
+        Set-Content -Path (Join-Path $InstallDir ".asset") -Value $resolved.AssetName -Encoding UTF8
+    } else {
+        Set-Content -Path (Join-Path $StateDir "windowsapps-version.txt") -Value "$($resolved.Tag)`t$($resolved.AssetName)" -Encoding UTF8
+    }
 
     $binDir = $InstallDir
-    if (Test-Path (Join-Path $InstallDir "bin")) {
+    if (-not $isSharedDir -and (Test-Path (Join-Path $InstallDir "bin"))) {
         $binDir = Join-Path $InstallDir "bin"
     }
 
-    if (-not $NoPath) {
+    if (-not $NoPath -and -not $isSharedDir) {
         Update-UserPath -Entry $binDir -Action Add
     }
 
@@ -297,13 +431,23 @@ try {
     Write-Host "  Binaries     : $binDir"
     Write-Host ""
     Write-Host "Next steps:"
-    Write-Host "  1. Open a new terminal so the updated PATH takes effect."
-    Write-Host "  2. Download a GGUF model and launch llama.cpp manually, for example:"
-    Write-Host '       llama-cli.exe -m C:\path\to\model.gguf -ngl 99 -p "Hello"'
-    Write-Host '       llama-server.exe -m C:\path\to\model.gguf -ngl 99 --port 8080'
+    if ($isSharedDir) {
+        Write-Host "  1. If you installed the llama.cpp app from Microsoft Store, launch it from the llama.cpp toolbar to use SYCL."
+        Write-Host "  2. Or run directly from any terminal:"
+    } else {
+        Write-Host "  1. Open a new terminal so the updated PATH takes effect."
+        Write-Host "  2. List devices or run a GGUF model, for example:"
+    }
+    Write-Host '       llama cli --list-devices'
+    Write-Host '       llama cli -m C:\path\to\model.gguf -ngl 99 -p "Hello"'
+    Write-Host '       llama server -m C:\path\to\model.gguf -ngl 99 --port 8080'
     Write-Host ""
     Write-Host "To uninstall later:"
-    Write-Host "  .\install.ps1 -Remove -InstallDir `"$InstallDir`""
+    if ($isSharedDir) {
+        Write-Host "  .\install.ps1 -Remove"
+    } else {
+        Write-Host "  .\install.ps1 -Remove -InstallDir `"$InstallDir`""
+    }
 } finally {
     if (Test-Path $tempRoot) {
         Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

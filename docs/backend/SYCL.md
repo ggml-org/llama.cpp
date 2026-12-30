@@ -34,22 +34,23 @@ SYCL cross-platform capabilities enable support for other vendor GPUs as well.
 
 ### Quick Binary Install (Ubuntu & Windows)
 
-To download and install the official SYCL binary release package (latest by default, or a pinned tag via `--version` / `-Version`), update `PATH`, and optionally detect GPUs:
+To download and install the official SYCL binary release package (latest by default, or a pinned tag via `--version` / `-Version`) directly from `https://github.com`, update `PATH`, and detect GPUs via `llama cli --list-devices`:
 
-- **Ubuntu / Linux:**
+- **Ubuntu / Linux** (unified SYCL package when available, otherwise `fp32`):
   ```sh
-  ./examples/sycl/install.sh                  # latest release (auto-selects unified or fp16)
-  ./examples/sycl/install.sh --version b13801 --variant fp32
+  ./examples/sycl/install.sh                  # latest release
+  ./examples/sycl/install.sh --version b13801 # pinned release
   ./examples/sycl/install.sh --remove         # uninstall and clean up PATH
   ```
 - **Windows (PowerShell or CMD via `win-install.bat`):**
   ```powershell
-  .\examples\sycl\install.ps1                 # latest release
+  .\examples\sycl\install.ps1                 # default: %LOCALAPPDATA%\Microsoft\WindowsApps (MS Store / toolbar compatible)
+  .\examples\sycl\install.ps1 -Standalone     # standalone install in %LOCALAPPDATA%\llama.cpp-sycl
   .\examples\sycl\install.ps1 -Version b13801
-  .\examples\sycl\install.ps1 -Remove         # uninstall and clean up User PATH
+  .\examples\sycl\install.ps1 -Remove         # uninstall SYCL files cleanly
   ```
 
-After installation, download a GGUF model and start `llama-cli` or `llama-server` manually.
+After installation, download a GGUF model and start `llama cli` or `llama server` (or launch via the Microsoft Store `llama.cpp` toolbar on Windows).
 
 ### Windows
 
