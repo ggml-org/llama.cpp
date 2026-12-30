@@ -121,7 +121,13 @@ class registry {
                     // matmul/mul_mat.loom
                     ggml_hrx_symbol_mul_mat_vec_xs, ggml_hrx_symbol_mul_mat_tiled,
                     // matmul/mul_mat_wmma.loom
-                    ggml_hrx_symbol_mul_mat_wmma);
+                    ggml_hrx_symbol_mul_mat_wmma,
+                    // matmul/mul_mat.loom
+                    ggml_hrx_symbol_mul_mat_vec,
+                    // matmul/mul_mat_wmma.loom
+                    ggml_hrx_symbol_mul_mat_wmma128, ggml_hrx_symbol_mul_mat_wmma256c,
+                    // matmul/x_f16.loom
+                    ggml_hrx_symbol_x_f16_mul_mat_x_f16);
     }
 
     bool supports(const ggml_hrx_device_context * dev, const ggml_tensor * node) const {

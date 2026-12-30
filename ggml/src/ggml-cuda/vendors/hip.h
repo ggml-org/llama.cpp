@@ -241,7 +241,8 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define RDNA2
 #endif
 
-#if defined(__gfx10_1_generic__) || defined(__gfx1010__) || defined(__gfx1012__) || defined(__gfx1013__)
+#if defined(__gfx10_1_generic__) || \
+    defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || defined(__gfx1013__)
 #define RDNA1
 #endif
 
