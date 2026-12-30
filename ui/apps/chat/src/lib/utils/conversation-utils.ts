@@ -35,16 +35,6 @@ export function createMessageCountMap(
 	return countMap;
 }
 
-/**
- * Gets the message count for a specific conversation from the count map
- * @param conversationId - The ID of the conversation
- * @param countMap - Map of conversation IDs to message counts
- * @returns The message count, or 0 if not found
- */
-export function getMessageCount(conversationId: string, countMap: Map<string, number>): number {
-	return countMap.get(conversationId) ?? 0;
-}
-
 export interface ConversationTreeItem {
 	conversation: DatabaseConversation;
 	depth: number;

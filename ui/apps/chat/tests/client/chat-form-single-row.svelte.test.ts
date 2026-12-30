@@ -15,7 +15,7 @@ const nextLayout = () =>
 	new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
 async function renderForm() {
-	const { container } = render(ChatFormTestWrapper, { expandable: true, singleRow: true });
+	const { container } = render(ChatFormTestWrapper, { expandable: true });
 
 	await tick();
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { formatToolActivity } from '@ggml-org/llama-harness';
 	import { FoldVertical, Loader2 } from '@lucide/svelte';
 	import {
 		ChatMessageActionIcons,
@@ -32,6 +33,10 @@
 
 	const currentConfig = $derived(settingsStore.config);
 	const hasContent = $derived(message.content.trim().length > 0);
+	// the files and tools the summarized steps used, as the model reads them after the summary
+	const activityText = $derived(
+		message.toolActivity ? formatToolActivity(message.toolActivity) : ''
+	);
 
 	// Only the node a running summary writes to reports progress: a finished
 	// compaction further up the branch keeps its headline while another one runs.
@@ -133,6 +138,10 @@
 			variant="divider"
 		>
 			<MarkdownContent class="text-muted-foreground" content={message.content} />
+
+			{#if activityText && !isSummarizing}
+				<MarkdownContent class="text-muted-foreground" content={activityText} />
+			{/if}
 
 			<!-- The summary's own statistics live with the summary, so the divider
 			     stays a one-line headline. Only the conversation model writes the

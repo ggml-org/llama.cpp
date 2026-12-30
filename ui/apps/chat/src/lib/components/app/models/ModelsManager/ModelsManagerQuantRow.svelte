@@ -2,9 +2,8 @@
 	import ModelContext from '../ModelContext.svelte';
 	import ModelsManagerStatusCell from './ModelsManagerStatusCell.svelte';
 	import { modelRowActions } from './row-actions';
-	import { configuredContext, isRowControlClick } from './utils';
-	import { ModelDraftSidecars } from '@ggml-org/llama-ui/models';
-	import { Badge } from '@ggml-org/llama-ui/ui/badge';
+	import { isRowControlClick } from './utils';
+	import { MODEL_QUANT_BADGE_CLASS, ModelDraftSidecars } from '@ggml-org/llama-ui/models';
 	import { MoreHorizontal } from '@lucide/svelte';
 	import { ContextMenuActions, DropdownMenuActions } from '#lib/components/app/index.ts';
 	import { MODEL_ROW_GRID_CLASS, MODEL_ROW_TRAILING_CELL_CLASS } from '#lib/constants/index.ts';
@@ -59,7 +58,7 @@
 			style="padding-left: {indent}px"
 			type="button"
 		>
-			<Badge class="h-5 shrink-0 px-1.5 text-caption-sm" variant="secondary">{quant}</Badge>
+			<span class={MODEL_QUANT_BADGE_CLASS}>{quant}</span>
 
 			<ModelDraftSidecars
 				draftSidecars={option.draftSidecars?.filter((badge) => !isAuxSidecar(badge.kind))}
@@ -68,11 +67,7 @@
 			<span class="truncate text-body-sm text-muted-foreground">{option.model}</span>
 		</button>
 
-		<ModelContext
-			class="justify-self-end max-md:hidden"
-			configured={configuredContext(option)}
-			{option}
-		/>
+		<ModelContext class="justify-self-end max-md:hidden" {option} />
 
 		<ModelsManagerStatusCell class="max-md:hidden" {option} />
 

@@ -2,13 +2,15 @@
 	import ChatFormCurrentWorkingDirectoryChip from './ChatFormCurrentWorkingDirectoryChip.svelte';
 	import ChatFormCurrentWorkingDirectoryResultsList from './ChatFormCurrentWorkingDirectoryResultsList.svelte';
 	import { SearchInput } from '@ggml-org/llama-ui/app/forms';
+	import { buttonVariants } from '@ggml-org/llama-ui/ui/button';
 	import * as Drawer from '@ggml-org/llama-ui/ui/drawer';
 	import * as Popover from '@ggml-org/llama-ui/ui/popover';
 	import { FolderOpen, X } from '@lucide/svelte';
 	import {
 		CHAT_FORM_CHIP_SPLIT,
 		CHAT_FORM_CHIP_TRANSITION_MS,
-		CHAT_FORM_PATH_PICKER_WIDTH_CLASS,
+		CHAT_FORM_CONTROL_TEXT_CLASS,
+		CHAT_FORM_PANEL_GAP_PX,
 		DEFAULT_MOBILE_BREAKPOINT,
 		HOME_TILDE,
 		SEARCH,
@@ -45,8 +47,8 @@
 		inline?: boolean;
 		/** Two-way bound query, kept in sync with the text after `/cwd `. */
 		query: string;
-		/** Anchor at the form's top edge so the popover floats above the box. */
-		customAnchor?: HTMLElement | null;
+		/** The chat form's card: the panel opens over it, as wide as it is. */
+		anchor?: HTMLElement | null;
 		onChange?: (directory: string | null) => void;
 		/** Lets the host refocus the chat input after the popover closes. */
 		onClose?: () => void;
@@ -54,13 +56,16 @@
 		onOpen?: () => void;
 		/** Renders the chip trigger; off when the host anchors its own trigger. */
 		showChip?: boolean;
+		/** Draws the picker in place, as a page of the host's own sheet: no drawer or popover. */
+		embedded?: boolean;
 	}
 
 	let {
+		anchor = null,
 		class: className = '',
-		customAnchor = null,
 		directory = null,
 		disabled = false,
+		embedded = false,
 		inline = false,
 		isOpen,
 		onChange,
@@ -167,16 +172,26 @@
 				return;
 			}
 
-			// Every round of results starts with its first folder highlighted. A stale
-			// search must not touch the list: the next one is already running.
+			let hasShown = false;
+
+			// A search starts with its first folder highlighted, and keeps the highlighted one
+			// when its deeper results arrive. A stale search must not touch the list: the next
+			// one is already running.
 			const show = (res: GlobSearchChildResult) => {
 				if (!isCurrent()) return;
 
+				const highlighted = hasShown ? queryResults[nav.hoveredIndex] : undefined;
+
+				hasShown = true;
 				searchScope = res.exactDir ?? res.args.path;
 				queryResults = res.entries.map((e) => e.path).slice(0, SEARCH.MAX_RESULTS_SHOWN);
 				searchError = res.error ?? null;
 
-				if (queryResults.length > 0) {
+				const kept = highlighted === undefined ? -1 : queryResults.indexOf(highlighted);
+
+				if (kept > 0) {
+					nav.reset(kept);
+				} else if (queryResults.length > 0) {
 					nav.reset(0);
 					nav.bumpScroll(); // scroll the list back to the top (first item is hovered)
 				} else {
@@ -304,7 +319,7 @@
 	function handleInteractOutside(event: PointerEvent) {
 		const target = event.target;
 
-		if (inline && target instanceof Node && customAnchor?.closest('form')?.contains(target)) {
+		if (inline && target instanceof Node && anchor?.closest('form')?.contains(target)) {
 			event.preventDefault();
 		}
 	}
@@ -318,15 +333,6 @@
 		closePicker();
 	}
 
-	function handleDismiss(event?: MouseEvent) {
-		event?.stopPropagation();
-		event?.preventDefault();
-
-		if (directory) {
-			clearDirectory(event);
-		}
-	}
-
 	function handleOpenChange(open: boolean) {
 		if (open) {
 			void toolsStore.resolveServerHome();
@@ -338,11 +344,12 @@
 		}
 	}
 
-	// the chip leaves with the directory it showed, instead of emptying while it fades out
+	// the chip leaves with the directory it showed, instead of emptying while it fades out; one
+	// that stays (cleared, with the folder tools still on) shows it cleared
 	let chipDirectory = $state<string | null>(null);
 
 	$effect(() => {
-		if (directory) chipDirectory = directory;
+		if (directory || showChip) chipDirectory = directory;
 	});
 
 	// A route change swaps the chip along with the whole form, which fades on its own: only a
@@ -377,6 +384,22 @@
 		};
 	}
 
+	// where the search looks: beside the results it found, and before anything is typed in the
+	// picker's own search field (the + menu, the chip), so it says where typing will look; an
+	// inline `/cwd` shows nothing until a letter follows the command
+	const showsScope = $derived(
+		!!homeBase && fileSearchEnabled && (queryResults.length > 0 || (!inline && !query.trim()))
+	);
+
+	// what the picker lists above its footer: its search field, results, Browse or Clear
+	const hasRowsAbove = $derived(
+		!inline ||
+			!fileSearchEnabled ||
+			(!!query.trim() && (search.isSearching || queryResults.length > 0 || !!searchError)) ||
+			pickerSupported ||
+			!!directory
+	);
+
 	let innerWidth = $state(0);
 	const showTooltip = $derived(innerWidth > DEFAULT_MOBILE_BREAKPOINT);
 </script>
@@ -385,7 +408,8 @@
 	<div transition:chipTransition class="grid">
 		<button
 			class={[
-				'justify-self-start flex min-w-0 w-auto items-center gap-1 mt-1.5 py-1 px-2 backdrop-blur-2xl rounded-md',
+				buttonVariants({ class: CHAT_FORM_CONTROL_TEXT_CLASS, size: 'xs', variant: 'ghost' }),
+				'min-w-0 justify-self-start',
 				className
 			]}
 			{disabled}
@@ -393,10 +417,8 @@
 			type="button"
 		>
 			<ChatFormCurrentWorkingDirectoryChip
-				directory={directory ?? chipDirectory}
-				{disabled}
+				directory={showChip ? directory : chipDirectory}
 				{homeBase}
-				onClear={handleDismiss}
 				{showTooltip}
 			/>
 		</button>
@@ -407,25 +429,18 @@
      lined up with the search results, and text sized for a phone -->
 {#snippet picker(inDrawer: boolean)}
 	<!-- inline there is no search field to keep room for, only the rows below the line -->
-	<div
-		class={inDrawer
-			? 'flex flex-col gap-1 px-4'
-			: ['flex flex-col justify-between p-2', !inline && 'min-h-22']}
-	>
-		{#if inline}
-			{#if fileSearchEnabled && !query.trim()}
-				<div class="px-2 py-1.5 text-body-sm text-muted-foreground">
-					Type a folder name or path after <span class="font-mono">/cwd</span>
-				</div>
-			{/if}
-		{:else}
-			<SearchInput
-				bind:ref={searchInputRef}
-				bind:value={query}
-				class="w-full"
-				onClose={closePicker}
-				placeholder="Choose working directory"
-			/>
+	<div class={inDrawer ? ['flex flex-col gap-1', !embedded && 'px-4'] : 'flex flex-col gap-1 p-2'}>
+		{#if !inline}
+			<!-- in the panel the first row stands as far under the field as the field is from the edges -->
+			<div class={['flex items-center gap-1', !inDrawer && 'mb-1']}>
+				<SearchInput
+					bind:ref={searchInputRef}
+					bind:value={query}
+					class="min-w-0 flex-1"
+					onClose={closePicker}
+					placeholder="Choose working directory"
+				/>
+			</div>
 		{/if}
 
 		{#if !fileSearchEnabled}
@@ -443,13 +458,14 @@
 			/>
 		{/if}
 
-		{#if pickerSupported && fileSearchEnabled}
+		<!-- a popover shows only its search field until something is typed; a phone's drawer keeps them -->
+		{#if pickerSupported && fileSearchEnabled && (inDrawer || !!query.trim())}
 			<button
 				class={[
 					'flex cursor-pointer items-center outline-hidden select-none hover:bg-accent hover:text-accent-foreground',
 					inDrawer
 						? 'mt-1 gap-2 rounded-lg px-2 py-2.5 text-body'
-						: '-mt-1 gap-2 rounded-sm px-2 py-1.5 text-body-sm'
+						: 'gap-2 rounded-sm px-2 py-1.5 text-body-sm'
 				]}
 				onclick={browseNative}
 				type="button"
@@ -460,7 +476,7 @@
 			</button>
 		{/if}
 
-		{#if directory}
+		{#if directory && (inDrawer || !!query.trim())}
 			<button
 				class={[
 					'flex cursor-pointer items-center outline-hidden select-none hover:bg-accent hover:text-accent-foreground',
@@ -477,18 +493,26 @@
 			</button>
 		{/if}
 
-		{#if homeBase && fileSearchEnabled}
-			<div
-				aria-hidden="true"
-				class={['h-px', inDrawer ? 'my-1 bg-border/60' : '-mx-2 my-2 bg-border/20']}
-			></div>
+		<!-- the footer: where it searches -->
+		{#if showsScope}
+			<!-- a line only under something: an inline `/cwd` with nothing typed shows the footer alone -->
+			<!-- with the rows' gap, it stands as far under the last row as the rows are from the sides -->
+			{#if hasRowsAbove}
+				<div
+					aria-hidden="true"
+					class={['my-1 h-px', inDrawer ? 'bg-divider' : '-mx-2 bg-divider']}
+				></div>
+			{/if}
 
 			<span
-				class={['font-mono', inDrawer ? 'px-2 py-2 text-caption' : 'px-2 py-1.5 text-caption-sm']}
+				class={[
+					'min-w-0 truncate px-2 font-mono',
+					inDrawer ? 'py-2 text-caption' : 'py-1.5 text-caption-sm'
+				]}
 			>
 				Searching in:
 
-				<span class="truncate text-muted-foreground/70" title={searchScope}
+				<span class="text-muted-foreground/70" title={searchScope}
 					>{abbreviateHome(searchScope, homeBase)}</span
 				>
 			</span>
@@ -496,8 +520,14 @@
 	</div>
 {/snippet}
 
-<!-- a phone picks in a drawer from the screen's bottom; elsewhere a popover above the form -->
-{#if deviceStore.isMobile}
+<!-- a phone picks in a drawer from the screen's bottom, or on a page of the sheet that asked;
+     elsewhere a panel over the chat form and as wide as it, like the other pickers of the form -->
+{#if embedded}
+	<!-- svelte-ignore a11y_no_static_element_interactions -->
+	<div onkeydown={handlePickerKeydown}>
+		{@render picker(true)}
+	</div>
+{:else if deviceStore.isMobile}
 	<Drawer.Root onOpenChange={handleOpenChange} open={isOpen}>
 		<Drawer.Content class="gap-0" onkeydown={handlePickerKeydown}>
 			<Drawer.Header>
@@ -514,7 +544,8 @@
 		</Drawer.Content>
 	</Drawer.Root>
 {:else}
-	<Popover.Root onOpenChange={handleOpenChange} open={isOpen}>
+	<!-- `/cwd` opens nothing until a first character follows it -->
+	<Popover.Root onOpenChange={handleOpenChange} open={isOpen && (!inline || !!query.trim())}>
 		<Popover.Trigger
 			aria-hidden="true"
 			class="pointer-events-none absolute inset-0 opacity-0"
@@ -527,15 +558,15 @@
 		     pull it into the list as the + menu closes -->
 		<Popover.Content
 			align="start"
-			class={[CHAT_FORM_PATH_PICKER_WIDTH_CLASS, 'rounded-xl p-0']}
-			{customAnchor}
+			class="max-h-(--bits-popover-content-available-height) w-(--bits-popover-anchor-width) overflow-y-auto rounded-xl p-0"
+			customAnchor={anchor}
 			onCloseAutoFocus={(event) => event.preventDefault()}
 			onInteractOutside={handleInteractOutside}
 			onOpenAutoFocus={(event) => event.preventDefault()}
 			onkeydown={handlePickerKeydown}
 			preventScroll={false}
 			side="top"
-			sideOffset={12}
+			sideOffset={CHAT_FORM_PANEL_GAP_PX}
 			trapFocus={!inline}
 		>
 			{@render picker(false)}

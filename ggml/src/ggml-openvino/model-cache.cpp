@@ -3,6 +3,7 @@
 #include "device/npu_config.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
+#include "ggml-decoder.h"
 #include "ggml-impl.h"
 #include "ggml-openvino-extra.h"
 #include "openvino/rt_info/weightless_caching_attributes.hpp"
@@ -11,12 +12,16 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <ggml-openvino-source-hash.inc>  // <>: not a file that an in-source build left in this directory
 #include <iomanip>
+#include <iterator>
 #include <limits>
+#include <mutex>
 #include <openvino/core/model.hpp>
 #include <openvino/core/version.hpp>
 #include <openvino/op/constant.hpp>
@@ -63,13 +68,16 @@ constexpr uint64_t FNV_OFFSET = 0xcbf29ce484222325ull;
 // Fallback when source-file identity is unavailable outside cache-only mode.
 constexpr size_t WEIGHT_SAMPLE_BYTES = 4096;
 
-// Is this src a model weight, mirroring create_weight_nodes()'s selection:
-// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized.
-bool is_weight_src(const ggml_tensor * src) {
+// Is src[i] of this node a model weight, mirroring create_weight_nodes()'s selection:
+// non-view tensor whose buffer is USAGE_WEIGHTS or whose type is quantized (not a quantized KV cache), or the experts of a LoRA adapter.
+bool is_weight_src(const ggml_tensor * node, int i) {
+    const ggml_tensor * src = node->src[i];
     if (src == nullptr || src->view_src != nullptr || src->buffer == nullptr) {
         return false;
     }
-    return src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS || ggml_is_quantized(src->type);
+    return src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+           (ggml_is_quantized(src->type) && !GgmlOvDecoder::is_quantized_kvcache(src)) ||
+           (node->op == GGML_OP_MUL_MAT_ID && i == 0 && src->op == GGML_OP_NONE);
 }
 
 // Weight metadata and source identity; do not read repacked or unloaded buffers.
@@ -95,7 +103,7 @@ void for_each_weight(const ggml_cgraph * cgraph, F && fn) {
         const ggml_tensor * node = cgraph->nodes[i];
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = node->src[s];
-            if (!is_weight_src(src) || !seen.insert(src).second) {
+            if (!is_weight_src(node, s) || !seen.insert(src).second) {
                 continue;
             }
             fn(src);
@@ -122,6 +130,51 @@ bool make_dirs(const std::string & path, std::error_code & ec) {
     return std::filesystem::is_directory(fs_path, ec_dir);
 }
 
+// One subdirectory per version of the backend and of OpenVINO, so a user can delete the files of the other versions.
+std::string cache_version_name() {
+    const std::string ver = ov_version_string();
+    return hex64(fnv1a(fnv1a_u64(FNV_OFFSET, GGML_OPENVINO_SOURCE_HASH), ver.data(), ver.size()));
+}
+
+// Size of the cached models that other versions wrote next to |version_dir|. Counts only names that the cache uses.
+uint64_t other_versions_size(const std::filesystem::path & version_dir) {
+    namespace fs = std::filesystem;
+    const auto file_size = [](const fs::directory_entry & e) -> uint64_t {
+        std::error_code ec;
+        const auto size = e.is_regular_file(ec) ? e.file_size(ec) : 0;
+        return ec ? 0 : size;
+    };
+    uint64_t total = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(version_dir.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().u8string();
+        // A name starts with exactly 16 hex digits. The files of the OpenVINO plugin cache start with more digits.
+        const size_t n_hex = std::min(name.find_first_not_of("0123456789abcdef"), name.size());
+        if (n_hex != 16 || it->path().filename() == version_dir.filename()) {
+            continue;
+        }
+        std::error_code ec2;
+        if (name.size() > 16) {
+            total += file_size(*it);
+        } else if (it->is_directory(ec2)) {
+            for (fs::directory_iterator sub(it->path(), ec2); !ec2 && sub != end; sub.increment(ec2)) {
+                total += file_size(*sub);
+            }
+        }
+    }
+    return total;
+}
+
+bool has_blob(const std::filesystem::path & dir) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() == ".blob") {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 bool ggml_openvino_model_cache_only() {
@@ -133,13 +186,16 @@ static const char * cache_settings[] = {
     "GGML_OPENVINO_CPU_CONFIG",
     "GGML_OPENVINO_REQUANT_KQUANT",
     "GGML_OPENVINO_NATIVE_SOFTPLUS",
+    "GGML_OPENVINO_NPU_DECODE_LEAN_STATE",
     // GGML_OPENVINO_KV_SLICE only changes dynamic runtime bindings. Dynamic
     // attention graphs accept either shape and share the same compiled blob.
     "GGML_OPENVINO_GDN_NATIVE_STATE",
     "GGML_OPENVINO_GDN_DECOMPOSE",
     "GGML_OPENVINO_GDN_DECOMPOSE_CHUNK",
+    "GGML_OPENVINO_DISABLE_PAGED_GDN",
     "GGML_OPENVINO_MANUAL_GQA_ATTN",
     "GGML_OPENVINO_EXACT_ZERO_POINT",
+    "GGML_OPENVINO_ZP_CORRECTION",
     "GGML_OPENVINO_STATEFUL_EXECUTION",
     "GGML_OPENVINO_DISABLE_KV_STATE_RELAYOUT",
     "GGML_OPENVINO_REDUCE_COMPILE_MEM",
@@ -147,7 +203,6 @@ static const char * cache_settings[] = {
     "GGML_OPENVINO_DISABLE_SHAPE_FROM_MASK",
     "GGML_OPENVINO_KV_SCATTER_ELEMENTS",
     "GGML_OPENVINO_DISABLE_ELTWISE_RANK_ALIGN",
-    "GGML_OPENVINO_ROPE_F32_ANGLE",
 };
 
 void ggml_openvino_model_cache_init() {
@@ -170,10 +225,64 @@ void ggml_openvino_model_cache_init() {
 #endif
     if (cache_only) {
         auto & config = ggml_openvino_get_device_config();
-        config.environment_variables.erase("GGML_OPENVINO_SPILL_DIR");
+        config.environment_variables.erase("GGML_OPENVINO_COMPILE_MEM_SPILL");
+        config.environment_variables.erase("GGML_OPENVINO_COMPILE_MEM_SPILL_DIR");
         config.environment_variables["GGML_OPENVINO_RELEASE_WEIGHTS"] = "0";
     }
 }
+
+#ifdef __linux__
+static uint64_t file_identity(const struct stat & st) {
+    uint64_t identity = FNV_OFFSET;
+    identity = fnv1a_u64(identity, st.st_dev);
+    identity = fnv1a_u64(identity, st.st_ino);
+    identity = fnv1a_u64(identity, st.st_size);
+    identity = fnv1a_u64(identity, st.st_mtim.tv_sec);
+    identity = fnv1a_u64(identity, st.st_mtim.tv_nsec);
+    identity = fnv1a_u64(identity, st.st_ctim.tv_sec);
+    identity = fnv1a_u64(identity, st.st_ctim.tv_nsec);
+    return identity;
+}
+#endif
+
+#ifdef _WIN32
+// Identity and size of the open |file| (at least FILE_READ_ATTRIBUTES access); false if they cannot be read.
+static bool file_identity(HANDLE file, uint64_t & identity, uint64_t & file_size) {
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandle(file, &info) ||
+        !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
+        return false;
+    }
+    file_size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    identity = fnv1a(FNV_OFFSET, "win32", 5);
+    identity = fnv1a_u64(identity, info.dwVolumeSerialNumber);
+    identity = fnv1a_u64(identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
+    identity = fnv1a_u64(identity, file_size);
+    identity =
+        fnv1a_u64(identity, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime);
+    identity = fnv1a_u64(identity, static_cast<uint64_t>(basic.ChangeTime.QuadPart));
+    return true;
+}
+
+uint64_t ggml_openvino_file_identity(void * file) {
+    uint64_t identity = 0;
+    uint64_t file_size = 0;
+    return file_identity(static_cast<HANDLE>(file), identity, file_size) ? identity : 0;
+}
+#else
+uint64_t ggml_openvino_file_identity(int fd) {
+#    ifdef __linux__
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        return file_identity(st);
+    }
+#    else
+    GGML_UNUSED(fd);
+#    endif
+    return 0;
+}
+#endif
 
 const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const void * data, size_t size,
                                                                      std::vector<ggml_openvino_source_mapping> & mappings) {
@@ -198,7 +307,7 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
                    &offset, &dev_major, &dev_minor, &inode, &path_start) != 7 || inode == 0) {
             continue;
         }
-        ggml_openvino_source_mapping m{uintptr_t(begin), uintptr_t(end), offset, FNV_OFFSET, permissions[1] != 'w'};
+        ggml_openvino_source_mapping m{uintptr_t(begin), uintptr_t(end), offset, FNV_OFFSET, permissions[1] != 'w', {}};
         if (!contains(m)) {
             continue;
         }
@@ -208,13 +317,8 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
             major(st.st_dev) != dev_major || minor(st.st_dev) != dev_minor) {
             break;
         }
-        m.identity = fnv1a_u64(m.identity, st.st_dev);
-        m.identity = fnv1a_u64(m.identity, st.st_ino);
-        m.identity = fnv1a_u64(m.identity, st.st_size);
-        m.identity = fnv1a_u64(m.identity, st.st_mtim.tv_sec);
-        m.identity = fnv1a_u64(m.identity, st.st_mtim.tv_nsec);
-        m.identity = fnv1a_u64(m.identity, st.st_ctim.tv_sec);
-        m.identity = fnv1a_u64(m.identity, st.st_ctim.tv_nsec);
+        m.identity = file_identity(st);
+        m.path = path;
         mappings.push_back(m);
         return &mappings.back();
     }
@@ -237,26 +341,26 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file != INVALID_HANDLE_VALUE) {
-                BY_HANDLE_FILE_INFORMATION info;
-                FILE_BASIC_INFO basic;
-                const bool valid = GetFileInformationByHandle(file, &info) &&
-                                   GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic));
+                uint64_t identity = 0;
+                uint64_t file_size = 0;
+                const bool valid = file_identity(file, identity, file_size);
                 CloseHandle(file);
                 if (valid) {
-                    const uint64_t file_size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
                     const uintptr_t begin = reinterpret_cast<uintptr_t>(memory.AllocationBase);
                     if (file_size <= std::numeric_limits<uintptr_t>::max() - begin) {
                         // A view created read-only can never be made writable.
                         const bool read_only = (memory.AllocationProtect & (PAGE_READONLY | PAGE_EXECUTE_READ)) != 0;
-                        ggml_openvino_source_mapping m{begin, begin + static_cast<uintptr_t>(file_size), 0,
-                                                       fnv1a(FNV_OFFSET, "win32", 5), read_only};
+                        ggml_openvino_source_mapping m{
+                            begin, begin + static_cast<uintptr_t>(file_size), 0, identity, read_only, {}};
                         if (contains(m)) {
-                            m.identity = fnv1a_u64(m.identity, info.dwVolumeSerialNumber);
-                            m.identity = fnv1a_u64(m.identity, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow);
-                            m.identity = fnv1a_u64(m.identity, file_size);
-                            m.identity = fnv1a_u64(m.identity, (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) |
-                                                                 info.ftLastWriteTime.dwLowDateTime);
-                            m.identity = fnv1a_u64(m.identity, static_cast<uint64_t>(basic.ChangeTime.QuadPart));
+                            // UTF-8, so the released host weights can be read again from this path
+                            const int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                                                              nullptr, 0, nullptr, nullptr);
+                            if (n > 0) {
+                                m.path.resize(n);
+                                WideCharToMultiByte(CP_UTF8, 0, path.c_str(), static_cast<int>(path.size()),
+                                                    m.path.data(), n, nullptr, nullptr);
+                            }
                             mappings.push_back(m);
                             return &mappings.back();
                         }
@@ -269,21 +373,33 @@ const ggml_openvino_source_mapping * ggml_openvino_find_source_mapping(const voi
     return nullptr;
 }
 
-uint64_t ggml_openvino_source_fingerprint(const void * data, size_t size, std::vector<ggml_openvino_source_mapping> & mappings) {
-    if (const auto * m = ggml_openvino_find_source_mapping(data, size, mappings)) {
-        return fnv1a_u64(m->identity, m->offset + reinterpret_cast<uintptr_t>(data) - m->begin);
-    }
-    if (ggml_openvino_model_cache_only()) {
-        GGML_ABORT("ggml-openvino: could not identify mapped GGUF weight; use --load-mode mmap");
-    }
+uint64_t ggml_openvino_content_fingerprint(const char * name, const void * data, size_t size) {
     uint64_t h = FNV_OFFSET;
-    const size_t head = std::min(size, WEIGHT_SAMPLE_BYTES);
+    // Two LoRA adapters can differ in a few experts only, so hash the whole tensor.
+    const size_t sample = strstr(name, ".lora_") != nullptr ? size : WEIGHT_SAMPLE_BYTES;
+    const size_t head = std::min(size, sample);
     h = fnv1a(h, data, head);
     if (size > head) {
-        const size_t tail = std::min(size - head, WEIGHT_SAMPLE_BYTES);
+        const size_t tail = std::min(size - head, sample);
         h = fnv1a(h, static_cast<const uint8_t *>(data) + size - tail, tail);
     }
     return h;
+}
+
+uint64_t ggml_openvino_source_fingerprint(const char * name,
+                                          const void * data,
+                                          size_t size,
+                                          std::vector<ggml_openvino_source_mapping> & mappings) {
+    if (const auto * m = ggml_openvino_find_source_mapping(data, size, mappings)) {
+        return fnv1a_u64(m->identity, m->offset + reinterpret_cast<uintptr_t>(data) - m->begin);
+    }
+    // A small weight outside any file mapping was built in memory by the model loader (e.g. the Bonsai 2 Hadamard matrix). It is deterministic, and the export run identified it by the content hash below, so cache-only mode can too.
+    // Only large unmapped weights mean the model itself was not mmap-loaded.
+    constexpr size_t MAX_UNMAPPED_WEIGHT_BYTES = 64u << 20;
+    if (ggml_openvino_model_cache_only() && size > MAX_UNMAPPED_WEIGHT_BYTES) {
+        GGML_ABORT("ggml-openvino: could not identify mapped GGUF weight; use --load-mode mmap");
+    }
+    return ggml_openvino_content_fingerprint(name, data, size);
 }
 
 std::string ggml_openvino_model_cache_dir() {
@@ -291,8 +407,10 @@ std::string ggml_openvino_model_cache_dir() {
     if (!dir || strlen(dir) == 0) {
         return std::string();
     }
-    std::string path(dir);
-    if (ggml_openvino_model_cache_only()) {
+    // The NPU path calls this function for each graph.
+    static const std::string version = cache_version_name();
+    const std::string path = std::string(dir) + "/" + version;
+    if (ggml_openvino_model_cache_only() || ggml_openvino_self_contained_mmap_enabled()) {
         return path;
     }
     // Create the cache directory (and parents) on first use so callers don't
@@ -300,11 +418,31 @@ std::string ggml_openvino_model_cache_dir() {
     // cache (manifest/blob writes fail with no directory to write into).
     std::error_code ec;
     if (!make_dirs(path, ec)) {
-        GGML_LOG_WARN("ggml-openvino: could not create model cache dir '%s' (%s); caching disabled\n", path.c_str(),
-                      ec.message().c_str());
+        static std::once_flag logged;
+        std::call_once(logged, [&] {
+            GGML_LOG_ERROR("ggml-openvino: could not create model cache dir '%s' (%s); caching disabled\n",
+                           path.c_str(), ec.message().c_str());
+        });
         return std::string();
     }
     return path;
+}
+
+void ggml_openvino_model_cache_log_miss(const std::string & dir) {
+    // The error level: llama-cli hides warnings by default.
+    const auto path = std::filesystem::u8path(dir);
+    const uint64_t unused = has_blob(path) ? 0 : other_versions_size(path);
+    if (unused > 0) {
+        GGML_LOG_ERROR(
+            "ggml-openvino: note: the OpenVINO backend or OpenVINO changed, so the first start of each model compiles "
+            "it again. The cached models of other versions in %s (%.0f MB) are not used. To free the disk space, "
+            "delete them, but keep %s.\n",
+            path.parent_path().u8string().c_str(), unused / 1e6, path.filename().u8string().c_str());
+    }
+    GGML_LOG_ERROR(
+        "ggml-openvino: note: no usable cached model in %s: compiling it, which takes longer than a load from the "
+        "cache.\n",
+        dir.c_str());
 }
 
 std::string ggml_openvino_model_cache_temp_path(const std::string & path) {
@@ -316,6 +454,67 @@ std::string ggml_openvino_model_cache_temp_path(const std::string & path) {
     return path + ".tmp." + std::to_string(pid) + "." + std::to_string(ggml_time_us());
 }
 
+std::string ggml_openvino_model_cache_source_manifest_path(const std::string & manifest_path) {
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = getpid();
+#endif
+    return manifest_path + ".source.tmp." + std::to_string(pid);
+}
+
+void ggml_openvino_model_cache_remove_stale_temps(const std::string & dir) {
+    // A live writer keeps its file's write time current, so only files older than an hour are left over.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().string().find(".tmp.") == std::string::npos) {
+            continue;
+        }
+        std::error_code ec2;
+        const auto t = fs::last_write_time(it->path(), ec2);
+        if (!ec2 && now - t > std::chrono::hours(1)) {
+            fs::remove(it->path(), ec2);
+        }
+    }
+}
+
+bool ggml_openvino_model_cache_publish(const std::string & blob_tmp,
+                                       const std::string & blob_path,
+                                       const std::string & manifest_tmp,
+                                       const std::string & manifest_path) {
+#ifdef _WIN32
+    // std::rename does not replace an existing file on Windows, which would keep a stale blob.
+    std::remove(manifest_path.c_str());
+    std::remove(blob_path.c_str());
+#endif
+    if (std::rename(blob_tmp.c_str(), blob_path.c_str()) == 0 &&
+        std::rename(manifest_tmp.c_str(), manifest_path.c_str()) == 0) {
+        return true;
+    }
+    std::remove(blob_tmp.c_str());
+    std::remove(manifest_tmp.c_str());
+    return false;
+}
+
+size_t ggml_openvino_n_constant_op_params(const ggml_tensor * node) {
+    switch (node->op) {
+    case GGML_OP_VIEW:
+    case GGML_OP_SET:
+    case GGML_OP_ACC:
+    case GGML_OP_ARANGE:
+    case GGML_OP_PAD:
+    case GGML_OP_SSM_SCAN:
+    case GGML_OP_GATED_DELTA_NET:
+        return 0;
+    case GGML_OP_FLASH_ATTN_EXT:
+        return 3;  // then the precision, which the translator does not use, and the KV size, which changes
+    default:
+        return std::size(node->op_params);
+    }
+}
+
 uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          const std::string & device,
                                          bool fa,
@@ -324,17 +523,8 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
                                          uint64_t extra_cfg,
                                          const std::string & graph_signature) {
     uint64_t h = FNV_OFFSET;
-    // Version 3 includes dense Q8_0/Q5_1 requantization in q4_asym64_all.
-    // Version 4 uses GatedDeltaNet output 1 for snapshots in snapshot mode; older
-    // graphs use the incompatible three-output contract.
-    // Version 5 requantizes K-quant MoE experts to Q4_1_64 on GPU by default.
-    // Version 6 clears recurrent-cache slots with Select, so a NaN in a cleared slot does not survive.
-    // Version 7 reads ROPE frequency factors named other than rope_freqs.weight as a Constant, not a Parameter.
-    // Version 8 drops result_norm from the outputs when it has a consumer, and hashes the output flags.
-    // Version 9 hashes GGML_OPENVINO_ROPE_F32_ANGLE, which became opt-in.
-    // Version 10 hashes only whether GGML_OPENVINO_PROFILING is 2 or more (it then compiles with enable_profiling),
-    // and no longer GGML_OPENVINO_DISABLE_REMOTE_OUTPUTS, which only changes the output bindings.
-    h = fnv1a_u64(h, 10);
+    // Other backend code can convert the same graph into another model.
+    h = fnv1a_u64(h, GGML_OPENVINO_SOURCE_HASH);
     h = fnv1a(h, graph_signature.data(), graph_signature.size());
     for (const char * name : cache_settings) {
         const char * value = ggml_openvino_getenv_str(name, "");
@@ -349,18 +539,31 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
     if (ggml_openvino_is_gpu() && ggml_openvino_getenv_int("GGML_OPENVINO_MOE_OP", 1) == 0) {
         h = fnv1a(h, "GGML_OPENVINO_MOE_OP=0", sizeof("GGML_OPENVINO_MOE_OP=0"));
     }
+    if (ggml_openvino_mxfp4_gather_matmul_enabled()) {
+        h = fnv1a(h, "GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1",
+                  sizeof("GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1"));
+    }
 
-    // Topology: node count + each node's op and name (cheap, and distinguishes
-    // graphs that share weights but differ structurally).
+    // Topology: node count + each node's op, name and constant parameters (cheap, and distinguishes
+    // graphs that share weights but differ structurally or in a value such as a LoRA scale).
     h = fnv1a_u64(h, static_cast<uint64_t>(cgraph->n_nodes));
+    // The NPU weights file and weights bank do not depend on such a value.
+    const bool hash_params = graph_signature != "weights";
     bool has_gdn = false;
+    bool has_moe = false;
+    char cname_buf[GGML_MAX_NAME];
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         h = fnv1a_u64(h, static_cast<uint64_t>(node->op));
-        h = fnv1a(h, node->name, strlen(node->name));
+        const std::string_view cname = ggml_openvino_canonical_node_name(node, cname_buf);
+        h = fnv1a(h, cname.data(), cname.size());
+        if (hash_params) {
+            h = fnv1a(h, node->op_params, ggml_openvino_n_constant_op_params(node) * sizeof(node->op_params[0]));
+        }
         // Each output is a Result of the model; llama_set_embeddings_layer_inp() changes only the flags.
         h = fnv1a_u64(h, (node->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1u : 0u);
         has_gdn = has_gdn || node->op == GGML_OP_GATED_DELTA_NET;
+        has_moe = has_moe || node->op == GGML_OP_MUL_MAT_ID;
     }
     if (has_gdn && ggml_openvino_is_npu()) {
         // The GDN q pre-scale factor is a constant in the graph (0: no pre-scale).
@@ -368,6 +571,12 @@ uint64_t ggml_openvino_model_fingerprint(const ggml_cgraph * cgraph,
         h = fnv1a(h, &q_scale, sizeof(q_scale));
         // GDN graphs switch to the PLUGIN compiler unless the environment sets the compiler type.
         h = fnv1a_u64(h, ggml_openvino_npu_gdn_uses_plugin_compiler() ? 1u : 0u);
+    }
+    if (has_moe && ggml_openvino_is_npu()) {
+        // The prefill graph compiles with NPUW_FUNCALL_ASYNC=NO or with the default.
+        h = fnv1a_u64(h, ggml_openvino_npu_moe_prefill_async_off() ? 1u : 0u);
+        // NPUW compiles the routed experts for this many prefill tokens per call.
+        h = fnv1a_u64(h, static_cast<uint64_t>(ggml_openvino_npu_moe_token_chunk()));
     }
 
     // Weights: the model identity.
@@ -455,7 +664,7 @@ bool ggml_openvino_model_cache_verify_manifest(const std::string & path,
         if (line.empty()) {
             continue;
         }
-        if (idx >= expected.size() || line != expected[idx]) {
+        if (line != expected[idx]) {
             return false;
         }
         ++idx;
@@ -597,9 +806,10 @@ std::shared_ptr<ggml_openvino_weights_layout> ggml_openvino_model_cache_write_we
     }
 
     // Publish the data file first and its size record last, so a valid record always describes a complete file.
-    const std::string data_tmp = path + ".tmp";
+    ggml_openvino_model_cache_remove_stale_temps(std::filesystem::path(path).parent_path().string());
+    const std::string data_tmp = ggml_openvino_model_cache_temp_path(path);
     const std::string meta_path = path + ".meta";
-    const std::string meta_tmp = meta_path + ".tmp";
+    const std::string meta_tmp = ggml_openvino_model_cache_temp_path(meta_path);
     {
         std::ofstream f(data_tmp, std::ios::binary | std::ios::trunc);
         if (!f.is_open()) {
@@ -629,8 +839,10 @@ std::shared_ptr<ggml_openvino_weights_layout> ggml_openvino_model_cache_write_we
             return nullptr;
         }
     }
+#ifdef _WIN32
     // std::rename does not replace an existing file on Windows.
     ggml_openvino_model_cache_remove_weights(path);
+#endif
     if (std::rename(data_tmp.c_str(), path.c_str()) != 0 || std::rename(meta_tmp.c_str(), meta_path.c_str()) != 0) {
         std::remove(data_tmp.c_str());
         std::remove(meta_tmp.c_str());

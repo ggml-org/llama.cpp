@@ -1454,10 +1454,6 @@ static void htp_top_k_identity_job(const htp_thread_t * th, unsigned int n, unsi
 }
 
 static int op_sort_common(struct htp_ops_context * octx, bool is_top_k) {
-    if (octx->src[0]->type != HTP_TYPE_F32 && octx->src[0]->type != HTP_TYPE_F16) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
-
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * dst  = octx->dst;
 

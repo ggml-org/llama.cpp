@@ -217,7 +217,7 @@ function sendFile(req, res, file, pathname, stats) {
 	res.setHeader('Cache-Control', NO_CACHE.has(name) ? CACHE_REVALIDATE : CACHE_IMMUTABLE);
 
 	if (name === '/index.html') {
-		res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+		res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
 		res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
 	}
 

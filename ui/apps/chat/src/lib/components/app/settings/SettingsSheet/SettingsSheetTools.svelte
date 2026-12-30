@@ -20,9 +20,9 @@
 		TOOL_SETTINGS_TEXT,
 		TOOL_SHOWN_ARG_PICK
 	} from '#lib/constants/index.ts';
-	import { useToolSettings } from '#lib/hooks/use-tool-settings.svelte.ts';
-	import { conversationsStore, mcpStore, permissionsStore, toolsStore } from '#lib/stores/index.ts';
-	import type { ToolEntry, ToolGroup } from '#lib/types/index.ts';
+	import { type ToolSettingsGroup, useToolSettings } from '#lib/hooks/use-tool-settings.svelte.ts';
+	import { conversationsStore, permissionsStore, toolsStore } from '#lib/stores/index.ts';
+	import type { ToolEntry } from '#lib/types/index.ts';
 	import { getToolArgNames, getToolDisplay } from '#lib/utils/index.ts';
 
 	interface Props {
@@ -35,7 +35,7 @@
 	const toolSettings = useToolSettings();
 	const preferences = $derived(conversationsStore.preferences);
 
-	let groups = $derived(toolsStore.toolGroups);
+	let groups = $derived(toolSettings.groups);
 
 	let currentGroup = $derived(
 		view.id === SettingsSheetPage.TOOL_GROUP
@@ -48,25 +48,26 @@
 			: undefined
 	);
 
-	function enabledCount(group: ToolGroup): number {
-		return group.tools.filter((entry) => preferences.isToolEnabled(entry.key)).length;
+	function enabledCount(group: ToolSettingsGroup): number {
+		return group.tools.filter((entry) => preferences.isToolActive(entry)).length;
 	}
 </script>
 
-{#snippet groupSwitch(group: ToolGroup, label?: string)}
+{#snippet groupSwitch(group: ToolSettingsGroup, label?: string)}
 	<Switch
+		bind:checked={() => toolSettings.isGroupChecked(group), () => toolSettings.toggleGroup(group)}
 		aria-label={label}
-		checked={preferences.isGroupChecked(group)}
-		onCheckedChange={() => void preferences.toggleGroup(group)}
 		size="lg"
 	/>
 {/snippet}
 
 {#snippet toolSwitch(entry: ToolEntry, label?: string)}
 	<Switch
+		bind:checked={
+			() => preferences.isToolActive(entry), () => void preferences.toggleTool(entry.key)
+		}
 		aria-label={label}
-		checked={preferences.isToolEnabled(entry.key)}
-		onCheckedChange={() => void preferences.toggleTool(entry.key)}
+		disabled={preferences.isToolParentDisabled(entry)}
 		size="lg"
 	/>
 {/snippet}
@@ -79,7 +80,7 @@
 	{:else}
 		<InsetList caption={toolSettings.scopeNote}>
 			{#each groups as group (group.key)}
-				{@const favicon = group.serverId ? mcpStore.getServerFavicon(group.serverId) : null}
+				{@const favicon = toolsStore.getGroupIcon(group.members[0])}
 
 				<InsetListSplitRow
 					onclick={() => onOpen({ groupKey: group.key, id: SettingsSheetPage.TOOL_GROUP })}
@@ -119,23 +120,37 @@
 	<InsetList caption={toolSettings.scopeNote}>
 		{#each group.tools as entry (entry.key)}
 			{@const display = getToolDisplay(entry)}
+			{@const blockedBy = toolSettings.blockedBy(entry)}
 
-			<InsetListSplitRow
-				icon={display.icon ?? undefined}
-				onclick={() => onOpen({ id: SettingsSheetPage.TOOL, toolKey: entry.key })}
-			>
-				<span class="min-w-0 flex-1 truncate">{display.label}</span>
+			{#if blockedBy}
+				<!-- held off by the switch above it: it says which, and opens nothing until that is on -->
+				<InsetListRow as="div" icon={display.icon ?? undefined}>
+					<span class="min-w-0 flex-1 truncate">{display.label}</span>
 
-				{#if permissionsStore.hasTool(entry.key)}
-					<span class="text-body-sm text-muted-foreground">
-						{TOOL_SETTINGS_TEXT.ALWAYS_ALLOWED}
+					<span class="shrink-0 text-body-sm text-muted-foreground">
+						{TOOL_SETTINGS_TEXT.OFF_WITH(blockedBy)}
 					</span>
-				{/if}
 
-				{#snippet trailing()}
 					{@render toolSwitch(entry, display.label)}
-				{/snippet}
-			</InsetListSplitRow>
+				</InsetListRow>
+			{:else}
+				<InsetListSplitRow
+					icon={display.icon ?? undefined}
+					onclick={() => onOpen({ id: SettingsSheetPage.TOOL, toolKey: entry.key })}
+				>
+					<span class="min-w-0 flex-1 truncate">{display.label}</span>
+
+					{#if permissionsStore.hasTool(entry.key)}
+						<span class="text-body-sm text-muted-foreground">
+							{TOOL_SETTINGS_TEXT.ALWAYS_ALLOWED}
+						</span>
+					{/if}
+
+					{#snippet trailing()}
+						{@render toolSwitch(entry, display.label)}
+					{/snippet}
+				</InsetListSplitRow>
+			{/if}
 		{/each}
 	</InsetList>
 {:else if view.id === SettingsSheetPage.TOOL && currentTool}

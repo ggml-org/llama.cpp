@@ -5,10 +5,18 @@
 #include "ggml-openvino/ggml-openvino-extra.h"
 
 #include <cstring>
+#include <mutex>
 #include <openvino/runtime/properties.hpp>
+#include <string>
 
 // The environment does not set the NPU compiler type. Set by ggml_openvino_npu_build_compile_config().
 static bool npu_compiler_type_is_default = false;
+
+// NPUW_LLM_GENERATE_HINT=BEST_PERF in GGML_OPENVINO_NPU_CONFIG. Set by ggml_openvino_npu_build_compile_config().
+static bool npu_decode_best_perf = false;
+
+// GGML_OPENVINO_NPU_CONFIG sets NPUW_FUNCALL_ASYNC. Set by ggml_openvino_npu_build_compile_config().
+static bool npu_funcall_async_set = false;
 
 ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     ov::AnyMap compile_config = {
@@ -36,10 +44,7 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     };
     // Legacy alias for GGML_OPENVINO_NPU_CONFIG=NPU_COMPILATION_MODE_PARAMS=...
     set_compile_option_from_env("GGML_OPENVINO_NPU_COMPILE_CONFIG", "NPU_COMPILATION_MODE_PARAMS");
-    // PLUGIN | DRIVER | PREFER_PLUGIN. The in-plugin compiler and the driver compiler
-    // can differ substantially in generated code quality for the same op. On the Intel
-    // NPU the driver compiler emits markedly faster prefill kernels (~1940 vs ~1540 t/s
-    // pp1024 on phi-4-mini), matching OpenVINO GenAI, so default to DRIVER below.
+    // PLUGIN | DRIVER | PREFER_PLUGIN. The in-plugin compiler and the driver compiler can differ substantially in generated code quality for the same op. On the Intel NPU the driver compiler emits faster prefill kernels, matching OpenVINO GenAI, so default to DRIVER below.
     set_compile_option_from_env("GGML_OPENVINO_NPU_COMPILER_TYPE", "NPU_COMPILER_TYPE");
     // NPUW_FUNCALL_FOR_ALL=YES hangs the NPU (device lost via TDR) for context
     // lengths >= ~786 on the 2026.3 in-plugin compiler. Allow turning it off.
@@ -58,7 +63,21 @@ ov::AnyMap ggml_openvino_npu_build_compile_config(const char * cache_dir) {
     set_compile_option_from_env("GGML_OPENVINO_NPUW_DUMP_IO", "NPUW_DUMP_IO");
     // Comma-separated KEY=VALUE pairs appended last, so they override anything above.
     // Escape hatch for bisecting plugin options without a rebuild.
-    ggml_openvino_apply_config_overrides(compile_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG"), "NPU");
+    const char * npu_spec = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_CONFIG");
+    ggml_openvino_apply_config_overrides(compile_config, npu_spec, "NPU");
+    npu_funcall_async_set = npu_spec != nullptr && strstr(npu_spec, "NPUW_FUNCALL_ASYNC") != nullptr;
+    // A property of the NPUW LLM pipeline, which the backend does not use: ggml_openvino_npu_decode_config() sets
+    // the decode graph properties that it selects there.
+    const auto hint = compile_config.find("NPUW_LLM_GENERATE_HINT");
+    npu_decode_best_perf = hint != compile_config.end() && hint->second.as<std::string>() == "BEST_PERF";
+    if (hint != compile_config.end()) {
+        if (!npu_decode_best_perf) {
+            GGML_LOG_WARN(
+                "ggml-openvino: GGML_OPENVINO_NPU_CONFIG: NPUW_LLM_GENERATE_HINT=%s is ignored, use BEST_PERF\n",
+                hint->second.as<std::string>().c_str());
+        }
+        compile_config.erase(hint);
+    }
     npu_compiler_type_is_default = compile_config.find("NPU_COMPILER_TYPE") == compile_config.end();
     if (npu_compiler_type_is_default) {
         compile_config["NPU_COMPILER_TYPE"] = "DRIVER";
@@ -78,6 +97,42 @@ ov::AnyMap ggml_openvino_npu_gdn_config(const ov::AnyMap & base) {
     return gdn_config;
 }
 
+ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base) {
+    ov::AnyMap moe_config = base;
+    // Same properties as the HOST_ROUTED hint of the NPUW LLM pipeline (apply_moe_config)
+    moe_config.insert({"NPUW_ONLINE_PIPELINE", "REP"});
+    moe_config.insert({"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"});
+    moe_config.insert({"NPUW_UNFOLD_IREQS", "NO"});
+    // NPUW keeps a pool of 8 infer requests per MoE layer for decode, caching the requests bound to a set of
+    // experts. Each one holds NPU memory: with 40 MoE layers (Qwen3.6-35B-A3B) the pool fills the 18 GB the NPU can
+    // address on a 32 GB system and the load hangs. A cache hit needs the same experts as an earlier token, which is
+    // rare with 256 experts, so the pool is off by default.
+    moe_config.insert({"NPUW_MOE_POOL_SIZE", "0"});
+    // Prefill runs the routed experts in chunks of tokens. With 0 NPUW compiles 8 chunk sizes (16 to 512) and picks
+    // one per expert call, which pads less; a positive size compiles only that one and uses less memory.
+    moe_config.insert({"NPUW_MOE_TOKEN_CHUNK_SIZE", std::to_string(ggml_openvino_npu_moe_token_chunk())});
+    static std::once_flag chunk_logged;
+    std::call_once(chunk_logged, [&] {
+        const std::string chunk = moe_config.at("NPUW_MOE_TOKEN_CHUNK_SIZE").as<std::string>();
+        GGML_LOG_INFO("ggml-openvino: NPU MoE token chunk NPUW_MOE_TOKEN_CHUNK_SIZE=%s (%s)%s\n", chunk.c_str(),
+                      chunk == "0" ? "8 sizes, 16 to 512, one picked per expert call" : "one fixed size",
+                      base.count("NPUW_MOE_TOKEN_CHUNK_SIZE") ? ", set by GGML_OPENVINO_NPU_CONFIG" : "");
+    });
+    // tags are appended to the ones that are set
+    auto append_tag = [&](const char * key, const std::string & tag) {
+        auto it = moe_config.find(key);
+        const std::string current = it == moe_config.end() ? "" : it->second.as<std::string>();
+        if (current.empty()) {
+            moe_config[key] = tag;
+        } else if (("," + current + ",").find("," + tag + ",") == std::string::npos) {
+            moe_config[key] = current + "," + tag;
+        }
+    };
+    append_tag("NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "expert");
+    append_tag("NPUW_ONLINE_ISOLATE", "MOE");
+    return moe_config;
+}
+
 ov::AnyMap ggml_openvino_npu_without_npuw(const ov::AnyMap & config) {
     ov::AnyMap out;
     for (const auto & kv : config) {
@@ -89,12 +144,36 @@ ov::AnyMap ggml_openvino_npu_without_npuw(const ov::AnyMap & config) {
     return out;
 }
 
+bool ggml_openvino_npu_moe_prefill_async_off() {
+    return ggml_openvino_is_npu() && !npu_funcall_async_set;
+}
+
 ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlOvDecoder & decoder) {
     ov::AnyMap prefill_config = base;
+    // Encoders run once as a prefill and have no attention history.
+    if (decoder.get_model_params().is_cacheless_attn && ggml_openvino_is_npu()) {
+        ggml_openvino_apply_config_overrides(prefill_config, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_ENCODER_CONFIG"),
+                                             "NPU_ENCODER");
+        return prefill_config;
+    }
+    // The function call pipeline can speed up the decode and slow down the prefill of a long prompt (Qwen3.6-35B-A3B):
+    // the prefill graph of a MoE model runs without it, unless GGML_OPENVINO_NPU_CONFIG sets it.
+    if (decoder.has_moe_block() && ggml_openvino_npu_moe_prefill_async_off()) {
+        prefill_config["NPUW_FUNCALL_ASYNC"] = "NO";
+        static std::once_flag async_logged;
+        std::call_once(async_logged, [] {
+            GGML_LOG_INFO("ggml-openvino: NPU MoE prefill graph: NPUW_FUNCALL_ASYNC=NO (the decode graph keeps YES)\n");
+        });
+    }
     if (ggml_openvino_npu_hfa_prefill_enabled()) {
         prefill_config["NPUW_ATTN_HISTORY_SIZE_INPUT"] = decoder.get_hfa_history_input_name();
         prefill_config["NPUW_ONLINE_PIPELINE"] = "REP";
-        prefill_config["NPUW_ONLINE_ISOLATE"] = "ATTN";
+        // keep the tags of a MoE graph
+        const auto isolate = prefill_config.find("NPUW_ONLINE_ISOLATE");
+        prefill_config["NPUW_ONLINE_ISOLATE"] =
+            isolate != prefill_config.end() && !isolate->second.as<std::string>().empty() ?
+                "ATTN," + isolate->second.as<std::string>() :
+                std::string("ATTN");
         prefill_config["NPUW_ONLINE_KEEP_BLOCK_SIZE"] = "4";
         prefill_config["NPUW_UNFOLD_IREQS"] = "NO";
         prefill_config["NPUW_ATTN"] = "HFA";
@@ -108,6 +187,10 @@ ov::AnyMap ggml_openvino_npu_decode_config(const ov::AnyMap & base, const std::s
     if (device == "NPU" && ggml_openvino_npu_decode_unfold_enabled() &&
         decode_config.find("NPUW_UNFOLD_IREQS") == decode_config.end()) {
         decode_config["NPUW_UNFOLD_IREQS"] = "YES";
+    }
+    // the generate config of the NPUW LLM pipeline for BEST_PERF: the decode graph is one NPUW subgraph
+    if (device == "NPU" && npu_decode_best_perf) {
+        decode_config.insert({"NPUW_ONLINE_PIPELINE", "NONE"});
     }
     return decode_config;
 }

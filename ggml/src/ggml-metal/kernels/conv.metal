@@ -42,7 +42,7 @@ kernel void kernel_im2col(
 
     if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
         while (in < args.N) {
-            pdst[offset_dst] = 0.0f;
+            pdst[offset_dst] = T(0.0f);
             offset_dst += ntg[0]*args.CHW*OH*OW;
 
             in += ntg[0];
@@ -51,7 +51,7 @@ kernel void kernel_im2col(
         int64_t offset_src = in*args.ofs0 + iic*args.ofs1 + iih*args.IW + iiw;
 
         while (in < args.N) {
-            pdst[offset_dst] = x[offset_src];
+            pdst[offset_dst] = T(x[offset_src]);
 
             offset_dst += ntg[0]*args.CHW*OH*OW;
             offset_src += ntg[0]*args.ofs0;
@@ -63,6 +63,9 @@ kernel void kernel_im2col(
 
 template [[host_name("kernel_im2col_f32")]] kernel im2col_t kernel_im2col<float>;
 template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_im2col_bf16")]] kernel im2col_t kernel_im2col<bfloat>;
+#endif
 
 // TODO: optimize
 typedef void (im2col_ext_t)(
@@ -108,15 +111,18 @@ kernel void kernel_im2col_ext(
     device T * pdst = (device T *) (dst);
 
     if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
-        pdst[offset_dst] = 0.0f;
+        pdst[offset_dst] = T(0.0f);
     } else {
         const int64_t offset_src = tpitg_0 * args.ofs0 + tgpig_0 * args.ofs1;
-        pdst[offset_dst] = x[offset_src + iih * args.IW + iiw];
+        pdst[offset_dst] = T(x[offset_src + iih * args.IW + iiw]);
     }
 }
 
 template [[host_name("kernel_im2col_ext_f32")]] kernel im2col_ext_t kernel_im2col_ext<float>;
 template [[host_name("kernel_im2col_ext_f16")]] kernel im2col_ext_t kernel_im2col_ext<half>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_im2col_ext_bf16")]] kernel im2col_ext_t kernel_im2col_ext<bfloat>;
+#endif
 
 template <typename T>
 kernel void kernel_col2im_1d(
@@ -968,6 +974,18 @@ kernel void kernel_conv_2d_dw<half>(
         uint3   tpitg[[thread_position_in_threadgroup]],
         uint3     ntg[[threads_per_threadgroup]]);
 
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_conv_2d_dw_bf16_f32")]]
+kernel void kernel_conv_2d_dw<bfloat>(
+        constant ggml_metal_kargs_conv_2d_dw & args,
+        device const char * weights,
+        device const char * src,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        uint3     ntg[[threads_per_threadgroup]]);
+#endif
+
 template [[host_name("kernel_conv_2d_dw_tiled_f32_f32")]]
 kernel void kernel_conv_2d_dw_tiled<float>(
         constant ggml_metal_kargs_conv_2d_dw & args,
@@ -987,6 +1005,18 @@ kernel void kernel_conv_2d_dw_tiled<half>(
         uint3   tgpig[[threadgroup_position_in_grid]],
         uint3   tpitg[[thread_position_in_threadgroup]],
         uint3     ntg[[threads_per_threadgroup]]);
+
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_conv_2d_dw_tiled_bf16_f32")]]
+kernel void kernel_conv_2d_dw_tiled<bfloat>(
+        constant ggml_metal_kargs_conv_2d_dw & args,
+        device const char * weights,
+        device const char * src,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        uint3     ntg[[threads_per_threadgroup]]);
+#endif
 
 template <typename T>
 kernel void kernel_conv_3d(

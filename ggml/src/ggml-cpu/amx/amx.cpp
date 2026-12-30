@@ -43,7 +43,7 @@ static ggml::cpu::tensor_traits * get_tensor_traits(ggml_backend_buffer_t, struc
 
 // AMX buffer interface
 static void ggml_backend_amx_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    free(buffer->context);
+    ggml_aligned_free(buffer->context, buffer->size);
 }
 
 static void * ggml_backend_amx_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -186,7 +186,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (src0->ne[0] % alignment) {
             return false;
         }
-        if (src1->type != GGML_TYPE_F32) {
+        if (src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
             return false;
         }
         return true;

@@ -1,8 +1,11 @@
-/** How far (px) a sheet page slides as it comes in or leaves; nothing with reduced motion. */
-export const SHEET_PAGE_SLIDE_PX = 32;
+/** How far (px) a sheet page slides as it fades in; nothing with reduced motion. */
+export const SHEET_PAGE_SLIDE_PX = 12;
 
-/** How long (ms) the slide between two sheet pages takes. */
-export const SHEET_PAGE_SLIDE_MS = 220;
+/** How long (ms) the page a sheet leaves takes to fade out, before the next one comes in. */
+export const SHEET_PAGE_FADE_OUT_MS = 120;
+
+/** How long (ms) the page a sheet goes to takes to fade and slide in. */
+export const SHEET_PAGE_FADE_IN_MS = 200;
 
 /** Labels of a sheet's corner key. */
 export const SHEET_TEXT = {

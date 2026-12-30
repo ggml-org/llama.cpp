@@ -1,5 +1,11 @@
 #include "models.h"
 
+ggml_tensor * mtmd_graph_pixtral::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
+    ggml_prec_set_acc(cur, GGML_PREC_BF16);
+    return cur;
+}
+
 ggml_cgraph * mtmd_graph_pixtral::build() {
     const int n_merge = hparams.n_merge;
 
@@ -38,7 +44,9 @@ ggml_cgraph * mtmd_graph_pixtral::build() {
 
         // torch.nn.functional.unfold is just an im2col under the hood
         // we just need a dummy kernel to make it work
-        ggml_tensor * kernel = ggml_view_3d(ctx0, cur, n_merge, n_merge, cur->ne[2], 0, 0, 0);
+        const size_t esz = ggml_element_size(cur);
+        ggml_tensor * kernel = ggml_view_3d(ctx0, cur, n_merge, n_merge, cur->ne[2],
+                                            n_merge*esz, n_merge*n_merge*esz, 0);
         cur = ggml_im2col(ctx0, kernel, cur, n_merge, n_merge, 0, 0, 1, 1, true, inp->type);
 
         // project to n_embd
@@ -70,9 +78,7 @@ ggml_cgraph * mtmd_graph_pixtral::build() {
         const int n_tokens_output = p_total + p_y - 1; // one [IMG_BREAK] per row, except the last row
 
         ggml_tensor * tmp = ggml_reshape_3d(ctx0, cur, n_embd_text, p_x, p_y);
-        ggml_tensor * tok = ggml_new_tensor_3d(ctx0, tmp->type, n_embd_text, 1, p_y);
-        tok = ggml_scale(ctx0, tok, 0.0); // clear the tensor
-        tok = ggml_add(ctx0, tok, model.token_embd_img_break);
+        ggml_tensor * tok = ggml_repeat_4d(ctx0, model.token_embd_img_break, n_embd_text, 1, p_y, 1);
         tmp = ggml_concat(ctx0, tmp, tok, 1);
         cur = ggml_view_2d(ctx0, tmp,
             n_embd_text, n_tokens_output,

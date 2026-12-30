@@ -12,34 +12,37 @@
     #include "esimd.hpp"
 #endif
 
-static void convert_f16(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
+template <bool use_fp16>
+static void convert_f16(const void * vx, const int64_t ib, const int iqs, dfloat2_t<use_fp16> & v){
     const sycl::half *x = (const sycl::half *)vx;
 
-    // automatic half -> float type cast if dfloat == float
+    // Convert to the selected accumulator type.
     v.x() = x[ib + iqs + 0];
     v.y() = x[ib + iqs + 1];
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_bf16(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
+template <bool use_fp16>
+static void convert_bf16(const void * vx, const int64_t ib, const int iqs, dfloat2_t<use_fp16> & v){
     const sycl::ext::oneapi::bfloat16 *x = (const sycl::ext::oneapi::bfloat16 *)vx;
 
-    // automatic bfloat16 -> float type cast if dfloat == float
+    // Convert to the selected accumulator type.
     v.x() = x[ib + iqs + 0];
     v.y() = x[ib + iqs + 1];
 }
 #endif
 
-static void convert_f32(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
+template <bool use_fp16>
+static void convert_f32(const void * vx, const int64_t ib, const int iqs, dfloat2_t<use_fp16> & v){
     const float * x = (const float *) vx;
 
-    // automatic half -> float type cast if dfloat == float
+    // Convert to the selected accumulator type.
     v.x() = x[ib + iqs + 0];
     v.y() = x[ib + iqs + 1];
 }
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
-static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows,
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dequantize_kernel>
+static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat_t<use_fp16> * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows,
                                    const sycl::nd_item<3> &item_ct1) {
     // qk = quantized weights per x block
     // qr = number of quantized weights per data value in x block
@@ -57,11 +60,7 @@ static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * 
     const int y_offset = qr == 1 ? 1 : qk/2;
 
 // partial sum for each thread
-#ifdef GGML_SYCL_F16
-    sycl::half2 tmp = {0.0f, 0.0f}; // two sums for f16 to take advantage of half2 intrinsics
-#else
-    float tmp = 0.0f;
-#endif // GGML_SYCL_F16
+    std::conditional_t<use_fp16, sycl::half2, float> tmp = {};
 
     for (int i = 0; i < ncols; i += iter_stride) {
         const int col = i + vals_per_iter*tid;
@@ -79,20 +78,18 @@ static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * 
 
             // dequantize
             // for qr = 2 the iqs needs to increase by 1 per j iter because 2 weights per data val
-            dfloat2 v;
+            dfloat2_t<use_fp16> v;
             dequantize_kernel(vx, ib, iqs + j/qr, v);
 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
-#ifdef GGML_SYCL_F16
-            dfloat2 t1{y[iybs + iqs + j / qr + 0],
-                        y[iybs + iqs + j / qr + y_offset]};
-
-            tmp += v * t1;
-#else
-            tmp += v.x() * y[iybs + iqs + j / qr + 0];
-            tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
-#endif // GGML_SYCL_F16
+            if constexpr (use_fp16) {
+                dfloat2_t<use_fp16> t1{y[iybs + iqs + j / qr + 0], y[iybs + iqs + j / qr + y_offset]};
+                tmp += v * t1;
+            } else {
+                tmp += v.x() * y[iybs + iqs + j / qr + 0];
+                tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
+            }
         }
     }
 
@@ -104,16 +101,16 @@ static void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * 
     }
 
     if (tid == 0) {
-#ifdef GGML_SYCL_F16
+    if constexpr (use_fp16) {
         dst[row] = tmp.x() + tmp.y();
-#else
+    } else {
         dst[row] = tmp;
-#endif // GGML_SYCL_F16
+    }
     }
 }
 
-template <int qk, int qr, int qbytes, dequantize_kernel_t_reorder dequantize_kernel_reorder>
-static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const dfloat * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows,
+template <bool use_fp16, int qk, int qr, int qbytes, dequantize_kernel_t_reorder<use_fp16> dequantize_kernel_reorder>
+static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const dfloat_t<use_fp16> * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows,
                                    const sycl::nd_item<3> &item_ct1) {
     // qk = quantized weights per x block
     // qr = number of quantized weights per data value in x block
@@ -135,11 +132,7 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
     const int y_offset = qr == 1 ? 1 : qk/2;
 
 // partial sum for each thread
-#ifdef GGML_SYCL_F16
-    sycl::half2 tmp = {0.0f, 0.0f}; // two sums for f16 to take advantage of half2 intrinsics
-#else
-    float tmp = 0.0f;
-#endif // GGML_SYCL_F16
+    std::conditional_t<use_fp16, sycl::half2, float> tmp = {};
     const char *d_ptr = (const char*)vx + (size_t) ncols * nrows / qk * qbytes;
     int i=0;
     for (i = 0; i < ncols_align; i += iter_stride) {
@@ -155,20 +148,18 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
 
             // dequantize
             // for qr = 2 the iqs needs to increase by 1 per j iter because 2 weights per data val
-            dfloat2 v;
+            dfloat2_t<use_fp16> v;
             dequantize_kernel_reorder((const void *)d_ptr, ib, (const void *)vx, ib * (qk/qr) +iqs+j/qr, v);
 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
-#ifdef GGML_SYCL_F16
-            dfloat2 t1{y[iybs + iqs + j / qr + 0],
-                        y[iybs + iqs + j / qr + y_offset]};
-
-            tmp += v * t1;
-#else
-            tmp += v.x() * y[iybs + iqs + j / qr + 0];
-            tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
-#endif // GGML_SYCL_F16
+            if constexpr (use_fp16) {
+                dfloat2_t<use_fp16> t1{y[iybs + iqs + j / qr + 0], y[iybs + iqs + j / qr + y_offset]};
+                tmp += v * t1;
+            } else {
+                tmp += v.x() * y[iybs + iqs + j / qr + 0];
+                tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
+            }
         }
     }
 
@@ -186,20 +177,18 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
 
             // dequantize
             // for qr = 2 the iqs needs to increase by 1 per j iter because 2 weights per data val
-            dfloat2 v;
+            dfloat2_t<use_fp16> v;
             dequantize_kernel_reorder((const void *)d_ptr, ib, (const void *)vx, ib * (qk/qr) +iqs+j/qr, v);
 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
-#ifdef GGML_SYCL_F16
-            dfloat2 t1{y[iybs + iqs + j / qr + 0],
-                        y[iybs + iqs + j / qr + y_offset]};
-
-            tmp += v * t1;
-#else
-            tmp += v.x() * y[iybs + iqs + j / qr + 0];
-            tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
-#endif // GGML_SYCL_F16
+            if constexpr (use_fp16) {
+                dfloat2_t<use_fp16> t1{y[iybs + iqs + j / qr + 0], y[iybs + iqs + j / qr + y_offset]};
+                tmp += v * t1;
+            } else {
+                tmp += v.x() * y[iybs + iqs + j / qr + 0];
+                tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
+            }
         }
     }
 
@@ -211,15 +200,16 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx, const d
     }
 
     if (tid == 0) {
-#ifdef GGML_SYCL_F16
+    if constexpr (use_fp16) {
         dst[row] = tmp.x() + tmp.y();
-#else
+    } else {
         dst[row] = tmp;
-#endif // GGML_SYCL_F16
+    }
     }
 }
 
-static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
+template <bool use_fp16>
+static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat_t<use_fp16> *y,
                                          float *dst, const int ncols,
                                          const int nrows,
                                          dpct::queue_ptr stream) {
@@ -234,14 +224,15 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_f16>(vx, y, dst, ncols,
+                dequantize_mul_mat_vec<use_fp16, 1, 1, convert_f16<use_fp16>>(vx, y, dst, ncols,
                                                           nrows, item_ct1);
             });
     }
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
+template <bool use_fp16>
+static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat_t<use_fp16> *y,
                                           float *dst, const int ncols,
                                           const int nrows,
                                           dpct::queue_ptr stream) {
@@ -255,7 +246,7 @@ static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_bf16>(vx, y, dst, ncols,
+                dequantize_mul_mat_vec<use_fp16, 1, 1, convert_bf16<use_fp16>>(vx, y, dst, ncols,
                                                            nrows, item_ct1);
             });
     }
@@ -1488,8 +1479,8 @@ static void dequantize_mul_mat_vec_q6_k_reorder(const void * __restrict__ vx, co
     }
 }
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
-static void launch_dequantize_mul_mat_vec(const void *vx, const dfloat *y, float *dst,
+template <bool use_fp16, int qk, int qr, dequantize_kernel_t<use_fp16> dequantize_kernel>
+static void launch_dequantize_mul_mat_vec(const void *vx, const dfloat_t<use_fp16> *y, float *dst,
                                           const int ncols, const int nrows,
                                           dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
@@ -1504,14 +1495,14 @@ static void launch_dequantize_mul_mat_vec(const void *vx, const dfloat *y, float
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<qk, qr, dequantize_kernel>(
+                dequantize_mul_mat_vec<use_fp16, qk, qr, dequantize_kernel>(
                     vx, y, dst, ncols, nrows, item_ct1);
             });
     }
 }
 
-template <int qk, int qr, int qbytes, dequantize_kernel_t_reorder dequantize_kernel>
-static void launch_dequantize_mul_mat_vec_reorder(const void *vx, const dfloat *y, float *dst,
+template <bool use_fp16, int qk, int qr, int qbytes, dequantize_kernel_t_reorder<use_fp16> dequantize_kernel>
+static void launch_dequantize_mul_mat_vec_reorder(const void *vx, const dfloat_t<use_fp16> *y, float *dst,
                                                   const int ncols, const int nrows,
                                                   dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
@@ -1526,7 +1517,7 @@ static void launch_dequantize_mul_mat_vec_reorder(const void *vx, const dfloat *
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec_reorder<qk, qr, qbytes, dequantize_kernel>(
+                dequantize_mul_mat_vec_reorder<use_fp16, qk, qr, qbytes, dequantize_kernel>(
                     vx, y, dst, ncols, nrows, item_ct1);
             });
     }
@@ -1643,7 +1634,7 @@ ESIMD_INLINE void dequantize_mul_mat_vec_reorder_esimd(
 
     lmem[tid * 2 + 0] = reduce<float>(acc_a, std::plus<>{});
     lmem[tid * 2 + 1] = reduce<float>(acc_b, std::plus<>{});
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     if (tid == 0) {
         float sum_a = 0.0f;
@@ -1823,7 +1814,7 @@ ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_reorder_esimd(
 
     lmem[tid * 2 + 0] = reduce<float>(acc_a, std::plus<>{});
     lmem[tid * 2 + 1] = reduce<float>(acc_b, std::plus<>{});
-    it.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(it.get_group());
 
     if (tid == 0) {
         float sum_a = 0.0f;
@@ -1897,6 +1888,92 @@ static void dequantize_mul_mat_vec_glu_reorder_esimd(const void * vx, const void
     });
 }
 
+// A dense policy applied to one route of a MUL_MAT_ID: the work-groups of all routes form one 1-D grid, `per`
+// groups a route, and the dense policy sees the group index within its route.
+template <typename P> struct esimd_moe_route_policy {
+    P   inner;
+    int per;
+
+    ESIMD_INLINE const void * w_a() const { return inner.w_a(); }
+    ESIMD_INLINE const void * w_b() const { return inner.w_b(); }
+
+    ESIMD_INLINE int  row_a(int g) const { return inner.row_a(g % per); }
+    ESIMD_INLINE int  row_b(int g) const { return inner.row_b(g % per); }
+    ESIMD_INLINE bool has_b(int g, int nrows) const { return inner.has_b(g % per, nrows); }
+
+    ESIMD_INLINE void epilogue(int g, int nrows, float sum_a, float sum_b) const {
+        inner.epilogue(g % per, nrows, sum_a, sum_b);
+    }
+};
+
+// Routed-expert mat-vec on per-expert reordered K-quant slices, on the dense ESIMD kernel and its traits: each
+// expert slice has the layout reorder_qw_<type> gives a dense weight of nrows rows, so the dense kernel runs on it
+// unchanged. GLU: gate and up of one row per work-group, fused SwiGLU/GEGLU; otherwise a row pair per work-group.
+// The activation is read as f32, so the q8_1 quantize of the sub-group path is skipped.
+template <ggml_type T, bool GLU>
+static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, const float * y_base, const int32_t * ids_dev,
+                                     float * dst_base, const int ncols, const int nrows, const int n_experts_used,
+                                     const int n_tokens, const size_t expert_weight_stride, const size_t dst_row_stride,
+                                     const size_t src1_row_stride, const size_t ids_token_stride,
+                                     const size_t dst_token_stride, const size_t src1_token_stride,
+                                     const ggml_glu_op glu_op, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    const int    per    = GLU ? nrows : (nrows + 1) / 2;
+    const size_t groups = (size_t) n_tokens * n_experts_used * per;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(groups * GGML_SYCL_DMMV_ESIMD_WG_SIZE),
+                              sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                const int g     = it.get_group(0);
+                const int route = g / per;
+                const int token = route / n_experts_used;
+                const int slot  = route - token * n_experts_used;
+                const int i02   = *(const int32_t *) ((const char *) ids_dev + (size_t) token * ids_token_stride +
+                                                     (size_t) slot * sizeof(int32_t));
+                float * dst = (float *) ((char *) dst_base + (size_t) token * dst_token_stride +
+                                         (size_t) slot * dst_row_stride);
+                if (i02 < 0) {  // skipped slot (id -1): zero rows; the whole work-group leaves before the barrier
+                    if (it.get_local_id(0) == 0) {
+                        const int r = GLU ? g % per : 2 * (g % per);
+                        dst[r] = 0.0f;
+                        if (!GLU && r + 1 < nrows) {
+                            dst[r + 1] = 0.0f;
+                        }
+                    }
+                    return;
+                }
+                const float * y = (const float *) ((const char *) y_base + (size_t) token * src1_token_stride +
+                                                   (size_t) slot * src1_row_stride);
+                const char * wa = (const char *) vx_a + (size_t) i02 * expert_weight_stride;
+                if constexpr (GLU) {
+                    const char * wu = (const char *) vx_up + (size_t) i02 * expert_weight_stride;
+                    dequantize_mul_mat_vec_reorder_esimd<T>(
+                        esimd_moe_route_policy<esimd_dmmv_glu_policy>{ { wa, wu, dst, glu_op }, per },
+                        y, ncols, nrows, lmem, it);
+                } else {
+                    dequantize_mul_mat_vec_reorder_esimd<T>(
+                        esimd_moe_route_policy<esimd_dmmv_row_pair_policy>{ { wa, dst }, per },
+                        y, ncols, nrows, lmem, it);
+                }
+            });
+    });
+}
+
+bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(enum ggml_type src0_type, const void * vx_base, const float * y,
+                                              const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+                                              int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
+                                              size_t src1_row_stride, dpct::queue_ptr stream) {
+    if (src0_type != GGML_TYPE_Q3_K || ncols % QK_K != 0) {
+        return false;
+    }
+    // one token: the token strides are never applied
+    moe_reorder_esimd_launch<GGML_TYPE_Q3_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+        n_experts_used, 1, expert_weight_stride, dst_row_stride, src1_row_stride, 0, 0, 0, GGML_GLU_OP_SWIGLU, stream);
+    return true;
+}
+
 bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
                                                         const void * vx, const void * vgate, const float * y,
                                                         float * dst, int ncols, int nrows, dpct::queue_ptr stream) {
@@ -1926,7 +2003,8 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
 
 #endif // GGML_SYCL_DMMV_HAS_ESIMD
 
-void ggml_sycl_op_dequantize_mul_mat_vec(
+template <bool use_fp16>
+static void ggml_sycl_op_dequantize_mul_mat_vec_impl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
     const char *src0_dd_i, const float *src1_ddf_i, const char *src1_ddq_i,
@@ -1938,9 +2016,8 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
     const int64_t row_diff = row_high - row_low;
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     // on some GPUs it is faster to convert src1 to half and to use half precision intrinsics
-#ifdef GGML_SYCL_F16
-    ggml_sycl_pool_alloc<sycl::half> src1_dfloat_a(ctx.pool());
-    sycl::half *src1_dfloat = nullptr; // dfloat == half
+    ggml_sycl_pool_alloc<dfloat_t<use_fp16>> src1_dfloat_a(ctx.pool());
+    dfloat_t<use_fp16> * src1_dfloat = nullptr;
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // The ESIMD Q8_0 kernel reads F32 activations.
@@ -1951,6 +2028,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
     const bool q8_0_esimd = false;
 #endif
 
+    if constexpr (use_fp16) {
     bool src1_convert_f16 =
         src0->type == GGML_TYPE_Q1_0 ||
         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
@@ -1966,35 +2044,35 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
         GGML_ASSERT(to_fp16_sycl != nullptr);
         to_fp16_sycl(src1_ddf_i, src1_dfloat, ne00, stream);
     }
-#else
-    const dfloat * src1_dfloat = (const dfloat *) src1_ddf_i; // dfloat == float, no conversion
-#endif // GGML_SYCL_F16
+    } else {
+        src1_dfloat = (dfloat_t<use_fp16> *) src1_ddf_i;
+    }
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
             if ((ggml_tensor_extra_gpu*)dst->src[0]->extra &&
                 ((ggml_tensor_extra_gpu*)dst->src[0]->extra)->optimized_feature.reorder) {
-                launch_dequantize_mul_mat_vec_reorder<QK1_0, QR1_0, QK1_0/8, dequantize_q1_0_reorder>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+                launch_dequantize_mul_mat_vec_reorder<use_fp16, QK1_0, QR1_0, QK1_0/8, dequantize_q1_0_reorder<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             } else {
-                launch_dequantize_mul_mat_vec<QK1_0, QR1_0, dequantize_q1_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+                launch_dequantize_mul_mat_vec<use_fp16, QK1_0, QR1_0, dequantize_q1_0<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             }
             break;
         case GGML_TYPE_Q4_0:
             if ((ggml_tensor_extra_gpu*)dst->src[0]->extra &&
                 ((ggml_tensor_extra_gpu*)dst->src[0]->extra)->optimized_feature.reorder) {
-                launch_dequantize_mul_mat_vec_reorder<QK4_0, QR4_0, QK4_0/2, dequantize_q4_0_reorder>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+                launch_dequantize_mul_mat_vec_reorder<use_fp16, QK4_0, QR4_0, QK4_0/2, dequantize_q4_0_reorder<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             } else {
-                launch_dequantize_mul_mat_vec<QK4_0, QR4_0, dequantize_q4_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+                launch_dequantize_mul_mat_vec<use_fp16, QK4_0, QR4_0, dequantize_q4_0<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             }
             break;
         case GGML_TYPE_Q4_1:
-            launch_dequantize_mul_mat_vec<QK4_1, QR4_1, dequantize_q4_1>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            launch_dequantize_mul_mat_vec<use_fp16, QK4_1, QR4_1, dequantize_q4_1<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
         case GGML_TYPE_Q5_0:
-            launch_dequantize_mul_mat_vec<QK5_0, QR5_0, dequantize_q5_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            launch_dequantize_mul_mat_vec<use_fp16, QK5_0, QR5_0, dequantize_q5_0<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
         case GGML_TYPE_Q5_1:
-            launch_dequantize_mul_mat_vec<QK5_1, QR5_1, dequantize_q5_1>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            launch_dequantize_mul_mat_vec<use_fp16, QK5_1, QR5_1, dequantize_q5_1<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
         case GGML_TYPE_Q8_0:
             if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
@@ -2005,10 +2083,10 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
                 } else
 #endif
                 {
-                    launch_dequantize_mul_mat_vec_reorder<QK8_0, QR8_0, QK8_0, dequantize_q8_0_reorder>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+                    launch_dequantize_mul_mat_vec_reorder<use_fp16, QK8_0, QR8_0, QK8_0, dequantize_q8_0_reorder<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
                 }
             } else {
-                launch_dequantize_mul_mat_vec<QK8_0, QR8_0, dequantize_q8_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+                launch_dequantize_mul_mat_vec<use_fp16, QK8_0, QR8_0, dequantize_q8_0<use_fp16>>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             }
             break;
         case GGML_TYPE_Q2_K:
@@ -2092,11 +2170,11 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_F16:
-            convert_mul_mat_vec_f16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            convert_mul_mat_vec_f16_sycl<use_fp16>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16:
-            convert_mul_mat_vec_bf16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            convert_mul_mat_vec_bf16_sycl<use_fp16>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
 #endif
         default:
@@ -2110,4 +2188,20 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
     GGML_UNUSED(src1_ncols);
     GGML_UNUSED(src1_padded_row_size);
     GGML_UNUSED(ctx);
+}
+
+void ggml_sycl_op_dequantize_mul_mat_vec(
+    ggml_backend_sycl_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+    const char * src0_dd_i, const float * src1_ddf_i, const char * src1_ddq_i,
+    float * dst_dd_i, const int64_t row_low, const int64_t row_high,
+    const int64_t src1_ncols, const int64_t src1_padded_row_size,
+    const dpct::queue_ptr & stream) {
+    if (g_ggml_sycl_fp16) {
+        ggml_sycl_op_dequantize_mul_mat_vec_impl<true>(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, src1_ddq_i,
+                                                       dst_dd_i, row_low, row_high, src1_ncols, src1_padded_row_size, stream);
+    } else {
+        ggml_sycl_op_dequantize_mul_mat_vec_impl<false>(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, src1_ddq_i,
+                                                        dst_dd_i, row_low, row_high, src1_ncols, src1_padded_row_size, stream);
+    }
 }

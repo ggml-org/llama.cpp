@@ -355,7 +355,7 @@
 	/>
 
 	<div
-		class="{MODEL_ROW_GRID_CLASS} shrink-0 border-b border-border/30 px-2 pb-2 text-label-sm text-muted-foreground max-md:px-3 dark:border-border/20"
+		class="{MODEL_ROW_GRID_CLASS} shrink-0 border-b border-divider px-2 pb-2 text-label-sm text-muted-foreground max-md:px-3"
 	>
 		<span>{@render sortHeader(ModelsTableSortKey.NAME, 'Model')}</span>
 

@@ -30,9 +30,6 @@ export const URI_TEMPLATE_SYMBOLS = {
 	SIMPLE: ''
 } as const;
 
-/** Maximum number of leading slashes to strip during URI normalization */
-export const MAX_LEADING_SLASHES_TO_STRIP = 3;
-
 /** Regex to strip explode modifier (*) from variable names */
 export const VARIABLE_EXPLODE_MODIFIER_REGEX = /[*]$/;
 

@@ -2,15 +2,18 @@
 	import { HF_PREVIEW_LINES_MAX, HF_PREVIEW_TEXT_MAX } from '../constants.js';
 	import type { HfTracePreviewLine } from '../types.js';
 	import { FileText } from '@lucide/svelte';
+	import type { Snippet } from 'svelte';
 
 	interface Props {
 		/** The trace file, as it is named on the Hub. */
 		path: string;
 		/** The first messages of the conversation; the file alone shows without them. */
 		lines?: HfTracePreviewLine[];
+		/** The app's own view of the shared messages, shown in place of the lines. */
+		messages?: Snippet;
 	}
 
-	let { lines = [], path }: Props = $props();
+	let { lines = [], messages, path }: Props = $props();
 
 	// the first messages only, as much of each as a row can show
 	let shown = $derived(lines.slice(0, HF_PREVIEW_LINES_MAX));
@@ -29,7 +32,11 @@
 		<span class="truncate font-mono text-caption text-muted-foreground">{path}</span>
 	</div>
 
-	{#if shown.length}
+	{#if messages}
+		<div class="max-h-[50vh] overflow-y-auto p-4" data-slot="hf-trace-preview-messages">
+			{@render messages()}
+		</div>
+	{:else if shown.length}
 		<ul class="flex max-h-36 flex-col gap-2.5 overflow-hidden px-3 pt-3 mask-b-from-35%">
 			{#each shown as line, index (index)}
 				<li class="grid grid-cols-[4.5rem_1fr] items-baseline gap-2">

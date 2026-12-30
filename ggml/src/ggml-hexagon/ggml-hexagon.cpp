@@ -135,6 +135,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
 int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
 int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
@@ -365,7 +366,7 @@ struct ggml_hexagon_session {
     std::unordered_map<uint64_t, volatile uint32_t *> cpy_fence_slots;
 
     void enqueue_mdev_group();
-    void enqueue_op(const htp_opnode & node, bool allow_fuse = true);
+    void enqueue_op(const htp_opnode & node, bool fusable = false);
     void enqueue_cpy(const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * sync_tensor = nullptr, uint32_t fence_seq = 0);
     void enqueue_fence(const ggml_tensor * sync_tensor, uint32_t fence_seq = 0, bool wait = true);
     void enqueue_allreduce(const ggml_tensor * dst, const std::vector<const ggml_tensor *> & src_tensors,
@@ -1342,31 +1343,50 @@ struct ggml_hexagon_tensor_map {
 };
 
 struct ggml_hexagon_opbatch {
-    ggml_hexagon_session*            sess;
+    ggml_hexagon_session*      sess;
 
-    std::vector<htp_opnode>          ops;       // htp_opnode of ops
-    std::vector<htp_buf_desc>        h_bufs;    // htp buffer descriptors
-    std::vector<htp_tensor>          h_tens;    // htp tensor descriptors
-    std::vector<htp_op_desc>         h_ops;     // htp op descriptors
+    std::vector<htp_opnode>    ops;       // htp_opnode of ops
+    std::vector<htp_buf_desc>  h_bufs;    // htp buffer descriptors
+    std::vector<htp_tensor>    h_tens;    // htp tensor descriptors
+    std::vector<htp_op_desc>   h_ops;     // htp op descriptors
 
-    ggml_hexagon_tensor_map          t_map;     // tensor hash to index
+    ggml_hexagon_tensor_map    t_map;     // tensor hash to index
 
-    unsigned int n_bufs;     // num buffers in the batch
-    unsigned int n_tens;     // num tensors ...
-    unsigned int n_ops;      // num ops ...
-    size_t       b_vmem;     // sum of non-extended buffer sizes
-    bool         last_op_fusable;
+    unsigned int               n_bufs;    // num buffers in the batch
+    unsigned int               n_tens;    // num tensors ...
+    unsigned int               n_ops;     // num ops ...
+    size_t                     b_vmem;    // sum of non-extended buffer sizes
+
+    static constexpr uint32_t BUF_CACHE_SIZE = 64;
+    struct buf_cache_slot {
+        const ggml_backend_buffer * ptr;
+        uint32_t                    gen;
+        int                         bi;
+    };
+
+    const ggml_backend_buffer * buf_ptrs[HTP_OP_MAX_BUFS];
+    int                         buf_idxs[HTP_OP_MAX_BUFS];
+    unsigned int                n_buf_ptrs;
+    buf_cache_slot              buf_cache[BUF_CACHE_SIZE] = {};
+    uint32_t                    buf_cache_gen = 1;
 
     unsigned int n_bufs_max;
     unsigned int n_tens_max;
     unsigned int n_ops_max;
     size_t       b_vmem_max;
 
+    bool         last_op_fusable;
+
     void reset() {
         n_bufs = 0;
         n_tens = 0;
         n_ops  = 0;
         b_vmem = 0;
+        n_buf_ptrs = 0;
+        if (++buf_cache_gen == 0) {
+            memset(buf_cache, 0, sizeof(buf_cache));
+            buf_cache_gen = 1;
+        }
         last_op_fusable = false;
 
         t_map.clear();
@@ -1398,6 +1418,24 @@ struct ggml_hexagon_opbatch {
     bool empty() const { return n_ops == 0; }
     bool full()  const { return n_ops >= n_ops_max; }
 
+    static uint32_t buf_cache_slot_idx(const ggml_backend_buffer * buf) {
+        uintptr_t p = (uintptr_t) buf;
+        return (uint32_t) ((p >> 6) ^ (p >> 14)) & (BUF_CACHE_SIZE - 1);
+    }
+
+    int find_buffer_ptr(const ggml_backend_buffer * buf) const {
+        const auto & s = buf_cache[buf_cache_slot_idx(buf)];
+        if (s.gen == buf_cache_gen && s.ptr == buf) {
+            return s.bi;
+        }
+        for (unsigned int i = 0; i < n_buf_ptrs; i++) {
+            if (buf_ptrs[i] == buf) {
+                return buf_idxs[i];
+            }
+        }
+        return -1;
+    }
+
     int find_buffer(int fd) const {
         for (unsigned int i = 0; i < n_bufs; i++) {
             if ((int) h_bufs[i].fd == fd) {
@@ -1405,6 +1443,21 @@ struct ggml_hexagon_opbatch {
             }
         }
         return -1;
+    }
+
+    int add_buffer(const ggml_backend_buffer * buf) {
+        int bi = find_buffer_ptr(buf);
+        if (bi >= 0) { return bi; }
+
+        auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(buf->context);
+        bi = add_buffer(sbuf);
+        if (n_buf_ptrs < HTP_OP_MAX_BUFS) {
+            buf_ptrs[n_buf_ptrs] = buf;
+            buf_idxs[n_buf_ptrs] = bi;
+            n_buf_ptrs++;
+        }
+        buf_cache[buf_cache_slot_idx(buf)] = { buf, buf_cache_gen, bi };
+        return bi;
     }
 
     // add buffer and return its index
@@ -1465,16 +1518,21 @@ struct ggml_hexagon_opbatch {
         h.flags = flags & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE);
     }
 
-    static uint64_t hash_tensor(const ggml_tensor * t, const htp_tensor & shape) {
-        uint64_t h1 = (uintptr_t) t->data ^ ((uint64_t) shape.type << 48) ^ ((uint64_t) shape.flags << 32) ^ shape.size;
-        uint64_t h2 = (uint64_t) shape.ne[0]
-                    ^ ((uint64_t) shape.ne[1] * 0x9e3779b97f4a7c15ull)
-                    ^ ((uint64_t) shape.ne[2] * 0xbf58476d1ce4e5b9ull)
-                    ^ ((uint64_t) shape.ne[3] * 0x94d049bb133111ebull);
-        uint64_t h3 = (uint64_t) shape.nb[0]
-                    ^ ((uint64_t) shape.nb[1] * 0x9e3779b97f4a7c15ull)
-                    ^ ((uint64_t) shape.nb[2] * 0xbf58476d1ce4e5b9ull)
-                    ^ ((uint64_t) shape.nb[3] * 0x94d049bb133111ebull);
+    static uint64_t hash_tensor(const ggml_tensor * t) {
+        const uint32_t flags = ggml_hexagon_tensor_get_flags(t) & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE);
+        const uint32_t type  = ((flags & HTP_TENSOR_TILED) && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16))
+                             ? (uint32_t) GGML_TYPE_F16 : (uint32_t) t->type;
+
+        uint64_t h1 = (uintptr_t) t->data ^ ((uint64_t) type << 48) ^ ((uint64_t) flags << 32);
+        uint64_t h2 = (uint64_t) t->ne[0]
+                    ^ ((uint64_t) t->ne[1] * 0x9e3779b97f4a7c15ull)
+                    ^ ((uint64_t) t->ne[2] * 0xbf58476d1ce4e5b9ull)
+                    ^ ((uint64_t) t->ne[3] * 0x94d049bb133111ebull);
+        uint64_t h3 = (flags & HTP_TENSOR_TILED) ? 0ull
+                    : ((uint64_t) t->nb[0]
+                    ^ ((uint64_t) t->nb[1] * 0x9e3779b97f4a7c15ull)
+                    ^ ((uint64_t) t->nb[2] * 0xbf58476d1ce4e5b9ull)
+                    ^ ((uint64_t) t->nb[3] * 0x94d049bb133111ebull));
         uint64_t hash = (h1 * 0xff51afd7ed558ccdull) ^ (h2 * 0xc4ceb9fe1a85ec53ull) ^ h3;
 
         // avalanche high bits down to low bits for power-of-two table indexing
@@ -1487,10 +1545,7 @@ struct ggml_hexagon_opbatch {
 
     // add tensor and return its index
     int add_tensor(const ggml_tensor * t) {
-        htp_tensor shape {};
-        init_tensor_shape(shape, t);
-
-        const uint64_t hash = hash_tensor(t, shape);
+        const uint64_t hash = hash_tensor(t);
         bool inserted = false;
         int ti = t_map.find_or_insert(hash, (int) n_tens, inserted);
         if (!inserted) {
@@ -1504,8 +1559,8 @@ struct ggml_hexagon_opbatch {
         uint64_t t_offset = (uint8_t *) t->data - sbuf->base();
 
         htp_tensor & h = h_tens[ti];
-        h      = shape;
-        h.bi   = add_buffer(sbuf);
+        init_tensor_shape(h, t);
+        h.bi   = add_buffer(t->buffer);
         h.ti   = ti;
         h.data = t_offset;
 
@@ -1531,11 +1586,11 @@ struct ggml_hexagon_opbatch {
             if (!t) return;
 
             if (check_tens) {
-                htp_tensor shape {};
-                init_tensor_shape(shape, t);
-                if (t_map.contains(hash_tensor(t, shape))) return;
+                if (t_map.contains(hash_tensor(t))) return;
                 extra_tens++;
             }
+
+            if (find_buffer_ptr(t->buffer) >= 0) return;
 
             auto sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
             int fd = sbuf->fd();
@@ -1586,14 +1641,14 @@ struct ggml_hexagon_opbatch {
     }
 
     // caller must ensure the op fits
-    void add_op(const htp_opnode & node, bool save_op = true) {
+    void add_op(const htp_opnode & node, bool save_op = true, bool fusable = false) {
         unsigned int n = n_ops++;
         GGML_ASSERT(n_ops <= n_ops_max);
 
         if (save_op) {
             ops[n] = node;
         }
-        last_op_fusable = save_op;
+        last_op_fusable = fusable;
         h_ops[n].flags = 0;
 
         if (opt_verbose) {
@@ -1656,6 +1711,7 @@ struct ggml_hexagon_opbatch {
 
         htp_lower_opnode(sess, last_node);
         sync_op_desc(n_ops - 1, last_node);
+        last_op_fusable = false;
         HEX_VERBOSE("ggml-hex: %s fused %s (N=%zu, #%u)\n",
                     sess->c_name(), last_node.name().c_str(), last_node.fused.size() + 1, n_ops - 1);
         return true;
@@ -1970,7 +2026,7 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
     op_batch->reset();
 }
 
-void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) {
+void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool fusable) {
     auto register_tensor = [&](const ggml_tensor * t) {
         if (!t) return;
         auto * sbuf = static_cast<ggml_hexagon_shared_buffer *>(t->buffer->context);
@@ -2000,7 +2056,7 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) 
     }
 
     const bool fits_tensors = op_batch->fit_tensors(node);
-    if (opt_opfusion && allow_fuse && fits_tensors && op_batch->try_fuse(node)) {
+    if (opt_opfusion && fits_tensors && op_batch->try_fuse(node)) {
         return;
     }
 
@@ -2015,7 +2071,8 @@ void ggml_hexagon_session::enqueue_op(const htp_opnode & node, bool allow_fuse) 
         }
     }
 
-    op_batch->add_op(node, opt_profile || (opt_opfusion && allow_fuse));
+    const bool mark_fusable = opt_opfusion && fusable;
+    op_batch->add_op(node, opt_profile || mark_fusable, mark_fusable);
 }
 
 void ggml_hexagon_session::enqueue_mdev_group() {
@@ -2104,7 +2161,7 @@ void ggml_hexagon_session::enqueue_allreduce(
         this, dst, rank, n_ranks, false, false, /*is_shard_ok=*/ false,
         ar_node.kparams<htp_allreduce_kernel_params>());
 
-    this->enqueue_op(ar_node);
+    this->enqueue_op(ar_node, /*fusable=*/ true);
 }
 
 void ggml_hexagon_session::mmap_buffers() {
@@ -2629,6 +2686,30 @@ static void ggml_hexagon_graph_repack(const ggml_cgraph * graph, ggml_hexagon_se
     }
 }
 
+static void ggml_hexagon_graph_append_opnode(
+    const ggml_hexagon_session * sess,
+    std::vector<htp_opnode> & nodes,
+    htp_opnode && node
+) {
+    const ggml_tensor * n     = node.node;
+    const ggml_tensor * scale = ggml_get_src_scale(n, 0);
+    const bool fused_scale = scale != nullptr &&
+                             (node.opcode == HTP_OP_MUL_MAT || node.opcode == HTP_OP_MUL_MAT_ID) &&
+                             (node.kparams<htp_mm_kernel_params>()->scale_mask != 0);
+    if (fused_scale) {
+        node.inputs.push_back(scale);
+    }
+    if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
+        nodes.push_back(std::move(node));
+    }
+
+    if (scale && !fused_scale) {
+        htp_opnode scale_node = htp_mm_make_scale_opnode(n, scale);
+        GGML_ASSERT(htp_kparams_solve(sess, scale_node));
+        nodes.push_back(std::move(scale_node));
+    }
+}
+
 static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto sess = static_cast<ggml_hexagon_session *>(backend->context);
 
@@ -2662,9 +2743,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
             htp_opnode node(opcode, n);
             GGML_ASSERT(htp_kparams_solve(sess, node));
-            if (nodes.empty() || !opt_opfusion || !htp_fusion_try_fuse(sess, nodes.back(), node)) {
-                nodes.push_back(std::move(node));
-            }
+            ggml_hexagon_graph_append_opnode(sess, nodes, std::move(node));
         }
 
         if (opt_opfusion) {
@@ -2676,8 +2755,10 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         sess->cached_uid = graph->uid;
     }
 
+    // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
+    // Serialized batch caching breaks down on multi-split graphs and complicates buffer lifetime.
     for (const auto & node : sess->cached_nodes) {
-        sess->enqueue_op(node, false);
+        sess->enqueue_op(node);
     }
 
     if (sess->last_error > HTP_STATUS_OK) {
@@ -3233,10 +3314,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
         return false;
     }
 
-    if (ggml_get_src_scale(op, 0)) {
-        return false;
-    }
-
+    // src_scale(op, 1) is an activation quantization hint for quantized-activation backends, ignored for F32/F16 activations
     bool supp = false;
     if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
         supp = true;
@@ -3513,7 +3591,10 @@ template<typename T, int BASE=10> std::string vec_to_str(std::vector<T> v) {
     std::stringstream ss;
     ss << std::setbase(BASE) << std::showbase;
     for (auto i : v) { ss << i << ','; }
-    auto str = ss.str(); str.pop_back(); // drop last comma
+    auto str = ss.str();
+    if (!str.empty()) {
+        str.pop_back(); // drop last comma
+    }
     return str;
 }
 
@@ -3620,6 +3701,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ2_XXS == (unsigned int) GGML_TYPE_IQ2_XXS,
                   "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ4_XS == (unsigned int) GGML_TYPE_IQ4_XS,
+                  "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_IQ4_NL == (unsigned int) GGML_TYPE_IQ4_NL,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q4_K == (unsigned int) GGML_TYPE_Q4_K,
@@ -3635,6 +3718,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     static_assert((unsigned int) HTP_TYPE_Q1_0 == (unsigned int) GGML_TYPE_Q1_0,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q2_0 == (unsigned int) GGML_TYPE_Q2_0,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_F8_E4M3 == (unsigned int) GGML_TYPE_F8_E4M3,
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
                   "please update hexagon_type to match ggml_type");
@@ -3653,6 +3738,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
     const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
     const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
+    const char * str_mm_fwht   = getenv("GGML_HEXAGON_MM_FWHT");
     const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
     const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
     const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
@@ -3727,6 +3813,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
+    opt_mm_fwht   = str_mm_fwht   ? atoi(str_mm_fwht)                     : opt_mm_fwht;
     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
@@ -3953,10 +4040,6 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     size_t total_sessions = opt_ndev;
     for (size_t i = 0; i < opt_ndev; i++) {
         total_sessions += opt_device_configs[i].mdev_group.size();
-    }
-    if (!str_mm_select && hw_arch == 73 && total_sessions > 1) {
-        opt_mm_select = 2;
-        GGML_LOG_INFO("ggml-hex: defaulting MM_SELECT=2 on multi-session v73 hardware\n");
     }
     if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
         opt_fa_select = 2;

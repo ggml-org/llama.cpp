@@ -1,7 +1,6 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import ModelsDiscover from '#lib/components/app/models/discover/ModelsDiscover.svelte';
-	import { DISCOVER_ICON } from '#lib/constants/index.ts';
 	import { uiStore } from '#lib/stores/index.ts';
 	import { untrack } from 'svelte';
 
@@ -31,23 +30,20 @@
 
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<Dialog.Content
-		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-380! flex flex-col p-4 pb-0"
+		class="md:h-[calc(100vh-4rem)]! md:max-h-240! md:w-[calc(100vw-4rem)]! md:max-w-380!"
 		onOpenAutoFocus={(event) => event.preventDefault()}
+		variant="panel"
 	>
-		<Dialog.Header class="flex flex-row items-center p-2 pr-8">
-			<Dialog.Title class="flex min-h-7 items-center gap-2">
-				<DISCOVER_ICON class="size-icon-lg" />
-
-				<span>Discover</span>
-			</Dialog.Title>
+		<Dialog.Header variant="bar">
+			<Dialog.Title>Discover</Dialog.Title>
 
 			<Dialog.Description class="sr-only">
 				Find models on Hugging Face and download them to the server.
 			</Dialog.Description>
 		</Dialog.Header>
 
-		<div class="grid min-h-0 flex-1 overflow-hidden" style="grid-template-columns: auto 1fr;">
+		<Dialog.Body class="grid overflow-hidden py-0" style="grid-template-columns: auto 1fr;">
 			<ModelsDiscover />
-		</div>
+		</Dialog.Body>
 	</Dialog.Content>
 </Dialog.Root>

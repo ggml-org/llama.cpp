@@ -15,9 +15,9 @@
 	let isOpen = $state(false);
 </script>
 
-<div
-	class="group relative flex max-w-75 min-w-50 flex-shrink-0 flex-col gap-2 first:ml-4 last:mr-4 {className}"
->
+<!-- the row it leads insets itself: an item here that asked for the inset with `first:`/`last:`
+     would take it twice over, being a first and a last child of its own -->
+<div class="group relative flex max-w-75 min-w-50 flex-shrink-0 flex-col gap-2 {className}">
 	<div class="inline-flex items-center gap-1.25 text-caption text-muted-foreground">
 		<MessageSquareText class="size-3.5 shrink-0" />
 

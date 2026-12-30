@@ -266,6 +266,43 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
 
 static std::string float_repr(double val);
 
+// unmarked text is structure and is skipped; text with any input part counts like any other string
+static void add_input_text_mark(const string & text, uint32_t & mark, bool & has_string) {
+    if (std::any_of(text.parts.begin(), text.parts.end(), [](const string_part & p) { return p.is_input(); })) {
+        has_string = true;
+        mark &= text.common_mark();
+    }
+}
+
+// many-to-one: keep in mark only the bits common to every string inside val; numbers and other scalars carry no text
+// with input_only, unmarked strings are structure and are skipped, as for object keys
+static void common_string_mark(const value & val, uint32_t & mark, bool & has_string, bool input_only = false, int depth = 0) {
+    if (is_val<value_string>(val)) {
+        if (input_only) {
+            add_input_text_mark(val->as_string(), mark, has_string);
+        } else {
+            has_string = true;
+            mark &= val->as_string().common_mark();
+        }
+        return;
+    }
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            common_string_mark(item, mark, has_string, input_only, depth + 1);
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & pair : val->as_ordered_object()) {
+            if (is_val<value_string>(pair.first)) {
+                add_input_text_mark(pair.first->as_string(), mark, has_string);
+            }
+            common_string_mark(pair.second, mark, has_string, input_only, depth + 1);
+        }
+    }
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -290,10 +327,21 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    auto res = mk_val<value_string>(json_str);
+    uint32_t mark = ~0u;
+    bool has_string = false;
+    common_string_mark(args.get_pos(0), mark, has_string);
+    // a separator of any type is written into the result, so input text nested in it counts too
+    for (size_t i = 0; i < separators.size() && i < 2; ++i) {
+        common_string_mark(separators[i], mark, has_string, /* input_only */ true);
+    }
+    if (has_string && mark != 0) {
+        res->mark_input(mark);
+    }
+    return res;
 }
 
-static value & get_attribute(const value & val, const value & attr, value & default_val) {
+static value & get_attribute_part(const value & val, const value & attr, value & default_val) {
     if (!attr->is_undefined()) {
         if (is_val<value_array>(val)) {
             value idx = attr;
@@ -315,6 +363,23 @@ static value & get_attribute(const value & val, const value & attr, value & defa
         }
     }
     return default_val;
+}
+
+// like in jinja2, a string attribute can be a dotted path
+// example: tools | map(attribute="function.name")
+static value get_attribute(value val, const value & attr, value & default_val) {
+    if (!is_val<value_string>(attr)) {
+        return get_attribute_part(val, attr, default_val);
+    }
+    const std::string path = attr->as_string().str();
+    size_t start = 0;
+    size_t end;
+    do {
+        end = path.find('.', start);
+        val = get_attribute_part(val, mk_val<value_string>(path.substr(start, end - start)), default_val);
+        start = end + 1;
+    } while (end != std::string::npos);
+    return val;
 }
 
 template<bool is_reject, bool lookup_attr>
@@ -696,11 +761,15 @@ const func_builtins & value_int_t::get_builtins() const {
 }
 
 
+string value_float_t::as_string() const {
+    return float_repr(val_flt);
+}
+
 const func_builtins & value_float_t::get_builtins() const {
     // Python's str() of a float, nan and inf stay as they are (tojson writes NaN and Infinity)
     static const func_handler tostring = [](const func_args & args) -> value {
         args.ensure_vals<value_float>();
-        return mk_val<value_string>(float_repr(args.get_pos(0)->as_float()));
+        return mk_val<value_string>(args.get_pos(0)->as_string());
     };
     static const func_builtins builtins = {
         {"default", default_value},
@@ -739,6 +808,24 @@ static bool string_endswith(const std::string & str, const std::string & suffix)
     throw not_implemented_exception("String join builtin not implemented");
 }
 
+static value string_strip_impl(const func_args & args, bool left, bool right) {
+    args.ensure_kwargs({"chars"});
+    args.ensure_count(1, 2);
+    const std::string & name = args.func_name;
+    value val_input = args.get_pos(0);
+    if (!is_val<value_string>(val_input)) {
+        throw raised_exception(name + "() first argument must be a string");
+    }
+    value val_chars = args.get_kwarg_or_pos("chars", 1);
+    if (val_chars->is_undefined() || is_val<value_none>(val_chars)) {
+        return mk_val<value_string>(val_input->as_string().strip(left, right));
+    }
+    if (!is_val<value_string>(val_chars)) {
+        throw raised_exception(name + "() argument must be None or str");
+    }
+    return mk_val<value_string>(val_input->as_string().strip(left, right, val_chars->as_string().str()));
+}
+
 const func_builtins & value_string_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -757,36 +844,13 @@ const func_builtins & value_string_t::get_builtins() const {
             return mk_val<value_string>(str);
         }},
         {"strip", [](const func_args & args) -> value {
-            args.ensure_kwargs({"chars"});
-            args.ensure_count(1, 2);
-            value val_input = args.get_pos(0);
-            if (!is_val<value_string>(val_input)) {
-                throw raised_exception("strip() first argument must be a string");
-            }
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, true));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, true, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, true, true);
         }},
         {"rstrip", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(false, true));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(false, true, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, false, true);
         }},
         {"lstrip", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            value val_chars = args.get_kwarg_or_pos("chars", 1);
-            if (val_chars->is_undefined()) {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, false));
-            } else {
-                return mk_val<value_string>(args.get_pos(0)->as_string().strip(true, false, val_chars->as_string().str()));
-            }
+            return string_strip_impl(args, true, false);
         }},
         {"title", [](const func_args & args) -> value {
             args.ensure_kwargs();
@@ -801,6 +865,12 @@ const func_builtins & value_string_t::get_builtins() const {
             args.ensure_vals<value_string>();
             jinja::string str = args.get_pos(0)->as_string().capitalize();
             return mk_val<value_string>(str);
+        }},
+        {"isalnum", [](const func_args & args) -> value {
+            args.ensure_kwargs();
+            args.ensure_count(1, 1);
+            args.ensure_vals<value_string>();
+            return mk_val<value_bool>(args.get_pos(0)->as_string().is_alphanumeric());
         }},
         {"length", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
@@ -832,18 +902,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(0, pos)));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             return result;
         }},
         {"rsplit", [](const func_args & args) -> value {
@@ -859,18 +931,20 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("empty separator");
             }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
+            const auto & input_str = cast_val<value_string>(val_input)->val_str;
+            auto mk_token = [&input_str](const std::string & token) {
+                auto res = mk_val<value_string>(token);
+                res->val_str.mark_input_based_on(input_str);
+                return res;
+            };
             auto result = mk_val<value_array>();
             size_t pos = 0;
-            std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
-                token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                result->push_back(mk_token(str.substr(pos + delim.length())));
                 str.erase(pos);
                 --maxsplit;
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
-            result->push_back(std::move(res));
+            result->push_back(mk_token(str));
             result->reverse();
             return result;
         }},
@@ -880,24 +954,33 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string old_str = args.get_pos(1)->as_string().str();
             std::string new_str = args.get_pos(2)->as_string().str();
             int64_t count = args.count() > 3 ? args.get_pos(3)->as_int() : -1;
-            if (count > 0) {
-                throw not_implemented_exception("String replace with count argument not implemented");
-            }
-            if (old_str != new_str) {
+            // a negative count replaces all
+            if (count != 0 && old_str != new_str) {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
-                    new_res.reserve(str.length() + new_str.length() * (str.length() + 1));
-                    new_res += new_str;
-                    for (const char c : str) {
-                        new_res.push_back(c);
+                    size_t n_insert = str.length() + 1; // before each char and at the end
+                    if (count > 0) {
+                        n_insert = (size_t) std::min<uint64_t>(n_insert, count);
+                    }
+                    new_res.reserve(str.length() + new_str.length() * n_insert);
+                    for (size_t i = 0; i < str.length(); ++i) {
+                        if (i < n_insert) {
+                            new_res += new_str;
+                        }
+                        new_res.push_back(str[i]);
+                    }
+                    if (n_insert > str.length()) {
                         new_res += new_str;
                     }
                     str = new_res;
                 } else {
-                    while ((pos = str.find(old_str, pos)) != std::string::npos) {
+                    while (count != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
                         str.replace(pos, old_str.length(), new_str);
                         pos += new_str.length();
+                        if (count > 0) {
+                            --count;
+                        }
                     }
                 }
             }
@@ -911,14 +994,14 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("format() first argument must be a string");
             }
             const jinja::string & fmt = val_input->as_string();
-            const bool fmt_is_input = fmt.all_parts_are_input();
+            const uint32_t fmt_mark = fmt.common_mark();
 
             const std::string str = fmt.str();
             jinja::string result;
             std::string literal;
             auto flush_literal = [&]() {
                 if (!literal.empty()) {
-                    result.parts.push_back({fmt_is_input, literal});
+                    result.parts.push_back({fmt_mark, literal});
                     literal.clear();
                 }
             };
@@ -952,22 +1035,76 @@ const func_builtins & value_string_t::get_builtins() const {
             if (is_val<value_string>(val_input) == false) {
                 throw raised_exception("int() first argument must be a string");
             }
-            std::string str = val_input->as_string().str();
-            try {
-                return mk_val<value_int>(std::stoi(str, nullptr, base));
-            } catch (...) {
-                return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+            // remove leading and trailing whitespace so the parsers must use the whole string
+            std::string str = val_input->as_string().strip(true, true).str();
+            // in base 0, python uses the 0x, 0o and 0b prefixes, and reads a leading 0 as decimal, not octal
+            // a matching prefix is also allowed when the base is 16, 8 or 2
+            std::string int_str = str;
+            int parse_base = base == 0 ? 10 : base;
+            size_t prefix_pos = !str.empty() && (str[0] == '+' || str[0] == '-') ? 1 : 0;
+            if (prefix_pos + 2 < str.size() && str[prefix_pos] == '0') {
+                const char c = str[prefix_pos + 1];
+                int prefix_base = 0;
+                if (c == 'x' || c == 'X') {
+                    prefix_base = 16;
+                } else if (c == 'o' || c == 'O') {
+                    prefix_base = 8;
+                } else if (c == 'b' || c == 'B') {
+                    prefix_base = 2;
+                }
+                if (prefix_base != 0 && (base == 0 || base == prefix_base)) {
+                    parse_base = prefix_base;
+                    // stoll does not know the 0o prefix, drop "0o" or "0b" and keep the sign
+                    // only if a digit or letter follows, else "0o-17" would turn into "-17"
+                    if (prefix_base != 16 && std::isalnum(static_cast<unsigned char>(str[prefix_pos + 2]))) {
+                        int_str.erase(prefix_pos, 2);
+                    }
+                }
             }
+            try {
+                size_t pos = 0;
+                const int64_t res = std::stoll(int_str, &pos, parse_base);
+                if (pos == int_str.size()) {
+                    return mk_val<value_int>(res);
+                }
+            } catch (...) {
+                // try the float parse below
+            }
+            // like jinja2, fall back to int(float(str)), so "1e3"|int is 1000
+            // std::stod accepts hex floats like "0x10", but python does not
+            if (str.find_first_of("xX") == std::string::npos) {
+                try {
+                    size_t pos = 0;
+                    const double res = std::stod(str, &pos);
+                    // the range check is false for nan, and keeps the cast to int64_t safe
+                    if (pos == str.size() && res >= -9223372036854775808.0 && res < 9223372036854775808.0) {
+                        return mk_val<value_int>(float_to_int(res));
+                    }
+                } catch (...) {
+                    // fall through to the default
+                }
+            }
+            return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
         }},
         {"float", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             value val_default = args.get_kwarg_or_pos("default", 1);
-            std::string str = args.get_pos(0)->as_string().str();
-            try {
-                return mk_val<value_float>(std::stod(str));
-            } catch (...) {
-                return mk_val<value_float>(val_default->is_undefined() ? 0.0 : val_default->as_float());
+            // remove leading and trailing whitespace so the parser must use the whole string
+            const std::string str = args.get_pos(0)->as_string().strip(true, true).str();
+            // std::strtod accepts hex floats like "0x10", but python does not
+            if (str.find_first_of("xX") == std::string::npos) {
+                // strtod is used instead of stod, because stod throws on overflow and underflow
+                char * end = nullptr;
+                const double res = std::strtod(str.c_str(), &end);
+                // python rejects nan payloads like "nan(1)", strtod accepts them
+                const bool nan_payload = std::isnan(res) && str.find('(') != std::string::npos;
+                // end stays at the start when there is no number, for example an empty string
+                if (end != str.c_str() && end == str.c_str() + str.size() && !nan_payload) {
+                    return mk_val<value_float>(res);
+                }
             }
+            // jinja2 returns the default unchanged, whatever its type
+            return val_default->is_undefined() ? value(mk_val<value_float>(0.0)) : val_default;
         }},
         {"string", [](const func_args & args) -> value {
             // no-op
@@ -1016,6 +1153,7 @@ const func_builtins & value_string_t::get_builtins() const {
                 throw raised_exception("slice step cannot be zero");
             }
             auto input = args.get_pos(0);
+            // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
             auto sliced = slice(input->as_string().str(), start, stop, step);
             auto res = mk_val<value_string>(sliced);
             res->val_str.mark_input_based_on(input->as_string());
@@ -1048,14 +1186,16 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string input = val_input->as_string().str();
             std::istringstream iss = std::istringstream(input);
             std::string line;
+            bool is_first_line = true;
             while (std::getline(iss, line)) {
-                if (!indented.empty()) {
+                if (!is_first_line) {
                     indented.push_back('\n');
                 }
-                if ((indented.empty() ? first : (!line.empty() || blank))) {
+                if (is_first_line ? first : (!line.empty() || blank)) {
                     indented += indent;
                 }
                 indented += line;
+                is_first_line = false;
             }
             if (!input.empty() && input.back() == '\n') {
                 indented.push_back('\n');
@@ -1121,6 +1261,13 @@ static value array_sum(const func_args & args) {
         sum += v->as_float();
     }
     return is_float ? value(mk_val<value_float>(sum)) : value(mk_val<value_int>(float_to_int(sum)));
+}
+
+static value normalize_case(const value & val, bool case_sensitive) {
+    if (!case_sensitive && is_val<value_string>(val)) {
+        return mk_val<value_string>(val->as_string().lowercase());
+    }
+    return val;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1200,22 +1347,23 @@ const func_builtins & value_array_t::get_builtins() const {
             value attribute = args.get_kwarg_or_pos("attribute", 2);
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            // join is a concatenation, like ~: every item and delimiter keeps the marks of its own parts
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            auto res = mk_val<value_string>();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
                     val_arr = get_attribute(val_arr, attribute, undef);
                 }
-                if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
-                    throw raised_exception("join() can only join arrays of strings or numerics");
+                // like python, an undefined item renders as an empty string
+                if (!val_arr->is_undefined()) {
+                    res->val_str.append(val_arr->as_string());
                 }
-                result += val_arr->as_string().str();
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    res->val_str.append(delim);
                 }
             }
-            return mk_val<value_string>(result);
+            return res;
         }},
         {"string", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();
@@ -1290,19 +1438,21 @@ const func_builtins & value_array_t::get_builtins() const {
             value val_reverse = args.get_kwarg_or_pos("reverse",        1);
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 2);
             value attribute   = args.get_kwarg_or_pos("attribute",      3);
-            // FIXME: sorting is currently always case sensitive
-            //const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             const bool reverse = val_reverse->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             std::vector<value> arr = val->as_array(); // copy
-            std::sort(arr.begin(), arr.end(),[&](const value & a, const value & b) {
+            std::stable_sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
                 value val_a = a;
                 value val_b = b;
                 if (!attribute->is_undefined()) {
                     val_a = get_attribute(a, attribute, undef);
                     val_b = get_attribute(b, attribute, undef);
                 }
-                return value_compare(val_a, val_b, reverse ? value_compare_op::gt : value_compare_op::lt);
+                return value_compare(
+                    normalize_case(val_a, case_sensitive),
+                    normalize_case(val_b, case_sensitive),
+                    reverse ? value_compare_op::gt : value_compare_op::lt);
             });
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
@@ -1318,8 +1468,7 @@ const func_builtins & value_array_t::get_builtins() const {
             args.ensure_vals<value_array>();
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            // FIXME: min is currently always case sensitive
-            (void) val_case;
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
             if (arr.empty()) {
@@ -1333,7 +1482,7 @@ const func_builtins & value_array_t::get_builtins() const {
                     val_arr = get_attribute(val_arr, attribute, undef);
                     val_cmp = get_attribute(val_cmp, attribute, undef);
                 }
-                if (value_compare(val_arr, val_cmp, value_compare_op::lt)) {
+                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::lt)) {
                     result = item;
                 }
             }
@@ -1344,8 +1493,7 @@ const func_builtins & value_array_t::get_builtins() const {
             args.ensure_vals<value_array>();
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            // FIXME: max is currently always case sensitive
-            (void) val_case;
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             const auto & arr = args.get_pos(0)->as_array();
             if (arr.empty()) {
@@ -1359,7 +1507,7 @@ const func_builtins & value_array_t::get_builtins() const {
                     val_arr = get_attribute(val_arr, attribute, undef);
                     val_cmp = get_attribute(val_cmp, attribute, undef);
                 }
-                if (value_compare(val_arr, val_cmp, value_compare_op::gt)) {
+                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::gt)) {
                     result = item;
                 }
             }
@@ -1371,8 +1519,7 @@ const func_builtins & value_array_t::get_builtins() const {
             value val       = args.get_pos(0);
             value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute = args.get_kwarg_or_pos("attribute",      2);
-            // FIXME: unique is currently always case sensitive
-            //const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             value undef = mk_val<value_undefined>();
             std::vector<value> result;
             std::vector<value> seen;
@@ -1381,6 +1528,7 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!attribute->is_undefined()) {
                     key = get_attribute(item, attribute, undef);
                 }
+                key = normalize_case(key, case_sensitive);
                 bool dup = false;
                 for (const auto & s : seen) {
                     if (value_compare(s, key, value_compare_op::eq)) {
@@ -1489,19 +1637,24 @@ const func_builtins & value_object_t::get_builtins() const {
             value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
             value val_by      = args.get_kwarg_or_pos("by",             2);
             value val_reverse = args.get_kwarg_or_pos("reverse",        3);
-            // FIXME: sorting is currently always case sensitive
-            //const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
             const bool reverse = val_reverse->as_bool(); // undefined == false
             const bool by_value = is_val<value_string>(val_by) && val_by->as_string().str() == "value" ? true : false;
-            auto result = mk_val<value_object>(val_input); // copy
-            std::sort(result->val_obj.begin(), result->val_obj.end(), [&](const auto & a, const auto & b) {
-                if (by_value) {
-                    return value_compare(a.second, b.second, reverse ? value_compare_op::gt : value_compare_op::lt);
-                } else {
-                    return value_compare(a.first, b.first, reverse ? value_compare_op::gt : value_compare_op::lt);
-                }
+            const auto & obj = val_input->as_ordered_object();
+            std::vector<value> arr;
+            arr.reserve(obj.size());
+            for (const auto & pair : obj) {
+                auto item = mk_val<value_tuple>(pair);
+                arr.push_back(std::move(item));
+            }
+            const size_t cmp_idx = by_value ? 1 : 0;
+            std::stable_sort(arr.begin(), arr.end(), [&](const value & a, const value & b) {
+                return value_compare(
+                    normalize_case(a->as_array()[cmp_idx], case_sensitive),
+                    normalize_case(b->as_array()[cmp_idx], case_sensitive),
+                    reverse ? value_compare_op::gt : value_compare_op::lt);
             });
-            return result;
+            return mk_val<value_array>(std::move(arr));
         }},
         {"join", object_join_not_implemented},
     };
@@ -1571,12 +1724,18 @@ const func_builtins & value_undefined_t::get_builtins() const {
     return builtins;
 }
 
+const func_builtins & value_func_t::get_builtins() const {
+    // no attributes, so func.foo and func['foo'] are undefined
+    static const func_builtins no_builtins = {};
+    return no_builtins;
+}
+
 
 //////////////////////////////////
 
 
 // the runtime walks values with recursion, a deeper input overflows the stack
-static value from_json(const common_json & j, bool mark_input, int depth = 0) {
+static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
     if (j.is_null()) {
         return mk_val<value_none>();
     } else if (j.is_boolean()) {
@@ -1587,22 +1746,20 @@ static value from_json(const common_json & j, bool mark_input, int depth = 0) {
         return mk_val<value_float>(j.get<double>());
     } else if (j.is_string()) {
         auto str = mk_val<value_string>(j.get<std::string>());
-        if (mark_input) {
-            str->mark_input();
-        }
+        str->mark_input(mark);
         return str;
     } else if ((j.is_array() || j.is_object()) && depth >= JINJA_RECURSIVE_LIMIT) {
         throw std::invalid_argument("JSON is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
     } else if (j.is_array()) {
         auto arr = mk_val<value_array>();
         for (const auto & item : j) {
-            arr->push_back(from_json(item, mark_input, depth + 1));
+            arr->push_back(from_json(item, mark, depth + 1));
         }
         return arr;
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
+            obj->insert(it.key(), from_json(it.value(), mark, depth + 1));
         }
         return obj;
     } else {
@@ -1663,9 +1820,12 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                 throw std::runtime_error("Unsupported comparison operator for bool type");
             }
         }
-        // compare by type
-        if (a->type() != b->type()) {
-            return false;
+        // any other pair: equality follows the == and != operators, ordering is not defined
+        if (op == value_compare_op::eq) {
+            return *a == *b;
+        }
+        if (op == value_compare_op::ne) {
+            return !(*a == *b);
         }
         return false;
     };
@@ -1675,19 +1835,42 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
 }
 
 template<>
-value value_from_json(const common_json & json_val, bool mark_input) {
-    return from_json(json_val, mark_input);
+value value_from_json(const common_json & json_val, uint32_t mark) {
+    return from_json(json_val, mark);
+}
+
+static void value_mark_input_impl(const value & val, uint32_t mark, int depth) {
+    if (is_val<value_string>(val)) {
+        std::static_pointer_cast<value_string_t>(val)->mark_input(mark);
+        return;
+    }
+    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
+        throw std::invalid_argument("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            value_mark_input_impl(item, mark, depth + 1);
+        }
+    } else if (is_val<value_object>(val)) {
+        for (const auto & kv : val->as_ordered_object()) {
+            value_mark_input_impl(kv.second, mark, depth + 1);
+        }
+    }
+}
+
+void value_mark_input(const value & val, uint32_t mark) {
+    value_mark_input_impl(val, mark, 0);
 }
 
 template<>
-void global_from_json(context & ctx, const common_json & json_obj, bool mark_input) {
+void global_from_json(context & ctx, const common_json & json_obj, uint32_t mark) {
     // printf("global_from_json: %s\n" , json_obj.dump(2).c_str());
     if (json_obj.is_null() || !json_obj.is_object()) {
         throw std::runtime_error("global_from_json: input JSON value must be an object");
     }
     for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
         JJ_DEBUG("global_from_json: setting key '%s'", it.key().c_str());
-        ctx.set_val(it.key(), from_json(it.value(), mark_input));
+        ctx.set_val(it.key(), from_json(it.value(), mark));
     }
 }
 

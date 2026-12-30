@@ -2,7 +2,9 @@
 
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef FLOAT16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 #define BINDING_IDX_K 0u
 
@@ -53,9 +55,11 @@ layout(push_constant) uniform PushConstants {
 };
 
 // the row padding keeps the keys of consecutive invocations in distinct banks
-shared f16vec4 k_tile[BK][HEAD_SIZE / 4 + 1];
-shared f16vec4 q_tile[BT][HEAD_SIZE / 4];
-shared float   w_tile[BT];
+// 1D array: with k_tile[BK][K_STRIDE] the kernel is 2-3x slower on RADV
+#define K_STRIDE (HEAD_SIZE / 4 + 1)
+shared FLOAT_TYPEV4 k_tile[BK * K_STRIDE];
+shared FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4];
+shared float        w_tile[BT];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -92,7 +96,7 @@ void main() {
             }
         }
 
-        k_tile[r][c4] = f16vec4(v);
+        k_tile[r * K_STRIDE + c4] = FLOAT_TYPEV4(v);
     }
 
     const uint kl = tid % BK;
@@ -117,7 +121,7 @@ void main() {
                 const uint q_base = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4;
                 v = vec4(q[q_base], q[q_base + 1], q[q_base + 2], q[q_base + 3]);
             }
-            q_tile[r][c4] = f16vec4(v);
+            q_tile[r][c4] = FLOAT_TYPEV4(v);
         }
 
         if (tid < BT) {
@@ -133,9 +137,9 @@ void main() {
         }
 
         [[unroll]] for (uint c4 = 0; c4 < HEAD_SIZE / 4; ++c4) {
-            const f16vec4 kv = k_tile[kl][c4];
+            const FLOAT_TYPEV4 kv = k_tile[kl * K_STRIDE + c4];
             [[unroll]] for (uint j = 0; j < TPI; ++j) {
-                const f16vec4 qv = q_tile[tl + j * TS][c4];
+                const FLOAT_TYPEV4 qv = q_tile[tl + j * TS][c4];
                 qk[j] += float(dot(kv, qv));
             }
         }

@@ -28,7 +28,7 @@ function getHeicTo(): Promise<HeicToModule> {
  * @param file - The HEIC/HEIF file to convert
  * @returns Promise resolving to JPEG data URL
  */
-export async function heicFileToJpegDataURL(file: File | Blob): Promise<string> {
+export async function heicFileToJpegDataUrl(file: File | Blob): Promise<string> {
 	const { heicTo } = await getHeicTo();
 	const jpegBlob = await heicTo({
 		blob: file,

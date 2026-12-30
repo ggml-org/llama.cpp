@@ -79,6 +79,8 @@ enum rpc_cmd {
     RPC_CMD_COMM_INIT,
     RPC_CMD_COMM_ALLREDUCE,
     RPC_CMD_COMM_FREE,
+    RPC_CMD_SUPPORTS_OP_BATCH,
+    RPC_CMD_SUPPORTS_OP,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
@@ -110,6 +112,8 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_INIT:         return "COMM_INIT";
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
+        case RPC_CMD_SUPPORTS_OP_BATCH: return "SUPPORTS_OP_BATCH";
+        case RPC_CMD_SUPPORTS_OP:       return "SUPPORTS_OP";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -151,6 +155,18 @@ struct rpc_msg_get_alloc_size_req {
 
 struct rpc_msg_get_alloc_size_rsp {
     uint64_t alloc_size;
+};
+
+struct rpc_msg_supports_op_req {
+    uint32_t   device;
+    rpc_tensor tensor;
+    rpc_tensor srcs[GGML_MAX_SRC];
+    // view_src of the op, then of each src
+    rpc_tensor view_srcs[1 + GGML_MAX_SRC];
+};
+
+struct rpc_msg_supports_op_rsp {
+    uint8_t result;
 };
 
 struct rpc_msg_init_tensor_req {
@@ -316,6 +332,7 @@ RPC_MSG_TYPES(RPC_CMD_GRAPH_RECOMPUTE,   rpc_msg_graph_recompute_req,   void);
 RPC_MSG_TYPES(RPC_CMD_COMM_INIT,         rpc_msg_comm_init_req,         rpc_msg_comm_init_rsp);
 RPC_MSG_TYPES(RPC_CMD_COMM_ALLREDUCE,    rpc_msg_comm_allreduce_req,    void);
 RPC_MSG_TYPES(RPC_CMD_COMM_FREE,         rpc_msg_comm_free_req,         void);
+RPC_MSG_TYPES(RPC_CMD_SUPPORTS_OP,       rpc_msg_supports_op_req,       rpc_msg_supports_op_rsp);
 
 #undef RPC_MSG_TYPES
 
@@ -327,18 +344,22 @@ static ggml_guid_t ggml_backend_rpc_guid() {
 }
 
 struct ggml_backend_rpc_device_context {
-    std::string endpoint;
-    uint32_t    device;
-    std::string name;
-    std::string description;
+    std::string                        endpoint;
+    uint32_t                           device;
+    std::string                        name;
+    std::string                        description;
+    std::mutex                         supports_op_mutex;
+    std::unordered_map<uint64_t, bool> supports_op_cache;
 };
 
 struct ggml_backend_rpc_buffer_type_context {
-    std::string endpoint;
-    uint32_t    device;
-    std::string name;
-    size_t      alignment;
-    size_t      max_size;
+    std::string                          endpoint;
+    uint32_t                             device;
+    std::string                          name;
+    size_t                               alignment;
+    size_t                               max_size;
+    std::mutex                           alloc_size_mutex;
+    std::unordered_map<uint64_t, size_t> alloc_size_cache;
 };
 
 class rpc_dispatcher;
@@ -366,6 +387,37 @@ static uint64_t fnv_hash(const uint8_t * data, size_t len, uint64_t hash = 0xcbf
         hash *= fnv_prime;
     }
     return hash;
+}
+
+// full layout of the op and its sources, without ids, addresses, names and buffers
+// used as the cache key for both supports_op and get_alloc_size
+static uint64_t op_layout_key(const ggml_tensor * op) {
+    struct op_layout_key_tensor {
+        uint32_t type;
+        uint32_t op;
+        int32_t  op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
+        int64_t  ne[GGML_MAX_DIMS];
+        uint64_t nb[GGML_MAX_DIMS];
+    };
+    op_layout_key_tensor key[1 + GGML_MAX_SRC];
+    memset(key, 0, sizeof(key));
+    for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
+        const ggml_tensor * t = i == 0 ? op : op->src[i - 1];
+        if (t == nullptr) {
+            key[i].type = UINT32_MAX;
+            continue;
+        }
+        key[i].type = t->type;
+        if (i == 0) {
+            key[i].op = t->op;
+            memcpy(key[i].op_params, t->op_params, sizeof(key[i].op_params));
+        }
+        for (int j = 0; j < GGML_MAX_DIMS; j++) {
+            key[i].ne[j] = t->ne[j];
+            key[i].nb[j] = t->nb[j];
+        }
+    }
+    return fnv_hash((const uint8_t *)key, sizeof(key));
 }
 
 // builds a variable-size request; the buffer must not change once queued
@@ -654,6 +706,7 @@ public:
     void busy_spin_acquire();
     void busy_spin_release();
     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+    void free_buffer(uint64_t remote_ptr);
 
     bool start(const std::string & endpoint);
     void work();
@@ -868,7 +921,7 @@ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoi
 static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, ctx->remote_ptr);
-    ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>({ ctx->remote_ptr });
+    ctx->dispatcher->free_buffer(ctx->remote_ptr);
     delete ctx;
 }
 
@@ -932,6 +985,21 @@ static rpc_tensor serialize_tensor(const ggml_tensor * tensor, const rpc_dispatc
 
     snprintf(result.name, GGML_MAX_NAME, "%s", tensor->name);
     return result;
+}
+
+// serializes the op and its direct srcs only; view_srcs, if given, receives the view_src of the op and of each src
+static void serialize_op(const ggml_tensor * op, rpc_tensor & tensor, rpc_tensor (&srcs)[GGML_MAX_SRC],
+                         rpc_tensor * view_srcs = nullptr, const rpc_dispatcher * dispatcher = nullptr) {
+    tensor = serialize_tensor(op, dispatcher);
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        srcs[i] = serialize_tensor(op->src[i], dispatcher);
+    }
+    if (view_srcs != nullptr) {
+        view_srcs[0] = serialize_tensor(op->view_src, dispatcher);
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            view_srcs[1 + i] = serialize_tensor(op->src[i] ? op->src[i]->view_src : nullptr, dispatcher);
+        }
+    }
 }
 
 static enum ggml_status ggml_backend_rpc_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
@@ -1152,43 +1220,15 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
         // TODO: change rpc_tensor nb to 64-bit int
         const size_t min_size = ggml_nbytes(tensor);
 
-        // Cache key for calls to read the alloc_size.
-        // We deliberately exclude src tensor dimensions from the key because:
-        // 1. For CPU backends, alloc_size = ggml_nbytes(output) regardless of src shapes
-        // 2. For GPU backends, the reservation graph uses max dimensions, so the
-        //    cached value from reservation is always >= any subsequent request
-        // 3. Including src dims causes cache misses per-ubatch (e.g. growing KV cache)
-        //    which blocks the main thread behind in-flight GRAPH_COMPUTE commands
-        struct alloc_size_cache_key {
-            uint32_t device;
-            uint32_t type;
-            uint32_t op;
-            int32_t  op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)];
-            uint32_t ne[GGML_MAX_DIMS];
-            uint64_t nb[GGML_MAX_DIMS];
-        };
-
-        alloc_size_cache_key key = {};
-        key.device = buft_ctx->device;
-        key.type = tensor->type;
-        key.op = tensor->op;
-        memcpy(key.op_params, tensor->op_params, sizeof(key.op_params));
-        for (int i = 0; i < GGML_MAX_DIMS; i++) {
-            key.ne[i] = (uint32_t)tensor->ne[i];
-            key.nb[i] = (uint64_t)tensor->nb[i];
-        }
-
-        uint64_t cache_hash = fnv_hash((const uint8_t *)&key, sizeof(key));
-        cache_hash = fnv_hash((const uint8_t *)buft_ctx->endpoint.data(), buft_ctx->endpoint.size(), cache_hash);
-
-        // alloc sizes are immutable for a given tensor configuration
-        static std::mutex cache_mutex;
-        static std::unordered_map<uint64_t, size_t> cache;
-
+        // alloc sizes are immutable for a given layout of the tensor and its srcs
+        // the srcs must be part of the key: some backends reserve extra memory that scales with a src,
+        // e.g. FLASH_ATTN_EXT with the KV length or TOP_K with nelements(src0)
+        // ref: https://github.com/ggml-org/llama.cpp/issues/30794
+        const uint64_t key = op_layout_key(tensor);
         {
-            std::lock_guard<std::mutex> lock(cache_mutex);
-            auto it = cache.find(cache_hash);
-            if (it != cache.end()) {
+            std::lock_guard<std::mutex> lock(buft_ctx->alloc_size_mutex);
+            auto it = buft_ctx->alloc_size_cache.find(key);
+            if (it != buft_ctx->alloc_size_cache.end()) {
                 LOG_DBG3("[%s] cache hit: %s -> %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
                          rpc_log_format_size(it->second).c_str());
                 return std::max<size_t>(it->second, min_size);
@@ -1197,12 +1237,7 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
 
         rpc_msg_get_alloc_size_req request = {};
         request.device = buft_ctx->device;
-        request.tensor = serialize_tensor(tensor);
-
-        // .get_alloc_size could be a function of the tensor's srcs, so we must serialize them as well
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            request.srcs[i] = serialize_tensor(tensor->src[i]);
-        }
+        serialize_op(tensor, request.tensor, request.srcs);
 
         LOG_DBG2("[%s] cache miss: %s, querying server\n", __func__, rpc_log_format_tensor(tensor).c_str());
         auto dispatcher = get_dispatcher(buft_ctx->endpoint);
@@ -1212,8 +1247,8 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
         const auto response = dispatcher->call<RPC_CMD_GET_ALLOC_SIZE>(request);
 
         {
-            std::lock_guard<std::mutex> lock(cache_mutex);
-            cache[cache_hash] = response.alloc_size;
+            std::lock_guard<std::mutex> lock(buft_ctx->alloc_size_mutex);
+            buft_ctx->alloc_size_cache[key] = response.alloc_size;
         }
 
         LOG_DBG2("[%s] %s -> alloc_size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
@@ -1343,6 +1378,13 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
     }
 }
 
+void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
+    // the server discards all of its cached graphs when a buffer is freed, forget them here too
+    std::lock_guard<std::mutex> lock(graph_mutex);
+    graph_uids.clear();
+    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
+}
+
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
     rpc_ctx->dispatcher->graph_compute(rpc_ctx->device, cgraph);
@@ -1408,11 +1450,13 @@ ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, u
     size_t alignment = get_alignment(dispatcher, device);
     size_t max_size = get_max_size(dispatcher, device);
     ggml_backend_rpc_buffer_type_context * buft_ctx = new ggml_backend_rpc_buffer_type_context {
-        /* .endpoint  = */ endpoint,
-        /* .device    = */ device,
-        /* .name      = */ buft_name,
-        /* .alignment = */ alignment,
-        /* .max_size  = */ max_size
+        /* .endpoint         = */ endpoint,
+        /* .device           = */ device,
+        /* .name             = */ buft_name,
+        /* .alignment        = */ alignment,
+        /* .max_size         = */ max_size,
+        /* .alloc_size_mutex = */ {},
+        /* .alloc_size_cache = */ {},
     };
     auto reg = ggml_backend_rpc_add_server(endpoint);
     ggml_backend_buffer_type_t buft = new ggml_backend_buffer_type {
@@ -1539,7 +1583,23 @@ static bool rpc_check_view(const ggml_tensor * tensor) {
 }
 
 // a computed node and its sources must be allocated on this server
+// the op params of these ops are client pointers: a function and its userdata, or the id string of an internal op
+static bool rpc_op_has_client_pointers(const ggml_tensor * op) {
+    switch (op->op) {
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+        case GGML_OP_MAP_CUSTOM3:
+        case GGML_OP_CUSTOM:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool rpc_check_node(const ggml_tensor * node) {
+    if (rpc_op_has_client_pointers(node)) {
+        return false;
+    }
     if (ggml_op_is_empty(node->op)) {
         return true;
     }
@@ -1562,7 +1622,7 @@ public:
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
         ggml_init_params params {
-            /*.mem_size   =*/ ggml_tensor_overhead()*(1 + GGML_MAX_SRC),
+            /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
@@ -1592,6 +1652,8 @@ public:
     bool comm_free(const rpc_msg_comm_free_req & request);
     bool init_tensor(const rpc_msg_init_tensor_req & request);
     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
+    bool supports_op_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response);
+    bool supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response);
     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
 
     struct stored_graph {
@@ -1616,6 +1678,10 @@ private:
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
+    ggml_tensor * deserialize_op(struct ggml_context * ctx, const rpc_tensor & tensor, const rpc_tensor (&srcs)[GGML_MAX_SRC],
+                                 const rpc_tensor * view_srcs = nullptr);
+    bool deserialize_tensors(struct ggml_context * ctx, const rpc_tensor * tensors, uint32_t n_tensors,
+                             std::vector<ggml_tensor *> & created, std::unordered_map<uint64_t, uint32_t> & tensor_idx);
 
 
     // Per-device state for one communicator.
@@ -1667,18 +1733,10 @@ bool rpc_server::get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_
     ggml_backend_buffer_type_t buft;
     ggml_context * ctx = request_ctx();
 
-    ggml_tensor * tensor = deserialize_tensor(ctx, &request.tensor);
+    ggml_tensor * tensor = deserialize_op(ctx, request.tensor, request.srcs);
     if (tensor == nullptr) {
         LOG_ERROR("Null tensor pointer passed to server get_alloc_size function.\n");
         return false;
-    }
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (request.srcs[i].id != 0) {
-            tensor->src[i] = deserialize_tensor(ctx, &request.srcs[i]);
-            if (tensor->src[i] == nullptr) {
-                return false;
-            }
-        }
     }
 
     LOG_DBG2("[%s] device: %u, tensor: %s, buffer: %p, data: %p\n", __func__, dev_id, rpc_log_format_tensor(tensor).c_str(),
@@ -1692,6 +1750,125 @@ bool rpc_server::get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_
 
     response.alloc_size = ggml_backend_buft_get_alloc_size(buft, tensor);
 
+    return true;
+}
+
+// Rebuilds the tensors of a request into `created`, in request order. They must be in topological order (see
+// add_tensor): a source sent after its user is rejected; a tensor may be its own source (ggml_cast).
+// `tensor_idx` receives the index in `created` by tensor id. Returns false on a malformed request.
+bool rpc_server::deserialize_tensors(struct ggml_context * ctx, const rpc_tensor * tensors, uint32_t n_tensors,
+                                     std::vector<ggml_tensor *> & created, std::unordered_map<uint64_t, uint32_t> & tensor_idx) {
+    tensor_idx.reserve(n_tensors);
+    created.assign(n_tensors, nullptr);
+    auto lookup = [&](uint64_t id, ggml_tensor ** out) {
+        if (id == 0) {
+            *out = nullptr;
+            return true;
+        }
+        auto it = tensor_idx.find(id);
+        if (it == tensor_idx.end()) {
+            return false;
+        }
+        *out = created[it->second];
+        return true;
+    };
+    for (uint32_t i = 0; i < n_tensors; i++) {
+        const rpc_tensor & wire = tensors[i];
+        ggml_tensor * result = deserialize_tensor(ctx, &wire);
+        if (result == nullptr) {
+            return false;
+        }
+        if (result->buffer == nullptr && result->data != nullptr) {
+            LOG_ERROR("[%s] tensor %u (id=%" PRIu64 ") has a data pointer but no buffer\n", __func__, i, wire.id);
+            return false;
+        }
+        if (wire.id == 0 || !tensor_idx.emplace(wire.id, i).second) {
+            LOG_ERROR("[%s] tensor %u has a zero or duplicate id %" PRIu64 "\n", __func__, i, wire.id);
+            return false;
+        }
+        created[i] = result;
+        bool found = lookup(wire.view_src, &result->view_src);
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            found = found && lookup(wire.src[s], &result->src[s]);
+        }
+        if (!found) {
+            LOG_ERROR("[%s] tensor %u (id=%" PRIu64 ") references a tensor that was not sent before it\n", __func__, i, wire.id);
+            return false;
+        }
+        result->view_offs = wire.view_offs;
+        if (!rpc_check_view(result)) {
+            LOG_ERROR("[%s] view %u (id=%" PRIu64 ", view_offs=%" PRIu64 ") out of view_src bounds\n", __func__, i, wire.id, wire.view_offs);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rpc_server::supports_op_batch(const std::vector<uint8_t> & input, std::vector<uint8_t> & response) {
+    // the request has the same format as GRAPH_COMPUTE, see serialize_graph
+    rpc_reader reader(input);
+    rpc_msg_graph_compute_req request;
+    const uint8_t * node_ids;
+    uint32_t        n_tensors;
+    const uint8_t * tensor_data;
+    if (!reader.read(request) || !reader.read_bytes(node_ids, request.n_nodes, sizeof(uint64_t)) ||
+        !reader.read(n_tensors) || !reader.read_bytes(tensor_data, n_tensors, sizeof(rpc_tensor)) || !reader.empty()) {
+        LOG_ERROR("[%s] malformed request\n", __func__);
+        return false;
+    }
+    const uint32_t device  = request.device;
+    const uint32_t n_nodes = request.n_nodes;
+    if (device >= backends.size()) {
+        return false;
+    }
+    const rpc_tensor * tensors = (const rpc_tensor *) tensor_data;
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends[device]);
+
+    struct ggml_init_params params {
+        /*.mem_size   =*/ ggml_tensor_overhead()*((size_t)n_tensors + 1),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_ptr { ggml_init(params) };
+    if (ctx_ptr == nullptr) {
+        LOG_ERROR("[%s] failed to allocate context for %u tensors\n", __func__, n_tensors);
+        return false;
+    }
+    ggml_context * ctx = ctx_ptr.get();
+
+    std::vector<ggml_tensor *> created;
+    std::unordered_map<uint64_t, uint32_t> tensor_idx;
+    if (!deserialize_tensors(ctx, tensors, n_tensors, created, tensor_idx)) {
+        return false;
+    }
+
+    LOG_DBG2("[%s] device: %u, n_nodes: %u, n_tensors: %u\n", __func__, device, n_nodes, n_tensors);
+    response.assign(n_nodes, 0);
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        uint64_t id;
+        memcpy(&id, node_ids + (size_t)i*sizeof(id), sizeof(id));
+        auto it = tensor_idx.find(id);
+        if (it == tensor_idx.end()) {
+            LOG_ERROR("[%s] node %u (id=%" PRIu64 ") is not in the tensor list\n", __func__, i, id);
+            return false;
+        }
+        const ggml_tensor * node = created[it->second];
+        response[i] = !rpc_op_has_client_pointers(node) && ggml_backend_dev_supports_op(dev, node);
+    }
+    return true;
+}
+
+bool rpc_server::supports_op(const rpc_msg_supports_op_req & request, rpc_msg_supports_op_rsp & response) {
+    if (request.device >= backends.size()) {
+        return false;
+    }
+    ggml_tensor * op = deserialize_op(request_ctx(), request.tensor, request.srcs, request.view_srcs);
+    if (op == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backends[request.device]);
+    response.result = ggml_backend_dev_supports_op(dev, op);
+    LOG_DBG2("[%s] device: %u, op: %s -> %d\n", __func__, request.device, rpc_log_format_tensor(op).c_str(), response.result);
     return true;
 }
 
@@ -1764,10 +1941,10 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
     // Discard all cached graphs to avoid use-after-free in graph_recompute,
     // since their nodes may hold pointers to the buffer being freed. The client
     // will have to re-serialize its graphs from now on.
+    // Erase the entries, so that the cache size stays in step with the client,
+    // which forgets its graph uids too.
     for (auto & sgs : stored_graphs) {
-        for (auto & sg : sgs) {
-            sg.second.graph = nullptr;
-        }
+        sgs.clear();
     }
     ggml_backend_buffer_free(buffer);
     buffers.erase(buffer);
@@ -1855,6 +2032,61 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     return result;
 }
 
+// the op with its srcs set; srcs with a zero id stay null
+// with view_srcs (see rpc_msg_supports_op_req), also sets view_src and view_offs of the op and of each src
+ggml_tensor * rpc_server::deserialize_op(struct ggml_context * ctx, const rpc_tensor & tensor, const rpc_tensor (&srcs)[GGML_MAX_SRC],
+                                         const rpc_tensor * view_srcs) {
+    ggml_tensor * result = deserialize_tensor(ctx, &tensor);
+    if (result == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (srcs[i].id != 0) {
+            result->src[i] = deserialize_tensor(ctx, &srcs[i]);
+            if (result->src[i] == nullptr) {
+                return nullptr;
+            }
+        }
+    }
+    if (view_srcs == nullptr) {
+        return result;
+    }
+    const rpc_tensor * wires[1 + GGML_MAX_SRC];
+    ggml_tensor *      tensors[1 + GGML_MAX_SRC];
+    for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
+        wires[i]   = i == 0 ? &tensor : &srcs[i - 1];
+        tensors[i] = i == 0 ? result  : result->src[i - 1];
+    }
+    for (int i = 0; i < 1 + GGML_MAX_SRC; i++) {
+        if (tensors[i] == nullptr || wires[i]->view_src == 0) {
+            continue;
+        }
+        if (view_srcs[i].id != wires[i]->view_src) {
+            LOG_ERROR("[%s] view_src %d has id %" PRIu64 ", expected %" PRIu64 "\n", __func__, i, view_srcs[i].id, wires[i]->view_src);
+            return nullptr;
+        }
+        // reuse the op or a src if it is the view_src
+        ggml_tensor * view_src = nullptr;
+        for (int j = 0; j < 1 + GGML_MAX_SRC && view_src == nullptr; j++) {
+            if (tensors[j] != nullptr && wires[j]->id == wires[i]->view_src) {
+                view_src = tensors[j];
+            }
+        }
+        if (view_src == nullptr) {
+            view_src = deserialize_tensor(ctx, &view_srcs[i]);
+            if (view_src == nullptr) {
+                return nullptr;
+            }
+        }
+        tensors[i]->view_src  = view_src;
+        tensors[i]->view_offs = wires[i]->view_offs;
+        if (view_src == tensors[i] || !rpc_check_view(tensors[i])) {
+            LOG_ERROR("[%s] invalid view %d (view_offs=%" PRIu64 ")\n", __func__, i, wires[i]->view_offs);
+            return nullptr;
+        }
+    }
+    return result;
+}
 
 bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
     sync_all_backends();
@@ -2108,51 +2340,10 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     // observable here - the round trip is timed on the client
     const auto t_deserialize = std::chrono::steady_clock::now();
 
-    // tensors come in topological order (see add_tensor), so the graph is built in one pass and a source sent
-    // after its user is rejected; a tensor may be its own source (ggml_cast)
+    std::vector<ggml_tensor *> created;
     std::unordered_map<uint64_t, uint32_t> tensor_idx;
-    tensor_idx.reserve(n_tensors);
-    std::vector<ggml_tensor *> created(n_tensors);
-    auto lookup = [&](uint64_t id, ggml_tensor ** out) {
-        if (id == 0) {
-            *out = nullptr;
-            return true;
-        }
-        auto it = tensor_idx.find(id);
-        if (it == tensor_idx.end()) {
-            return false;
-        }
-        *out = created[it->second];
-        return true;
-    };
-    for (uint32_t i = 0; i < n_tensors; i++) {
-        const rpc_tensor & wire = tensors[i];
-        ggml_tensor * result = deserialize_tensor(ctx, &wire);
-        if (result == nullptr) {
-            return false;
-        }
-        if (result->buffer == nullptr && result->data != nullptr) {
-            LOG_ERROR("[%s] tensor %u (id=%" PRIu64 ") has a data pointer but no buffer\n", __func__, i, wire.id);
-            return false;
-        }
-        if (wire.id == 0 || !tensor_idx.emplace(wire.id, i).second) {
-            LOG_ERROR("[%s] tensor %u has a zero or duplicate id %" PRIu64 "\n", __func__, i, wire.id);
-            return false;
-        }
-        created[i] = result;
-        bool found = lookup(wire.view_src, &result->view_src);
-        for (int s = 0; s < GGML_MAX_SRC; s++) {
-            found = found && lookup(wire.src[s], &result->src[s]);
-        }
-        if (!found) {
-            LOG_ERROR("[%s] tensor %u (id=%" PRIu64 ") references a tensor that was not sent before it\n", __func__, i, wire.id);
-            return false;
-        }
-        result->view_offs = wire.view_offs;
-        if (!rpc_check_view(result)) {
-            LOG_ERROR("[%s] view %u (id=%" PRIu64 ", view_offs=%" PRIu64 ") out of view_src bounds\n", __func__, i, wire.id, wire.view_offs);
-            return false;
-        }
+    if (!deserialize_tensors(ctx, tensors, n_tensors, created, tensor_idx)) {
+        return false;
     }
     for (uint32_t i = 0; i < n_nodes; i++) {
         uint64_t id;
@@ -2164,7 +2355,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
         }
         ggml_tensor * node = created[it->second];
         if (!rpc_check_node(node)) {
-            LOG_ERROR("[%s] graph node %u (%s) or one of its sources is not allocated on this server\n", __func__, i, node->name);
+            LOG_ERROR("[%s] graph node %u (%s) is a custom op, or it or one of its sources is not allocated on this server\n", __func__, i, node->name);
             return false;
         }
         const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, node);
@@ -2655,10 +2846,16 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 case RPC_CMD_SET_TENSOR_2D:     ok = recv_msg(sock, input) && server.set_tensor_2d(input); break;
                 case RPC_CMD_GRAPH_COMPUTE:     ok = recv_msg(sock, input) && server.graph_compute(input); break;
+                case RPC_CMD_SUPPORTS_OP_BATCH: {
+                    std::vector<uint8_t> response;
+                    ok = recv_msg(sock, input) && server.supports_op_batch(input, response) && send_msg(sock, response.data(), response.size());
+                    break;
+                }
                 case RPC_CMD_ALLOC_BUFFER:      ok = rpc_serve<RPC_CMD_ALLOC_BUFFER>     (sock, server, &rpc_server::alloc_buffer);      break;
                 case RPC_CMD_GET_ALIGNMENT:     ok = rpc_serve<RPC_CMD_GET_ALIGNMENT>    (sock, server, &rpc_server::get_alignment);     break;
                 case RPC_CMD_GET_MAX_SIZE:      ok = rpc_serve<RPC_CMD_GET_MAX_SIZE>     (sock, server, &rpc_server::get_max_size);      break;
                 case RPC_CMD_GET_ALLOC_SIZE:    ok = rpc_serve<RPC_CMD_GET_ALLOC_SIZE>   (sock, server, &rpc_server::get_alloc_size);    break;
+                case RPC_CMD_SUPPORTS_OP:       ok = rpc_serve<RPC_CMD_SUPPORTS_OP>      (sock, server, &rpc_server::supports_op);       break;
                 case RPC_CMD_GET_DEVICE_MEMORY: ok = rpc_serve<RPC_CMD_GET_DEVICE_MEMORY>(sock, server, &rpc_server::get_device_memory); break;
                 case RPC_CMD_BUFFER_GET_BASE:   ok = rpc_serve<RPC_CMD_BUFFER_GET_BASE>  (sock, server, &rpc_server::buffer_get_base);   break;
                 case RPC_CMD_FREE_BUFFER:       ok = rpc_serve<RPC_CMD_FREE_BUFFER>      (sock, server, &rpc_server::free_buffer);       break;
@@ -2816,11 +3013,69 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
     GGML_UNUSED(dev);
 }
 
+// ask the server about the whole graph in a single round trip, unless every node already has an answer
+static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
+    ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
+    auto dispatcher = get_dispatcher(ctx->endpoint);
+    if (dispatcher == nullptr) {
+        return;
+    }
+
+    std::vector<uint64_t> keys(graph->n_nodes);
+    bool all_cached = true;
+    {
+        std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+        for (int i = 0; i < graph->n_nodes; i++) {
+            keys[i] = op_layout_key(graph->nodes[i]);
+            all_cached = all_cached && ctx->supports_op_cache.count(keys[i]) > 0;
+        }
+    }
+    if (all_cached) {
+        return;
+    }
+
+    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
+    std::vector<uint8_t> response(graph->n_nodes);
+    dispatcher->send(RPC_CMD_SUPPORTS_OP_BATCH, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
+
+    std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+    for (int i = 0; i < graph->n_nodes; i++) {
+        ctx->supports_op_cache[keys[i]] = response[i] != 0;
+    }
+}
+
+// cached answer if the layout was seen, else ask the server about this op
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    GGML_UNUSED(dev);
-    GGML_UNUSED(op);
-    //TODO: call the remote backend and cache the results
-    return true;
+    if (rpc_op_has_client_pointers(op)) {
+        return false;
+    }
+    ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
+    const uint64_t key = op_layout_key(op);
+    {
+        std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+        auto it = ctx->supports_op_cache.find(key);
+        if (it != ctx->supports_op_cache.end()) {
+            return it->second;
+        }
+    }
+
+    auto dispatcher = get_dispatcher(ctx->endpoint);
+    if (dispatcher == nullptr) {
+        return false;
+    }
+    rpc_msg_supports_op_req request = {};
+    request.device = ctx->device;
+    serialize_op(op, request.tensor, request.srcs, request.view_srcs, dispatcher.get());
+    const bool result = dispatcher->call<RPC_CMD_SUPPORTS_OP>(request).result != 0;
+
+    std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
+    ctx->supports_op_cache[key] = result;
+    return result;
+}
+
+// called once per graph before scheduling; fetch everything we will need from the server
+static void ggml_backend_rpc_device_graph_preprocess(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
+    ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
 }
 
 static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -3037,6 +3292,9 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
     }
+    if (std::strcmp(name, "ggml_backend_dev_graph_preprocess") == 0) {
+        return (void *)ggml_backend_rpc_device_graph_preprocess;
+    }
     if (std::strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_rpc_comm_init;
     }
@@ -3105,10 +3363,12 @@ ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint) {
         std::string dev_name = "RPC" + std::to_string(dev_id);
         std::string dev_desc = std::string(endpoint);
         ggml_backend_rpc_device_context * dev_ctx = new ggml_backend_rpc_device_context {
-            /* .endpoint    = */    endpoint,
-            /* .device      = */    ind,
-            /* .name        = */    dev_name,
-            /* .description = */    dev_desc,
+            /* .endpoint          = */ endpoint,
+            /* .device            = */ ind,
+            /* .name              = */ dev_name,
+            /* .description       = */ dev_desc,
+            /* .supports_op_mutex = */ {},
+            /* .supports_op_cache = */ {},
         };
 
         ggml_backend_dev_t dev = new ggml_backend_device {

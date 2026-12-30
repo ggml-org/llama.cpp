@@ -4,6 +4,7 @@
  * type here: the app passes in its page, so this package loads none of its own.
  */
 
+import type { AudioTap } from "./audio.ts";
 import { CAMERA_MOVE_MS, type PolishEvent } from "./polish.ts";
 import type { CDPSession, Locator, Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
@@ -168,6 +169,10 @@ function installFakeMicrophone(): void {
 
       source.buffer = await context.decodeAudioData(bytes.buffer);
       source.connect(output);
+      // the speaker's voice is heard in the video too
+      (window as unknown as { demoAudioTap?: AudioTap }).demoAudioTap?.tap(
+        source,
+      );
       await context.resume();
       await new Promise((done) => {
         source.onended = done;

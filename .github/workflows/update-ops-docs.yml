@@ -20,7 +20,7 @@ permissions:
 
 jobs:
     update-ops-docs:
-        runs-on: ubuntu-slim
+        runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
 
         steps:
         - name: Checkout repository

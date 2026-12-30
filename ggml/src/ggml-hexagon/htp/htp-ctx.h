@@ -57,6 +57,7 @@ struct htp_ops_context {
     uint32_t              n_hvx;
     struct fastdiv_values n_hvx_div;
     int                   status;
+    size_t                ddr_spad_used;
 
     // Must stay last: not cleared by htp_ops_context_reset(), ops init the caches they use
     union {
@@ -115,6 +116,20 @@ static inline void htp_ops_context_reset(struct htp_ops_context * octx, struct h
     octx->ctx       = ctx;
     octx->n_hvx     = ctx->n_hvx;
     octx->n_hvx_div = ctx->n_hvx_div;
+}
+
+static inline void * htp_ddr_spad_alloc(struct htp_ops_context * octx, size_t size) {
+    const size_t aligned = (size + 127u) & ~(size_t) 127u;
+    if (!octx->ctx->ddr_spad_base || aligned > octx->ctx->ddr_spad_size - octx->ddr_spad_used) {
+        return NULL;
+    }
+    void * ptr = (uint8_t *) octx->ctx->ddr_spad_base + octx->ddr_spad_used;
+    octx->ddr_spad_used += aligned;
+    return ptr;
+}
+
+static inline void htp_ddr_spad_restore(struct htp_ops_context * octx, size_t mark) {
+    octx->ddr_spad_used = mark;
 }
 
 static inline bool htp_ops_context_set_n_hvx_div(

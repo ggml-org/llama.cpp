@@ -205,7 +205,7 @@ def main() -> None:
     if args.remote:
         hf_repo_id = args.model
         from huggingface_hub import snapshot_download
-        allowed_patterns = ["LICENSE", "*.json", "*.md", "*.txt", "tokenizer.model"]
+        allowed_patterns = ["LICENSE", "*.jinja", "*.json", "*.jsonl", "*.md", "*.txt", "*.model", "*.tiktoken"]
         if args.sentence_transformers_dense_modules:
             # include sentence-transformers dense modules safetensors files
             allowed_patterns.append("*.safetensors")
@@ -268,6 +268,9 @@ def main() -> None:
             assert hparams.get("vision_encoder") is not None, "This model does not support multimodal"
             from conversion.pixtral import PixtralModel
             model_class = PixtralModel
+        elif hparams.get("gdp") is not None and hparams.get("hybrid_layer_pattern"):
+            from conversion.nemochonk import NemoChonkModel
+            model_class = NemoChonkModel
         elif hparams.get("moe") is not None and hparams.get("dsa") is not None:
             from conversion.mistral4 import MistralLarge4Model
             model_class = MistralLarge4Model
@@ -304,7 +307,7 @@ def main() -> None:
 
         if args.mtp or args.no_mtp:
             if not model_class.supports_mtp_export:
-                logger.error("--mtp / --no-nextn are not supported for %s", model_architecture)
+                logger.error("--mtp / --no-nextn are not supported for %s", model_class.__name__ if is_mistral_format else model_architecture)
                 sys.exit(1)
             if args.no_mtp:
                 model_class.no_mtp = True

@@ -1,6 +1,7 @@
 #include "../op_table.h"
 #include "../utils.h"
 
+#include <openvino/op/add.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/gather.hpp>
@@ -15,6 +16,17 @@ namespace op {
 
 OutputVector translate_view(const NodeContext & context) {
     num_inputs_check(context, 1, 1);
+
+    if (context.get_op_case() == 5) {
+        const auto shape = context.get_output_shape();
+        // Keep the output gate grouped like GDN: [active sequences, tokens per sequence, heads, width].
+        auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{
+            context.get_input("s_copy_active_slot_len"),
+            ov::op::v0::Constant::create(ov::element::i64, {3},
+                std::vector<int64_t>{-1, shape[2].get_length(), shape[3].get_length()})}, 0);
+        return rename_outputs_with_suffix({std::make_shared<ov::op::v1::Reshape>(context.get_input(0), target, false)},
+                                          context.get_name());
+    }
 
     if (context.get_op_case() == 3) {
         auto row = context.get_input("sampling_row_" + context.get_name());
@@ -33,6 +45,17 @@ OutputVector translate_view(const NodeContext & context) {
             ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
             ov::op::v0::Constant::create(ov::element::i64, {1},
                 {input.get_partial_shape().rank().get_length() - 2}));
+        return rename_outputs_with_suffix({active}, context.get_name());
+    }
+
+    if (context.get_op_case() == 6) {
+        // build_rs moved the ubatch states into their cache slots: read that slot block of the cache
+        auto input = context.get_input(0);
+        auto begin = context.get_input("rs_slot_begin_" + context.get_name());
+        auto end = std::make_shared<ov::op::v1::Add>(begin, context.get_input("s_copy_active_slot_len"));
+        auto active = std::make_shared<ov::op::v8::Slice>(
+            input, begin, end, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {input.get_partial_shape().rank().get_length() - 2}));
         return rename_outputs_with_suffix({active}, context.get_name());
     }
 
@@ -180,7 +203,18 @@ OutputVector translate_view(const NodeContext & context) {
 
     auto input = context.get_input(0);
     auto src_shape = context.get_input_shape(0);
+    auto src_stride = context.get_input_stride(0);
     auto dst_shape = context.get_output_shape();
+    size_t view_offset = context.get_output_op_offset();
+    // Offsets are absolute and the source view is already sliced here: cut a view at another offset (DeepStack features) from the root.
+    const size_t n_views = context.get_view_input_size(0);
+    if (n_views > 0 && view_offset != context.get_view_input_offset(0, 0) &&
+        context.has_input(context.get_view_input_src_name(0, n_views - 1))) {
+        input = context.get_input(context.get_view_input_src_name(0, n_views - 1));
+        src_shape = ov::PartialShape(context.get_view_input_src_ggml_shape(0, n_views - 1));
+        src_stride = context.get_view_input_src_stride(0, n_views - 1);
+        view_offset -= context.get_view_input_src_offset(0, n_views - 1);
+    }
 
     if (src_shape.rank().is_dynamic() || dst_shape.rank().is_dynamic()) {
         return {input};
@@ -205,9 +239,7 @@ OutputVector translate_view(const NodeContext & context) {
         return {input};
     }
 
-    auto src_stride = context.get_input_stride(0);
     auto dst_stride = context.get_output_stride();
-    size_t view_offset = context.get_output_op_offset();
 
     bool same_stride = (src_stride.size() == dst_stride.size());
     if (same_stride) {

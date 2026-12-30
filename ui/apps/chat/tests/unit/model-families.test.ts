@@ -1,4 +1,8 @@
-import { groupModelFamilies, modelFamilyKey } from '#lib/utils/model-families.ts';
+import {
+	groupModelFamilies,
+	modelFamilyKey,
+	modelsUnderSharedFamilies
+} from '#lib/utils/model-families.ts';
 import { describe, expect, it } from 'vitest';
 
 describe('modelFamilyKey', () => {
@@ -50,5 +54,28 @@ describe('groupModelFamilies', () => {
 			'ggml-org/Qwen3.5-9B-GGUF',
 			'unsloth/Qwen3.8-27B-GGUF'
 		]);
+	});
+});
+
+describe('modelsUnderSharedFamilies', () => {
+	const rows = [
+		{ id: 'qwen-9', name: 'ggml-org/Qwen3.5-9B-GGUF' },
+		{ id: 'qwen-27', name: 'unsloth/Qwen3.8-27B-GGUF' },
+		{ id: 'llama', name: 'meta-llama/Llama-3.2-3B-Instruct' }
+	];
+	const modelOf = (row: { name: string }) => row.name;
+	const keyOf = (row: { id: string }) => row.id;
+
+	it('names the models a family heading stands over', () => {
+		expect([...modelsUnderSharedFamilies(rows, modelOf, keyOf)]).toEqual(['qwen-9', 'qwen-27']);
+	});
+
+	it('leaves a family of one to dress itself', () => {
+		// only the Llama is left, a family of one, so no heading stands over it
+		expect([...modelsUnderSharedFamilies(rows.slice(2), modelOf, keyOf)]).toEqual([]);
+	});
+
+	it('names nothing at all for an empty list', () => {
+		expect([...modelsUnderSharedFamilies<(typeof rows)[number]>([], modelOf, keyOf)]).toEqual([]);
 	});
 });

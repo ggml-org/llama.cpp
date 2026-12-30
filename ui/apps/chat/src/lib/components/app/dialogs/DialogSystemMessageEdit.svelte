@@ -2,7 +2,6 @@
 	import * as AlertDialog from '@ggml-org/llama-ui/ui/alert-dialog';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
-	import { MessageSquareText } from '@lucide/svelte';
 
 	interface Props {
 		open: boolean;
@@ -35,10 +34,7 @@
 <AlertDialog.Root bind:open>
 	<AlertDialog.Content>
 		<AlertDialog.Header>
-			<AlertDialog.Title class="flex items-center gap-2">
-				<MessageSquareText class="size-icon-lg" />
-				Custom system message
-			</AlertDialog.Title>
+			<AlertDialog.Title>Custom system message</AlertDialog.Title>
 
 			<AlertDialog.Description>
 				The starting message that defines how the model behaves in this conversation.

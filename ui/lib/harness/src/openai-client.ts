@@ -1,8 +1,10 @@
+import { ContextOverflowError } from "./context-overflow.js";
+import { SSE_DATA_PREFIX, SSE_DONE_MARKER } from "./sse.js";
 import type { InferenceClient, InferenceEvent, PartialToolCall } from "./types.js";
 
 const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
-const SSE_DATA_PREFIX = "data:";
-const SSE_DONE = "[DONE]";
+// what llama-server calls a request that does not fit the context
+const EXCEED_CONTEXT_SIZE_ERROR = "exceed_context_size_error";
 
 export interface OpenAIClientOptions {
   /** Server root, e.g. `http://localhost:8080`. */
@@ -38,18 +40,35 @@ function mergeToolCallDeltas(toolCalls: PartialToolCall[], deltas: ToolCallDelta
   }
 }
 
+/** An error llama-server sent, as the error to throw: a context overflow as `ContextOverflowError`. */
+function serverError(
+  error: { message?: string; type?: string; n_prompt_tokens?: number; n_ctx?: number },
+  message: string,
+): Error {
+  if (error.type !== EXCEED_CONTEXT_SIZE_ERROR) return new Error(message);
+
+  const { n_ctx, n_prompt_tokens } = error;
+
+  return new ContextOverflowError(
+    message,
+    n_ctx !== undefined && n_prompt_tokens !== undefined ? { n_ctx, n_prompt_tokens } : undefined,
+  );
+}
+
 async function errorFromResponse(response: Response): Promise<Error> {
   const body = await response.text().catch(() => "");
 
-  let message = body;
+  let error: { message?: string } = {};
 
   try {
-    message = JSON.parse(body).error?.message ?? body;
+    error = JSON.parse(body).error ?? {};
   } catch {
     // not JSON: keep the body text
   }
 
-  return new Error(`HTTP ${response.status}${message ? `: ${message}` : ""}`);
+  const message = error.message ?? body;
+
+  return serverError(error, `HTTP ${response.status}${message ? `: ${message}` : ""}`);
 }
 
 /**
@@ -102,11 +121,11 @@ export function createOpenAIClient(options: OpenAIClientOptions): InferenceClien
 
             const data = line.slice(SSE_DATA_PREFIX.length).trim();
 
-            if (data === SSE_DONE) return;
+            if (data === SSE_DONE_MARKER) return;
 
             const chunk = JSON.parse(data);
 
-            if (chunk.error) throw new Error(chunk.error.message ?? "Stream error");
+            if (chunk.error) throw serverError(chunk.error, chunk.error.message ?? "Stream error");
 
             if (chunk.id && chunk.id !== completionId) {
               completionId = chunk.id;
@@ -133,6 +152,10 @@ export function createOpenAIClient(options: OpenAIClientOptions): InferenceClien
             if (chunk.timings || chunk.prompt_progress) {
               yield { progress: chunk.prompt_progress, timings: chunk.timings, type: "timings" };
             }
+
+            const finishReason = chunk.choices?.[0]?.finish_reason;
+
+            if (finishReason) yield { reason: finishReason, type: "finish" };
           }
         }
       } finally {

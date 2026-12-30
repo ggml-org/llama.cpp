@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 #define CUDA_COUNT_EQUAL_CHUNK_SIZE 128
 

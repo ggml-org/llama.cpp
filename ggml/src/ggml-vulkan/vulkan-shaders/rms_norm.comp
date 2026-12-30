@@ -32,12 +32,15 @@ layout (binding = 5) writeonly buffer R_D {ROPE_D_TYPE rope_data_d[];};
 layout (binding = 6) readonly buffer R_I {uvec2 rope_data_i[];}; // indices for set_rows
 
 #include "rope_params.glsl"
+// rope reads the shared-memory norm output, which is always FLOAT_TYPE regardless of the input type
+#define ROPE_LOAD(x) float(x)
 #include "rope_funcs.glsl"
 
 #define GGML_ROPE_TYPE_NORMAL 0
 #define GGML_ROPE_TYPE_NEOX   2
 #define GGML_ROPE_TYPE_MROPE  8
 #define GGML_ROPE_TYPE_VISION 24
+#define GGML_ROPE_TYPE_IMROPE 40
 
 #elif RMS_NORM_ADD_FUSION
 
@@ -49,6 +52,9 @@ layout (binding = 4) readonly buffer E {float data_e[];};
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
 #endif
+
+#define STORE_DEFAULT(idx, v) data_d[get_doffset() + (idx)] = FLOAT_TO_D(v)
+#include "store_hook.glsl"
 
 layout (constant_id = 1) const bool do_multiply = false;
 #if RMS_NORM_ADD_FUSION
@@ -89,7 +95,8 @@ void rms_norm(uint num_iters) {
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
-                const FLOAT_TYPE xi = FLOAT_TYPE(data_a[a_offset + col]);
+                // The min clamp is a workaround for an Nvidia compiler bug
+                const FLOAT_TYPE xi = FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + min(col, ncols - 1)]));
                 sum += xi * xi;
             }
 #else
@@ -140,9 +147,10 @@ void rms_norm(uint num_iters) {
 
 #if RMS_NORM_ROPE_FUSION
             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
-                FLOAT_TYPE value = scale * FLOAT_TYPE(data_a[a_offset + col]);
+                // The min clamp is a workaround for an Nvidia compiler bug
+                FLOAT_TYPE value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + min(col, ncols - 1)]));
                 if (do_multiply) {
-                    value *= FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
+                    value *= FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
                 }
                 data_d[d_offset + col] = D_TYPE(value);
             }
@@ -182,9 +190,18 @@ void rms_norm(uint num_iters) {
                     if (col >= ncols) {
                         continue;
                     }
-                    data_d[d_offset + col] = FLOAT_TO_D(scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
+                    store_result(d_offset - get_doffset() + col, scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col])));
                 }
             }
+#ifdef EPILOGUE_ROW_PHASE
+            // The epilogue's row step (e.g. rope) reads the row that the first phase wrote to shared memory.
+            barrier();
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                if (col < ncols) {
+                    epilogue_row_phase(d_offset - get_doffset() + col);
+                }
+            }
+#endif
 #endif
 #if RMS_NORM_ROPE_FUSION
             barrier();
@@ -194,6 +211,8 @@ void rms_norm(uint num_iters) {
                     rope_neox(t, row, channel, samp, rp);
                 } else if (rp.rope_mode == GGML_ROPE_TYPE_NORMAL) {
                     rope_norm(t, row, channel, samp, rp);
+                } else if (rp.rope_mode == GGML_ROPE_TYPE_MROPE || rp.rope_mode == GGML_ROPE_TYPE_IMROPE) {
+                    rope_multi(t, row, channel, samp, rp);
                 }
             }
 #endif
@@ -205,6 +224,9 @@ void main() {
 #if RMS_NORM_ROPE_FUSION
     const uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
     rms_norm(num_blocks);
+#elif defined(EPILOGUE_ROW_SIZE)
+    // A generated epilogue is compiled for one row size, so only that loop count is needed.
+    rms_norm((EPILOGUE_ROW_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE);
 #else
     // instantiate the rms_norm function for several different
     // dimensions, to allow loop unrolling

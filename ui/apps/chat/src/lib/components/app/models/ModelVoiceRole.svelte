@@ -1,8 +1,8 @@
 <!--
 	What kind of model with audio input a model is, as a small badge beside its name in the model picker and the Models
 	manager: a speech-to-text model that is for dictation rather than chat, or a chat model that hears and gets voice
-	messages. A model that cannot hear shows nothing. The tooltip says what the kind means. Which model transcribes
-	dictation is shown by the microphone among the row's actions instead (ModelRowActions).
+	messages. A model that cannot hear shows nothing. The badge tells the kind, never the choice: which model transcribes
+	dictation for this conversation is the microphone among the row's actions (ModelRowActions). The tooltip says what the kind means.
 -->
 <script lang="ts">
 	import * as Tooltip from '@ggml-org/llama-ui/ui/tooltip';

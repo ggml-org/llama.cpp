@@ -68,9 +68,7 @@ ggml_tensor * mtmd_graph_chatterbox_spkenc::cam_layer(const mtmd_chatterbox::spk
     {
         ggml_tensor * padded = ht;
         if (S * 100 != T) {
-            ggml_tensor * z = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, S * 100 - T, C);
-            z = ggml_scale(ctx0, z, 0.0f);
-            padded = ggml_concat(ctx0, ht, z, 0);
+            padded = ggml_pad_ext(ctx0, ht, 0, S * 100 - T, 0, 0, 0, 0, 0, 0);
         }
         ggml_tensor * pooled = ggml_pool_1d(ctx0, padded, GGML_OP_POOL_AVG, 100, 100, 0); // [S, C]
         pooled = ggml_mul(ctx0, pooled, segfix);

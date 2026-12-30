@@ -437,13 +437,22 @@ bool server_http_context::init_listener(const common_params & params) {
             );
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (params.cors_credentials && params.cors_origins == "*") {
-            // special case: echo back the Origin header to allow any origin to access the server with credentials
-            res.set_header("Access-Control-Allow-Origin", req.get_header_value("Origin"));
+        if (params.cors_origins == "*") {
+            // any origin: with credentials the header can't be "*", so the request's own origin is echoed back
+            res.set_header("Access-Control-Allow-Origin", params.cors_credentials ? req.get_header_value("Origin") : "*");
         } else if (params.cors_origins == "localhost") {
             // special case: same-origin only, no CORS header needed
         } else {
-            res.set_header("Access-Control-Allow-Origin", params.cors_origins);
+            // a list of origins: the header takes one origin, never the list, so the request's
+            // own origin is echoed back when it is one of them, and left out otherwise
+            const std::string origin = req.get_header_value("Origin");
+            for (const auto & allowed : string_split<std::string>(params.cors_origins, ',')) {
+                if (!origin.empty() && string_strip(allowed) == origin) {
+                    res.set_header("Access-Control-Allow-Origin", origin);
+                    res.set_header("Vary", "Origin");
+                    break;
+                }
+            }
         }
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
@@ -537,7 +546,9 @@ bool server_http_context::init_listener(const common_params & params) {
                         return false;
                     }
                     if (isolation) {
-                        res.set_header("Cross-Origin-Embedder-Policy", "require-corp");
+                        // credentialless, not require-corp: remote images such as MCP server icons
+                        // load straight from their host, without credentials
+                        res.set_header("Cross-Origin-Embedder-Policy", "credentialless");
                         res.set_header("Cross-Origin-Opener-Policy",   "same-origin");
                     }
                     res.set_header("Cache-Control", cache_control);
@@ -642,8 +653,16 @@ bool server_http_context::start() {
             listening_addresses.clear();
             return false;
         }
+        std::string display_host = common_http_format_host(host);
+        if (host == "127.0.0.1" || host == "::1") {
+            std::vector<std::string> addrs;
+            httplib::hosted_at("localhost", addrs);
+            if (std::find(addrs.begin(), addrs.end(), host) != addrs.end()) {
+                display_host = "localhost";
+            }
+        }
         listening_addresses.push_back(is_sock ? string_format("unix://%s", host.c_str())
-                                              : string_format("%s://%s:%d", is_ssl ? "https" : "http", common_http_format_host(host).c_str(), port));
+                                              : string_format("%s://%s:%d", is_ssl ? "https" : "http", display_host.c_str(), port));
     }
 
     // n_threads_http fixed threads (always alive), plus up to 1024 dynamic threads destroyed after each request

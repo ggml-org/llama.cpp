@@ -2,11 +2,7 @@
 // aliases, the JSON container gates for result blobs, and the targeted
 // string-field pattern used for cheap title-tier extraction.
 
-/**
- * Field aliases the file tools accept for the path argument. Tool contracts
- * drifted over time: some models emit `file_path` / `filePath`.
- */
-export const TOOL_ARG_PATH_KEYS: readonly string[] = ['path', 'file_path', 'filePath'];
+export { TOOL_ARG_PATH_KEYS } from '@ggml-org/llama-harness';
 
 /** Opening character of a JSON object; only an object root can carry fields. */
 export const JSON_OBJECT_OPEN = '{';

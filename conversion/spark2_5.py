@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from torch import Tensor
 
-from .base import ModelBase, TextModel, gguf
+from .base import ModelBase, TextModel, gguf, torch
+from .qwen import DSparkModel
 
 
 @ModelBase.register("Spark2_5ForCausalLM")
@@ -61,5 +62,65 @@ class Spark2_5Model(TextModel):
                 raise ValueError(
                     f"Spark2_5 layer {bid} attention gate width {data_torch.shape[0]} != head count {expected}"
                 )
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("SparkX25DSparkDraftModel")
+class Spark2_5DSparkModel(DSparkModel):
+    model_arch = gguf.MODEL_ARCH.DFLASH
+
+    def __init__(self, dir_model, *args, **kwargs):
+        hparams = kwargs.pop("hparams", None) or ModelBase.load_hparams(dir_model, False)
+        n_layer = hparams["num_hidden_layers"]
+        if hparams.get("draft_layer_types", ["sliding_attention"] * n_layer) != ["sliding_attention"] * n_layer:
+            raise ValueError("Spark DSpark requires sliding attention in all draft layers")
+        if hparams.get("gate_attn_act_mode") != "sigmoid" or hparams.get("headwise_attn_output_gate") is not True:
+            raise ValueError("Spark DSpark requires head-wise sigmoid attention gates")
+
+        # the dense draft config keeps MoE fields with 0 experts, the loader rejects them
+        hparams = {k: v for k, v in hparams.items() if k not in ("num_experts", "num_experts_per_tok", "router_score_function")}
+        # the base class picks the full_attention rope, the draft layers use the sliding_attention rope
+        hparams["rope_parameters"] = hparams["rope_parameters"]["sliding_attention"]
+        hparams["dflash_config"] = {
+            "target_layer_ids": hparams["target_layer_ids"],
+            "mask_token_id": hparams["mask_token_id"],
+            "block_size": hparams["dspark_block_size"],
+            "use_swa": True,
+            # the reference attends to W positions before the anchor, the llama.cpp window also counts the anchor
+            "swa_window_size": hparams.get("dspark_sliding_window", hparams["sliding_window"]) + 1,
+        }
+        super().__init__(dir_model, *args, hparams=hparams, **kwargs)
+
+    def set_gguf_parameters(self) -> None:
+        super().set_gguf_parameters()
+        self.gguf_writer.add_hidden_act(self.hparams["hidden_act"])
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith("model.fc_norm."):
+            if name == "model.fc_norm.0.weight":
+                norms = [self.model_tensors[f"model.fc_norm.{i}.weight"]().float()
+                         for i in range(len(self.hparams["target_layer_ids"]))]
+                yield self.format_tensor_name(gguf.MODEL_TENSOR.FC_NORM), torch.stack(norms)
+            return
+
+        if name.endswith(".self_attn.q_k_v_proj.weight"):
+            head_dim = self.hparams["head_dim"]
+            n_q = head_dim * self.hparams["num_attention_heads"]
+            n_kv = head_dim * self.hparams["num_key_value_heads"]
+            for tensor, value in zip(
+                (gguf.MODEL_TENSOR.ATTN_Q, gguf.MODEL_TENSOR.ATTN_K, gguf.MODEL_TENSOR.ATTN_V),
+                data_torch.split((n_q, n_kv, n_kv), dim=0),
+                strict=True,
+            ):
+                yield self.format_tensor_name(tensor, bid), value
+            return
+
+        if name == "model.embed_tokens.weight":
+            # the block slots after the anchor use the mask token embedding
+            # mask_embd also makes all queries of the block use the SWA window of the anchor
+            n_slots = self.hparams["dflash_config"]["block_size"] - 1
+            mask = data_torch[self.hparams["mask_token_id"]]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.DSPARK_MASK_EMBD), mask.unsqueeze(0).expand(n_slots, -1).contiguous()
 
         yield from super().modify_tensors(data_torch, name, bid)

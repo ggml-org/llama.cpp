@@ -18,19 +18,14 @@ describe('settings platform', () => {
 	it('leaves desktop settings off a phone', () => {
 		const onPhone = shownKeys(true);
 
-		for (const key of [
-			SETTINGS_KEYS.ALWAYS_SHOW_SIDEBAR_ON_DESKTOP,
-			SETTINGS_KEYS.CONVERSATION_TABS,
-			SETTINGS_KEYS.SINGLE_ROW_CHAT_FORM,
-			SETTINGS_KEYS.SEND_ON_ENTER
-		]) {
+		for (const key of [SETTINGS_KEYS.CONVERSATION_TABS, SETTINGS_KEYS.SEND_ON_ENTER]) {
 			expect(onPhone).not.toContain(key);
 			expect(shownKeys(false)).toContain(key);
 		}
 	});
 
 	it('leaves phone settings off a desktop', () => {
-		expect(shownKeys(false)).not.toContain(SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE);
-		expect(shownKeys(true)).toContain(SETTINGS_KEYS.SHOW_MODEL_ORG_NAME_ON_MOBILE);
+		expect(isSettingShownOn({ platform: SettingsPlatform.MOBILE }, false)).toBe(false);
+		expect(isSettingShownOn({ platform: SettingsPlatform.MOBILE }, true)).toBe(true);
 	});
 });

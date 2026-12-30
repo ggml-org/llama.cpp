@@ -71,7 +71,7 @@
 			</button>
 
 			{#if groups.length > 0}
-				<div aria-hidden="true" class="mx-2 my-1 h-px bg-border/40"></div>
+				<div aria-hidden="true" class="mx-2 my-1 h-px bg-divider"></div>
 
 				{#each groups as group (group.id)}
 					<button

@@ -43,6 +43,9 @@ int main(int argc, char ** argv) {
 
     llama_context * ctx_tgt = NULL;
 
+    // the draft context is created with the target context as its ctx_other below, --fit counts their compute buffers once
+    params.speculative.draft.ctx_paired = true;
+
     // load the target model
     auto llama_init_tgt = common_init_from_params(params);
 

@@ -53,7 +53,7 @@
 
 	<!-- the divider runs on under the control -->
 	<span
-		class="flex items-center self-stretch border-t border-border/60 pl-3 group-first/row:border-t-0"
+		class="flex items-center self-stretch border-t border-divider pl-3 group-first/row:border-t-0"
 	>
 		{@render trailing()}
 	</span>

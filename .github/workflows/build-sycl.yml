@@ -39,15 +39,6 @@ env:
 
 jobs:
   ubuntu-26-sycl:
-    strategy:
-      matrix:
-        build: [fp32, fp16]
-        include:
-          - build: fp32
-            fp16: OFF
-          - build: fp16
-            fp16: ON
-
     runs-on: ubuntu-26.04
 
     env:
@@ -93,7 +84,7 @@ jobs:
           sudo apt-get install -y libssl-dev
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           restore: false
           save: false
@@ -103,7 +94,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: sycl-ubuntu-26-${{ matrix.build }}
+          key: sycl-ubuntu-26-x64
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
@@ -118,7 +109,6 @@ jobs:
             -DCMAKE_C_COMPILER=icx \
             -DCMAKE_CXX_COMPILER=icpx \
             -DGGML_NATIVE=OFF \
-            -DGGML_SYCL_F16=${{ matrix.fp16 }} \
             -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON \
             -DGGML_SYCL_DNN=ON \
             -DCMAKE_CXX_FLAGS="-fsycl-unnamed-lambda" \
@@ -131,7 +121,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: sycl-ubuntu-26-${{ matrix.build }}
+          key: sycl-ubuntu-26-x64
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
@@ -139,11 +129,6 @@ jobs:
 
   windows-latest-sycl:
     runs-on: windows-2022
-
-    cache-mode: write
-    permissions:
-      actions: write
-      contents: read
 
     defaults:
       run:
@@ -176,12 +161,20 @@ jobs:
           "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          variant: ccache
+          restore: false
+          save: false
+
+      - name: ccache-buckets-restore
+        uses: ./.github/actions/ccache-buckets
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
           key: sycl-windows-latest
-          variant: ccache
-          evict-old-files: 1d
-          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          folder: llama.cpp
+          hf_bucket: ggml-org/cache
 
       # TODO: add ssl support ; we will also need to modify win-build-sycl.bat to accept user-specified args
 
@@ -189,12 +182,14 @@ jobs:
         id: cmake_build
         run:  examples/sycl/win-build-sycl.bat
 
-      - name: ccache-clear
-        uses: ./.github/actions/ccache-clear
+      - name: ccache-buckets-save
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        uses: ./.github/actions/ccache-buckets
         env:
-          GH_TOKEN: ${{ github.token }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
           key: sycl-windows-latest
-          older: 5m
-          min: 1
-          dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
+          folder: llama.cpp
+          evict-old-files: 1d
+          hf_bucket: ggml-org/cache
+          save: true

@@ -10,6 +10,8 @@ set(UI_SOURCE_GLOBS
     ../../lib/harness/src/*
     # and Llama Hugging Face
     ../../lib/huggingface/src/*
+    # and Llama MCP
+    ../../lib/mcp/src/*
 )
 
 set(UI_SOURCE_FILES

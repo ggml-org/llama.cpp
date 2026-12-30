@@ -138,11 +138,15 @@ kernel void kernel_mul_mm_q8_kq_p8_dk512(
                 const int kvb = kvblk0 + b*32;
                 __local float * src = p8_lds + j*64 + b*32;
                 const global half * mp = mrow + (size_t)n*mstride + kvb;
-                float4 s = vload4(0, src)*scale + slope*convert_float4(vload4(0, mp));
+                half4  mh = vload4(0, mp);
+                int    masked = any(as_ushort4(mh) == (ushort)0xfc00);
+                float4 s = vload4(0, src)*scale + slope*convert_float4(mh);
                 vstore4(s, 0, src);
                 float amax = fmax(fmax(s.x, s.y), fmax(s.z, s.w));
                 for (int c = 1; c < 8; ++c) {
-                    s = vload4(c, src)*scale + slope*convert_float4(vload4(c, mp));
+                    mh = vload4(c, mp);
+                    masked |= any(as_ushort4(mh) == (ushort)0xfc00);
+                    s = vload4(c, src)*scale + slope*convert_float4(mh);
                     vstore4(s, c, src);
                     amax = fmax(amax, fmax(fmax(s.x, s.y), fmax(s.z, s.w)));
                 }
@@ -156,6 +160,10 @@ kernel void kernel_mul_mm_q8_kq_p8_dk512(
                         const float4 e = exp(vload4(c, src) - amax);
                         sum += (e.x + e.y) + (e.z + e.w);
                         vstore4(convert_uchar4_sat_rte(e*255.0f), c, qdst);
+                    }
+                    // A negative sum marks a block with both visible and -INF masked entries.
+                    if (masked) {
+                        sum = -sum;
                     }
                 } else {
                     for (int c = 0; c < 8; ++c) {

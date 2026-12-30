@@ -44,6 +44,10 @@ export class FakeAccount {
 	};
 	user = $state<{ name: string } | null>({ name: FAKE_OWNER });
 
+	get defaultDataset(): string | null {
+		return this.datasets[0]?.id ?? null;
+	}
+
 	get writableDatasets(): HfDataset[] {
 		return this.datasets;
 	}

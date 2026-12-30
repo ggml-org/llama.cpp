@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 #define CUDA_WKV_BLOCK_SIZE 64
 

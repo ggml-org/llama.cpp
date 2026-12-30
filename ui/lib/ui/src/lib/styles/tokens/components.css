@@ -64,12 +64,12 @@
 	--toggle-group-key-background-idle: var(--surface-muted);
 	--toggle-group-key-background-idle-hover: var(--surface-emphasis);
 
-	/* switch: on, the thumb keeps the raised colour in light */
-	--switch-thumb-on: var(--surface-lifted);
+	/* switch: the thumb is white in both states and both themes, so an off switch does not look disabled */
+	--switch-thumb: var(--fg-on-danger);
 
 	/* badges: primary, danger and outline take semantic tokens as they are */
-	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 15%, transparent);
-	--badge-secondary-background-hover: color-mix(in oklch, var(--fg-default) 25%, transparent);
+	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 6%, transparent);
+	--badge-secondary-background-hover: color-mix(in oklch, var(--fg-default) 12%, transparent);
 	--badge-danger-background-hover: var(--action-danger-hover);
 
 	/* status lamps and orbs read the status tokens through orb-danger and friends */
@@ -83,15 +83,14 @@
 	--button-secondary-background-hover: var(--surface-muted);
 	--button-tertiary-background: var(--action-quiet);
 	--button-tertiary-background-hover: var(--action-quiet-hover);
-	--button-tertiary-border: var(--surface-muted);
+	/* just lighter than the quiet fill, so the key reads as large as a solid one beside it */
+	--button-tertiary-border: color-mix(in oklch, var(--fg-default) 11%, transparent);
 	--button-secondary-border: color-mix(in oklch, var(--line-default) 20%, transparent);
 	--badge-secondary-background: color-mix(in oklch, var(--fg-default) 10%, transparent);
 	/* the dark danger badge does not change on hover */
 	--badge-danger-background-hover: var(--action-danger);
 	--toggle-group-key-background-idle: transparent;
 	--toggle-group-key-background-idle-hover: var(--action-ghost-hover);
-	/* on the near-white track the thumb stays dark and opaque */
-	--switch-thumb-on: var(--surface-raised);
 	--float-panel-background-modal: color-mix(in oklch, var(--surface-page) 86%, transparent);
 	/* the matte finish again, from the dark fills. The danger key is matte glass: a frosted, translucent red over the
 	   page (--action-danger), its edge a soft tint of the red rather than a lighter rim, and no sheen (a lit rim and sheen on red read

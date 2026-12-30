@@ -132,7 +132,7 @@
 		{:else}
 			<ModelsManagerModelConfigurationInformation hub={hubDetails} {option} {serverProps} />
 
-			<div class="mt-4 border-t border-border/30 pt-3 pb-2">
+			<div class="mt-4 border-t border-divider pt-3 pb-2">
 				{#if removeBlockedReason}
 					<!-- a disabled button takes no pointer events, so the wrapper holds the hover -->
 					<Tooltip.Root>
@@ -162,7 +162,7 @@
 
 	<!-- a phone keeps the actions at the bottom of its screen, in reach of the thumb -->
 	{#if deviceStore.isMobile}
-		<div class="shrink-0 border-t border-border/40 px-4 py-3">
+		<div class="shrink-0 border-t border-divider px-4 py-3">
 			<ModelsManagerModelConfigurationActions
 				{isDownload}
 				{isDownloadPaused}

@@ -27,18 +27,16 @@
 		MARKDOWN_DATA_ATTRS,
 		MERMAID_BLOCK_CLASS,
 		MERMAID_LANGUAGE,
-		SETTINGS_KEYS,
 		SVG
 	} from '#lib/constants/index.ts';
-	import { BooleanString, ColorMode, UrlProtocol } from '#lib/enums/index.ts';
+	import { AttachmentType, BooleanString, UrlProtocol } from '#lib/enums/index.ts';
 	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
-	import { settingsStore } from '#lib/stores/index.ts';
+	import { mediaGalleryStore } from '#lib/stores/index.ts';
 	import type { DatabaseMessageExtra } from '#lib/types/database.js';
 	import {
 		copyCodeToClipboard,
 		copyToClipboard,
 		getImageErrorFallbackHtml,
-		loadHighlightTheme,
 		preprocessLaTeX,
 		splitGluedClosingCodeFences
 	} from '#lib/utils/index.ts';
@@ -52,7 +50,6 @@
 	import DOMPurify from 'dompurify';
 	import type { Root as HastRoot, RootContent as HastRootContent } from 'hast';
 	import type { Root as MdastRoot } from 'mdast';
-	import { mode } from 'mode-watcher';
 	import { onDestroy, tick } from 'svelte';
 	import { SvelteMap } from 'svelte/reactivity';
 
@@ -456,8 +453,23 @@
 	 * Also handles copy and preview button clicks for mermaid blocks.
 	 * Uses event delegation: a single handler on the container.
 	 */
-	async function handleMermaidClick(event: MouseEvent) {
+	async function handleContentClick(event: MouseEvent) {
 		const target = event.target as HTMLElement;
+		// an attachment's image opens the conversation's slideshow at it
+		const image = target.closest('img');
+		const attachment =
+			image &&
+			attachments?.find(
+				(extra) =>
+					extra.type === AttachmentType.IMAGE && extra.base64Url === image.getAttribute('src')
+			);
+
+		if (attachment) {
+			event.preventDefault();
+			mediaGalleryStore.show(attachment);
+
+			return;
+		}
 
 		if (toggleDiagramSource(target)) {
 			event.preventDefault();
@@ -608,13 +620,6 @@
 	}
 
 	$effect(() => {
-		const currentMode = mode.current;
-		const isDark = currentMode === ColorMode.DARK;
-
-		loadHighlightTheme(isDark);
-	});
-
-	$effect(() => {
 		updateRenderedBlocks(content);
 	});
 
@@ -643,13 +648,7 @@
 	});
 </script>
 
-<MarkdownSurface
-	bind:ref={containerRef}
-	class="{className}{settingsStore.config[SETTINGS_KEYS.FULL_HEIGHT_CODE_BLOCKS]
-		? ' full-height-code-blocks'
-		: ''}"
-	onclick={handleMermaidClick}
->
+<MarkdownSurface bind:ref={containerRef} class={className} onclick={handleContentClick}>
 	{#each renderedBlocks as block (block.id)}
 		<div class="markdown-block" {...{ [MARKDOWN_DATA_ATTRS.BLOCK_ID]: block.id }}>
 			{@html block.html}

@@ -15,14 +15,18 @@ from .base import ModelBase, TextModel, gguf
 class FalconModel(TextModel):
     model_arch = gguf.MODEL_ARCH.FALCON
 
+    def get_n_head_kv(self) -> int:
+        # falcon-7b layout: a single KV head, transformers ignores num_kv_heads here
+        if self.hparams.get("multi_query") and not self.hparams.get("new_decoder_architecture"):
+            return 1
+        return self.find_hparam(["num_kv_heads", "n_head_kv"], optional=True) or 1
+
     def set_gguf_parameters(self):
         n_head = self.hparams.get("num_attention_heads")
         if n_head is None:
             n_head = self.hparams["n_head"]  # old name
 
-        n_head_kv = self.hparams.get("num_kv_heads")
-        if n_head_kv is None:
-            n_head_kv = self.hparams.get("n_head_kv", 1)  # old name
+        n_head_kv = self.get_n_head_kv()
 
         self.gguf_writer.add_context_length(2048)  # not in config.json
         self.gguf_writer.add_tensor_data_layout("jploski")  # qkv tensor transform
@@ -33,6 +37,8 @@ class FalconModel(TextModel):
         self.gguf_writer.add_head_count_kv(n_head_kv)
         self.gguf_writer.add_layer_norm_eps(self.hparams["layer_norm_epsilon"])
         self.gguf_writer.add_file_type(self.ftype)
+        if (rope_theta := self.rope_parameters.get("rope_theta")) is not None:
+            self.gguf_writer.add_rope_freq_base(rope_theta)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # QKV tensor transform
@@ -47,7 +53,7 @@ class FalconModel(TextModel):
 
         if "query_key_value" in name:
             n_head = self.find_hparam(["num_attention_heads", "n_head"])
-            n_head_kv = self.find_hparam(["num_kv_heads", "n_head_kv"], optional=True) or 1
+            n_head_kv = self.get_n_head_kv()
             head_dim = self.hparams["hidden_size"] // n_head
 
             qkv = data_torch.view(n_head_kv, n_head // n_head_kv + 2, head_dim, head_dim * n_head)

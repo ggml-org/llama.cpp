@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+vi.mock('#lib/utils/navigation.ts', () => ({ goto: vi.fn() }));
 
 import { CONVERSATION_TABS_LOCALSTORAGE_KEY, NEW_CHAT_TAB_ID } from '#lib/constants/index.ts';
 import { TabsStore } from '#lib/stores/tabs.svelte.ts';
-import { goto } from '$app/navigation';
+import { goto } from '#lib/utils/navigation.ts';
 
 const gotoMock = vi.mocked(goto);
 
@@ -59,6 +59,32 @@ describe('tabsStore route sync', () => {
 		tabs.syncWithRoute('b');
 
 		expect(tabs.openTabs).toEqual(['a', 'b']);
+	});
+
+	it('closes the new-chat tab left for a tab already open', () => {
+		const tabs = freshStore(['a', NEW_CHAT_TAB_ID, 'b'], ['a', 'b']);
+
+		tabs.syncWithRoute(NEW_CHAT_TAB_ID);
+		tabs.syncWithRoute('b');
+
+		expect(tabs.openTabs).toEqual(['a', 'b']);
+
+		// a new-chat tab in the background stays
+		tabs.syncWithRoute('a');
+		void tabs.openInNewTab(NEW_CHAT_TAB_ID);
+		tabs.syncWithRoute('b');
+
+		expect(tabs.openTabs).toEqual(['a', 'b', NEW_CHAT_TAB_ID]);
+	});
+
+	it('keeps the new-chat tab when a page without a tab came in between', () => {
+		const tabs = freshStore(['a', NEW_CHAT_TAB_ID], ['a']);
+
+		tabs.syncWithRoute(NEW_CHAT_TAB_ID);
+		tabs.leaveTabs();
+		tabs.syncWithRoute('a');
+
+		expect(tabs.openTabs).toEqual(['a', NEW_CHAT_TAB_ID]);
 	});
 
 	it('waits for init before applying the route', () => {

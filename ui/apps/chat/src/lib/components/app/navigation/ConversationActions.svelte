@@ -1,6 +1,8 @@
 <script lang="ts">
 	import SidebarNavigationGroupSubmenu from './SidebarNavigation/SidebarNavigationGroupSubmenu.svelte';
 	import {
+		Archive,
+		ArchiveRestore,
 		Download,
 		FolderInput,
 		ListChecks,
@@ -89,9 +91,25 @@
 			onclick: run(() => void conversationsStore.toggleConversationPin(conversation.id)),
 			separator: canOpenInNewTab
 		},
+		// a filed-away chat rests out of the sidebar's sections; its menu, and the
+		// search dialog that finds it, are how it comes back
+		{
+			icon: conversation.archived ? ArchiveRestore : Archive,
+			label: conversation.archived ? 'Restore' : 'Archive',
+			// filing away leaves the sidebar, so it asks first; restoring does not
+			onclick: run(() => {
+				if (conversation.archived) {
+					void conversationsStore.setConversationArchived(conversation.id, false);
+
+					return;
+				}
+
+				uiStore.openConversationArchive(conversation.id);
+			})
+		},
 		{
 			icon: Pencil,
-			label: 'Edit',
+			label: 'Rename',
 			onclick: run(() => uiStore.openConversationRename(conversation.id)),
 			shortcut: isActive ? SHORTCUT_EDIT_CONVERSATION : undefined
 		},

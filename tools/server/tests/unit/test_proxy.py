@@ -3,6 +3,8 @@ from utils import *
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.tinyllama2()
 
 

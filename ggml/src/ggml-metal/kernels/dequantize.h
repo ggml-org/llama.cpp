@@ -45,6 +45,39 @@ void dequantize_bf16_t4(device const bfloat4 * src, short il, thread type4 & reg
 }
 #endif
 
+#define QK_F8_E4M3 32
+typedef struct {
+    uint8_t qs[QK_F8_E4M3];
+} block_f8_e4m3;
+
+template <typename type4x4>
+void dequantize_f8_e4m3(device const block_f8_e4m3 * xb, short il, thread type4x4 & reg) {
+    device const uint8_t * q = xb->qs + 16*il;
+
+    half4x4 reg_h;
+
+    for (int i = 0; i < 4; ++i) {
+        reg_h[i] = half4(
+            f8_e4m3_to_fp16(q[4*i + 0]),
+            f8_e4m3_to_fp16(q[4*i + 1]),
+            f8_e4m3_to_fp16(q[4*i + 2]),
+            f8_e4m3_to_fp16(q[4*i + 3]));
+    }
+
+    reg = (type4x4) reg_h;
+}
+
+template <typename type4>
+void dequantize_f8_e4m3_t4(device const block_f8_e4m3 * xb, short il, thread type4 & reg) {
+    device const uint8_t * q = xb->qs + 4*il;
+
+    reg = (type4) half4(
+        f8_e4m3_to_fp16(q[0]),
+        f8_e4m3_to_fp16(q[1]),
+        f8_e4m3_to_fp16(q[2]),
+        f8_e4m3_to_fp16(q[3]));
+}
+
 template <typename type4x4>
 void dequantize_q1_0(device const block_q1_0 * xb, short il, thread type4x4 & reg) {
     device const uint8_t * qs = xb->qs;
@@ -756,6 +789,38 @@ void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread type4x4 
         reg[i][2] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[2]]);
         reg[i][3] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[3]]);
     }
+}
+
+template <typename type4x4>
+void dequantize_tq1_0(device const block_tq1_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    const int pow3[5] = {1, 3, 9, 27, 81};
+    float4x4 reg_f;
+    const int base = il * 16;
+    for (int k = 0; k < 16; k++) {
+        const int r = base + k;
+        int trit;
+        if (r < 160) {
+            const int n = r >> 5;   // group of 32 elements (0..4)
+            const int j = r & 31;
+            const uint8_t q = (uint8_t)((int) xb->qs[j] * pow3[n]);
+            trit = (((int) q * 3) >> 8) - 1;
+        } else if (r < 240) {
+            const int s = r - 160;
+            const int n = s >> 4;   // group of 16 elements (0..4)
+            const int j = s & 15;
+            const uint8_t q = (uint8_t)((int) xb->qs[32 + j] * pow3[n]);
+            trit = (((int) q * 3) >> 8) - 1;
+        } else {
+            const int s = r - 240;
+            const int n = s >> 2;   // group of 4 elements (0..3)
+            const int j = s & 3;
+            const uint8_t q = (uint8_t)((int) xb->qh[j] * pow3[n]);
+            trit = (((int) q * 3) >> 8) - 1;
+        }
+        reg_f[k/4][k%4] = d * (float) trit;
+    }
+    reg = (type4x4) reg_f;
 }
 
 template <typename type4x4>

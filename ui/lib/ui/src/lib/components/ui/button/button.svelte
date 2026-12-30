@@ -17,15 +17,22 @@
 				'icon-lg': 'size-(--height-control-lg)',
 				'icon-sm': 'size-5 rounded-sm',
 				lg: 'h-control-lg rounded-lg px-6 has-[>svg]:px-4',
-				sm: 'h-control-sm gap-1.5 rounded-md px-3 has-[>svg]:px-2.5'
+				sm: 'h-control-sm gap-1.5 rounded-md px-3 has-[>svg]:px-2.5',
+				// a compact action inside a row or a block: caption text, no fixed height
+				xs: 'gap-1.5 rounded-md px-2 py-1 text-caption [&_svg:not([class*=size-])]:size-icon-xs'
 			},
 			variant: {
 				default:
 					'matte-key-solid [--key-edge:var(--button-primary-edge)] bg-(--action-primary) text-(--fg-on-action) hover:bg-(--action-primary-hover)',
 				destructive:
 					'matte-key-solid [--key-edge:var(--button-danger-edge)] [--key-sheen-solid:var(--button-danger-sheen)] bg-(--action-danger) hover:bg-(--action-danger-hover) focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 text-(--fg-on-danger)!',
+				// a danger action that stays quiet until pointed at: no fill of its own
+				'danger-ghost':
+					'text-(--fg-danger) hover:bg-(--action-danger-secondary) focus-visible:bg-(--action-danger-secondary) focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40',
+				'danger-secondary':
+					'bg-(--action-danger-secondary) text-(--fg-danger) hover:bg-(--action-danger-secondary-hover) focus-visible:bg-(--action-danger-secondary-hover) focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40',
 				ghost:
-					'hover:text-(--fg-default) hover:bg-(--action-ghost-hover) hover:shadow-(--button-shadow) backdrop-blur-sm',
+					'hover:text-(--fg-default) hover:bg-(--action-ghost-hover) hover:shadow-(--button-shadow) hover:backdrop-blur-sm focus-visible:backdrop-blur-sm active:backdrop-blur-sm aria-expanded:backdrop-blur-sm',
 				outline:
 					'matte-key bg-(--field-background) hover:text-(--fg-default) hover:bg-(--action-ghost-hover) border border-(--line-control)',
 				secondary:

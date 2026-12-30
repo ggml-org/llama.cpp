@@ -10,13 +10,14 @@ import {
 	MimeTypeText,
 	ReasoningEffort,
 	ServerRole,
-	SpecialFileType,
-	ToolSource
+	ServerToolType,
+	SpecialFileType
 } from '#lib/enums/index.ts';
+import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
+import type { MCPPromptInfo, MCPResourceInfo } from '#lib/extensions/mcp/types.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 import {
 	conversationsStore,
-	mcpStore,
 	modelsStore,
 	serverStore,
 	settingsStore,
@@ -28,8 +29,6 @@ import type {
 	DatabaseMessage,
 	FileMentionEntry,
 	GlobEntry,
-	MCPPromptInfo,
-	MCPResourceInfo,
 	MCPServerSettingsEntry,
 	ServerToolInfo
 } from '#lib/types/index.ts';
@@ -148,10 +147,11 @@ export const mcpResources: MCPResourceInfo[] = [
 
 export const chatCommands: ChatFormCommand[] = [
 	{
-		action: ChatFormCommandAction.PROMPT,
 		description: 'Insert an MCP prompt',
 		disabled: false,
-		name: 'prompt'
+		name: 'prompt',
+		run: () => {},
+		takesArgument: true
 	},
 	{
 		action: ChatFormCommandAction.CWD,
@@ -209,7 +209,7 @@ export const cwdServerTools: ServerToolInfo[] = [
 	display_name: tool,
 	permissions: { write: false },
 	tool,
-	type: ToolSource.SERVER,
+	type: ServerToolType.SERVER,
 	uses_cwd: true
 }));
 

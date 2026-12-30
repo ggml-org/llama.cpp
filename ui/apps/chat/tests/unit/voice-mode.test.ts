@@ -14,6 +14,7 @@ import { SettingsFieldType, VoiceInputMode, VoiceMode, VoiceModelRole } from '#l
 import {
 	dictationModelFor,
 	isTranscriptionOnlyModel,
+	preferredAudioModel,
 	resolveVoiceMode,
 	type VoiceModeInput,
 	voiceModeLabel,
@@ -55,7 +56,7 @@ describe('resolveVoiceMode', () => {
 		});
 	});
 
-	it('prefers the chat model over a chosen transcription model when it can hear', () => {
+	it('honors the chosen model even when the chat model hears', () => {
 		const result = resolveVoiceMode({
 			...base,
 			setting: VoiceInputMode.DICTATION,
@@ -63,7 +64,20 @@ describe('resolveVoiceMode', () => {
 			transcriptionModelHasAudio: true
 		});
 
-		expect(result).toMatchObject({ separateModel: false, transcriptionModel: 'gemma-3n' });
+		expect(result).toMatchObject({ separateModel: true, transcriptionModel: 'voxtral' });
+	});
+
+	it('prefers loaded speech-to-text models for dictation only', () => {
+		const loadedAudioModel = preferredAudioModel(['omni', 'org/cohere-transcribe-2-nano']);
+
+		expect(loadedAudioModel).toBe('org/cohere-transcribe-2-nano');
+		expect(
+			resolveVoiceMode({ ...base, loadedAudioModel, setting: VoiceInputMode.DICTATION })
+		).toMatchObject({ separateModel: false, transcriptionModel: loadedAudioModel });
+		expect(resolveVoiceMode({ ...base, loadedAudioModel })).toMatchObject({
+			mode: VoiceMode.VOICE_MESSAGE,
+			transcriptionModel: base.chatModel
+		});
 	});
 
 	it('dictates with the chosen model for a chat model without audio, in router mode', () => {
@@ -154,7 +168,6 @@ describe('voice settings', () => {
 	it('default to automatic voice input and transcription model', () => {
 		expect(SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.VOICE_INPUT_MODE]).toBe(VoiceInputMode.AUTO);
 		expect(SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.VOICE_TRANSCRIBE_MESSAGES]).toBe(true);
-		expect(SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.VOICE_COLLAPSE_TRANSCRIPTS]).toBe(false);
 		expect(SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.VOICE_BOOST]).toBe(true);
 		expect(SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.VOICE_NOISE_SUPPRESSION]).toBe(false);
 		expect(SETTING_CONFIG_DEFAULT[SETTINGS_KEYS.VOICE_ECHO_CANCELLATION]).toBe(false);
@@ -171,7 +184,6 @@ describe('voice settings', () => {
 		expect(keys).toEqual([
 			SETTINGS_KEYS.VOICE_INPUT_MODE,
 			SETTINGS_KEYS.VOICE_TRANSCRIBE_MESSAGES,
-			SETTINGS_KEYS.VOICE_COLLAPSE_TRANSCRIPTS,
 			SETTINGS_KEYS.VOICE_BOOST,
 			SETTINGS_KEYS.VOICE_NOISE_SUPPRESSION,
 			SETTINGS_KEYS.VOICE_ECHO_CANCELLATION,

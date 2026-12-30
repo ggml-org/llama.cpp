@@ -1,16 +1,28 @@
 #include "keep_sum_square_fp32.h"
 
+#include <algorithm>
 #include <map>
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/core/visibility.hpp>
+#include <openvino/op/add.hpp>
 #include <openvino/op/broadcast.hpp>
+#include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/divide.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/reduce_mean.hpp>
 #include <openvino/op/reduce_sum.hpp>
+#include <openvino/op/reshape.hpp>
+#include <openvino/op/result.hpp>
+#include <openvino/op/slice.hpp>
 #include <openvino/op/sqrt.hpp>
+#include <openvino/op/squeeze.hpp>
 #include <openvino/op/tile.hpp>
+#include <openvino/op/transpose.hpp>
+#include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/util/gather_base.hpp>
+#include <openvino/op/util/pad_base.hpp>
 #include <openvino/pass/pattern/op/wrap_type.hpp>
 #include <unordered_set>
 #include <vector>
@@ -63,8 +75,8 @@ void keep_island_in_fp32(const std::vector<std::shared_ptr<ov::Node>> & island) 
         for (auto input : node->inputs()) {
             const auto source = input.get_source_output();
             const auto * producer = source.get_node();
-            if (members.count(producer) || ov::is_type<ov::op::v0::Constant>(producer) ||
-                ov::is_type<ov::op::v0::Convert>(producer)) {
+            if (members.count(producer) || !source.get_element_type().is_real() ||
+                ov::is_type<ov::op::v0::Constant>(producer) || ov::is_type<ov::op::v0::Convert>(producer)) {
                 continue;
             }
             auto & convert = converts_in[source];
@@ -91,7 +103,134 @@ void keep_island_in_fp32(const std::vector<std::shared_ptr<ov::Node>> & island) 
         }
     }
 }
+
+// true when node is x * (c / Sqrt(ReduceMean(x * x) + eps)), the RMS_NORM translation
+bool is_rms_norm_of(const std::shared_ptr<ov::Node> & node, const ov::Output<ov::Node> & x) {
+    if (!ov::is_type<ov::op::v1::Multiply>(node)) {
+        return false;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        if (node->input_value(i) != x) {
+            continue;
+        }
+        auto div = ov::as_type_ptr<ov::op::v1::Divide>(node->get_input_node_shared_ptr(1 - i));
+        auto sqrt = div ? ov::as_type_ptr<ov::op::v0::Sqrt>(div->get_input_node_shared_ptr(1)) : nullptr;
+        auto add = sqrt ? ov::as_type_ptr<ov::op::v1::Add>(sqrt->get_input_node_shared_ptr(0)) : nullptr;
+        auto mean = add ? ov::as_type_ptr<ov::op::v1::ReduceMean>(add->get_input_node_shared_ptr(0)) : nullptr;
+        auto square = mean ? ov::as_type_ptr<ov::op::v1::Multiply>(mean->get_input_node_shared_ptr(0)) : nullptr;
+        if (square && square->input_value(0) == x && square->input_value(1) == x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// rms_norm(x) * w
+bool is_post_norm(const std::shared_ptr<ov::Node> & node) {
+    if (!ov::is_type<ov::op::v1::Multiply>(node)) {
+        return false;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        auto norm = node->get_input_node_shared_ptr(i);
+        if (ov::is_type<ov::op::v1::Multiply>(norm) &&
+            (is_rms_norm_of(norm, norm->input_value(0)) || is_rms_norm_of(norm, norm->input_value(1)))) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
+
+bool GatherResidualAddends::run_on_model(const std::shared_ptr<ov::Model> & model) {
+    std::unordered_set<const ov::Node *> residuals;
+    bool changed = false;
+    for (const auto & node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v1::Add>(node) ||
+            !(is_post_norm(node->get_input_node_shared_ptr(0)) || is_post_norm(node->get_input_node_shared_ptr(1)))) {
+            continue;
+        }
+        residuals.insert(node.get());
+        for (size_t i = 0; i < 2; ++i) {
+            // output rows gathered from the previous residual (get_rows on the last layer)
+            std::vector<std::shared_ptr<ov::Node>> path;
+            auto src = node->get_input_node_shared_ptr(i);
+            while (ov::is_type<ov::op::util::GatherBase>(src) || ov::is_type<ov::op::v1::Reshape>(src) ||
+                   ov::is_type<ov::op::v0::Squeeze>(src) || ov::is_type<ov::op::v0::Unsqueeze>(src)) {
+                path.push_back(src);
+                src = src->get_input_node_shared_ptr(0);
+            }
+            if (path.empty() || !residuals.count(src.get()) ||
+                src->get_input_partial_shape(0) != src->get_output_partial_shape(0) ||
+                src->get_input_partial_shape(1) != src->get_output_partial_shape(0)) {
+                continue;
+            }
+            // gather both addends and add them after, so the residual is an Add again and the GPU plugin's
+            // Gemma 3 pattern RMS(Add(Add, RMS)) keeps the last layer in f32
+            ov::OutputVector rows;
+            for (const auto & addend : src->input_values()) {
+                ov::Output<ov::Node> cur = addend;
+                for (auto it = path.rbegin(); it != path.rend(); ++it) {
+                    auto inputs = (*it)->input_values();
+                    inputs[0] = cur;
+                    auto clone = (*it)->clone_with_new_inputs(inputs);
+                    if (ov::is_type<ov::op::util::GatherBase>(clone)) {
+                        ov::disable_conversion(clone, ov::element::f16);
+                    }
+                    cur = clone;
+                }
+                rows.push_back(cur);
+            }
+            node->input(i).replace_source_output(std::make_shared<ov::op::v1::Add>(rows[0], rows[1]));
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool KeepTokenIdsFP32::run_on_model(const std::shared_ptr<ov::Model> & model) {
+    const auto moves_data = [](const ov::Node * node) {
+        return ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Concat>(node) ||
+               ov::is_type<ov::op::util::PadBase>(node) || ov::is_type<ov::op::v8::Slice>(node) ||
+               ov::is_type<ov::op::v1::Transpose>(node) || ov::is_type<ov::op::v0::Squeeze>(node) ||
+               ov::is_type<ov::op::v0::Unsqueeze>(node);
+    };
+
+    bool reaches_result = false;
+    std::vector<std::shared_ptr<ov::Node>> island;
+    std::unordered_set<const ov::Node *> seen;
+    for (const auto & node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v0::Convert>(node) || !node->get_input_element_type(0).is_integral_number() ||
+            node->get_output_element_type(0) != ov::element::f32) {
+            continue;
+        }
+        std::vector<std::shared_ptr<ov::Node>> path{node};
+        bool is_output = false;
+        for (size_t i = 0; i < path.size(); ++i) {
+            for (const auto & target : path[i]->output(0).get_target_inputs()) {
+                const auto * consumer = target.get_node();
+                const bool is_result = ov::is_type<ov::op::v0::Result>(consumer);
+                is_output |= is_result;
+                if ((is_result || moves_data(consumer)) &&
+                    std::find(path.begin(), path.end(), consumer->shared_from_this()) == path.end()) {
+                    path.push_back(target.get_node()->shared_from_this());
+                }
+            }
+        }
+        if (!is_output) {
+            continue;
+        }
+        reaches_result = true;
+        for (const auto & member : path) {
+            if (seen.insert(member.get()).second) {
+                island.push_back(member);
+            }
+        }
+    }
+    if (reaches_result) {
+        keep_island_in_fp32(island);
+    }
+    return reaches_result;
+}
 
 KeepSumSquareFP32::KeepSumSquareFP32() {
     auto square = ov::pass::pattern::wrap_type<ov::op::v1::Multiply>();

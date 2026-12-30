@@ -28,7 +28,6 @@ struct htp_binary_context {
     uint8_t * vtcm_base;
 
     struct fastdiv_values src0_dim1_div; // ne01
-    struct fastdiv_values src0_dim2_div; // ne02
     struct fastdiv_values src0_dim12_div;// ne03
 
     struct fastdiv_values src1_dim1_div; // ne11
@@ -479,6 +478,7 @@ DEFINE_BINARY_MIXED_OP(sub, BINARY_OP_SUB, _Pragma("unroll(2)"))
 DEFINE_BINARY_MIXED_OP(mul, BINARY_OP_MUL, _Pragma("unroll(2)"))
 DEFINE_BINARY_MIXED_OP(div, BINARY_OP_DIV, )
 DEFINE_BINARY_MIXED_F16_F16_F16(binary_add_f16_f16_f16, BINARY_OP_ADD)
+DEFINE_BINARY_MIXED_F16_F16_F16(binary_mul_f16_f16_f16, BINARY_OP_MUL)
 
 #define DEFINE_COMPUTE_MIXED_SHAPES(OP_NAME, TYPES)                                                     \
     DEFINE_COMPUTE_SAME_SHAPE(OP_NAME##_##TYPES, binary_##OP_NAME##_##TYPES)                            \
@@ -698,6 +698,60 @@ DEFINE_COMPUTE_ADD_ID(f16_f32_f32, binary_add_f16_f32_f32,     add_id_copy_f16_f
 DEFINE_COMPUTE_ADD_ID(f32_f16_f16, binary_add_f32_f16_f16,     add_id_copy_f32_f16)
 DEFINE_COMPUTE_ADD_ID(f32_f16_f32, binary_add_f32_f16_f32,     add_id_copy_f32_f32)
 DEFINE_COMPUTE_ADD_ID(f32_f32_f16, binary_add_f32_f32_f16,     add_id_copy_f32_f16)
+
+#define DEFINE_COMPUTE_MUL_ID(NAME, MUL_FN, COPY_FN)                                          \
+static void compute_mul_id_##NAME(                                                            \
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1_data, const int32_t * src2_ids, \
+    uint32_t i01, uint32_t i02, uint32_t ne01, uint32_t src1_stride,                          \
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                  \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                   \
+        const uint32_t r_i01 = i01 + r;                                                       \
+        const int32_t idx = src2_ids[i02 * ne01 + r_i01];                                     \
+        const uint8_t * r_src0 = src0 + r * src0_stride;                                      \
+        uint8_t * r_dst = dst + r * dst_stride;                                               \
+        if (idx < 0) {                                                                        \
+            COPY_FN(r_dst, r_src0, ne00);                                                     \
+            continue;                                                                         \
+        }                                                                                     \
+        const uint8_t * r_src1 = src1_data + idx * src1_stride;                               \
+        MUL_FN(r_dst, r_src0, r_src1, ne00);                                                  \
+    }                                                                                         \
+}
+
+DEFINE_COMPUTE_MUL_ID(f16_f16_f16, binary_mul_f16_f16_f16, add_id_copy_f16_f16)
+DEFINE_COMPUTE_MUL_ID(f32_f32_f32, hvx_mul_f32_aaa,        add_id_copy_f32_f32)
+DEFINE_COMPUTE_MUL_ID(f16_f16_f32, binary_mul_f16_f16_f32, add_id_copy_f16_f32)
+DEFINE_COMPUTE_MUL_ID(f16_f32_f16, binary_mul_f16_f32_f16, add_id_copy_f16_f16)
+DEFINE_COMPUTE_MUL_ID(f16_f32_f32, binary_mul_f16_f32_f32, add_id_copy_f16_f32)
+DEFINE_COMPUTE_MUL_ID(f32_f16_f16, binary_mul_f32_f16_f16, add_id_copy_f32_f16)
+DEFINE_COMPUTE_MUL_ID(f32_f16_f32, binary_mul_f32_f16_f32, add_id_copy_f32_f32)
+DEFINE_COMPUTE_MUL_ID(f32_f32_f16, binary_mul_f32_f32_f16, add_id_copy_f32_f16)
+
+#define DEFINE_COMPUTE_MUL_ID_SCALAR(NAME, TYPE, MUL_FN, COPY_FN)                             \
+static void compute_mul_id_scalar_##NAME(                                                     \
+    uint8_t * dst, const uint8_t * src0, const uint8_t * src1_data, const int32_t * src2_ids, \
+    uint32_t i01, uint32_t i02, uint32_t ne01, uint32_t src1_stride,                          \
+    uint32_t n_rows, size_t dst_stride, size_t src0_stride, uint32_t ne00) {                  \
+    (void) src1_stride;                                                                       \
+    const TYPE * table = (const TYPE *) src1_data;                                            \
+    for (uint32_t r = 0; r < n_rows; r++) {                                                   \
+        const uint32_t r_i01 = i01 + r;                                                       \
+        const int32_t idx = src2_ids[i02 * ne01 + r_i01];                                     \
+        const uint8_t * r_src0 = src0 + r * src0_stride;                                      \
+        uint8_t * r_dst = dst + r * dst_stride;                                               \
+        if (idx < 0) {                                                                        \
+            COPY_FN(r_dst, r_src0, ne00);                                                     \
+            continue;                                                                         \
+        }                                                                                     \
+        MUL_FN(r_dst, r_src0, table[idx], ne00);                                              \
+    }                                                                                         \
+}
+
+DEFINE_COMPUTE_MUL_ID_SCALAR(f16_f16_f16, _Float16, hvx_mul_scalar_f16_aa,   add_id_copy_f16_f16)
+DEFINE_COMPUTE_MUL_ID_SCALAR(f16_f32_f16, float,    binary_scalar_mul_f16_f16, add_id_copy_f16_f16)
+DEFINE_COMPUTE_MUL_ID_SCALAR(f16_f32_f32, float,    binary_scalar_mul_f16_f32, add_id_copy_f16_f32)
+DEFINE_COMPUTE_MUL_ID_SCALAR(f32_f32_f16, float,    binary_scalar_mul_f32_f16, add_id_copy_f32_f16)
+DEFINE_COMPUTE_MUL_ID_SCALAR(f32_f32_f32, float,    hvx_mul_scalar_f32_aa,   add_id_copy_f32_f32)
 
 struct binary_io_pipe_state {
     const struct htp_binary_context * bctx;
@@ -1378,7 +1432,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     const uint32_t table_type_key = type_key == 0 ? 0 : (type_key | 2);
 
     if (kparams->kernel_type == HTP_BINARY_KERNEL_CHUNKED) {
-        const bool is_scalar = kparams->is_scalar;
+        const bool is_scalar = (kparams->flags & HTP_BINARY_FLAG_SCALAR) != 0;
 
         compute_binary_chunked_t compute = NULL;
         compute_binary_scalar_chunked_f32_t compute_scalar_f32 = NULL;
@@ -1707,6 +1761,35 @@ static int execute_op_binary(struct htp_ops_context * octx) {
                 }
             }
             break;
+        case HTP_BINARY_KERNEL_MUL_ID:
+            if (octx->op == HTP_OP_MUL_ID) {
+                worker_func = binary_thread_add_id;
+                switch (type_key) {
+                    case 0: compute_func = (void *) compute_mul_id_f16_f16_f16; break;
+                    case 1: compute_func = (void *) compute_mul_id_f16_f16_f32; break;
+                    case 2: compute_func = (void *) compute_mul_id_f16_f32_f16; break;
+                    case 3: compute_func = (void *) compute_mul_id_f16_f32_f32; break;
+                    case 4: compute_func = (void *) compute_mul_id_f32_f16_f16; break;
+                    case 5: compute_func = (void *) compute_mul_id_f32_f16_f32; break;
+                    case 6: compute_func = (void *) compute_mul_id_f32_f32_f16; break;
+                    case 7: compute_func = (void *) compute_mul_id_f32_f32_f32; break;
+                    default: break;
+                }
+            }
+            break;
+        case HTP_BINARY_KERNEL_MUL_ID_SCALAR:
+            if (octx->op == HTP_OP_MUL_ID) {
+                worker_func = binary_thread_add_id;
+                switch (table_type_key) {
+                    case 0: compute_func = (void *) compute_mul_id_scalar_f16_f16_f16; break;
+                    case 2: compute_func = (void *) compute_mul_id_scalar_f16_f32_f16; break;
+                    case 3: compute_func = (void *) compute_mul_id_scalar_f16_f32_f32; break;
+                    case 6: compute_func = (void *) compute_mul_id_scalar_f32_f32_f16; break;
+                    case 7: compute_func = (void *) compute_mul_id_scalar_f32_f32_f32; break;
+                    default: break;
+                }
+            }
+            break;
         default: break;
     }
 
@@ -1717,7 +1800,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     dma_queue * dma_q = octx->ctx->dma[0];
     uint8_t * vtcm_src1 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src1);
     if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST) {
-        if (!kparams->src1_strided) {
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), bctx.vtcm_layout.src1_size, 0, src1->ne[0] * src1_elem_size, 1);
         } else {
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), src1_elem_size, src1->nb[0], src1_elem_size, src1->ne[0]);
@@ -1725,7 +1808,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     } else if (kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR ||
                kparams->kernel_type == HTP_BINARY_KERNEL_REPEAT ||
                kparams->kernel_type == HTP_BINARY_KERNEL_COMPLEX) {
-        if (!kparams->src1_strided) {
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
             const size_t src1_bytes = (size_t) src1->ne[0] * src1->ne[1] * src1->ne[2] * src1->ne[3] * src1_elem_size;
             dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data), bctx.vtcm_layout.src1_size, 0, src1_bytes, 1);
             if (kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR && octx->src[2] != NULL) {
@@ -1763,12 +1846,41 @@ static int execute_op_binary(struct htp_ops_context * octx) {
                 }
             }
         }
-    } else if (kparams->kernel_type == HTP_BINARY_KERNEL_ADD_ID) {
+    } else if (kparams->kernel_type == HTP_BINARY_KERNEL_ADD_ID ||
+               kparams->kernel_type == HTP_BINARY_KERNEL_MUL_ID) {
         const struct htp_tensor * src2 = octx->src[2];
         uint8_t * vtcm_src2 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src2);
-        dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data),
-                       kparams->src1_row_size_aligned, src1->nb[1],
-                       src1->ne[0] * src1_elem_size, src1->ne[1]);
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
+            dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data),
+                           kparams->src1_row_size_aligned, src1->nb[1],
+                           src1->ne[0] * src1_elem_size, src1->ne[1]);
+        } else {
+            for (uint32_t i11 = 0; i11 < src1->ne[1]; i11++) {
+                dma_addr_t src_addr = src1->data + i11 * src1->nb[1];
+                uint8_t * dst_ptr = vtcm_src1 + i11 * kparams->src1_row_size_aligned;
+                while (!dma_queue_push(dma_q, dma_make_data(dst_ptr, src_addr),
+                                       src1_elem_size, src1->nb[0], src1_elem_size, src1->ne[0])) {
+                    dma_queue_pop(dma_q);
+                }
+            }
+        }
+        const size_t src2_row_bytes = src2->ne[0] * sizeof(int32_t);
+        while (!dma_queue_push(dma_q, dma_make_data(vtcm_src2, src2->data),
+                               src2_row_bytes, src2->nb[1],
+                               src2_row_bytes, src2->ne[1])) {
+            dma_queue_pop(dma_q);
+        }
+    } else if (kparams->kernel_type == HTP_BINARY_KERNEL_MUL_ID_SCALAR) {
+        const struct htp_tensor * src2 = octx->src[2];
+        uint8_t * vtcm_src2 = VTCM_LAYOUT_PTR(uint8_t, bctx.vtcm_base, bctx.vtcm_layout.off_src2);
+        if (!(kparams->flags & HTP_BINARY_FLAG_SRC1_STRIDED)) {
+            dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data),
+                           bctx.vtcm_layout.src1_size, 0,
+                           src1->ne[0] * src1_elem_size, 1);
+        } else {
+            dma_queue_push(dma_q, dma_make_data(vtcm_src1, src1->data),
+                           src1_elem_size, src1->nb[0], src1_elem_size, src1->ne[0]);
+        }
         const size_t src2_row_bytes = src2->ne[0] * sizeof(int32_t);
         dma_queue_push(dma_q, dma_make_data(vtcm_src2, src2->data),
                        src2_row_bytes, src2->nb[1],
@@ -1793,24 +1905,27 @@ static int execute_op_binary(struct htp_ops_context * octx) {
     bctx.src1_table_elem_size  = table_type_key == 0 ? sizeof(_Float16) : sizeof(float);
 
     bctx.src0_dim1_div  = kparams->div_ne01;
-    bctx.src0_dim2_div  = kparams->div_ne02;
     bctx.src0_dim12_div = kparams->div_ne012;
 
     bctx.src1_dim1_div  = kparams->div_ne11;
     bctx.src1_dim2_div  = kparams->div_ne12;
     bctx.src1_dim3_div  = kparams->div_ne13;
 
-    bctx.split_at_ne01  = kparams->split_at_ne01;
-    bctx.split_at_ne02  = kparams->split_at_ne02;
+    bctx.split_at_ne01  = (kparams->flags & HTP_BINARY_FLAG_SPLIT_NE01) != 0;
+    bctx.split_at_ne02  = (kparams->flags & HTP_BINARY_FLAG_SPLIT_NE02) != 0;
     bctx.compute        = compute_func;
 
     if (kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
         kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR ||
         kparams->kernel_type == HTP_BINARY_KERNEL_REPEAT ||
         kparams->kernel_type == HTP_BINARY_KERNEL_COMPLEX ||
-        kparams->kernel_type == HTP_BINARY_KERNEL_ADD_ID) {
+        kparams->kernel_type == HTP_BINARY_KERNEL_ADD_ID ||
+        kparams->kernel_type == HTP_BINARY_KERNEL_MUL_ID ||
+        kparams->kernel_type == HTP_BINARY_KERNEL_MUL_ID_SCALAR) {
         dma_queue_flush(dma_q);
-        if ((kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST || kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR) &&
+        if ((kparams->kernel_type == HTP_BINARY_KERNEL_ROW_BCAST ||
+             kparams->kernel_type == HTP_BINARY_KERNEL_SCALAR ||
+             kparams->kernel_type == HTP_BINARY_KERNEL_MUL_ID_SCALAR) &&
             type_key != 0 && src1_type == HTP_TYPE_F16) {
             binary_expand_f16_to_f32(vtcm_src1, (uint32_t) (src1->ne[0] * src1->ne[1] * src1->ne[2] * src1->ne[3]));
         }

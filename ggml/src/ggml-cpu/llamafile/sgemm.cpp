@@ -1380,10 +1380,8 @@ class tinyBLAS_Q0_VXE {
     static constexpr bool has_min = std::is_same<TB, block_q8_1>::value;
 
     static int32x4_t dot_s8_wide(int8x16_t v_x, int8x16_t v_y) {
-        const int16x8_t v_even = vec_mule(v_x, v_y);
-        const int16x8_t v_odd  = vec_mulo(v_x, v_y);
-        // Two (-128) * (-128) products can overflow a signed 16-bit sum.
-        return vec_unpackh(v_even) + vec_unpackl(v_even) + vec_unpackh(v_odd) + vec_unpackl(v_odd);
+        // v_y is never -128, so the sum of two products fits in 16 bits
+        return vec_paddl_s16(vec_meadd(v_x, v_y, vec_mulo(v_x, v_y)));
     }
 
     static int32x4_t dot(int8x16_t v_xl, int8x16_t v_xh, int8x16_t v_yl, int8x16_t v_yh) {
@@ -1531,10 +1529,13 @@ class tinyBLAS_QK_VXE {
 
                 // the columns are in the inner loop, so that their sums do not wait for each other
                 int32x4_t v_dot[RN] = {};
-                for (int32_t g = 0; g < n_group; ++g) {
+                for (int32_t g = 0; g < n_group; g += group_step) {
                     for (int32_t j = 0; j < RN; ++j) {
                         const int8x16_t v_y = vec_xl(0, y_qs[j] + 16 * g);
-                        const int16x8_t v_xy = vec_meadd(v_x[g], v_y, vec_mulo(v_x[g], v_y));
+                        int16x8_t v_xy = vec_meadd(v_x[g], v_y, vec_mulo(v_x[g], v_y));
+                        if (group_step == 2) {
+                            v_xy = ggml_vec_dot_s16(v_xy, v_x[g + 1], vec_xl(0, y_qs[j] + 16 * (g + 1)));
+                        }
                         v_dot[j] = vec_meadd(v_xy, v_scale[g], vec_moadd(v_xy, v_scale[g], v_dot[j]));
                     }
                 }
@@ -1573,6 +1574,9 @@ class tinyBLAS_QK_VXE {
 
     // Q3_K and Q6_K have no minimum, their weights are loaded as signed values.
     static constexpr bool has_min = !std::is_same<TA, block_q3_K>::value && !std::is_same<TA, block_q6_K>::value;
+
+    // Q4_K and Q5_K sum 2 groups with the same scale in 16 bits, 4 products of at most 31 * 127 fit
+    static constexpr int32_t group_step = std::is_same<TA, block_q4_K>::value || std::is_same<TA, block_q5_K>::value ? 2 : 1;
 
     static float dmin(const block_q2_K & x) { return unhalf(x.dmin); }
     static float dmin(const block_q4_K & x) { return unhalf(x.dmin); }
@@ -3934,16 +3938,37 @@ class tinyBLAS_PPC {
         vec_xst(t8, 0, vecOffset + 28);
     }
 
-    void packTranspose(const float * a, int64_t lda, int rows, int cols, float * vec) {
+    static inline void load_8(const ggml_fp16_t * p, vector float & lo, vector float & hi) {
+        const vector unsigned short v = vec_xl(0, (const unsigned short *) p);
+        lo = vec_extract_fp32_from_shorth(v);
+        hi = vec_extract_fp32_from_shortl(v);
+    }
+
+    static inline void load_8(const float * p, vector float & lo, vector float & hi) {
+        __vector_pair pr = __builtin_vsx_lxvp(0, (__vector_pair *) p);
+        vector float c[2];
+        __builtin_vsx_disassemble_pair(c, &pr);
+        lo = c[0];
+        hi = c[1];
+    }
+
+    static inline vector float load_4(const ggml_fp16_t * p) {
+        const vector unsigned short v = vec_xl_len((unsigned short *) p, 8);
+        return vec_extract_fp32_from_shorth(v);  // elements 0..3
+    }
+
+    static inline vector float load_4(const float * p) {
+        return vec_xl(0, p);
+    }
+
+    template <typename T>
+    void packTranspose(const T * a, int64_t lda, int rows, int cols, float * vec) {
         int64_t i, j;
-        float * aoffsets[8];
-        float * aoffset = NULL, * boffset = NULL;
-        __vector_pair arr[8];
-        vector float c[8][2] = {0};
+        const T * aoffsets[8];
+        const T * aoffset = a;
+        float * boffset = vec;
         vector float c1[8] = {0};
         vector float c2[8] = {0};
-        aoffset = const_cast<float *>(a);
-        boffset = vec;
         j = (rows >> 3);
         if (j > 0) {
             do {
@@ -3955,10 +3980,7 @@ class tinyBLAS_PPC {
                 if (i > 0) {
                     do {
                         for (int it = 0; it < 8; it++) {
-                            arr[it] = __builtin_vsx_lxvp(0, (__vector_pair*)aoffsets[it]);
-                            __builtin_vsx_disassemble_pair(c[it], &arr[it]);
-                            c1[it] = c[it][0];
-                            c2[it] = c[it][1];
+                            load_8(aoffsets[it], c1[it], c2[it]);
                         }
 
                         vector_permute_store_8(c1, boffset);
@@ -3966,19 +3988,20 @@ class tinyBLAS_PPC {
                         boffset += 64;
                         i--;
                         if (i > 0) {
-                           for (int it = 0; it < 8; it++) {
-                               aoffsets[it] = aoffsets[it] + 8;
-                           }
+                            for (int it = 0; it < 8; it++) {
+                                aoffsets[it] = aoffsets[it] + 8;
+                            }
                         }
-                    } while(i > 0);
+                    } while (i > 0);
                 }
                 if (cols & 4) {
-                    for (int it = 0; it < 8 ; it++)
-                        c1[it] = vec_xl(0, aoffsets[it]);
+                    for (int it = 0; it < 8; it++) {
+                        c1[it] = load_4(aoffsets[it]);
+                    }
                     vector_permute_store_8(c1, boffset);
                 }
-            j--;
-            } while(j > 0);
+                j--;
+            } while (j > 0);
         }
 
         if (rows & 4) {
@@ -3990,10 +4013,7 @@ class tinyBLAS_PPC {
             if (i > 0) {
                 do {
                     for (int it = 0; it < 4; it++) {
-                        arr[it] = __builtin_vsx_lxvp(0, (__vector_pair*)aoffsets[it]);
-                        __builtin_vsx_disassemble_pair(c[it], &arr[it]);
-                        c1[it] = c[it][0];
-                        c2[it] = c[it][1];
+                        load_8(aoffsets[it], c1[it], c2[it]);
                     }
                     vector_permute_store_4(c1, boffset);
                     vector_permute_store_4(c2, boffset + 16);
@@ -4001,12 +4021,12 @@ class tinyBLAS_PPC {
                         aoffsets[it] += 8 * lda;
                     boffset += 32;
                     i--;
-                } while(i > 0);
+                } while (i > 0);
             }
 
             if (cols & 4) {
-               for (int it = 0; it < 4; it++)
-                   c1[it] = vec_xl(0, aoffsets[it]);
+                for (int it = 0; it < 4; it++)
+                    c1[it] = load_4(aoffsets[it]);
                 vector_permute_store_4(c1, boffset);
             }
         }
@@ -4016,7 +4036,7 @@ class tinyBLAS_PPC {
                 aoffsets[it] = aoffsets[it-1] + lda;
             if (cols & 4) {
                 for (int it = 0; it < 3; it++)
-                    c1[it] = vec_xl(0, aoffsets[it]);
+                    c1[it] = load_4(aoffsets[it]);
                 vector_permute_store_4(c1, boffset);
             }
         }
@@ -4235,16 +4255,14 @@ class tinyBLAS_PPC {
                  * matrix elements.
                  */
                 if (RM == 1) {
-                    float * a = const_cast<float *>(A + (ii) * lda + l);
                     packTranspose(B + (jj * ldb) + l, ldb, RN, 4, (float *)vec_B);
-                    vec_A[0] = (vec_t)vec_xl(0,a);
+                    vec_A[0] = (vec_t) load_4(A + (ii) * lda + l);
                     vec_A[1] = (vec_t)vec_splats(*((float *)&vec_A+1));
                     vec_A[2] = (vec_t)vec_splats(*((float *)&vec_A+2));
                     vec_A[3] = (vec_t)vec_splats(*((float *)&vec_A+3));
                 } else if (RN == 1) {
                     packTranspose(A + (ii * lda) + l, lda, RM, 4, (float *)vec_A);
-                    float * b = const_cast<float *>(B + (jj) * ldb + l);
-                    vec_B[0] = (vec_t)vec_xl(0,b);
+                    vec_B[0] = (vec_t) load_4(B + (jj) * ldb + l);
                     vec_B[1] = (vec_t)vec_splats(*((float *)&vec_B+1));
                     vec_B[2] = (vec_t)vec_splats(*((float *)&vec_B+2));
                     vec_B[3] = (vec_t)vec_splats(*((float *)&vec_B+3));
@@ -4298,7 +4316,7 @@ class tinyBLAS_PPC {
         }
     }
 
-    const float * const A;
+    const TA * const A;
     const float * const B;
     float * C;
     const int64_t k;
@@ -4584,7 +4602,15 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
         if (k % 8) {
             return false;
         }
-
+        if (Btype == GGML_TYPE_F32) {
+            tinyBLAS_PPC tb{
+                k, (const ggml_fp16_t *)A, lda,
+                (const float *)B, ldb,
+                (float *)C, ldc,
+                params->ith, params->nth};
+            tb.matmul(m, n);
+            return true;
+        }
         if (Btype == GGML_TYPE_F16) {
             tinyBLAS_HP16_PPC<ggml_fp16_t, ggml_fp16_t, float> tb{ k,
                 (const ggml_fp16_t *)A, lda,

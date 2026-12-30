@@ -19,29 +19,7 @@ import gguf
 logger = logging.getLogger("gguf-convert-endian")
 
 
-# byte offset and type of the multi-byte fields in each block, all other fields are single bytes
-# use the width ggml reads the field with, e.g. Q5_0 qh is uint8_t[4] but read as uint32_t
-byteswap_tensors: dict[gguf.GGMLQuantizationType, tuple[tuple[int, type[np.unsignedinteger]], ...]] = {
-    gguf.GGMLQuantizationType.Q1_0:   ((0,   np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.Q2_0:   ((0,   np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.Q4_0:   ((0,   np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.Q4_1:   ((0,   np.uint16), (2, np.uint16)),                  # d, m
-    gguf.GGMLQuantizationType.Q5_0:   ((0,   np.uint16), (2, np.uint32)),                  # d, qh
-    gguf.GGMLQuantizationType.Q5_1:   ((0,   np.uint16), (2, np.uint16), (4, np.uint32)),  # d, m, qh
-    gguf.GGMLQuantizationType.Q8_0:   ((0,   np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.Q2_K:   ((80,  np.uint16), (82, np.uint16)),                 # d, dmin
-    gguf.GGMLQuantizationType.Q3_K:   ((108, np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.Q4_K:   ((0,   np.uint16), (2, np.uint16)),                  # d, dmin
-    gguf.GGMLQuantizationType.Q5_K:   ((0,   np.uint16), (2, np.uint16)),                  # d, dmin
-    gguf.GGMLQuantizationType.Q6_K:   ((208, np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.IQ4_NL: ((0,   np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.IQ4_XS: ((0,   np.uint16), (2, np.uint16)),                  # d, scales_h
-    gguf.GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
-    gguf.GGMLQuantizationType.MXFP4:  (),                                                  # noop
-    gguf.GGMLQuantizationType.NVFP4:  (),                                                  # noop
-    gguf.GGMLQuantizationType.F8_E4M3: (),                                                 # noop
-}
+byteswap_tensors = gguf.quants.BYTESWAP_FIELDS
 
 
 def convert_byteorder(reader: gguf.GGUFReader, args: argparse.Namespace) -> None:
@@ -61,7 +39,10 @@ def convert_byteorder(reader: gguf.GGUFReader, args: argparse.Namespace) -> None
            tensor.tensor_type not in (
                 gguf.GGMLQuantizationType.F32,
                 gguf.GGMLQuantizationType.F16,
-                gguf.GGMLQuantizationType.BF16,
+                gguf.GGMLQuantizationType.F64,
+                gguf.GGMLQuantizationType.I16,
+                gguf.GGMLQuantizationType.I32,
+                gguf.GGMLQuantizationType.I64,
            ):
             raise ValueError(f"Cannot handle type {tensor.tensor_type.name} for tensor {repr(tensor.name)}")
     logger.info(f"* Preparing to convert from {file_endian} to {order}")
@@ -103,11 +84,6 @@ def convert_byteorder(reader: gguf.GGUFReader, args: argparse.Namespace) -> None
             for offs, dtype in byteswap_tensors[tensor.tensor_type]:
                 size = np.dtype(dtype).itemsize
                 blocks[:, offs:offs + size].view(dtype=dtype)[:, 0].byteswap(inplace=True)
-        elif tensor.tensor_type == gguf.GGMLQuantizationType.BF16:
-            # Special case for BF16
-            # It is 2-bytes data, but by default view loads it as 1-byte data.
-            # Change to correct view before byteswapping.
-            tensor.data.view(dtype=np.uint16).byteswap(inplace=True)
         else:
             # Handle other tensor types
             tensor.data.byteswap(inplace=True)

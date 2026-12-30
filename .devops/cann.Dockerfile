@@ -18,8 +18,9 @@ ARG NODE_VERSION=24
 FROM docker.io/node:$NODE_VERSION AS web
 
 ARG APP_VERSION
-# true builds the UI with sharing conversations to Hugging Face, as the llama-server images do
-ARG VITE_PUBLIC_HUGGING_FACE=false
+# The UI has an optional "Share to Hugging Face" button: nothing is uploaded unless a user
+# signs in and shares a conversation themselves. false leaves the button out of the UI
+ARG VITE_PUBLIC_HUGGING_FACE=true
 
 WORKDIR /app/ui/apps/chat
 
@@ -33,6 +34,7 @@ COPY ui/lib/ui/src/lib/ /app/ui/lib/ui/src/lib/
 COPY ui/lib/voice/src/ /app/ui/lib/voice/src/
 COPY ui/lib/harness/src/ /app/ui/lib/harness/src/
 COPY ui/lib/huggingface/src/ /app/ui/lib/huggingface/src/
+COPY ui/lib/mcp/src/ /app/ui/lib/mcp/src/
 RUN LLAMA_BUILD_NUMBER="$APP_VERSION" npm run build
 
 FROM ${CANN_BASE_IMAGE} AS build

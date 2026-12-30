@@ -11,7 +11,7 @@
 	let { class: className = '', keys, variant = 'default' }: Props = $props();
 
 	let baseClasses =
-		'px-1 pointer-events-none inline-flex select-none items-center gap-0.5 font-sans text-md font-medium opacity-0 transition-opacity -my-1';
+		'px-1 pointer-events-none inline-flex select-none items-center gap-0.5 font-sans text-md font-medium opacity-0 -my-1';
 	let variantClasses = $derived(
 		variant === 'destructive' ? 'text-destructive' : 'text-muted-foreground'
 	);

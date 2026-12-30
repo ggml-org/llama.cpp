@@ -61,7 +61,7 @@
 	class={['sticky flex flex-col bg-background md:hidden', className]}
 	data-stuck={stuck || undefined}
 >
-	<div class="border-b border-border/30">
+	<div class="border-b border-divider">
 		<ScrollCarousel alwaysShowArrows {carousel} containerClass="py-2" innerClass="gap-2">
 			{#each sections as section (section.title)}
 				<button

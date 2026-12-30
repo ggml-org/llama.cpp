@@ -3,9 +3,15 @@
 export const IMAGE = {
 	/** JPEG quality used when transcoding HEIC images. */
 	HEIC_JPEG_QUALITY: 0.85,
+	/** Images larger than this are scaled down before they reach the model: text in a screenshot stays readable. */
+	MAX_MEGAPIXELS: 4,
 	/** Unit conversion: pixels per megapixel. */
 	MEGAPIXELS_TO_PIXELS: 1_000_000
 } as const;
+
+/** What a screen reader calls an image that opens the slideshow at itself. */
+export const IMAGE_PREVIEW_LABEL = (name?: string): string =>
+	name ? `Preview ${name}` : 'Preview image';
 
 /**
  * JPEG and EXIF binary format constants for orientation parsing.

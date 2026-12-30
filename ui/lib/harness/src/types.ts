@@ -135,6 +135,12 @@ export interface InferenceRequest {
   signal?: AbortSignal;
 }
 
+/**
+ * Why a response ended, as the server reports it: `length` when it hit the output limit or the end of the
+ * context, cut off where it was.
+ */
+export type FinishReason = "stop" | "length" | "tool_calls" | (string & {});
+
 export type InferenceEvent =
   | { type: "text"; delta: string }
   | { type: "reasoning"; delta: string }
@@ -142,11 +148,13 @@ export type InferenceEvent =
   | { type: "tool_calls"; toolCalls: PartialToolCall[] }
   | { type: "timings"; timings?: LlmTimings; progress?: PromptProgress }
   | { type: "model"; model: string }
-  | { type: "completion_id"; id: string };
+  | { type: "completion_id"; id: string }
+  | { type: "finish"; reason: FinishReason };
 
 /**
  * One streamed chat completion. The loop needs nothing else from llama-server.
- * Timings, model and completion id are optional extras.
+ * Timings, model, completion id and finish reason are optional extras. Throw `ContextOverflowError` for a request
+ * that does not fit the model's context.
  */
 export interface InferenceClient {
   stream(request: InferenceRequest): AsyncIterable<InferenceEvent>;
@@ -159,7 +167,9 @@ export type DoneReason =
   /** `interrupted` returned true. */
   | "interrupted"
   /** The turn limit was reached and `onTurnLimit` did not grant more turns. */
-  | "turn_limit";
+  | "turn_limit"
+  /** The response was cut off (finish reason `length`): tool calls it was writing did not run. */
+  | "length";
 
 export type HarnessEvent =
   /** `turn` starts at 1, and again at 1 once `onTurnLimit` grants more turns. */
@@ -198,6 +208,12 @@ export interface RunOptions {
    * not run yet get a result that says so. Use `signal` to stop at once.
    */
   interrupted?: () => boolean;
+  /**
+   * Called before each turn's request with the messages it would send. Resolve a new list to send instead, e.g.
+   * the conversation compacted into a summary once it nears the end of the model's context; resolve nothing to send
+   * it as it is. Later turns add to the list it resolved.
+   */
+  prepareTurn?: (messages: Message[], signal?: AbortSignal) => Promise<Message[] | undefined>;
 }
 
 /**

@@ -12,7 +12,7 @@ const mergeConfig = {
 		},
 		theme: {
 			ease: ['out-quint', 'sheet'],
-			text: ['body', 'body-sm', 'label', 'label-sm', 'caption', 'caption-sm', 'title', 'heading', 'display']
+			text: ['body', 'body-sm', 'label', 'label-sm', 'caption', 'caption-sm', 'caption-lg', 'title', 'heading', 'display']
 		}
 	}
 };

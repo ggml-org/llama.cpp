@@ -378,14 +378,8 @@ static void pad_thread_circular(const htp_thread_t * th, unsigned int nth, unsig
 }
 
 int op_pad(struct htp_ops_context * octx) {
-    const struct htp_tensor * src0 = octx->src[0];
-    const struct htp_tensor * dst  = octx->dst;
     const struct htp_pad_kernel_params * kparams =
         (const struct htp_pad_kernel_params *) octx->kernel_params;
-
-    if ((src0->type != HTP_TYPE_F32 && src0->type != HTP_TYPE_F16) || dst->type != src0->type) {
-        return HTP_STATUS_NO_SUPPORT;
-    }
 
     const int32_t lp0 = octx->op_params[0];
     const int32_t rp0 = octx->op_params[1];
@@ -441,9 +435,9 @@ int op_pad(struct htp_ops_context * octx) {
     };
 
     FARF(HIGH, "pad-hvx%s: (%ux%ux%ux%u) -> (%ux%ux%ux%u) pads=(%d,%d,%d,%d,%d,%d,%d,%d)\n",
-         circular ? "-circ" : "",
-         src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
-         dst->ne[0],  dst->ne[1],  dst->ne[2],  dst->ne[3],
+         (kparams->kernel_type == HTP_PAD_KERNEL_HVX_CIRCULAR) ? "-circ" : "",
+         octx->src[0]->ne[0], octx->src[0]->ne[1], octx->src[0]->ne[2], octx->src[0]->ne[3],
+         octx->dst->ne[0],    octx->dst->ne[1],    octx->dst->ne[2],    octx->dst->ne[3],
          lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3);
 
     switch (kparams->kernel_type) {

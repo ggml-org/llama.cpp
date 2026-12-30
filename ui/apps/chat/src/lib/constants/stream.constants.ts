@@ -17,8 +17,5 @@ export const SSE_RECORD_SEPARATOR = '\n\n';
 // line break inside an event
 export const SSE_LINE_SEPARATOR = '\n';
 
-// data field prefix, the value follows after an optional space
-export const SSE_DATA_PREFIX = 'data:';
-
-// end-of-stream marker on the chat completion stream
-export const SSE_DONE_MARKER = '[DONE]';
+// data field prefix and end-of-stream marker, owned by the harness's client
+export { SSE_DATA_PREFIX, SSE_DONE_MARKER } from '@ggml-org/llama-harness';

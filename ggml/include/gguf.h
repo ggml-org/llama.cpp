@@ -24,6 +24,7 @@
 // 7. The tensor data binary blob (optional, aligned).
 //
 // Strings are serialized as the string length (uint64_t) followed by the C string without the null terminator.
+// Keys and tensor names must not contain null bytes, string values can.
 // All enums are stored as int32_t.
 // All bool values are stored as int8_t.
 // If the special key "general.alignment" (uint32_t) is defined it is used for alignment,

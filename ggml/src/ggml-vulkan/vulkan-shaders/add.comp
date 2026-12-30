@@ -9,6 +9,11 @@
 #include "types.glsl"
 #include "generic_binary_head.glsl"
 
+// main() sets d_element to the element's offset in data_d, because recomputing it here was slower.
+uint d_element;
+#define STORE_DEFAULT(idx, value) data_d[d_element] = FLOAT_TO_D(value)
+#include "store_hook.glsl"
+
 const uint num_threads = 256;
 
 layout (binding = 3, std430) buffer PartialBuf {float partial_sums[];};
@@ -35,11 +40,12 @@ void main() {
         }
         uint i00, i01, i02, i03;
         get_indices(idx, i00, i01, i02, i03);
+        d_element = get_doffset() + dst_idx(i00, i01, i02, i03);
 
-        FLOAT_TYPE sum = A_TO_FLOAT(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]) + B_TO_FLOAT(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]);
-        sum_sq += sum*sum;
-
-        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = FLOAT_TO_D(sum);
+        const float sum = float(A_TO_FLOAT(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)])) + float(B_TO_FLOAT(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]));
+        // rms_norm's partial sums are of the stored value, which an epilogue may change.
+        const FLOAT_TYPE stored = FLOAT_TYPE(store_result(idx, sum));
+        sum_sq += stored*stored;
 
         idx += num_threads;
     }

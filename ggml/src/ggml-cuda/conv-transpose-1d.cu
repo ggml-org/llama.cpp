@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "conv-transpose-1d.cuh"
 
 static  __global__ void conv_transpose_1d_kernel(

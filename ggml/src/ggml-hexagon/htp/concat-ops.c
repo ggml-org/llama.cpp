@@ -779,9 +779,8 @@ static int concat_transposed(struct htp_ops_context * octx, const struct htp_con
             rstart1 = range1.start;
             nrows1  = range1.count;
         }
-        const struct fastdiv_values div_ne11      = init_fastdiv_values(src1->ne[1]);
-        const struct fastdiv_values div_ne12_ne11 = init_fastdiv_values(src1->ne[1] * src1->ne[2]);
-        concat_regular_side(octx, &view1, src1, rstart1, nrows1, &div_ne11, &div_ne12_ne11);
+        concat_regular_side(octx, &view1, src1, rstart1, nrows1,
+                            &kparams->u.transposed.div_ne11, &kparams->u.transposed.div_ne12_ne11);
     }
 
     return HTP_STATUS_OK;

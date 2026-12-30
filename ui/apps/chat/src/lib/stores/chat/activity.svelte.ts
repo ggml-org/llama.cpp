@@ -21,6 +21,8 @@ import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 export class ChatActivityStore {
 	/** Convs this browser is piping a stream for (send, attach, resume-wait). */
 	private local = new SvelteSet<string>();
+	/** True while this page pipes a stream for any conversation. */
+	hasLocal = $derived(this.local.size > 0);
 	/** Convs the backend reports as having a running session (snapshot sync). */
 	private remote = new SvelteSet<string>();
 	/** Convs with any activity, the union the sidebar spinners render. */

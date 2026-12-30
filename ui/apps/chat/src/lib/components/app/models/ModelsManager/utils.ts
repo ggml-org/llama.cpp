@@ -4,7 +4,7 @@ import { HuggingFaceService, ModelsService } from '#lib/services/index.ts';
 import { modelsStore } from '#lib/stores/index.ts';
 import type {
 	ModelDownloadEntry,
-	ModelDownloadProgress,
+	ModelDownloadFilesProgress,
 	ModelOption,
 	ModelSidecarBadge
 } from '#lib/types/models.js';
@@ -30,7 +30,7 @@ export function hasActiveFilters(
 }
 
 /** Byte counts of a tracked download: live while it runs, frozen while paused. */
-export function downloadProgressFor(repoWithTag: string): ModelDownloadProgress | null {
+export function downloadProgressFor(repoWithTag: string): ModelDownloadFilesProgress | null {
 	return (
 		modelsStore.status.getDownloadProgress(repoWithTag) ??
 		modelsStore.status.getPausedDownloadProgress(repoWithTag)
@@ -94,19 +94,14 @@ export interface ModelsTableGroup {
 	label: string;
 }
 
+/** The context size line of the INI preset the router resolves for a model. */
+const PRESET_CONTEXT_PATTERN = /^ctx-size = /m;
 /** Controls in a model row that act on their own, so a row click passes them by. */
 const ROW_CONTROL_SELECTOR = 'button, a, input, [role="menuitem"]';
 
 /** Whether a click on a model row landed on one of its own controls. */
 export function isRowControlClick(event: MouseEvent): boolean {
 	return event.target instanceof Element && event.target.closest(ROW_CONTROL_SELECTOR) !== null;
-}
-
-/** Context the model runs with: what a loaded model reports. */
-export function configuredContext(option: ModelOption): number | null {
-	return modelsStore.isModelRunning(option.model)
-		? modelsStore.props.getModelContextSize(option.model)
-		: null;
 }
 
 /**
@@ -128,12 +123,26 @@ export function modelCapability(option: ModelOption, capability: ModelCapability
 		: detectThinkingSupport(template);
 }
 
+/** An unloaded model without a configured context gets one from the server when it loads, up to the listed value. */
+export function isContextUpperBound(option: ModelOption): boolean {
+	if (modelsStore.isModelRunning(option.model)) return false;
+
+	const entry = modelsStore.routerModels.find((model) => model.id === option.id);
+
+	return entry !== undefined && !PRESET_CONTEXT_PATTERN.test(entry.status.preset ?? '');
+}
+
 /**
- * Context a model reports: the provider listing first, then the cached Hub record.
- * Null while neither of them has answered.
+ * Context a model can use: what it runs with once loaded, then the listing, then the
+ * cached Hub record. Null while none of them has answered.
  */
 export function modelContextLength(option: ModelOption): number | null {
+	const running = modelsStore.isModelRunning(option.model)
+		? modelsStore.props.getModelContextSize(option.model)
+		: null;
+
 	return (
+		running ??
 		option.contextLength ??
 		HuggingFaceService.cachedDetails(option.model)?.gguf?.context_length ??
 		null

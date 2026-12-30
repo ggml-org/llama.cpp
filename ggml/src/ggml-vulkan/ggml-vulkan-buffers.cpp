@@ -182,6 +182,8 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         throw vk::OutOfDeviceMemoryError("No suitable memory type found");
     }
 
+    buf->device = device;
+    buf->size = size;
     buf->ptr = nullptr;
 
     if (import_ptr) {
@@ -193,9 +195,6 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     device->device.bindBufferMemory(buf->buffer, buf->device_memory, 0);
-
-    buf->device = device;
-    buf->size = size;
 
     if (device->buffer_device_address) {
         const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
@@ -223,6 +222,11 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
+#ifdef _WIN32
+        } else if (device->uma && device->vendor_id == VK_VENDOR_ID_NVIDIA) {
+            // On RTX Spark, the first compatible fallback is GPU-only system memory.
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal, {}});
+#endif
         } else if (device->uma) {
             // On UMA, prefer host-visible memory so direct tensor borrowing works.
             // If unavailable, fall back to device-local memory.
@@ -279,10 +283,8 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
-void * ggml_vk_host_malloc(size_t size) {
-    VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
-
-    ggml_vk_instance_init();
+void * ggml_vk_host_malloc(vk_device& device, size_t size) {
+    VK_LOG_MEMORY("ggml_vk_host_malloc(" << device->name << ", " << size << ")");
 
     if (vk_instance.multi_device) {
         const size_t align      = std::max<size_t>(vk_instance.host_import_alignment, TENSOR_ALIGNMENT);
@@ -301,10 +303,9 @@ void * ggml_vk_host_malloc(size_t size) {
         return ptr;
     }
 
-    vk_device dev0 = ggml_vk_get_device(0);
     vk_buffer buf;
     try {
-        buf = ggml_vk_create_buffer(dev0, size,
+        buf = ggml_vk_create_buffer(device, size,
             {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
              vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
     } catch (vk::SystemError&) {
@@ -318,9 +319,9 @@ void * ggml_vk_host_malloc(size_t size) {
     }
 
     vk_host_allocation entry;
-    entry.base             = buf->ptr;
-    entry.size             = size;
-    entry.views[dev0->idx] = buf;
+    entry.base               = buf->ptr;
+    entry.size               = size;
+    entry.views[device->idx] = buf;
 
     std::unique_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
     vk_instance.host_allocations.push_back(std::move(entry));
@@ -777,7 +778,9 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
         ggml_vk_submit_sync(src->device, subctx);
     } else {
         VK_LOG_DEBUG("ggml_vk_buffer_copy(MULTI_DEVICE, " << size << ")");
-        // Copy device to device
+        // Keep the shared staging buffer valid until the destination consumes it.
+        // Lock both devices together for copies in opposite directions.
+        std::scoped_lock guard(src->device->mutex, dst->device->mutex);
         ggml_vk_ensure_sync_staging_buffer(src->device, size);
 
         // Copy to src staging buffer

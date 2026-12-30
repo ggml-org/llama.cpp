@@ -221,7 +221,7 @@ static inline void get_src_y_window(
         const int32_t y1 = ly[last_oy].y[3];
         *out_src_y_start = (uint32_t) y0;
         *out_src_y_count = (uint32_t) (y1 - y0 + 1);
-    } else if (p->antialias) {
+    } else if (p->flags & HTP_UPSCALE_FLAG_ANTIALIAS) {
         const struct upscale_antialias_y * ly = (const struct upscale_antialias_y *) lut_y;
         const int32_t y0 = ly[dst_y_start].y_min;
         const int32_t y1 = ly[last_oy].y_max;
@@ -892,7 +892,7 @@ int op_upscale(struct htp_ops_context * octx) {
     if (p->mode == HTP_UPSCALE_MODE_BICUBIC) {
         lut_x_size = hex_round_up(dst_x * sizeof(struct upscale_bicubic_x), 128);
         elem_y_sz  = sizeof(struct upscale_bicubic_y);
-    } else if (p->antialias) {
+    } else if (p->flags & HTP_UPSCALE_FLAG_ANTIALIAS) {
         lut_x_size = hex_round_up(dst_x * sizeof(struct upscale_antialias_x), 128);
         elem_y_sz  = sizeof(struct upscale_antialias_y);
     } else if (p->mode == HTP_UPSCALE_MODE_BILINEAR) {
@@ -918,7 +918,7 @@ int op_upscale(struct htp_ops_context * octx) {
         upscale_init_luts_nearest((uint32_t *) lut_x, (uint32_t *) lut_y, src0, dst, p);
     } else if (p->mode == HTP_UPSCALE_MODE_BICUBIC) {
         upscale_init_luts_bicubic((struct upscale_bicubic_x *) lut_x, (struct upscale_bicubic_y *) lut_y, src0, dst, p);
-    } else if (p->antialias) {
+    } else if (p->flags & HTP_UPSCALE_FLAG_ANTIALIAS) {
         upscale_init_luts_antialias((struct upscale_antialias_x *) lut_x, (struct upscale_antialias_y *) lut_y, src0, dst, p);
     } else {
         upscale_init_luts_bilinear((struct upscale_bilinear_x_chunk *) lut_x, (struct upscale_bilinear_y *) lut_y, src0, dst, p);

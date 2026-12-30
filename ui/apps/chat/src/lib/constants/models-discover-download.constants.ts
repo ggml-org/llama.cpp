@@ -32,8 +32,5 @@ export const SERVE_COMMAND = {
 	SUBCOMMAND: 'serve'
 } as const;
 
-/** Bit depth preferred for the command's default base quant. */
-export const DEFAULT_BASE_BIT_DEPTH = 4;
-
 /** Label shown for a draft-sidecar chip whose quant is unknown. */
 export const DRAFT_FILE_LABEL = 'draft';

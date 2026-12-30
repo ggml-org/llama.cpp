@@ -58,7 +58,6 @@ struct htp_im2col_kernel_params {
     uint32_t wb;
     uint32_t nbpr;
 
-    uint32_t N;
     uint32_t IC;
     uint32_t ID, IH, IW;
     uint32_t KD, KH, KW;

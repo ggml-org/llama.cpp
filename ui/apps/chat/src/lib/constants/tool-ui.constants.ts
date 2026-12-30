@@ -8,6 +8,7 @@
 // ChatMessageToolCallBlockSearchResults for prior art).
 
 import Braces from '@lucide/svelte/icons/braces';
+import CircleDashed from '@lucide/svelte/icons/circle-dashed';
 import Clock from '@lucide/svelte/icons/clock';
 import Eye from '@lucide/svelte/icons/eye';
 import FilePen from '@lucide/svelte/icons/file-pen';
@@ -37,6 +38,11 @@ export const TOOL_UI: Readonly<Record<BuiltInTool, ToolUiEntry>> = {
 		icon: MessagesSquare,
 		label: 'Search chats',
 		source: ToolSource.BROWSER
+	},
+	[BuiltInTool.SERVER_BACKGROUND_TASK]: {
+		icon: CircleDashed,
+		label: 'Background task',
+		source: ToolSource.SERVER
 	},
 	[BuiltInTool.SERVER_EDIT_FILE]: { icon: FilePen, label: 'Edit file', source: ToolSource.SERVER },
 	[BuiltInTool.SERVER_EXEC_SHELL_COMMAND]: {

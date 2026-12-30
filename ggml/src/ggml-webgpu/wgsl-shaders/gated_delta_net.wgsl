@@ -14,40 +14,44 @@ var<storage, read_write> src_g: array<f32>;
 var<storage, read_write> src_beta: array<f32>;
 
 @group(0) @binding(5)
-var<storage, read_write> src_state: array<f32>;
-
-@group(0) @binding(6)
 var<storage, read_write> dst: array<f32>;
 
 #ifdef FUSED_CACHE
-@group(0) @binding(7)
+@group(0) @binding(6)
 var<storage, read_write> dst_fuse: array<f32>;
 #define DST_SNAP dst_fuse
-#define NEXT_BINDING 8
+#define NEXT_BINDING 7
 #else
 #define DST_SNAP dst
-#define NEXT_BINDING 7
+#define NEXT_BINDING 6
 #endif
 
-#ifdef REPLAY
-// pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+// REPLAY runs the pending tokens of ggml_gated_delta_net_ext in this pass. REPLAY_SPLIT runs them in the separate pipeline.
+#ifdef REPLAY_SPLIT
+#define PARAMS_BINDING NEXT_BINDING
+#else
 @group(0) @binding(NEXT_BINDING)
+var<storage, read_write> src_state: array<f32>;
+
+#ifdef REPLAY
+@group(0) @binding(NEXT_BINDING + 1)
 var<storage, read_write> pend_k: array<f32>;
 
-@group(0) @binding(NEXT_BINDING + 1)
+@group(0) @binding(NEXT_BINDING + 2)
 var<storage, read_write> pend_v: array<f32>;
 
-@group(0) @binding(NEXT_BINDING + 2)
+@group(0) @binding(NEXT_BINDING + 3)
 var<storage, read_write> pend_gb: array<f32>;
 
-@group(0) @binding(NEXT_BINDING + 3)
+@group(0) @binding(NEXT_BINDING + 4)
 var<storage, read_write> n_rep: array<i32>;
 
 var<workgroup> wg_n_rep: u32;
 
-#define PARAMS_BINDING (NEXT_BINDING + 4)
+#define PARAMS_BINDING (NEXT_BINDING + 5)
 #else
-#define PARAMS_BINDING NEXT_BINDING
+#define PARAMS_BINDING (NEXT_BINDING + 1)
+#endif
 #endif
 
 struct Params {
@@ -125,7 +129,12 @@ fn main(
 
     var state: array<f32, S_V>;
     for (var i = 0u; i < S_V; i++) {
+#ifdef REPLAY_SPLIT
+        // each thread reads back the row it alone wrote in the replay pass, and overwrites it at most once below
+        state[i] = DST_SNAP[snap_off + state_out_base + col * S_V + i];
+#else
         state[i] = src_state[state_in_base + col * S_V + i];
+#endif
     }
 
 #ifdef REPLAY
@@ -256,7 +265,7 @@ fn main(
         workgroupBarrier();
     }
 
-#ifdef REPLAY
+#if defined(REPLAY) || defined(REPLAY_SPLIT)
     // replay with keep: the state output is the state after the replay
     let write_state = params.K == 1u && params.keep == 0u;
 #else

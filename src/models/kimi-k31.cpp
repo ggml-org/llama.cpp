@@ -192,6 +192,17 @@ void llama_model_kimi_k31::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_model::memory_layers llama_model_kimi_k31::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
+    // the KDA layers stay recurrent
+    memory_layers res = get_memory_layers_trunk();
+
+    res.idx = [this](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il); };
+    res.use_idx = true;
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_kimi_k31::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -618,7 +629,7 @@ llama_model_kimi_k31::graph::build_dsa_layer(
     // the cache holds at least 4096 cells. on the dense fallbacks the mask keeps the result correct
     // but the kq and kqv products still run over the whole cache, and the indexer is pure overhead
     const int64_t n_sel = std::min<int64_t>(mctx_mla->get_n_kv(), hparams.indexer_top_k);
-    ggml_tensor * out = build_attn_mha(Q, k, v, nullptr, sel, nullptr, nullptr, layer.wv_b,
+    ggml_tensor * out = build_attn_mha(Q, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
                                        n_sel, kq_scale, il);
     cb(out, "kqv_out", il);
 

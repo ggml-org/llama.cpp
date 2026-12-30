@@ -180,7 +180,12 @@ class Qwen2MoeModel(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
-@ModelBase.register("Qwen3ForCausalLM", "Qwen3Model", "LlavaOnevision2ForConditionalGeneration")
+@ModelBase.register(
+    "Qwen3ForCausalLM",
+    "Qwen3Model",
+    "LlavaOnevision2ForConditionalGeneration",
+    "MageVLForConditionalGeneration",
+)
 @ModelBase.example("Qwen/Qwen3-8B")
 class Qwen3Model(Qwen2Model):
     model_arch = gguf.MODEL_ARCH.QWEN3
@@ -519,12 +524,13 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, Tensor]] = {}
+        self._merge_parts: dict[tuple[int, gguf.MODEL_TENSOR], dict[int, tuple[str, Tensor]]] = {}
+        self._merge_skipped: set[tuple[int, gguf.MODEL_TENSOR]] = set()
 
     # caches one half of a merged weight until the other half arrives, then yields [a | b]
     def _merge_shared_input(self, new_name: str, data: Tensor, bid: int | None) -> Iterable[tuple[str, Tensor]]:
-        # a pre-quantized checkpoint carries per-tensor scales, which one merged weight cannot hold
-        if not self._SHARED_INPUT_MERGES or bid is None or self.hparams.get("quantization_config") or self._fp8_e4m3_preserved or self.hadamard_folded_names() or hasattr(data, "get_lora_A_B"):
+        # FP8 weights dequantized for --fp8-as-q8 are forced to Q8_0 by their source name, which a merged weight loses
+        if not self._SHARED_INPUT_MERGES or bid is None or self._fp8_dequantized or self.hadamard_folded_names():
             yield (new_name, data)
             return
 
@@ -534,7 +540,7 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
         else:
             is_linear = bid < len(layer_types) and layer_types[bid] == "linear_attention"
 
-        match = next(((merged, parts.index(part)) for merged, parts, linear_only in self._SHARED_INPUT_MERGES
+        match = next(((merged, parts, parts.index(part)) for merged, parts, linear_only in self._SHARED_INPUT_MERGES
                       if merged in gguf.MODEL_TENSORS[self.model_arch]
                       for part in parts
                       if (is_linear or not linear_only) and self.match_model_tensor_name(new_name, part, bid)), None)
@@ -542,12 +548,24 @@ class _LinearAttentionVReorderBase(Qwen3NextModel):
             yield (new_name, data)
             return
 
-        merged, idx = match
-        halves = self._merge_parts.setdefault((bid, merged), {})
-        halves[idx] = data
+        merged, parts, idx = match
+        key = (bid, merged)
+
+        # in a pre-quantized checkpoint, a quantized half is written before this pass (NVFP4) or arrives
+        # as FP8 with its own scale: only two plain float halves merge, the others stay separate tensors
+        other = self.format_tensor_name(parts[1 - idx], bid)
+        is_plain = data.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        if key in self._merge_skipped or not is_plain or any(other in tensors for tensors in self.gguf_writer.tensors):
+            self._merge_skipped.add(key)
+            yield from self._merge_parts.pop(key, {}).values()
+            yield (new_name, data)
+            return
+
+        halves = self._merge_parts.setdefault(key, {})
+        halves[idx] = (new_name, data)
         if len(halves) == 2:
-            del self._merge_parts[(bid, merged)]
-            yield (self.format_tensor_name(merged, bid), torch.cat([halves[0], halves[1]], dim=0))
+            del self._merge_parts[key]
+            yield (self.format_tensor_name(merged, bid), torch.cat([halves[0][1], halves[1][1]], dim=0))
 
     def prepare_tensors(self):
         super().prepare_tensors()
@@ -884,6 +902,11 @@ class OpenJevModel(Qwen3_5TextModel):
 class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
+    _SHARED_INPUT_MERGES = (
+        (gguf.MODEL_TENSOR.ATTN_QKV_GATE,      (gguf.MODEL_TENSOR.ATTN_QKV, gguf.MODEL_TENSOR.ATTN_GATE), True),
+        (gguf.MODEL_TENSOR.SSM_BETA_ALPHA_CAT, (gguf.MODEL_TENSOR.SSM_BETA, gguf.MODEL_TENSOR.SSM_ALPHA), True),
+    )
+
 
 @ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
 @ModelBase.example("z-lab/Qwen3.5-9B-DFlash")
@@ -893,9 +916,15 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        self._target_is_qwen4 = False
+        self._target_is_qwen4_moe = False
         if self.target_model_dir is not None:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            from . import get_model_class
+            self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
+            self._target_is_inkling2 = target_arch.startswith("Inkling2")
+            self._target_is_qwen4_moe = target_arch.startswith("Qwen4Moe")  # Qwen4-35B-A3B, not Qwen3.8-Flash-Next
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -936,6 +965,12 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if self._target_is_qwen4:
+            from .qwen4exp import _get_qwen4_vocab_base_pre
+            return _get_qwen4_vocab_base_pre(self, tokenizer)
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -990,6 +1025,18 @@ class DFlashModel(Qwen3Model):
                 raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
             extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
+
+        # which target hidden state the draft was trained on: the layer input (default) or the attention input.
+        # The Qwen4-35B-A3B drafts (RadixArk, incoai) tap the attention input without saying so;
+        # the Qwen3.8-Flash-Next drafts tap the hyper-connection mean, i.e. the layer input
+        tap_mode = dflash_config.get("feature_tap_mode")
+        if tap_mode is None and self._target_is_qwen4_moe:
+            tap_mode = "attn_mix"
+        if tap_mode is not None:
+            taps = {"hc_mean": "layer_input", "attn_mix": "attn_input"}
+            if tap_mode not in taps:
+                raise ValueError(f"DFlash: unknown feature_tap_mode {tap_mode!r}")
+            self.gguf_writer.add_target_feature_tap(taps[tap_mode])
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")
@@ -1093,6 +1140,8 @@ class DFlashModel(Qwen3Model):
     _ROPE_PERMUTE_SUFFIXES = (
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
+        "self_attn.q_proj.bias",
+        "self_attn.k_proj.bias",
         "self_attn.q_norm.weight",
         "self_attn.k_norm.weight",
     )

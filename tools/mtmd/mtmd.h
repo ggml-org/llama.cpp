@@ -60,10 +60,11 @@ enum mtmd_input_chunk_type {
 
 // how the frames and timestamps of a video are laid out in the prompt
 enum mtmd_video_template {
-    MTMD_VIDEO_TEMPLATE_DEFAULT,   // "Video:" prefix, then a "[XmY.YYs]" timestamp every N ms
-    MTMD_VIDEO_TEMPLATE_LFM3,      // "<X.X seconds>" before every group of 2 frames
-    MTMD_VIDEO_TEMPLATE_LFM3_OMNI, // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
-    MTMD_VIDEO_TEMPLATE_QWEN3VL,   // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
+    MTMD_VIDEO_TEMPLATE_DEFAULT,      // "Video:" prefix, then a "[XmY.YYs]" timestamp every N ms
+    MTMD_VIDEO_TEMPLATE_LFM3,         // "<X.X seconds>" before every group of 2 frames
+    MTMD_VIDEO_TEMPLATE_LFM3_OMNI,    // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
+    MTMD_VIDEO_TEMPLATE_QWEN3VL,      // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
+    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float32 linspace trunc)
 };
 
 // opaque types
@@ -372,6 +373,7 @@ MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
 // batch is valid for a given context, cannot be shared across contexts
 MTMD_API mtmd_batch * mtmd_batch_init(mtmd_context * ctx);
 MTMD_API void         mtmd_batch_free(mtmd_batch * batch);
+MTMD_API void         mtmd_batch_clear(mtmd_batch * batch);
 
 // only media chunks are allowed, text chunks will be rejected
 // returns 0 on success
@@ -384,7 +386,20 @@ MTMD_API int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk
 // returns 0 on success
 // returns 1 on generic error
 MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
+
+// get the output on the host, valid until the batch is modified or freed
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
+
+// append n_tokens encoded rows starting at offset in chunk, including their positions
+// pos is the start of the whole chunk, even when offset > 0
+// return the first index in dst, or a negative error without changing dst
+MTMD_API int32_t mtmd_batch_transfer_output(mtmd_batch * batch,
+                                             const mtmd_input_chunk * chunk,
+                                             struct llama_batch_ext * dst,
+                                             llama_seq_id seq_id,
+                                             llama_pos pos,
+                                             int32_t offset,
+                                             int32_t n_tokens);
 
 
 // Set callback for all future logging events.
@@ -482,6 +497,7 @@ enum mtmd_gen_audio_type {
     MTMD_GEN_AUDIO_TYPE_KOKORO,
     MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
     MTMD_GEN_AUDIO_TYPE_VOXCPM2,
+    MTMD_GEN_AUDIO_TYPE_REVERB,
 };
 
 struct mtmd_gen_audio_info {
@@ -538,6 +554,9 @@ struct mtmd_gen_inp {
     // moshi GEN_CODE: code0 is the sampled text token; with codes (all of the frame), only their backbone embedding is built
     // zonos3 GEN_WAV: -1 for a residual code not known yet, the frame is decoded without it
     // kokoro GEN_WAV takes both: codes are the phoneme tokens, feats is the voice row (256 values) then the backbone state of each token
+    // reverb GEN_CODE: codes (8 per frame, 1024 = mask) -> backbone rows in out feats,
+    //                  or feats (hidden states) -> head logits, 8 * 1025 per row
+    // reverb GEN_WAV: at most 96 frames of codes per call, the caller tiles a long take
     int32_t * codes;
     size_t    n_codes;
     const float * feats;

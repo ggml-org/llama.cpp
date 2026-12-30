@@ -4,6 +4,8 @@ import pytest
 import requests
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 MP3_PATH = os.path.join(os.path.dirname(__file__), "../../../mtmd/test-2.mp3")
@@ -106,6 +108,7 @@ def test_transcription_not_supported(preset: str):
     assert post_transcription().status_code == 501 # ERROR_TYPE_NOT_SUPPORTED
 
 
+@pytest.mark.fresh_server
 def test_transcription_router():
     global server
     model = server.model_hf_repo

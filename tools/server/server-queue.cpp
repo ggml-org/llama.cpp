@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -87,27 +88,22 @@ int server_queue::get_new_id() {
     return new_id;
 }
 
-void server_queue::pop_deferred_task(int id_slot) {
+void server_queue::pop_deferred_tasks(int id_slot) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    if (!queue_tasks_deferred.empty()) {
-        // try to find a task that uses the specified slot
-        bool found = false;
-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (it->id_slot == id_slot) {
-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
-                queue_tasks_deferred.erase(it);
-                found = true;
-                break;
-            }
-        }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
-        if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
-        }
+    QUE_DBG("pop %zu deferred tasks, id_slot = %d\n", queue_tasks_deferred.size(), id_slot);
+
+    const auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [&](const server_task & task) {
+        return task.id_slot == id_slot;
+    });
+    if (it != queue_tasks_deferred.end()) {
+        std::rotate(queue_tasks_deferred.begin(), it, std::next(it));
     }
+
+    queue_tasks.insert(queue_tasks.begin(),
+            std::make_move_iterator(queue_tasks_deferred.begin()),
+            std::make_move_iterator(queue_tasks_deferred.end()));
+    queue_tasks_deferred.clear();
+
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
 }
@@ -281,7 +277,6 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 }
 
 void server_queue::start_loop(int64_t idle_sleep_ms) {
-    running = true;
     time_last_task = ggml_time_ms();
 
     // spawn the worker thread used by yield_to_queue()
@@ -429,15 +424,20 @@ void server_response::remove_waiting_task_ids(const std::unordered_set<int> & id
     }
 }
 
+static server_task_result_ptr make_result_terminated(const std::unordered_set<int> & id_tasks) {
+    GGML_ASSERT(!id_tasks.empty());
+    auto res = std::make_unique<server_task_result_error>();
+    res->id       = *id_tasks.begin();
+    res->err_type = ERROR_TYPE_UNAVAILABLE;
+    res->err_msg  = "server is shutting down";
+    return res;
+}
+
 server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_tasks) {
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
         condition_results.wait(lock, [&]{
-            if (!running) {
-                RES_DBG("%s : queue result stop\n", "recv");
-                std::terminate(); // we cannot return here since the caller is HTTP code
-            }
-            return !queue_results.empty();
+            return !running || !queue_results.empty();
         });
 
         for (size_t i = 0; i < queue_results.size(); i++) {
@@ -446,6 +446,11 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
                 queue_results.erase(queue_results.begin() + i);
                 return res;
             }
+        }
+
+        if (!running) {
+            RES_DBG("%s", "queue result stop\n");
+            return make_result_terminated(id_tasks);
         }
     }
 
@@ -465,11 +470,12 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (!running) {
-            RES_DBG("%s : queue result stop\n", __func__);
-            std::terminate(); // we cannot return here since the caller is HTTP code
+            RES_DBG("%s", "queue result stop\n");
+            return make_result_terminated(id_tasks);
         }
+
+        std::cv_status cr_res = condition_results.wait_until(lock, deadline);
         if (cr_res == std::cv_status::timeout) {
             return nullptr;
         }
@@ -510,6 +516,7 @@ void server_response::broadcast(server_task_result_ptr && result) {
 }
 
 void server_response::terminate() {
+    std::unique_lock<std::mutex> lock(mutex_results);
     running = false;
     condition_results.notify_all();
 }

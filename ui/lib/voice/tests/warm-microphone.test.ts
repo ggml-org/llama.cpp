@@ -1,8 +1,12 @@
 // Guards opening the microphone ahead of a recording: only when the page may already use
 // it, handed over to a recording with the same options, and let go otherwise.
 
-import { VOICE_MICROPHONE_CONSTRAINTS } from '../src/constants.js';
-import { microphoneRequest } from '../src/microphone.js';
+import {
+	VOICE_MICROPHONE_CONSTRAINTS,
+	VOICE_WEBKIT_UNPROMPTED_REOPEN_MS,
+	VOICE_WEBKIT_VENDOR
+} from '../src/constants.js';
+import { microphoneRequest, stopStream } from '../src/microphone.js';
 import { MicrophoneWarmup } from '../src/warm-microphone.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -89,6 +93,21 @@ describe('MicrophoneWarmup', () => {
 
 		expect(await warmup.take()).toBeNull();
 		expect(getUserMedia).not.toHaveBeenCalled();
+	});
+
+	it('in WebKit, opens only soon after a microphone was let go: later the browser asks again', async () => {
+		(navigator as { vendor?: string }).vendor = VOICE_WEBKIT_VENDOR;
+
+		const warmup = new MicrophoneWarmup();
+
+		stopStream(fakeStream());
+		warmup.open();
+		expect(await warmup.take()).not.toBeNull();
+
+		await vi.advanceTimersByTimeAsync(VOICE_WEBKIT_UNPROMPTED_REOPEN_MS + 1);
+		warmup.open();
+		expect(await warmup.take()).toBeNull();
+		expect(getUserMedia).toHaveBeenCalledOnce();
 	});
 
 	it('lets go of a microphone opened for other options', async () => {

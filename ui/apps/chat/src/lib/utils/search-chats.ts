@@ -24,8 +24,7 @@ import {
 	SEARCH_CHATS_MESSAGE_CHARS_MAX,
 	SEARCH_CHATS_MESSAGE_CHARS_MIN,
 	SEARCH_CHATS_OUTPUT_MAX_CHARS,
-	SEARCH_CHATS_PATTERN_MAX_CHARS,
-	SEARCH_CHATS_TOOL_KEY
+	SEARCH_CHATS_PATTERN_MAX_CHARS
 } from '#lib/constants/index.ts';
 import { MessageRole, SearchChatsMessageSelection, SearchChatsOrder } from '#lib/enums/index.ts';
 import type { DatabaseConversation, DatabaseMessage } from '#lib/types/database.js';
@@ -61,13 +60,6 @@ export interface SearchChatsTimeRange {
 export interface SearchChatsLoader {
 	/** Messages of the given conversations (all for `null`); with `range`, only of conversations with a message in [from, to) */
 	messages(convIds: string[] | null, range?: SearchChatsTimeRange): Promise<DatabaseMessage[]>;
-}
-
-/** Tool policy with search_chats disabled, for rows that predate the tool */
-export function withSearchChatsDisabled(disabledTools: string[] = []): string[] {
-	return disabledTools.includes(SEARCH_CHATS_TOOL_KEY)
-		? disabledTools
-		: [...disabledTools, SEARCH_CHATS_TOOL_KEY];
 }
 
 /** `text.slice(start, end)` without cutting a surrogate pair in half */

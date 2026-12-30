@@ -1,6 +1,6 @@
 <script lang="ts">
 	import ModelsDiscoverChatTemplateDialog from './ModelsDiscoverChatTemplateDialog.svelte';
-	import ModelsDiscoverDetailsMetadataItem from './ModelsDiscoverDetailsMetadataItem.svelte';
+	import { MetadataChip, MetadataChips } from '@ggml-org/llama-ui/app/metadata';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { MessageSquareCode } from '@lucide/svelte';
 	import { modelsDiscoverStore } from '#lib/stores/index.ts';
@@ -32,23 +32,17 @@
 {/if}
 
 <!-- Metadata chips: label | value pairs, matching the HF model page style -->
-<div class="flex flex-wrap items-center gap-1.5">
+<MetadataChips>
 	{#if gguf?.total}
-		<ModelsDiscoverDetailsMetadataItem
-			label="Model size"
-			value="{formatParameters(gguf.total)} params"
-		/>
+		<MetadataChip label="Model size" value="{formatParameters(gguf.total)} params" />
 	{/if}
 
 	{#if gguf?.context_length}
-		<ModelsDiscoverDetailsMetadataItem
-			label="Context"
-			value={gguf.context_length.toLocaleString()}
-		/>
+		<MetadataChip label="Context" value={gguf.context_length.toLocaleString()} />
 	{/if}
 
 	{#if gguf?.architecture}
-		<ModelsDiscoverDetailsMetadataItem label="Architecture" value={gguf.architecture} />
+		<MetadataChip label="Architecture" value={gguf.architecture} />
 	{/if}
 
 	{#if gguf?.chat_template}
@@ -64,7 +58,7 @@
 	{/if}
 
 	{#if licenseTag}
-		<ModelsDiscoverDetailsMetadataItem label="License" value={licenseTag} />
+		<MetadataChip label="License" value={licenseTag} />
 	{/if}
 
 	{#if details.gated === true}
@@ -74,7 +68,7 @@
 			gated
 		</span>
 	{/if}
-</div>
+</MetadataChips>
 
 {#if gguf?.chat_template}
 	<ModelsDiscoverChatTemplateDialog

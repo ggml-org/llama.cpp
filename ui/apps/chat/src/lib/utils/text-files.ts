@@ -4,19 +4,7 @@
  */
 
 import { DEFAULT_BINARY_DETECTION_OPTIONS } from '#lib/constants/index.ts';
-import { FileExtensionText } from '#lib/enums/index.ts';
 import type { BinaryDetectionOptions } from '#lib/types/index.ts';
-
-/**
- * Check if a filename indicates a text file based on its extension
- * @param filename - The filename to check
- * @returns True if the filename has a recognized text file extension
- */
-export function isTextFileByName(filename: string): boolean {
-	const textExtensions = Object.values(FileExtensionText);
-
-	return textExtensions.some((ext: FileExtensionText) => filename.toLowerCase().endsWith(ext));
-}
 
 /**
  * Read a file's content as text

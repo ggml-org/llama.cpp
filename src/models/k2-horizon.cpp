@@ -273,6 +273,14 @@ llama_model_k2_horizon::graph::graph(const llm_graph_params & params) : llm_grap
                     gated ? nullptr : layer.wo, gated ? nullptr : layer.wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
 
+            if (il == n_layer - 1 && inp_out_ids) {
+                cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+                if (gated) {
+                    attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                }
+            }
+
             if (gated) {
                 // softplus with beta = ln(2): log2(1 + 2^x)
                 constexpr float ln2 = 0.6931471805599453f;
@@ -287,11 +295,6 @@ llama_model_k2_horizon::graph::graph(const llm_graph_params & params) : llm_grap
                     cur = ggml_add(ctx0, cur, layer.wo_b);
                 }
             }
-        }
-
-        if (il == n_layer - 1 && inp_out_ids) {
-            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);

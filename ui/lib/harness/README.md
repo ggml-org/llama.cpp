@@ -41,6 +41,8 @@ interface Harness {
 - **The loop waits for you.** It does not go on until you ask for the next event, so you can store each message before the next step runs.
 - **It keeps nothing.** No conversation state, no storage: the app owns the history and passes it in.
 - **Stopping:** `signal` stops at once. `options.interrupted` ends the run at the next safe point, e.g. when the user sent a new message. `options.maxTurns` with `options.onTurnLimit` asks before it goes past a turn limit.
+- **Before each turn**, `options.prepareTurn` gets the messages the turn would send and can resolve another list, e.g. the conversation compacted into a summary once it nears the end of the model's context.
+- **Context overflow:** a client throws `ContextOverflowError` for a request that does not fit the context (`createOpenAIClient` does for llama-server's `exceed_context_size_error`), and the run ends with it as its `error`, so the app can compact and run again. A response that was cut off (finish reason `length`) runs none of the tool calls it was writing and ends the run with `done` reason `length`.
 
 An app can put another loop behind the same `Harness` interface. What sits above the loop is the same for every loop: the tools, and whatever an app wraps around `execute`, such as a permission prompt.
 
@@ -62,6 +64,7 @@ describeToolActivity(steps, true);                                            //
 - **Phrasing** knows llama-server's built-in tools. An app adds its own tools with `resolvers` (a function per tool or family of tools) and `phrasings` (a table by name); any other tool reads as "Used <tool>" with its main argument. A call whose arguments carry `description` shows the model's own words instead.
 - **Streaming:** arguments are read while they stream (`parsePartialJsonArgs`), and arguments that hold whole files are read for their path only (`extractToolArgString`).
 - **Grouping:** `groupToolCallRuns` folds the calls and the reasoning around them into one row, up to the next text.
+- **Activity:** `collectToolActivity` lists what calls acted on (files read and modified, searches, commands, other tools by count; paths relative to the call's `cwd`), merged with what earlier calls did, and `formatToolActivity` writes it as a short list. A compaction keeps it next to its summary, so the files a run touched survive the summary.
 
 ## What the app keeps
 

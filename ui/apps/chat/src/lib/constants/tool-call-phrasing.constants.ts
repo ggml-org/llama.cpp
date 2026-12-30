@@ -97,6 +97,8 @@ export const TOOL_SETTINGS_TEXT = {
 	ENABLED: 'Enabled',
 	GROUP_TOOLS: (group: string) => `${group} tools`,
 	NO_TOOLS: 'No tools available',
+	/** A tool held off by the switch above it: the Computer, or an MCP server, is off. */
+	OFF_WITH: (parent: string) => `${parent} off`,
 	SCOPE_CONVERSATION: 'Applies to this conversation.',
 	SCOPE_NEW: 'Applies to new conversations. Tool picks inside a chat only affect that chat.',
 	SHOWN_ARG: 'Shown argument',
@@ -104,4 +106,13 @@ export const TOOL_SETTINGS_TEXT = {
 	SHOWN_ARG_DEFAULT_OF: (arg: string) => `Default (${arg})`,
 	SHOWN_ARG_NONE: 'None',
 	SHOWN_ARG_NOTE: "The argument a call's line shows when the call has it."
+} as const;
+
+/** The alert before the tools of a conversation the model has answered change. */
+export const TOOL_CHANGE_CONFIRM_TEXT = {
+	CANCEL: 'Keep tools',
+	CONFIRM: 'Change tools',
+	DESCRIPTION:
+		'Tools go at the start of the context, so the next message processes the whole conversation again. In a long conversation that takes a while.',
+	TITLE: 'Change tools mid-conversation?'
 } as const;

@@ -36,6 +36,9 @@
 		},
 		get workingDirectoryLabel() {
 			return workingDirectory ?? ATTACHMENT_MENU_TEXT.WORKING_DIRECTORY;
+		},
+		get workingDirectoryPath() {
+			return workingDirectory;
 		}
 	});
 </script>

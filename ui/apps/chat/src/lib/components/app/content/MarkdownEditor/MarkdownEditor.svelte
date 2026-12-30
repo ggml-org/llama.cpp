@@ -13,6 +13,7 @@
 <script lang="ts">
 	import '#lib/styles/katex-custom.scss';
 	import MarkdownSurface from '../MarkdownContent/MarkdownSurface.svelte';
+	import { autoCloseCodeFence } from './markdown-code-fence';
 	import {
 		markdownLivePreview,
 		type MarkdownLivePreviewOptions,
@@ -22,7 +23,8 @@
 		defaultKeymap,
 		history,
 		historyKeymap,
-		insertNewlineAndIndent
+		insertNewlineAndIndent,
+		isolateHistory
 	} from '@codemirror/commands';
 	import {
 		insertNewlineContinueMarkup,
@@ -40,9 +42,6 @@
 	import { keymap, placeholder as placeholderExt } from '@codemirror/view';
 	import { tags } from '@lezer/highlight';
 	import { DialogCodePreview, DialogMermaidPreview } from '#lib/components/app/index.ts';
-	import { ColorMode } from '#lib/enums/index.ts';
-	import { loadHighlightTheme } from '#lib/utils/index.ts';
-	import { mode } from 'mode-watcher';
 	import { onDestroy, onMount, untrack } from 'svelte';
 
 	interface Props {
@@ -166,6 +165,8 @@
 					),
 					keymap.of([...markdownKeymap, ...defaultKeymap, ...historyKeymap]),
 					markdownSupport,
+					// the third backtick of a fence opens a code block that is already closed
+					autoCloseCodeFence(),
 					previewCompartment.of(previewExtension()),
 					editableCompartment.of(EditorView.editable.of(!disabled)),
 					EditorView.lineWrapping,
@@ -262,13 +263,35 @@
 		() => reconfigure(previewCompartment, previewExtension())
 	);
 
-	$effect(() => {
-		loadHighlightTheme(mode.current === ColorMode.DARK);
-	});
-
 	/** The editor's content element, once mounted (e.g. to follow its height). */
 	export function getContentDOM(): HTMLElement | undefined {
 		return view?.contentDOM;
+	}
+
+	let dictatedDoc: EditorState['doc'] | undefined;
+
+	export function beginDictation() {
+		dictatedDoc = undefined;
+
+		return view?.state.selection.main;
+	}
+
+	export function writeDictation(next: string) {
+		if (!view || next === docText) return;
+
+		// Join a stream as one composition until the user edits the document.
+		const continuing = view.state.doc === dictatedDoc;
+		const changes = changeBetween(docText, next);
+
+		docText = next;
+		view.dispatch({
+			annotations: continuing
+				? valueSync.of(true)
+				: [valueSync.of(true), isolateHistory.of('before')],
+			changes,
+			userEvent: continuing ? 'input.type.compose' : 'input.type.compose.start'
+		});
+		dictatedDoc = view.state.doc;
 	}
 
 	/** Where the cursor is on screen, e.g. to place a popover by it. */
@@ -357,6 +380,7 @@
 	}
 
 	div :global(.cm-placeholder) {
+		user-select: none;
 		color: var(--fg-muted);
 		text-shadow: var(--text-shadow-engraved);
 	}

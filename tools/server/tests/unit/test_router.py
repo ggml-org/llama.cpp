@@ -119,6 +119,192 @@ def test_router_unload_model():
     _wait_for_model_status(model_id, {"unloaded"})
 
 
+def test_router_unload_model_wait():
+    global server
+    server.models_max = 1
+    server.start()
+    model_a = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+    model_b = "ggml-org-dev/test-model-stories260K:F32"
+
+    _load_model_and_wait(model_a)
+
+    # the process has exited when the answer comes, so its slot is free right away
+    unload_res = server.make_request("POST", "/models/unload?wait=1", data={"model": model_a})
+    assert unload_res.status_code == 200
+    assert _get_model_status(model_a) == "unloaded"
+    _load_model_and_wait(model_b)
+
+
+def _get_model_entry(model_id: str) -> dict:
+    res = server.make_request("GET", "/models")
+    assert res.status_code == 200
+    return next(item for item in res.body["data"] if item["id"] == model_id)
+
+
+def test_router_models_context_length():
+    """context_length is the per-request usable window: with --ctx-size and --parallel on the router CLI it is the per-slot value while unloaded, the slot n_ctx once loaded, and the same value again after unload - never the total ctx size or the trained maximum."""
+    global server
+    server.n_slots = 2
+    server.start()
+    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+    n_ctx_slot = server.n_ctx // server.n_slots
+
+    # not loaded yet: the per-slot value the model will run with, not the total or n_ctx_train
+    entry = _get_model_entry(model_id)
+    assert entry["status"]["value"] == "unloaded"
+    assert entry["context_length"] == n_ctx_slot
+
+    _load_model_and_wait(model_id)
+
+    entry = _get_model_entry(model_id)
+    # precondition: this model trains on more context than the router allocates
+    assert entry["meta"]["n_ctx_train"] > server.n_ctx
+    assert entry["meta"]["n_ctx"] == n_ctx_slot
+    assert entry["context_length"] == entry["meta"]["n_ctx"]
+
+    # after unload the value must not flip back to the total ctx size or the trained maximum
+    unload_res = server.make_request("POST", "/models/unload", data={"model": model_id})
+    assert unload_res.status_code == 200
+    assert unload_res.body.get("success") is True
+    _wait_for_model_status(model_id, {"unloaded"})
+    entry = _get_model_entry(model_id)
+    assert entry["context_length"] == n_ctx_slot
+
+
+def test_router_models_context_length_preset():
+    """Per-model preset values resolve context_length: a preset parallel gives the same per-slot value before load, while loaded and after unload, an explicit 0 resolves to the trained maximum, --kv-unified-per-slot caps the slot, and an invalid value leaves the field out instead of wrapping or partially parsing."""
+    global server
+    # no --ctx-size or --parallel on the router CLI: the router applies its explicit CLI args on top of every model preset, so the per-model preset values only reach the resolver when the router does not set them
+    server.n_ctx = 0
+    server.n_slots = None
+
+    preset_path = os.path.join(TMP_DIR, "test_ctx_preset.ini")
+    with open(preset_path, "w") as f:
+        f.write(
+            "[model-ctx-preset]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 512\n"
+            "\n"
+            "[model-ctx-zero]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 0\n"
+            "\n"
+            "[model-ctx-negative]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = -1\n"
+            "\n"
+            "[model-ctx-junk]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 512junk\n"
+            "\n"
+            "[model-ctx-per-slot]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 1024\n"
+            "kv-unified-per-slot = 256\n"
+            "\n"
+            "[model-ctx-parallel]\n"
+            "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+            "ctx-size = 1024\n"
+            "parallel = 2\n"
+        )
+
+    server.models_preset = preset_path
+    server.start()
+
+    try:
+        entry = _get_model_entry("model-ctx-preset")
+        assert entry["context_length"] == 512
+
+        entry = _get_model_entry("model-ctx-per-slot")
+        assert entry["context_length"] == 256
+
+        # preset parallel = 2 (the router passes no -np here): the per-slot value before load, while loaded and after unload
+        entry = _get_model_entry("model-ctx-parallel")
+        assert entry["status"]["value"] == "unloaded"
+        assert entry["context_length"] == 512
+
+        _load_model_and_wait("model-ctx-parallel")
+        entry = _get_model_entry("model-ctx-parallel")
+        assert entry["meta"]["n_ctx"] == 512
+        assert entry["context_length"] == entry["meta"]["n_ctx"]
+        n_ctx_train = entry["meta"]["n_ctx_train"]
+
+        unload_res = server.make_request("POST", "/models/unload", data={"model": "model-ctx-parallel"})
+        assert unload_res.status_code == 200
+        _wait_for_model_status("model-ctx-parallel", {"unloaded"})
+        entry = _get_model_entry("model-ctx-parallel")
+        assert entry["context_length"] == 512
+
+        # an explicit 0 allocates the trained maximum, it does not fall back to another value
+        entry = _get_model_entry("model-ctx-zero")
+        assert entry["context_length"] == n_ctx_train
+
+        # invalid values are not guessed: no wraparound to 4294967295, no silent partial parse
+        assert "context_length" not in _get_model_entry("model-ctx-negative")
+        assert "context_length" not in _get_model_entry("model-ctx-junk")
+    finally:
+        os.remove(preset_path)
+
+
+@pytest.mark.parametrize("source", ["env", "global-section"])
+def test_router_models_context_length_preset_precedence(source: str):
+    """An explicit preset ctx-size = 0 resolves to the trained maximum even when the router has a non-zero ctx size from an env var or from the global [*] preset section; a model without a preset ctx-size takes that value, which shows the source is in effect."""
+    global server
+    # no --ctx-size on the router CLI: an explicit router --ctx-size is applied on top of every preset and would hide the preset 0 from the resolver
+    server.n_ctx = 0
+
+    preset_path = os.path.join(TMP_DIR, f"test_ctx_precedence_{source}.ini")
+    preset = (
+        "[model-ctx-control]\n"
+        "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+        "\n"
+        "[model-ctx-zero]\n"
+        "hf-repo = ggml-org-dev/tinygemma3-GGUF:Q8_0\n"
+        "ctx-size = 0\n"
+    )
+    if source == "global-section":
+        preset = "[*]\nctx-size = 2048\n\n" + preset
+    with open(preset_path, "w") as f:
+        f.write(preset)
+
+    env_key = "LLAMA_ARG_CTX_SIZE"
+    env_saved = os.environ.get(env_key)
+    try:
+        if source == "env":
+            # must be set before the router process starts
+            os.environ[env_key] = "2048"
+        else:
+            # keep a ctx size inherited from the outer environment from masking the global section
+            os.environ.pop(env_key, None)
+        server.models_preset = preset_path
+        server.start()
+
+        # control: no preset ctx-size, so it takes the non-zero value from the source under test
+        control = _get_model_entry("model-ctx-control")
+        assert control["status"]["value"] == "unloaded"
+        assert control["context_length"] == 2048
+
+        # the trained maximum must exceed the source value, otherwise the next assertion cannot tell the two outcomes apart
+        # (an unloaded preset entry carries no meta, so calibrate it from a loaded instance of the control model)
+        _load_model_and_wait("model-ctx-control")
+        n_ctx_train = _get_model_entry("model-ctx-control")["meta"]["n_ctx_train"]
+        assert n_ctx_train > 2048
+        unload_res = server.make_request("POST", "/models/unload", data={"model": "model-ctx-control"})
+        assert unload_res.status_code == 200
+        _wait_for_model_status("model-ctx-control", {"unloaded"})
+
+        # an explicit 0 resolves to the trained maximum and does not fall back to the non-zero router value
+        zero = _get_model_entry("model-ctx-zero")
+        assert zero["status"]["value"] == "unloaded"
+        assert zero["context_length"] == n_ctx_train
+    finally:
+        if env_saved is None:
+            os.environ.pop(env_key, None)
+        else:
+            os.environ[env_key] = env_saved
+        os.remove(preset_path)
+
+
 def test_router_models_max_evicts_lru():
     global server
     server.models_max = 2
@@ -742,6 +928,84 @@ def test_router_download_sidecars():
         assert not any(i.endswith("-" + kind) for i in entries), f"a {kind} sidecar is listed as a model"
 
     server.make_request("DELETE", f"/models?model={MODEL_DOWNLOAD_ID}")
+
+
+def test_router_instance_download():
+    """An instance that downloads its files while loading relays the progress to the router."""
+    global server
+    server.llama_cache = _own_cache("cache_instance_download")
+    server.offline = False # the instance child must be allowed to fetch the files
+
+    preset_path = os.path.join(TMP_DIR, "test_instance_download.ini")
+    with open(preset_path, "w") as f:
+        f.write("[instance-dl]\nhf-repo = " + MODEL_DOWNLOAD_ID + "\n")
+
+    server.models_preset = preset_path
+    server.start()
+
+    try:
+        sse_events: list = []
+        stop = threading.Event()
+        sse_ready = threading.Event()
+        threading.Thread(
+            target=_listen_sse, args=(server, sse_events, stop, sse_ready), daemon=True
+        ).start()
+        assert sse_ready.wait(10), "SSE client failed to connect"
+
+        # the preset files are not in the cache yet, so the instance downloads them while loading
+        _load_model_and_wait("instance-dl", timeout=120)
+        stop.set()
+
+        assert _wait_for_sse_event(
+            sse_events, "download_finished", "instance-dl", MODEL_DOWNLOAD_TIMEOUT
+        ), "Never received download_finished SSE event"
+        assert any(
+            e.get("event") == "download_progress" and e.get("model") == "instance-dl"
+            for e in sse_events
+        ), "No download_progress events received"
+    finally:
+        os.remove(preset_path)
+
+
+def test_router_instance_download_failed():
+    """A failed instance download is reported even when no file was downloaded yet."""
+    global server
+    server.llama_cache = _own_cache("cache_instance_download_failed")
+    server.offline = False # offline mode skips the download tasks, so the failure would not go through the download path
+
+    preset_path = os.path.join(TMP_DIR, "test_instance_download_failed.ini")
+    with open(preset_path, "w") as f:
+        f.write("[instance-dl-fail]\nmodel-url = http://127.0.0.1:1/nonexistent.gguf\n")
+
+    server.models_preset = preset_path
+    server.start()
+
+    try:
+        sse_events: list = []
+        stop = threading.Event()
+        sse_ready = threading.Event()
+        threading.Thread(
+            target=_listen_sse, args=(server, sse_events, stop, sse_ready), daemon=True
+        ).start()
+        assert sse_ready.wait(10), "SSE client failed to connect"
+
+        res = server.make_request("POST", "/models/load", data={"model": "instance-dl-fail"})
+        assert res.status_code == 200
+
+        # the download fails before any progress, the router client must still get the result
+        assert _wait_for_sse_event(
+            sse_events, "download_failed", "instance-dl-fail", MODEL_DOWNLOAD_TIMEOUT
+        ), "Never received download_failed SSE event"
+        stop.set()
+
+        _wait_for_model_status("instance-dl-fail", {"unloaded"}, timeout=MODEL_DOWNLOAD_TIMEOUT)
+        res = server.make_request("GET", "/models")
+        assert res.status_code == 200
+        entry = {item["id"]: item for item in res.body.get("data", [])}["instance-dl-fail"]
+        assert entry["status"].get("failed") is True
+        assert entry["status"].get("exit_code") == 1
+    finally:
+        os.remove(preset_path)
 
 
 def test_router_download_conflicts():

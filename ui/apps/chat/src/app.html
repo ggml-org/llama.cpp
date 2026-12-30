@@ -15,6 +15,20 @@
 			content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
 		/>
 		%sveltekit.head%
+		<!-- the saved theme, before the first paint: mode-watcher applies it only once the app has
+		     started, so a dark page flashed light while it loaded -->
+		<script>
+			try {
+				const mode = localStorage.getItem('mode-watcher-mode');
+				const isDark =
+					mode === 'dark' ||
+					(mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
+				document.documentElement.classList.toggle('dark', isDark);
+				document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+			} catch {
+				// no storage: mode-watcher still applies the theme once the app starts
+			}
+		</script>
 	</head>
 
 	<body data-sveltekit-preload-data="hover">

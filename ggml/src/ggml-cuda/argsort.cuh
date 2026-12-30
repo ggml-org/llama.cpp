@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 #define CUDA_ARGSORT_BLOCK_SIZE 1024
 

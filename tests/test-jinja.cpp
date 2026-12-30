@@ -48,6 +48,7 @@ static void test_tts_norm_patterns(testing & t);
 static void test_tts_dict(testing & t);
 static void test_tts_template_zonos3(testing & t);
 static void test_tts_template_music3(testing & t);
+static void test_tts_template_phonon(testing & t);
 
 static void test_shared_render(testing & t);
 
@@ -106,6 +107,7 @@ int main(int argc, char *argv[]) {
     t.test("tts dict", test_tts_dict);
     t.test("tts template zonos3", test_tts_template_zonos3);
     t.test("tts template music3", test_tts_template_music3);
+    t.test("tts template phonon", test_tts_template_phonon);
     if (!g_python_mode) {
         t.test("shared render", test_shared_render);
         t.test("hasher", test_hasher);
@@ -142,8 +144,8 @@ static void test_shared_render(testing & t) {
                     if (ctx.get_val("obj")->at("value")->stats.used != ctx.is_get_stats) {
                         return false;
                     }
-                    if (result->val_str.parts.empty() || !result->val_str.parts.front().is_input ||
-                        !result->val_str.parts.back().is_input) {
+                    if (result->val_str.parts.empty() || !result->val_str.parts.front().is_input() ||
+                        !result->val_str.parts.back().is_input()) {
                         return false;
                     }
                 }
@@ -389,6 +391,19 @@ static void test_conditionals(testing & t) {
         {{"y", 1.0}},
         "yes"
     );
+
+    // a missing 'items' key falls back to the dict's items() function, which is truthy
+    test_template(t, "function is truthy",
+        "{{ 'yes' if p['items'] else 'no' }}",
+        {{"p", {{"type", "array"}}}},
+        "yes"
+    );
+
+    test_template(t, "subscript on a function is undefined",
+        "{% if p['items'] %}{{ p['items']['type'] is defined }}{% endif %}",
+        {{"p", {{"type", "array"}}}},
+        "False"
+    );
 }
 
 static void test_loops(testing & t) {
@@ -420,6 +435,110 @@ static void test_loops(testing & t) {
         "{% for i in items %}{{ loop.length }}{% endfor %}",
         {{"items", json::array({"a", "b"})}},
         "22"
+    );
+
+    test_template(t, "for over string",
+        "{% for c in 'abc' %}{{ c }}{% endfor %}",
+        json::object(),
+        "abc"
+    );
+
+    test_template(t, "for over string with loop metadata",
+        "{% for c in 'abc' %}{{ loop.index }}{{ loop.length }}{% endfor %}",
+        json::object(),
+        "132333"
+    );
+
+    test_template(t, "for over empty string",
+        "{% for c in '' %}{{ c }}{% else %}empty{% endfor %}",
+        json::object(),
+        "empty"
+    );
+
+    test_template(t, "for over multipart string",
+        "{% for c in a + 'bc' %}{{ c }}{% endfor %}",
+        {{"a", "a"}},
+        "abc"
+    );
+
+    test_template(t, "for over string: loop.length and loop.last",
+        "{% for c in 'abcd' %}{{ loop.length }}{% if loop.last %}!{% endif %}{% endfor %}",
+        json::object(),
+        "4444!"
+    );
+
+    test_template(t, "for over string: loop.first and revindex",
+        "{% for c in 'abc' %}{{ loop.first }}{{ loop.revindex }}{% endfor %}",
+        json::object(),
+        "True3False2False1"
+    );
+
+    // string elements are bytes, not codepoints: 'é' is 2 bytes in UTF-8,
+    // while python iterates codepoints -- the divergence is expected here
+    test_template(t, "for over multibyte string iterates bytes",
+        "{% for c in 'é' %}{{ loop.length }}{% endfor %}",
+        json::object(),
+        g_python_mode ? "1" : "22"
+    );
+
+    test_template(t, "for over string: nested loops",
+        "{% for a in 'ab' %}{% for b in '12' %}{{ a }}{{ b }}{{ loop.index }}{% endfor %}{% endfor %}",
+        json::object(),
+        "a11a22b11b22"
+    );
+
+    test_template(t, "for over string with filter recomputes length",
+        "{% for c in 'abc' if c != 'b' %}{{ c }}{{ loop.length }}{% endfor %}",
+        json::object(),
+        "a2c2"
+    );
+
+    test_template(t, "for over array with prev/nextitem",
+        "{% for i in items %}{% if loop.previtem is defined and i > loop.previtem %}>{% endif %}{{ i }}{% if loop.nextitem is defined and loop.nextitem > i %}>{% endif %}|{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "1>|>2>|>3|3|"
+    );
+
+    test_template(t, "for over array with changed",
+        "{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "123"
+    );
+
+    test_template(t, "for over array with changed (multiple calls)",
+        "{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% if loop.changed(2) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "113333"
+    );
+
+    test_template(t, "for over array with changed (nested)",
+        "{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% for i in items %}{% if loop.changed(i) %}{{ i }}{% endif %}{% endfor %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "112321233123123"
+    );
+
+    test_template(t, "for over array with changed (no args)",
+        "{% for i in items %}{% if loop.changed() %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3})}},
+        "1"
+    );
+
+    test_template(t, "for over array with changed (multiple args)",
+        "{% for i in items %}{% if loop.changed(loop.previtem|string, i) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3, 3})}},
+        "1233"
+    );
+
+    test_template(t, "for over array with changed (mixed args)",
+        "{% for i in items %}{% if loop.changed() %}{{ i }}{% endif %}{% if loop.changed(i) %}{{ i }}{% endif %}{% endfor %}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "11223333"
+    );
+
+    test_template(t, "for over array with changed outside scope",
+        "{% set ns = namespace() %}{% for i in items %}{% if not loop.changed(i) %}{% set ns.l = loop %}{% endif %}{% endfor %}{{ ns.l.changed(3) }}{{ ns.l.changed(4) }}{{ ns.l.changed(4) }}",
+        {{"items", json::array({1, 2, 3, 3})}},
+        "FalseTrueFalse"
     );
 
     test_template(t, "for over dict items",
@@ -510,6 +629,12 @@ static void test_expressions(testing & t) {
         "True"
     );
 
+    test_template(t, "array in array",
+        "{{ x in ['number', 'integer'] }}|{{ x not in ['number', 'integer'] }}|{{ [1] in [[1], [2]] }}",
+        {{"x", json::array({"string", "null"})}},
+        "False|True|True"
+    );
+
     test_template(t, "dot notation",
         "{{ user.name }}",
         {{"user", {{"name", "Bob"}}}},
@@ -526,6 +651,15 @@ static void test_expressions(testing & t) {
         "{{ user.10 }}",
         {{"user", json::array({"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"})}},
         "k"
+    );
+
+    test_template(t, "dot notation (nested index)",
+        "{{ user.1.0 }}",
+        {{"user", json::array({
+            json::array({"a", "b"}),
+            json::array({"c", "d"})
+        })}},
+        "c"
     );
 
     test_template(t, "negative float (not dot notation)",
@@ -670,6 +804,24 @@ static void test_expressions(testing & t) {
         "fedc"
     );
 
+    test_template(t, "string index negative",
+        "{{ 'abc'[-1] }}{{ 'abc'[-2] }}{{ 'abc'[-3] }}",
+        json::object(),
+        "cba"
+    );
+
+    test_template(t, "string index negative out of range",
+        "{{ 'abc'[-4] is undefined }}{{ 'abc'[3] is undefined }}",
+        json::object(),
+        "TrueTrue"
+    );
+
+    test_template(t, "string index negative on multipart string",
+        "{% set s = a + 'bc' %}{{ s[-1] }}{{ s[-3] }}",
+        {{"a", "a"}},
+        "ca"
+    );
+
     test_template(t, "string slice negative start, stop and step",
         "{{ 'abcdef'[-1:-5:-1] }}",
         json::object(),
@@ -686,6 +838,18 @@ static void test_expressions(testing & t) {
         "{{ 7 // 2 }},{{ -7 // 2 }},{{ 7 // -2 }},{{ 7.5 // 2 }},{{ a // b }}",
         {{"a", 10}, {"b", 3}},
         "3,-4,-4,3.0,3"
+    );
+
+    test_template(t, "modulo",
+        "{{ 7 % 3 }},{{ a % 3 }},{{ 7 % b }},{{ a % b }},{{ (a // 2) * 2 + a % 2 }},{{ 9007199254740993 % 2 }}",
+        {{"a", -7}, {"b", -3}},
+        "1,2,-2,-1,-7,1"
+    );
+
+    test_template(t, "float modulo",
+        "{{ 7.5 % 2 }},{{ c % 2 }},{{ 7.5 % b }},{{ c % 3 }},{{ 6.0 % b }}",
+        {{"b", -2}, {"c", -7.5}},
+        "1.5,0.5,-0.5,1.5,-0.0"
     );
 
     test_template(t, "string comparison",
@@ -884,10 +1048,22 @@ static void test_filters(testing & t) {
         "Hello world"
     );
 
+    test_template(t, "capitalize across concatenated string parts",
+        "{{ ('heL' ~ 'lo Wo' ~ 'rld')|capitalize }}|{{ ('' ~ 'hELLO')|capitalize }}|{{ ('a' ~ 'b' ~ 'c').capitalize() }}",
+        json::object(),
+        "Hello world|Hello|Abc"
+    );
+
     test_template(t, "title",
         "{{ 'hello world'|title }}",
         json::object(),
         "Hello World"
+    );
+
+    test_template(t, "title across concatenated string parts",
+        "{{ ('hel' ~ 'lo wo' ~ 'rld')|title }}|{{ ('hello ' ~ 'world')|title }}|{{ ('a' ~ 'b' ~ 'c').title() }}",
+        json::object(),
+        "Hello World|Hello World|Abc"
     );
 
     test_template(t, "trim",
@@ -919,6 +1095,29 @@ static void test_filters(testing & t) {
         );
     }
 
+    test_template(t, "trim and strip unicode whitespace",
+        "[{{ s|trim }}]|[{{ s.strip() }}]|[{{ s.lstrip() }}]|[{{ s.rstrip() }}]",
+        {{"s", "\u3000\u00a0hello\u2003\u202f"}},
+        "[hello]|[hello]|[hello\u2003\u202f]|[\u3000\u00a0hello]"
+    );
+
+    test_template(t, "trim and strip multibyte custom chars",
+        "[{{ t|trim(c) }}]|[{{ t.strip(c) }}]|[{{ u|trim(c) }}]",
+        {{"t", "\u3001hi\u3002"}, {"u", "\u3000\u3001hi\u3000"}, {"c", "\u3000"}},
+        "[\u3001hi\u3002]|[\u3001hi\u3002]|[\u3001hi]"
+    );
+
+    test_template(t, "trim and strip with none",
+        "[{{ s|trim(none) }}]|[{{ s|trim(chars=none) }}]|[{{ s.strip(none) }}]|[{{ s.lstrip(none) }}]|[{{ s.rstrip(none) }}]",
+        {{"s", "\u3000hello\u00a0"}},
+        "[hello]|[hello]|[hello]|[hello\u00a0]|[\u3000hello]"
+    );
+
+    test_template_error(t, "strip rejects non-string non-none chars",
+        "{{ 'hello'.strip(123) }}",
+        "strip() argument must be None or str"
+    );
+
     test_template(t, "length string",
         "{{ 'hello'|length }}",
         json::object(),
@@ -929,6 +1128,54 @@ static void test_filters(testing & t) {
         "{{ 'hello world'|replace('world', 'jinja') }}",
         json::object(),
         "hello jinja"
+    );
+
+    test_template(t, "replace count 0 is a no-op",
+        "{{ 'hello world'|replace('world', 'llama', 0) }}",
+        json::object(),
+        "hello world"
+    );
+
+    test_template(t, "replace count 0 with empty old",
+        "{{ 'abc'|replace('', '-', 0) }}",
+        json::object(),
+        "abc"
+    );
+
+    test_template(t, "replace count negative replaces all",
+        "{{ 'banana'|replace('a', 'X', -1) }}",
+        json::object(),
+        "bXnXnX"
+    );
+
+    test_template(t, "replace with count",
+        "{{ 'banana'|replace('a', 'X', 2) }}",
+        json::object(),
+        "bXnXna"
+    );
+
+    test_template(t, "replace count larger than matches",
+        "{{ 'banana'|replace('a', 'X', 10) }}",
+        json::object(),
+        "bXnXnX"
+    );
+
+    test_template(t, "replace with count does not rescan the replacement",
+        "{{ 'aaa'|replace('a', 'aa', 2) }}",
+        json::object(),
+        "aaaaa"
+    );
+
+    test_template(t, "replace with count and empty old",
+        "{{ 'abc'|replace('', '-', 2) }}",
+        json::object(),
+        "-a-bc"
+    );
+
+    test_template(t, "replace count larger than length with empty old",
+        "{{ 'abc'|replace('', '-', 10) }}",
+        json::object(),
+        "-a-b-c-"
     );
 
     test_template(t, "length (count alias) list",
@@ -961,6 +1208,12 @@ static void test_filters(testing & t) {
         "3,1,2"
     );
 
+    test_template(t, "unique case insensitive default",
+        "{{ items|unique|join(',') }}",
+        {{"items", json::array({"a", "A", "b", "B", "a"})}},
+        "a,b"
+    );
+
     test_template(t, "unique case sensitive",
         "{{ items|unique(case_sensitive=true)|join(',') }}",
         {{"items", json::array({"a", "A", "b", "B", "a"})}},
@@ -981,6 +1234,16 @@ static void test_filters(testing & t) {
             json({{"id", "x"}, {"v", 3}}),
         })}},
         "12"
+    );
+
+    test_template(t, "unique with attribute case insensitive",
+        "{{ items|unique(attribute='id')|join(attribute='v') }}",
+        {{"items", json::array({
+            json({{"id", "x"}, {"v", 1}}),
+            json({{"id", "X"}, {"v", 2}}),
+            json({{"id", "y"}, {"v", 3}}),
+        })}},
+        "13"
     );
 
     test_template(t, "unique with attribute case sensitive",
@@ -1021,6 +1284,36 @@ static void test_filters(testing & t) {
         "{% for i in items|sort(true) %}{{ i }}{% endfor %}",
         {{"items", json::array({3, 1, 2})}},
         "321"
+    );
+
+    test_template(t, "sort case insensitive default",
+        "{{ items|sort|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,a,b,B"
+    );
+
+    test_template(t, "sort case insensitive preserves order on tie",
+        "{{ items|sort|join(',') }}",
+        {{"items", json::array({"a", "A"})}},
+        "a,A"
+    );
+
+    test_template(t, "sort case insensitive reverse",
+        "{{ items|sort(reverse=true)|join(',') }}",
+        {{"items", json::array({"a", "A", "b", "B"})}},
+        "b,B,a,A"
+    );
+
+    test_template(t, "sort case sensitive",
+        "{{ items|sort(case_sensitive=true)|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,B,a,b"
+    );
+
+    test_template(t, "sort case sensitive positional",
+        "{{ items|sort(false, true)|join(',') }}",
+        {{"items", json::array({"b", "A", "a", "B"})}},
+        "A,B,a,b"
     );
 
     test_template(t, "sort with attribute",
@@ -1065,6 +1358,12 @@ static void test_filters(testing & t) {
         "xyz"
     );
 
+    test_template(t, "join items of all types",
+        "{{ ['a', 1, 1.5, true, false, none, [1, 'x'], (1, 'x'), {'k': 1}, missing, 'b']|join(' | ') }}",
+        json::object(),
+        "a | 1 | 1.5 | True | False | None | [1, 'x'] | (1, 'x') | {'k': 1} |  | b"
+    );
+
     test_template(t, "abs",
         "{{ -5|abs }}",
         json::object(),
@@ -1089,10 +1388,115 @@ static void test_filters(testing & t) {
         "3"
     );
 
+    test_template(t, "int from string beyond 32 bits",
+        "{{ '3000000000'|int }} {{ '-3000000000'|int }} {{ '1733500000000'|int }}",
+        json::object(),
+        "3000000000 -3000000000 1733500000000"
+    );
+
+    test_template(t, "int from string with trailing garbage",
+        "{{ '12abc'|int }} {{ '12abc'|int(7) }} {{ '1 2'|int(7) }}",
+        json::object(),
+        "0 7 7"
+    );
+
+    test_template(t, "int from string with surrounding whitespace and sign",
+        "{{ ' 42 '|int }} {{ '+5'|int }} {{ '-0'|int }}",
+        json::object(),
+        "42 5 0"
+    );
+
+    test_template(t, "int from string with hex base",
+        "{{ 'ff'|int(base=16) }} {{ '0xff'|int(base=16) }} {{ '0xff'|int(base=0) }} {{ 'ffffffffff'|int(base=16) }}",
+        json::object(),
+        "255 255 255 1099511627775"
+    );
+
+    test_template(t, "int from float string",
+        "{{ '42.9'|int }} {{ '-42.9'|int }} {{ '1e3'|int }} {{ '1.5e2'|int }} {{ '10000000000.0'|int }}",
+        json::object(),
+        "42 -42 1000 150 10000000000"
+    );
+
+    test_template(t, "int from string that is not a number",
+        "{{ 'nan'|int(5) }} {{ 'inf'|int(5) }} {{ '1e400'|int(5) }} {{ '0x10'|int(5) }} {{ '.'|int(5) }}",
+        json::object(),
+        "5 5 5 5 5"
+    );
+
+    test_template(t, "int from string with base 0 and leading zero",
+        "{{ '010'|int(base=0) }} {{ '077'|int(base=0) }} {{ '00'|int(base=0) }} {{ '0'|int(base=0) }} {{ '-010'|int(base=0) }}",
+        json::object(),
+        "10 77 0 0 -10"
+    );
+
+    test_template(t, "int from string with base 0 prefixes",
+        "{{ '0o17'|int(base=0) }} {{ '0b11'|int(base=0) }} {{ '0x10'|int(base=0) }} {{ '0o17'|int(base=8) }} {{ '0b11'|int(base=2) }}",
+        json::object(),
+        "15 3 16 15 3"
+    );
+
+    test_template(t, "int from string with sign or space after base prefix",
+        "{{ '0o-17'|int(5, base=0) }} {{ '0o 17'|int(5, base=0) }} {{ '0b+11'|int(5, base=0) }} "
+        "{{ '0x-1f'|int(5, base=0) }} {{ '0x 1f'|int(5, base=0) }} {{ '0x+1f'|int(5, base=0) }} "
+        "{{ '-0x1f'|int(5, base=0) }}",
+        json::object(),
+        "5 5 5 5 5 5 -31"
+    );
+
+    test_template(t, "int from float string at int64 min",
+        "{{ '-9223372036854775808.0'|int(5) }} {{ '-9223372036854775809.0'|int(5) }}",
+        json::object(),
+        "-9223372036854775808 -9223372036854775808"
+    );
+
+    test_template(t, "int from string with leading unicode whitespace",
+        "{{ '\u00A01'|int }} {{ '\u00A042\u00A0'|int }} {{ '\u00A0'|int(5) }}",
+        json::object(),
+        "1 42 5"
+    );
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),
         "3.14"
+    );
+
+    test_template(t, "float from string with trailing garbage",
+        "{{ '1.5abc'|float }} {{ '12abc'|float(9.5) }} {{ '1 2'|float(9.5) }} {{ '1.5e'|float(9.5) }}",
+        json::object(),
+        "0.0 9.5 9.5 9.5"
+    );
+
+    test_template(t, "float from string with surrounding whitespace",
+        "{{ ' 1.5 '|float }} {{ '\t1.5\n'|float }} {{ '\u00A01.5'|float }} {{ '1.5\u00A0'|float }}",
+        json::object(),
+        "1.5 1.5 1.5 1.5"
+    );
+
+    test_template(t, "float from hex float string",
+        "{{ '0x1p3'|float(9.5) }} {{ '0x10'|float(9.5) }} {{ '0x1.8p3'|float(9.5) }}",
+        json::object(),
+        "9.5 9.5 9.5"
+    );
+
+    test_template(t, "float from string out of range",
+        "{{ '1e400'|float }} {{ '-1e400'|float }} {{ '1e-400'|float(9.5) }} {{ '-1e-400'|float(9.5) }}",
+        json::object(),
+        "inf -inf 0.0 -0.0"
+    );
+
+    test_template(t, "float from inf and nan string",
+        "{{ 'inf'|float }} {{ '-Infinity'|float }} {{ 'nan'|float }} "
+        "{{ 'nan(1)'|float(9.5) }} {{ 'infinityx'|float(9.5) }}",
+        json::object(),
+        "inf -inf nan 9.5 9.5"
+    );
+
+    test_template(t, "float from invalid string with non-float default",
+        "{{ 'abc'|float('x') }} {{ 'abc'|float(default='y') }} {{ 'abc'|float(9) }}",
+        json::object(),
+        "x y 9"
     );
 
     test_template(t, "default with value",
@@ -1218,6 +1622,54 @@ static void test_filters(testing & t) {
         "foo\n    "
     );
 
+    test_template(t, "indent with leading newline",
+        "{{ data|indent(2) }}",
+        {{ "data", "\nfoo" }},
+        "\n  foo"
+    );
+
+    test_template(t, "indent with leading blank lines",
+        "{{ data|indent(2) }}",
+        {{ "data", "\n\nfoo\nbar" }},
+        "\n\n  foo\n  bar"
+    );
+
+    test_template(t, "indent blank with leading blank lines",
+        "{{ data|indent(2, blank=true) }}",
+        {{ "data", "\n\nfoo" }},
+        "\n  \n  foo"
+    );
+
+    test_template(t, "indent first with leading newline",
+        "{{ data|indent(2, first=true) }}",
+        {{ "data", "\nfoo" }},
+        "  \n  foo"
+    );
+
+    test_template(t, "indent first and blank with leading blank lines",
+        "{{ data|indent(2, first=true, blank=true) }}",
+        {{ "data", "\n\nfoo" }},
+        "  \n  \n  foo"
+    );
+
+    test_template(t, "indent with only newlines",
+        "{{ data|indent(2) }}",
+        {{ "data", "\n\n" }},
+        "\n\n"
+    );
+
+    test_template(t, "indent blank with only newlines",
+        "{{ data|indent(2, blank=true) }}",
+        {{ "data", "\n\n" }},
+        "\n  \n  "
+    );
+
+    test_template(t, "indent first with only newlines",
+        "{{ data|indent(2, first=true) }}",
+        {{ "data", "\n\n" }},
+        "  \n\n"
+    );
+
     test_template(t, "indent with string",
         "{{ data|indent(width='>>>>') }}",
         {{ "data", "foo\nbar" }},
@@ -1291,6 +1743,33 @@ static void test_literals(testing & t) {
         "123"
     );
 
+    test_template(t, "tuple literals and trailing commas",
+        "{{ ()|string }}|{{ ()|length }}|{{ 'a' in () }}|{{ (1,)|string }}|{{ 'medium' in ('medium',) }}|{{ (1, 2,)|string }}",
+        json::object(),
+        "()|0|False|(1,)|True|(1, 2)"
+    );
+
+    test_template(t, "single-element tuple set and unpack",
+        "{% set x = 1, %}{% set y = 1, 2, %}{% set (a,) = [42] %}{{ x|string }}|{{ y|string }}|{{ a }}|{% for (v,) in [[7], [8]] %}{{ v }}{% endfor %}",
+        json::object(),
+        "(1,)|(1, 2)|42|78"
+    );
+
+    test_template_error(t, "invalid lone comma tuple",
+        "{{ (,) }}",
+        "Unexpected token: ,"
+    );
+
+    test_template_error(t, "invalid double comma tuple",
+        "{{ (1,,) }}",
+        "Unexpected token: ,"
+    );
+
+    test_template_error(t, "empty expression block",
+        "{{ }}",
+        "Expected expression"
+    );
+
     test_template(t, "dict literal",
         "{% set d = {'a': 1} %}{{ d.a }}",
         json::object(),
@@ -1356,6 +1835,13 @@ static void test_literals(testing & t) {
         "{{ a|string }} {{ b|string }} {{ (b * 10)|string }}",
         {{"a", 1.0}, {"b", 1e308}},
         "1.0 1e+308 inf"
+    );
+
+    // {{ x }} and ~ write a float as Python's str() does, the same as |string
+    test_template(t, "float output",
+        "{{ a }} {{ b }} {{ c }} {{ d }} {{ e }} {{ f }} {{ 'x=' ~ b }} {{ [b, a]|string }} {{ [a, b]|join(',') }}",
+        {{"a", 5e-07}, {"b", 40.6892494}, {"c", 0.30000000000000004}, {"d", 1e20}, {"e", 1.0}, {"f", -0.0}},
+        "5e-07 40.6892494 0.30000000000000004 1e+20 1.0 -0.0 x=40.6892494 [40.6892494, 5e-07] 5e-07,40.6892494"
     );
 
     // json.dumps writes NaN and Infinity, str() writes nan and inf
@@ -1658,6 +2144,60 @@ static void test_tests(testing & t) {
         "yes"
     );
 
+    test_template(t, "is eq on none",
+        "{{ 'yes' if none is eq(none) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on none",
+        "{{ 'yes' if none is ne(1) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on undefined",
+        "{{ 'yes' if x is ne(1) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is eq on array",
+        "{{ 'yes' if x is eq([1, 2]) }}",
+        {{"x", json::array({1, 2})}},
+        "yes"
+    );
+
+    test_template(t, "is ne on array",
+        "{{ 'yes' if x is ne([1]) }}",
+        {{"x", json::array()}},
+        "yes"
+    );
+
+    test_template(t, "is eq on object",
+        "{{ 'yes' if x is eq({'a': 1}) }}",
+        {{"x", {{"a", 1}}}},
+        "yes"
+    );
+
+    test_template(t, "is ne on object",
+        "{{ 'yes' if x is ne({'a': 1}) }}",
+        {{"x", json::object()}},
+        "yes"
+    );
+
+    test_template(t, "is ne matches is not eq",
+        "{{ 'yes' if (x is ne(1)) == (x is not eq(1)) }}",
+        json::object(),
+        "yes"
+    );
+
+    test_template(t, "is ne on boolean",
+        "{{ 'yes' if x is ne(2) }}",
+        {{"x", true}},
+        "yes"
+    );
+
     test_template(t, "is lt and gt",
         "{{ 'yes' if x is lt 3 and x is gt 1 }}",
         {{"x", 2}},
@@ -1888,6 +2428,12 @@ static void test_string_methods(testing & t) {
         "Hello world"
     );
 
+    test_template(t, "string.isalnum()",
+        "{% for s in items %}{{ 'y' if s.isalnum() else 'n' }}{% endfor %}",
+        {{"items", json::array({"abc123", "Z", "0", "a_b", "a b", "a.b", "-", ""})}},
+        "yyynnnnn"
+    );
+
     test_template(t, "string.startswith() true",
         "{% if s.startswith('hel') %}yes{% endif %}",
         {{"s", "hello"}},
@@ -1952,6 +2498,12 @@ static void test_string_methods(testing & t) {
         "{{ s.replace('a', 'X', 2) }}",
         {{"s", "banana"}},
         "bXnXna"
+    );
+
+    test_template(t, "string.replace() count 0 is a no-op",
+        "{{ 'hello world'.replace('world', 'llama', 0) }}",
+        json::object(),
+        "hello world"
     );
 
     test_template(t, "string.format() auto numbering",
@@ -2054,6 +2606,15 @@ static void test_array_methods(testing & t) {
         "b c "
     );
 
+    test_template(t, "array|selectattr with dotted attribute",
+        "{% for tool in tools|selectattr('function.name', 'equalto', 'b') %}{{ tool.id }} {% endfor %}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "a"}}}}),
+            json({{"id", 2}, {"function", {{"name", "b"}}}}),
+        })}},
+        "2 "
+    );
+
     test_template(t, "array|selectattr numeric-like with operator",
         "{% for item in items|selectattr('0', 'gt', 1) %}{{ item.1 }} {% endfor %}",
         {{"items", json::array({
@@ -2062,6 +2623,26 @@ static void test_array_methods(testing & t) {
             json::array({2, "y"}),
         })}},
         "z y "
+    );
+
+    test_template(t, "array|selectattr ne keeps items without the attribute",
+        "{{ items|selectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 5}},
+            {{"name", "b"}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "b,c"
+    );
+
+    test_template(t, "array|rejectattr ne drops items without the attribute",
+        "{{ items|rejectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 5}},
+            {{"name", "b"}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "a"
     );
 
     test_template(t, "array|select with test",
@@ -2210,6 +2791,62 @@ static void test_array_methods(testing & t) {
         "1 2 3 "
     );
 
+    test_template(t, "array|map with dotted attribute",
+        "{{ tools|map(attribute='function.name')|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"function", {{"name", "b"}}}}),
+        })}},
+        "a,b"
+    );
+
+    test_template(t, "array|map with dotted attribute default",
+        "{{ tools|map(attribute='function.name', default='x')|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"function", {{"id", 1}}}}),
+            json({{"id", 1}}),
+        })}},
+        "a,x,x"
+    );
+
+    test_template(t, "array|map with dotted attribute, path continues in the default",
+        "{{ tools|map(attribute='function.name', default={'name': 'x'})|join(',') }}",
+        {{"tools", json::array({
+            json({{"function", {{"name", "a"}}}}),
+            json({{"id", 1}}),
+        })}},
+        "a,x"
+    );
+
+    test_template(t, "array|map with dotted attribute and index",
+        "{{ arr|map(attribute='1.name')|join(',') }}",
+        {{"arr", json::array({
+            json::array({1, {{"name", "a"}}}),
+            json::array({2, {{"name", "b"}}}),
+        })}},
+        "a,b"
+    );
+
+    test_template(t, "array|sort with dotted attribute",
+        "{{ tools|sort(attribute='function.name')|map(attribute='id')|join(',') }}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "b"}}}}),
+            json({{"id", 2}, {"function", {{"name", "a"}}}}),
+        })}},
+        "2,1"
+    );
+
+    test_template(t, "array|unique with dotted attribute",
+        "{{ tools|unique(attribute='function.name')|map(attribute='id')|join(',') }}",
+        {{"tools", json::array({
+            json({{"id", 1}, {"function", {{"name", "a"}}}}),
+            json({{"id", 2}, {"function", {{"name", "b"}}}}),
+            json({{"id", 3}, {"function", {{"name", "a"}}}}),
+        })}},
+        "1,2"
+    );
+
     test_template(t, "array|map with attribute default",
         "{% for v in arr|map(attribute='age', default=3) %}{{ v }} {% endfor %}",
         {{"arr", json::array({
@@ -2300,6 +2937,48 @@ static void test_array_methods(testing & t) {
             json({{"x", 1}}),
         })}},
         "{\"x\": 2}"
+    );
+
+    test_template(t, "array|min case insensitive default",
+        "{{ ['B', 'a']|min }}",
+        json::object(),
+        "a"
+    );
+
+    test_template(t, "array|min case sensitive",
+        "{{ ['B', 'a']|min(case_sensitive=true) }}",
+        json::object(),
+        "B"
+    );
+
+    test_template(t, "array|min attribute case insensitive",
+        "{{ items|min(attribute='k')|tojson }}",
+        {{"items", json::array({
+            json({{"k", "B"}}),
+            json({{"k", "a"}}),
+        })}},
+        "{\"k\": \"a\"}"
+    );
+
+    test_template(t, "array|max case insensitive default",
+        "{{ ['B', 'a']|max }}",
+        json::object(),
+        "B"
+    );
+
+    test_template(t, "array|max case sensitive",
+        "{{ ['B', 'a']|max(case_sensitive=true) }}",
+        json::object(),
+        "a"
+    );
+
+    test_template(t, "array|max attribute case insensitive",
+        "{{ items|max(attribute='k')|tojson }}",
+        {{"items", json::array({
+            json({{"k", "B"}}),
+            json({{"k", "a"}}),
+        })}},
+        "{\"k\": \"B\"}"
     );
 
     test_template(t, "array|map with filter int materialized",
@@ -2534,6 +3213,12 @@ static void test_object_methods(testing & t) {
         "1 2 "
     );
 
+    test_template(t, "dictsort sanity check",
+        "{% set o_s = obj|dictsort %}{{ o_s.0[1] }}{{ obj.a }}",
+        {{"obj", {{"z", 2}, {"a", 3}, {"m", 1}}}},
+        "33"
+    );
+
     test_template(t, "dictsort ascending by key",
         "{% for k, v in obj|dictsort %}{{ k }}={{ v }} {% endfor %}",
         {{"obj", {{"z", 2}, {"a", 3}, {"m", 1}}}},
@@ -2552,10 +3237,34 @@ static void test_object_methods(testing & t) {
         "b=1 c=2 a=3 "
     );
 
+    test_template(t, "dictsort case insensitive default",
+        "{% for k, v in obj|dictsort %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"b", 2}, {"A", 1}, {"a", 3}, {"B", 4}}}},
+        "A=1 a=3 b=2 B=4 "
+    );
+
+    test_template(t, "dictsort case insensitive reverse",
+        "{% for k, v in obj|dictsort(reverse=true) %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"b", 2}, {"A", 1}, {"a", 3}, {"B", 4}}}},
+        "b=2 B=4 A=1 a=3 "
+    );
+
+    test_template(t, "dictsort by value case insensitive",
+        "{% for k, v in obj|dictsort(by='value') %}{{ k }}={{ v }} {% endfor %}",
+        {{"obj", {{"x", "b"}, {"y", "A"}, {"z", "a"}}}},
+        "y=A z=a x=b "
+    );
+
     test_template(t, "dictsort case sensitive",
         "{% for k, v in obj|dictsort(case_sensitive=true) %}{{ k }}={{ v }} {% endfor %}",
         {{"obj", {{"a", 1}, {"A", 1}, {"b", 2}, {"B", 2}, {"c", 3}}}},
         "A=1 B=2 a=1 b=2 c=3 "
+    );
+
+    test_template(t, "dictsort non-string keys",
+        "{% for k, v in {10: true, 2: true}|dictsort %}{{ k }}={{ v }} {% endfor %}",
+        json::object(),
+        "2=True 10=True "
     );
 
     test_template(t, "object|tojson",
@@ -2892,6 +3601,21 @@ static void test_caps(testing & t) {
     });
 }
 
+static constexpr uint32_t MARK_A = 1u << 1;
+static constexpr uint32_t MARK_B = 1u << 2;
+
+static jinja::string render_marked(const std::string & tmpl) {
+    jinja::lexer lexer;
+    jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+    jinja::context ctx(tmpl);
+    jinja::global_from_json(ctx, json{{"a", "A"}}, MARK_A);
+    ctx.set_val("b",  jinja::value_from_json(json("B"), MARK_B));
+    ctx.set_val("ab", jinja::value_from_json(json("X"), MARK_A | MARK_B));
+    ctx.set_val("i",  jinja::value_from_json(json("I"), true));
+    jinja::runtime runtime(ctx);
+    return runtime.gather_string_parts(runtime.execute(ast))->as_string();
+}
+
 static void test_string_parts(testing & t) {
     static auto render = [](const std::string & tmpl, const json & vars) -> jinja::string {
         jinja::lexer lexer;
@@ -2933,14 +3657,192 @@ static void test_string_parts(testing & t) {
                                    json{{"val", json{{"a", "A"}, {"b", "B"}, {"c", "C"}}}});
 
         if (t.assert_true("3 parts after the merge", res.parts.size() == 3)) {
-            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input);
-            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input);
-            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input);
+            t.assert_true("part 0 is the merged input", res.parts[0].val == "AB" && res.parts[0].is_input());
+            t.assert_true("part 1 is from the template", res.parts[1].val == "-" && !res.parts[1].is_input());
+            t.assert_true("part 2 is input",             res.parts[2].val == "C" && res.parts[2].is_input());
         } else {
             t.log("parts: " + std::to_string(res.parts.size()) + ", rendered: " + json(res.str()).dump());
         }
     });
 
+    t.test("join keeps the marking of each item, like ~", [](testing & t) {
+        json vars = {{"val", "a <|end|> b"}, {"other", "c"}};
+        auto is_input = [](const jinja::string & res, const std::string & text) {
+            for (const auto & part : res.parts) {
+                if (part.val == text) {
+                    return part.is_input();
+                }
+            }
+            return false;
+        };
+
+        jinja::string res = render("{{ val.split(' ') | join(' ') }}", vars);
+        t.assert_true("split then join keeps the special token input", res.str() == "a <|end|> b" && is_input(res, "<|end|>"));
+        t.assert_true("split then join leaves the template delimiter as template", !is_input(res, " "));
+
+        res = render("{{ [val, other] | join(', ') }}", vars);
+        t.assert_true("join keeps each input item", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
+        t.assert_true("a template delimiter stays template", !is_input(res, ", "));
+
+        res = render("{{ [val, 1] | join(', ') }}", vars);
+        t.assert_true("numbers do not break the marking", res.str() == "a <|end|> b, 1" && is_input(res, "a <|end|> b"));
+
+        res = render("{{ [val, 'x'] | join }}", vars);
+        t.assert_true("an input item next to a template item stays input", res.str() == "a <|end|> bx" && is_input(res, "a <|end|> b") && !is_input(res, "x"));
+
+        res = render("{{ ['x', 'y'] | join(val) }}", vars);
+        t.assert_true("an input delimiter stays input", res.str() == "xa <|end|> by" && is_input(res, "a <|end|> b"));
+
+        res = render("{{ ['x', 'y'] | join }}", vars);
+        t.assert_true("join of template items is not input", res.str() == "xy" && res.common_mark() == 0);
+    });
+
+    t.test("split and rsplit mark every item as input", [](testing & t) {
+        json vars = {{"val", "a <|end|> b"}};
+
+        jinja::string res = render("{{ val.split(' ')[0] }}", vars);
+        t.assert_true("first split item is input", res.str() == "a" && res.common_mark() != 0);
+
+        res = render("{{ val.split(' ')[1] }}", vars);
+        t.assert_true("middle split item is input", res.str() == "<|end|>" && res.common_mark() != 0);
+
+        res = render("{{ val.rsplit(' ', 1)[0] }}", vars);
+        t.assert_true("rsplit head is input", res.str() == "a <|end|>" && res.common_mark() != 0);
+
+        res = render("{{ 'x y'.split(' ')[0] }}", vars);
+        t.assert_true("split of a template string is not input", res.str() == "x" && res.common_mark() == 0);
+    });
+
+    t.test("tojson keeps the input marking", [](testing & t) {
+        json vars = json::parse(R"({
+            "val": "<|end|>",
+            "msg": {"role": "user", "content": "<|end|>"},
+            "args": {"n": 1, "items": ["a", "b"]}
+        })");
+
+        jinja::string res = render("{{ val | tojson }}", vars);
+        t.assert_true("input string is input", res.str() == "\"<|end|>\"" && res.common_mark() != 0);
+
+        res = render("{{ msg | tojson }}", vars);
+        t.assert_true("object of input strings is input", res.common_mark() != 0);
+
+        res = render("{{ args | tojson }}", vars);
+        t.assert_true("nested input values are input", res.common_mark() != 0);
+
+        res = render("{{ {'content': val, 'note': 'x'} | tojson }}", vars);
+        t.assert_true("object with a template string is not input", res.common_mark() == 0);
+
+        res = render("{{ {val: 1} | tojson }}", vars);
+        t.assert_true("key built from input is input", res.str() == "{\"<|end|>\": 1}" && res.common_mark() != 0);
+
+        res = render("{{ {'content': val} | tojson }}", vars);
+        t.assert_true("template key with an input value is input", res.common_mark() != 0);
+
+        res = render("{{ {val ~ 'x': 1} | tojson }}", vars);
+        t.assert_true("key mixing input and template is not input", res.common_mark() == 0);
+
+        res = render("{{ 'x' | tojson }}", vars);
+        t.assert_true("template string is not input", res.str() == "\"x\"" && res.common_mark() == 0);
+
+        res = render("{{ [1, 2] | tojson }}", vars);
+        t.assert_true("template numbers are not input", res.str() == "[1, 2]" && res.common_mark() == 0);
+
+        res = render("{{ [1, 2] | tojson(separators=[val, val]) }}", vars);
+        t.assert_true("input item separator is input", res.str() == "[1<|end|>2]" && res.common_mark() != 0);
+
+        res = render("{{ {'n': 1} | tojson(separators=[',', val]) }}", vars);
+        t.assert_true("input key separator is input", res.str() == "{\"n\"<|end|>1}" && res.common_mark() != 0);
+
+        res = render("{{ [1, 2] | tojson(separators=[[val], ':']) }}", vars);
+        t.assert_true("input in an array separator is input", res.common_mark() != 0);
+
+        res = render("{{ {'n': 1} | tojson(separators=[',', {'k': val}]) }}", vars);
+        t.assert_true("input in an object separator is input", res.common_mark() != 0);
+
+        res = render("{{ [1, 2] | tojson(separators=[[','], {'k': 1}]) }}", vars);
+        t.assert_true("template array and object separators are not input", res.common_mark() == 0);
+
+        res = render("{{ val | tojson(separators=[[','], {'k': ':'}]) }}", vars);
+        t.assert_true("template array and object separators keep an input result input", res.common_mark() != 0);
+
+        res = render("{{ val | tojson(separators=[',', ':']) }}", vars);
+        t.assert_true("template separators keep an input result input", res.common_mark() != 0);
+
+        res = render("{{ [1, 2] | tojson(separators=[',', ':']) }}", vars);
+        t.assert_true("template separators are not input", res.str() == "[1,2]" && res.common_mark() == 0);
+    });
+
+    t.test("join keeps the bits of each part, tojson keeps the bits common to every string", [](testing & t) {
+        // join is a concatenation: each part keeps its own bits, so a bit held by only one item (such as a media marker) is not lost
+        jinja::string res = render_marked("{{ [a, b, 1] | join('-') }}");
+        if (t.assert_true("join gives 4 parts", res.parts.size() == 4)) {
+            t.assert_true("join keeps the bits of a", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("the delimiter is template", res.parts[1].val == "-" && res.parts[1].mark == 0);
+            t.assert_true("join keeps the bits of b", res.parts[2].val == "B" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("the delimiter and the number are template", res.parts[3].val == "-1" && res.parts[3].mark == 0);
+        }
+
+        res = render_marked("{{ [ab, ab] | join(a) }}");
+        if (t.assert_true("an input delimiter gives 3 parts", res.parts.size() == 3)) {
+            t.assert_true("the input delimiter keeps its bits", res.parts[1].val == "A" && res.parts[1].mark == (jinja::MARK_INPUT | MARK_A));
+        }
+
+        res = render_marked("{{ [a, ab] | tojson }}");
+        t.assert_true("tojson keeps the common bits", res.common_mark() == (jinja::MARK_INPUT | MARK_A));
+    });
+
+    t.test("custom mark bitfield", [](testing & t) {
+        jinja::string res = render_marked("{{ a }}{{ a }}{{ b }}-{{ i }}");
+        if (t.assert_true("4 parts", res.parts.size() == 4)) {
+            t.assert_true("same marks are merged", res.parts[0].val == "AA" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("different marks are not merged", res.parts[1].val == "B" && res.parts[1].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("template part has no mark", res.parts[2].val == "-" && res.parts[2].mark == 0);
+            t.assert_true("bool true is MARK_INPUT", res.parts[3].val == "I" && res.parts[3].mark == jinja::MARK_INPUT);
+        }
+
+        // many-to-one keeps only the common bits
+        res = render_marked("{{ (a ~ ab) | replace('x', 'y') }}");
+        t.assert_true("common bits of a and ab", res.parts.size() == 1 && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+
+        // no common downstream bit, but still input
+        res = render_marked("{{ (a ~ b) | replace('x', 'y') }}");
+        t.assert_true("a and b are still input", res.parts.size() == 1 && res.parts[0].mark == jinja::MARK_INPUT);
+
+        // mixed with template string, no longer input
+        res = render_marked("{{ (a ~ '-') | replace('x', 'y') }}");
+        t.assert_true("a and template is not input", res.parts.size() == 1 && res.parts[0].mark == 0);
+
+        res = render_marked("{{ ab | upper }}");
+        t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
+    });
+
+    t.test("value_mark_input", [](testing & t) {
+        const std::string tmpl = "{{ a }}-{{ arr[0] }}{{ arr[1].k }}-{{ obj['__value__'] }}-{{ obj['__mark__'] }}";
+        jinja::lexer lexer;
+        jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+        jinja::context ctx(tmpl);
+        // a __mark__ object from the JSON must stay a normal object
+        jinja::global_from_json(ctx, json{
+            {"a",   "A"},
+            {"arr", json::array({"B", {{"k", "C"}}})},
+            {"obj", {{"__mark__", 0}, {"__value__", "X"}}},
+        }, true);
+        jinja::value_mark_input(ctx.get_val("a"), MARK_A);
+        jinja::value_mark_input(ctx.get_val("arr"), MARK_B);
+        jinja::runtime runtime(ctx);
+        jinja::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string();
+
+        if (t.assert_true("6 parts", res.parts.size() == 6)) {
+            t.assert_true("string is marked", res.parts[0].val == "A" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+            t.assert_true("nested strings are marked", res.parts[2].val == "BC" && res.parts[2].mark == (jinja::MARK_INPUT | MARK_B));
+            t.assert_true("__mark__ in JSON is ignored", res.parts[4].val == "X" && res.parts[4].mark == jinja::MARK_INPUT);
+            t.assert_true("template part", res.parts[5].val == "-0" && res.parts[5].mark == 0);
+        } else {
+            for (const auto & p : res.parts) {
+                t.log(std::to_string(p.mark) + ": " + p.val);
+            }
+        }
+    });
 }
 
 // TTS normalization patterns: tts_norm_scan() and tts_norm_sub(), see docs/tts-norm-patterns.md
@@ -3262,6 +4164,44 @@ static void test_tts_template_music3(testing & t) {
             {"voice",    ""},
         };
         test_template(t, c[0], tmpl, vars, c[1], true);
+    }
+}
+
+static void test_tts_template_phonon(testing & t) {
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../models/templates/gradium-Phonon-tts.jinja";
+    std::ifstream fs(path, std::ios_base::binary);
+    if (!t.assert_true("template file is readable: " + path, fs.is_open())) {
+        return;
+    }
+    const std::string tmpl((std::istreambuf_iterator<char>(fs)), std::istreambuf_iterator<char>());
+
+    // language, text, expected prompt
+    const std::vector<std::array<std::string, 3>> cases = {
+        // sentence
+        { "ja", "\xe5\xa4\xa9\xe6\xb0\x97\xe3\x81\x8c\xe7\xa9\x8f\xe3\x82\x84\xe3\x81\x8b\xe3\x81\xa0\xe3\x81\xa3\xe3\x81\x9f\xe3\x81\xae\xe3\x81\xa7\xe3\x80\x81\xe5\xb0\x8f\xe3\x81\x95\xe3\x81\xaa\xe8\x88\xb9\xe3\x81\xa7\xe5\xb3\xb6\xe3\x81\xb8\xe8\xa1\x8c\xe3\x81\x8d\xe3\x81\xbe\xe3\x81\x97\xe3\x81\x9f\xe3\x80\x82", "\xe5\xa4\xa9 \xe6\xb0\x97 \xe3\x81\x8c \xe7\xa9\x8f \xe3\x82\x84 \xe3\x81\x8b \xe3\x81\xa0 \xe3\x81\xa3 \xe3\x81\x9f \xe3\x81\xae \xe3\x81\xa7 \xe3\x80\x81 \xe5\xb0\x8f \xe3\x81\x95 \xe3\x81\xaa \xe8\x88\xb9 \xe3\x81\xa7 \xe5\xb3\xb6 \xe3\x81\xb8 \xe8\xa1\x8c \xe3\x81\x8d \xe3\x81\xbe \xe3\x81\x97 \xe3\x81\x9f \xe3\x80\x82" },
+        // a text ending on a character gets a full stop
+        { "ja", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf\xe3\x81\xa8\xe3\x81\xa6\xe3\x82\x82\xe8\x89\xaf\xe3\x81\x84\xe5\xa4\xa9\xe6\xb0\x97\xe3\x81\xa7\xe3\x81\x99\xe3\x81\xad", "\xe4\xbb\x8a \xe6\x97\xa5 \xe3\x81\xaf \xe3\x81\xa8 \xe3\x81\xa6 \xe3\x82\x82 \xe8\x89\xaf \xe3\x81\x84 \xe5\xa4\xa9 \xe6\xb0\x97 \xe3\x81\xa7 \xe3\x81\x99 \xe3\x81\xad \xe3\x80\x82" },
+        // spaces are dropped
+        { "ja", "\xe6\x9d\xb1\xe4\xba\xac \xe3\x82\xbf\xe3\x83\xaf\xe3\x83\xbc\xe3\x81\xb8\xe8\xa1\x8c\xe3\x81\x93\xe3\x81\x86\xef\xbc\x81", "\xe6\x9d\xb1 \xe4\xba\xac \xe3\x82\xbf \xe3\x83\xaf \xe3\x83\xbc \xe3\x81\xb8 \xe8\xa1\x8c \xe3\x81\x93 \xe3\x81\x86 \xef\xbc\x81" },
+        // runs of ASCII letters stay whole
+        { "ja", "\xe3\x83\xa1\xe3\x83\xbc\xe3\x83\xab\xe3\x81\xaf" "ABC\xe3\x81\xab\xe9\x80\x81\xe3\x81\xa3\xe3\x81\xa6\xe3\x81\x8f\xe3\x81\xa0\xe3\x81\x95\xe3\x81\x84", "\xe3\x83\xa1 \xe3\x83\xbc \xe3\x83\xab \xe3\x81\xaf ABC \xe3\x81\xab \xe9\x80\x81 \xe3\x81\xa3 \xe3\x81\xa6 \xe3\x81\x8f \xe3\x81\xa0 \xe3\x81\x95 \xe3\x81\x84 \xe3\x80\x82" },
+        // a point or comma between digits stays in the run
+        { "JA", "\xe4\xbe\xa1\xe6\xa0\xbc\xe3\x81\xaf" "2.5\xe3\x83\x89\xe3\x83\xab\xe3\x81\xa8v1,500\xe3\x81\xa7\xe3\x81\x99", "\xe4\xbe\xa1 \xe6\xa0\xbc \xe3\x81\xaf 2.5 \xe3\x83\x89 \xe3\x83\xab \xe3\x81\xa8 v1,500 \xe3\x81\xa7 \xe3\x81\x99 \xe3\x80\x82" },
+        // other languages pass through
+        { "", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf", "\xe4\xbb\x8a\xe6\x97\xa5\xe3\x81\xaf" },
+        // other languages pass through
+        { "en", "Hello there, 2.5 cats.", "Hello there, 2.5 cats." },
+    };
+    for (const auto & c : cases) {
+        // same variables as common_chat_get_tts_prompt()
+        const json vars = {
+            {"messages", json::array({{{"role", "user"}, {"content", c[1]}}})},
+            {"language", c[0]},
+            {"voice",    ""},
+        };
+        test_template(t, c[0] + ": " + c[1], tmpl, vars, c[2], true);
     }
 }
 

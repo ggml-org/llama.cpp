@@ -27,24 +27,6 @@ namespace frontend {
 namespace ggml {
 namespace op {
 
-static bool is_static_one(const ov::Dimension & dim) {
-    return dim.is_static() && dim.get_length() == 1;
-}
-
-static bool same_static_dim(const ov::Dimension & lhs, const ov::Dimension & rhs) {
-    return lhs.is_static() && rhs.is_static() && lhs.get_length() == rhs.get_length();
-}
-
-static bool is_attention_sinks_input_shape(const ov::PartialShape & candidate, const ov::PartialShape & logits_shape) {
-    if (candidate.rank().is_dynamic() || logits_shape.rank().is_dynamic() || candidate.rank().get_length() != 4 ||
-        logits_shape.rank().get_length() != 4) {
-        return false;
-    }
-
-    return is_static_one(candidate[0]) && is_static_one(candidate[1]) && is_static_one(candidate[2]) &&
-           same_static_dim(candidate[3], logits_shape[1]);
-}
-
 // Reimplementation of GGML_OP_SOFT_MAX semantics for OpenVINO backend:
 // 1) logits = src0 * scale
 // 2) logits += mask (if provided)
@@ -59,8 +41,8 @@ OutputVector translate_soft_max(const NodeContext & context) {
     memcpy(&max_bias, (float *) context.get_output_op_params() + 1, sizeof(float));
 
     ov::Output<ov::Node> logits = context.get_input(0);
-    const bool second_input_is_sinks =
-        context.get_input_size() == 2 && is_attention_sinks_input_shape(context.get_input_shape(1), context.get_output_shape());
+    // op case 1: sinks without a mask, the second input is the sinks
+    const bool second_input_is_sinks = context.get_op_case() == 1;
     const bool has_mask = context.get_input_size() > 1 && !second_input_is_sinks;
     const bool has_sinks = second_input_is_sinks || context.get_input_size() > 2;
     const size_t sinks_input_idx = second_input_is_sinks ? 1 : 2;
@@ -114,6 +96,29 @@ OutputVector translate_soft_max(const NodeContext & context) {
 
         if (mask.get_element_type() != logits.get_element_type()) {
             mask = std::make_shared<ov::op::v0::Convert>(mask, logits.get_element_type());
+        }
+
+        // ggml repeats the mask over dims 2 and 3 (i02 % ne12, i03 % ne13); numpy broadcasting covers only size 1
+        const auto & mask_pshape = mask.get_partial_shape();
+        const auto & logits_pshape = logits.get_partial_shape();
+        if (mask_pshape.rank().is_static() && mask_pshape.rank().get_length() == 4 &&
+            logits_pshape.rank().is_static() && logits_pshape.rank().get_length() == 4) {
+            std::vector<int64_t> repeats{1, 1, 1, 1};
+            bool need_tile = false;
+            for (size_t i = 0; i < 2; ++i) {
+                if (mask_pshape[i].is_static() && logits_pshape[i].is_static()) {
+                    const int64_t m = mask_pshape[i].get_length();
+                    const int64_t a = logits_pshape[i].get_length();
+                    if (m > 1 && a != m && a % m == 0) {
+                        repeats[i] = a / m;
+                        need_tile = true;
+                    }
+                }
+            }
+            if (need_tile) {
+                mask = std::make_shared<ov::op::v0::Tile>(mask,
+                                                          ov::op::v0::Constant::create(ov::element::i64, {4}, repeats));
+            }
         }
 
         if (max_bias > 0.0f) {

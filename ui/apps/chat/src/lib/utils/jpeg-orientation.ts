@@ -9,7 +9,7 @@ import { MimeTypeImage } from '#lib/enums/index.ts';
  * @param base64UrlJpeg - The JPEG base64 data URL to inspect
  * @returns The orientation value (1 to 8), or 1 when absent or unreadable
  */
-export function getJpegOrientationFromDataURL(base64UrlJpeg: string): number {
+export function getJpegOrientationFromDataUrl(base64UrlJpeg: string): number {
 	try {
 		const payloadStart = base64UrlJpeg.indexOf(',') + 1;
 

@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   python-type-check:
-    runs-on: ubuntu-slim
+    runs-on: hf-jobs-cpu-upgrade:ubuntu26_04
     name: python type-check
     steps:
       - name: Check out source repository

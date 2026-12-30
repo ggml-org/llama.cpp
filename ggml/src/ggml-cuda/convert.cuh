@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "common-float.cuh"
 
 #define CUDA_DEQUANTIZE_BLOCK_SIZE 256
 
@@ -30,6 +30,12 @@ typedef to_t_nc_cuda_t<nv_bfloat16> to_bf16_nc_cuda_t;
 to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type);
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type);
 to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type);
+
+// for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0, negative entries are skipped
+typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
+    int64_t ne00, int64_t ne01, const int32_t * rows, int64_t n_rows, cudaStream_t stream);
+
+to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
@@ -94,3 +100,9 @@ template<typename dst_t, typename src_t>
         return float(x);
     }
 }
+
+// The CUDA type of the values of a tensor of type `type`.
+template <ggml_type type> struct ggml_cuda_float_type;
+template <> struct ggml_cuda_float_type<GGML_TYPE_F32>  { typedef float       type; };
+template <> struct ggml_cuda_float_type<GGML_TYPE_BF16> { typedef nv_bfloat16 type; };
+template <ggml_type type> using ggml_cuda_float_type_t = typename ggml_cuda_float_type<type>::type;

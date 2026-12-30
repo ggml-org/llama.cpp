@@ -48,6 +48,10 @@ const GLIDE_MAX_FRAME_MS = 34;
 const GLIDE_SETTLED_MS = 150;
 /** Close enough to the bottom for a glide to stop. */
 const GLIDE_DONE_PX = 0.5;
+/** A landing hold that `releaseLanding` never ends lets go after this long anyway. */
+const LANDING_RELEASE_MAX_MS = 5000;
+/** After `releaseLanding`, the page counts as settled once it has not grown for this long. */
+const LANDING_RELEASE_FRAME_MS = 16;
 const GLIDE_CANCEL_EVENTS = ['wheel', 'touchstart', 'keydown'] as const;
 const GLIDE_SCROLL_KEYS: readonly string[] = [
 	' ',
@@ -90,6 +94,13 @@ export class StickToBottom {
 	private glideFrame: number | null = null;
 	private glideSettleUntil = 0;
 	private graceTimer: ReturnType<typeof setTimeout> | undefined;
+	/** The page height the landing is waiting for to stop changing. */
+	private landingHeight = 0;
+	/** Set while a new conversation's first message lands at the top of the page. */
+	private landingHold = false;
+	private landingReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+	/** The first message is on the page: the hold lets go once the page stops growing. */
+	private landingSettling = false;
 	private lastScrollHeight = 0;
 	private lastScrollTop = 0;
 	private markPressed = (): void => {
@@ -141,6 +152,7 @@ export class StickToBottom {
 
 	detach(): void {
 		this.stopGlide();
+		this.clearLanding();
 		this.glideSettleUntil = 0;
 		clearTimeout(this.settleTimer);
 		this.observer?.disconnect();
@@ -149,6 +161,44 @@ export class StickToBottom {
 		this.container?.removeEventListener('pointerdown', this.markPressed, { capture: true });
 		this.container?.removeAttribute(STICK_ATTRIBUTE);
 		this.container = undefined;
+	}
+
+	/**
+	 * Ends the landing hold. A tall first message keeps the reader at its top; a short one
+	 * leaves them at the bottom, where the reply is followed.
+	 */
+	followLanding(): void {
+		const el = this.container;
+
+		if (!el) return;
+
+		this.clearLanding();
+		this.measure();
+
+		// a tall message: the reply growing below must not drag the reader
+		if (this.distanceFromBottom(el) > FAR_FROM_BOTTOM_PX) {
+			this.stick = false;
+			this.syncAnchor();
+
+			return;
+		}
+
+		if (
+			!this.enabled ||
+			typeof requestAnimationFrame === 'undefined' ||
+			window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+		) {
+			return;
+		}
+
+		this.stick = true;
+		this.glideSettleUntil = performance.now() + GLIDE_SETTLE_MS;
+		// once the window is over the pin anchors again, without waiting for a scroll
+		clearTimeout(this.settleTimer);
+		this.settleTimer = setTimeout(() => this.syncAnchor(), GLIDE_SETTLE_MS + 1);
+
+		// content that grew during the hold gets no further resize, so glide to it now
+		if (this.distanceFromBottom(el) > GLIDE_DONE_PX) this.startGlide();
 	}
 
 	/**
@@ -185,6 +235,7 @@ export class StickToBottom {
 		if (!el) return;
 
 		this.stick = true;
+		this.clearLanding();
 		this.pressedAt = -Infinity;
 
 		if (
@@ -211,12 +262,48 @@ export class StickToBottom {
 		this.measure();
 	}
 
+	/**
+	 * Holds the viewport for a send that starts a new conversation: its first message lands at
+	 * the top of the page. Call `releaseLanding` once that message is on the page.
+	 */
+	holdForLanding(): void {
+		const el = this.container;
+
+		if (!el) return;
+
+		this.landingHold = true;
+		this.landingSettling = false;
+		this.stopGlide();
+		this.glideSettleUntil = 0;
+		clearTimeout(this.settleTimer);
+		// the send that led here outranks the press that led here
+		this.stick = true;
+		this.pressedAt = -Infinity;
+		this.atBottom = true;
+		this.farFromBottom = false;
+		this.syncAnchor();
+		// a fallback only: the hold waits for `releaseLanding`
+		this.armLandingRelease(LANDING_RELEASE_MAX_MS);
+	}
+
+	/** The first message is on the page: lets go of the hold once the page stops growing. */
+	releaseLanding(): void {
+		const el = this.container;
+
+		if (!el || !this.landingHold) return;
+
+		this.landingSettling = true;
+		this.landingHeight = el.scrollHeight;
+		this.armLandingRelease(LANDING_RELEASE_FRAME_MS);
+	}
+
 	scrollToBottom(behavior: ScrollBehavior = 'auto'): void {
 		const el = this.container;
 
 		if (!el) return;
 
 		el.scrollTo({ behavior, top: el.scrollHeight });
+		this.clearLanding();
 		this.stick = true;
 		this.atBottom = true;
 		this.farFromBottom = false;
@@ -229,6 +316,17 @@ export class StickToBottom {
 	setEnabled(enabled: boolean): void {
 		this.enabled = enabled;
 		untrack(() => this.syncAnchor());
+	}
+
+	private armLandingRelease(ms: number): void {
+		clearTimeout(this.landingReleaseTimer);
+		this.landingReleaseTimer = setTimeout(() => this.followLanding(), ms);
+	}
+
+	private clearLanding(): void {
+		clearTimeout(this.landingReleaseTimer);
+		this.landingHold = false;
+		this.landingSettling = false;
 	}
 
 	/**
@@ -245,6 +343,16 @@ export class StickToBottom {
 		const el = this.container;
 
 		if (!el) return;
+
+		// a first message landing is not followed; once released, wait for the page to settle
+		if (this.landingHold) {
+			if (this.landingSettling && el.scrollHeight !== this.landingHeight) {
+				this.landingHeight = el.scrollHeight;
+				this.armLandingRelease(LANDING_RELEASE_FRAME_MS);
+			}
+
+			return;
+		}
 
 		// a running glide reads the new bottom on its next frame
 		if (this.glideFrame !== null) return;
@@ -394,7 +502,9 @@ export class StickToBottom {
 	 */
 	private syncAnchor(): void {
 		const pressedRecently = performance.now() - this.pressedAt < INTERACTION_GRACE_MS;
-		const gliding = this.glideFrame !== null || performance.now() < this.glideSettleUntil;
+		// the hold keeps the pin from dragging the viewport down to the landing message
+		const gliding =
+			this.landingHold || this.glideFrame !== null || performance.now() < this.glideSettleUntil;
 
 		this.container?.toggleAttribute(
 			STICK_ATTRIBUTE,
