@@ -527,9 +527,11 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         try {
             if (arg == "-h" || arg == "--help") {
                 print_usage(argc, argv);
+                llama_backend_free();
                 exit(0);
             } else if (arg == "--version") {
                 llama_print_build_info(llama_version());
+                llama_backend_free();
                 exit(0);
             } else if (arg == "-m" || arg == "--model") {
                 if (++i >= argc) {
@@ -686,6 +688,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
             } else if (arg == "--list-devices") {
                 common_print_available_devices();
+                llama_backend_free();
                 exit(0);
             } else if (arg == "-t" || arg == "--threads") {
                 if (++i >= argc) {

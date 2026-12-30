@@ -681,7 +681,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
             service->shutdown();
         }
         mcp_mgr.shutdown();
-        llama_backend_free();
     };
 
     if (!ctx_http.start()) {
@@ -816,7 +815,6 @@ static int server_run_instance(common_params & params, server_role & role, commo
         ctx_http.stop();
         ctx_server.terminate();
         mcp_mgr.shutdown();
-        llama_backend_free();
     };
 
     // set before the model loads: a stop request during loading makes start_loop() return at once
@@ -1026,7 +1024,7 @@ int llama_server(int argc, char ** argv) {
 
     SRV_INF("%s", "initializing ...\n");
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});

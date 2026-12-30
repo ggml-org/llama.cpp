@@ -48,7 +48,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // pass the callback to the backend scheduler
@@ -82,8 +82,6 @@ int main(int argc, char ** argv) {
 
     LOG("\n");
     llama_perf_context_print(ctx);
-
-    llama_backend_free();
 
     return 0;
 }

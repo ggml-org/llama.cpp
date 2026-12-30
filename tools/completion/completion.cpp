@@ -125,7 +125,7 @@ int llama_completion(int argc, char ** argv) {
 
     LOG_INF("%s: llama backend init\n", __func__);
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     llama_model * model = nullptr;
@@ -948,8 +948,6 @@ int llama_completion(int argc, char ** argv) {
 
     LOG("\n\n");
     common_perf_print(ctx, smpl);
-
-    llama_backend_free();
 
     return 0;
 }

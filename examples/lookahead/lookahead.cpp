@@ -60,7 +60,7 @@ int main(int argc, char ** argv) {
     params.kv_unified = true;
 
     // init llama.cpp
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // load the target model
@@ -478,8 +478,6 @@ int main(int argc, char ** argv) {
 
     common_sampler_free(smpl);
 
-
-    llama_backend_free();
 
     LOG("\n\n");
 

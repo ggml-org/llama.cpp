@@ -34,7 +34,7 @@ int main(int argc, char ** argv){
     params.n_outputs_max_per_seq = output_limits.per_seq;
 
     // init llama.cpp
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // load the model
@@ -65,7 +65,7 @@ int main(int argc, char ** argv){
                 ngram_cache_static = common_ngram_cache_load(params.speculative.ngram_cache.lookup_cache_static);
             } catch (std::ifstream::failure const &) {
                 LOG_ERR("failed to open static lookup cache: %s", params.speculative.ngram_cache.lookup_cache_static.c_str());
-                exit(1);
+                return 1;
             }
         }
 
@@ -246,8 +246,6 @@ int main(int argc, char ** argv){
 
     common_sampler_free(smpl);
 
-
-    llama_backend_free();
 
     LOG("\n\n");
 

@@ -522,7 +522,8 @@ extern "C" {
     // Call once at the start of the program
     LLAMA_API void llama_backend_init(void);
 
-    // Call once at the end of the program - currently only used for MPI
+    // Call once at the end of the program, after all threads, contexts, models and other backend users are done.
+    // Do not use llama or GGML afterwards.
     LLAMA_API void llama_backend_free(void);
 
     // Optional: enable numa optimizations

@@ -423,7 +423,7 @@ int main(int argc, char ** argv) {
     params.warmup = false;
 
     llama_print_build_info(llama_version());
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // load the model to get hparams
@@ -509,8 +509,6 @@ int main(int argc, char ** argv) {
 
     // write output vectors to gguf
     export_gguf(ctx_train.v_final, params.out_file, model_hint);
-
-    llama_backend_free();
 
     return 0;
 }

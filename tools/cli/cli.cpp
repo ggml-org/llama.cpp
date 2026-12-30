@@ -41,7 +41,7 @@ int llama_cli(int argc, char ** argv) {
         return 1;
     }
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))

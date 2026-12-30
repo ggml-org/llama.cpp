@@ -39,7 +39,7 @@ int main(int argc, char ** argv) {
         params.cache_type_v = GGML_TYPE_F32;
     }
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
     // load the model and apply lora adapter, if any
     auto llama_init = common_init_from_params(params);
@@ -93,8 +93,6 @@ int main(int argc, char ** argv) {
     ggml_opt_result_free(result_eval);
 
     llama_model_save_to_file(model, params.out_file.c_str());
-
-    llama_backend_free();
 
     return 0;
 }

@@ -75,7 +75,7 @@ int main(int argc, char ** argv) {
     std::uniform_real_distribution<> u_dist;
 
     // init llama.cpp
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     llama_model * model_tgt = NULL;
@@ -671,8 +671,6 @@ int main(int argc, char ** argv) {
         common_sampler_free(drafts[s].smpl);
     }
 
-
-    llama_backend_free();
 
     LOG("\n\n");
 

@@ -148,7 +148,7 @@ int main(int argc, char ** argv) {
     }
     LOG_INF("Number of chunks: %zu\n", chunks.size());
 
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     // load the model
@@ -302,5 +302,4 @@ int main(int argc, char ** argv) {
     llama_perf_context_print(ctx);
 
     // clean up
-    llama_backend_free();
 }

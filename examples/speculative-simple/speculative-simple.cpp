@@ -36,7 +36,7 @@ int main(int argc, char ** argv) {
     params.n_outputs_max_per_seq = output_limits.per_seq;
 
     // init llama.cpp
-    llama_backend_init();
+    common_backend_guard backend_guard;
     llama_numa_init(params.numa);
 
     llama_model * model_tgt = NULL;
@@ -374,8 +374,6 @@ int main(int argc, char ** argv) {
 
 
     common_speculative_free(spec);
-
-    llama_backend_free();
 
     LOG("\n\n");
 
