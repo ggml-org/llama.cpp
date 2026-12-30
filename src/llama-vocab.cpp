@@ -1000,8 +1000,8 @@ struct llm_tokenizer_bpe_session {
                 }
             }
             word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
-        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
-            // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
+        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON || tok_pre == LLAMA_VOCAB_PRE_TYPE_EXAONE_MOE) {
+            // The HF tokenizers of Raon-1 mini, EXAONE 4.5 and K-EXAONE apply an NFC normalizer before pre-tokenization.
             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
             std::string normalized_text;
             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
