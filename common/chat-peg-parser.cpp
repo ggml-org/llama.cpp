@@ -843,21 +843,25 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
             );
         }
 
-        // Create (parser, key) pairs for all fields, then sort by parameters_order
-        std::vector<std::pair<common_peg_parser, std::string>> parser_pairs;
-        parser_pairs.emplace_back(tool_name_, effective_name_key);
-        parser_pairs.emplace_back(tool_args_, effective_args_key);
+        struct tool_field {
+            common_peg_parser parser;
+            std::string       key;
+            bool              is_optional;
+        };
+        std::vector<tool_field> fields;
+        fields.push_back({ tool_name_, effective_name_key, false });
+        fields.push_back({ tool_args_, effective_args_key, false });
         if (!call_id_key.empty()) {
-            parser_pairs.emplace_back(optional(id_parser), call_id_key);
+            fields.push_back({ id_parser, call_id_key, true });
         }
         if (!gen_call_id_key.empty()) {
-            parser_pairs.emplace_back(optional(gen_id_parser), gen_call_id_key);
+            fields.push_back({ gen_id_parser, gen_call_id_key, true });
         }
 
-        std::sort(parser_pairs.begin(), parser_pairs.end(),
+        std::stable_sort(fields.begin(), fields.end(),
             [&parameters_order](const auto & a, const auto & b) {
-                auto pos_a = std::find(parameters_order.begin(), parameters_order.end(), a.second);
-                auto pos_b = std::find(parameters_order.begin(), parameters_order.end(), b.second);
+                auto pos_a = std::find(parameters_order.begin(), parameters_order.end(), a.key);
+                auto pos_b = std::find(parameters_order.begin(), parameters_order.end(), b.key);
                 size_t idx_a = (pos_a == parameters_order.end()) ? parameters_order.size() : std::distance(parameters_order.begin(), pos_a);
                 size_t idx_b = (pos_b == parameters_order.end()) ? parameters_order.size() : std::distance(parameters_order.begin(), pos_b);
                 return idx_a < idx_b;
@@ -870,10 +874,14 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
                                   literal("\"function\"") + space() + literal(",") + space());
         }
         auto ordered_body = tool_open(literal("{")) + space() + type_field;
-        for (size_t i = 0; i < parser_pairs.size(); i++) {
-            ordered_body = ordered_body + parser_pairs[i].first;
-            if (i < parser_pairs.size() - 1) {
-                ordered_body = ordered_body + space() + literal(",") + space();
+        auto comma        = space() + literal(",") + space();
+        bool has_required = false;
+        for (const auto & field : fields) {
+            if (field.is_optional) {
+                ordered_body = ordered_body + optional(has_required ? comma + field.parser : field.parser + comma);
+            } else {
+                ordered_body = ordered_body + (has_required ? comma + field.parser : field.parser);
+                has_required = true;
             }
         }
         ordered_body = ordered_body + space() + tool_close(literal("}"));

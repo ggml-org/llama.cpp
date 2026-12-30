@@ -17,6 +17,7 @@ using json = common_json;
 
 static json create_tools();
 static void test_example_native(testing & t);
+static void test_flat_json_tool_ids(testing & t);
 static void test_example_qwen3_coder(testing & t);
 static void test_example_qwen3_non_coder(testing & t);
 static void test_command7_parser_compare(testing & t);
@@ -37,6 +38,7 @@ int main(int argc, char * argv[]) {
     }
 
     t.test("native", test_example_native);
+    t.test("flat JSON tool IDs", test_flat_json_tool_ids);
     t.test("qwen3 coder", test_example_qwen3_coder);
     t.test("qwen3 non-coder", test_example_qwen3_non_coder);
     t.test("comparison", test_command7_parser_compare);
@@ -387,6 +389,57 @@ static void test_example_native(testing & t) {
             }
         });
     }
+}
+
+static void test_flat_json_tool_ids(testing & t) {
+    const auto        tools     = create_tools();
+    const std::string name      = R"("name": "get_current_weather")";
+    const std::string args      = R"({"location": "Paris", "unit": "celsius"})";
+    const std::string arguments = R"("arguments": )" + args;
+    const std::string body      = name + ", " + arguments;
+
+    auto check = [&](const std::vector<std::string> & order, const std::string & input, const std::string & id) {
+        auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+            return p.standard_json_tools("", "", tools, false, true, "name", "arguments", false, false, "id",
+                                         "tool_call_id", order, true) +
+                   p.end();
+        });
+
+        for (size_t i = 0; i <= input.size(); ++i) {
+            const auto               prefix = input.substr(0, i);
+            common_peg_parse_context ctx(prefix, COMMON_PEG_PARSE_FLAG_LENIENT);
+            const auto               result = parser.parse(ctx);
+            if (!t.assert_true("parse " + prefix, i < input.size() ? result.need_more_input() : result.success())) {
+                return;
+            }
+
+            const auto msg   = common_chat_peg_parse(parser, common_chat_input(prefix), /* is_partial = */ true, {});
+            const bool named = prefix.find(name) != std::string::npos;
+            if (!t.assert_equal("tool calls " + prefix, named ? 1u : 0u, msg.tool_calls.size())) {
+                return;
+            }
+            if (named) {
+                t.assert_equal("tool name", "get_current_weather", msg.tool_calls[0].name);
+                if (i == input.size()) {
+                    t.assert_equal("tool args", args, msg.tool_calls[0].arguments);
+                    t.assert_equal("tool id", id, msg.tool_calls[0].id);
+                }
+            }
+        }
+    };
+
+    const std::vector<std::string> first  = { "id", "tool_call_id", "name", "arguments" };
+    const std::vector<std::string> middle = { "name", "id", "tool_call_id", "arguments" };
+    check(first, "{" + body + "}", "");
+    check(first, R"({"type": "function", "id": "a", )" + body + "}", "a");
+    check(first, R"({"tool_call_id": 1, )" + body + "}", "1");
+    check(first, "{\n\t\"tool_call_id\" : 1,\n\t" + body + "\n}", "1");
+    check(first, "{\n\t" + body + "\n}", "");
+    check(middle, "{" + body + "}", "");
+    check(middle, "{" + name + R"(, "id": "a", "tool_call_id": 1, )" + arguments + "}", "1");
+    check({ "id", "name" }, R"({"type": "function", )" + body + R"(, "tool_call_id": 1})", "1");
+    check({}, "{" + body + "}", "");
+    check({}, "{" + body + R"(, "id": "a", "tool_call_id": 1})", "1");
 }
 
 static void test_example_qwen3_coder(testing & t) {
