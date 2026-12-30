@@ -22,6 +22,7 @@
 #include "unary.cuh"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>
@@ -874,24 +875,38 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const int           out_count,
                                           const ggml_tensor * may_alias,
                                           const bool          check_inputs) {
+    auto get_base_buffer = [](const ggml_tensor * t) -> ggml_backend_buffer_t {
+        while (t && !t->buffer) {
+            t = t->view_src;
+        }
+        return t ? t->buffer : nullptr;
+    };
+
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
-        const int64_t a_start = (int64_t) a->data;
-        const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
-
-        const int64_t b_start = (int64_t) b->data;
-        const int64_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
-
-        if ((b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end)) {
-            return true;
+        if (!a || !b || !a->data || !b->data) {
+            return false;
         }
 
-        return false;
+        ggml_backend_buffer_t a_buf = get_base_buffer(a);
+        ggml_backend_buffer_t b_buf = get_base_buffer(b);
+        if (!a_buf || !b_buf || a_buf != b_buf) {
+            return false;
+        }
+
+        const uintptr_t a_start = (uintptr_t) a->data;
+        const size_t    a_size  = ggml_backend_buft_get_alloc_size(a_buf->buft, a);
+        const uintptr_t b_start = (uintptr_t) b->data;
+        const size_t    b_size  = ggml_backend_buft_get_alloc_size(b_buf->buft, b);
+
+        return a_start <= b_start ? (b_start - a_start < a_size)
+                                  : (a_start - b_start < b_size);
     };
 
     bool is_ok = true;
 
     for (int i = 0; i < out_count; ++i) {
         const ggml_tensor * dst = cgraph->nodes[out_nodes[i]];
+        ggml_backend_buffer_t dst_buf = get_base_buffer(dst);
 
         for (int j = node_idx; j < node_idx + node_count; ++j) {
             // Loop over all srcs of all nodes in the fusion. If the src overlaps
@@ -900,12 +915,27 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
+                if (!src) {
+                    continue;
+                }
 
-                // src[1] of a CPY is the tensor it writes to, not an input
-                if (!src || (src->op == GGML_OP_NONE && (!check_inputs || !src->buffer)) || src == may_alias ||
-                    (may_alias && src->data == may_alias->data && src->type == may_alias->type &&
+                ggml_backend_buffer_t src_buf = get_base_buffer(src);
+                // A GGML_OP_NONE src in the same non-weight buffer as dst may be a compute-buffer
+                // leaf (e.g. an RPC subgraph boundary input) and must still be checked for overlap.
+                const bool same_non_weight_buf = src_buf && dst_buf &&
+                    src_buf == dst_buf &&
+                    ggml_backend_buffer_get_usage(src_buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+
+                // src[1] of the CPY writing dst is the destination tensor, not an input read
+                // (ggml_cpy_impl collapses nested views to root, so dst->view_src may differ from src)
+                const bool is_cpy_write_target =
+                    cgraph->nodes[j]->op == GGML_OP_CPY && src_idx == 1 &&
+                    cgraph->nodes[j] == dst;
+
+                if ((src->op == GGML_OP_NONE && !same_non_weight_buf && (!check_inputs || !src_buf)) || src == may_alias ||
+                    (may_alias && may_alias->data && src->data == may_alias->data && src->type == may_alias->type &&
                      ggml_nbytes(src) == ggml_nbytes(may_alias) && ggml_is_contiguous(src) && ggml_is_contiguous(may_alias)) ||
-                    (cgraph->nodes[j]->op == GGML_OP_CPY && src_idx == 1)) {
+                    is_cpy_write_target) {
                     continue;
                 }
 
