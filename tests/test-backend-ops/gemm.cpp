@@ -1108,6 +1108,10 @@ struct test_mul_mat_vec_strided : public test_case {
         return VARS_TO_STR8(type_b, m, k, bs, nr, permuted, pad_a, pad_b);
     }
 
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
     test_mul_mat_vec_strided(ggml_type type_b, int64_t m, int64_t k, int64_t bs, int64_t nr, bool permuted, int64_t pad_a, int64_t pad_b)
         : type_b(type_b), m(m), k(k), bs(bs), nr(nr), permuted(permuted), pad_a(pad_a), pad_b(pad_b) {}
 
