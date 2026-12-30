@@ -209,6 +209,28 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 }
 
 template <int vdr>
+static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_q8_1(
+    const void * GGML_CUDA_RESTRICT vbq, const block_q8_1 * GGML_CUDA_RESTRICT bq8_1, const int & kbx, const int & iqs) {
+    static_assert(vdr >= 1 && QI_MXFP6 % vdr == 0, "bad vdr");
+
+    const block_mxfp6_e2m3 * bq6 = (const block_mxfp6_e2m3 *) vbq + kbx;
+
+    // 3 bytes of codes per int of q8_1, read bytewise as the 25-byte blocks have no alignment
+    const uint8_t * q  = bq6->qs + 3*iqs;
+    const int     * q8 = (const int *) bq8_1->qs + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < vdr; ++l) {
+        const uint32_t p = q[3*l + 0] | (q[3*l + 1] << 8) | (q[3*l + 2] << 16);
+        sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4(p), q8[l], sumi);
+    }
+
+    const float d = ggml_cuda_mxfp6_e2m3_scale(bq6->e) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+template <int vdr>
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const void * __restrict__ vbq,
                                         const block_q8_1 * __restrict__ bq8_1,
