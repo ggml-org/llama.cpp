@@ -381,7 +381,7 @@ Notes:
   - `q4_asym64_all`: also converts `Q4_K`, `Q5_1`, `Q5_0`, `Q3_K` and the `Q8_0` MoE experts to `Q4_1_64`. The other `Q8_0` weights become `Q8_0_C` (8-bit): higher accuracy and slower decode than 4-bit weights. Rows whose width is not a multiple of 64 also use `Q8_0_C`. Recommended for Qwen3.6-35B-A3B `Q4_K_M`. See [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts).
   - `native`: no requantization, except for the token embedding, the output weight and the MoE experts on the GPU. `IQ4_NL`, `IQ4_XS`, `IQ3_XXS` and `IQ3_S` weights stay exact as 8-bit values with one scale per 32 weights: more memory and slower decoding than the default `Q4_1_64`.
 - `GGML_OPENVINO_EXACT_ZERO_POINT`: the asymmetric weights are `Q4_1`, `Q4_K`, `Q5_1`, and `Q5_K` with `native`. MoE expert weights that keep their GGUF layout always use the exact zero point. Requantized weights keep an integer zero point, for example the `Q4_1_64` MoE experts on the GPU (see [Weight layouts](../../ggml/src/ggml-openvino/dev_doc/README.md#weight-layouts)).
-- `GGML_OPENVINO_ZP_CORRECTION` (on by default for `Q4_1`): the same asymmetric weights, dense ones only, where `MUL_MAT` reads the weight directly. A `GET_ROWS` of the weight (a tied token embedding) keeps the integer zero point. `GGML_OPENVINO_EXACT_ZERO_POINT=1` takes precedence.
+- `GGML_OPENVINO_ZP_CORRECTION` (on by default for `Q4_1`): the same asymmetric weights, dense ones only, where `MUL_MAT` reads the weight directly. A `GET_ROWS` of the weight (a tied token embedding) keeps the integer zero point. `GGML_OPENVINO_EXACT_ZERO_POINT=1` takes precedence. A file with all weights in `Q4_1` runs slower with it: set `0` to turn it off.
 
 </details>
 

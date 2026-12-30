@@ -1029,6 +1029,7 @@ The defaults fit most models. Pick the setting for your case. The values and the
 | GPU, `Q4_K_M` file: `Q6_K`, `Q5_K`, `Q4_K`, `Q5_1` and `Q5_0` weights in 4 bits (group size 64), dense `Q8_0` weights in 8 bits | `GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all` |
 | CPU or GPU: higher accuracy, at a lower speed | `GGML_OPENVINO_EXACT_ZERO_POINT=1` |
 | GPU: higher accuracy, at a smaller speed cost | `GGML_OPENVINO_ZP_CORRECTION=1` (already the default for `Q4_1` weights) |
+| GPU, `Q4_1` file: higher speed, lower accuracy | `GGML_OPENVINO_ZP_CORRECTION=0` |
 | GPU, long prompts | `GGML_OPENVINO_ROPE_SINCOS=device_f32` |
 | NPU: a smaller `Q6_K` token embedding (can lower accuracy) | `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT=q4_0_128` |
 | NPU, `Q8_0` weights: faster decode, lower accuracy | `GGML_OPENVINO_NPU_REQUANT_POLICY=group-128` |
