@@ -13,35 +13,60 @@
 #define GGML_CUDA_MMQ_MOE_AVAILABLE
 #endif // defined(TURING_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
 
-// Kernel for the MUL_MAT_ID Q4_K experts. Each lane loads its part of the weights from VRAM to registers in the order of the tensor core
+// Kernel for the MUL_MAT_ID Q4_K and Q5_K experts. Each lane loads its part of the weights from VRAM to registers in the order of the tensor core
 // fragments, only src1 goes through shared memory. In the m16n8k32 MMA the ints 2*c and 2*c + 1 of a sub-block are the k ints c and c + 4.
 // src1 uses the same order.
 
-static constexpr int MMQ_MOE_K        = 256; // values per K step, one block_q4_K
+static constexpr int MMQ_MOE_K        = 256; // values per K step, one block
 static constexpr int MMQ_MOE_ROWS     = 8;   // rows of a half fragment
 static constexpr int MMQ_MOE_I        = 128; // weight rows per tile
 static constexpr int MMQ_MOE_NSTAGES  = 2;
 
-static_assert(sizeof(block_q4_K) == 144, "bad block_q4_K size");
+static_assert(sizeof(block_q4_K) == 16 + 128,      "bad block_q4_K size");
+static_assert(sizeof(block_q5_K) == 16 + 32 + 128, "bad block_q5_K size");
 
 #ifdef GGML_CUDA_MMQ_MOE_AVAILABLE
+static constexpr __device__ int mmq_moe_nbytes_block(const ggml_type type) {
+    return type == GGML_TYPE_Q5_K ? sizeof(block_q5_K) : sizeof(block_q4_K);
+}
+
 // The part of one block of 8 rows that lane 4*r + c loads: 2 of the 8 ints of each sub-block of row r, and the scales of row r.
-struct mmq_moe_q4_K_lane {
+// Both types start with the same 16 bytes of scales and mins and end with the low 4 bits. Q5_K has the high bits in between.
+template <ggml_type type>
+struct mmq_moe_lane {
     int4 qs[2];
     int4 sc;
+    int2 qh; // Q5_K: bit 4*h + t of each byte is the high bit of a value in sub-block t of half h
 
     // x: 8 contiguous rows of nb blocks, kb: block of 256 values
     __device__ __forceinline__ void load(const char * __restrict__ x, const int kb, const int nb) {
         const int    r = threadIdx.x / 4;
         const int    c = threadIdx.x % 4;
-        const char * b = x + (int64_t) (r*nb + kb)*sizeof(block_q4_K);
+        const char * b = x + (int64_t) (r*nb + kb)*mmq_moe_nbytes_block(type);
         sc = *(const int4 *) b;
+        if constexpr (type == GGML_TYPE_Q5_K) {
+            qh = *(const int2 *) (b + 16 + 8*c);
+        }
+        b += mmq_moe_nbytes_block(type) - 128;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int2 lo = *(const int2 *) (b + 16 + 64*h +  0 + 8*c);
-            const int2 hi = *(const int2 *) (b + 16 + 64*h + 32 + 8*c);
+            const int2 lo = *(const int2 *) (b + 64*h +  0 + 8*c);
+            const int2 hi = *(const int2 *) (b + 64*h + 32 + 8*c);
             qs[h] = make_int4(lo.x, lo.y, hi.x, hi.y);
         }
+    }
+
+    // The 8 values of sub-block t of half h
+    __device__ __forceinline__ int2 values(const int h, const int t) const {
+        const int s   = 4*(t % 2);
+        int2      ret = t < 2 ? make_int2(qs[h].x, qs[h].y) : make_int2(qs[h].z, qs[h].w);
+        ret.x = (ret.x >> s) & 0x0F0F0F0F;
+        ret.y = (ret.y >> s) & 0x0F0F0F0F;
+        if constexpr (type == GGML_TYPE_Q5_K) {
+            ret.x |= ((qh.x >> (4*h + t)) & 0x01010101) << 4;
+            ret.y |= ((qh.y >> (4*h + t)) & 0x01010101) << 4;
+        }
+        return ret;
     }
 
     // d of the 8 sub-blocks
@@ -92,7 +117,7 @@ static constexpr __host__ __device__ int mmq_moe_nbytes_shared(const int J) {
 // One persistent block per SM: block b runs the tiles b, b + gridDim.x, ... The src1 stage (cp.async) and the weight registers of the next K step
 // are loaded while the MMAs of the current one run.
 // has_fusion: x and x_gate are the up and gate weights, a warp has 8 rows of each and dst is the GLU.
-template <int J, bool has_fusion>
+template <ggml_type type, int J, bool has_fusion>
 __launch_bounds__(GGML_CUDA_MMQ_MOE_NTHREADS, 1)
 static __global__ void mul_mat_q_moe(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y,
@@ -122,7 +147,7 @@ static __global__ void mul_mat_q_moe(
     const unsigned int smem_stages = ggml_cuda_cvta_generic_to_shared(stages);
     const unsigned int smem_ids    = ggml_cuda_cvta_generic_to_shared(ids_sh);
     const int64_t y_stride = (int64_t) ncols_y*sizeof(block_q8_1_mmq); // per 128 values
-    const int64_t x_stride_group = (int64_t) nsteps*MMQ_MOE_ROWS*sizeof(block_q4_K); // 8 rows
+    const int64_t x_stride_group = (int64_t) nsteps*MMQ_MOE_ROWS*mmq_moe_nbytes_block(type); // 8 rows
 
     // Producer: tile p_u, K step p_k, ring slot p_s, tile slot p_q. Every warp runs it.
     int  p_u    = blockIdx.x;
@@ -172,7 +197,7 @@ static __global__ void mul_mat_q_moe(
 
     const char * xp[2] = {};
     const char * yp    = nullptr;
-    mmq_moe_q4_K_lane nx[2];
+    mmq_moe_lane<type> nx[2];
 
     auto begin_tile = [&]() {
         if (!p_done) {
@@ -244,7 +269,7 @@ static __global__ void mul_mat_q_moe(
                 break;
             }
         }
-        const mmq_moe_q4_K_lane cur[2] = { nx[0], nx[1] };
+        const mmq_moe_lane<type> cur[2] = { nx[0], nx[1] };
         if (!p_done) {
             load_next();
         }
@@ -289,11 +314,12 @@ static __global__ void mul_mat_q_moe(
             int A[4][4];
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
-                const int4 q = cur[g].qs[h];
-                A[0][g] = (q.x >> 0) & 0x0F0F0F0F;  A[0][g + 2] = (q.y >> 0) & 0x0F0F0F0F;
-                A[1][g] = (q.x >> 4) & 0x0F0F0F0F;  A[1][g + 2] = (q.y >> 4) & 0x0F0F0F0F;
-                A[2][g] = (q.z >> 0) & 0x0F0F0F0F;  A[2][g + 2] = (q.w >> 0) & 0x0F0F0F0F;
-                A[3][g] = (q.z >> 4) & 0x0F0F0F0F;  A[3][g + 2] = (q.w >> 4) & 0x0F0F0F0F;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const int2 q = cur[g].values(h, t);
+                    A[t][g + 0] = q.x;
+                    A[t][g + 2] = q.y;
+                }
             }
 #pragma unroll
             for (int jg = 0; jg < NJ; ++jg) {
@@ -352,35 +378,44 @@ static __global__ void mul_mat_q_moe(
 #endif // GGML_CUDA_MMQ_MOE_AVAILABLE
 }
 
-template <bool has_fusion>
+template <ggml_type type, bool has_fusion>
 static void launch_mmq_moe(const mmq_args & args, const int nsm, cudaStream_t stream) {
     constexpr int J      = GGML_CUDA_MMQ_MOE_J;
     constexpr int nbytes = mmq_moe_nbytes_shared(J);
     const int64_t nti    = args.nrows_x/(has_fusion ? MMQ_MOE_I/2 : MMQ_MOE_I);
     const int64_t ntiles = nti*args.ntj;
     GGML_ASSERT(ntiles < INT_MAX/2);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_moe<J, has_fusion>), nbytes);
-    mul_mat_q_moe<J, has_fusion><<<std::min<int64_t>(ntiles, nsm), dim3(WARP_SIZE, GGML_CUDA_MMQ_MOE_NTHREADS/WARP_SIZE, 1), nbytes, stream>>>
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_moe<type, J, has_fusion>), nbytes);
+    mul_mat_q_moe<type, J, has_fusion><<<std::min<int64_t>(ntiles, nsm), dim3(WARP_SIZE, GGML_CUDA_MMQ_MOE_NTHREADS/WARP_SIZE, 1), nbytes, stream>>>
         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, args.type_dst,
          args.fusion.glu_op, args.fusion.glu_limit, (int) args.ncols_x/MMQ_MOE_K, (int) args.nrows_x/MMQ_MOE_ROWS,
          (int) args.ncols_y, (int) args.nrows_dst, init_fastdiv_values(nti), (int) args.ntj);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <ggml_type type>
+static void launch_mmq_moe(const mmq_args & args, const int nsm, cudaStream_t stream) {
+    if (args.fusion.gate) {
+        launch_mmq_moe<type, true>(args, nsm, stream);
+    } else {
+        launch_mmq_moe<type, false>(args, nsm, stream);
+    }
+}
+
 void ggml_cuda_launch_mmq_moe(const mmq_args & args, const int nsm, cudaStream_t stream) {
-    GGML_ASSERT(args.type_x == GGML_TYPE_Q4_K);
     GGML_ASSERT(args.J_best == GGML_CUDA_MMQ_MOE_J);
     GGML_ASSERT(args.ids_dst && args.tile_spec);
-    if (args.fusion.gate) {
-        launch_mmq_moe<true>(args, nsm, stream);
-    } else {
-        launch_mmq_moe<false>(args, nsm, stream);
+    switch (args.type_x) {
+        case GGML_TYPE_Q4_K: launch_mmq_moe<GGML_TYPE_Q4_K>(args, nsm, stream); break;
+        case GGML_TYPE_Q5_K: launch_mmq_moe<GGML_TYPE_Q5_K>(args, nsm, stream); break;
+        default:
+            GGML_ABORT("fatal error");
     }
 }
 
 bool ggml_cuda_should_use_mmq_moe(const ggml_tensor * src0, const ggml_tensor * gate, const ggml_tensor * src1, const ggml_tensor * ids, const int device) {
     const ggml_cuda_device_info::cuda_device_info & info = ggml_cuda_info().devices[device];
-    if (!ids || src0->type != GGML_TYPE_Q4_K || ggml_cuda_highest_compiled_arch(info.cc) < GGML_CUDA_CC_AMPERE) {
+    if (!ids || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) || ggml_cuda_highest_compiled_arch(info.cc) < GGML_CUDA_CC_AMPERE) {
         return false;
     }
     const bool is_gb10 = info.cc == GGML_CUDA_CC_GB10;
@@ -398,13 +433,14 @@ bool ggml_cuda_should_use_mmq_moe(const ggml_tensor * src0, const ggml_tensor * 
         }
     }
 
-    // Few-row MMQ is faster up to 24 tokens. Above that the limits are measured: this kernel is always faster on Ampere and GB10, on discrete Ada
-    // and Blackwell the regular MMQ is as fast or faster with less than 2 tokens per expert, and on Blackwell with 32 tokens.
+    // Few-row MMQ is faster up to 24 tokens. Above that the limits are measured: this kernel is always faster on Ampere and GB10, discrete Ada
+    // needs some tokens per expert and Blackwell also enough tokens. Q5_K needs more of both than Q4_K.
+    const bool    is_q5_K      = src0->type == GGML_TYPE_Q5_K;
     const int64_t n_tokens     = src1->ne[2];
     const int64_t n_experts    = src0->ne[2];
     const int64_t n_rows_y     = n_tokens*ids->ne[0];
-    const int64_t n_tokens_min = info.cc >= GGML_CUDA_CC_BLACKWELL && !is_gb10 ? 64 : 25;
-    const int64_t n_rows_y_min = info.cc >= GGML_CUDA_CC_ADA_LOVELACE && !is_gb10 ? 2*n_experts : 0;
+    const int64_t n_tokens_min = info.cc >= GGML_CUDA_CC_BLACKWELL && !is_gb10 ? (is_q5_K ? 128 : 64) : 25;
+    const int64_t n_rows_y_min = info.cc >= GGML_CUDA_CC_ADA_LOVELACE && !is_gb10 ? (is_q5_K ? 6 : 2)*n_experts : 0;
     if (n_tokens < n_tokens_min || n_rows_y < n_rows_y_min) {
         return false;
     }

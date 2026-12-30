@@ -3,7 +3,7 @@
 #include "common-context.cuh"
 #include "mmq-config.cuh"
 
-// MMQ kernel for the Q4_K experts of MUL_MAT_ID, with an optional fused gate and GLU.
+// MMQ kernel for the Q4_K and Q5_K experts of MUL_MAT_ID, with an optional fused gate and GLU.
 
 // Tile width. The kernel only works on the columns with data, so one width is enough.
 static constexpr int GGML_CUDA_MMQ_MOE_J = 64;
