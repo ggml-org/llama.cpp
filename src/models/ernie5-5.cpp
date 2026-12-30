@@ -311,9 +311,9 @@ llama_model_ernie5_5::graph::mla_qk llama_model_ernie5_5::graph::build_mla_qk(
     kv_c = build_norm(kv_c, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(kv_c, "kv_cmpr", il);
 
-    // plain interleaved RoPE at rope_theta, no YaRN (that is HCA only)
-    q_pe = ggml_rope_ext(ctx0, q_pe, inp_pos, nullptr, n_embd_rope, rope_type, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-    k_pe = ggml_rope_ext(ctx0, k_pe, inp_pos, nullptr, n_embd_rope, rope_type, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    // MLA layers are not SWA, so get_rope_params uses the plain rope_theta with no YaRN
+    q_pe = build_rope(q_pe, inp_pos, il);
+    k_pe = build_rope(k_pe, inp_pos, il);
     cb(q_pe, "q_pe", il);
     cb(k_pe, "k_pe", il);
 
@@ -331,7 +331,7 @@ llama_model_ernie5_5::graph::mla_qk llama_model_ernie5_5::graph::build_mla_qk(
     ggml_tensor * idx_k = build_lora_mm(layer.indexer_attn_k, cur);
     idx_k = build_norm(idx_k, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
     idx_k = ggml_reshape_3d(ctx0, idx_k, n_embd_idx, 1, nt);
-    idx_k = ggml_rope_ext(ctx0, idx_k, inp_pos, nullptr, n_embd_rope, LLAMA_ROPE_TYPE_NEOX, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    idx_k = build_rope_indexer(idx_k, inp_pos, il);
     cb(idx_k, "indexer_k", il);
 
     kv_c = ggml_reshape_3d(ctx0, kv_c, kv_lora_rank, 1, nt);
@@ -367,7 +367,7 @@ ggml_tensor * llama_model_ernie5_5::graph::build_mla_top_k(
 
     ggml_tensor * idx_q = build_lora_mm(layer.indexer_attn_q_b, q_c);
     idx_q = ggml_reshape_3d(ctx0, idx_q, n_embd_idx, n_idx_head, nt);
-    idx_q = ggml_rope_ext(ctx0, idx_q, inp_pos, nullptr, n_embd_rope, LLAMA_ROPE_TYPE_NEOX, 0, freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    idx_q = build_rope_indexer(idx_q, inp_pos, il);
     cb(idx_q, "indexer_q", il);
 
     ggml_tensor * idx_w = build_lora_mm(layer.indexer_proj, cur);
@@ -743,9 +743,13 @@ llama_model_ernie5_5::graph_mtp::graph_mtp(const llm_graph_params & params) :
     inpL = ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]);
 
     // the next draft step reads this block's state in place of the trunk's fused states
+    const int64_t n_target = (int64_t) model.target_layer_ids.size();
     ggml_tensor * mean = build_hc_mean(inpL);
-    ggml_tensor * h_nextn = ggml_pad(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, mean, mean, 0), mean, 0),
-            (int) (n_embd*hc - 3*n_embd), 0, 0, 0);
+    ggml_tensor * h_nextn = mean;
+    for (int64_t i = 1; i < n_target; ++i) {
+        h_nextn = ggml_concat(ctx0, h_nextn, mean, 0);
+    }
+    h_nextn = ggml_pad(ctx0, h_nextn, (int) (n_embd*hc - n_target*n_embd), 0, 0, 0);
     cb(h_nextn, "h_nextn", -1);
     res->t_h_nextn = h_nextn;
 

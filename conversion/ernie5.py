@@ -16,18 +16,22 @@ from .base import LazyTorchTensor, ModelBase, TextModel, gguf, logger
 @ModelBase.example("baidu/ERNIE-5.5-Flash-Base-BF16")
 class Ernie5_5Model(TextModel):
     """
-    ERNIE 5.5 (`ernie5_5_moe`): a DeepSeek-V4 hybrid. Most layers are V4 HCA layers (compress ratio 128
-    with a 128-token window) with a sigmoid output gate and a VHA head mix; the layers with a negative
-    compress ratio are MLA layers with a DSA indexer instead. mHC with 4 streams, one dense layer, then
-    latent MoE layers (split-feature sigmoid routing, a learned per-expert scale, situ experts), and a
-    MultiMax transform on the logits.
+    ERNIE 5.5 (`ernie5_5_moe`): a DeepSeek-V4 hybrid. Most layers are V4 HCA
+    layers (compress ratio 128 with a 128-token window) with a sigmoid output
+    gate and a VHA head mix; the layers with a negative compress ratio are MLA
+    layers with a DSA indexer instead. mHC with 4 streams, one dense layer, then
+    latent MoE layers (split-feature sigmoid routing, a learned per-expert
+    scale, situ experts), and a MultiMax transform on the logits.
 
-    The HCA layers are written as the SWA kind (head 512, K=V) and the MLA layers as the full kind
-    (K = kv latent + rope = 576, V = latent 512), so both live in the DSV4 raw cache.
+    The HCA layers are written as the SWA kind (head 512, K=V) and the MLA
+    layers as the full kind (K = kv latent + rope = 576, V = latent 512), so
+    both live in the DSV4 raw cache.
 
-    The first draft layer (model.mtp.0, an HCA layer without the compressor) is kept as the NextN block at
-    blk.{num_hidden_layers} unless --no-mtp. It takes the concatenated trunk states of target_layers as its
-    input through feature_proj, and has its own mHC head. Later draft stages and the markov head are dropped.
+    The first draft layer (model.mtp.0, an HCA layer without the compressor) is
+    kept as the NextN block at blk.{num_hidden_layers} unless --no-mtp. It takes
+    the concatenated trunk states of target_layers as its input through
+    feature_proj, and has its own mHC head. Later draft stages and the markov
+    head are dropped.
     """
     model_arch = gguf.MODEL_ARCH.ERNIE5_5
     supports_mtp_export = True
