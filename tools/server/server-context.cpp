@@ -437,7 +437,7 @@ struct server_slot {
     uint64_t     preempt_epoch = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
-        if (prompt.tokens.size() == 0) {
+        if (prompt.tokens.empty() || prompt_cache.contains(prompt)) {
             return false;
         }
 
@@ -2114,9 +2114,8 @@ private:
 
         for (auto & slot : slots) {
             if (slot.id != id_slot_keep && !slot.is_processing()) {
-                SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-
                 if (slot.prompt_save(*prompt_cache)) {
+                    SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }

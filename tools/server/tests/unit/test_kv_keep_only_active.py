@@ -109,6 +109,41 @@ def test_clear_and_restore():
     assert res.body[1].get("n_prompt_tokens", 0) == 0
 
 
+def test_cached_idle_slot_is_not_saved_again():
+    global server
+    server.kv_unified = False
+    server.start()
+    log = LogReader(server.log_path)
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": LONG_PROMPT,
+        "id_slot": 0,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "The quick brown fox",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    log.wait_for_tag("__TEST_TAG_CACHE_IDLE_SLOT__")
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Another prompt",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    server.stop()
+    with open(server.log_path) as f:
+        content = f.read()
+    assert content.count("saving idle slot to prompt cache") == 1
+    assert "prompt is already in the cache, skipping" not in content
+
+
 @pytest.mark.parametrize("n_slots,n_ctx,cache_ram,n_tokens_a,n_tokens_b", [
     (2, 512, 100, 350, 300),
     (3, 512, 100, 350, 300),
