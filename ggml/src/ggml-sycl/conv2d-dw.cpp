@@ -8,6 +8,7 @@ struct conv2d_dw_params {
     int padding_x, padding_y;
     int dilation_x, dilation_y;
     int channels, batches;
+    sycl::uint3 out_w_fd, out_h_fd, channels_fd, dilation_x_fd, dilation_y_fd;
 };
 
 struct conv2d_dw_kernel_bounds {
@@ -18,12 +19,14 @@ struct conv2d_dw_kernel_bounds {
 static inline conv2d_dw_kernel_bounds dw_calculate_kernel_bounds(int out_x, int out_y,
                                                                   const conv2d_dw_params & p) {
     conv2d_dw_kernel_bounds bounds;
-    bounds.y_min = sycl::max(0, (p.padding_y - out_y * p.stride_y + p.dilation_y - 1) / p.dilation_y);
-    bounds.y_max = sycl::min(p.kernel_h,
-                             (p.in_h + p.padding_y - out_y * p.stride_y + p.dilation_y - 1) / p.dilation_y);
-    bounds.x_min = sycl::max(0, (p.padding_x - out_x * p.stride_x + p.dilation_x - 1) / p.dilation_x);
-    bounds.x_max = sycl::min(p.kernel_w,
-                             (p.in_w + p.padding_x - out_x * p.stride_x + p.dilation_x - 1) / p.dilation_x);
+    // a negative dividend gives an empty range or 0, as 0 does
+    const auto div = [](int n, const sycl::uint3 & d) { return (int) fastdiv((uint32_t) sycl::max(0, n), d); };
+    const int  y   = p.padding_y - out_y * p.stride_y + p.dilation_y - 1;
+    const int  x   = p.padding_x - out_x * p.stride_x + p.dilation_x - 1;
+    bounds.y_min = div(y, p.dilation_y_fd);
+    bounds.y_max = sycl::min(p.kernel_h, div(p.in_h + y, p.dilation_y_fd));
+    bounds.x_min = div(x, p.dilation_x_fd);
+    bounds.x_max = sycl::min(p.kernel_w, div(p.in_w + x, p.dilation_x_fd));
     return bounds;
 }
 
@@ -44,10 +47,13 @@ struct dw_whcn_layout {
     }
     static void unpack_indices(int global_idx, const conv2d_dw_params & p,
                                int & n, int & c, int & out_y, int & out_x) {
-        out_x  = global_idx % p.out_w;
-        out_y  = (global_idx / p.out_w) % p.out_h;
-        c      = (global_idx / (p.out_w * p.out_h)) % p.channels;
-        n      = global_idx / (p.out_w * p.out_h * p.channels);
+        const sycl::uint2 dx = fast_div_modulo((uint32_t) global_idx, p.out_w_fd);
+        const sycl::uint2 dy = fast_div_modulo(dx.x(), p.out_h_fd);
+        const sycl::uint2 dc = fast_div_modulo(dy.x(), p.channels_fd);
+        out_x  = dx.y();
+        out_y  = dy.y();
+        c      = dc.y();
+        n      = dc.x();
     }
 };
 
@@ -64,10 +70,13 @@ struct dw_cwhn_layout {
     }
     static void unpack_indices(int global_idx, const conv2d_dw_params & p,
                                int & n, int & c, int & out_y, int & out_x) {
-        c      = global_idx % p.channels;
-        out_x  = (global_idx / p.channels) % p.out_w;
-        out_y  = (global_idx / (p.channels * p.out_w)) % p.out_h;
-        n      = global_idx / (p.channels * p.out_w * p.out_h);
+        const sycl::uint2 dc = fast_div_modulo((uint32_t) global_idx, p.channels_fd);
+        const sycl::uint2 dx = fast_div_modulo(dc.x(), p.out_w_fd);
+        const sycl::uint2 dy = fast_div_modulo(dx.x(), p.out_h_fd);
+        c      = dc.y();
+        out_x  = dx.y();
+        out_y  = dy.y();
+        n      = dy.x();
     }
 };
 
@@ -156,7 +165,10 @@ void ggml_sycl_op_conv2d_dw(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 
     const conv2d_dw_params params = { in_w, in_h, out_w, out_h, kernel_w, kernel_h,
                                       stride_x, stride_y, padding_x, padding_y,
-                                      dilation_x, dilation_y, channels, batches };
+                                      dilation_x, dilation_y, channels, batches,
+                                      init_fastdiv_values(out_w), init_fastdiv_values(out_h),
+                                      init_fastdiv_values(channels), init_fastdiv_values(dilation_x),
+                                      init_fastdiv_values(dilation_y) };
 
     const queue_ptr stream = ctx.stream();
 

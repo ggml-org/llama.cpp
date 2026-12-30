@@ -18,23 +18,17 @@ static inline void ggml_sycl_conv3d_write_output(
     const int64_t dst_nb1 = dst->nb[1];
     const int64_t dst_nb2 = dst->nb[2];
     const int64_t dst_nb3 = dst->nb[3];
-    const int64_t total = patch_total * oc;
-    const int64_t block_size = 256;
-    const int64_t num_work_items = ((total + block_size - 1) / block_size) * block_size;
+    const int64_t n_batch = patch_total / (dst_w * dst_h * dst_d);
 
-    stream->parallel_for(sycl::range<1>(num_work_items), [=](sycl::id<1> id) {
-        const int64_t i = id[0];
-        if (i >= total) {
-            return;
-        }
-
-        const int64_t patch_idx = i / oc;
-        const int64_t out_ch = i % oc;
-        const int64_t p_in_batch = patch_idx % (dst_w * dst_h * dst_d);
-        const int64_t batch_idx = patch_idx / (dst_w * dst_h * dst_d);
-        const int64_t dst_z = p_in_batch / (dst_w * dst_h);
-        const int64_t dst_y = (p_in_batch % (dst_w * dst_h)) / dst_w;
-        const int64_t dst_x = p_in_batch % dst_w;
+    const sycl::uint3 oc_fd    = init_fastdiv_values(oc);
+    const sycl::uint3 dst_h_fd = init_fastdiv_values(dst_h);
+    stream->parallel_for(sycl::range<3>(n_batch * oc, dst_d * dst_h, dst_w), [=](sycl::id<3> id) {
+        const int64_t batch_idx = fastdiv((uint32_t) id[0], oc_fd);
+        const int64_t dst_z = fastdiv((uint32_t) id[1], dst_h_fd);
+        const int64_t out_ch = id[0] - batch_idx * oc;
+        const int64_t dst_y = id[1] - dst_z * dst_h;
+        const int64_t dst_x = id[2];
+        const int64_t patch_idx = (batch_idx * dst_d * dst_h + id[1]) * dst_w + dst_x;
         const int64_t ocn_idx = batch_idx * oc + out_ch;
 
         const int64_t dst_offset = dst_x * dst_nb0 + dst_y * dst_nb1 + dst_z * dst_nb2 + ocn_idx * dst_nb3;
@@ -137,34 +131,31 @@ void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t PH = dst->ne[1];
     const int64_t PD = dst->ne[2];
 
+    const sycl::uint3 KW_fd = init_fastdiv_values(KW), KH_fd = init_fastdiv_values(KH), KD_fd = init_fastdiv_values(KD);
+    const sycl::uint3 PW_fd = init_fastdiv_values(PW), PH_fd = init_fastdiv_values(PH), PD_fd = init_fastdiv_values(PD);
+
     // Pack A (with inline im2col): for each (row, col) in k x m matrix
-    const int64_t A_total = (int64_t)k * m;
-    const int64_t A_block_size = 256;
-    const int64_t A_num_work = ((A_total + A_block_size - 1) / A_block_size) * A_block_size;
-
-    stream->parallel_for(sycl::range<1>(A_num_work), [=](sycl::id<1> id) {
-        const int64_t t = id[0];
-        if (t >= A_total) return;
-
-        const int64_t row = t % k;
-        const int64_t col = t / k;
+    stream->parallel_for(sycl::range<2>(m, k), [=](sycl::id<2> id) {
+        const int64_t row = id[1];
+        const int64_t col = id[0];
 
         // Inline im2col for this element
-        const int64_t k_index = row;
-        const int64_t patch_idx = col;
+        const uint32_t k_index = row;
+        const uint32_t patch_idx = col;
 
-        const int64_t ic = k_index / (KD * KH * KW);
-        const int64_t rem = k_index - ic * (KD * KH * KW);
-        const int64_t kz = rem / (KH * KW);
-        const int64_t rem2 = rem - kz * (KH * KW);
-        const int64_t ky = rem2 / KW;
-        const int64_t kx = rem2 % KW;
+        const uint32_t k_plane = fastdiv(k_index, KW_fd);
+        const uint32_t k_slice = fastdiv(k_plane, KH_fd);
+        const uint32_t p_plane = fastdiv(patch_idx, PW_fd);
+        const uint32_t p_slice = fastdiv(p_plane, PH_fd);
+        const int64_t ic = fastdiv(k_slice, KD_fd);
+        const int64_t batch_idx = fastdiv(p_slice, PD_fd);
+        const int64_t kz = k_slice - ic * KD;
+        const int64_t ky = k_plane - k_slice * KH;
+        const int64_t kx = k_index - k_plane * KW;
 
-        const int64_t p_in_batch = patch_idx % (PW * PH * PD);
-        const int64_t batch_idx = patch_idx / (PW * PH * PD);
-        const int64_t dst_z = p_in_batch / (PW * PH);
-        const int64_t dst_y = (p_in_batch % (PW * PH)) / PW;
-        const int64_t dst_x = p_in_batch % PW;
+        const int64_t dst_z = p_slice - batch_idx * PD;
+        const int64_t dst_y = p_plane - p_slice * PH;
+        const int64_t dst_x = patch_idx - p_plane * PW;
 
         const int64_t sx = dst_x * s0 + kx * d0 - p0;
         const int64_t sy = dst_y * s1 + ky * d1 - p1;
@@ -180,16 +171,9 @@ void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     });
 
     // Pack B: for each (row, col) in k x n_gemm matrix
-    const int64_t B_total = (int64_t)k * n_gemm;
-    const int64_t B_block_size = 256;
-    const int64_t B_num_work = ((B_total + B_block_size - 1) / B_block_size) * B_block_size;
-
-    stream->parallel_for(sycl::range<1>(B_num_work), [=](sycl::id<1> id) {
-        const int64_t t = id[0];
-        if (t >= B_total) return;
-
-        const int64_t row = t % k;
-        const int64_t col = t / k;
+    stream->parallel_for(sycl::range<2>(n_gemm, k), [=](sycl::id<2> id) {
+        const int64_t row = id[1];
+        const int64_t col = id[0];
         const char * src_ptr = src0_base + row * src0_packed_nb0 + col * src0_packed_nb1;
         float v;
         if (src0_is_f32) {

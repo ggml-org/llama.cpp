@@ -11,6 +11,7 @@ struct conv2d_params {
     const int64_t IC, OC;
     const int64_t B;
     const int64_t TOTAL;
+    const sycl::uint3 OW_fd, OH_fd, OC_fd, DL_X_fd, DL_Y_fd;
 };
 
 struct conv2d_kernel_bounds {
@@ -28,10 +29,12 @@ static inline int64_t conv2d_min64(int64_t a, int64_t b) {
 
 static inline conv2d_kernel_bounds calculate_kernel_bounds(int64_t out_x, int64_t out_y, const conv2d_params & P) {
     conv2d_kernel_bounds bounds;
-    bounds.y_min = conv2d_max64(0, (P.PD_Y - out_y * P.ST_Y + P.DL_Y - 1) / P.DL_Y);
-    bounds.y_max = conv2d_min64(P.KH, (P.IH + P.PD_Y - out_y * P.ST_Y + P.DL_Y - 1) / P.DL_Y);
-    bounds.x_min = conv2d_max64(0, (P.PD_X - out_x * P.ST_X + P.DL_X - 1) / P.DL_X);
-    bounds.x_max = conv2d_min64(P.KW, (P.IW + P.PD_X - out_x * P.ST_X + P.DL_X - 1) / P.DL_X);
+    // a negative dividend gives an empty range or 0, as 0 does
+    const auto div = [](int64_t n, const sycl::uint3 & d) { return (int64_t) fastdiv((uint32_t) conv2d_max64(0, n), d); };
+    bounds.y_min = div(P.PD_Y - out_y * P.ST_Y + P.DL_Y - 1, P.DL_Y_fd);
+    bounds.y_max = conv2d_min64(P.KH, div(P.IH + P.PD_Y - out_y * P.ST_Y + P.DL_Y - 1, P.DL_Y_fd));
+    bounds.x_min = div(P.PD_X - out_x * P.ST_X + P.DL_X - 1, P.DL_X_fd);
+    bounds.x_max = conv2d_min64(P.KW, div(P.IW + P.PD_X - out_x * P.ST_X + P.DL_X - 1, P.DL_X_fd));
     return bounds;
 }
 
@@ -72,10 +75,13 @@ static void conv2d_kernel(const float * input, const T * kernel, float * output,
         return;
     }
 
-    const int64_t out_x  = global_idx % P.OW;
-    const int64_t out_y  = (global_idx / P.OW) % P.OH;
-    const int64_t c_out  = (global_idx / (P.OW * P.OH)) % P.OC;
-    const int64_t n      = global_idx / (P.OW * P.OH * P.OC);
+    // work-item ids are below 2^31
+    const uint32_t row   = fastdiv((uint32_t) global_idx, P.OW_fd);
+    const uint32_t plane = fastdiv(row, P.OH_fd);
+    const int64_t n      = fastdiv(plane, P.OC_fd);
+    const int64_t out_x  = global_idx - row * P.OW;
+    const int64_t out_y  = row - plane * P.OH;
+    const int64_t c_out  = plane - n * P.OC;
 
     float acc = 0.0f;
 
@@ -153,7 +159,9 @@ void ggml_sycl_op_conv2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int B  = input->ne[3];
 
     const int64_t     total  = (int64_t) B * OC * OH * OW;
-    const conv2d_params params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total };
+    const conv2d_params params = { IW, IH, OW, OH, KW, KH, ST_X, ST_Y, PD_X, PD_Y, DL_X, DL_Y, IC, OC, B, total,
+                                    init_fastdiv_values(OW), init_fastdiv_values(OH), init_fastdiv_values(OC),
+                                    init_fastdiv_values(DL_X), init_fastdiv_values(DL_Y) };
 
     if (cwhn_layout) {
         if (kernel->type == GGML_TYPE_F16) {

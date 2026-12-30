@@ -18,6 +18,7 @@ static void pool2d_nchw_kernel(
         const int ih, const int iw, const int oh, const int ow,
         const int kh, const int kw, const int sh, const int sw,
         const int ph, const int pw, const int parallel_elements,
+        const sycl::uint3 oh_fd, const sycl::uint3 ow_fd,
         const Ti* src, To* dst, const enum ggml_op_pool op,
         const sycl::nd_item<3> &item_ct1) {
         int idx = item_ct1.get_local_id(2) +
@@ -28,9 +29,11 @@ static void pool2d_nchw_kernel(
 
         const int I_HW = ih * iw;
         const int O_HW = oh * ow;
-        const int nc = idx / O_HW;
-        const int cur_oh = idx % O_HW / ow;
-        const int cur_ow = idx % O_HW % ow;
+        const sycl::uint2 dw = fast_div_modulo((uint32_t) idx, ow_fd);
+        const sycl::uint2 dh = fast_div_modulo(dw.x(), oh_fd);
+        const int nc = dh.x();
+        const int cur_oh = dh.y();
+        const int cur_ow = dw.y();
         const Ti* i_ptr = src + nc * I_HW;
         To* o_ptr = dst + nc * O_HW;
         const int start_h = cur_oh * sh - ph;
@@ -70,6 +73,7 @@ static void pool1d_ncw_kernel(
         const int iw, const int ow,
         const int k, const int s,
         const int p, const int parallel_elements,
+        const sycl::uint3 ow_fd,
         const Ti * src, To * dst, const enum ggml_op_pool op,
         const sycl::nd_item<3> & item_ct1) {
     int idx = item_ct1.get_local_id(2) +
@@ -78,8 +82,9 @@ static void pool1d_ncw_kernel(
         return;
     }
 
-    const int nc     = idx / ow;
-    const int cur_ow = idx % ow;
+    const sycl::uint2 dw = fast_div_modulo((uint32_t) idx, ow_fd);
+    const int nc     = dw.x();
+    const int cur_ow = dw.y();
     const Ti * i_ptr = src + nc * iw;
     To *       o_ptr = dst + nc * ow;
     const int  start = cur_ow * s - p;
@@ -141,13 +146,15 @@ void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int parallel_elements = N * OC * OH * OW;
     const int num_blocks = (parallel_elements + SYCL_POOL2D_BLOCK_SIZE - 1) / SYCL_POOL2D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
+    const sycl::uint3 oh_fd = init_fastdiv_values(OH);
+    const sycl::uint3 ow_fd = init_fastdiv_values(OW);
     main_stream->parallel_for(
         sycl::nd_range<3>(block_nums *
                               sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
                           sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
         [=](sycl::nd_item<3> item_ct1) {
             pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
-                               parallel_elements, src0_dd, dst_dd, op,
+                               parallel_elements, oh_fd, ow_fd, src0_dd, dst_dd, op,
                                item_ct1);
         });
 }
@@ -173,13 +180,14 @@ void ggml_sycl_op_pool1d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int parallel_elements = NC * OW;
     const int num_blocks = (parallel_elements + SYCL_POOL1D_BLOCK_SIZE - 1) / SYCL_POOL1D_BLOCK_SIZE;
     sycl::range<3> block_nums(1, 1, num_blocks);
+    const sycl::uint3 ow_fd = init_fastdiv_values(OW);
     main_stream->parallel_for(
         sycl::nd_range<3>(block_nums *
                               sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE),
                           sycl::range<3>(1, 1, SYCL_POOL1D_BLOCK_SIZE)),
         [=](sycl::nd_item<3> item_ct1) {
             pool1d_ncw_kernel(IW, OW, k0, s0, p0,
-                              parallel_elements, src0_dd, dst_dd, op,
+                              parallel_elements, ow_fd, src0_dd, dst_dd, op,
                               item_ct1);
         });
 }
