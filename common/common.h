@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_SOLOSPEC,       // SoloSpec draft LoRA
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -401,6 +402,23 @@ struct common_params_speculative_ngram_cache {
 };
 
 struct common_params_speculative {
+    bool solo_two_pass = false;
+
+    int32_t solo_rows() const;
+
+    bool requires_exclusive_decode() const { return use_solo() && !solo_two_pass; }
+    bool requires_logits() const { return use_solo(); }
+    bool required() const { return has_synth() || use_solo(); }
+
+    bool use_solo() const {
+        for (auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_SOLOSPEC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
     double synth_len = -1.0;
@@ -417,7 +435,8 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     bool has_dft() const {
-        return !draft.mparams.empty();
+        // SoloSpec uses the draft path for an adapter on the target model.
+        return !draft.mparams.empty() && !use_solo();
     }
 
     bool has_synth() const {

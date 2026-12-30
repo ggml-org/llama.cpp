@@ -1376,6 +1376,7 @@ void llama_batch_ext::clear() {
     embd  .clear();
     state .clear();
     span_types.clear();
+    solo = {};
     n_embd = 0;
     embd_tensor = nullptr;
 }
@@ -1718,6 +1719,14 @@ bool llama_batch_ext_set_pool_span(llama_batch_ext * batch, int32_t idx, int32_t
 
 bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, llama_pool_span_type type) {
     return batch->set_span_type(span, type);
+}
+
+bool llama_batch_ext_set_solospec(llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {
+    if (!batch || !adapter || !llama_solospec_rows(depth, draft_only)) {
+        return false;
+    }
+    batch->solo = {depth, adapter, draft_only};
+    return true;
 }
 
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
