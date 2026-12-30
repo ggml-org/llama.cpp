@@ -99,6 +99,7 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type);
 
 struct LLM_KV;
 struct llama_model_loader;
+struct llama_grammar_vocab_cache;
 
 struct llama_vocab {
     struct token_data {
@@ -215,6 +216,9 @@ struct llama_vocab {
 
     // use cached data
     const std::string & token_to_piece(llama_token token) const;
+
+    // lazily initialized vocab cache for fast grammar sampling
+    const llama_grammar_vocab_cache & grammar_cache() const;
 
     int32_t detokenize(
             const llama_token * tokens,

@@ -5,11 +5,205 @@
 #include "llama.h"
 
 #include "../src/llama-grammar.h"
+#include "../src/llama-vocab.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <cstdio>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
-int main()
+static void reference_grammar_apply(const llama_grammar & grammar, llama_token_data_array * cur_p) {
+    if (grammar.awaiting_trigger) {
+        return;
+    }
+
+    bool allow_eog = false;
+    for (const auto & stack : grammar.stacks) {
+        if (stack.empty()) {
+            allow_eog = true;
+            break;
+        }
+    }
+
+    std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
+    candidates_decoded.reserve(cur_p->size);
+
+    llama_grammar_candidates candidates_grammar;
+    candidates_grammar.reserve(cur_p->size);
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const llama_token id = cur_p->data[i].id;
+        const std::string & piece = grammar.vocab->token_to_piece(id);
+
+        if (grammar.vocab->is_eog(id)) {
+            if (!allow_eog) {
+                cur_p->data[i].logit = -INFINITY;
+            }
+        } else if (piece.empty() || piece[0] == 0) {
+            cur_p->data[i].logit = -INFINITY;
+        } else {
+            candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));
+            candidates_grammar.push_back({
+                i,
+                candidates_decoded.back().first.data(),
+                candidates_decoded.back().second,
+                id,
+                llama_grammar_is_opaque(grammar, id),
+            });
+        }
+    }
+
+    std::vector<uint8_t> accepted(candidates_grammar.size(), 0);
+    for (const auto & stack : grammar.stacks) {
+        const auto rej = llama_grammar_reject_candidates_for_stack(*grammar.rules, stack, candidates_grammar);
+        std::vector<uint8_t> rejected_here(cur_p->size, 0);
+        for (const auto & r : rej) {
+            rejected_here[r.index] = 1;
+        }
+        for (size_t ci = 0; ci < candidates_grammar.size(); ++ci) {
+            if (!rejected_here[candidates_grammar[ci].index]) {
+                accepted[ci] = 1;
+            }
+        }
+    }
+
+    for (size_t ci = 0; ci < candidates_grammar.size(); ++ci) {
+        if (!accepted[ci]) {
+            cur_p->data[candidates_grammar[ci].index].logit = -INFINITY;
+        }
+    }
+}
+
+static void assert_apply_parity(
+        const llama_grammar & grammar,
+        const std::vector<llama_token_data> & base) {
+    auto cur_ref = base;
+    auto cur_opt = base;
+    llama_token_data_array arr_ref = { cur_ref.data(), cur_ref.size(), -1, false };
+    llama_token_data_array arr_opt = { cur_opt.data(), cur_opt.size(), -1, false };
+
+    reference_grammar_apply(grammar, &arr_ref);
+    llama_grammar_apply_impl(grammar, &arr_opt);
+
+    for (size_t i = 0; i < base.size(); ++i) {
+        const bool ok_ref = cur_ref[i].logit > -INFINITY;
+        const bool ok_opt = cur_opt[i].logit > -INFINITY;
+        assert(ok_ref == ok_opt);
+    }
+}
+
+static void test_vocab_trie_parity(const char * vocab_path) {
+    llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+    llama_backend_init();
+
+    llama_model_params mp = llama_model_default_params();
+    mp.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(vocab_path, mp);
+    assert(model != nullptr);
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::vector<llama_token_data> full_base(n_vocab);
+    for (int i = 0; i < n_vocab; ++i) {
+        full_base[i] = { i, 0.0f, 0.0f };
+    }
+
+    // Exercise both cached-small (< 512) and trie (>= 512) paths with non-trivial ordering.
+    std::vector<llama_token_data> small_511;
+    std::vector<llama_token_data> edge_512;
+    small_511.reserve(511);
+    edge_512.reserve(512);
+    for (int i = 0; i < std::min(n_vocab, 512); ++i) {
+        llama_token id = (i * 97) % n_vocab;
+        if (i < 511) {
+            small_511.push_back({ id, 0.0f, 0.0f });
+        }
+        edge_512.push_back({ id, 0.0f, 0.0f });
+    }
+
+    struct case_spec {
+        const char * grammar;
+        const char * prefix;
+    };
+
+    const case_spec cases[] = {
+        {
+            "root ::= \"{\" ws \"\\\"name\\\"\" ws \":\" ws string ws \"}\"\n"
+            "string ::= \"\\\"\" ([^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" [\"\\\\/bfnrt])* \"\\\"\"\n"
+            "ws ::= [ \\t\\n]*\n",
+            "",
+        },
+        {
+            "root ::= \"{\" ws \"\\\"name\\\"\" ws \":\" ws string ws \"}\"\n"
+            "string ::= \"\\\"\" ([^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" [\"\\\\/bfnrt])* \"\\\"\"\n"
+            "ws ::= [ \\t\\n]*\n",
+            "{\"name\": \"",
+        },
+        {
+            "root ::= \"{\" ws \"\\\"name\\\"\" ws \":\" ws string ws \"}\"\n"
+            "string ::= \"\\\"\" ([^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" [\"\\\\/bfnrt])* \"\\\"\"\n"
+            "ws ::= [ \\t\\n]*\n",
+            "{\"name\": \"abc\\",
+        },
+        {
+            "root ::= (<[10]> | \"abc\" | !<[20-25]> \"x\") (\"end\" | <[30,35-40]>)?\n",
+            "",
+        },
+        {
+            "root ::= (<[10]> | \"abc\" | !<[20-25]> \"x\") (\"end\" | <[30,35-40]>)?\n",
+            "abc",
+        },
+        {
+            "root ::= .+ \"END\"\n",
+            "hi ",
+        },
+        {
+            "root ::= [^\\x00-\\x1F\"\\\\あ-ん]+ \"!\"\n",
+            "",
+        },
+        {
+            "root ::= \"\" | \"hello\" [0-9]+\n",
+            "",
+        },
+    };
+
+    for (const auto & tc : cases) {
+        llama_grammar * g = llama_grammar_init_impl(vocab, tc.grammar, "root", false, nullptr, 0, nullptr, 0);
+        assert(g != nullptr);
+        if (tc.prefix[0] != '\0') {
+            llama_grammar_accept_str(*g, tc.prefix);
+        }
+        assert_apply_parity(*g, full_base);
+        assert_apply_parity(*g, small_511);
+        assert_apply_parity(*g, edge_512);
+        llama_grammar_free_impl(g);
+    }
+
+    // Verify partial UTF-8 fallback parity.
+    for (int id = 0; id < n_vocab; ++id) {
+        if (vocab->is_eog(id)) {
+            continue;
+        }
+        const auto & p = vocab->token_to_piece(id);
+        if (p.size() == 1 && static_cast<uint8_t>(p[0]) >= 0xC2 && static_cast<uint8_t>(p[0]) <= 0xF4) {
+            const char * g_str = "root ::= [^\"\\\\\\x7F\\x00-\\x1F]+ \"\\\"\"\n";
+            llama_grammar * g = llama_grammar_init_impl(vocab, g_str, "root", false, nullptr, 0, nullptr, 0);
+            assert(g != nullptr);
+            llama_grammar_accept_impl(*g, id);
+            assert_apply_parity(*g, full_base);
+            llama_grammar_free_impl(g);
+            break;
+        }
+    }
+
+    llama_model_free(model);
+}
+
+int main(int argc, char ** argv)
 {
     llama_grammar_parser parsed_grammar;
 
@@ -401,6 +595,10 @@ int main()
     }
 
     llama_grammar_free_impl(grammar);
+
+    if (argc > 1) {
+        test_vocab_trie_parity(argv[1]);
+    }
 
     return 0;
 }

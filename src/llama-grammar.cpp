@@ -7,10 +7,13 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 #define MAX_REPETITION_THRESHOLD 2000
 #define GRAMMAR_RECURSIVE_LIMIT 256
@@ -1681,6 +1684,696 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
     return new llama_grammar(grammar);
 }
 
+//
+// vocab-level decoded token cache and compact CSR codepoint prefix trie
+//
+
+struct llama_grammar_vocab_cache {
+    static constexpr uint8_t FLAG_EOG          = 1u << 0;
+    static constexpr uint8_t FLAG_EMPTY        = 1u << 1;
+    static constexpr uint8_t FLAG_INVALID_UTF8 = 1u << 2;
+
+    static constexpr uint8_t SUB_HAS_NON_ASCII = 1u << 0;
+    static constexpr uint8_t SUB_HAS_PARTIAL   = 1u << 1;
+
+    struct token_entry {
+        uint32_t           cp_offset    = 0;
+        llama_partial_utf8 partial_utf8 = { 0, 0 };
+        uint8_t            flags        = 0;
+    };
+
+    struct partial_token {
+        llama_token        id;
+        llama_partial_utf8 partial_utf8;
+    };
+
+    struct trie_edge {
+        uint32_t chr;
+        uint32_t child;
+    };
+
+    struct trie_node {
+        uint32_t edge_begin     = 0;
+        uint32_t edge_end       = 0;
+        uint32_t complete_begin = 0;
+        uint32_t complete_end   = 0;
+        uint32_t sub_end        = 0;
+        uint32_t partial_begin  = 0;
+        uint32_t partial_end    = 0;
+        uint64_t sub_ascii_lo   = 0;
+        uint64_t sub_ascii_hi   = 0;
+        uint8_t  sub_flags      = 0;
+    };
+
+    uint32_t n_tokens = 0;
+
+    std::vector<token_entry>   tokens;
+    std::vector<uint32_t>      code_points_data;
+
+    std::vector<trie_node>     nodes;
+    std::vector<trie_edge>     edges;
+    std::vector<llama_token>   trie_tokens;
+    std::vector<partial_token> partial_tokens;
+
+    uint32_t root_ascii_child[128];
+};
+
+static inline uint32_t ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_ctzll(x));
+#else
+    uint32_t n = 0;
+    while ((x & 1ULL) == 0) {
+        x >>= 1;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+static inline uint32_t popcount64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_popcountll(x));
+#else
+    uint32_t c = 0;
+    while (x) {
+        x &= x - 1;
+        ++c;
+    }
+    return c;
+#endif
+}
+
+struct llama_grammar_vocab_cache * llama_grammar_vocab_cache_init(const struct llama_vocab & vocab) {
+    auto * cache = new llama_grammar_vocab_cache();
+    const uint32_t n_tokens = vocab.n_tokens();
+    cache->n_tokens = n_tokens;
+    cache->tokens.resize(n_tokens);
+    cache->code_points_data.reserve(static_cast<size_t>(n_tokens) * 6);
+    std::fill_n(cache->root_ascii_child, 128, UINT32_MAX);
+
+    std::vector<llama_token> valid_ids;
+    valid_ids.reserve(n_tokens);
+
+    for (uint32_t id = 0; id < n_tokens; ++id) {
+        const llama_token tok = static_cast<llama_token>(id);
+        auto & entry = cache->tokens[id];
+
+        if (vocab.is_eog(tok)) {
+            entry.flags = llama_grammar_vocab_cache::FLAG_EOG;
+            continue;
+        }
+
+        const std::string & piece = vocab.token_to_piece(tok);
+        if (piece.empty() || piece[0] == 0) {
+            entry.flags = llama_grammar_vocab_cache::FLAG_EMPTY;
+            continue;
+        }
+
+        auto decoded = llama_grammar_decode_utf8(piece, { 0, 0 });
+        entry.cp_offset    = static_cast<uint32_t>(cache->code_points_data.size());
+        entry.partial_utf8 = decoded.second;
+        cache->code_points_data.insert(
+            cache->code_points_data.end(),
+            decoded.first.begin(),
+            decoded.first.end());
+
+        if (decoded.second.n_remain < 0) {
+            entry.flags = llama_grammar_vocab_cache::FLAG_INVALID_UTF8;
+            continue;
+        }
+
+        valid_ids.push_back(tok);
+    }
+
+    // Sort valid tokens lexicographically by their null-terminated decoded code points.
+    // A lexicographically sorted sequence directly induces DFS preorder for the trie.
+    const auto & tokens_ref = cache->tokens;
+    const auto & cp_data    = cache->code_points_data;
+    std::sort(valid_ids.begin(), valid_ids.end(), [&](llama_token a, llama_token b) {
+        const uint32_t * pa = cp_data.data() + tokens_ref[a].cp_offset;
+        const uint32_t * pb = cp_data.data() + tokens_ref[b].cp_offset;
+        while (*pa == *pb && *pa != 0) {
+            ++pa;
+            ++pb;
+        }
+        if (*pa != *pb) {
+            return *pa < *pb;
+        }
+        return a < b;
+    });
+
+    cache->nodes.reserve(valid_ids.size() * 2 + 1);
+    cache->edges.reserve(valid_ids.size() * 2);
+    cache->trie_tokens.reserve(valid_ids.size());
+
+    cache->nodes.emplace_back(); // node 0 = root
+
+    struct build_frame {
+        uint32_t node_id;
+        uint32_t depth;
+        uint32_t lo;
+        uint32_t hi;
+        bool     close;
+    };
+
+    std::vector<build_frame> stack;
+    stack.reserve(256);
+    stack.push_back({ 0, 0, 0, static_cast<uint32_t>(valid_ids.size()), false });
+
+    std::vector<build_frame> children_tmp;
+    children_tmp.reserve(64);
+
+    while (!stack.empty()) {
+        const build_frame f = stack.back();
+        stack.pop_back();
+
+        if (f.close) {
+            cache->nodes[f.node_id].sub_end = static_cast<uint32_t>(cache->trie_tokens.size());
+            continue;
+        }
+
+        const uint32_t complete_begin = static_cast<uint32_t>(cache->trie_tokens.size());
+        const uint32_t partial_begin  = static_cast<uint32_t>(cache->partial_tokens.size());
+
+        // Tokens whose code_points end at f.depth come first because 0 < any non-zero code point.
+        uint32_t pos = f.lo;
+        while (pos < f.hi) {
+            const llama_token id = valid_ids[pos];
+            const uint32_t cp = cp_data[tokens_ref[id].cp_offset + f.depth];
+            if (cp != 0) {
+                break;
+            }
+            if (tokens_ref[id].partial_utf8.n_remain == 0) {
+                cache->trie_tokens.push_back(id);
+            } else {
+                cache->partial_tokens.push_back({ id, tokens_ref[id].partial_utf8 });
+            }
+            ++pos;
+        }
+
+        const uint32_t complete_end = static_cast<uint32_t>(cache->trie_tokens.size());
+        const uint32_t partial_end  = static_cast<uint32_t>(cache->partial_tokens.size());
+
+        const uint32_t edge_begin = static_cast<uint32_t>(cache->edges.size());
+        children_tmp.clear();
+
+        while (pos < f.hi) {
+            const uint32_t chr = cp_data[tokens_ref[valid_ids[pos]].cp_offset + f.depth];
+            const uint32_t group_lo = pos;
+            ++pos;
+            while (pos < f.hi && cp_data[tokens_ref[valid_ids[pos]].cp_offset + f.depth] == chr) {
+                ++pos;
+            }
+            const uint32_t child_id = static_cast<uint32_t>(cache->nodes.size());
+            cache->nodes.emplace_back();
+            cache->edges.push_back({ chr, child_id });
+            if (f.node_id == 0 && chr < 128) {
+                cache->root_ascii_child[chr] = child_id;
+            }
+            children_tmp.push_back({ child_id, f.depth + 1, group_lo, pos, false });
+        }
+
+        const uint32_t edge_end = static_cast<uint32_t>(cache->edges.size());
+
+        auto & nd = cache->nodes[f.node_id];
+        nd.edge_begin     = edge_begin;
+        nd.edge_end       = edge_end;
+        nd.complete_begin = complete_begin;
+        nd.complete_end   = complete_end;
+        nd.sub_end        = complete_end;
+        nd.partial_begin  = partial_begin;
+        nd.partial_end    = partial_end;
+
+        if (!children_tmp.empty()) {
+            stack.push_back({ f.node_id, f.depth, 0, 0, true });
+            for (size_t ci = children_tmp.size(); ci-- > 0; ) {
+                stack.push_back(children_tmp[ci]);
+            }
+        }
+    }
+
+    // Bottom-up propagation of subtree character summaries.
+    // Every child_id > parent_id by construction, so reverse index order is postorder.
+    for (size_t u = cache->nodes.size(); u-- > 0; ) {
+        auto & nd = cache->nodes[u];
+        uint64_t alo = 0;
+        uint64_t ahi = 0;
+        uint8_t  sflags = (nd.partial_begin < nd.partial_end) ? llama_grammar_vocab_cache::SUB_HAS_PARTIAL : 0;
+
+        for (uint32_t ei = nd.edge_begin; ei < nd.edge_end; ++ei) {
+            const auto & e = cache->edges[ei];
+            if (e.chr < 64) {
+                alo |= (1ULL << e.chr);
+            } else if (e.chr < 128) {
+                ahi |= (1ULL << (e.chr - 64));
+            } else {
+                sflags |= llama_grammar_vocab_cache::SUB_HAS_NON_ASCII;
+            }
+            const auto & ch = cache->nodes[e.child];
+            alo    |= ch.sub_ascii_lo;
+            ahi    |= ch.sub_ascii_hi;
+            sflags |= ch.sub_flags;
+        }
+
+        nd.sub_ascii_lo = alo;
+        nd.sub_ascii_hi = ahi;
+        nd.sub_flags    = sflags;
+    }
+
+    return cache;
+}
+
+void llama_grammar_vocab_cache_free(struct llama_grammar_vocab_cache * cache) {
+    delete cache;
+}
+
+namespace {
+
+struct char_matcher {
+    uint64_t                      ascii_lo           = 0;
+    uint64_t                      ascii_hi           = 0;
+    const llama_grammar_element * pos                = nullptr;
+    const llama_grammar_element * after              = nullptr;
+    bool                          is_positive        = false;
+    bool                          is_any             = false;
+    bool                          has_non_ascii_spec = false;
+
+    bool all_non_ascii_allowed() const {
+        if (is_any) {
+            return true;
+        }
+        return !is_positive && !has_non_ascii_spec;
+    }
+
+    inline bool match(uint32_t chr) const {
+        if (chr < 64) {
+            return ((ascii_lo >> chr) & 1ULL) != 0;
+        }
+        if (chr < 128) {
+            return ((ascii_hi >> (chr - 64)) & 1ULL) != 0;
+        }
+        if (is_any) {
+            return true;
+        }
+        if (!has_non_ascii_spec) {
+            return !is_positive;
+        }
+        return llama_grammar_match_char(pos, chr).first;
+    }
+};
+
+static char_matcher compile_char_matcher(const llama_grammar_element * pos) {
+    char_matcher m;
+    m.pos         = pos;
+    m.is_any      = (pos->type == LLAMA_GRETYPE_CHAR_ANY);
+    m.is_positive = (pos->type == LLAMA_GRETYPE_CHAR || m.is_any);
+    GGML_ASSERT(m.is_positive || pos->type == LLAMA_GRETYPE_CHAR_NOT);
+
+    if (m.is_any) {
+        m.ascii_lo = ~0ULL;
+        m.ascii_hi = ~0ULL;
+        m.after    = llama_grammar_match_char(pos, 0).second;
+        return m;
+    }
+
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    const llama_grammar_element * p = pos;
+    do {
+        uint32_t a = p->value;
+        uint32_t b = a;
+        if (p[1].type == LLAMA_GRETYPE_CHAR_RNG_UPPER) {
+            b = p[1].value;
+            p += 2;
+        } else {
+            p += 1;
+        }
+        if (a <= b) {
+            if (b >= 128) {
+                m.has_non_ascii_spec = true;
+            }
+            if (a < 128) {
+                const uint32_t hi_cap = std::min<uint32_t>(b, 127);
+                for (uint32_t c = a; c <= hi_cap; ++c) {
+                    if (c < 64) {
+                        lo |= (1ULL << c);
+                    } else {
+                        hi |= (1ULL << (c - 64));
+                    }
+                }
+            }
+        }
+    } while (p->type == LLAMA_GRETYPE_CHAR_ALT);
+
+    m.after    = p;
+    m.ascii_lo = m.is_positive ? lo : ~lo;
+    m.ascii_hi = m.is_positive ? hi : ~hi;
+    return m;
+}
+
+struct grammar_stack_hash {
+    size_t operator()(const llama_grammar_stack & s) const {
+        size_t h = 14695981039346656037ULL;
+        for (const auto * p : s) {
+            h ^= std::hash<const void *>{}(p);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+};
+
+struct trie_eval_scratch {
+    uint32_t                                   gen = 0;
+    std::vector<uint32_t>                      accepted_gen;
+    std::vector<uint32_t>                      full_node_gen;
+    std::vector<uint32_t>                      vis_node_gen;
+    std::vector<uint64_t>                      vis_state_mask;
+    std::vector<std::pair<uint32_t, uint32_t>> work;
+
+    void prepare(uint32_t n_tokens, uint32_t n_nodes) {
+        if (accepted_gen.size() < n_tokens) {
+            accepted_gen.assign(n_tokens, 0);
+        }
+        if (full_node_gen.size() < n_nodes) {
+            full_node_gen.assign(n_nodes, 0);
+            vis_node_gen.assign(n_nodes, 0);
+            vis_state_mask.assign(n_nodes, 0);
+        }
+        ++gen;
+        if (gen == 0) {
+            std::fill(accepted_gen.begin(), accepted_gen.end(), 0);
+            std::fill(full_node_gen.begin(), full_node_gen.end(), 0);
+            std::fill(vis_node_gen.begin(), vis_node_gen.end(), 0);
+            gen = 1;
+        }
+        work.clear();
+    }
+};
+
+} // namespace
+
+static void llama_grammar_apply_trie(
+        const llama_grammar             & grammar,
+        const llama_grammar_vocab_cache & cache,
+              bool                        allow_eog,
+              llama_token_data_array    * cur_p) {
+    GGML_ASSERT(!grammar.stacks.empty());
+
+    const auto & rules = *grammar.rules;
+
+    thread_local trie_eval_scratch scratch;
+    scratch.prepare(cache.n_tokens, static_cast<uint32_t>(cache.nodes.size()));
+    const uint32_t gen = scratch.gen;
+
+    struct state_info {
+        llama_grammar_stack   stack;
+        bool                  is_accept_only = false;
+        bool                  is_self_loop   = false;
+        bool                  next_computed  = false;
+        char_matcher          matcher;
+        std::vector<uint32_t> next_state_ids;
+    };
+
+    std::vector<state_info> states;
+    states.reserve(32);
+    std::unordered_map<llama_grammar_stack, uint32_t, grammar_stack_hash> state_map;
+    state_map.reserve(64);
+
+    auto get_or_add_state = [&](const llama_grammar_stack & s) -> uint32_t {
+        auto it = state_map.find(s);
+        if (it != state_map.end()) {
+            return it->second;
+        }
+        const uint32_t sid = static_cast<uint32_t>(states.size());
+        state_map.emplace(s, sid);
+
+        state_info info;
+        info.stack = s;
+        if (s.empty()) {
+            info.is_accept_only = true;
+        } else {
+            const auto t = s.back()->type;
+            if (t == LLAMA_GRETYPE_TOKEN || t == LLAMA_GRETYPE_TOKEN_NOT) {
+                info.is_accept_only = true;
+            } else {
+                info.matcher = compile_char_matcher(s.back());
+            }
+        }
+        states.push_back(std::move(info));
+        return sid;
+    };
+
+    auto ensure_next = [&](uint32_t sid) {
+        if (states[sid].next_computed) {
+            return;
+        }
+        const auto & s = states[sid].stack;
+        const auto * stack_pos_after = states[sid].matcher.after;
+
+        llama_grammar_stack stack_after(s.begin(), s.end() - 1);
+        if (!llama_grammar_is_end_of_sequence(stack_pos_after)) {
+            stack_after.push_back(stack_pos_after);
+        }
+
+        llama_grammar_stacks next_stacks;
+        llama_grammar_advance_stack(rules, stack_after, next_stacks);
+
+        std::vector<uint32_t> next_ids;
+        next_ids.reserve(next_stacks.size());
+        bool self_loop = false;
+        for (const auto & ns : next_stacks) {
+            const uint32_t nsid = get_or_add_state(ns);
+            if (nsid == sid) {
+                self_loop = true;
+            }
+            next_ids.push_back(nsid);
+        }
+
+        states[sid].next_state_ids = std::move(next_ids);
+        states[sid].is_self_loop   = self_loop;
+        states[sid].next_computed  = true;
+    };
+
+    std::vector<const llama_grammar_element *> root_token_rules;
+
+    // Seed root (node 0) with initial grammar stacks.
+    if (allow_eog) {
+        const auto & root_nd = cache.nodes[0];
+        for (uint32_t ti = root_nd.complete_begin; ti < root_nd.complete_end; ++ti) {
+            scratch.accepted_gen[cache.trie_tokens[ti]] = gen;
+        }
+    }
+
+    for (const auto & stack : grammar.stacks) {
+        if (stack.empty()) {
+            continue;
+        }
+        const auto t = stack.back()->type;
+        if (t == LLAMA_GRETYPE_TOKEN || t == LLAMA_GRETYPE_TOKEN_NOT) {
+            root_token_rules.push_back(stack.back());
+        } else {
+            const uint32_t sid = get_or_add_state(stack);
+            scratch.work.emplace_back(0u, sid);
+        }
+    }
+
+    std::unordered_set<uint64_t> vis_overflow;
+
+    auto push_work = [&](uint32_t node_id, uint32_t sid) {
+        if (scratch.full_node_gen[node_id] == gen) {
+            return;
+        }
+        if (sid < 64) {
+            if (scratch.vis_node_gen[node_id] == gen) {
+                const uint64_t bit = 1ULL << sid;
+                if ((scratch.vis_state_mask[node_id] & bit) != 0) {
+                    return;
+                }
+                scratch.vis_state_mask[node_id] |= bit;
+            } else {
+                scratch.vis_node_gen[node_id]   = gen;
+                scratch.vis_state_mask[node_id] = 1ULL << sid;
+            }
+        } else {
+            const uint64_t key = (static_cast<uint64_t>(node_id) << 32) | sid;
+            if (!vis_overflow.insert(key).second) {
+                return;
+            }
+        }
+        scratch.work.emplace_back(node_id, sid);
+    };
+
+    const auto * edges_data = cache.edges.data();
+    const auto * toks_data  = cache.trie_tokens.data();
+    const auto * pt_data    = cache.partial_tokens.data();
+    auto       * acc_gen    = scratch.accepted_gen.data();
+
+    while (!scratch.work.empty()) {
+        const auto [node_id, sid] = scratch.work.back();
+        scratch.work.pop_back();
+
+        if (scratch.full_node_gen[node_id] == gen) {
+            continue;
+        }
+
+        const auto & nd = cache.nodes[node_id];
+
+        if (states[sid].is_accept_only) {
+            for (uint32_t ti = nd.complete_begin; ti < nd.complete_end; ++ti) {
+                acc_gen[toks_data[ti]] = gen;
+            }
+            continue;
+        }
+
+        // Compute transitions lazily before checking self-loop subtree acceptance.
+        if (nd.edge_begin < nd.edge_end) {
+            ensure_next(sid);
+        }
+
+        const auto & st = states[sid];
+        const auto & m  = st.matcher;
+
+        // fast subtree acceptance: a self-loop state whose subtree edges all match it accepts every token in the subtree
+        if (st.is_self_loop &&
+            (nd.sub_flags & llama_grammar_vocab_cache::SUB_HAS_PARTIAL) == 0 &&
+            (nd.sub_ascii_lo & ~m.ascii_lo) == 0 &&
+            (nd.sub_ascii_hi & ~m.ascii_hi) == 0 &&
+            ((nd.sub_flags & llama_grammar_vocab_cache::SUB_HAS_NON_ASCII) == 0 || m.all_non_ascii_allowed())) {
+            for (uint32_t ti = nd.complete_begin; ti < nd.sub_end; ++ti) {
+                acc_gen[toks_data[ti]] = gen;
+            }
+            scratch.full_node_gen[node_id] = gen;
+            continue;
+        }
+
+        // Complete tokens ending at this node are accepted by any char state.
+        for (uint32_t ti = nd.complete_begin; ti < nd.complete_end; ++ti) {
+            acc_gen[toks_data[ti]] = gen;
+        }
+
+        // Partial UTF-8 tokens ending at this node must satisfy partial char matching.
+        for (uint32_t pi = nd.partial_begin; pi < nd.partial_end; ++pi) {
+            const auto & pt = pt_data[pi];
+            if (acc_gen[pt.id] != gen && llama_grammar_match_partial_char(m.pos, pt.partial_utf8)) {
+                acc_gen[pt.id] = gen;
+            }
+        }
+
+        if (nd.edge_begin == nd.edge_end) {
+            continue;
+        }
+
+        const auto & next_ids = st.next_state_ids;
+        const uint32_t n_edges = nd.edge_end - nd.edge_begin;
+
+        // Direct lookup path for positive ASCII-only char sets (e.g. '{', '"', [0-9], ws).
+        if (m.is_positive && !m.is_any && !m.has_non_ascii_spec) {
+            if (node_id == 0) {
+                uint64_t bits = m.ascii_lo;
+                while (bits) {
+                    const uint32_t c = ctz64(bits);
+                    bits &= bits - 1;
+                    const uint32_t child = cache.root_ascii_child[c];
+                    if (child != UINT32_MAX) {
+                        for (uint32_t nsid : next_ids) {
+                            push_work(child, nsid);
+                        }
+                    }
+                }
+                bits = m.ascii_hi;
+                while (bits) {
+                    const uint32_t c = 64u + ctz64(bits);
+                    bits &= bits - 1;
+                    const uint32_t child = cache.root_ascii_child[c];
+                    if (child != UINT32_MAX) {
+                        for (uint32_t nsid : next_ids) {
+                            push_work(child, nsid);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const uint32_t n_allowed = popcount64(m.ascii_lo) + popcount64(m.ascii_hi);
+            if (n_edges > 16 && n_allowed * 4 < n_edges) {
+                const auto * eb = edges_data + nd.edge_begin;
+                const auto * ee = edges_data + nd.edge_end;
+                auto probe_char = [&](uint32_t c) {
+                    const auto * it = std::lower_bound(eb, ee, c,
+                        [](const llama_grammar_vocab_cache::trie_edge & e, uint32_t val) {
+                            return e.chr < val;
+                        });
+                    if (it != ee && it->chr == c) {
+                        for (uint32_t nsid : next_ids) {
+                            push_work(it->child, nsid);
+                        }
+                    }
+                };
+                uint64_t bits = m.ascii_lo;
+                while (bits) {
+                    const uint32_t c = ctz64(bits);
+                    bits &= bits - 1;
+                    probe_char(c);
+                }
+                bits = m.ascii_hi;
+                while (bits) {
+                    const uint32_t c = 64u + ctz64(bits);
+                    bits &= bits - 1;
+                    probe_char(c);
+                }
+                continue;
+            }
+        }
+
+        // General scan over outgoing edges of node_id.
+        for (uint32_t ei = nd.edge_begin; ei < nd.edge_end; ++ei) {
+            const auto & e = edges_data[ei];
+            if (m.match(e.chr)) {
+                for (uint32_t nsid : next_ids) {
+                    push_work(e.child, nsid);
+                }
+            }
+        }
+    }
+
+    const bool has_opaque      = !grammar.opaque_tokens.empty();
+    const bool has_token_rules = !root_token_rules.empty();
+    const auto * tok_entries   = cache.tokens.data();
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const llama_token id = cur_p->data[i].id;
+        const auto & entry = tok_entries[id];
+
+        if (entry.flags & llama_grammar_vocab_cache::FLAG_EOG) {
+            if (!allow_eog) {
+                cur_p->data[i].logit = -INFINITY;
+            }
+            continue;
+        }
+        if (entry.flags & (llama_grammar_vocab_cache::FLAG_EMPTY | llama_grammar_vocab_cache::FLAG_INVALID_UTF8)) {
+            cur_p->data[i].logit = -INFINITY;
+            continue;
+        }
+
+        bool ok = false;
+        if (!has_opaque || !llama_grammar_is_opaque(grammar, id)) {
+            ok = (acc_gen[id] == gen);
+        }
+        if (!ok && has_token_rules) {
+            for (const auto * pos : root_token_rules) {
+                if (llama_grammar_match_token(pos, id).first) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            cur_p->data[i].logit = -INFINITY;
+        }
+    }
+}
+
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
@@ -1694,6 +2387,51 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
             allow_eog = true;
             break;
         }
+    }
+
+    // Fast path when not mid-UTF-8 sequence: use the lazily cached decoded vocab and prefix trie.
+    if (grammar.partial_utf8.n_remain == 0) {
+        const auto & cache = grammar.vocab->grammar_cache();
+
+        // For large candidate sets (e.g. full-vocab passes), traverse the codepoint prefix trie.
+        if (cur_p->size >= 512) {
+            llama_grammar_apply_trie(grammar, cache, allow_eog, cur_p);
+            return;
+        }
+
+        // small candidate sets reuse the pre-decoded code points and skip the trie
+        llama_grammar_candidates candidates_grammar;
+        candidates_grammar.reserve(cur_p->size);
+
+        const auto * tok_entries = cache.tokens.data();
+        const auto * cp_data     = cache.code_points_data.data();
+
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const llama_token id = cur_p->data[i].id;
+            const auto & entry   = tok_entries[id];
+
+            if (entry.flags & llama_grammar_vocab_cache::FLAG_EOG) {
+                if (!allow_eog) {
+                    cur_p->data[i].logit = -INFINITY;
+                }
+            } else if (entry.flags & llama_grammar_vocab_cache::FLAG_EMPTY) {
+                cur_p->data[i].logit = -INFINITY;
+            } else {
+                candidates_grammar.push_back({
+                    i,
+                    cp_data + entry.cp_offset,
+                    entry.partial_utf8,
+                    id,
+                    llama_grammar_is_opaque(grammar, id),
+                });
+            }
+        }
+
+        const auto rejects = llama_grammar_reject_candidates(*grammar.rules, grammar.stacks, candidates_grammar);
+        for (const auto & reject : rejects) {
+            cur_p->data[reject.index].logit = -INFINITY;
+        }
+        return;
     }
 
     std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
