@@ -23,6 +23,11 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
 // see skills/code-review/SKILL.md for more
@@ -268,6 +273,10 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save again", disk.save(state));
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
         t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+#if !defined(_WIN32)
+        const auto perms = fs::status(dir / disk.get_entries().front().name).permissions();
+        t.assert_true("file is owner-only", perms == (fs::perms::owner_read | fs::perms::owner_write));
+#endif
     }
 
     {
@@ -489,6 +498,47 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("cleanup after lock recovery", !fs::exists(tmp));
         t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
     }
+
+#if !defined(_WIN32)
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before leftover files", disk.save(state));
+        const auto path   = dir / disk.get_entries().front().name;
+        const auto target = dir / "target";
+        fs::remove(path);
+        fs::create_symlink(target, path.string() + ".tmp");
+        std::ofstream(path.string() + ".tmp.Ab12yZ") << "partial";
+        t.assert_true("symlink, saved", disk.save(state));
+        t.assert_true("symlink, not followed", !fs::exists(target));
+        t.assert_true("leftover removed", !fs::exists(path.string() + ".tmp.Ab12yZ"));
+        t.assert_true("symlink, new file is owner-only", fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+
+        // a file that cannot be renamed or written is not left behind
+        const auto n_files = [&]() { return std::distance(fs::directory_iterator(dir), fs::directory_iterator()); };
+        fs::remove(path);
+        fs::create_directory(path);
+        const auto n_before = n_files();
+        t.assert_true("rename failed, not saved", !disk.save(state));
+        t.assert_equal("rename failed, no temporary file", n_before, n_files());
+
+        // the file size limit makes the write fail like a full disk
+        fs::remove(path);
+        rlimit limit;
+        getrlimit(RLIMIT_FSIZE, &limit);
+        const rlimit limit_small = { 512, limit.rlim_max };
+        const auto   handler     = signal(SIGXFSZ, SIG_IGN);
+        setrlimit(RLIMIT_FSIZE, &limit_small);
+        const bool saved_small = disk.save(state);
+        const bool saved_large = disk.save(make_cache_state(n_tok, 1, 100000));
+        setrlimit(RLIMIT_FSIZE, &limit);
+        signal(SIGXFSZ, handler);
+        t.assert_true("write failed, not saved", !saved_small && !saved_large);
+        t.assert_true("write failed, no file", !fs::exists(path));
+        t.assert_equal("write failed, no temporary file", n_before - 1, n_files());
+    }
+#endif
 
     {
         fs::remove_all(dir);

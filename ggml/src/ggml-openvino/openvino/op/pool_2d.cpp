@@ -23,7 +23,10 @@ OutputVector translate_pool_2d(const NodeContext & context) {
     const int p1 = params[6];
 
     const int op_case = context.get_op_case();
-    ov::Output<Node> input = context.get_input(0);
+    ov::Output<Node> input = process_view_input_new(context, 0);
+    if (input.get_element_type() != context.get_output_type()) {
+        input = std::make_shared<ov::op::v0::Convert>(input, context.get_output_type());
+    }
     ov::Strides strides{static_cast<size_t>(s1), static_cast<size_t>(s0)};
     ov::Shape pads_begin{static_cast<size_t>(p1), static_cast<size_t>(p0)};
     ov::Shape pads_end{static_cast<size_t>(p1), static_cast<size_t>(p0)};
