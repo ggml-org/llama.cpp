@@ -15,6 +15,7 @@ struct mtmd_internal_part {
     const mtmd_bitmap * bitmap;
     // only used for text parts
     bool parse_special = false;
+    bool parse_user_defined = true;
 };
 
 // [QWEN_VIDEO] merged parts are erased from `parts`, so one group always maps to one part
