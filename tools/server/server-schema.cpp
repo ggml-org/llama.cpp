@@ -417,8 +417,8 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                     float bias;
                     if (!parse_bias(el[1], bias)) continue;
                     if (el[0].is_number_integer()) {
-                        llama_token tok = el[0].get<llama_token>();
-                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
+                        int64_t tok = el[0].get<int64_t>();
+                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({static_cast<llama_token>(tok), bias});
                     } else if (el[0].is_string()) {
                         for (auto tok : common_tokenize(ctx.vocab, el[0].get<std::string>(), false))
                             ctx.params.sampling.logit_bias.push_back({tok, bias});
@@ -429,9 +429,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                     float bias;
                     if (!parse_bias(el.value(), bias)) continue;
                     char * end;
-                    llama_token tok = strtol(el.key().c_str(), &end, 10);
+                    long tok = strtol(el.key().c_str(), &end, 10);
                     if (*end == 0) {
-                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
+                        if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({static_cast<llama_token>(tok), bias});
                     } else {
                         for (auto t : common_tokenize(ctx.vocab, el.key(), false))
                             ctx.params.sampling.logit_bias.push_back({t, bias});

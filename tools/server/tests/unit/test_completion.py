@@ -678,6 +678,37 @@ def test_logit_bias(tokenize, openai_style):
     assert all(output_text.find(" " + tok + " ") == -1 for tok in exclude)
 
 
+@pytest.mark.parametrize("openai_style", [False, True])
+@pytest.mark.parametrize("token_id,expected_tokens", [
+    (0, [0, 3]),
+    (1, [1, 3]),
+    (-1, [3]),
+    (2147483647, [3]),
+    (4294967296, [3]),
+    (4294967297, [3]),
+    (-4294967295, [3]),
+])
+def test_logit_bias_token_id_bounds(token_id, expected_tokens, openai_style):
+    global server
+    server.start()
+
+    logit_bias = [[3, -5], [token_id, -100]]
+    if openai_style:
+        logit_bias = {str(tok): bias for tok, bias in logit_bias}
+
+    res = server.make_request("POST", "/completion", data={
+        "n_predict": 1,
+        "prompt": "Once upon a time",
+        "logit_bias": logit_bias,
+        "temperature": 0.0,
+    })
+    assert res.status_code == 200, res.body
+    biases = res.body["generation_settings"]["logit_bias"]
+    assert sorted(entry["token"] for entry in biases) == expected_tokens
+    assert next(entry["bias"] for entry in biases if entry["token"] == 3) == -5
+    assert all(entry["bias"] == -100 for entry in biases if entry["token"] != 3)
+
+
 @pytest.mark.fresh_server
 def test_cancel_request():
     global server
