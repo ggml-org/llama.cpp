@@ -220,7 +220,7 @@ The table shows the test status of a small set of popular models, one or two for
 
 **Image and audio input:** vision and audio models run with `llama-mtmd-cli`, and image input also with `llama-server`. This support is experimental. For the commands, see [Image input](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#image-input).
 
-**Speculative decoding:** `llama-server` and `llama-cli` run on the CPU and the GPU with MTP (`draft-mtp`), and with DFlash and DSpark draft models (`draft-dflash`, `draft-dspark`). For the commands, see [Speculative decoding](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#speculative-decoding).
+**Speculative decoding:** `llama-server` and `llama-cli` run on the CPU and the GPU with MTP (`draft-mtp`), and with DFlash, DSpark and EAGLE3 draft models (`draft-dflash`, `draft-dspark`, `draft-eagle3`). For the commands, see [Speculative decoding](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#speculative-decoding).
 
 **Legend and test configuration:**
 - **Status:** ✓ = Passed | ~ = Accuracy issues | ✗ = Failed or Unsupported | - = Not tested
@@ -464,7 +464,7 @@ Debug output, switches that turn a default optimization off, experimental option
   - See [Perplexity](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#perplexity).
 - `-fa off` fails on the NPU. Keep the default (`-fa auto`).
 - The NPU runs the whole model. `-ngl N` with fewer layers than the model has fails. `--n-cpu-moe`, `--cpu-moe` and `--fit` can leave expert weights in the memory-mapped model file, but the NPU still runs these experts.
-- Speculative decoding with MTP (`--spec-type draft-mtp`) or with a DFlash or DSpark draft model (`draft-dflash`, `draft-dspark`) fails on the NPU with `Compute error`.
+- Speculative decoding with MTP (`--spec-type draft-mtp`) or with a DFlash, DSpark or EAGLE3 draft model (`draft-dflash`, `draft-dspark`, `draft-eagle3`) fails on the NPU with `Compute error`.
   - **Workaround:** use the CPU or the GPU, or run without `--spec-type`. See [Speculative decoding](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#speculative-decoding).
 - `Q4_K_M` embedding models lose accuracy on the NPU, where their weights become `Q4_0_128`: bge-m3 and nomic-embed-text `Q4_K_M` reach a cosine similarity of 0.93 and 0.84 with the ggml CPU backend (CPU and GPU: 0.96 and 0.98). The `Q8_0` files reach 0.997 or more.
   - **Workaround:** use a `Q8_0` file, or `GGML_OPENVINO_NPU_REQUANT_POLICY=int8` (0.997 and 0.994). See [Embeddings](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#embeddings).

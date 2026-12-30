@@ -33,7 +33,7 @@
   - [MoE models on the GPU](#moe-models-on-the-gpu)
 - [Speculative decoding](#speculative-decoding)
   - [Qwen MTP on the CPU and the GPU](#qwen-mtp-on-the-cpu-and-the-gpu)
-  - [DFlash and DSpark draft models](#dflash-and-dspark-draft-models)
+  - [DFlash, DSpark and EAGLE3 draft models](#dflash-dspark-and-eagle3-draft-models)
 - [Image input](#image-input)
   - [Gemma 4 E2B on the NPU](#gemma-4-e2b-on-the-npu)
   - [Qwen3-VL 4B on the NPU](#qwen3-vl-4b-on-the-npu)
@@ -96,9 +96,10 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 | `Llama-3.2-1B-Instruct-Q8_0.gguf` | [bartowski/Llama-3.2-1B-Instruct-GGUF][hf-llama32] | [NPU weight precision](#npu-weight-precision) |
 | `Qwen_Qwen3.5-0.8B-Q4_K_M.gguf` | [bartowski/Qwen_Qwen3.5-0.8B-GGUF][hf-qwen35-08b] | [NPU weight precision](#npu-weight-precision), [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
 | `Qwen3.6-35B-A3B-Q4_K_M.gguf` | not given: a Qwen3.5 or Qwen3.6 file with MTP weights | [Qwen MTP](#qwen-mtp-on-the-cpu-and-the-gpu) |
-| `gpt-oss-20b-Q4_K_M.gguf` | [unsloth/gpt-oss-20b-GGUF][hf-gptoss] | [part of a model on the CPU](#part-of-a-model-on-the-cpu) |
-| `LFM3-1.7B-Q4_K_M.gguf`, `LFM3-1.7B-DSpark-Q8_0.gguf` | [LiquidAI/LFM3-1.7B-GGUF][hf-lfm3], [LiquidAI/LFM3-1.7B-DSpark-GGUF][hf-lfm3-dspark] | [draft models](#dflash-and-dspark-draft-models) |
-| `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | [unsloth/Muse-Glimmer-1.5-30B-GGUF][hf-muse] | [draft models](#dflash-and-dspark-draft-models) |
+| `gpt-oss-20b-Q4_K_M.gguf` | [unsloth/gpt-oss-20b-GGUF][hf-gptoss] | [part of a model on the CPU](#part-of-a-model-on-the-cpu), [draft models](#dflash-dspark-and-eagle3-draft-models) |
+| `EAGLE3-gpt-oss-20b.gguf` | [EntityDeletr/EAGLE3-gpt-oss-20b-GGUF][hf-gptoss-eagle3] | [draft models](#dflash-dspark-and-eagle3-draft-models) |
+| `LFM3-1.7B-Q4_K_M.gguf`, `LFM3-1.7B-DSpark-Q8_0.gguf` | [LiquidAI/LFM3-1.7B-GGUF][hf-lfm3], [LiquidAI/LFM3-1.7B-DSpark-GGUF][hf-lfm3-dspark] | [draft models](#dflash-dspark-and-eagle3-draft-models) |
+| `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | [unsloth/Muse-Glimmer-1.5-30B-GGUF][hf-muse] | [draft models](#dflash-dspark-and-eagle3-draft-models) |
 
 [hf-llama32]: https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF
 [hf-gemma4]: https://huggingface.co/bartowski/google_gemma-4-E2B-it-GGUF
@@ -113,6 +114,7 @@ wget https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Ll
 [hf-qwen3emb]: https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF
 [hf-bgererank]: https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF
 [hf-gptoss]: https://huggingface.co/unsloth/gpt-oss-20b-GGUF
+[hf-gptoss-eagle3]: https://huggingface.co/EntityDeletr/EAGLE3-gpt-oss-20b-GGUF
 [hf-qwen3rerank]: https://huggingface.co/ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF
 
 ## Build from source
@@ -1255,7 +1257,7 @@ done
 wait
 ```
 
-### DFlash and DSpark draft models
+### DFlash, DSpark and EAGLE3 draft models
 
 - The draft model is a second GGUF file that was trained for the target model. Pass it with `-md`. `--spec-type draft-dflash` also runs DFlash2 files.
 - Draft models run on the CPU and the GPU, not on the NPU. Nemotron 3.5 with a draft model does not work yet.
@@ -1268,6 +1270,14 @@ A small model with a DSpark draft on the GPU (or the CPU):
 export GGML_OPENVINO_DEVICE=GPU
 ./build/ReleaseOV/bin/llama-server -m ~/models/LFM3-1.7B-Q4_K_M.gguf -md ~/models/LFM3-1.7B-DSpark-Q8_0.gguf \
     --spec-type draft-dspark --spec-draft-n-max 4 -c 2048 -np 1
+```
+
+gpt-oss-20b with an EAGLE3 draft on the GPU:
+
+```bash
+export GGML_OPENVINO_DEVICE=GPU
+./build/ReleaseOV/bin/llama-server -m ~/models/gpt-oss-20b-Q4_K_M.gguf -md ~/models/EAGLE3-gpt-oss-20b.gguf \
+    --spec-type draft-eagle3 --spec-draft-n-max 5 -c 4096 -np 1 --jinja
 ```
 
 A 30B model with a DFlash draft on the GPU:
