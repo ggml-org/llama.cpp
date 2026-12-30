@@ -575,7 +575,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     float KQ_max_new[cpw];
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_max_new[jc0] = KQ_max[jc0];
+        // the values of a KQ column are spread across all threads of a warp
+        KQ_max_new[jc0] = fattn_limit_KQ_sum(KQ_max[jc0], warp_size*KQ_sum[jc0]);
     }
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
