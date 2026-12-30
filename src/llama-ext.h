@@ -9,8 +9,12 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
+
+// Read-only file mapping without prefetch. The last owner unmaps the file.
+LLAMA_API std::shared_ptr<uint8_t> llama_mmap_file(const char * fname, size_t & size);
 
 //
 // llama architecture queries
