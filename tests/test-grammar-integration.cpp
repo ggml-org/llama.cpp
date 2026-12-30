@@ -1511,6 +1511,31 @@ static void test_json_schema() {
         }
     );
 
+    test_schema(
+        "additional properties can't override other properties with an escaped name",
+        R"""({
+            "properties": {
+                "ab": {"type": "integer"},
+                "ac": {"type": "integer"}
+            },
+            "additionalProperties": true
+        })""",
+        // Passing strings
+        {
+            R"""({"ab": 42, "ad": ""})""",
+            R"""({"ab": 42, "abc": ""})""",
+            R"""({"ab": 42, "b\u0061": ""})""",
+            R"""({"ab": 42, "ad\n": ""})""",
+        },
+        // Failing strings
+        {
+            R"""({"\u0061b": ""})""",
+            R"""({"a\u0062": ""})""",
+            R"""({"ab": 42, "\u0061b": ""})""",
+            R"""({"ab": 42, "a\u0062": ""})""",
+        }
+    );
+
     // Properties (from: https://json-schema.org/understanding-json-schema/reference/object#properties)
     test_schema(
         "object properties, additionalProperties: true",
