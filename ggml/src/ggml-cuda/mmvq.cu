@@ -95,6 +95,7 @@ static __global__ void ggml_cuda_mmvq_kernel(
     constexpr int  rows_per_cuda_block = config.I;
     constexpr int  prefetch_dist       = config.prefetch_dist;
     constexpr bool small_k             = k_mode == GGML_CUDA_MMVQ_K_SMALL;
+    constexpr bool split_gate          = small_k || (k_mode == GGML_CUDA_MMVQ_K_LARGE && rows_per_cuda_block > 1);
     static_assert(nthreads % warp_size == 0, "MMVQ nthreads must be a multiple of the physical warp size");
 
     constexpr ggml_cuda_mmvq_vec_dot_t vec_dot_q_cuda = config.get_vec_dot();
@@ -296,7 +297,7 @@ static __global__ void ggml_cuda_mmvq_kernel(
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
                     vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
-                if constexpr (has_fusion && !small_k) {
+                if constexpr (has_fusion && !split_gate) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
                             vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
@@ -309,8 +310,8 @@ static __global__ void ggml_cuda_mmvq_kernel(
         }
     }
 
-    // With several rows per block (small_k), it is faster to read the gate weights in a separate loop
-    if constexpr (has_fusion && small_k) {
+    // With several rows per block (small-K, large-K on Hopper), it is faster to read the gate weights in a separate loop
+    if constexpr (has_fusion && split_gate) {
         if (use_gate) {
             for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
                 const int kby = kbx * (qk/QK8_1);
@@ -673,7 +674,7 @@ static constexpr bool ggml_cuda_mmvq_has_config(ggml_type type, int J, ggml_cuda
 }
 
 template <ggml_type type>
-static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int ncols_x, const bool has_ids) {
+static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int ncols_x, const int nrows_x, const bool has_ids) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
 
@@ -688,9 +689,17 @@ static ggml_cuda_mmvq_k_mode ggml_cuda_mmvq_get_k_mode(const int cc, const int n
         return GGML_CUDA_MMVQ_K_SMALL;
     }
 
+    const ggml_cuda_mmvq_config config_large = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_LARGE, cc);
+
+    // Large-K with several rows per block: from 2048 rows on and without partial row blocks (a single launch reads past the last row).
+    // Only tuned on Hopper, newer GPUs that run Hopper code get the same config.
+    if (config_large.I > 1) {
+        const bool use_large = cc == GGML_CUDA_CC_HOPPER && nrows_x >= 2048 && nrows_x % config_large.I == 0;
+        return use_large ? GGML_CUDA_MMVQ_K_LARGE : GGML_CUDA_MMVQ_K_DEFAULT;
+    }
+
     // For dense mat-vec, use the large-K config if available and the loop is long enough to dilute tail idleness.
     if (!has_ids) {
-        const ggml_cuda_mmvq_config config_large = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_LARGE, cc);
         if (config_large.type != GGML_TYPE_COUNT) {
             const int blocks_per_iter_wide = config_large.vdr * config_large.nthreads / qi;
             const int iters      = (blocks_per_row_x + blocks_per_iter      - 1) / blocks_per_iter;
@@ -743,7 +752,7 @@ static void ggml_cuda_mmvq_switch_ncols_dst(
     const bool has_fusion = ggml_cuda_mmvq_has_fusion(fusion);
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
 
-    const ggml_cuda_mmvq_k_mode k_mode = ncols_dst == 1 ? ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, has_ids) : GGML_CUDA_MMVQ_K_DEFAULT;
+    const ggml_cuda_mmvq_k_mode k_mode = ncols_dst == 1 ? ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, nrows_x, has_ids) : GGML_CUDA_MMVQ_K_DEFAULT;
     const ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, ncols_dst, k_mode, cc);
     GGML_ASSERT(config.type != GGML_TYPE_COUNT);
     GGML_ASSERT(config.nthreads % warp_size == 0);
@@ -925,15 +934,25 @@ static void ggml_cuda_mmvq_group_switch_ncols_dst(
     const int device    = ggml_cuda_get_device();
     const int cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    int nrows_x = 0; // of all matrices in this launch
+    for (int m = 0; m < args.n; ++m) {
+        nrows_x += args.stride_col_dst[m];
+    }
 
     static_assert(MMVQ_MAX_GROUP_BATCH_SIZE <= 4, "the switch below handles 1 to 4 src1 columns");
     switch (ncols_dst) {
         case 1:
-            // small-K as each MUL_MAT alone gets it, so the outputs match the ungrouped launch; large-K is GB10-only, which groups never get
-            if (ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, /*has_ids =*/ false) == GGML_CUDA_MMVQ_K_SMALL) {
-                ggml_cuda_mmvq_group_launch<type, 1, GGML_CUDA_MMVQ_K_SMALL>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
-            } else {
-                ggml_cuda_mmvq_group_launch<type, 1>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
+            // all modes a group can get sum a row in the same order, so the outputs match the ungrouped launch
+            switch (ggml_cuda_mmvq_get_k_mode<type>(cc, ncols_x, nrows_x, /*has_ids =*/ false)) {
+                case GGML_CUDA_MMVQ_K_SMALL:
+                    ggml_cuda_mmvq_group_launch<type, 1, GGML_CUDA_MMVQ_K_SMALL>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
+                    break;
+                case GGML_CUDA_MMVQ_K_LARGE:
+                    ggml_cuda_mmvq_group_launch<type, 1, GGML_CUDA_MMVQ_K_LARGE>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
+                    break;
+                default:
+                    ggml_cuda_mmvq_group_launch<type, 1>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
+                    break;
             }
             break;
         case 2: ggml_cuda_mmvq_group_launch<type, 2>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream); break;

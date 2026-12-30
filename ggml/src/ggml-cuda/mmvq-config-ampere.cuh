@@ -272,3 +272,13 @@ static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_co
 
     return ggml_cuda_mmvq_get_config_ampere(type, J, k_mode);
 }
+
+static constexpr __host__ __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config_hopper(ggml_type type, int J, ggml_cuda_mmvq_k_mode k_mode) {
+    // large-K has the 4 rows per block of small-K, TQ1_0 is slower with it
+    if (k_mode == GGML_CUDA_MMVQ_K_LARGE && type != GGML_TYPE_TQ1_0) {
+        ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config_ampere(type, J, GGML_CUDA_MMVQ_K_SMALL);
+        config.k_mode = k_mode;
+        return config;
+    }
+    return ggml_cuda_mmvq_get_config_ampere(type, J, k_mode);
+}
