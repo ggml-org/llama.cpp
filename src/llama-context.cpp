@@ -445,6 +445,8 @@ llama_context::llama_context(
         }
     }
 
+    cparams.moe_resident_size = params.moe_resident_size;
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;
@@ -679,6 +681,10 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
+        }
+
+        if (cparams.moe_resident_size > 0) {
+            moe_residency = std::make_unique<llama_moe_residency>(model, cparams.moe_resident_size);
         }
 
         sched_reserve();
@@ -3732,6 +3738,8 @@ ggml_status llama_context::graph_compute(
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    } else if (moe_residency) {
+        moe_residency->update();
     }
 
     // stop polling while the other backends wrap up
@@ -5124,6 +5132,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_host_size         =*/ 0,
+        /*.moe_resident_size           =*/ 0,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

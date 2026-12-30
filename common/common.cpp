@@ -2380,6 +2380,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
 
+    cparams.moe_resident_size = params.moe_resident_size;
+
     return cparams;
 }
 

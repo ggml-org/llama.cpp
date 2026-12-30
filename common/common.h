@@ -646,6 +646,8 @@ struct common_params {
         bool host_size     = false;
     } moe_cache_fit_keep;
 
+    size_t moe_resident_size = 0; // bytes of the hottest mmap-backed MoE experts to keep pinned in RAM
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
