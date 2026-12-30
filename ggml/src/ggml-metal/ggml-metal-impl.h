@@ -1498,4 +1498,35 @@ typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
 
+typedef struct {
+    int32_t  il;
+    int32_t  n_expert;
+    int32_t  n_layer;
+    int32_t  n_slots;
+    int32_t  n_class;
+    int32_t  n_decay;
+    int32_t  n_log;
+    int32_t  n_ids;
+    int32_t  n_tokens;
+    uint32_t share_q;
+    int32_t  n_zero;
+    int32_t  has_carry;
+} ggml_metal_kargs_cache_assign;
+
+typedef struct {
+    int32_t il;
+    int32_t n_expert;
+    int32_t n_layer;
+    int32_t n_slots;
+    int32_t n_class;
+    int32_t n_decay;
+    int32_t n_log;
+} ggml_metal_kargs_cache_book;
+
+typedef struct {
+    int32_t n;
+    int32_t aligned16;
+    int64_t row_size;
+} ggml_metal_kargs_cache_fill;
+
 #endif // GGML_METAL_IMPL

@@ -20,6 +20,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 enum test_result {
@@ -331,7 +332,14 @@ static bool check(std::string & err, const std::string & what, const ggml_tensor
     std::vector<T> data(ref.size());
     ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
     for (size_t i = 0; i < ref.size(); i++) {
-        if (memcmp(&data[i], &ref[i], sizeof(T)) != 0) {
+        bool equal;
+        if constexpr (std::is_same_v<T, float>) {
+            // treat +0.0f and -0.0f as equal (e.g. Metal dequantize_q4_0 computes d*8 + (-8*d) = +0.0f vs CPU 0*(-d) = -0.0f)
+            equal = (data[i] == ref[i]);
+        } else {
+            equal = (memcmp(&data[i], &ref[i], sizeof(T)) == 0);
+        }
+        if (!equal) {
             err = what + ": element " + std::to_string(i) + " of " + std::to_string(ref.size()) + " differs";
             return false;
         }

@@ -1008,3 +1008,347 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+//
+// MoE expert cache in-graph ops (assign, book, fill)
+//
+
+struct metal_cache_state {
+    device int32_t * map;
+    device int32_t * key_of;
+    device int32_t * prev;
+    device int32_t * next;
+    device int32_t * list_of;
+    device int32_t * head;
+    device int32_t * tail;
+    device int32_t * n_filled;
+    device int32_t * log;
+    device float   * crf;
+    device int64_t * last_use;
+    device int64_t * clock;
+    device const float * decay;
+    int32_t n_expert;
+    int32_t n_layer;
+    int32_t n_slots;
+    int32_t n_class;
+    int32_t n_decay;
+    int32_t n_log;
+};
+
+static inline void metal_cache_move(thread const metal_cache_state & st, int32_t s, int c) {
+    const int from = st.list_of[s];
+    if (from == c && s == st.tail[from]) {
+        return;
+    }
+    if (st.prev[s] >= 0) {
+        st.next[st.prev[s]] = st.next[s];
+    } else {
+        st.head[from] = st.next[s];
+    }
+    if (st.next[s] >= 0) {
+        st.prev[st.next[s]] = st.prev[s];
+    } else {
+        st.tail[from] = st.prev[s];
+    }
+    st.prev[s] = st.tail[c];
+    st.next[s] = -1;
+    if (st.tail[c] >= 0) {
+        st.next[st.tail[c]] = s;
+    } else {
+        st.head[c] = s;
+    }
+    st.tail[c]    = s;
+    st.list_of[s] = c;
+}
+
+static inline void metal_cache_use(thread const metal_cache_state & st, int il, int32_t key) {
+    const int64_t d = st.clock[il] - st.last_use[key];
+    st.crf[key]      = fma(st.crf[key], d < st.n_decay ? st.decay[d] : 0.0f, 1.0f);
+    st.last_use[key] = st.clock[il];
+}
+
+static inline int metal_cache_class_of(thread const metal_cache_state & st, int32_t key) {
+    const float crf = st.crf[key];
+    int c = 0;
+    for (int i = 1; i < st.n_class; ++i) {
+        c += (crf >= st.decay[st.n_decay + i]) ? 1 : 0;
+    }
+    return c;
+}
+
+static inline int64_t metal_simd_shuffle_xor_i64(int64_t val, ushort mask) {
+    uint2 v = as_type<uint2>(val);
+    v.x = simd_shuffle_xor(v.x, mask);
+    v.y = simd_shuffle_xor(v.y, mask);
+    return as_type<int64_t>(v);
+}
+
+static inline int32_t metal_cache_victim(thread const metal_cache_state & st, int il, threadgroup const int32_t * s_slot, ushort lane) {
+    int32_t s     = -1;
+    int64_t score = -1;
+    bool    empty = false;
+    if ((int) lane < st.n_class) {
+        for (s = st.head[lane]; s >= 0; s = st.next[s]) {
+            const int32_t key = st.key_of[s];
+            if (key < 0 || key / st.n_expert != il || s_slot[key % st.n_expert] == -2) {
+                break;
+            }
+        }
+        if (s >= 0) {
+            const int32_t key = st.key_of[s];
+            empty = key < 0;
+            if (!empty) {
+                score = (st.clock[key / st.n_expert] - st.last_use[key]) << (st.n_class - 1 - (int) lane);
+            }
+        }
+    }
+    const uint32_t m = uint32_t(simd_vote::vote_t(simd_ballot(empty)));
+    if (m != 0) {
+        return simd_shuffle(s, ushort(ctz(m)));
+    }
+    int src = (int) lane;
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        const int64_t score_o = metal_simd_shuffle_xor_i64(score, offset);
+        const int     src_o   = simd_shuffle_xor(src, offset);
+        if (score_o > score || (score_o == score && src_o < src)) {
+            score = score_o;
+            src   = src_o;
+        }
+    }
+    s = simd_shuffle(s, ushort(src));
+    return score < 0 ? -1 : s;
+}
+
+kernel void kernel_cache_assign(
+        constant ggml_metal_kargs_cache_assign & args [[buffer(0)]],
+        device const int32_t * ids       [[buffer(1)]],
+        device       int32_t * dst       [[buffer(2)]],
+        device       int32_t * map_all   [[buffer(3)]],
+        device       int32_t * lru_all   [[buffer(4)]],
+        device       float   * crf_all   [[buffer(5)]],
+        device       int64_t * last_use  [[buffer(6)]],
+        device       int64_t * clock_all [[buffer(7)]],
+        device const float   * decay     [[buffer(8)]],
+        threadgroup  int32_t * smem      [[threadgroup(0)]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort ntg [[threads_per_threadgroup]]) {
+    metal_cache_state st;
+    st.n_expert = args.n_expert;
+    st.n_layer  = args.n_layer;
+    st.n_slots  = args.n_slots;
+    st.n_class  = args.n_class;
+    st.n_decay  = args.n_decay;
+    st.n_log    = args.n_log;
+    st.map      = map_all;
+    st.key_of   = lru_all;
+    st.prev     = st.key_of   + st.n_slots;
+    st.next     = st.prev     + st.n_slots;
+    st.list_of  = st.next     + st.n_slots;
+    st.head     = st.list_of  + st.n_slots;
+    st.tail     = st.head     + st.n_class;
+    st.n_filled = st.tail     + st.n_class;
+    st.log      = st.n_filled + 1;
+    st.crf      = crf_all;
+    st.last_use = last_use;
+    st.clock    = clock_all;
+    st.decay    = decay;
+
+    const int il    = args.il;
+    const int n_ids = args.n_ids;
+
+    threadgroup int32_t * s_slot  = smem;
+    threadgroup int32_t * s_first = s_slot  + st.n_expert;
+    threadgroup int32_t * s_uniq  = s_first + st.n_expert;
+    threadgroup int32_t * s_pos   = s_uniq  + n_ids;
+    threadgroup int32_t * s_miss  = s_pos   + n_ids;
+    threadgroup int32_t * s_ids   = s_miss  + n_ids;
+    threadgroup int n_uniq;
+    threadgroup int n_miss;
+
+    device int32_t * map = st.map + (int64_t) il * st.n_expert;
+
+    for (int e = tid; e < st.n_expert; e += ntg) {
+        s_slot[e]  = -2;
+        s_first[e] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = tid; i < n_ids; i += ntg) {
+        s_ids[i]       = ids[i];
+        dst[n_ids + i] = -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    if (tid == 0) {
+        int n = 0;
+        for (int i = 0; i < n_ids; ++i) {
+            const int32_t e = s_ids[i];
+            if (s_first[e] == 0) {
+                s_slot[e]  = map[e];
+                s_uniq[n]  = e;
+                s_pos[n]   = i;
+                s_first[e] = ++n;
+            }
+        }
+        n_uniq = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = tid; k < n_uniq; k += ntg) {
+        if (s_slot[s_uniq[k]] < 0) {
+            metal_cache_use(st, il, il * st.n_expert + s_uniq[k]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    if (tid == 0) {
+        int n     = 0;
+        int n_hit = 0;
+        for (int k = 0; k < n_uniq; ++k) {
+            const int32_t s = s_slot[s_uniq[k]];
+            if (s < 0) {
+                s_miss[n++] = k;
+            } else {
+                st.log[3 + 2*n_hit + 0] = s_uniq[k];
+                st.log[3 + 2*n_hit + 1] = s;
+                n_hit++;
+            }
+        }
+        for (int i = 1; i < n; ++i) {
+            const int32_t k = s_miss[i];
+            int j = i;
+            for (; j > 0 && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+                s_miss[j] = s_miss[j - 1];
+            }
+            s_miss[j] = k;
+        }
+        n_miss = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    if (tid < 32) {
+        for (int i = 0; i < n_miss; ++i) {
+            const int32_t k = s_miss[i];
+            const int32_t e = s_uniq[k];
+            const int32_t v = metal_cache_victim(st, il, s_slot, tid);
+            if (tid == 0 && v >= 0) {
+                if (st.key_of[v] >= 0) {
+                    st.map[st.key_of[v]] = -1;
+                } else {
+                    (*st.n_filled)++;
+                }
+                st.key_of[v] = il * st.n_expert + e;
+                map[e]       = v;
+                s_slot[e]    = v;
+                metal_cache_move(st, v, metal_cache_class_of(st, il * st.n_expert + e));
+                dst[n_ids + s_pos[k]] = e;
+                st.log[3 + 2*(n_uniq - n_miss + i) + 0] = e;
+                st.log[3 + 2*(n_uniq - n_miss + i) + 1] = v;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    for (int i = tid; i < n_ids; i += ntg) {
+        const int32_t e      = s_ids[i];
+        const int32_t s      = s_slot[e];
+        const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
+        dst[i]           = s;
+        dst[2*n_ids + i] = copied ? -1 : s;
+        dst[3*n_ids + i] = copied ? s : -1;
+    }
+
+    if (tid == 0) {
+        st.log[0] = n_uniq - n_miss;
+        st.log[1] = n_miss;
+        st.log[2] = args.n_tokens;
+    }
+}
+
+kernel void kernel_cache_book(
+        constant ggml_metal_kargs_cache_book & args [[buffer(0)]],
+        device       int32_t * lru_all   [[buffer(1)]],
+        device       float   * crf_all   [[buffer(2)]],
+        device       int64_t * last_use  [[buffer(3)]],
+        device       int64_t * clock_all [[buffer(4)]],
+        device const float   * decay     [[buffer(5)]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort ntg [[threads_per_threadgroup]]) {
+    metal_cache_state st;
+    st.n_expert = args.n_expert;
+    st.n_layer  = args.n_layer;
+    st.n_slots  = args.n_slots;
+    st.n_class  = args.n_class;
+    st.n_decay  = args.n_decay;
+    st.n_log    = args.n_log;
+    st.map      = nullptr;
+    st.key_of   = lru_all;
+    st.prev     = st.key_of   + st.n_slots;
+    st.next     = st.prev     + st.n_slots;
+    st.list_of  = st.next     + st.n_slots;
+    st.head     = st.list_of  + st.n_slots;
+    st.tail     = st.head     + st.n_class;
+    st.n_filled = st.tail     + st.n_class;
+    st.log      = st.n_filled + 1;
+    st.crf      = crf_all;
+    st.last_use = last_use;
+    st.clock    = clock_all;
+    st.decay    = decay;
+
+    const int il     = args.il;
+    const int n_hit  = st.log[0];
+    const int n_miss = st.log[1];
+
+    for (int k = tid; k < n_hit; k += ntg) {
+        metal_cache_use(st, il, il * st.n_expert + st.log[3 + 2*k]);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tid == 0) {
+        for (int k = 0; k < n_hit + n_miss; ++k) {
+            metal_cache_move(st, st.log[3 + 2*k + 1], metal_cache_class_of(st, il * st.n_expert + st.log[3 + 2*k]));
+        }
+        st.clock[il]             += st.log[2];
+        st.clock[st.n_layer + 0] += n_hit;
+        st.clock[st.n_layer + 1] += n_miss;
+        st.log[0] = 0;
+        st.log[1] = 0;
+        st.log[2] = 0;
+    }
+}
+
+kernel void kernel_cache_fill(
+        constant ggml_metal_kargs_cache_fill & args [[buffer(0)]],
+        device const int32_t * fills [[buffer(1)]],
+        device const char    * host  [[buffer(2)]],
+        device       char    * dst   [[buffer(3)]],
+        uint  gid  [[thread_position_in_grid]],
+        uint  grid [[threads_per_grid]]) {
+    const int     n        = args.n;
+    const int64_t row_size = args.row_size;
+    const int64_t i0       = (int64_t) gid;
+    const int64_t di       = (int64_t) grid;
+
+    for (int k = 0; k < n; ++k) {
+        const int32_t src_row = fills[n + k];
+        if (src_row < 0) {
+            continue;
+        }
+        device const char * s = host + (int64_t) src_row * row_size;
+        device       char * d = dst  + (int64_t) fills[k] * row_size;
+
+        if (args.aligned16) {
+            device const uint4 * s4 = (device const uint4 *) s;
+            device       uint4 * d4 = (device       uint4 *) d;
+            const int64_t n_vec = row_size / 16;
+            for (int64_t i = i0; i < n_vec; i += di) {
+                d4[i] = s4[i];
+            }
+        } else {
+            for (int64_t i = i0; i < row_size; i += di) {
+                d[i] = s[i];
+            }
+        }
+    }
+}

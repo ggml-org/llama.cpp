@@ -135,6 +135,33 @@ static ggml_backend_buffer_i ggml_backend_metal_buffer_shared_i = {
     /* .cpy_tensor_n  = */ ggml_backend_metal_buffer_shared_cpy_tensor_n,
 };
 
+// host buffer (shared unified memory registered for GPU in-graph reads)
+
+static void ggml_backend_metal_buffer_host_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_metal_buffer_t ctx = (ggml_metal_buffer_t)buffer->context;
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)buffer->buft->device->context;
+
+    ggml_metal_device_host_unregister_buf(ctx_dev, ctx);
+    ggml_metal_buffer_free(ctx);
+}
+
+static ggml_backend_buffer_i ggml_backend_metal_buffer_host_i = {
+    /* .free_buffer   = */ ggml_backend_metal_buffer_host_free_buffer,
+    /* .get_base      = */ ggml_backend_metal_buffer_shared_get_base,
+    /* .init_tensor   = */ NULL,
+    /* .memset_tensor = */ ggml_backend_metal_buffer_shared_memset_tensor,
+    /* .set_tensor    = */ ggml_backend_metal_buffer_shared_set_tensor,
+    /* .get_tensor    = */ ggml_backend_metal_buffer_shared_get_tensor,
+    /* .set_tensor_2d = */ NULL,
+    /* .get_tensor_2d = */ NULL,
+    /* .cpy_tensor    = */ ggml_backend_metal_buffer_shared_cpy_tensor,
+    /* .clear         = */ ggml_backend_metal_buffer_shared_clear,
+    /* .reset         = */ NULL,
+    /* .set_tensor_n  = */ ggml_backend_metal_buffer_shared_set_tensor_n,
+    /* .get_tensor_n  = */ ggml_backend_metal_buffer_shared_get_tensor_n,
+    /* .cpy_tensor_n  = */ ggml_backend_metal_buffer_shared_cpy_tensor_n,
+};
+
 // private buffer
 
 static void ggml_backend_metal_buffer_private_free_buffer(ggml_backend_buffer_t buffer) {
@@ -392,6 +419,77 @@ static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_shared(int devi
                     /* .get_alloc_size      = */ ggml_backend_metal_buffer_type_shared_get_alloc_size,
                     /* .get_alloc_size_n    = */ NULL,
                     /* .is_host             = */ ggml_backend_metal_buffer_type_shared_is_host,
+                },
+                /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_metal_reg(), i),
+                /* .context = */ raw_ctx,
+            };
+
+            bufts.emplace_back(buft);
+        }
+
+        initialized = true;
+    }
+
+    return &bufts[device];
+}
+
+// host buffer type (shared unified memory, is_host = true)
+
+static const char * ggml_backend_metal_buffer_type_host_get_name(ggml_backend_buffer_type_t buft) {
+    ggml_backend_metal_buffer_type * ctx = (ggml_backend_metal_buffer_type *)buft->context;
+
+    return ctx->name.c_str();
+}
+
+static ggml_backend_buffer_t ggml_backend_metal_buffer_type_host_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)buft->device->context;
+
+    ggml_metal_buffer_t res = ggml_metal_buffer_init(ctx_dev, size, true);
+    if (res == NULL) {
+        return NULL;
+    }
+
+    ggml_metal_device_host_register_buf(ctx_dev, res);
+
+    return ggml_backend_buffer_init(buft, ggml_backend_metal_buffer_host_i, res, size);
+}
+
+static bool ggml_backend_metal_buffer_type_host_is_host(ggml_backend_buffer_type_t buft) {
+    return true;
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_metal_buffer_type_host(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    static std::vector<ggml_backend_buffer_type> bufts;
+    static std::vector<ggml_backend_metal_buffer_type_ptr> ctxs;
+
+    static bool initialized = false;
+    if (!initialized) {
+        bufts.reserve(g_devices);
+        ctxs.reserve(g_devices);
+
+        for (int i = 0; i < g_devices; ++i) {
+            ggml_backend_metal_buffer_type * raw_ctx =
+                new ggml_backend_metal_buffer_type {
+                    /* .device = */ i,
+                    /* .name   = */ GGML_METAL_NAME + std::to_string(i) + "_Host",
+                };
+            ctxs.emplace_back(raw_ctx);
+
+            ggml_backend_buffer_type buft = {
+                /* .iface = */ {
+                    /* .get_name            = */ ggml_backend_metal_buffer_type_host_get_name,
+                    /* .alloc_buffer        = */ ggml_backend_metal_buffer_type_host_alloc_buffer,
+                    /* .alloc_buffer_n      = */ NULL,
+                    /* .get_alignment       = */ ggml_backend_metal_buffer_type_shared_get_alignment,
+                    /* .get_max_size        = */ ggml_backend_metal_buffer_type_shared_get_max_size,
+                    /* .get_alloc_size      = */ ggml_backend_metal_buffer_type_shared_get_alloc_size,
+                    /* .get_alloc_size_n    = */ NULL,
+                    /* .is_host             = */ ggml_backend_metal_buffer_type_host_is_host,
                 },
                 /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_metal_reg(), i),
                 /* .context = */ raw_ctx,
@@ -772,9 +870,12 @@ static void ggml_backend_metal_device_get_props(ggml_backend_dev_t dev, ggml_bac
 
     ggml_backend_metal_device_get_memory(dev, &props->memory_free, &props->memory_total);
 
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
+
     props->caps = {
         /* .async                 = */ true,
-        /* .host_buffer           = */ false,
+        /* .host_buffer           = */ props_dev->use_shared_buffers,
         /* .buffer_from_host_ptr  = */ true,
         /* .events                = */ true,
         /* .mmap_support          = */ true,
@@ -813,6 +914,14 @@ static ggml_backend_buffer_type_t ggml_backend_metal_device_get_buffer_type(ggml
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
 
     return props_dev->use_shared_buffers ? ggml_backend_metal_buffer_type_shared(props_dev->device) : ggml_backend_metal_buffer_type_private(props_dev->device);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_metal_device_get_host_buffer_type(ggml_backend_dev_t dev) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
+
+    return props_dev->use_shared_buffers ? ggml_backend_metal_buffer_type_host(props_dev->device) : NULL;
 }
 
 static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
@@ -900,7 +1009,7 @@ static ggml_backend_device_i ggml_backend_metal_device_i = {
     /* .get_props            = */ ggml_backend_metal_device_get_props,
     /* .init_backend         = */ ggml_backend_metal_device_init_backend,
     /* .get_buffer_type      = */ ggml_backend_metal_device_get_buffer_type,
-    /* .get_host_buffer_type = */ NULL,
+    /* .get_host_buffer_type = */ ggml_backend_metal_device_get_host_buffer_type,
     /* .buffer_from_host_ptr = */ ggml_backend_metal_device_buffer_mapped,
     /* .supports_op          = */ ggml_backend_metal_device_supports_op,
     /* .supports_buft        = */ ggml_backend_metal_device_supports_buft,
@@ -1005,9 +1114,40 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
 }
 
+static bool ggml_backend_metal_register_host_buffer(void * buffer, size_t size) {
+    ggml_backend_reg_t reg = ggml_backend_metal_reg();
+    const size_t n_dev = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_metal_device_t dev = (ggml_metal_device_t) ggml_backend_reg_dev_get(reg, i)->context;
+        if (!ggml_metal_device_host_register(dev, buffer, size)) {
+            for (size_t j = 0; j < i; ++j) {
+                ggml_metal_device_t dev_j = (ggml_metal_device_t) ggml_backend_reg_dev_get(reg, j)->context;
+                ggml_metal_device_host_unregister(dev_j, buffer);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_backend_metal_unregister_host_buffer(void * buffer) {
+    ggml_backend_reg_t reg = ggml_backend_metal_reg();
+    const size_t n_dev = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_metal_device_t dev = (ggml_metal_device_t) ggml_backend_reg_dev_get(reg, i)->context;
+        ggml_metal_device_host_unregister(dev, buffer);
+    }
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
+        return (void *)ggml_backend_metal_register_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
+        return (void *)ggml_backend_metal_unregister_host_buffer;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

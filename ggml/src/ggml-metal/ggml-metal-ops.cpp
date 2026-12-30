@@ -525,6 +525,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_count_equal(ctx, idx);
             } break;
+        case GGML_OP_CUSTOM:
+            {
+                n_fuse = ggml_metal_op_custom(ctx, idx);
+            } break;
         default:
             {
                 GGML_LOG_ERROR("%s: error: node %3d, op = %8s not implemented\n", __func__, idx, ggml_op_name(node->op));
@@ -6644,6 +6648,149 @@ int ggml_metal_op_count_equal(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
     }
+
+    return 1;
+}
+
+int ggml_metal_op_custom(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const char * id = ggml_internal_op_id(op);
+    GGML_ASSERT(id != nullptr);
+
+    // custom cache ops mutate state tensors / cache banks in place: enforce full memory barrier around them
+    ggml_metal_op_concurrency_reset(ctx);
+
+    if (strcmp(id, "ggml_internal_cache_assign") == 0) {
+        const ggml_tensor * ids      = op->src[0];
+        const ggml_tensor * map      = op->src[1];
+        const ggml_tensor * lru      = op->src[2];
+        const ggml_tensor * crf      = op->src[3];
+        const ggml_tensor * last_use = op->src[4];
+        const ggml_tensor * clock    = op->src[5];
+        const ggml_tensor * decay    = op->src[6];
+
+        const int32_t il       = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+        const int32_t n_slots  = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+        const int32_t n_class  = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+        const int32_t n_expert = (int32_t) crf->ne[0];
+        const int32_t n_layer  = (int32_t) crf->ne[1];
+        const int32_t n_decay  = (int32_t) decay->ne[0] - n_class;
+        const int32_t n_log    = (int32_t) ((ggml_nelements(lru) - (4*(int64_t) n_slots + 2*n_class + 4))/2);
+        const int32_t n_ids    = (int32_t) ggml_nelements(ids);
+        const int32_t n_tokens = (int32_t) ggml_nrows(ids);
+
+        ggml_metal_kargs_cache_assign args = {
+            /*.il        =*/ il,
+            /*.n_expert  =*/ n_expert,
+            /*.n_layer   =*/ n_layer,
+            /*.n_slots   =*/ n_slots,
+            /*.n_class   =*/ n_class,
+            /*.n_decay   =*/ n_decay,
+            /*.n_log     =*/ n_log,
+            /*.n_ids     =*/ n_ids,
+            /*.n_tokens  =*/ n_tokens,
+            /*.share_q   =*/ 0,
+            /*.n_zero    =*/ 0,
+            /*.has_carry =*/ 0,
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_cache_assign(lib);
+        const size_t smem = ((size_t)(2*n_expert + 4*n_ids)*sizeof(int32_t) + 15) & ~(size_t)15;
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(ids),      1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       2);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(map),      3);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lru),      4);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(crf),      5);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(last_use), 6);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(clock),    7);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(decay),    8);
+
+        const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, nth, 1, 1);
+    } else if (strcmp(id, "ggml_internal_cache_book") == 0) {
+        const ggml_tensor * lru      = op; // inplace on lru (op->src[0])
+        const ggml_tensor * crf      = op->src[2];
+        const ggml_tensor * last_use = op->src[3];
+        const ggml_tensor * clock    = op->src[4];
+        const ggml_tensor * decay    = op->src[5];
+
+        const int32_t il       = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+        const int32_t n_slots  = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+        const int32_t n_class  = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+        const int32_t n_expert = (int32_t) crf->ne[0];
+        const int32_t n_layer  = (int32_t) crf->ne[1];
+        const int32_t n_decay  = (int32_t) decay->ne[0] - n_class;
+        const int32_t n_log    = (int32_t) ((ggml_nelements(lru) - (4*(int64_t) n_slots + 2*n_class + 4))/2);
+
+        ggml_metal_kargs_cache_book args = {
+            /*.il       =*/ il,
+            /*.n_expert =*/ n_expert,
+            /*.n_layer  =*/ n_layer,
+            /*.n_slots  =*/ n_slots,
+            /*.n_class  =*/ n_class,
+            /*.n_decay  =*/ n_decay,
+            /*.n_log    =*/ n_log,
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_cache_book(lib);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(lru),      1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(crf),      2);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(last_use), 3);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(clock),    4);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(decay),    5);
+
+        const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, nth, 1, 1);
+    } else if (strcmp(id, "ggml_internal_cache_fill") == 0) {
+        const ggml_tensor * fills = op; // inplace on fills (op->src[0])
+        const ggml_tensor * rows  = op->src[1];
+        const int32_t       dim   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+
+        int64_t addr = 0;
+        memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
+        const void * host = (const void *)(intptr_t) addr;
+        GGML_ASSERT(host != nullptr);
+
+        struct ggml_metal_buffer_id bid_host = ggml_metal_device_host_get_id(ctx->dev, host);
+        GGML_ASSERT(bid_host.metal != nullptr);
+
+        struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(rows);
+        const int64_t row_size = (int64_t) rows->nb[dim];
+        const int32_t aligned16 = ((bid_host.offs | bid_dst.offs | (size_t) row_size) & 15) == 0 ? 1 : 0;
+
+        ggml_metal_kargs_cache_fill args = {
+            /*.n         =*/ (int32_t) fills->ne[0],
+            /*.aligned16 =*/ aligned16,
+            /*.row_size  =*/ row_size,
+        };
+
+        auto pipeline = ggml_metal_library_get_pipeline_cache_fill(lib);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(fills), 1);
+        ggml_metal_encoder_set_buffer(enc, bid_host,                        2);
+        ggml_metal_encoder_set_buffer(enc, bid_dst,                         3);
+
+        const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        ggml_metal_encoder_dispatch_threadgroups(enc, 32, 1, 1, nth, 1, 1);
+    } else {
+        GGML_ABORT("unsupported custom op: %s", id);
+    }
+
+    ggml_metal_op_concurrency_reset(ctx);
 
     return 1;
 }
