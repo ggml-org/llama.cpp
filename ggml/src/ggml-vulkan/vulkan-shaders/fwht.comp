@@ -7,6 +7,8 @@
 #endif
 #extension GL_EXT_shader_16bit_storage : require
 
+#include "types.glsl"
+
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
 layout(constant_id = 1) const uint N = 128;
 layout(constant_id = 2) const uint ROWS = 4;
@@ -22,7 +24,7 @@ layout(push_constant) uniform parameter
 };
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
-layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 1, std430) writeonly buffer D { D_TYPE data_d[]; };
 
 const uint EL_W = N / BLOCK_SIZE;
 
@@ -56,7 +58,7 @@ void main() {
 
         [[unroll]]
         for (uint i = 0; i < EL_W; ++i) {
-            reg[i] = row < n_rows ? float(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]) * scale : 0.0;
+            reg[i] = row < n_rows ? A_TO_FLOAT(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]) * scale : 0.0;
         }
 
 #ifdef FWHT_SHMEM
@@ -107,7 +109,7 @@ void main() {
 #endif
             [[unroll]]
             for (uint i = 0; i < EL_W; ++i) {
-                data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = reg[i];
+                data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = FLOAT_TO_D(reg[i]);
             }
 #ifdef FWHT_SHMEM
         }

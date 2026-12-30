@@ -75,9 +75,15 @@ float glu(const float g, const float u) {
 
 // The weights, their biases and scales: those of the gate, or of the down projection for the sum, then those of the up
 // projection. The sum doesn't use the latter, and gate+up doesn't use the routing weights.
+#if defined(DATA_B_BF16)
+layout(binding = 0) readonly buffer B { u16vec4 data_b4[]; };
+vec4 load_b4(const uint i) { return bf16_to_fp32(uvec4(data_b4[i])); }
+#else
 layout(binding = 0) readonly buffer B { vec4 data_b4[]; };
+vec4 load_b4(const uint i) { return data_b4[i]; }
+#endif
 layout(binding = 1) readonly buffer Ids { int data_ids[]; };
-layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 2) writeonly buffer D { D_TYPE data_d[]; };
 layout(binding = 3) readonly buffer W { float data_w[]; };  // the routing weights
 layout(binding = 4) readonly buffer A0 { A_TYPE data_a0[]; };
 layout(binding = 5) readonly buffer A1 { A_TYPE data_a1[]; };
@@ -204,7 +210,7 @@ void main() {
             [[unroll]] for (uint j = 0; j < NSG; ++j) {
                 sum += part_sh[j][t];
             }
-            data_d[tok * p.M + r0 + t] = sum;
+            data_d[tok * p.M + r0 + t] = FLOAT_TO_D(sum);
         }
         return;
     }
@@ -277,6 +283,6 @@ void main() {
             v = glu(res * scale0 + bias0, u * scale1 + bias1);
         }
         // The token's outputs are n_used x M.
-        data_d[tok * p.nei0 * p.M + task * ROWS + lane] = v;
+        data_d[tok * p.nei0 * p.M + task * ROWS + lane] = FLOAT_TO_D(v);
     }
 }
