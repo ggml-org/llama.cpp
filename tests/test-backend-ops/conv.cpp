@@ -671,6 +671,19 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
             // Padding larger than the kernel on both axes: empty windows must not read out of bounds
             test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 1, 1}, 6, 6, 1, 1, 20, 20));
             test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 2, 1}, 6, 6, 1, 1, 20, 20));
+            // Extended warp-kernel boundary coverage (k0 * k1 >= 32):
+            // multi-batch, non-square input with asymmetric kernel/padding
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 2, 2}, 6, 6, 1, 1, 20, 20));
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {5, 3, 1, 1}, 8, 4, 1, 1, 12, 10));
+            // only one axis empty (negative win_elems, loop must be skipped without division by zero)
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 1, 1}, 8, 4, 1, 1, 20, 0));
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 1, 1}, 4, 8, 1, 1, 0, 20));
+            // mix of empty, partially overlapping and full windows (padding == kernel)
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 1, 1}, 6, 6, 1, 1, 6, 6));
+            // large stride pushing windows past the end of the input (start_h >= ih)
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 1, 1}, 6, 6, 10, 10, 20, 20));
+            // per-thread kernel control (k0 * k1 < 32) for the same padding configuration
+            test_cases.emplace_back(new test_pool2d(pool_type, type_input, {4, 4, 1, 1}, 5, 5, 1, 1, 20, 20));
         }
     }
 
