@@ -380,8 +380,7 @@ static void test_proportional_rope_rebase_parity() {
         }
     }
 
-    // Case 2: Partial rotary dim (head_dim=128, n_rot=64) + runtime freq_scale override (0.5)
-    // across BOTH LLAMA_ROPE_TYPE_NEOX and LLAMA_ROPE_TYPE_NORM vs ggml_rope_ext!
+    // Case 2: Partial rotary dim (head_dim=128, n_rot=64) + runtime freq_scale override (0.5) across BOTH LLAMA_ROPE_TYPE_NEOX and LLAMA_ROPE_TYPE_NORM vs ggml_rope_ext!
     const uint32_t p_hd = 128, p_rot = 64;
     std::vector<float> p_orig(4 * p_hd);
     for (size_t i = 0; i < p_orig.size(); ++i) {
@@ -440,8 +439,7 @@ static void test_encoder_edge_cases_p1_5_p2_8_p2_9() {
               "INT8_G32 encoder must reject head_dim not divisible by 32");
     }
 
-    // P2-9: Small positive 1e-6 group underflow clamps to min positive FP16 subnormal (non-zero roundtrip!)
-    // while explicit all-zero group stays exact zero.
+    // P2-9: Small positive 1e-6 group underflow clamps to min positive FP16 subnormal (non-zero roundtrip!) while explicit all-zero group stays exact zero.
     for (mongrelkv_quant q : { MONGRELKV_QUANT_INT8_G32, MONGRELKV_QUANT_INT4_G32 }) {
         std::vector<float> k(64, 0.0f), v(64, 0.0f);
         k[0] = 1e-6f;
@@ -566,8 +564,7 @@ static int verify_golden_file(const std::string & page_path, const std::string &
     return max_abs_diff == 0.0 ? 0 : 1;
 }
 
-// Capture a real MongrelKV v2 page from a loaded GGUF model by running llama_decode
-// on token IDs (comma-separated file or raw text) and extracting layers [5, 11, 17, 23].
+// Capture a real MongrelKV v2 page from a loaded GGUF model by running llama_decode on token IDs (comma-separated file or raw text) and extracting layers [5, 11, 17, 23].
 static int capture_from_model(
         const std::string & model_path,
         const std::string & input_path,
@@ -750,14 +747,12 @@ static void test_model_compat_and_slot_sched_offset() {
         CHECK(out.empty(), "out_blob must be cleared on encode error");
     }
 
-    // mongrelkv_parse(), mongrelkv_encode_v2(), and mongrelkv_page_store::put() enforce unified
-    // 256 MiB MONGRELKV_MAX_DECODED_BYTES ceiling (400) directly AND fast-reject 507 on full store!
+    // mongrelkv_parse(), mongrelkv_encode_v2(), and mongrelkv_page_store::put() enforce unified 256 MiB MONGRELKV_MAX_DECODED_BYTES ceiling (400) directly AND fast-reject 507 on full store!
     {
         CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
               "MONGRELKV_MAX_DECODED_BYTES must match normative 256 MiB ceiling");
 
-        // Build a synthetic int4_g32 blob whose wire size (~42 MB) < 256 MiB
-        // while decoded FP32 K+V (4 * 2 * 17000 * 1 * 512 * 4B = 278.5 MB) > 256 MiB!
+        // Build a synthetic int4_g32 blob whose wire size (~42 MB) < 256 MiB while decoded FP32 K+V (4 * 2 * 17000 * 1 * 512 * 4B = 278.5 MB) > 256 MiB!
         const uint32_t nt = 17000u;
         const uint16_t nh = 1u;
         const uint16_t hd = 512u;
@@ -846,8 +841,7 @@ static void test_model_compat_and_slot_sched_offset() {
     server_prompt p1;
     p1.tokens = server_tokens(llama_tokens(29, 2), false);
 
-    // Slot 1 injected 120 physical MongrelKV cells (even if logical pos_offset was 4000!)
-    // and has 29 undecoded prompt tokens.
+    // Slot 1 injected 120 physical MongrelKV cells (even if logical pos_offset was 4000!) and has 29 undecoded prompt tokens.
     server_slot_info s0;
     s0.id = 0;
     s0.task = &task0;
@@ -872,14 +866,11 @@ static void test_model_compat_and_slot_sched_offset() {
     const int victim_pref = sched.select_preempt_victim({s0, s1}, 1, {0, 29});
     CHECK(victim_pref == 0, "select_preempt_victim must prefer replayable victim over MongrelKV slot");
 
-    // When only MongrelKV slot 1 has cached cells (slot 0 has 0 cached cells), fall back to slot 1
-    // (must count mkkv_n_tokens == 120, NOT skip as n_cached == 0!).
+    // When only MongrelKV slot 1 has cached cells (slot 0 has 0 cached cells), fall back to slot 1 (must count mkkv_n_tokens == 120, NOT skip as n_cached == 0!).
     const int victim_fb = sched.select_preempt_victim({s0, s1}, 0, {100, 29});
     CHECK(victim_fb == 1, "select_preempt_victim must count mkkv_n_tokens when no replayable victim exists");
 
-    // P2-2: A paused slot needing 200 tokens CAN resume next to slot 1's 120 + 29 = 149 physical cells in n_ctx=500
-    // (would have failed falsely if empty pos_offset gap 4000 were counted as occupied cells!),
-    // while n_ctx=300 must still block resume (149 + 1 + 200 + 1 = 351 > 300).
+    // P2-2: A paused slot needing 200 tokens CAN resume next to slot 1's 120 + 29 = 149 physical cells in n_ctx=500 (would have failed falsely if empty pos_offset gap 4000 were counted as occupied cells!), while n_ctx=300 must still block resume (149 + 1 + 200 + 1 = 351 > 300).
     server_prompt p0_empty;
     s0.prompt = &p0_empty;
     s0.is_running = false;
@@ -1271,8 +1262,7 @@ static void test_mhsp_v1_v2_roundtrip_and_fail_closed() {
             bad_v[4] = 3u;
             CHECK(!mongrelkv_mhsp_parse(bad_v.data(), bad_v.size(), parsed, err), "MHSP version=3 must fail closed");
 
-            // [P1-1] Normative MHSP-v2.md §3 & §4.1 header / presence / pool_stride fail-closed checks
-            // Header n_qsa + n_gdn != n_layers (n_qsa offset = 152 + 8)
+            // [P1-1] Normative MHSP-v2.md Section 3 & Section 4.1 header / presence / pool_stride fail-closed checks Header n_qsa + n_gdn != n_layers (n_qsa offset = 152 + 8)
             {
                 auto bad = blob;
                 bad[MONGRELKV_HYBRID_ENVELOPE_BYTES + 8] = 2u; // n_qsa=2, n_gdn=1, n_layers=2
@@ -1372,8 +1362,7 @@ static void test_mkkv_conformance_hardening_and_rope_bounds() {
         check_rejected(z_nz, "MKKV int8_g32 zero scale with non-zero q must fail closed");
     }
 
-    // 2. Direct FP32 division boundary parity (must emit q[1]=+2, q[2]=-2, NOT reciprocal +1/-1)
-    //    AND round-ties-to-even parity in MKKV int8_g32 / int4_g32 encoders
+    // 2. Direct FP32 division boundary parity (must emit q[1]=+2, q[2]=-2, NOT reciprocal +1/-1) AND round-ties-to-even parity in MKKV int8_g32 / int4_g32 encoders
     {
         std::vector<float> div_vec(32u, 0.0f);
         div_vec[0] =  169.912109375f;

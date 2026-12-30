@@ -324,8 +324,7 @@ bool mongrelkv_validate_blob_for_model(
         std::string & err);
 
 // Strictly parse a non-negative base-10 byte-budget env var (e.g. LLAMA_MONGRELKV_CACHE_BYTES).
-// Rejects leading signs ('-','+'), whitespace, trailing suffixes ("100MB"), zero, or overflow
-// by falling back to default_bytes, and clamps huge values to MONGRELKV_MAX_CACHE_BYTES.
+// Rejects leading signs ('-','+'), whitespace, trailing suffixes ("100MB"), zero, or overflow by falling back to default_bytes, and clamps huge values to MONGRELKV_MAX_CACHE_BYTES.
 size_t mongrelkv_parse_cache_bytes_env(const char * env, size_t default_bytes);
 
 // IEEE-754 exact conversions used by the wire format
@@ -357,8 +356,7 @@ bool mongrelkv_decode_recurrent_state(
         std::vector<float> & out,
         std::string & err);
 
-// Permute Qwen4 GDN recurrent state V-heads between HF-grouped [qh*(nv/nk)+v] and
-// GGUF-tiled [v*nk+qh] order (exact inverse pair; identity when nv == nk).
+// Permute Qwen4 GDN recurrent state V-heads between HF-grouped [qh*(nv/nk)+v] and GGUF-tiled [v*nk+qh] order (exact inverse pair; identity when nv == nk).
 bool mongrelkv_gdn_permute_v_heads(
         const float * src,
         float * dst,
@@ -369,8 +367,7 @@ bool mongrelkv_gdn_permute_v_heads(
         bool hf_to_gguf,
         std::string & err);
 
-// Permute Qwen4 GDN conv_state V-channels [gdn_dconv-1, 2*nk*dk + nv*dv] between
-// HF-grouped [qh*(nv/nk)+v] and GGUF-tiled [v*nk+qh] order while preserving Q/K verbatim.
+// Permute Qwen4 GDN conv_state V-channels [gdn_dconv-1, 2*nk*dk + nv*dv] between HF-grouped [qh*(nv/nk)+v] and GGUF-tiled [v*nk+qh] order while preserving Q/K verbatim.
 bool mongrelkv_gdn_permute_conv_v_channels(
         const float * src,
         float * dst,
@@ -437,8 +434,7 @@ bool mongrelkv_mhsp_encode(
         std::string & err);
 
 // Apply RoPE position shift by delta_pos in FP64 -> FP32 matching ggml_rope_ext:
-//   theta_j = delta_pos * freq_scale * rope_base^(-2*j / rope_dim) / factor_j
-//   skipping pairs where freq_factors[j] >= 1e20 (unrotated proportional tail).
+//   theta_j = delta_pos * freq_scale * rope_base^(-2*j / rope_dim) / factor_j skipping pairs where freq_factors[j] >= 1e20 (unrotated proportional tail).
 // Supports LLAMA_ROPE_TYPE_NEOX (pairs j, j + rope_dim/2) and
 // LLAMA_ROPE_TYPE_NORM (adjacent pairs 2*j, 2*j + 1).
 bool mongrelkv_rebase_rope_f32(
@@ -455,10 +451,8 @@ bool mongrelkv_rebase_rope_f32(
         double freq_scale = 1.0);
 
 // Encode f32 K/V layers into a canonical MongrelKV v2 binary blob.
-// Wire-format invariant (pos_base == 0): encoded keys MUST be position-0-normalized (RoPE'd at
-// positions [0, n_tokens)). Any extractor sourcing tokens from pos_start > 0 must rebase keys by
-// -pos_start prior to encoding so downstream injection with mongrel_kv_pos_offset rotates cleanly
-// by delta_pos = pos_offset.
+// Wire-format invariant (pos_base == 0): encoded keys MUST be position-0-normalized (RoPE'd at positions [0, n_tokens)). Any extractor sourcing tokens from pos_start > 0 must rebase keys by
+// -pos_start prior to encoding so downstream injection with mongrel_kv_pos_offset rotates cleanly by delta_pos = pos_offset.
 bool mongrelkv_encode_v2(
         uint8_t scope_id,
         uint16_t n_kv_heads,
@@ -467,8 +461,7 @@ bool mongrelkv_encode_v2(
         std::vector<uint8_t> & out_blob,
         std::string & err);
 
-// Decode, rebase (when pos_offset > 0 on MKKV global-only), and inject a MongrelKV
-// (MKKV v1/v2, CHSP v1/v2, or MHSP v1/v2) blob into a llama_context's memory for seq_id.
+// Decode, rebase (when pos_offset > 0 on MKKV global-only), and inject a MongrelKV (MKKV v1/v2, CHSP v1/v2, or MHSP v1/v2) blob into a llama_context's memory for seq_id.
 // Sets *out_kv_full = true (when provided) if injection failed transiently due to KV/state cache pressure.
 bool mongrelkv_inject_into_context(
         const struct llama_model * model,
@@ -484,8 +477,7 @@ bool mongrelkv_inject_into_context(
 // Extract a live sequence's state from ctx and encode into the model's canonical page format:
 //   - Bolt / pure-attention -> MKKV v2 (presets: "l23q8_restq4", "bf16", "int8", "int4")
 //   - Cascade 3 hybrid      -> CHSP v1/v2 (presets: "chsp_k8v4_l5k4v8", "chsp_k8v4_l5k4v8_rec8", "chsp_v1", "chsp_v2_int8", "chsp_v2_bf16")
-//   - Qwen4 hybrid          -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16")
-// prefix_tokens must be supplied (len == n_tokens) for MHSP (PLE + prefix_token_sha256).
+//   - Qwen4 hybrid          -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16") prefix_tokens must be supplied (len == n_tokens) for MHSP (PLE + prefix_token_sha256).
 bool mongrelkv_extract_from_context(
         const struct llama_model * model,
         struct llama_context * ctx,
@@ -497,11 +489,8 @@ bool mongrelkv_extract_from_context(
         mongrelkv_page_summary * out_summary,
         std::string & err);
 
-// Thread-safe, bounded, namespace-partitioned in-memory store for resident MongrelKV pages
-// (supports MKKV v1/v2, CHSP v1/v2, and MHSP v1/v2).
-// Note: tenant_id partitions handles into logical namespaces within a trusted single-service
-// deployment; llama-server's API key authorizes access to the service rather than binding
-// independent per-tenant authentication principals.
+// Thread-safe, bounded, namespace-partitioned in-memory store for resident MongrelKV pages (supports MKKV v1/v2, CHSP v1/v2, and MHSP v1/v2).
+// Note: tenant_id partitions handles into logical namespaces within a trusted single-service deployment; llama-server's API key authorizes access to the service rather than binding independent per-tenant authentication principals.
 class mongrelkv_page_store {
 public:
     explicit mongrelkv_page_store(

@@ -450,8 +450,7 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         }
     }
 
-    // Rebuild k-pool layout for seq_id from the newly injected cells, then mark pools clean iff
-    // pre-computed pooled keys were supplied (or fewer than kpool tokens exist).
+    // Rebuild k-pool layout for seq_id from the newly injected cells, then mark pools clean iff pre-computed pooled keys were supplied (or fewer than kpool tokens exist).
     mem_idx_stale[seq_id] = 0;
     kpool_layout_update();
     if (all_pooled || n_tokens < get_kpool()) {

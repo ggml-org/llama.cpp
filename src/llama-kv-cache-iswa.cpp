@@ -144,8 +144,7 @@ void llama_kv_cache_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p
 }
 
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
-    // normally the base cache is a superset of the SWA cache; fall back to base when
-    // sparse global-only KV injection leaves kv_swa empty for seq_id
+    // normally the base cache is a superset of the SWA cache; fall back to base when sparse global-only KV injection leaves kv_swa empty for seq_id
     const llama_pos p_swa = kv_swa->seq_pos_min(seq_id);
     return p_swa >= 0 ? p_swa : kv_base->seq_pos_min(seq_id);
 }
@@ -319,8 +318,7 @@ int32_t llama_kv_cache_iswa::validate_sparse_inject_ex(
         }
     }
 
-    // Complete coverage or global-only coverage is supported; SWA-only injection is rejected
-    // because base must remain a superset of SWA positions once ordinary decoding appends.
+    // Complete coverage or global-only coverage is supported; SWA-only injection is rejected because base must remain a superset of SWA positions once ordinary decoding appends.
     if (base_layers.empty()) {
         LLAMA_LOG_ERROR("%s: SWA-only sparse KV injection is unsupported; base layers are required\n", __func__);
         return -1;

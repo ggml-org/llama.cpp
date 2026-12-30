@@ -514,8 +514,7 @@ int main() {
             GGML_ASSERT(llama_context_memory_update(nullptr, false) < 0);
         }
 
-        // P1-5: BF16 FLT_MAX overflow & Q8_0 1e8 scale overflow must fail closed (clearing seq)
-        // plus finite roundtrip verification across supported KV types (including zero blocks)
+        // P1-5: BF16 FLT_MAX overflow & Q8_0 1e8 scale overflow must fail closed (clearing seq) plus finite roundtrip verification across supported KV types (including zero blocks)
         {
             std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
             init_model(*m, 1);
@@ -720,8 +719,7 @@ int main() {
             m->hparams.n_embd_head_v_full = 64;
             llama_kv_cache kv_hd64(*m, false, m->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
                     false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
-            // If model has attn_rot active for head_dim=64 Q8_0, supports_sparse_kv() cleanly returns false;
-            // otherwise full inject/extract roundtrip must succeed.
+            // If model has attn_rot active for head_dim=64 Q8_0, supports_sparse_kv() cleanly returns false; otherwise full inject/extract roundtrip must succeed.
             if (kv_hd64.supports_sparse_kv()) {
                 std::vector<float> k64(2 * 64), v64(2 * 64);
                 for (size_t i = 0; i < 2 * 64; ++i) {
@@ -740,8 +738,7 @@ int main() {
             }
         }
         {
-            // iSWA extract atomicity: if SWA layer fails (missing positions on global-only seq 0),
-            // caller's base output buffer MUST remain completely untouched!
+            // iSWA extract atomicity: if SWA layer fails (missing positions on global-only seq 0), caller's base output buffer MUST remain completely untouched!
             std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_GEMMA4, llama_model_default_params()));
             init_model(*m, 2);
             m->hparams.n_embd_head_k_full = 32;
@@ -810,8 +807,7 @@ int main() {
                 m->hparams.n_embd = 32;
                 m->hparams.n_embd_head_k_full = 32;
                 m->hparams.n_embd_head_v_full = 32;
-                // Real Cascade 3 / nemotron_h_moe GGUFs carry unused legacy rope.dimension_count = 84
-                // with default rope_pattern = 1 even though the architecture is pure NoPE.
+                // Real Cascade 3 / nemotron_h_moe GGUFs carry unused legacy rope.dimension_count = 84 with default rope_pattern = 1 even though the architecture is pure NoPE.
                 m->hparams.n_rot_full = 84;
                 m->hparams.rope_pattern.fill(1);
                 m->hparams.n_head_arr.fill(0);
@@ -1026,8 +1022,7 @@ int main() {
                     recr->cells[cid].rs_pend = 0;
                 }
 
-                // Preflight atomicity: NaN in r_f32 or s_f32, unexpected p_f32, unexpected idx_layers, or
-                // missing recurrent layer must fail closed (-1) AND preserve existing seq 0!
+                // Preflight atomicity: NaN in r_f32 or s_f32, unexpected p_f32, unexpected idx_layers, or missing recurrent layer must fail closed (-1) AND preserve existing seq 0!
                 {
                     auto r0_bad = r0;
                     r0_bad[7] = std::numeric_limits<float>::quiet_NaN();
@@ -1377,8 +1372,7 @@ int main() {
                 GGML_ASSERT(etok[0] == 1000 && ep1[0] == p1[0]);
 
                 // Q8_0 KV + Q8_0 QSA indexer:
-                // (a) with attn_rot enabled (Hadamard rotated Q8_0), supports_hybrid_state() fails closed;
-                // (b) with attn_rot disabled, full Q8_0 KV + Q8_0 indexer roundtrip + scale overflow preservation pass!
+                // (a) with attn_rot enabled (Hadamard rotated Q8_0), supports_hybrid_state() fails closed; (b) with attn_rot disabled, full Q8_0 KV + Q8_0 indexer roundtrip + scale overflow preservation pass!
                 if (!rs_replay) {
                     llama_memory_hybrid_idx mem_q8_rot(
                             *m, false,

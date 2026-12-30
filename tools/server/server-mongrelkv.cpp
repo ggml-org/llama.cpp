@@ -451,8 +451,7 @@ bool encode_tensor_from_f32(
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Hybrid (CHSP / MHSP) shared codec helpers
+// --------------------------------------------------------------------------- Hybrid (CHSP / MHSP) shared codec helpers
 // ---------------------------------------------------------------------------
 
 bool hybrid_rec_encoded_bytes(size_t n_elems, mongrelkv_hybrid_rec_quant q, size_t & out_bytes) {
@@ -2041,8 +2040,7 @@ bool mongrelkv_validate_numeric(
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// CHSP v1 / v2 (Cascade 3) parse / validate / encode
+// --------------------------------------------------------------------------- CHSP v1 / v2 (Cascade 3) parse / validate / encode
 // ---------------------------------------------------------------------------
 
 bool mongrelkv_chsp_parse(
@@ -2317,8 +2315,7 @@ bool mongrelkv_chsp_encode(
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// MHSP v1 / v2 (Qwen4) parse / validate / encode
+// --------------------------------------------------------------------------- MHSP v1 / v2 (Qwen4) parse / validate / encode
 // ---------------------------------------------------------------------------
 
 bool mongrelkv_mhsp_parse(
@@ -4487,8 +4484,7 @@ int mongrelkv_page_store::put(
         summary.has_recurrent = true;
     }
 
-    // Fast-reject 507 on a full store BEFORE expensive full-blob numeric scan + SHA-256
-    // whenever the request cannot match an existing entry (preserving idempotent 200 & 409).
+    // Fast-reject 507 on a full store BEFORE expensive full-blob numeric scan + SHA-256 whenever the request cannot match an existing entry (preserving idempotent 200 & 409).
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool store_full =

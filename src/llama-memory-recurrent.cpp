@@ -1589,8 +1589,7 @@ bool llama_memory_recurrent::supports_hybrid_recurrent() const {
     if (ctxs_bufs.no_alloc || size == 0 || n_seq_max == 0 || is_empty()) {
         return false;
     }
-    // Only canonical Mamba/Mamba2/GDN recurrent state layouts are supported here; fail closed
-    // on RWKV, ShortConv, CCA, KDA, MiniMax-LA, and Householder variants.
+    // Only canonical Mamba/Mamba2/GDN recurrent state layouts are supported here; fail closed on RWKV, ShortConv, CCA, KDA, MiniMax-LA, and Householder variants.
     if (hparams.wkv_head_size != 0 ||
         hparams.n_sconv_channels != 0 ||
         hparams.n_shortconv_l_cache != 0 ||

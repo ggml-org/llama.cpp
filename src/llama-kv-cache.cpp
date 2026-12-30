@@ -2988,8 +2988,7 @@ int32_t llama_kv_cache::validate_sparse_inject_ex(
             LLAMA_LOG_ERROR("%s: layer %u staging byte size overflow\n", __func__, il);
             return -1;
         }
-        // Pre-validate K/V finiteness and target-type representability BEFORE seq_rm() so bad inputs
-        // never destroy pre-existing sequence state.
+        // Pre-validate K/V finiteness and target-type representability BEFORE seq_rm() so bad inputs never destroy pre-existing sequence state.
         if (!kv_validate_f32_for_type(kv_l.k_stream[strm]->type, lv.k_f32, n_embd_gqa, n_tokens)) {
             LLAMA_LOG_ERROR("%s: non-finite or out-of-range K values for layer %u\n", __func__, il);
             return -1;
@@ -3032,8 +3031,7 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & cells = v_cells[strm];
 
-    // Preallocate staging/working buffers before mutating sequence state so ordinary OOM fails
-    // before replacement begins.
+    // Preallocate staging/working buffers before mutating sequence state so ordinary OOM fails before replacement begins.
     size_t max_staging_bytes = 0;
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
@@ -4053,9 +4051,7 @@ const slot_info_vec_t *   sinfos_in) {
         }
     }
 
-    // For a per-sequence restore where the serialized sub-cache held zero cells across all streams
-    // (e.g. a global-only iSWA snapshot restoring over a destination that had SWA cells), clear
-    // the destination sequence once so stale sub-cache cells cannot survive restoration.
+    // For a per-sequence restore where the serialized sub-cache held zero cells across all streams (e.g. a global-only iSWA snapshot restoring over a destination that had SWA cells), clear the destination sequence once so stale sub-cache cells cannot survive restoration.
     if (seq_id != -1 && !any_cells_read) {
         seq_rm(seq_id, -1, -1);
     }
