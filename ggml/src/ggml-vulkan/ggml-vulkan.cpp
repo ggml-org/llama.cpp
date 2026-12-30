@@ -1,5 +1,6 @@
 #include "ggml-vulkan-common.h"
 
+#include <cstdlib>
 #include <numeric>
 
 #define GGML_COMMON_DECL_CPP
@@ -685,7 +686,9 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
     ggml_vk_buffer_write(device->iq_grid_buf, 0, grids.get(), sizeof(vk_iq_grids));
 }
 
-static void ggml_vk_instance_free();
+#ifndef _WIN32
+static void ggml_vk_free_devices();
+#endif
 
 static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipeline, size_t spv_size, const void* spv_data, const std::string entrypoint,
                                          uint32_t parameter_count, std::array<uint32_t, 3> wg_denoms, std::vector<uint32_t> specialization_constants,
@@ -956,11 +959,8 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     // Register after the first pipeline has been compiled: the driver loads its
     // shader compiler library lazily and registers its exit handler then. A later
     // registration runs before the driver's handlers (atexit is LIFO).
-    static bool instance_free_registered = false;
-    if (!instance_free_registered) {
-        instance_free_registered = true;
-        atexit(ggml_vk_instance_free);
-    }
+    static std::once_flag register_cleanup;
+    std::call_once(register_cleanup, [] { std::atexit(ggml_vk_free_devices); });
 #endif
 }
 
@@ -5620,33 +5620,35 @@ static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_i
     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
 }
 
-// a device that a backend or a buffer still holds is kept, a static destructor may free them after this handler
-static void ggml_vk_instance_free() {
+#ifndef _WIN32
+// Keep the instance alive for device queries from later static destructors.
+static void ggml_vk_free_devices() {
     for (vk_device & device : vk_instance.devices) {
         if (device == nullptr) {
             continue;
         }
-        // the device holds itself through its buffer type and through the buffers it owns
+        // The device holds itself through its buffer type and the buffers it owns.
+        // A backend, buffer or event may still need the device in a static destructor.
         const long n_self = 1 + (device->sync_staging ? 1 : 0) + (device->iq_grid_buf ? 1 : 0);
         if (device.use_count() != 1 + n_self) {
-            return;
-        }
-    }
-
-    for (vk_device & device : vk_instance.devices) {
-        if (device == nullptr) {
             continue;
         }
-        device->device.waitIdle();
+
+        if (!device->device_lost) {
+            // Use the non-throwing API at exit. A lost device can still be destroyed.
+            const VkResult result = VULKAN_HPP_DEFAULT_DISPATCHER.vkDeviceWaitIdle(device->device);
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+                continue;
+            }
+        }
         delete (ggml_backend_vk_buffer_type_context *) device->buffer_type.context;
         device->buffer_type.context = nullptr;
         ggml_vk_destroy_buffer(device->sync_staging);
         ggml_vk_destroy_buffer(device->iq_grid_buf);
         device.reset();
     }
-
-    vk_instance.instance.destroy();
 }
+#endif
 
 vk_device ggml_vk_get_device(size_t idx) {
     VK_LOG_DEBUG("ggml_vk_get_device(" << idx << ")");
@@ -20966,6 +20968,8 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t 
         return nullptr;
     }
 
+    vkev->device = device;
+
     // No events initially, they get created on demand
     vkev->has_event = false;
 
@@ -20981,10 +20985,9 @@ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t 
 }
 
 static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
-    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
-    auto device = ggml_vk_get_device(ctx->device);
-
+    GGML_UNUSED(dev);
     vk_event *vkev = (vk_event *)event->context;
+    const vk_device & device = vkev->device;
 
     device->device.destroySemaphore(vkev->tl_semaphore.s);
     for (auto& event : vkev->events_free) {
@@ -21002,9 +21005,9 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
 
 static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_device_event_synchronize(backend=" << dev << ", event=" << event << ")");
-    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
-    auto device = ggml_vk_get_device(ctx->device);
+    GGML_UNUSED(dev);
     vk_event *vkev = (vk_event *)event->context;
+    const vk_device & device = vkev->device;
 
     // Only do something if the event has actually been used
     if (vkev->has_event) {
