@@ -23,6 +23,8 @@ A file name is both the `--pool` argument and the name that appears in the segme
 | `M4_pro.log` | M4 Pro | Apple9 | 2160 | 0 | 2026-08-31 | [#27824](https://github.com/ggml-org/llama.cpp/pull/27824), [#27915](https://github.com/ggml-org/llama.cpp/pull/27915#issuecomment-5476022938) |
 | `M4_max.log` | M4 Max | Apple9 | 2160 | 0 | 2026-08-21 | [#26570](https://github.com/ggml-org/llama.cpp/pull/26570) |
 | `M5_max.log` | M5 Max | Apple10 | 2159 | 1 | 2026-09-08 | [#28534](https://github.com/ggml-org/llama.cpp/pull/28534#issuecomment-5584217009) |
+| `M5_ultra.log` | M5 Ultra | Apple10 | 2160 | 0 | 2026-12-29 | [#27668](https://github.com/ggml-org/llama.cpp/discussions/27668#discussioncomment-20827954) |
+| `M6.log` | M6 | Apple11 | 2160 | 0 | 2026-12-29 | [#27668](https://github.com/ggml-org/llama.cpp/discussions/27668#discussioncomment-20043912) |
 | `A18_pro.log` | A18 Pro | Apple9 | 2160 | 0 | 2026-09-02 | [#28152](https://github.com/ggml-org/llama.cpp/pull/28152) |
 
 `archived` is the date the log was added here, which is not always the date it was swept.
