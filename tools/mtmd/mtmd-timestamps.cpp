@@ -466,32 +466,44 @@ struct label_span {
     int64_t end;
 };
 
-static std::vector<float> log_softmax(const float * logits, int64_t frames, int64_t classes) {
-    std::vector<float> result(static_cast<size_t>(frames * classes));
-    for (int64_t t = 0; t < frames; ++t) {
-        const float * row = logits + t * classes;
-        const float maximum = *std::max_element(row, row + classes);
-        if (!std::isfinite(maximum)) {
-            throw std::invalid_argument("non-finite CTC logit maximum");
-        }
-        double sum = 0.0;
-        for (int64_t c = 0; c < classes; ++c) {
-            sum += std::exp(static_cast<double>(row[c] - maximum));
-        }
-        if (!std::isfinite(sum) || sum <= 0.0) {
-            throw std::invalid_argument("invalid CTC logit normalization");
-        }
-        const float normalizer = static_cast<float>(std::log(sum));
-        for (int64_t c = 0; c < classes; ++c) {
-            result[static_cast<size_t>(t * classes + c)] = row[c] - maximum - normalizer;
+struct ctc_log_probs {
+    struct row_stats {
+        float maximum;
+        float normalizer;
+    };
+
+    const float * logits;
+    int64_t classes;
+    int split;
+    std::vector<row_stats> rows;
+
+    ctc_log_probs(const float * logits, int64_t frames, int64_t classes, int split) : logits(logits), classes(classes), split(split), rows(frames) {
+        for (int64_t t = 0; t < frames; ++t) {
+            const float * row = logits + t * classes;
+            rows[t].maximum = *std::max_element(row, row + classes);
+            if (!std::isfinite(rows[t].maximum)) {
+                throw std::invalid_argument("non-finite CTC logit maximum");
+            }
+            double sum = 0.0;
+            for (int64_t c = 0; c < classes; ++c) {
+                sum += std::exp(static_cast<double>(row[c] - rows[t].maximum));
+            }
+            if (!std::isfinite(sum) || sum <= 0.0) {
+                throw std::invalid_argument("invalid CTC logit normalization");
+            }
+            rows[t].normalizer = static_cast<float>(std::log(sum));
         }
     }
-    return result;
-}
 
+    float operator()(int64_t t, int64_t label) const {
+        const int64_t frame = t / split;
+        return logits[frame * classes + label] - rows[frame].maximum - rows[frame].normalizer;
+    }
+};
+
+template <typename LogProb>
 static std::vector<int32_t> forced_align(
-        const std::vector<float> & log_probs,
-        int64_t classes,
+        const LogProb & log_probs,
         int64_t frames,
         const std::vector<int32_t> & labels,
         int32_t blank) {
@@ -510,7 +522,7 @@ static std::vector<int32_t> forced_align(
     int64_t start = frames - (n_label + repeats) > 0 ? 0 : 1;
     int64_t end = n_state == 1 ? 1 : 2;
     for (int64_t state = start; state < end; ++state) {
-        alpha[static_cast<size_t>(state)] = log_probs[static_cast<size_t>(label_at(state))];
+        alpha[static_cast<size_t>(state)] = log_probs(0, label_at(state));
     }
     for (int64_t t = 1; t < frames; ++t) {
         if (frames - t <= n_label + repeats) {
@@ -530,7 +542,7 @@ static std::vector<int32_t> forced_align(
         std::fill(current, current + n_state, neg_inf);
         int64_t first = start;
         if (start == 0) {
-            current[0] = previous[0] + log_probs[static_cast<size_t>(t * classes + blank)];
+            current[0] = previous[0] + log_probs(t, blank);
             back[static_cast<size_t>(t * n_state)] = 0;
             ++first;
         }
@@ -550,7 +562,7 @@ static std::vector<int32_t> forced_align(
                 best = skip;
                 movement = 2;
             }
-            current[state] = best + log_probs[static_cast<size_t>(t * classes + label_at(state))];
+            current[state] = best + log_probs(t, label_at(state));
             back[static_cast<size_t>(t * n_state + state)] = movement;
         }
     }
@@ -642,18 +654,8 @@ std::vector<mtmd_timed_word> mtmd_align_word_timestamps(
         throw std::runtime_error("not enough CTC frames for the labels");
     }
 
-    std::vector<float> probabilities = log_softmax(ctc_logits, frames, classes);
-    if (split == 2) {
-        std::vector<float> doubled;
-        doubled.reserve(probabilities.size() * 2);
-        for (int64_t t = 0; t < frames; ++t) {
-            const auto first = probabilities.begin() + t * classes;
-            doubled.insert(doubled.end(), first, first + classes);
-            doubled.insert(doubled.end(), first, first + classes);
-        }
-        probabilities = std::move(doubled);
-    }
-    const auto path = forced_align(probabilities, classes, frames * split, labels, tokenizer.blank_id);
+    const ctc_log_probs log_probs(ctc_logits, frames, classes, split);
+    const auto path = forced_align(log_probs, frames * split, labels, tokenizer.blank_id);
     const auto spans = merge_spans(path, tokenizer.blank_id);
     if (spans.size() != labels.size()) {
         throw std::runtime_error("alignment produced the wrong number of label spans");
