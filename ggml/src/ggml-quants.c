@@ -138,66 +138,130 @@ static inline float mkv_clamp_f16_scale(float scale) {
     return scale > 65504.0f ? 65504.0f : scale;
 }
 
+static inline float mkv_erasure_zeroing_scale(float cy, float cc, float yy, float sigma) {
+    if (!(sigma > 0.0f) || !(yy > 0.0f)) return 0.0f;
+    const float scale = (cc > 1e-12f && cy > 1e-12f * yy) ? (cy / cc) : sigma;
+    return mkv_clamp_f16_scale(scale);
+}
+
 void quantize_row_mkv2_ref(const float * GGML_RESTRICT x, block_mkv2 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MKV2;
+    static const float inv_gains[3] = { 1.0f / 0.92f, 1.0f, 1.0f / 1.08f };
     assert(k % qk == 0);
     const int64_t nb = k / qk;
 
     for (int64_t i = 0; i < nb; ++i) {
         const float * xb = x + i * qk;
+        float clean[QK_MKV2];
         float yy = 0.0f;
         for (int j = 0; j < qk; ++j) {
-            yy += xb[j] * xb[j];
+            const float v = isfinite(xb[j]) ? xb[j] : 0.0f;
+            clean[j] = v;
+            yy += v * v;
         }
         const float sigma = sqrtf(yy * (1.0f / (float)qk));
-        const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
-
-        float cy = 0.0f, cc = 0.0f;
-        for (int b = 0; b < qk / 4; ++b) {
-            uint8_t packed = 0;
-            for (int m = 0; m < 4; ++m) {
-                const float v = xb[b * 4 + m];
-                const uint8_t q = mkv2_nearest_idx(v * inv_sigma);
-                const float c = kvalues_mkv2[q];
-                cy += c * v;
-                cc += c * c;
-                packed |= (uint8_t)(q << (m * 2));
-            }
-            y[i].qs[b] = packed;
+        if (!(sigma > 0.0f)) {
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            y[i].d = GGML_FP32_TO_FP16(0.0f);
+            continue;
         }
-        const float scale = (sigma > 0.0f) ? ((cc > 1e-12f) ? (cy / cc) : sigma) : 0.0f;
-        y[i].d = GGML_FP32_TO_FP16(mkv_clamp_f16_scale(scale));
+        const float inv_sigma = 1.0f / sigma;
+
+        uint8_t best_qs[QK_MKV2 / 4] = { 0 };
+        float best_score = -1.0f, best_cy = 0.0f, best_cc = 0.0f;
+        for (int step = 0; step < 4; ++step) {
+            float inv_s;
+            if (step < 3) {
+                inv_s = inv_sigma * inv_gains[step];
+            } else {
+                const float lam = (best_cc > 1e-12f) ? ((best_cy * inv_sigma) / best_cc) : 1.0f;
+                const float lam_c = lam < 0.5f ? 0.5f : (lam > 2.0f ? 2.0f : lam);
+                inv_s = inv_sigma / lam_c;
+            }
+            uint8_t cand_qs[QK_MKV2 / 4];
+            float cy = 0.0f, cc = 0.0f;
+            for (int b = 0; b < qk / 4; ++b) {
+                uint8_t packed = 0;
+                for (int m = 0; m < 4; ++m) {
+                    const float v = clean[b * 4 + m];
+                    const uint8_t q = mkv2_nearest_idx(v * inv_s);
+                    const float c = kvalues_mkv2[q];
+                    cy += c * v;
+                    cc += c * c;
+                    packed |= (uint8_t)(q << (m * 2));
+                }
+                cand_qs[b] = packed;
+            }
+            const float score = (cy > 0.0f && cc > 1e-12f) ? ((cy * cy) / cc) : 0.0f;
+            if (score > best_score) {
+                best_score = score;
+                best_cy = cy;
+                best_cc = cc;
+                memcpy(best_qs, cand_qs, sizeof(best_qs));
+            }
+        }
+        memcpy(y[i].qs, best_qs, sizeof(best_qs));
+        y[i].d = GGML_FP32_TO_FP16(mkv_erasure_zeroing_scale(best_cy, best_cc, yy, sigma));
     }
 }
 
 void quantize_row_mkv4_ref(const float * GGML_RESTRICT x, block_mkv4 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK_MKV4;
+    static const float inv_gains[3] = { 1.0f / 0.95f, 1.0f, 1.0f / 1.05f };
     assert(k % qk == 0);
     const int64_t nb = k / qk;
 
     for (int64_t i = 0; i < nb; ++i) {
         const float * xb = x + i * qk;
+        float clean[QK_MKV4];
         float yy = 0.0f;
         for (int j = 0; j < qk; ++j) {
-            yy += xb[j] * xb[j];
+            const float v = isfinite(xb[j]) ? xb[j] : 0.0f;
+            clean[j] = v;
+            yy += v * v;
         }
         const float sigma = sqrtf(yy * (1.0f / (float)qk));
-        const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
-
-        float cy = 0.0f, cc = 0.0f;
-        for (int b = 0; b < qk / 2; ++b) {
-            const float v0 = xb[b * 2 + 0];
-            const float v1 = xb[b * 2 + 1];
-            const uint8_t q0 = mkv4_nearest_idx(v0 * inv_sigma);
-            const uint8_t q1 = mkv4_nearest_idx(v1 * inv_sigma);
-            const float c0 = kvalues_mkv4[q0];
-            const float c1 = kvalues_mkv4[q1];
-            cy += c0 * v0 + c1 * v1;
-            cc += c0 * c0 + c1 * c1;
-            y[i].qs[b] = (uint8_t)(q0 | (q1 << 4));
+        if (!(sigma > 0.0f)) {
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            y[i].d = GGML_FP32_TO_FP16(0.0f);
+            continue;
         }
-        const float scale = (sigma > 0.0f) ? ((cc > 1e-12f) ? (cy / cc) : sigma) : 0.0f;
-        y[i].d = GGML_FP32_TO_FP16(mkv_clamp_f16_scale(scale));
+        const float inv_sigma = 1.0f / sigma;
+
+        uint8_t best_qs[QK_MKV4 / 2] = { 0 };
+        float best_score = -1.0f, best_cy = 0.0f, best_cc = 0.0f;
+        for (int step = 0; step < 4; ++step) {
+            float inv_s;
+            if (step < 3) {
+                inv_s = inv_sigma * inv_gains[step];
+            } else {
+                const float lam = (best_cc > 1e-12f) ? ((best_cy * inv_sigma) / best_cc) : 1.0f;
+                const float lam_c = lam < 0.5f ? 0.5f : (lam > 2.0f ? 2.0f : lam);
+                inv_s = inv_sigma / lam_c;
+            }
+            uint8_t cand_qs[QK_MKV4 / 2];
+            float cy = 0.0f, cc = 0.0f;
+            for (int b = 0; b < qk / 2; ++b) {
+                const float v0 = clean[b * 2 + 0];
+                const float v1 = clean[b * 2 + 1];
+                const uint8_t q0 = mkv4_nearest_idx(v0 * inv_s);
+                const uint8_t q1 = mkv4_nearest_idx(v1 * inv_s);
+                const float c0 = kvalues_mkv4[q0];
+                const float c1 = kvalues_mkv4[q1];
+                cy += c0 * v0 + c1 * v1;
+                cc += c0 * c0 + c1 * c1;
+                cand_qs[b] = (uint8_t)(q0 | (q1 << 4));
+            }
+            const float score = (cy > 0.0f && cc > 1e-12f) ? ((cy * cy) / cc) : 0.0f;
+            if (score > best_score) {
+                best_score = score;
+                best_cy = cy;
+                best_cc = cc;
+                memcpy(best_qs, cand_qs, sizeof(best_qs));
+            }
+        }
+        memcpy(y[i].qs, best_qs, sizeof(best_qs));
+        y[i].d = GGML_FP32_TO_FP16(mkv_erasure_zeroing_scale(best_cy, best_cc, yy, sigma));
     }
 }
 
