@@ -5,7 +5,7 @@
 
 // mv: matrix-vector product. Routed-expert mat-vec of one token, with the f32 activation as input:
 //   dst = w * y                    without w_up
-//   dst = swiglu(w * y, w_up * y)  with it
+//   dst = swiglu(w * y, w_up * y)  with it, clamped to glu_limit
 struct ggml_sycl_moe_mv {
     ggml_type       type;
     bool            reordered;
@@ -20,6 +20,7 @@ struct ggml_sycl_moe_mv {
     int             n_y;     // activation rows: 1 or n_used
     size_t          expert_stride;
     size_t          dst_stride;
+    float           glu_limit; // clamp of SWIGLU_CLAMP, infinite for SWIGLU
 };
 
 // true if there is a kernel for the type, layout and shape

@@ -7,9 +7,10 @@
 // (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
 static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const ggml_tensor * up,
                                               const ggml_tensor * glu) {
-    // the fused epilogue implements these two; the rest fall back to the standalone GLU kernels
+    // the fused epilogue implements the first two, the ESIMD kernel also the clamp; the rest fall back to the
+    // standalone GLU kernels
     const ggml_glu_op glu_op = ggml_get_glu_op(glu);
-    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
+    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) {
         return false;
     }
 
@@ -56,6 +57,10 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
 #else
     const bool esimd_pair   = false;
 #endif
+    // q2_K and q3_K: three launches are faster on wide weights
+    if (glu_op == GGML_GLU_OP_SWIGLU_CLAMP && (!esimd_pair || wu->type == GGML_TYPE_Q2_K || wu->type == GGML_TYPE_Q3_K)) {
+        return false;
+    }
     // q8_0 rows are walked in 32-wide blocks, so they only need to be a multiple of QK8_0
     const int64_t row_align = esimd_pair && wu->type == GGML_TYPE_Q8_0 ? QK8_0 : QK_K;
     if ((!reorder_pair && !plain_pair && !xmx_pair && !esimd_pair) || wu->ne[0] % row_align != 0) {

@@ -5667,6 +5667,11 @@ static bool ggml_sycl_mul_mat_glu_xmx(ggml_backend_sycl_context & ctx,
                                            /*stride_col_dst=*/(int) glu->ne[0], stream);
 }
 
+// the limit of a SWIGLU_CLAMP, infinite for the GLU ops without one
+static float ggml_sycl_swiglu_limit(const ggml_tensor * glu) {
+    return ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_get_op_params_f32(glu, 3) : INFINITY;
+}
+
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
 // {mul_mat(gate), mul_mat(up), GLU} on the reorder layout via the ESIMD DMMV kernel, for
 // same-type K-quant or Q8_0 pairs and a single activation column. It reads the F32 activation
@@ -5694,9 +5699,9 @@ static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, gg
     // log the up mat-mul: glu's own srcs are the two intermediates the fusion never materialises
     scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/2, " : fused with gate + GLU (ESIMD)");
 
-    return ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(wu->type, ggml_get_glu_op(glu), wu->data, wg->data,
-                                                              (const float *) act->data, (float *) glu->data,
-                                                              (int) wu->ne[0], (int) wu->ne[1], ctx.stream());
+    return ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(wu->type, ggml_get_glu_op(glu), ggml_sycl_swiglu_limit(glu),
+                                                              wu->data, wg->data, (const float *) act->data,
+                                                              (float *) glu->data, (int) wu->ne[0], (int) wu->ne[1], ctx.stream());
 }
 #endif
 
@@ -5730,8 +5735,8 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     }
 #endif
 
-    // with DMMV prioritised the unfused path would not have gone through mmvq at all
-    if (g_ggml_sycl_prioritize_dmmv) {
+    // with DMMV prioritised the unfused path would not have gone through mmvq at all, and only the kernel above clamps
+    if (g_ggml_sycl_prioritize_dmmv || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) {
         return false;
     }
 
@@ -5989,6 +5994,7 @@ static ggml_sycl_moe_mv ggml_sycl_moe_mv_args(const ggml_tensor * w, const ggml_
     mv.n_y           = (int) act->ne[1];
     mv.expert_stride = w->nb[2];
     mv.dst_stride    = dst->nb[1];
+    mv.glu_limit     = w_up ? ggml_sycl_swiglu_limit(dst) : INFINITY;
     return mv;
 }
 
@@ -6103,7 +6109,9 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
     if (act != up->src[1] || ids != up->src[2] || act->ne[2] != 1) {
         return false;
     }
-    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32) {
+    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+    if ((glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_SWIGLU_CLAMP) || ggml_get_op_params_i32(glu, 1) != 0 ||
+        glu->type != GGML_TYPE_F32) {
         return false;
     }
     for (int i = 3; i < GGML_MAX_SRC; ++i) {
