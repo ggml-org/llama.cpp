@@ -13,13 +13,14 @@ void ggml_cl_load_kernels_cumsum(ggml_backend_opencl_context * backend_ctx) {
 #else
         const std::string kernel_src = read_file("cumsum.cl");
 #endif
-        cl_program prog;
-        prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        cl_program prog = nullptr;
 
-        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_blk = clCreateKernel(prog, "kernel_cumsum_blk", &err), err));
-        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_add = clCreateKernel(prog, "kernel_cumsum_add", &err), err));
+        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_blk = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 1, "kernel_cumsum_blk", &err), err));
+        CL_CHECK((backend_ctx->cumsum.kernel_cumsum_add = cl_create_kernel_for(backend_ctx, kernel_src, compile_opts, prog, 2, "kernel_cumsum_add", &err), err));
         GGML_LOG_CONT(".");
-        CL_CHECK(clReleaseProgram(prog));
+        if (prog) {
+            CL_CHECK(clReleaseProgram(prog));
+        }
     }
 }
 

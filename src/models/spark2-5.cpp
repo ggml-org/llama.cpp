@@ -13,6 +13,7 @@ void llama_model_spark2_5::load_arch_hparams(llama_model_loader & ml) {
 
     switch (hparams.n_layer()) {
         case 28: type = LLM_TYPE_1_7B; break;
+        case 36: type = LLM_TYPE_4B;   break;
         default: type = LLM_TYPE_UNKNOWN;
     }
 }

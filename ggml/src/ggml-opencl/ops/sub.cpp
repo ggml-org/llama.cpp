@@ -77,9 +77,8 @@ void ggml_cl_sub(ggml_backend_t backend, const ggml_tensor * src0, const ggml_te
     bool bcast_row = false;
     cl_kernel kernel;
 
-    if (ggml_nelements(src1) == ne10 && ggml_is_contiguous(src1) && ne00 % 4 == 0 && ne10 % 4 == 0) {
-        GGML_ASSERT(ggml_is_contiguous(src0));
-
+    // the row kernels index src0 and dst linearly, so a non-contiguous (e.g. permuted) src0 takes the general kernel
+    if (ggml_is_contiguous(src0) && ggml_nelements(src1) == ne10 && ggml_is_contiguous(src1) && ne00 % 4 == 0 && ne10 % 4 == 0) {
         // src1 is a row
         GGML_ASSERT(ne11 == 1);
 

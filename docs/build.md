@@ -89,6 +89,11 @@ cmake --build build --config Release
         cmake --preset x64-windows-llvm-release
         cmake --build build-x64-windows-llvm-release
         ```
+- Building on [Haiku](https://www.haiku-os.org/) (x86_64): the default CMake build works as-is. The CPU backend is supported, and the RPC backend can be enabled with `-DGGML_RPC=ON`:
+  ```bash
+  cmake -B build -DGGML_RPC=ON
+  cmake --build build --config Release -j $(nproc)
+  ```
 - If you want HTTPS/TLS features, you may install OpenSSL development libraries. If not installed, the project will build and run without SSL support.
   - **Debian / Ubuntu:** `sudo apt-get install libssl-dev`
   - **Fedora / RHEL / Rocky / Alma:** `sudo dnf install openssl-devel`
@@ -186,7 +191,7 @@ We also have a [guide](./backend/CUDA-FEDORA.md) for setting up CUDA toolkit in 
   - (there are no supported CUDA packages for these systems)
 - ***Necessary*** for users that have a host that is not a: [Supported Nvidia CUDA Release Platform](https://developer.nvidia.com/cuda-downloads).
   - (for example, you may have [Fedora 42 Beta](https://fedoramagazine.org/announcing-fedora-linux-42-beta/) as your host operating system)
-- ***Convenient*** For those running [Fedora Workstation](https://fedoraproject.org/workstation/) or [Fedora KDE Plasma Desktop](https://fedoraproject.org/spins/kde), and want to keep their host system clean.
+- ***Convenient*** For those running [Fedora Workstation](https://fedoraproject.org/workstation/) or [Fedora KDE Plasma Desktop](https://fedoraproject.org/kde/), and want to keep their host system clean.
 - *Optionally* toolbox packages are available: [Arch Linux](https://archlinux.org/), [Red Hat Enterprise Linux >= 8.5](https://www.redhat.com/en/technologies/linux-platforms/enterprise-linux), or [Ubuntu](https://ubuntu.com/download)
 
 
@@ -430,8 +435,8 @@ You can download it from your Linux distro's package manager or from here: [ROCm
   Find your gpu version string by matching the most significant version information from `rocminfo | grep gfx | head -1 | awk '{print $2}'` with the list of processors, e.g. `gfx1035` maps to `gfx1030`.
 
 
-The environment variable [`HIP_VISIBLE_DEVICES`](https://rocm.docs.amd.com/en/latest/understand/gpu_isolation.html#hip-visible-devices) can be used to specify which GPU(s) will be used.
-If your GPU is not officially supported you can use the environment variable [`HSA_OVERRIDE_GFX_VERSION`] set to a similar GPU, for example 10.3.0 on RDNA2 (e.g. gfx1030, gfx1031, or gfx1035) or 11.0.0 on RDNA3. Note that [`HSA_OVERRIDE_GFX_VERSION`] is [not supported on Windows](https://github.com/ROCm/ROCm/issues/2654)
+The environment variable [`HIP_VISIBLE_DEVICES`](https://rocm.docs.amd.com/en/latest/reference/system-optimization/gpu-isolation.html#hip-visible-devices) can be used to specify which GPU(s) will be used.
+If your GPU is not officially supported you can use the environment variable [`HSA_OVERRIDE_GFX_VERSION`] set to a similar GPU, for example 10.3.0 on RDNA2 (e.g. gfx1030, gfx1031, or gfx1035) or 11.0.0 on RDNA3. Note that [`HSA_OVERRIDE_GFX_VERSION`] is [not supported on Windows](https://github.com/ROCm/legacy-rocm-build/issues/2654)
 
 ### Unified Memory
 
@@ -443,7 +448,7 @@ This provides GPU acceleration on AMD RDNA3, RDNA3.5 and RDNA4 GPUs (gfx1100, gf
 
 The backend statically links the HRX runtime and Loom compiler. It does not require `libhrx.so`, `libloomc.so`, or an installed HRX SDK at runtime.
 
-Building requires CMake 3.26 or newer, Python 3, and a C++20 compiler. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
+Building requires Python 3 and a C++20 compiler. Windows hosts require CMake 4.2 or newer. Other hosts require CMake 3.26 or newer. CMake uses `FetchContent` to download [HRX v0.2.0](https://github.com/ROCm/hrx-system/releases/tag/v0.2.0) and verifies the archive's SHA-256 checksum.
 
 ```bash
 cmake -B build -DGGML_HRX=ON
@@ -593,7 +598,7 @@ cmake --build build --config Release
 ```
 
 ## CANN
-This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/en/software/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.
+This provides NPU acceleration using the AI cores of your Ascend NPU. And [CANN](https://www.hiascend.com/eng/cann) is a hierarchical APIs to help you to quickly build AI applications and service based on Ascend NPU.
 
 For more information about Ascend NPU in [Ascend Community](https://www.hiascend.com/en/).
 

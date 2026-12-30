@@ -75,11 +75,13 @@ layout (constant_id = 15) const uint BiasBins = 0;
 #define UNALIGNED_Q_STRIDE_BIT (1 << 1)
 #define PARTIAL_ROW_MASK_BIT (1 << 2)
 #define INTEL_GPU_BIT (1 << 3)
+#define MASK_ENABLE_BIT (1 << 4)
 #define SINK_ENABLE_BIT (1 << 16)
 
 const bool aligned_q_stride = (Flags & UNALIGNED_Q_STRIDE_BIT) == 0;
 const bool seq_boundary_check = (Flags & UNALIGNED_SEQ_LEN_BIT) != 0;
 const bool partial_row_mask = (Flags & PARTIAL_ROW_MASK_BIT) != 0;
+const bool MASK_ENABLE = (Flags & MASK_ENABLE_BIT) != 0;
 const uint TK = 16;
 const uint sg_count = WorkGroupSize / SubGroupSize;
 const uint matp_count = step_p / TM;
@@ -231,7 +233,7 @@ void main() {
             m_offset /= 4;
         }
     }
-    const bool mask_row_valid = !partial_row_mask || mask_in_boundary;
+    const bool mask_row_valid = MASK_ENABLE && (!partial_row_mask || mask_in_boundary);
     const uint o_offset = (batch_idx * p.nb3 + out_r * folded_row_wg * o_dim + (head_q_idx * gqa_fold + sg_o_r_h) * HSV +
                            sg_o_r_row * TN * o_dim + sg_o_c * Bc + lane_c * o_dim) / 4 + lane_r;
     const uint vsh_offset = sg_v_c * TK * HSV + sg_v_r * TM * TK + vsh_base;

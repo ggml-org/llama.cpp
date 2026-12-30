@@ -82,11 +82,7 @@ static bool fp32_mma_hardware_available(const int cc) {
 }
 
 static bool amd_mfma_available(const int cc) {
-#if !defined(GGML_HIP_NO_MMQ_MFMA)
     return GGML_CUDA_CC_IS_CDNA(cc);
-#else
-    return false;
-#endif //!defined(GGML_HIP_NO_MMQ_MFMA)
 }
 
 static bool amd_wmma_available(const int cc) {

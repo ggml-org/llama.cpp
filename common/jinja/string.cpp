@@ -3,6 +3,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
 #include <optional>
 #include <sstream>
@@ -142,6 +143,22 @@ bool string::is_lowercase() const {
     return true;
 }
 
+bool string::is_alphanumeric() const {
+    // FIXME: ASCII only, python also accepts unicode letters and digits
+    if (empty()) {
+        return false;
+    }
+    for (const auto & part : parts) {
+        for (char c : part.val) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (!std::isalpha(uc) && !std::isdigit(uc)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void string::mark_input_based_on(const string & other) {
     const uint32_t mark = other.common_mark();
     for (auto & part : parts) {
@@ -181,30 +198,32 @@ string string::lowercase() {
     });
 }
 string string::capitalize() {
-    return apply_transform(*this, [](const std::string & s) {
-        if (s.empty()) return s;
-        std::string res = s;
-        res[0] = ::toupper(static_cast<unsigned char>(res[0]));
-        std::transform(res.begin() + 1, res.end(), res.begin() + 1, ::tolower);
-        return res;
-    });
+    bool is_first = true;
+    for (auto & part : parts) {
+        for (char & c : part.val) {
+            const auto uc = static_cast<unsigned char>(c);
+            c = static_cast<char>(is_first ? std::toupper(uc) : std::tolower(uc));
+            is_first = false;
+        }
+    }
+    return *this;
 }
 string string::titlecase() {
-    return apply_transform(*this, [](const std::string & s) {
-        std::string res = s;
-        bool capitalize_next = true;
-        for (char &c : res) {
-            if (isspace(static_cast<unsigned char>(c))) {
+    bool capitalize_next = true;
+    for (auto & part : parts) {
+        for (char & c : part.val) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (std::isspace(uc)) {
                 capitalize_next = true;
             } else if (capitalize_next) {
-                c = ::toupper(static_cast<unsigned char>(c));
+                c = static_cast<char>(std::toupper(uc));
                 capitalize_next = false;
             } else {
-                c = ::tolower(static_cast<unsigned char>(c));
+                c = static_cast<char>(std::tolower(uc));
             }
         }
-        return res;
-    });
+    }
+    return *this;
 }
 // mirrors Python str.isspace() (CPython Py_UNICODE_ISSPACE)
 static bool is_unicode_whitespace(uint32_t cp) {

@@ -241,42 +241,11 @@ void llama_model_dflash::load_tensors_layers_base() {
     }
 }
 
-template <>
-ggml_tensor * llama_model_dflash::graph<true>::build_inp_embd_enc() const {
-    const int64_t n_embd_inp = hparams.n_embd_inp_enc();
-    auto inp_target = std::make_unique<llm_graph_input_embd>(n_embd_inp);
-
-    inp_target->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
-    ggml_set_input(inp_target->embd);
-
-    ggml_tensor * cur = inp_target->embd;
-    cb(cur, "inp_embd", -1);
-
-    res->add_input(std::move(inp_target));
-
-    return cur;
-}
-
-// DFlash Encoder: processes target model features through feature fusion layer
-template <>
-llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
-    ggml_tensor * cur = build_inp_embd_enc();
-
-    if (model.fc_norm) {
-        cur = ggml_reshape_3d(ctx0, cur, n_embd, model.target_layer_ids.size(), n_tokens);
-        cur = build_norm(cur, model.fc_norm, nullptr, LLM_NORM_RMS, -1);
-        cur = ggml_reshape_2d(ctx0, cur, model.fc->ne[0], n_tokens);
-    }
-    cur = build_lora_mm(model.fc, cur);
-    cb(cur, "fc_out", -1);
-
-    cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
-    cb(cur, "enc_norm_out", -1);
-
-    ggml_set_output(cur);
-    res->t_h_nextn = cur;
-
-    ggml_build_forward_expand(gf, cur);
+// true when the ubatch is a per-sequence draft block (at most dflash_block_size tokens per sequence)
+bool llama_model_dflash::is_draft_block(const llm_graph_context & g) {
+    return g.ubatch.n_seqs_unq > 0 &&
+           g.n_tokens % g.ubatch.n_seqs_unq == 0 &&
+           g.n_tokens <= (int64_t) g.hparams.dflash_block_size * g.ubatch.n_seqs_unq;
 }
 
 // target features of an injection batch: host embd rows, or rows of the target's layer input device buffer
@@ -287,7 +256,19 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
         inp.embd_rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
         ggml_set_input(inp.embd_rows);
 
-        return ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+        ggml_tensor * rows = ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+
+        // gather on the device of the target buffer, then only the rows are copied when the draft is on another device
+        ggml_backend_dev_t dev_src = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(g.layer_inp_src->buffer));
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+            if (ggml_backend_get_device(backend) == dev_src) {
+                ggml_backend_sched_set_tensor_backend(g.sched, rows, backend);
+                break;
+            }
+        }
+
+        return rows;
     }
 
     inp.embd = ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_embd_inp, g.n_tokens);
@@ -511,7 +492,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
     return inp_tokens;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
+ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_out_ids) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
     ggml_tensor * inpL = model.dspark_mask_embd
@@ -645,7 +626,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         inpL = cur;
     }
 
-    ggml_tensor * cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
+    ggml_tensor * cur = inpL;
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
+    cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
     res->t_embd = cur;
@@ -703,16 +689,15 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) 
         return;
     }
 
-    ggml_tensor * inp_tokens = build_inp_tokens();
-    ggml_tensor * cur        = build_layers(inp_tokens);
+    ggml_tensor * inp_tokens  = build_inp_tokens();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
 
     build_logits(cur);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
     switch (params.gtype) {
-        case LLM_GRAPH_TYPE_ENCODER:
-            return std::make_unique<graph<true>>(params);
         case LLM_GRAPH_TYPE_DEFAULT:
         case LLM_GRAPH_TYPE_DECODER:
             switch (backbone) {

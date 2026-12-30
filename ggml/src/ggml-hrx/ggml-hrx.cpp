@@ -879,7 +879,33 @@ static const ggml_backend_reg_i ggml_backend_hrx_reg_interface = {
 };
 
 ggml_backend_reg_t ggml_backend_hrx_reg(void) {
+#if defined(_WIN32) && defined(GGML_BACKEND_SHARED)
+    // Leak to avoid deadlock. HRX signals worker threads during teardown and
+    // waits for them to finish pending work. During Windows process shutdown,
+    // those threads are terminated before DLL static destructors run. The
+    // registry destructor can then deadlock in hrx_device_group_release()
+    // while waiting for workers that can no longer respond. Linux tears things
+    // down in a different order, so this isn't an issue there.
+    //
+    // A hook such as ggml_backend_reg_free() could let backends release their
+    // resources before Windows starts shutting down the process. But that
+    // doesn't exist at the moment.
+    //
+    // This is actually what Microsoft recommends for DLLs during process
+    // termination:
+    //    When handling DLL_PROCESS_DETACH, a DLL should free resources such as
+    //    heap memory only if the DLL is being unloaded dynamically... If the
+    //    process is terminating ... all threads in the process except the
+    //    current thread either have exited already or have been explicitly
+    //    terminated by a call to the ExitProcess function, which might leave
+    //    some process resources such as heaps in an inconsistent state. In this
+    //    case, it is not safe for the DLL to clean up the resources. Instead,
+    //    the DLL should allow the operating system to reclaim the memory.
+    // https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain#remarks
+    static auto & reg_ctx = *new ggml_hrx_reg_context();
+#else
     static ggml_hrx_reg_context reg_ctx;
+#endif
     static ggml_backend_reg     reg = { GGML_BACKEND_API_VERSION, ggml_backend_hrx_reg_interface, &reg_ctx };
 
     static std::once_flag once;
