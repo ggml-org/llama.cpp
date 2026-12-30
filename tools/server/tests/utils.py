@@ -128,6 +128,9 @@ class ServerProcess:
     spec_draft_n_max: int | None = None
     spec_draft_n_ubatch: int | None = None
     spec_draft_n_gpu_layer: int | None = None
+    spec_draft_backend_sampling: bool | None = None
+    spec_draft_logits_top_k: int | None = None
+    spec_draft_sampling: Literal['greedy', 'probabilistic'] | None = None
     spec_synth_len: float | None = None
     spec_synth_rates: List[float] | None = None
     no_ui: bool | None = None
@@ -318,6 +321,16 @@ class ServerProcess:
             server_args.extend(["--spec-draft-n-ubatch", self.spec_draft_n_ubatch])
         if self.spec_draft_n_gpu_layer:
             server_args.extend(["--spec-draft-ngl", self.spec_draft_n_gpu_layer])
+        if self.spec_draft_backend_sampling is not None:
+            server_args.append(
+                "--spec-draft-backend-sampling"
+                if self.spec_draft_backend_sampling
+                else "--no-spec-draft-backend-sampling"
+            )
+        if self.spec_draft_logits_top_k is not None:
+            server_args.extend(["--spec-draft-logits-top-k", self.spec_draft_logits_top_k])
+        if self.spec_draft_sampling is not None:
+            server_args.extend(["--spec-draft-sampling", self.spec_draft_sampling])
         if self.spec_synth_len is not None:
             server_args.extend(["--spec-synth-len", self.spec_synth_len])
         if self.spec_synth_rates is not None:
