@@ -1414,6 +1414,7 @@ struct llama_moe_cache::impl {
     // probes the exact padded bank sizes of candidate splits on Vulkan devices
     static void split_groups(std::vector<group> & groups, std::vector<device> & devices, int32_t n_expert_used, int32_t n_zero, bool no_alloc) {
         std::vector<bool> probed(groups.size(), false);
+        std::vector<bool> dev_probed(devices.size(), false);
         bool recheck = true;
         while (recheck) {
             recheck = false;
@@ -1423,7 +1424,7 @@ struct llama_moe_cache::impl {
                     continue;
                 }
                 auto & additional = devices[g.id].additional_bufs;
-                const bool dev_was_empty = additional.empty();
+                const bool dev_was_probed = dev_probed[g.id];
                 ggml_backend_buffer_type_t buft = devices[g.id].buft;
                 const size_t alignment = ggml_backend_buft_get_alignment(buft);
                 size_t max_bank_bytes = 0;
@@ -1445,12 +1446,13 @@ struct llama_moe_cache::impl {
                     std::vector<ggml_backend_buffer_ptr> probed_bufs;
                     for (size_t bank_bytes : bank_sizes) {
                         // once a device allocates a probe buffer, allocate all bank sizes on it for reuse
-                        const bool force_alloc = !probed_bufs.empty() || !additional.empty();
+                        const bool force_alloc = dev_probed[g.id];
                         ggml_backend_buffer_ptr probed_buf;
                         if (!probe_fits(buft, bank_bytes, no_alloc, &probed_buf, force_alloc)) {
                             return false;
                         }
                         if (probed_buf) {
+                            dev_probed[g.id] = true;
                             probed_bufs.push_back(std::move(probed_buf));
                         }
                     }
@@ -1460,9 +1462,9 @@ struct llama_moe_cache::impl {
                     return true;
                 };
                 if (fits({ g.n_slots })) {
-                    if (!additional.empty()) {
+                    if (dev_probed[g.id]) {
                         probed[ig] = true;
-                        if (dev_was_empty) {
+                        if (!dev_was_probed) {
                             recheck = true;
                         }
                     }
@@ -1513,8 +1515,8 @@ struct llama_moe_cache::impl {
                     p.n_slots = part_slots[i];
                     p.host_bytes = g.host_bytes*(l1 - l0)/n_layers;
                 }
-                const bool group_probed = !additional.empty();
-                if (dev_was_empty && group_probed) {
+                const bool group_probed = dev_probed[g.id];
+                if (!dev_was_probed && group_probed) {
                     recheck = true;
                 }
                 g = std::move(parts[0]);
