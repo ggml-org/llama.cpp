@@ -4,8 +4,13 @@
 #include "common-launch.cuh"
 #include "common-math.cuh"
 #include "cp-async.cuh"
+#include "mma.cuh"
 #include "mmid.cuh"
+#include "mmq-moe-common.cuh"
+#include "quantize-unpack.cuh"
 #include "unary.cuh"
+
+using namespace ggml_cuda_mma;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
@@ -71,8 +76,8 @@ struct mmq_moe_lane {
 
     // d of the 8 sub-blocks
     __device__ __forceinline__ void scales(float (&d)[8]) const {
-        const unsigned int u0 = sc.y, u2 = sc.w;
-        const unsigned int s[2] = { u0 & 0x3F3F3F3F, (u2 & 0x0F0F0F0F) | ((u0 >> 2) & 0x30303030) };
+        const int u[3] = { sc.y, sc.z, sc.w };
+        const int s[2] = { unpack_scales_q45_K(u, 0), unpack_scales_q45_K(u, 1) };
         const float ds = __low2float(*(const half2 *) &sc.x);
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
@@ -81,18 +86,12 @@ struct mmq_moe_lane {
     }
 
     // -min of the sub-blocks 2*c and 2*c + 1
-    __device__ __forceinline__ float2 mins() const {
-        const int          c  = threadIdx.x % 4;
-        const unsigned int u1 = sc.z, u2 = sc.w;
-        const unsigned int m  = (c < 2 ? u1 & 0x3F3F3F3F : ((u2 >> 4) & 0x0F0F0F0F) | ((u1 >> 2) & 0x30303030)) >> (16*(c % 2));
+    __device__ __forceinline__ half2 mins() const {
+        const int   c    = threadIdx.x % 4;
+        const int   u[3] = { sc.y, sc.z, sc.w };
+        const int   m    = (c < 2 ? unpack_scales_q45_K(u, 2) : unpack_scales_q45_K(u, 3)) >> (16*(c % 2)); // constant arguments keep u in registers
         const float dmin = -__high2float(*(const half2 *) &sc.x);
-        return make_float2(dmin*float(m & 0xFF), dmin*float((m >> 8) & 0xFF));
-    }
-
-    __device__ __forceinline__ int mins_half2() const {
-        const float2 m   = mins();
-        const half2  ret = make_half2(__float2half(m.x), __float2half(m.y));
-        return *(const int *) &ret;
+        return make_half2(__float2half(dmin*float(m & 0xFF)), __float2half(dmin*float((m >> 8) & 0xFF)));
     }
 };
 
@@ -130,10 +129,9 @@ static __global__ void mul_mat_q_moe(
     constexpr int I_dst   = has_fusion ? MMQ_MOE_I/2 : MMQ_MOE_I;
     constexpr int NH      = MMQ_MOE_K/128;
     constexpr int STAGE_W = mmq_moe_stage_nbytes(J)/4;
-    constexpr int Y_HALF  = J*(int) sizeof(block_q8_1_mmq)/16; // 16 byte chunks per 128 values
-    constexpr int Y_ITERS = (NH*Y_HALF + 255)/256;
-    constexpr int NJ      = J/8;                               // column groups
+    constexpr int NJ      = J/8; // column groups
     constexpr int Y_W     = sizeof(block_q8_1_mmq)/4;
+    static_assert(NH == 2, "bad K");
 
     extern __shared__ int smem[];
     int4 * tinfo  = (int4 *) smem;    // NST x {it, -, col_low, col_high}, it < 0: no more tiles
@@ -149,50 +147,8 @@ static __global__ void mul_mat_q_moe(
     const int64_t y_stride = (int64_t) ncols_y*sizeof(block_q8_1_mmq); // per 128 values
     const int64_t x_stride_group = (int64_t) nsteps*MMQ_MOE_ROWS*mmq_moe_nbytes_block(type); // 8 rows
 
-    // Producer: tile p_u, K step p_k, ring slot p_s, tile slot p_q. Every warp runs it.
-    int  p_u    = blockIdx.x;
-    int  p_m    = -1;
-    int  p_jt   = -1;
-    bool p_done = false;
-    int4 p_spec = make_int4(0, 0, 0, 0); // expert, col_low, col_high, it
-    int4 la_spec;
-    auto window = [&]() {
-        const int jt = p_jt + 1 + lane;
-        la_spec = jt < ntj ? *((const int4 *) tile_spec + jt) : make_int4(0, 0, 0, 0);
-    };
-    // Find the tile_spec entry of tile p_u, empty entries are skipped.
-    auto next_tile = [&]() {
-        const uint2 dm = fast_div_modulo(p_u, nti);
-        int delta = dm.x - p_m;
-        if (delta > 0) {
-            while (true) {
-                const bool         nonempty = la_spec.y < la_spec.z;
-                const unsigned int mask     = __ballot_sync(0xFFFFFFFF, nonempty);
-                const int          n        = __popc(mask);
-                if (n >= delta) {
-                    const unsigned int hit = __ballot_sync(0xFFFFFFFF, nonempty && __popc(mask & ((1u << lane) - 1)) == delta - 1);
-                    const int k = __ffs(hit) - 1;
-                    p_spec.x = __shfl_sync(0xFFFFFFFF, la_spec.x, k);
-                    p_spec.y = __shfl_sync(0xFFFFFFFF, la_spec.y, k);
-                    p_spec.z = __shfl_sync(0xFFFFFFFF, la_spec.z, k);
-                    p_jt += k + 1;
-                    break;
-                }
-                if (p_jt + WARP_SIZE >= ntj - 1) {
-                    p_done = true;
-                    return;
-                }
-                delta -= n;
-                p_jt  += WARP_SIZE;
-                window();
-            }
-            p_m = dm.x;
-            window();
-        }
-        p_spec.w = dm.y;
-    };
-    window();
-    next_tile();
+    // Producer: K step p_k of a tile, ring slot p_s, tile slot p_q. Every warp runs it.
+    ggml_cuda_mm_id_tile_iter tiles(tile_spec, ntj, nti, blockIdx.x);
     int p_k = 0, p_s = 0, p_q = 0;
 
     const char * xp[2] = {};
@@ -200,15 +156,15 @@ static __global__ void mul_mat_q_moe(
     mmq_moe_lane<type> nx[2];
 
     auto begin_tile = [&]() {
-        if (!p_done) {
-            const int col_low = p_spec.y, col_high = p_spec.z;
-            const char * x0  = x + ((int64_t) p_spec.x*ngroups_channel + p_spec.w*(I_dst/8))*x_stride_group;
+        if (!tiles.done) {
+            const int col_low = tiles.spec.y, col_high = tiles.spec.z;
+            const char * x0  = x + ((int64_t) tiles.spec.x*ngroups_channel + tiles.spec.w*(I_dst/8))*x_stride_group;
             const char * x0g = has_fusion ? x_gate + (x0 - x) : nullptr;
             xp[0] = x0 + (has_fusion ? 1 : 2)*(int) threadIdx.y*x_stride_group;
             xp[1] = has_fusion ? x0g + (int) threadIdx.y*x_stride_group : xp[0] + x_stride_group;
             yp    = (const char *) y + (int64_t) col_low*sizeof(block_q8_1_mmq);
             if (tid == 0) {
-                tinfo[p_q] = make_int4(p_spec.w, 0, col_low, col_high);
+                tinfo[p_q] = make_int4(tiles.spec.w, 0, col_low, col_high);
             }
             if (tid < J && col_low + tid < col_high) {
                 cp_async_ca_4(smem_ids + 4*(p_q*J + tid), ids_dst + col_low + tid);
@@ -221,33 +177,23 @@ static __global__ void mul_mat_q_moe(
             tinfo[p_q] = make_int4(-1, 0, 0, 0);
         }
     };
-    // Start the loads of K step p_k of tile p_u, then advance.
+    // Start the loads of K step p_k, then advance.
     auto load_next = [&]() {
         nx[0].load(xp[0], p_k, nsteps);
         nx[1].load(xp[1], p_k, nsteps);
-        const unsigned int dst_y = smem_stages + p_s*(STAGE_W*4);
-        const char * ys = yp + NH*p_k*y_stride;
-#pragma unroll
-        for (int it = 0; it < Y_ITERS; ++it) {
-            const int c = tid + it*256;
-            if ((NH*Y_HALF) % 256 == 0 || c < NH*Y_HALF) {
-                const int h = NH == 2 && c >= Y_HALF;
-                cp_async_cg_16<0>(dst_y + 16*c, ys + h*y_stride + 16*(c - h*Y_HALF));
-            }
-        }
+        ggml_cuda_mmq_moe_load_y_async<J, GGML_CUDA_MMQ_MOE_NTHREADS>(smem_stages + p_s*(STAGE_W*4), yp + NH*p_k*y_stride, y_stride);
         p_s = p_s == NST - 1 ? 0 : p_s + 1;
         if (++p_k < nsteps) {
             return;
         }
         p_k = 0;
         p_q = p_q == NST - 1 ? 0 : p_q + 1;
-        p_u += gridDim.x;
-        next_tile();
+        tiles.next(gridDim.x);
         begin_tile();
     };
 
     begin_tile();
-    if (!p_done) {
+    if (!tiles.done) {
         load_next();
     }
     cp_async_commit_group();
@@ -255,9 +201,9 @@ static __global__ void mul_mat_q_moe(
     // Consumer: K step c_k, tile slot c_q, ring slot c_s.
     int   c_k = 0, c_s = 0, c_q = 0;
     int4  c_info = make_int4(0, 0, 0, 0);
-    float sum[NJ][4] = {}; // [column group]: rows r of group 0 and 1 x columns 2*c and 2*c + 1
-    int   m_prev[2]  = {}; // mins of the previous step
-    int   s_prev[NJ] = {}; // sums of src1 of the previous step
+    tile<16, 8, float> sum[NJ];   // [column group]: rows r of group 0 and 1 x columns 2*c and 2*c + 1
+    tile<16, 8, half2> mins;      // the mins of two steps
+    tile<8,  8, half2> ysums[NJ]; // the sums of src1 of two steps
 
     while (true) {
         cp_async_wait_group<NST - 2>();
@@ -270,7 +216,7 @@ static __global__ void mul_mat_q_moe(
             }
         }
         const mmq_moe_lane<type> cur[2] = { nx[0], nx[1] };
-        if (!p_done) {
+        if (!tiles.done) {
             load_next();
         }
         cp_async_commit_group();
@@ -285,40 +231,45 @@ static __global__ void mul_mat_q_moe(
 
         // Mins: the products of the 16 mins of 512 values and the sums of src1 are one FP16 MMA.
         {
-            const int  mA[2]  = { cur[0].mins_half2(), cur[1].mins_half2() };
             const bool second = c_k % 2 == 1;
             const bool flush  = second || c_k == nsteps - 1;
+            if (second) {
+                mins.x[2] = cur[0].mins();
+                mins.x[3] = cur[1].mins();
+            } else {
+                mins.x[0] = cur[0].mins();
+                mins.x[1] = cur[1].mins();
+                mins.x[2] = mins.x[3] = make_half2(0.0f, 0.0f);
+            }
 #pragma unroll
             for (int jg = 0; jg < NJ; ++jg) {
                 if (jg >= nj) {
                     break;
                 }
-                const int2 s2 = *(const int2 *) (ys + (lc/2)*(J*Y_W) + (jg*8 + lr)*Y_W + (lc % 2)*2);
-                const int  sB = (int) (((unsigned int) s2.x >> 16) | ((unsigned int) s2.y & 0xFFFF0000));
-                if (flush) {
-                    float * S = sum[jg];
-                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(S[0]), "+f"(S[1]), "+f"(S[2]), "+f"(S[3])
-                        : "r"(second ? m_prev[0] : mA[0]), "r"(second ? m_prev[1] : mA[1]), "r"(second ? mA[0] : 0), "r"(second ? mA[1] : 0),
-                          "r"(second ? s_prev[jg] : sB), "r"(second ? sB : 0));
+                const int2  s2 = *(const int2 *) (ys + (lc/2)*(J*Y_W) + (jg*8 + lr)*Y_W + (lc % 2)*2);
+                const half2 sB = make_half2(((const half2 *) &s2)[0].y, ((const half2 *) &s2)[1].y);
+                if (second) {
+                    ysums[jg].x[1] = sB;
+                } else {
+                    ysums[jg].x[0] = sB;
+                    ysums[jg].x[1] = make_half2(0.0f, 0.0f);
                 }
-                s_prev[jg] = sB;
+                if (flush) {
+                    mma(sum[jg], mins, ysums[jg]);
+                }
             }
-            m_prev[0] = mA[0];
-            m_prev[1] = mA[1];
         }
 
 #pragma unroll
         for (int h = 0; h < NH; ++h) {
-            // [sub-block 4*h + t][register], the registers are {row 0..7, k int c}, {row 8..15, k int c}, {row 0..7, k int c + 4}, {row 8..15, k int c + 4}
-            int A[4][4];
+            tile<16, 8, int> A[4]; // [sub-block 4*h + t]
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
                     const int2 q = cur[g].values(h, t);
-                    A[t][g + 0] = q.x;
-                    A[t][g + 2] = q.y;
+                    A[t].x[g + 0] = q.x;
+                    A[t].x[g + 2] = q.y;
                 }
             }
 #pragma unroll
@@ -331,18 +282,23 @@ static __global__ void mul_mat_q_moe(
                 const int4 ds1 = *(const int4 *) (yj + (2*lc + 1)*Y_W);
 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
-                    const int2 B = *(const int2 *) (yj + lr*Y_W + 4 + 8*t + 2*lc);
+                    const int2 b2 = *(const int2 *) (yj + lr*Y_W + 4 + 8*t + 2*lc);
+                    tile<8, 8, int> B;
+                    B.x[0] = b2.x;
+                    B.x[1] = b2.y;
                     const int  i0 = t == 0 ? ds0.x : t == 1 ? ds0.y : t == 2 ? ds0.z : ds0.w;
                     const int  i1 = t == 0 ? ds1.x : t == 1 ? ds1.y : t == 2 ? ds1.z : ds1.w;
                     const float dB[2] = { __low2float(*(const half2 *) &i0), __low2float(*(const half2 *) &i1) };
                     // |C| < 2^22: accumulate on the bits of 1.5*2^23 and subtract it, faster than int -> float conversions
-                    int C[4] = { 0x4B400000, 0x4B400000, 0x4B400000, 0x4B400000 };
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+r"(C[0]), "+r"(C[1]), "+r"(C[2]), "+r"(C[3])
-                        : "r"(A[t][0]), "r"(A[t][1]), "r"(A[t][2]), "r"(A[t][3]), "r"(B.x), "r"(B.y));
+                    tile<16, 8, int> C;
 #pragma unroll
                     for (int l = 0; l < 4; ++l) {
-                        sum[jg][l] += (__int_as_float(C[l]) - 12582912.0f)*(dA[l/2][4*h + t]*dB[l % 2]);
+                        C.x[l] = 0x4B400000;
+                    }
+                    mma(C, A[t], B);
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        sum[jg].x[l] += (__int_as_float(C.x[l]) - 12582912.0f)*(dA[l/2][4*h + t]*dB[l % 2]);
                     }
                 }
             }
@@ -358,14 +314,14 @@ static __global__ void mul_mat_q_moe(
                     if (j < ncols) {
                         const int64_t i0 = (int64_t) ids_sh[c_q*J + j]*stride_col_dst + c_info.x*I_dst;
                         if constexpr (has_fusion) {
-                            mmq_moe_store(dst, type_dst, i0 + threadIdx.y*8 + lr, ggml_cuda_op_glu_single(glu_op, sum[jg][2 + lj], sum[jg][lj], glu_limit));
+                            mmq_moe_store(dst, type_dst, i0 + threadIdx.y*8 + lr, ggml_cuda_op_glu_single(glu_op, sum[jg].x[2 + lj], sum[jg].x[lj], glu_limit));
                         } else {
-                            mmq_moe_store(dst, type_dst, i0 + threadIdx.y*16 + 0 + lr, sum[jg][0 + lj]);
-                            mmq_moe_store(dst, type_dst, i0 + threadIdx.y*16 + 8 + lr, sum[jg][2 + lj]);
+                            mmq_moe_store(dst, type_dst, i0 + threadIdx.y*16 + 0 + lr, sum[jg].x[0 + lj]);
+                            mmq_moe_store(dst, type_dst, i0 + threadIdx.y*16 + 8 + lr, sum[jg].x[2 + lj]);
                         }
                     }
-                    sum[jg][0 + lj] = 0.0f;
-                    sum[jg][2 + lj] = 0.0f;
+                    sum[jg].x[0 + lj] = 0.0f;
+                    sum[jg].x[2 + lj] = 0.0f;
                 }
             }
             c_k = 0;
@@ -415,7 +371,7 @@ void ggml_cuda_launch_mmq_moe(const mmq_args & args, const int nsm, cudaStream_t
 
 bool ggml_cuda_should_use_mmq_moe(const ggml_tensor * src0, const ggml_tensor * gate, const ggml_tensor * src1, const ggml_tensor * ids, const int device) {
     const ggml_cuda_device_info::cuda_device_info & info = ggml_cuda_info().devices[device];
-    if (!ids || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) || ggml_cuda_highest_compiled_arch(info.cc) < GGML_CUDA_CC_AMPERE) {
+    if (!ids || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K) || !ampere_mma_available(info.cc)) {
         return false;
     }
     const bool is_gb10 = info.cc == GGML_CUDA_CC_GB10;
