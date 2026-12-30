@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 import time
 import pytest
@@ -142,6 +143,42 @@ def test_cached_idle_slot_is_not_saved_again():
         content = f.read()
     assert content.count("saving idle slot to prompt cache") == 1
     assert "prompt is already in the cache, skipping" not in content
+
+
+def test_idle_slots_not_resaved_after_eviction():
+    global server
+    server.n_slots = 3
+    server.n_ctx = 6144
+    server.cache_ram = 1
+    server.kv_unified = False
+    server.override_kv = "llama.context_length=int:6144"
+    server.n_predict = 0
+    server.start()
+
+    res = server.make_request("POST", "/tokenize", data={"content": "Hello world"})
+    assert res.status_code == 200
+    tokens = res.body["tokens"]
+    prompts = [
+        [tokens[0]] * 1200,
+        [tokens[-1]] * 700,
+        [tokens[0], tokens[-1]] * 500,
+        [tokens[-1], tokens[0]] * 550,
+    ]
+
+    for index, prompt in enumerate(prompts):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "id_slot": index if index < 2 else 2,
+            "n_predict": 0,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+
+    server.stop()
+    with open(server.log_path) as f:
+        content = f.read()
+    for slot in (0, 1):
+        assert len(re.findall(rf"cache_idle_s: id\s+{slot} .*saving idle slot", content)) == 1
 
 
 @pytest.mark.parametrize("n_slots,n_ctx,cache_ram,n_tokens_a,n_tokens_b", [

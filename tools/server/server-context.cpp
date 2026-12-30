@@ -417,6 +417,7 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    bool cache_pending = false;
 
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
@@ -484,6 +485,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        cache_pending = false;
 
         shares_cells = false;
     }
@@ -789,6 +791,8 @@ struct server_slot {
         if (is_processing()) {
             GGML_ASSERT(task);
 
+            const bool cache_pending_new = task->params.cache_prompt && !task->is_stateless() && !task->is_child();
+
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
             t_last_used = ggml_time_us();
@@ -809,6 +813,7 @@ struct server_slot {
             callback_on_reset(*this);
 
             reset();
+            cache_pending = cache_pending_new && !prompt.tokens.empty();
 
             callback_on_release(id);
         }
@@ -2114,10 +2119,13 @@ private:
 
         for (auto & slot : slots) {
             if (slot.id != id_slot_keep && !slot.is_processing()) {
-                if (slot.prompt_save(*prompt_cache)) {
-                    SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
-                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                    prompt_cache->update();
+                if (slot.cache_pending) {
+                    if (slot.prompt_save(*prompt_cache)) {
+                        SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+                        SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                        prompt_cache->update();
+                    }
+                    slot.cache_pending = false;
                 }
 
                 if (params_base.kv_unified) {
@@ -2134,7 +2142,10 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        if (slot.cache_pending) {
+            slot.prompt_save(*prompt_cache);
+            slot.cache_pending = false;
+        }
 
         const auto lora = get_task_lora(task);
 
@@ -3658,6 +3669,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->cache_pending = !slot->prompt.tokens.empty();
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
