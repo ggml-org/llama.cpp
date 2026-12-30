@@ -830,7 +830,13 @@ std::vector<std::string> llama_vocab_regex_split(const std::string & text, const
         return {};
     }
 
-    const auto cpts = unicode_cpts_from_utf8(text);
+    return llama_vocab_regex_split(unicode_cpts_from_utf8(text), regexes, byte_encode);
+}
+
+std::vector<std::string> llama_vocab_regex_split(const std::vector<uint32_t> & cpts, const std::vector<llama_vocab_regex> & regexes, bool byte_encode) {
+    if (cpts.empty()) {
+        return {};
+    }
 
     std::vector<size_t> bpe_offsets = { cpts.size() };
     for (const auto & regex : regexes) {

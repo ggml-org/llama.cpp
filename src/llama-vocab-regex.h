@@ -133,3 +133,4 @@ private:
 
 // apply the regexes in order, each one splits the pieces of the previous one
 std::vector<std::string> llama_vocab_regex_split(const std::string & text, const std::vector<llama_vocab_regex> & regexes, bool byte_encode = true);
+std::vector<std::string> llama_vocab_regex_split(const std::vector<uint32_t> & cpts, const std::vector<llama_vocab_regex> & regexes, bool byte_encode = true);
