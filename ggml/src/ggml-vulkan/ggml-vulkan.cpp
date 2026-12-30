@@ -2450,6 +2450,9 @@ static bool ggml_vk_moe_vec_int8_shader(ggml_type type, size_t & len, const char
         case GGML_TYPE_Q5_K:    len = mul_mat_vec_moe_q5_k_q8_1_len;    data = mul_mat_vec_moe_q5_k_q8_1_data;    return true;
         case GGML_TYPE_Q6_K:    len = mul_mat_vec_moe_q6_k_q8_1_len;    data = mul_mat_vec_moe_q6_k_q8_1_data;    return true;
         case GGML_TYPE_IQ4_XS:  len = mul_mat_vec_moe_iq4_xs_q8_1_len;  data = mul_mat_vec_moe_iq4_xs_q8_1_data;  return true;
+        case GGML_TYPE_IQ4_NL:  len = mul_mat_vec_moe_iq4_nl_q8_1_len;  data = mul_mat_vec_moe_iq4_nl_q8_1_data;  return true;
+        case GGML_TYPE_Q4_0:    len = mul_mat_vec_moe_q4_0_q8_1_len;    data = mul_mat_vec_moe_q4_0_q8_1_data;    return true;
+        case GGML_TYPE_Q5_0:    len = mul_mat_vec_moe_q5_0_q8_1_len;    data = mul_mat_vec_moe_q5_0_q8_1_data;    return true;
         case GGML_TYPE_IQ1_S:   len = mul_mat_vec_moe_iq1_s_q8_1_len;   data = mul_mat_vec_moe_iq1_s_q8_1_data;   return true;
         case GGML_TYPE_IQ1_M:   len = mul_mat_vec_moe_iq1_m_q8_1_len;   data = mul_mat_vec_moe_iq1_m_q8_1_data;   return true;
         case GGML_TYPE_IQ2_XXS: len = mul_mat_vec_moe_iq2_xxs_q8_1_len; data = mul_mat_vec_moe_iq2_xxs_q8_1_data; return true;
@@ -10638,10 +10641,11 @@ static bool ggml_vk_moe_use_int8(const vk_device & device, const ggml_tensor * m
     const char * data;
     const ggml_type type = mm->src[0]->type;
     const int64_t n_tok = mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] : 1;
-    if (n_tok == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS)) {
+    if (n_tok == 1 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS ||
+                       type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0)) {
         return false;
     }
-    // The kernels assign 16 lanes to each weight block.
+    // The kernels assign up to 16 lanes to each weight block.
     return mm->type == GGML_TYPE_F32 && device->integer_dot_product && device->integer_dot_signed &&
            device->subgroup_size >= 16 &&
            (device->mmvq_mode == 1 || (device->mmvq_mode == 0 && device->vendor_id == VK_VENDOR_ID_NVIDIA)) &&

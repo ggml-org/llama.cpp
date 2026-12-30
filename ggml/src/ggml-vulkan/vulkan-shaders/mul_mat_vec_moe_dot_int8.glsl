@@ -28,6 +28,18 @@ uint part_pair(const uint l, const uint n) { return l % 4; }
 uint part_quad(const uint l) { return l / 8; }
 uint part_group(const uint l, const uint n) { return l / 2 % 4; }
 uint part_pair(const uint l, const uint n) { return l % 2 * 2; }
+#elif BLOCK_GROUPS == 1
+// The blocks have 32 values, so there is only one group
+#if defined(DATA_A_IQ4_NL)
+#define BLOCK_LANES 4
+#else
+#define BLOCK_LANES 2
+#endif
+#define PARTS 1
+#define PART_WORDS (8 / BLOCK_LANES)
+uint part_quad(const uint l) { return 0; }
+uint part_group(const uint l, const uint n) { return 0; }
+uint part_pair(const uint l, const uint n) { return l * (4 / BLOCK_LANES); }
 #else
 // iq1, iq2 and iq3: a group per lane
 #define BLOCK_LANES 8
@@ -104,11 +116,16 @@ void rows_dot_int8(const bool up, const uint ib_first, const uint b_base, const 
         int32_t b_sum[PARTS];
         [[unroll]] for (uint n = 0; n < PARTS; ++n) {
             const uint quad = part_quad(l), group = part_group(l, n), pair = part_pair(l, n);
-            const uint x4 = b_base / 32 + bk * 2 + quad;        // the 4 blocks of b with this quad. b_base is in units of 4 values
-            b_scale[n] = float(data_b[x4].ds[group].x);
+            // The 4 blocks of b with this part, and its block in them. b_base is in units of 4 values.
+#if BLOCK_GROUPS == 1
+            const uint x4 = (b_base / 8 + bk) / 4, b_group = (b_base / 8 + bk) % 4;
+#else
+            const uint x4 = b_base / 32 + bk * 2 + quad, b_group = group;
+#endif
+            b_scale[n] = float(data_b[x4].ds[b_group].x);
             b_sum[n] = 0;
             [[unroll]] for (uint w = 0; w < PART_WORDS; ++w) {
-                b[n * PART_WORDS + w] = data_b[x4].qs[group * 8 + word_index(pair + w / 2, word + w % 2)];
+                b[n * PART_WORDS + w] = data_b[x4].qs[b_group * 8 + word_index(pair + w / 2, word + w % 2)];
                 b_sum[n] += dotPacked4x8EXT(0x01010101, b[n * PART_WORDS + w]);
             }
         }
