@@ -20036,8 +20036,19 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
     auto* cmd_buf = compute_ctx->s->buffer; // retrieve pointer before it gets reset
 
     if (vkev->has_event) {
-        // Move existing event into submitted
-        vkev->events_submitted.push_back(vkev->event);
+        // Move existing event into submitted. All waits on it are submitted before the next record, so they are done when that one signals
+        vkev->events_submitted.emplace_back(vkev->event, vkev->tl_semaphore.value + 1);
+    }
+
+    // If only the device waits on this event, synchronize is never called, so recycle here too
+    if (vkev->events_free.empty() && !vkev->events_submitted.empty()) {
+        const uint64_t done = ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s);
+        auto it = vkev->events_submitted.begin();
+        for (; it != vkev->events_submitted.end() && it->second <= done; ++it) {
+            ctx->device->device.resetEvent(it->first);
+            vkev->events_free.push_back(it->first);
+        }
+        vkev->events_submitted.erase(vkev->events_submitted.begin(), it);
     }
 
     // Grab the next event and record it, create one if necessary
@@ -21143,7 +21154,7 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
     for (auto& event : vkev->events_free) {
         device->device.destroyEvent(event);
     }
-    for (auto& event : vkev->events_submitted) {
+    for (auto& [event, value] : vkev->events_submitted) {
         device->device.destroyEvent(event);
     }
     if (vkev->has_event) {
@@ -21167,10 +21178,10 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
 
         // Reset and move submitted events
-        for (auto& event : vkev->events_submitted) {
+        for (auto& [event, value] : vkev->events_submitted) {
             device->device.resetEvent(event);
+            vkev->events_free.push_back(event);
         }
-        vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
         vkev->events_submitted.clear();
 
         // Finished using current command buffer so we flag for reuse
