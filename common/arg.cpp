@@ -51,6 +51,23 @@ static std::string read_file(const std::string & fname) {
     return content;
 }
 
+// format: TOKEN_ID(+/-)BIAS
+static llama_logit_bias parse_logit_bias(const std::string & value) {
+    std::stringstream ss(value);
+    llama_token key;
+    char sign;
+    std::string value_str;
+    try {
+        if (ss >> key && ss >> sign && std::getline(ss, value_str) && (sign == '+' || sign == '-')) {
+            const float bias = std::stof(value_str) * ((sign == '-') ? -1.0f : 1.0f);
+            return {key, bias};
+        }
+    } catch (const std::exception &) {
+        // fall through
+    }
+    throw std::invalid_argument("invalid input format");
+}
+
 static const std::vector<common_arg> & get_common_arg_defs() {
     static const std::vector<common_arg> options = [] {
         common_params params;
@@ -2359,19 +2376,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "i.e. `--logit-bias 15043+1` to increase likelihood of token ' Hello',\n"
         "or `--logit-bias 15043-1` to decrease likelihood of token ' Hello'",
         [](common_params & params, const std::string & value) {
-            std::stringstream ss(value);
-            llama_token key;
-            char sign;
-            std::string value_str;
-            try {
-                if (ss >> key && ss >> sign && std::getline(ss, value_str) && (sign == '+' || sign == '-')) {
-                    const float bias = std::stof(value_str) * ((sign == '-') ? -1.0f : 1.0f);
-                    params.sampling.logit_bias.push_back({key, bias});
-                } else {
-                    throw std::invalid_argument("invalid input format");
+            params.sampling.logit_bias.push_back(parse_logit_bias(value));
+        }
+    ).set_sampling());
+    add_opt(common_arg(
+        {"--logit-bias-file"}, "FNAME",
+        "file with one TOKEN_ID(+/-)BIAS per line, same format as --logit-bias\n"
+        "empty lines and lines starting with # are skipped. Use it for long lists, e.g. to ban all tokens of a script",
+        [](common_params & params, const std::string & value) {
+            std::istringstream ss(read_file(value));
+            std::string line;
+            size_t n_line = 0;
+            while (std::getline(ss, line)) {
+                n_line++;
+                const size_t pos = line.find_first_not_of(" \t\r");
+                if (pos == std::string::npos || line[pos] == '#') {
+                    continue;
                 }
-            } catch (const std::exception&) {
-                throw std::invalid_argument("invalid input format");
+                try {
+                    params.sampling.logit_bias.push_back(parse_logit_bias(line));
+                } catch (const std::invalid_argument &) {
+                    throw std::invalid_argument(string_format("invalid logit bias at %s:%zu", value.c_str(), n_line));
+                }
             }
         }
     ).set_sampling());
