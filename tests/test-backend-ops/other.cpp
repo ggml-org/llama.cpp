@@ -1148,16 +1148,17 @@ struct test_cont : public test_case {
     const std::array<int64_t, 4> ne;
     bool use_view_slice;
     const std::array<int64_t, 4> permute;
+    const bool reshape;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, use_view_slice, permute);
+        return VARS_TO_STR5(type, ne, use_view_slice, permute, reshape);
     }
 
     test_cont(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 10, 10, 1},
             bool use_view_slice = false,
-            std::array<int64_t, 4> permute = {0, 0, 0, 0})
-        : type(type), ne(ne), use_view_slice(use_view_slice), permute(permute) {}
+            std::array<int64_t, 4> permute = {0, 0, 0, 0}, bool reshape = false)
+        : type(type), ne(ne), use_view_slice(use_view_slice), permute(permute), reshape(reshape) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * src = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -1179,7 +1180,7 @@ struct test_cont : public test_case {
             ggml_set_name(dst, "src_transposed");
         }
 
-        ggml_tensor * out = ggml_cont(ctx, dst);
+        ggml_tensor * out = reshape ? ggml_cont_3d(ctx, dst, 1, dst->ne[0], dst->ne[1]) : ggml_cont(ctx, dst);
         ggml_set_name(out, "out");
 
         return out;
@@ -4458,6 +4459,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {4, 6, 1, 1}, false, {}, true));
     test_cases.emplace_back(new test_cont(GGML_TYPE_BF16, {8192, 515, 1, 1}));
 
     // source strides over 16 MB (24-bit DMA descriptor limit)

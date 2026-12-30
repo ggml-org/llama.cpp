@@ -1063,8 +1063,12 @@ class tensor_traits_common : public tensor_traits_base {
             case GGML_OP_CONT:
                 {
                     const ggml_tensor * src0 = op->src[0];
-                    if (op->type == src0->type && op->nb[0] != src0->nb[0] && op->nb[0] == src0->nb[1] &&
-                        op->ne[3] * op->ne[2] * op->nb[2] == src0->ne[3] * src0->ne[2] * src0->nb[2]) {
+                    // The transpose kernel uses the destination plane stride for both tensors and flattens dims 2 and 3.
+                    if (!params->use_ref && op->type == src0->type && ggml_are_same_shape(op, src0) &&
+                        op->nb[0] != src0->nb[0] && op->nb[0] == src0->nb[1] &&
+                        (op->nb[0] == sizeof(int32_t) || op->nb[0] == sizeof(int16_t)) &&
+                        (src0->ne[2] == 1 || src0->nb[2] == op->nb[2]) &&
+                        (src0->ne[3] == 1 || src0->nb[3] == op->nb[3])) {
                         spacemit_kernels::rvv::forward_cont_with_permute(params, op);
                     } else {
                         ggml_compute_forward_cont(params, op);
