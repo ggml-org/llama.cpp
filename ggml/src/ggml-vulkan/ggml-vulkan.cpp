@@ -685,6 +685,8 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
     ggml_vk_buffer_write(device->iq_grid_buf, 0, grids.get(), sizeof(vk_iq_grids));
 }
 
+static void ggml_vk_instance_free();
+
 static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipeline, size_t spv_size, const void* spv_data, const std::string entrypoint,
                                          uint32_t parameter_count, std::array<uint32_t, 3> wg_denoms, std::vector<uint32_t> specialization_constants,
                                          bool disable_robustness, bool require_full_subgroups, uint32_t required_subgroup_size) {
@@ -949,6 +951,17 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         pipeline->compile_pending = false;
     }
     device->compile_cv.notify_all();
+
+#ifndef _WIN32
+    // Register after the first pipeline has been compiled: the driver loads its
+    // shader compiler library lazily and registers its exit handler then. A later
+    // registration runs before the driver's handlers (atexit is LIFO).
+    static bool instance_free_registered = false;
+    if (!instance_free_registered) {
+        instance_free_registered = true;
+        atexit(ggml_vk_instance_free);
+    }
+#endif
 }
 
 vk_pipeline ggml_vk_create_pipeline_variant(vk_device & device, const vk_pipeline & base, const std::string & name,
@@ -6773,15 +6786,6 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
-
-#ifndef _WIN32
-        // registered after the driver is loaded, so that it runs before the exit handlers of the driver
-        static bool instance_free_registered = false;
-        if (!instance_free_registered) {
-            instance_free_registered = true;
-            atexit(ggml_vk_instance_free);
-        }
-#endif
 
         return device;
     }
