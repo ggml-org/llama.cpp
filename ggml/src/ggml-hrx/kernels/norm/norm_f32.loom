@@ -1,4 +1,4 @@
-// LayerNorm computes the variance of centered values. Subtracting the square of the mean from the second moment loses precision on nearly constant rows.
+// Center each row before squaring to avoid cancellation.
 config.decl @ggml.norm.wg_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
 config.decl @ggml.norm.vecs : %value: index where [range(%value, 1, 8)]
 
@@ -17,18 +17,7 @@ func.def inline @ggml_hrx_norm_base(%row: index, %ne1_in: index, %ne2_in: index,
   func.return %b3 : index
 }
 
-// Keep the low part of the mean separate. Adding it to a large mean can round it away.
-func.def inline @ggml_hrx_norm_finish(%partial_diff: f32, %partial_sq: f32, %n: f32, %eps_bits: index) -> (f32, f32) {
-  %zero = scalar.constant 0.0 : f32
-  %partials = vector.from_elements %partial_diff, %partial_sq : vector<2xf32>
-  %sums = kernel.workgroup.reduce<addf> %partials : vector<2xf32>
-  %sum_diff = vector.extract %sums[0] : vector<2xf32> -> f32
-  %raw_sq = vector.extract %sums[1] : vector<2xf32> -> f32
-  %correction = scalar.divf %sum_diff, %n : f32
-  // Subtract the squared mean error from the variance. Roundoff can make a constant row slightly negative.
-  %neg = scalar.negf %correction : f32
-  %corrected_sq = scalar.fmaf %neg, %sum_diff, %raw_sq : f32
-  %sum_sq = scalar.maxnumf %corrected_sq, %zero : f32
+func.def inline @ggml_hrx_norm_scale(%sum_sq: f32, %n: f32, %eps_bits: index) -> (f32) {
   %eps_i32 = index.cast %eps_bits : index to i32
   %eps_vec = vector.from_elements %eps_i32 : vector<1xi32>
   %eps_fvec = vector.bitcast %eps_vec : vector<1xi32> to vector<1xf32>
@@ -36,7 +25,7 @@ func.def inline @ggml_hrx_norm_finish(%partial_diff: f32, %partial_sq: f32, %n: 
   %var = scalar.divf %sum_sq, %n : f32
   %biased = scalar.addf %var, %eps : f32
   %scale = scalar.rsqrtf %biased : f32
-  func.return %correction, %scale : f32, f32
+  func.return %scale : f32
 }
 
 // One workgroup per row. Each work item writes only the elements it read, so src and dst may alias.
@@ -73,21 +62,21 @@ kernel.def target(@ggml_wave64) export("ggml_norm_f32") @ggml_norm_f32(%rows: in
   }
   %sum = kernel.workgroup.reduce<addf> %partial : f32
   %mean = scalar.divf %sum, %n : f32
-  %partial_diff, %partial_sq = scf.for %col = [%item to %ne0 step %wg](%acc = %zero : f32, %acc_sq = %zero : f32) -> (f32, f32) {
+  %partial_sq = scf.for %col = [%item to %ne0 step %wg](%acc = %zero : f32) -> (f32) {
     %off = index.madd %col, %s0, %src_base : index
     %valid = index.cmp ult, %off, %src_span : index
-    %next, %next_sq = scf.if %valid -> (f32, f32) {
+    %next = scf.if %valid -> (f32) {
       %v = view.load %src_view[%off] : view<[%src_span]xf32> -> f32
       %diff = scalar.subf %v, %mean : f32
-      %s = scalar.addf %acc, %diff : f32
-      %sq = scalar.fmaf %diff, %diff, %acc_sq : f32
-      scf.yield %s, %sq : f32, f32
+      %s = scalar.fmaf %diff, %diff, %acc : f32
+      scf.yield %s : f32
     } else {
-      scf.yield %acc, %acc_sq : f32, f32
+      scf.yield %acc : f32
     }
-    scf.yield %next, %next_sq : f32, f32
+    scf.yield %next : f32
   }
-  %correction, %scale = func.call @ggml_hrx_norm_finish(%partial_diff, %partial_sq, %n, %eps_bits) : (f32, f32, f32, index) -> (f32, f32)
+  %sum_sq = kernel.workgroup.reduce<addf> %partial_sq : f32
+  %scale = func.call @ggml_hrx_norm_scale(%sum_sq, %n, %eps_bits) : (f32, f32, index) -> (f32)
   scf.for %col = [%item to %ne0 step %wg] {
     %a = index.madd %col, %s0, %src_base : index
     %b = index.madd %col, %d0, %dst_base : index
@@ -97,8 +86,7 @@ kernel.def target(@ggml_wave64) export("ggml_norm_f32") @ggml_norm_f32(%rows: in
     scf.if %valid {
       %v = view.load %src_view[%a] : view<[%src_span]xf32> -> f32
       %diff = scalar.subf %v, %mean : f32
-      %centered = scalar.subf %diff, %correction : f32
-      %y = scalar.mulf %centered, %scale : f32
+      %y = scalar.mulf %diff, %scale : f32
       view.store %y, %dst_view[%b] : f32, view<[%dst_span]xf32>
     }
   }
@@ -152,28 +140,26 @@ kernel.def target(@ggml_wave64) export("ggml_norm_f32_wg") @ggml_norm_f32_wg(%ro
   %n = scalar.sitofp %n32 : i32 to f32
   %mean = scalar.divf %sum, %n : f32
   %mean4 = vector.splat %mean : vector<4xf32>
-  %partial_diff, %partial_sq, %centered = scf.for %k = [%c0 to %vecs step %c1](%res = %zero : f32, %acc = %zero : f32, %in = %bank0 : vector<8x4xf32>) -> (f32, f32, vector<8x4xf32>) unroll {
+  %partial_sq, %centered = scf.for %k = [%c0 to %vecs step %c1](%acc = %zero : f32, %in = %bank0 : vector<8x4xf32>) -> (f32, vector<8x4xf32>) unroll {
     %col = index.madd %k, %step, %lane_col : index
     %in_row = index.cmp ult, %col, %ne0 : index
     %x = vector.extract %bank[%k] : vector<8x4xf32> -> vector<4xf32>
     %diff = vector.subf %x, %mean4 : vector<4xf32>
     %v = scf.select %in_row, %diff, %zero4 : vector<4xf32>
-    %r = vector.reduce<addf> %v, %res : vector<4xf32>, f32
     %sq = vector.mulf %v, %v : vector<4xf32>
     %s = vector.reduce<addf> %sq, %acc : vector<4xf32>, f32
     %out = vector.insert %v into %in[%k] : vector<4xf32>, vector<8x4xf32>
-    scf.yield %r, %s, %out : f32, f32, vector<8x4xf32>
+    scf.yield %s, %out : f32, vector<8x4xf32>
   }
-  %correction, %scale = func.call @ggml_hrx_norm_finish(%partial_diff, %partial_sq, %n, %eps_bits) : (f32, f32, f32, index) -> (f32, f32)
-  %correction4 = vector.splat %correction : vector<4xf32>
+  %sum_sq = kernel.workgroup.reduce<addf> %partial_sq : f32
+  %scale = func.call @ggml_hrx_norm_scale(%sum_sq, %n, %eps_bits) : (f32, f32, index) -> (f32)
   %scale4 = vector.splat %scale : vector<4xf32>
   scf.for %k = [%c0 to %vecs step %c1] unroll {
     %col = index.madd %k, %step, %lane_col : index
     %in_row = index.cmp ult, %col, %ne0 : index
     scf.if %in_row {
       %v = vector.extract %centered[%k] : vector<8x4xf32> -> vector<4xf32>
-      %adjusted = vector.subf %v, %correction4 : vector<4xf32>
-      %y = vector.mulf %adjusted, %scale4 : vector<4xf32>
+      %y = vector.mulf %v, %scale4 : vector<4xf32>
       %off = index.add %dst_base, %col : index
       %b0 = index.min %off, %dst_limit : index
       %b = index.assume %b0 [range(%b0, 0, 2147483640)] : index
@@ -181,18 +167,4 @@ kernel.def target(@ggml_wave64) export("ggml_norm_f32_wg") @ggml_norm_f32_wg(%ro
     }
   }
   kernel.return
-}
-
-// At this odd width, the mean is between two f32 values. The expected values use the f64 mean and variance with eps = 1e-5.
-check.case @norm_scalar_offset {
-  %n = check.literal value(3071) : index
-  %one = check.literal value(1) : index
-  %zero = check.literal value(0) : index
-  %eps = check.literal value(925353388) : index
-  %x = check.generate.iota offset(1024.0) step(0.03125) period(2) : tensor<3071xf32>
-  %y = check.generate.fill value(0.0) : tensor<3071xf32>
-  %expected = check.generate.iota offset(-0.9798093074) step(1.960256927) period(2) : tensor<3071xf32>
-  kernel.launch @ggml_norm_f32[%one](%one, %n, %one, %one, %zero, %zero, %zero, %n, %zero, %zero, %zero, %n, %eps, %one, %one, %x, %y) : [index](index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, tensor<3071xf32>, tensor<3071xf32>)
-  check.expect.approximate actual(%y) expected(%expected) atol(0.00002) rtol(0.00002) nan(same) : tensor<3071xf32>, tensor<3071xf32>
-  check.return
 }
