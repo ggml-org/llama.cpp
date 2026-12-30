@@ -1,8 +1,8 @@
-// test-gelu-quick.cpp: validate the F32 gelu_quick and geglu_quick CPU kernels against the exact formula.
+// test-gelu-quick.cpp: validate the F32 gelu, geglu, gelu_quick and geglu_quick CPU kernels against the exact formula.
 //
 // test-backend-ops uses the CPU backend as its reference, so it cannot see an error in the CPU kernels
-// themselves. This test computes gelu_quick(x) = x / (1 + exp(-1.702 x)) in double precision and compares
-// every F32 output of the CPU backend with it: dense ranges, values outside the F16 range, values near
+// themselves. This test computes the functions in double precision and compares every
+// F32 output of the CPU backend with it: dense ranges, values outside the F16 range, values near
 // the float limits, and lengths that leave a tail after the vector loop.
 
 #include "ggml.h"
@@ -17,6 +17,12 @@
 
 // Same coefficient as the CPU kernels
 static const double GELU_QUICK_COEF_REF = (double) 1.702f;
+
+// tanh approximation: 0.5 x (1 + tanh(u)) = x / (1 + exp(-2u))
+static double gelu_ref(double x) {
+    const double u = std::sqrt(2.0 / std::acos(-1.0)) * x * (1.0 + 0.044715 * x * x);
+    return x / (1.0 + std::exp(-2.0 * u));
+}
 
 static double gelu_quick_ref(double x) {
     return x / (1.0 + std::exp(-GELU_QUICK_COEF_REF * x));
@@ -56,8 +62,15 @@ static bool matches(float y, double ref) {
     return std::fabs((double) y - ref) <= 1e-6 + 1e-6 * std::fabs(ref);
 }
 
-// Runs gelu_quick and geglu_quick on x[0, n) and returns the number of outputs that differ from the reference
-static int check(const float * x, const float * g, int64_t n) {
+struct gelu_op {
+    const char * name;
+    double (*ref)(double);
+    struct ggml_tensor * (*gelu) (struct ggml_context *, struct ggml_tensor *);
+    struct ggml_tensor * (*geglu)(struct ggml_context *, struct ggml_tensor *, struct ggml_tensor *);
+};
+
+// Runs op.gelu and op.geglu on x[0, n) and returns the number of outputs that differ from the reference
+static int check(const gelu_op & op, const float * x, const float * g, int64_t n) {
     struct ggml_init_params params = {
         /* .mem_size   = */ (size_t) 64 << 20,
         /* .mem_base   = */ NULL,
@@ -70,8 +83,8 @@ static int check(const float * x, const float * g, int64_t n) {
     memcpy(a->data, x, n * sizeof(float));
     memcpy(b->data, g, n * sizeof(float));
 
-    struct ggml_tensor * y_gelu  = ggml_gelu_quick(ctx, a);
-    struct ggml_tensor * y_geglu = ggml_geglu_quick_split(ctx, a, b);
+    struct ggml_tensor * y_gelu  = op.gelu(ctx, a);
+    struct ggml_tensor * y_geglu = op.geglu(ctx, a, b);
 
     struct ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, y_gelu);
@@ -81,7 +94,7 @@ static int check(const float * x, const float * g, int64_t n) {
     int    bad     = 0;
     double max_err = 0.0;
     for (int64_t i = 0; i < n; i++) {
-        const double r0 = gelu_quick_ref(x[i]);
+        const double r0 = op.ref(x[i]);
         const double r1 = r0 * g[i];
         const float  y0 = ((const float *) y_gelu->data)[i];
         const float  y1 = ((const float *) y_geglu->data)[i];
@@ -90,18 +103,18 @@ static int check(const float * x, const float * g, int64_t n) {
         }
         if (!matches(y0, r0)) {
             if (bad < 3) {
-                printf("  gelu_quick(%g) = %g, expected %g\n", x[i], y0, r0);
+                printf("  %s(%g) = %g, expected %g\n", op.name, x[i], y0, r0);
             }
             bad++;
         }
         if (!matches(y1, r1)) {
             if (bad < 3) {
-                printf("  geglu_quick(%g, %g) = %g, expected %g\n", x[i], g[i], y1, r1);
+                printf("  %s(%g) * %g = %g, expected %g\n", op.name, x[i], g[i], y1, r1);
             }
             bad++;
         }
     }
-    printf("gelu_quick n=%6d: max err %.2e, %d mismatches %s\n", (int) n, max_err, bad, bad == 0 ? "OK" : "FAIL");
+    printf("%s n=%6d: max err %.2e, %d mismatches %s\n", op.name, (int) n, max_err, bad, bad == 0 ? "OK" : "FAIL");
 
     ggml_free(ctx);
     return bad;
@@ -116,16 +129,23 @@ int main(void) {
 
     int fails = 0;
 
-    // every input in one call
-    fails += check(x.data(), g.data(), (int64_t) x.size()) != 0;
+    const gelu_op ops[] = {
+        { "gelu",       gelu_ref,       ggml_gelu,       ggml_geglu_split       },
+        { "gelu_quick", gelu_quick_ref, ggml_gelu_quick, ggml_geglu_quick_split },
+    };
 
-    // short lengths end on the edge values and leave a tail after the vector loop
-    const int64_t lengths[] = { 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 23, 31, 33 };
-    for (int64_t n : lengths) {
-        const int64_t off = (int64_t) x.size() - n;
-        fails += check(x.data() + off, g.data() + off, n) != 0;
+    for (const gelu_op & op : ops) {
+        // every input in one call
+        fails += check(op, x.data(), g.data(), (int64_t) x.size()) != 0;
+
+        // short lengths end on the edge values and leave a tail after the vector loop
+        const int64_t lengths[] = { 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 23, 31, 33 };
+        for (int64_t n : lengths) {
+            const int64_t off = (int64_t) x.size() - n;
+            fails += check(op, x.data() + off, g.data() + off, n) != 0;
+        }
     }
 
-    printf(fails == 0 ? "all gelu_quick checks passed\n" : "%d gelu_quick checks FAILED\n", fails);
+    printf(fails == 0 ? "all gelu checks passed\n" : "%d gelu checks FAILED\n", fails);
     return fails == 0 ? 0 : 1;
 }
