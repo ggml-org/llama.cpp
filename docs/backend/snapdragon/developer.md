@@ -573,7 +573,7 @@ cmake -B build-hex-stub \
   -DGGML_HEXAGON=ON \
   -DGGML_HEXAGON_STUB=ON \
   -DLLAMA_BUILD_TESTS=ON
-cmake --build build-hex-stub -j --target test-backend-ops test-llama-archs
+cmake --build build-hex-stub -j --target test-backend-ops test-llama-archs test-hexagon-tensor-map
 ```
 
 The stub (`ggml/src/ggml-hexagon/stub/`) replaces the FastRPC/`rpcmem`/`dspqueue`/`htp_iface` layer with host virtual memory and an in-process queue loopback. It defaults to simulated `v81` hardware (4 CDSP domains, 8 MiB VTCM) and honors all `GGML_HEXAGON_*` environment overrides (e.g. `GGML_HEXAGON_ARCH`, `GGML_HEXAGON_NHVX`, `GGML_HEXAGON_VTCM_SIZE`, `GGML_HEXAGON_DEVICES`). Each batch is validated for buffer/tensor/op wire-format bounds and its output tensors are zero-filled, so compute outputs are dummy zeros and numerical accuracy checks are not meaningful.
@@ -584,7 +584,7 @@ Run the host-side stub test suite:
 python3 scripts/snapdragon/test-hexagon-stub.py --bin-dir build-hex-stub/bin
 ```
 
-You can also run an individual suite (`support`, `sweep`, `archs`, `fusion`, `ops-fusion`, `lowering`, `cache`) or inspect serialized opbatches directly:
+You can also run an individual suite (`support`, `sweep`, `archs`, `fusion`, `ops-fusion`, `lowering`, `cache`, `tensor-map`) or inspect serialized opbatches directly:
 
 ```sh
 python3 scripts/snapdragon/test-hexagon-stub.py --bin-dir build-hex-stub/bin --suite fusion -v

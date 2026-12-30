@@ -81,7 +81,7 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=OFF \
             -DLLAMA_BUILD_SERVER=OFF
-          cmake --build build -j $(nproc) --target test-backend-ops test-llama-archs
+          cmake --build build -j $(nproc) --target test-backend-ops test-llama-archs test-hexagon-tensor-map
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
