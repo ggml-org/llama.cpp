@@ -535,8 +535,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         size_t   rotation; // when assigning tensor slices, rotate how the rounding is done for more even allocation
     };
 
+    // parse a decimal layer index without throwing across the C callback boundary
+    auto parse_layer = [&](size_t begin, size_t end, uint32_t & out) -> bool {
+        if (begin >= end || end > tensor_name.size()) {
+            return false;
+        }
+        const size_t limit = hparams.n_layer_all ? hparams.n_layer_all - 1 : 0;
+        uint64_t val = 0;
+        for (size_t i = begin; i < end; ++i) {
+            if (tensor_name[i] < '0' || tensor_name[i] > '9') {
+                return false;
+            }
+            val = std::min<uint64_t>(val * 10 + uint64_t(tensor_name[i] - '0'), limit);
+        }
+        out = (uint32_t) val;
+        return true;
+    };
+
     auto get_tensor_config_impl = [&](
                 const ggml_backend_meta_split_axis axis, const std::string & suffix = "", const std::string & suffix_fallback = "") -> tensor_config {
+        uint32_t il = 0;
+
         // the layers in a tensor can be inhomogeneous, if the pattern is cleanly divided by the number of GPUs there can be aliasing effects,
         //     count only the same type of previous layers to avoid this
         auto get_il_eff = [&](const size_t il){
@@ -564,14 +583,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return ret;
         };
 
-        uint32_t il;
         std::string prefix;
         size_t rotation;
         if (tensor_name.substr(0, 4) == "blk.") {
             const size_t length_prefix = tensor_name.find('.', 4);
             GGML_ASSERT(length_prefix != std::string::npos);
             prefix = tensor_name.substr(0, length_prefix + 1);
-            il = std::stoull(tensor_name.substr(4, length_prefix));
+            parse_layer(4, length_prefix, il);
             const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
             if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
                 // the assistant reads the KV of the last target layer with own KV and the same SWA type, see get_il_eff_kv
@@ -583,7 +601,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
-            il = std::stoull(tensor_name.substr(layer_index_start + 2));
+            parse_layer(layer_index_start + 2, tensor_name.size(), il);
             prefix = "blk." + std::to_string(il) + ".";
             rotation = get_il_eff_kv(il) % ud->n_devices;
         } else {
@@ -610,8 +628,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             // MLA layers (compression ratio 0) carry a plain output projection instead of the split pair
+            uint32_t layer = 0;
             const bool is_mla_layer = ud->model->arch == LLM_ARCH_ERNIE5_5 &&
-                tensor_name.rfind("blk.", 0) == 0 && hparams.dsv4_compress_ratios[std::stoull(tensor_name.substr(4))] == 0;
+                tensor_name.rfind("blk.", 0) == 0 &&
+                parse_layer(4, tensor_name.find('.', 4), layer) &&
+                layer < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[layer] == 0;
             if (std::regex_match(tensor_name, pattern_attn_sinks)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output_a.weight", "attn_output.weight");
             }
