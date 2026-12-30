@@ -141,6 +141,8 @@ void server_decision_context::init(const llama_model * model) {
 
     vocab = llama_model_get_vocab(model);
 
+    isolated_prefix = decision_meta_str(model, decision_meta_str(model, "general.architecture") + ".attention.isolated_prefix") == "true";
+
     const char * tmpl_src = llama_model_chat_template(model, "systemone");
     if (tmpl_src == nullptr) {
         throw std::runtime_error("decision model has no \"systemone\" template");
@@ -1835,6 +1837,7 @@ void server_decision_context::fill_task(
             }
             task.tokens = process_mtmd_prompt(mctx, prompt, media, opt);
             set_label_pos();
+            set_question_scope(questions, question, variant, files.size(), prompt, task);
             return;
         }
     }
@@ -1857,6 +1860,42 @@ void server_decision_context::fill_task(
     }
     task.tokens = server_tokens(tokens, false);
     set_label_pos();
+    set_question_scope(questions, question, variant, files.size(), prompt, task);
+}
+
+void server_decision_context::set_question_scope(
+        const std::vector<server_decision_question> & questions,
+        const server_decision_question & question,
+        size_t variant,
+        size_t n_files,
+        const std::string & prompt,
+        server_task & task) const {
+    if (!isolated_prefix) {
+        return;
+    }
+
+    // the text after the state does not depend on the state, find it with a placeholder state
+    const std::string placeholder = "<decision-state>";
+    const std::string lone = render(json(placeholder), questions, question, variant, n_files);
+    const size_t pos = lone.find(placeholder);
+    const std::string suffix = pos == std::string::npos ? "" : lone.substr(pos + placeholder.size());
+    if (suffix.empty() || !string_ends_with(prompt, suffix)) {
+        throw std::runtime_error("unexpected layout of the decision prompt");
+    }
+
+    // a token that spans the end of the state belongs to the question
+    // do not tokenize the state alone, its trailing whitespace can give other tokens
+    const llama_tokens tokens = common_tokenize(vocab, prompt, false, true);
+    size_t n_question = 0;
+    for (size_t n_bytes = 0; n_bytes < suffix.size() && n_question < tokens.size(); n_question++) {
+        n_bytes += common_token_to_piece(vocab, tokens[tokens.size() - 1 - n_question], true).size();
+    }
+    if (n_question >= task.tokens.size()) {
+        throw std::runtime_error("unexpected layout of the decision prompt");
+    }
+
+    task.decision.attn_scope.assign(task.tokens.size(), 0);
+    std::fill(task.decision.attn_scope.end() - n_question, task.decision.attn_scope.end(), 1);
 }
 
 void server_decision_context::fill_task_nemotron(const json & state, const server_decision_question & question, server_task & task) const {

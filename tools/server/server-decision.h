@@ -183,6 +183,7 @@ private:
     std::map<std::string, std::vector<std::pair<double, double>>> calibration; // (raw, calibrated) knots of a typed answer, by name
     size_t n_options_max   = 0;
     size_t max_input_tokens = 0; // Nemotron decision read limit
+    bool   isolated_prefix = false; // the model does not let the state see the question
     bool   noul_true_first = false; // noul options are [true, false] instead of [false, true]
     bool   noul_criteria_order = false; // noul options are in the order of the criteria keys, if given
     bool   choice_sorted   = false; // choice options are in the order of their keys
@@ -221,6 +222,8 @@ private:
     json render_options(const server_decision_question & question, size_t variant) const;
     // LFM2_D1: label text and tokens of each option
     void d1_labels(const server_decision_question & question, std::vector<std::string> & texts, std::vector<llama_tokens> & groups) const;
+    // isolated_prefix: scope 1 for the tokens after the state, see llama_batch_ext_set_attn_scope()
+    void set_question_scope(const std::vector<server_decision_question> & questions, const server_decision_question & question, size_t variant, size_t n_files, const std::string & prompt, server_task & task) const;
     // LFM2_D1, LFM3_D1: label tokens of each output, and its position from the last token of the prompt
     void d1_readout(const server_decision_question & question, bool has_media, std::vector<llama_tokens> & groups, std::vector<int32_t> & offsets) const;
     // LFM3_D1: number question, the label tokens of each grid value if they are all single numbers
