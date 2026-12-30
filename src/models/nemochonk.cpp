@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-moe-cache.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -249,12 +250,38 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    // LLAMA_MOE_CACHE_EARLY_ROUTE=1 routes and starts cache_fill before attention/recurrence (see docs/moe-cache.md)
+    static const bool early_route = []() {
+        const char * s = getenv("LLAMA_MOE_CACHE_EARLY_ROUTE");
+        return s != nullptr && atoi(s) != 0;
+    }();
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+
+        // NemoChonk computes the router input (shortcut) before attention/recurrence.
+        // Route and start cache_fill ahead of build_gdp/build_mqa so missed-expert reads overlap.
+        llm_moe_router_result early_router;
+        llama_moe_cache_lookup early_cache;
+        bool has_early_cache = false;
+        if (early_route && moe_cache != nullptr && shortcut != nullptr && l.ffn_norm != nullptr &&
+                l.ffn_up_exps != nullptr && l.ffn_down_exps != nullptr && !cparams.moe_random_routing &&
+                moe_cache->can_lookup_in_graph(*this, il, n_tokens, hparams.n_expert_used(il))) {
+            early_router = build_moe_router(shortcut, l.ffn_gate_inp, nullptr, l.ffn_exp_probs_b,
+                    hparams.n_expert, hparams.n_expert_used(il), hparams.expert_weights_norm,
+                    hparams.expert_weights_scale, (llama_expert_gating_func_type) hparams.expert_gating_func, il);
+            early_cache = moe_cache->build_lookup(*this,
+                    { il, l.ffn_up_exps, nullptr, l.ffn_down_exps, nullptr, false, false, /*early=*/ true },
+                    early_router.selected_experts);
+            if (early_cache.slots != nullptr) {
+                early_router.cache = &early_cache;
+                has_early_cache = true;
+            }
+        }
+
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
         } else {
@@ -264,7 +291,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
+                cur = build_moe(cur, shortcut, il, has_early_cache ? &early_router : nullptr);
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,
@@ -316,28 +343,37 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il,
+        const llm_moe_router_result * router_in) {
     const auto & l = model.layers[il];
-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
-    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
-    latent = build_moe_ffn(latent,
-            l.ffn_gate_inp,
-            l.ffn_up_exps,
-            nullptr,
-            l.ffn_down_exps,
-            l.ffn_exp_probs_b,
-            hparams.n_expert, hparams.n_expert_used(il),
-            LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
-            hparams.expert_weights_scale,
-            (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
-    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    auto * logits = router_in == nullptr ? build_lora_mm(l.ffn_gate_inp, routed) : nullptr;
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr,
             nullptr,          nullptr,
             l.ffn_down_shexp, nullptr,
             nullptr,
             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    if (router_in != nullptr) {
+        // expand shared expert before routed experts join the early cache_fill stream
+        ggml_build_forward_expand(gf, shared);
+    }
+    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    latent = build_moe_ffn(latent,
+            l.ffn_gate_inp,
+            nullptr,
+            l.ffn_up_exps,
+            nullptr,
+            nullptr,
+            nullptr,
+            l.ffn_down_exps,
+            nullptr,
+            l.ffn_exp_probs_b,
+            hparams.n_expert, hparams.n_expert_used(il),
+            LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+            hparams.expert_weights_scale,
+            (llama_expert_gating_func_type) hparams.expert_gating_func,
+            il, logits, nullptr, nullptr, nullptr, nullptr, 1e-5f, router_in);
+    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
