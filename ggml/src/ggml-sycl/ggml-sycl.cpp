@@ -69,6 +69,7 @@
 #include "ggml-sycl/fwht.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/gemm.hpp"
+#include "ggml-sycl/layout.hpp"
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/mem.hpp"
 #include "ggml-sycl/norm.hpp"
@@ -988,6 +989,11 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    if (base->extra != nullptr) {
+        static_cast<ggml_tensor_extra_gpu *>(base->extra)->optimized_feature.reorder = false;
+    }
+
     // copy through pinned memory so the device never reads mmap()ed pages directly
     // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
     if (ggml_sycl_buffer_init_staging(ctx)) {
@@ -1040,6 +1046,11 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
+
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    if (base->extra != nullptr) {
+        static_cast<ggml_tensor_extra_gpu *>(base->extra)->optimized_feature.reorder = false;
+    }
 
     if (stride_tensor != size || size > ctx->staging_slot_size || !ggml_sycl_buffer_init_staging(ctx)) {
         // dst rows not contiguous, row larger than a staging slot, or no staging: same as the generic fallback
@@ -1123,6 +1134,162 @@ static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * 
     return true;
 }
 
+static void ggml_sycl_buffer_download_bytes(ggml_backend_sycl_buffer_context * ctx, char * dst, const char * src,
+                                            size_t size) {
+    if (size == 0) {
+        return;
+    }
+    if (!ggml_sycl_buffer_download_staged(ctx, dst, src, size)) {
+        auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
+        SYCL_CHECK(CHECK_TRY_ERROR(stream.memcpy(dst, src, size).wait()));
+    }
+}
+
+template <typename block_t>
+static void ggml_sycl_buffer_get_tensor_reordered_typed(ggml_backend_sycl_buffer_context * ctx,
+                                                        const ggml_tensor * base, char * data,
+                                                        size_t base_off, size_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    using L = ggml_sycl_layout<block_t>;
+    const size_t n_slices    = base->ne[2] > 1 ? (size_t) base->ne[2] : 1;
+    const size_t slice_bytes = base->ne[2] > 1 ? base->nb[2] : ggml_nbytes(base);
+    GGML_ASSERT(base->ne[3] == 1 && slice_bytes > 0 && slice_bytes % sizeof(block_t) == 0 &&
+                base_off + size <= n_slices * slice_bytes);
+
+    const int64_t nblocks  = (int64_t) (slice_bytes / sizeof(block_t));
+    const size_t  base_end = base_off + size;
+    const size_t  s_start  = base_off / slice_bytes;
+    const size_t  s_end    = (base_end + slice_bytes - 1) / slice_bytes;
+
+    constexpr size_t max_chunk_bytes = 32u << 20;
+    std::vector<uint8_t> raw;
+
+    std::array<size_t, L::N> f_stride{};
+    std::array<size_t, L::N> f_aos{};
+    std::array<size_t, L::N> f_size{};
+    for (int f = 0; f < L::N; ++f) {
+        f_stride[f] = (size_t) ggml_sycl_layout_stride<L>(f);
+        f_aos[f]    = (size_t) L::seg[f].aos;
+        f_size[f]   = (size_t) L::seg[f].size;
+    }
+
+    for (size_t s = s_start; s < s_end; ++s) {
+        const size_t  slice_start  = s * slice_bytes;
+        const size_t  req_start    = std::max(base_off, slice_start) - slice_start;
+        const size_t  req_end      = std::min(base_end, slice_start + slice_bytes) - slice_start;
+        const int64_t ib_start     = (int64_t) (req_start / sizeof(block_t));
+        const int64_t ib_end       = (int64_t) ((req_end + sizeof(block_t) - 1) / sizeof(block_t));
+        const int64_t chunk_blocks = std::max<int64_t>(
+            1, std::min<int64_t>(ib_end - ib_start, (int64_t) (max_chunk_bytes / sizeof(block_t))));
+        const char * dev_slice = (const char *) base->data + slice_start;
+        const bool   aligned   = (req_start % sizeof(block_t) == 0) && (req_end % sizeof(block_t) == 0);
+
+        for (int64_t cb0 = ib_start; cb0 < ib_end; cb0 += chunk_blocks) {
+            const int64_t cb_n = std::min(chunk_blocks, ib_end - cb0);
+            raw.resize((size_t) cb_n * sizeof(block_t));
+
+            for (int f = 0; f < L::N; ++f) {
+                if (L::seg[f].join) {
+                    continue;
+                }
+                const size_t pre     = (size_t) ggml_sycl_layout_pre<L>(f);
+                const size_t stride  = f_stride[f];
+                const size_t dev_off = (size_t) nblocks * pre + (size_t) cb0 * stride;
+                const size_t dst_off = (size_t) cb_n * pre;
+                ggml_sycl_buffer_download_bytes(ctx, (char *) raw.data() + dst_off, dev_slice + dev_off,
+                                                (size_t) cb_n * stride);
+            }
+
+            std::array<size_t, L::N> raw_off{};
+            for (int f = 0; f < L::N; ++f) {
+                raw_off[f] = (size_t) cb_n * (size_t) ggml_sycl_layout_pre<L>(f) +
+                             (size_t) ggml_sycl_layout_off<L>(f);
+            }
+
+            if (aligned) {
+                uint8_t * dst_base = (uint8_t *) data + (slice_start + (size_t) cb0 * sizeof(block_t) - base_off);
+                for (int64_t k = 0; k < cb_n; ++k) {
+                    uint8_t * dst_blk = dst_base + (size_t) k * sizeof(block_t);
+                    for (int f = 0; f < L::N; ++f) {
+                        memcpy(dst_blk + f_aos[f], raw.data() + raw_off[f] + (size_t) k * f_stride[f], f_size[f]);
+                    }
+                }
+            } else {
+                for (int64_t k = 0; k < cb_n; ++k) {
+                    const size_t blk_start  = slice_start + (size_t) (cb0 + k) * sizeof(block_t);
+                    const size_t copy_start = std::max(blk_start, base_off);
+                    const size_t copy_end   = std::min(blk_start + sizeof(block_t), base_end);
+                    if (copy_start < copy_end) {
+                        uint8_t tmp_blk[sizeof(block_t)];
+                        for (int f = 0; f < L::N; ++f) {
+                            memcpy(tmp_blk + f_aos[f], raw.data() + raw_off[f] + (size_t) k * f_stride[f], f_size[f]);
+                        }
+                        memcpy((uint8_t *) data + (copy_start - base_off), tmp_blk + (copy_start - blk_start),
+                               copy_end - copy_start);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void ggml_sycl_buffer_get_tensor_reordered(ggml_backend_sycl_buffer_context * ctx,
+                                                  const ggml_tensor * base, char * data,
+                                                  size_t base_off, size_t size) {
+    switch (base->type) {
+        case GGML_TYPE_Q4_0:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_q4_0>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_Q8_0:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_q8_0>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_Q2_K:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_q2_K>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_Q3_K:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_q3_K>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_Q4_K:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_q4_K>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_Q5_K:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_q5_K>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_Q6_K:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_q6_K>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_iq3_xxs>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_IQ3_S:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_iq3_s>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_IQ4_NL:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_iq4_nl>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_IQ2_XXS:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_iq2_xxs>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_IQ2_XS:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_iq2_xs>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_IQ2_S:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_iq2_s>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_iq4_xs>(ctx, base, data, base_off, size);
+            break;
+        case GGML_TYPE_MXFP4:
+            ggml_sycl_buffer_get_tensor_reordered_typed<block_mxfp4>(ctx, base, data, base_off, size);
+            break;
+        default:
+            GGML_ABORT("unsupported reordered tensor type %s", ggml_type_name(base->type));
+    }
+}
+
 static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
                                                 const ggml_tensor *tensor,
                                                 void *data, size_t offset,
@@ -1133,13 +1300,15 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
 
     ggml_sycl_set_device(ctx->device);
-    auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
-
-    if (!ggml_sycl_buffer_download_staged(ctx, (char *) data, (const char *) tensor->data + offset, size)) {
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            stream.memcpy(data, (const char *)tensor->data + offset, size)
-                .wait()));
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(base->extra);
+    if (extra != nullptr && extra->optimized_feature.reorder) {
+        SYCL_CHECK(CHECK_TRY_ERROR(dpct::dev_mgr::instance().get_device(ctx->device).queues_wait_and_throw()));
+        const size_t base_off = (tensor->view_src ? tensor->view_offs : 0) + offset;
+        ggml_sycl_buffer_get_tensor_reordered(ctx, base, (char *) data, base_off, size);
+        return;
     }
+    ggml_sycl_buffer_download_bytes(ctx, (char *) data, (const char *) tensor->data + offset, size);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -1224,6 +1393,25 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         ggml_backend_sycl_buffer_context * src_ctx = (ggml_backend_sycl_buffer_context *)src->buffer->context;
         ggml_backend_sycl_buffer_context * dst_ctx = (ggml_backend_sycl_buffer_context *)dst->buffer->context;
 
+        const ggml_tensor * src_base = src->view_src ? src->view_src : src;
+        const ggml_tensor * dst_base = dst->view_src ? dst->view_src : dst;
+        const auto * src_extra = static_cast<const ggml_tensor_extra_gpu *>(src_base->extra);
+        auto *       dst_extra = static_cast<ggml_tensor_extra_gpu *>(dst_base->extra);
+        const bool src_reordered = src_extra != nullptr && src_extra->optimized_feature.reorder;
+        if (src_reordered) {
+            const bool same_layout =
+                src->view_src == nullptr && dst->view_src == nullptr &&
+                dst_extra != nullptr && dst_ctx->opt_feature.reorder &&
+                src->type == dst->type &&
+                src->ne[0] == dst->ne[0] && src->ne[1] == dst->ne[1] &&
+                src->ne[2] == dst->ne[2] && src->ne[3] == dst->ne[3] &&
+                src->nb[0] == dst->nb[0] && src->nb[1] == dst->nb[1] &&
+                src->nb[2] == dst->nb[2] && src->nb[3] == dst->nb[3];
+            if (!same_layout) {
+                return false;
+            }
+        }
+
         ggml_sycl_set_device(src_ctx->device);
         /*
         DPCT1009:198: SYCL uses exceptions to report errors and does not use the
@@ -1253,11 +1441,17 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         // dev2dev_memcpy is for two devices, its Level Zero path can hang on a copy within one device
         if (src_ctx->device == dst_ctx->device) {
             SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(dst->data, src->data, size).wait()));
+            if (dst_extra != nullptr) {
+                dst_extra->optimized_feature.reorder = src_reordered;
+            }
             return true;
         }
 
         //todo. it's dirty solutino to walkaroud known issue:device2device cross GPUs.
         dev2dev_memcpy(dst_ctx->device, *stream_dst, src_ctx->device, *stream_src, dst->data, src->data, size);
+        if (dst_extra != nullptr) {
+            dst_extra->optimized_feature.reorder = src_reordered;
+        }
 
 //todo, it's known issue：error in device2device cross GPUs. reused when the issue is fixed. DON"T remove
 #if 0
