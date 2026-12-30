@@ -192,6 +192,9 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_SUFFIX,   // self-speculative decoding with suffix-automaton longest match
+    COMMON_SPECULATIVE_TYPE_NGRAM_SKIPGRAM, // self-speculative decoding with one-gap skip-gram fallback
+    COMMON_SPECULATIVE_TYPE_NGRAM_TREE,     // experimental: top-k distinct continuation tree (fork under the frontier)
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -395,9 +398,23 @@ struct common_params_speculative_ngram_map {
     uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
 };
 
+// experimental: top-k distinct continuation drafter verified as a shallow tree
+struct common_params_speculative_ngram_tree {
+    int32_t depth    = 1; // per-branch draft depth (1 = breadth fork, 2 = depth fork)
+    bool    adaptive = false; // streak-driven shapes: cold = m2 chain, warm = breadth fork, hot = depth fork
+    bool    chain_only = false; // force linear m2 chains only (chain-only comparison mode, no fork)
+};
+
 struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
+};
+
+// experimental: suffix-automaton longest-match history drafter
+struct common_params_speculative_ngram_suffix {
+    uint16_t size_n  = 8; // maximum lookup length, fallback chain size_n -> 1
+    uint16_t size_m  = 2; // number of draft tokens following the matched occurrence
+    uint16_t min_len = 2; // minimum exact match length required to draft
 };
 
 struct common_params_speculative {
@@ -413,8 +430,11 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_simple;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
+    common_params_speculative_ngram_suffix ngram_suffix;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    common_params_speculative_ngram_tree ngram_tree;
 
     bool has_dft() const {
         return !draft.mparams.empty();
