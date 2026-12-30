@@ -1,6 +1,7 @@
 #include "mtmd-timestamps.h"
 
 #include "llama.h"
+#include "../../src/unicode.h"
 
 #include <nlohmann/json.hpp>
 
@@ -159,42 +160,22 @@ static std::string utf8_from_utf16(const std::u16string & text) {
     return result;
 }
 
-static std::vector<uint32_t> unicode_codepoints(const std::u16string & text) {
+static std::vector<uint32_t> unicode_codepoints(const std::string & text) {
     std::vector<uint32_t> result;
-    for (size_t i = 0; i < text.size(); ++i) {
-        const UChar32 current = text[i];
-        if (U16_IS_LEAD(current)) {
-            if (i + 1 >= text.size() || !U16_IS_TRAIL(text[i + 1])) {
-                throw std::runtime_error("unpaired UTF-16 leading surrogate");
-            }
-            result.push_back(U16_GET_SUPPLEMENTARY(current, text[++i]));
-        } else if (U16_IS_TRAIL(current)) {
-            throw std::runtime_error("unpaired UTF-16 trailing surrogate");
-        } else {
-            result.push_back(static_cast<uint32_t>(current));
-        }
+    result.reserve(text.size());
+    size_t offset = 0;
+    while (offset < text.size()) {
+        result.push_back(unicode_cpt_from_utf8(text, offset));
     }
     return result;
 }
 
-static void append_codepoint(std::u16string & text, uint32_t value) {
-    if (value <= 0xFFFF) {
-        text.push_back(static_cast<char16_t>(value));
-    } else if (value <= 0x10FFFF) {
-        const uint32_t adjusted = value - 0x10000;
-        text.push_back(static_cast<char16_t>(U16_LEAD(adjusted)));
-        text.push_back(static_cast<char16_t>(U16_TRAIL(adjusted)));
-    } else {
-        throw std::runtime_error("Unicode codepoint is out of range");
-    }
-}
-
 static std::string utf8_from_codepoints(const std::vector<uint32_t> & values) {
-    std::u16string converted;
+    std::string result;
     for (const uint32_t value : values) {
-        append_codepoint(converted, value);
+        unicode_cpt_to_utf8(value, result);
     }
-    return utf8_from_utf16(converted);
+    return result;
 }
 
 static bool unicode_space(uint32_t value) {
@@ -236,7 +217,7 @@ static bool chinese_or_japanese_char(uint32_t value) {
 static bool chinese_or_japanese_script(const std::string & text) {
     size_t n_letter = 0;
     size_t n_cjk = 0;
-    for (const uint32_t value : unicode_codepoints(utf16_from_utf8(text))) {
+    for (const uint32_t value : unicode_codepoints(text)) {
         if (unicode_letter(value)) {
             ++n_letter;
             n_cjk += chinese_or_japanese_char(value);
@@ -270,7 +251,7 @@ static bool unicode_discard(uint32_t value) {
 }
 
 static std::string normalize_alignment(const std::string & text) {
-    auto values = unicode_codepoints(utf16_from_utf8(text));
+    auto values = unicode_codepoints(text);
 
     std::vector<uint32_t> spaced;
     bool in_space = false;
@@ -313,11 +294,11 @@ static std::string normalize_alignment(const std::string & text) {
     if (first == last) {
         return {};
     }
-    std::u16string normalized(1, static_cast<char16_t>(0x2581));
+    std::vector<uint32_t> normalized(1, 0x2581);
     for (size_t i = first; i < last; ++i) {
-        append_codepoint(normalized, unicode_space(filtered[i]) ? 0x2581 : filtered[i]);
+        normalized.push_back(unicode_space(filtered[i]) ? 0x2581 : filtered[i]);
     }
-    return utf8_from_utf16(normalized);
+    return utf8_from_codepoints(normalized);
 }
 
 static std::string nfkc_normalize(const std::string & text) {
@@ -442,7 +423,7 @@ static std::vector<std::string> split_no_space_words(const llama_vocab * vocab, 
 }
 
 static std::vector<std::string> split_words(const std::string & text) {
-    const auto values = unicode_codepoints(utf16_from_utf8(nfkc_normalize(text)));
+    const auto values = unicode_codepoints(nfkc_normalize(text));
     std::vector<std::string> result;
     size_t start = 0;
     for (size_t i = 0; i < values.size(); ++i) {
