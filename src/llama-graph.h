@@ -937,6 +937,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    bool is_reserve = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1174,6 +1176,7 @@ struct llm_graph_context {
     const int64_t n_tokens;
     const int64_t n_outputs;
     const int32_t n_ctx_orig; // yarn
+    const bool    is_reserve;
 
     const enum llama_pooling_type pooling_type;
     const enum llama_rope_type    rope_type;
