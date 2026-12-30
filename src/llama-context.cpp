@@ -2470,8 +2470,8 @@ void llama_context::dfly_init(llama_context * target) {
     if (target->model.arch != LLM_ARCH_HY_V4_FLASH || !dynamic_cast<llama_kv_cache_dsa_iswa *>(target->get_memory())) {
         throw std::runtime_error("DFly2 requires a paired HY4 Flash target with a DSA cache");
     }
-    if (target->cparams.kv_quantized || !target->cparams.causal_attn) {
-        throw std::runtime_error("DFly2 requires causal attention and an unquantized KV cache");
+    if (!target->cparams.causal_attn) {
+        throw std::runtime_error("DFly2 requires causal attention");
     }
 
     const auto & hp    = target->model.hparams;
@@ -2505,9 +2505,8 @@ void llama_context::dfly_init(llama_context * target) {
             throw std::runtime_error("DFly2 requires sparse target layers");
         }
         auto * k = dfly_kv(target)->get_k_storage(il);
-        if (!k || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) ||
-            k->ne[0] != hp.n_lora_kv + hp.n_rot() || !ggml_is_matrix(k) || !ggml_is_contiguous(k)) {
-            throw std::runtime_error("DFly2 requires contiguous F16, BF16 or F32 MLA keys");
+        if (!k || k->ne[0] != hp.n_lora_kv + hp.n_rot() || !ggml_is_matrix(k) || !ggml_is_contiguous(k)) {
+            throw std::runtime_error("DFly2 requires contiguous MLA keys");
         }
         if (target->model.get_rope_params(target->cparams, il).n_rot != (int32_t) draft.n_rot()) {
             throw std::runtime_error("DFly2 requires matching rotary dimensions on every target layer");
