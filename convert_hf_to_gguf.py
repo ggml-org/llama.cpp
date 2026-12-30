@@ -307,7 +307,7 @@ def main() -> None:
 
         if args.mtp or args.no_mtp:
             if not model_class.supports_mtp_export:
-                logger.error("--mtp / --no-nextn are not supported for %s", model_architecture)
+                logger.error("--mtp / --no-nextn are not supported for %s", model_class.__name__ if is_mistral_format else model_architecture)
                 sys.exit(1)
             if args.no_mtp:
                 model_class.no_mtp = True
