@@ -24,6 +24,11 @@ export interface ToolProviderEntry {
 	 */
 	groupId?: string;
 	groupLabel?: string;
+	/**
+	 * Listed for display and toggling while not ready to execute (e.g. from a health check
+	 * before a server connects). Omitted from the definitions sent to the model.
+	 */
+	previewOnly?: boolean;
 }
 
 export interface ToolProviderCall {

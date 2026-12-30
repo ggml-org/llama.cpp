@@ -72,12 +72,13 @@ class ToolsStore {
 		};
 
 		for (const provider of this.enabledProviders) {
-			for (const { definition, groupId, groupLabel } of provider.entries()) {
+			for (const { definition, groupId, groupLabel, previewOnly } of provider.entries()) {
 				const name = definition.function.name;
 
 				push({
 					definition,
 					key: this.getToolKey(provider.source, name, groupId),
+					...(previewOnly ? { previewOnly } : {}),
 					serverId: groupId,
 					serverName: groupLabel,
 					source: provider.source
@@ -225,6 +226,8 @@ class ToolsStore {
 		const enabledNames = new SvelteSet<string>();
 
 		for (const entry of this.allTools) {
+			if (entry.previewOnly) continue;
+
 			if (this.isEntryEnabled(entry, disabledTools, disabledCategories)) {
 				enabledNames.add(entry.definition.function.name);
 			}
@@ -242,7 +245,11 @@ class ToolsStore {
 		};
 
 		for (const provider of this.enabledProviders) {
-			for (const entry of provider.entries()) take(entry.definition);
+			for (const entry of provider.entries()) {
+				if (entry.previewOnly) continue;
+
+				take(entry.definition);
+			}
 		}
 
 		return result;
