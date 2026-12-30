@@ -73,6 +73,10 @@ bool ggml_hrx_op_soft_max(ggml_backend_hrx_context * ctx, const ggml_tensor * no
 bool ggml_hrx_supports_mul_mat(const ggml_hrx_device_context * dev, const ggml_tensor * op);
 bool ggml_hrx_op_mul_mat(ggml_backend_hrx_context * ctx,
                          const ggml_tensor *        node,
-                         const char *               vec_kernel,
+                         const char *               vec_xs_kernel,
                          const char *               tiled_kernel,
-                         const char *               wmma_kernel);
+                         const char *               wmma_kernel,
+                         const char *               vec_kernel,
+                         const char *               wmma128_kernel,
+                         const char *               wmma256c_kernel,
+                         const char *               x_f16_kernel);
