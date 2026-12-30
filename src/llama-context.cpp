@@ -1332,6 +1332,28 @@ void llama_context::sched_reserve() {
         n_input_tensors_tg = this->n_input_tensors;
     }
 
+    // reserve one draft block per sequence so multi-slot draft heads (DSpark Markov, DFlash2 selector)
+    // are sized up front and visible to --fit (model.no_alloc())
+    if (!cparams.training && model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 1) {
+        const uint32_t n_block_per_seq = std::min(model.hparams.dflash_block_size,
+                std::max<uint32_t>(1u, n_outputs_pp / n_seqs));
+        const uint32_t n_tokens_block = std::min(n_tokens, n_block_per_seq * n_seqs);
+        if (n_tokens_block > n_seqs && (n_tokens_block < n_tokens || model.hparams.dspark_f_rnn)) {
+            const uint32_t n_outputs_block = model.hparams.dspark_f_rnn ? 0 : n_tokens_block;
+            std::vector<size_t> block_sizes(backend_ptrs.size(), 0);
+            auto * gf = graph_reserve(n_tokens_block, n_seqs, n_outputs_block, mctx.get(),
+                    model.no_alloc(), model.no_alloc() ? block_sizes.data() : nullptr);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute draft block buffers");
+            }
+            if (model.no_alloc()) {
+                for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], block_sizes[i]);
+                }
+            }
+        }
+    }
+
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
@@ -3593,7 +3615,8 @@ ggml_cgraph * llama_context::graph_build_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    gparams.is_reserve = true;
 
     res->reset();
 
@@ -3607,7 +3630,7 @@ ggml_cgraph * llama_context::graph_build_reserve(
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    GGML_ASSERT(n_outputs >= 1 || model.arch == LLM_ARCH_DFLASH);
 
     ggml_backend_sched_reset(sched.get());
 
@@ -3683,6 +3706,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.is_reserve  =*/ false,
     };
 }
 
