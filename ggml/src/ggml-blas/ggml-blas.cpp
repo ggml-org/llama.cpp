@@ -526,6 +526,7 @@ static const struct ggml_backend_reg_i ggml_backend_blas_reg_i = {
     /* .get_device_count = */ ggml_backend_blas_reg_get_device_count,
     /* .get_device       = */ ggml_backend_blas_reg_get_device,
     /* .get_proc_address = */ ggml_backend_blas_get_proc_address,
+    /* .free             = */ nullptr,
 };
 
 ggml_backend_reg_t ggml_backend_blas_reg(void) {

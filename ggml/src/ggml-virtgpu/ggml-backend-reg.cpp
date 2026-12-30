@@ -167,6 +167,7 @@ static const ggml_backend_reg_i ggml_backend_remoting_reg_i = {
     /* .get_device_count = */ ggml_backend_remoting_reg_get_device_count,
     /* .get_device       = */ ggml_backend_remoting_reg_get_device,
     /* .get_proc_address = */ NULL,
+    /* .free             = */ NULL,
 };
 
 ggml_backend_reg_t ggml_backend_virtgpu_reg() {

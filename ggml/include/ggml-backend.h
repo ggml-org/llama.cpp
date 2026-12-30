@@ -276,6 +276,8 @@ extern "C" {
     GGML_API ggml_backend_reg_t ggml_backend_load(const char * path);
     // Unload a backend if loaded dynamically and unregister it
     GGML_API void               ggml_backend_unload(ggml_backend_reg_t reg);
+    // Free global backend resources before process exit without unloading libraries.
+    GGML_API void               ggml_backend_reg_free_all(void);
     // Load all known backends from dynamic libraries
     GGML_API void               ggml_backend_load_all(void);
     GGML_API void               ggml_backend_load_all_from_path(const char * dir_path);

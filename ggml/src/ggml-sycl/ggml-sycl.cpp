@@ -8851,6 +8851,7 @@ static const ggml_backend_reg_i ggml_backend_sycl_reg_interface = {
     /* .get_device_count  = */ ggml_backend_sycl_reg_get_device_count,
     /* .get_device        = */ ggml_backend_sycl_reg_get_device,
     /* .get_proc_address  = */ ggml_backend_sycl_reg_get_proc_address,
+    /* .free              = */ NULL,
 };
 
 

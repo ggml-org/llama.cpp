@@ -116,6 +116,15 @@ struct ggml_backend_reg_entry {
     dl_handle_ptr handle;
 };
 
+static void ggml_backend_reg_free(ggml_backend_reg_t reg) {
+    if (reg->iface.free) {
+        reg->iface.free(reg);
+    }
+}
+
+// Do not initialize linked backends just to shut them down.
+static bool registry_active = false;
+
 struct ggml_backend_registry {
     std::vector<ggml_backend_reg_entry> backends;
     std::vector<ggml_backend_dev_t> devices;
@@ -178,6 +187,7 @@ struct ggml_backend_registry {
 #ifdef GGML_USE_CPU
         register_backend(ggml_backend_cpu_reg());
 #endif
+        registry_active = true;
     }
 
     ~ggml_backend_registry() {
@@ -191,7 +201,7 @@ struct ggml_backend_registry {
     }
 
     void register_backend(ggml_backend_reg_t reg, dl_handle_ptr handle = nullptr) {
-        if (!reg) {
+        if (!reg || reg->api_version != GGML_BACKEND_API_VERSION) {
             return;
         }
 
@@ -292,6 +302,7 @@ struct ggml_backend_registry {
             devices.end());
 
         // remove backend
+        ggml_backend_reg_free(it->reg);
         backends.erase(it);
     }
 };
@@ -403,6 +414,19 @@ ggml_backend_reg_t ggml_backend_load(const char * path) {
 
 void ggml_backend_unload(ggml_backend_reg_t reg) {
     get_reg().unload_backend(reg, true);
+}
+
+void ggml_backend_reg_free_all(void) {
+    if (!registry_active) {
+        return;
+    }
+
+    registry_active = false;
+    auto & registry = get_reg();
+    registry.devices.clear();
+    for (auto it = registry.backends.rbegin(); it != registry.backends.rend(); ++it) {
+        ggml_backend_reg_free(it->reg);
+    }
 }
 
 static fs::path get_executable_path() {
