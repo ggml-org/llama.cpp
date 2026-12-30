@@ -416,9 +416,12 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         llama_memory_hybrid_idx * self;
         llama_seq_id              seq_id;
         bool                    & committed;
-        ~hybrid_idx_rollback_guard() {
+        ~hybrid_idx_rollback_guard() noexcept {
             if (!committed) {
-                self->state_drop(seq_id);
+                try {
+                    self->state_drop(seq_id);
+                } catch (...) {
+                }
             }
         }
     } guard { this, seq_id, committed };

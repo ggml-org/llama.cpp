@@ -400,9 +400,12 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
         llama_kv_cache_iswa * self;
         llama_seq_id          seq_id;
         bool                & committed;
-        ~iswa_rollback_guard() {
+        ~iswa_rollback_guard() noexcept {
             if (!committed) {
-                self->state_clear(seq_id);
+                try {
+                    self->state_clear(seq_id);
+                } catch (...) {
+                }
             }
         }
     } guard { this, seq_id, committed };

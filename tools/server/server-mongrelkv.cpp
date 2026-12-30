@@ -4143,7 +4143,7 @@ bool mongrelkv_extract_from_context(
             if (llama_model_is_recurrent_layer(model, il)) {
                 enc.header.layer_pattern.push_back('M');
             } else if (llama_model_has_kv_layer(model, il)) {
-                enc.header.layer_pattern.push_back('*');
+                enc.header.layer_pattern.push_back('A');
             } else {
                 enc.header.layer_pattern.push_back('E');
             }

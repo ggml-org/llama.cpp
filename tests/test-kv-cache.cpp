@@ -1515,6 +1515,30 @@ int main() {
                 GGML_ASSERT(ek0[0] == 1.25f && ev0[0] == -2.5f && ek1[0] == 3.75f && ev1[0] == -4.25f);
                 GGML_ASSERT(er2[0] == 0.5f && es2[0] == -0.75f);
             }
+
+            // state_clear(seq_id) clears non-contiguous exclusive cells without disturbing shared cells
+            {
+                std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                init_model(*m, 1);
+                m->hparams.n_embd_head_k_full = 32;
+                m->hparams.n_embd_head_v_full = 32;
+
+                llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F32, GGML_TYPE_F32,
+                        false, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                std::vector<float> k0(4 * 32, 2.0f), v0(4 * 32, -3.0f);
+                llama_kv_layer_view lv0 = { 0, 1, 32, k0.data(), v0.data() };
+                GGML_ASSERT(kv.seq_inject_sparse_kv(0, 0, 4, &lv0, 1) == 0);
+                // share pos [1, 3) with seq 1 so seq 0 owns two non-contiguous exclusive runs (pos 0 and pos 3)
+                kv.seq_cp(0, 1, 1, 3);
+                kv.state_clear(0);
+                GGML_ASSERT(kv.seq_pos_max(0) == -1);
+                GGML_ASSERT(kv.seq_pos_min(1) == 1 && kv.seq_pos_max(1) == 2);
+
+                std::vector<float> ek1(2 * 32, 0.0f), ev1(2 * 32, 0.0f);
+                llama_kv_layer_mut_view out1 = { 0, 1, 32, ek1.data(), ev1.data() };
+                GGML_ASSERT(kv.seq_extract_sparse_kv(1, 1, 2, &out1, 1) == 0);
+                GGML_ASSERT(ek1[0] == 2.0f && ev1[0] == -3.0f && ek1[63] == 2.0f && ev1[63] == -3.0f);
+            }
         }
     }
 

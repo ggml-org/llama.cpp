@@ -4597,7 +4597,7 @@ private:
                                         &inj_stats,
                                         inj_err,
                                         &kv_full);
-                                if (!injected && kv_full && try_clear_idle_slots()) {
+                                while (!injected && kv_full && try_clear_idle_slots()) {
                                     inj_err.clear();
                                     kv_full = false;
                                     injected = mongrelkv_inject_into_context(

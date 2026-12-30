@@ -4551,20 +4551,59 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
 
     const auto & cells = v_cells[strm];
 
-    slot_info sinfo;
-    sinfo.s0 = strm;
-    sinfo.s1 = strm;
-    sinfo.resize(1);
-    sinfo.strm[0] = strm;
+    // zero exclusively-owned runs directly without heap allocation so rollback destructors never throw
+    uint32_t i = 0;
+    while (i < cells.size()) {
+        if (!cells.seq_has(i, seq_id) || cells.seq_count(i) != 1) {
+            ++i;
+            continue;
+        }
+        const uint32_t run_begin = i;
+        while (i < cells.size() && cells.seq_has(i, seq_id) && cells.seq_count(i) == 1) {
+            ++i;
+        }
+        const uint32_t run_len = i - run_begin;
 
-    // a cell that another sequence still uses keeps its data
-    for (uint32_t i = 0; i < cells.size(); ++i) {
-        if (cells.seq_has(i, seq_id) && cells.seq_count(i) == 1) {
-            sinfo.idxs[0].push_back(i);
+        for (const auto & layer : layers) {
+            const uint32_t il = layer.il;
+
+            const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+
+            auto * k = layer.k_stream[strm];
+            if (!k) {
+                continue;
+            }
+
+            const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+
+            ggml_backend_tensor_memset(k, 0, run_begin * k_size_row, run_len * k_size_row);
+        }
+
+        for (const auto & layer : layers) {
+            const uint32_t il = layer.il;
+
+            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+
+            auto * v = layer.v_stream[strm];
+            if (!v) {
+                continue;
+            }
+
+            if (!v_trans) {
+                const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+
+                ggml_backend_tensor_memset(v, 0, run_begin * v_size_row, run_len * v_size_row);
+            } else {
+                const size_t v_size_el = ggml_type_size(v->type);
+
+                for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                    ggml_backend_tensor_memset(v, 0, (run_begin + j * cells.size()) * v_size_el, run_len * v_size_el);
+                }
+            }
         }
     }
 
-    state_clear(seq_id, strm, sinfo);
+    seq_rm(seq_id, -1, -1);
 }
 
 // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync

@@ -960,7 +960,7 @@ static void test_chsp_v1_v2_roundtrip_and_fail_closed() {
         inp.header.kv_type            = (rq == MONGRELKV_REC_INT8_G32) ? MONGRELKV_HYBRID_KV_Q8_0 : MONGRELKV_HYBRID_KV_F16;
         inp.header.last_hidden_valid  = 1u;
         inp.header.position_contract  = "pure_nope";
-        inp.header.layer_pattern      = "M*EM*";
+        inp.header.layer_pattern      = (rq == MONGRELKV_REC_INT8_G32) ? "M*EM*" : "MAEMA";
 
         inp.mamba_conv_f32.assign(n_mamba, std::vector<float>(conv_el));
         inp.mamba_ssm_f32.assign(n_mamba,  std::vector<float>(ssm_el));
@@ -994,7 +994,8 @@ static void test_chsp_v1_v2_roundtrip_and_fail_closed() {
         CHECK(mongrelkv_chsp_parse(blob.data(), blob.size(), parsed, err), err.c_str());
         CHECK(mongrelkv_chsp_validate_numeric(parsed, err), err.c_str());
         CHECK(parsed.envelope.rec_quant == rq, "CHSP rec_quant mismatch");
-        CHECK(parsed.header.layer_pattern == "M*EM*", "CHSP layer_pattern mismatch");
+        const std::string expected_pat = (rq == MONGRELKV_REC_INT8_G32) ? "M*EM*" : "MAEMA";
+        CHECK(parsed.header.layer_pattern == expected_pat, "CHSP layer_pattern mismatch");
 
         std::vector<float> dec_ssm;
         CHECK(mongrelkv_decode_recurrent_state(

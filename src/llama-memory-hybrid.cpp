@@ -298,10 +298,13 @@ int32_t llama_memory_hybrid::seq_inject_hybrid_state(
         llama_memory_recurrent * recr;
         llama_seq_id             seq_id;
         bool                   & committed;
-        ~hybrid_rollback_guard() {
+        ~hybrid_rollback_guard() noexcept {
             if (!committed) {
-                attn->state_clear(seq_id);
-                recr->clear_seq_state(seq_id);
+                try {
+                    attn->state_clear(seq_id);
+                    recr->clear_seq_state(seq_id);
+                } catch (...) {
+                }
             }
         }
     } guard { mem_attn.get(), mem_recr.get(), seq_id, committed };
