@@ -50,13 +50,24 @@ class common_chat_schema_builder {
     static int64_t get_bound(const common_json & schema, const std::string & key, const std::string & path, bool round_up) {
         const common_json & value = schema.at(key);
         if (value.is_number_integer()) {
-            return value.get<int64_t>();
+            int64_t v = value.get<int64_t>();
+            if (v < 0 && value.get<double>() > 0.0) {
+                fail(path, key + " is out of int64 range");
+            }
+            return v;
         }
         if (!value.is_number()) {
             fail(path, key + " must be a number");
         }
         double d = value.get<double>();
-        return (int64_t) (round_up ? std::ceil(d) : std::floor(d));
+        double rounded = round_up ? std::ceil(d) : std::floor(d);
+        // -2^63 (INT64_MIN) and +2^63 (INT64_MAX + 1) are both exact in IEEE-754 double
+        constexpr double min_i64      = -9223372036854775808.0;
+        constexpr double max_i64_excl =  9223372036854775808.0;
+        if (!std::isfinite(rounded) || rounded < min_i64 || rounded >= max_i64_excl) {
+            fail(path, key + " is out of int64 range");
+        }
+        return static_cast<int64_t>(rounded);
     }
 
     static common_chat_schema::string_format get_format(const common_json & schema, const std::string & path) {
@@ -226,12 +237,20 @@ class common_chat_schema_builder {
         if (schema.contains("minimum")) {
             node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
         } else if (schema.contains("exclusiveMinimum")) {
-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
+            int64_t bound = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false);
+            if (bound == INT64_MAX) {
+                fail(path, "exclusiveMinimum is out of int64 range");
+            }
+            node->minimum = bound + 1;
         }
         if (schema.contains("maximum")) {
             node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
         } else if (schema.contains("exclusiveMaximum")) {
-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
+            int64_t bound = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true);
+            if (bound == INT64_MIN) {
+                fail(path, "exclusiveMaximum is out of int64 range");
+            }
+            node->maximum = bound - 1;
         }
         return node;
     }

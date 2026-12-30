@@ -94,6 +94,19 @@ static void test_integer(testing & t) {
         t.assert_equal("minimum", 2, i.minimum);
         t.assert_equal("maximum", 9, i.maximum);
     });
+
+    t.test("out-of-range bounds are rejected", [](testing & t) {
+        assert_error(t, R"({"type": "integer", "minimum": 24e89})", "out of int64 range");
+        assert_error(t, R"({"type": "integer", "maximum": -1e30})", "out of int64 range");
+        assert_error(t, R"({"type": "integer", "minimum": 9223372036854775808})", "out of int64 range");
+        assert_error(t, R"({"type": "integer", "exclusiveMinimum": 9223372036854775807})", "out of int64 range");
+        assert_error(t, R"({"type": "integer", "exclusiveMaximum": -9223372036854775808})", "out of int64 range");
+
+        auto doc = parse(R"({"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807})");
+        const auto & i = root<common_chat_schema_integer>(t, doc);
+        t.assert_equal("minimum", INT64_MIN, i.minimum);
+        t.assert_equal("maximum", INT64_MAX, i.maximum);
+    });
 }
 
 static void test_string(testing & t) {
