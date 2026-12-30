@@ -2116,13 +2116,16 @@ static webgpu_encoded_op ggml_webgpu_mul_mat_id_vec(webgpu_context & ctx,
 
     const bool use_mmvq =
         ggml_webgpu_can_use_mmvq(src0, src1, 1, shader_lib_ctx.supports_dot_product, shader_lib_ctx.vendor);
-    wgpu::BindGroupEntry src1_entry =
-        ggml_webgpu_make_bind_group_entry(1, ggml_webgpu_tensor_buf(src1), ggml_webgpu_tensor_align_offset(ctx, src1),
-                                          ggml_webgpu_tensor_binding_size(ctx, src1));
+    wgpu::BindGroupEntry src1_entry;
+
     if (use_mmvq) {
         ggml_webgpu_quantize_q8_dispatch(ctx, src0, src1, dst, dispatches);
         const wgpu::BindGroupEntry & q8_entry = dispatches[0].bind_group_entries[1];
         src1_entry = ggml_webgpu_make_bind_group_entry(1, ggml_webgpu_tensor_buf(dst), q8_entry.offset, q8_entry.size);
+    } else {
+        src1_entry = ggml_webgpu_make_bind_group_entry(1, ggml_webgpu_tensor_buf(src1),
+                                                       ggml_webgpu_tensor_align_offset(ctx, src1),
+                                                       ggml_webgpu_tensor_binding_size(ctx, src1));
     }
 
     webgpu_pipeline pipeline = ctx->shader_lib->get_mul_mat_id_vec_pipeline(shader_lib_ctx);
