@@ -65,6 +65,7 @@ def main():
         "-p", "<__media__>",
         "-sys", f"<|verbatim|><|{args.language}|>",
         "--jinja",
+        "--temp", "0",
         "-n", "128",
     ], env=env, capture_output=True, text=True)
     log = result.stdout + result.stderr
