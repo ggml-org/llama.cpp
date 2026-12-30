@@ -135,7 +135,15 @@ class T5Model(TextModel):
         self.gguf_writer.add_relative_attn_buckets_count(self.hparams["relative_attention_num_buckets"])
         self.gguf_writer.add_layer_norm_rms_eps(self.hparams["layer_norm_epsilon"])
         self.gguf_writer.add_decoder_start_token_id(self.hparams["decoder_start_token_id"])
+        self.gguf_writer.add_logit_scale(self.hparams["d_model"] ** -0.5 if self._scale_decoder_outputs() else 1.0)
         self.gguf_writer.add_file_type(self.ftype)
+
+    def _scale_decoder_outputs(self) -> bool:
+        # only T5 v1.0 scales the decoder output, v1.1 (e.g. flan-t5), mT5 and umT5 do not
+        if self.hparams.get("model_type") != "t5":
+            return False
+        # transformers v5 always reports tie_word_embeddings=true and keeps the original value in scale_decoder_outputs
+        return self.hparams.get("scale_decoder_outputs", self.hparams.get("tie_word_embeddings", True))
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         # T5 based models contain shared token embeddings tensors saved randomly as either "encoder.embed_tokens.weight",
