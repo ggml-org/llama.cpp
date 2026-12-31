@@ -1217,6 +1217,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const int cc        = ggml_cuda_info().devices[id].cc;
     const int warp_size = 32;
 
+    GGML_ASSERT(ggml_cuda_fattn_tile_may_use(turing_mma_available(cc), DKQ, bias_indexed) && "tile kernel is compiled out for this configuration");
+
     // Quantized K/V data is read directly by the kernel.
     constexpr bool need_f16_K = type_K == GGML_TYPE_F16;
     constexpr bool need_f16_V = type_V == GGML_TYPE_F16;
