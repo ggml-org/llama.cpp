@@ -1300,6 +1300,11 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
+// attribute=none is Jinja2's default for "no attribute lookup"
+static bool has_attribute(const value & attr) {
+    return !attr->is_undefined() && !attr->is_none();
+}
+
 static value array_sum(const func_args & args) {
     args.ensure_kwargs({"attribute", "start"});
     args.ensure_count(1, 3);
@@ -1310,9 +1315,10 @@ static value array_sum(const func_args & args) {
     // same as the + operator: compute in double, int result if all operands are int
     bool   is_float = is_val<value_float>(start);
     double sum      = start->is_undefined() ? 0.0 : start->as_float();
+    const bool has_attr = has_attribute(attribute);
     for (const auto & item : args.get_pos(0)->as_array()) {
-        value v = attribute->is_undefined() ? item : get_attribute(item, attribute, undef);
-        if (v->is_undefined() && !attribute->is_undefined()) {
+        value v = has_attr ? get_attribute(item, attribute, undef) : item;
+        if (v->is_undefined() && has_attr) {
             throw raised_exception("sum: " + item->type() + " has no attribute '" + attribute->as_string().str() + "'");
         }
         if (!is_val<value_int>(v) && !is_val<value_float>(v)) {
@@ -1329,6 +1335,35 @@ static value normalize_case(const value & val, bool case_sensitive) {
         return mk_val<value_string>(val->as_string().lowercase());
     }
     return val;
+}
+
+template<value_compare_op op>
+static value array_extremum(const func_args & args) {
+    args.ensure_kwargs({"case_sensitive", "attribute"});
+    args.ensure_count(1, 3);
+    args.ensure_vals<value_array>();
+    value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
+    value attribute = args.get_kwarg_or_pos("attribute",      2);
+    const bool case_sensitive = val_case->as_bool(); // undefined == false
+    value undef = mk_val<value_undefined>();
+    const auto & arr = args.get_pos(0)->as_array();
+    if (arr.empty()) {
+        return undef;
+    }
+    const bool has_attr = has_attribute(attribute);
+    value result = arr[0];
+    for (const auto & item : arr) {
+        value val_arr = item;
+        value val_cmp = result;
+        if (has_attr) {
+            val_arr = get_attribute(val_arr, attribute, undef);
+            val_cmp = get_attribute(val_cmp, attribute, undef);
+        }
+        if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), op)) {
+            result = item;
+        }
+    }
+    return result;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1388,10 +1423,11 @@ const func_builtins & value_array_t::get_builtins() const {
             const auto & arr = args.get_pos(0)->as_array();
             // join is a concatenation, like ~: every item and delimiter keeps the marks of its own parts
             const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            const bool has_attr = has_attribute(attribute);
             auto res = mk_val<value_string>();
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
-                if (!attribute->is_undefined()) {
+                if (has_attr) {
                     val_arr = get_attribute(val_arr, attribute, undef);
                 }
                 // like python, an undefined item renders as an empty string
@@ -1438,12 +1474,18 @@ const func_builtins & value_array_t::get_builtins() const {
                 }
                 return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
             }
-            value attribute = args.get_kwarg_or_pos("attribute", 1);
+            args.ensure_kwargs({"attribute", "default"});
+            args.ensure_count(2, 3);
+            value attribute = args.get_kwarg("attribute", value{});
+            if (!attribute) {
+                throw raised_exception("map: requires a filter or attribute argument");
+            }
             value default_val = args.get_kwarg("default", mk_val<value_undefined>());
             auto out = mk_val<value_array>();
             auto arr = val->as_array();
             for (const auto & item : arr) {
-                value attr_val = get_attribute(item, attribute, default_val);
+                // only attribute=none skips lookup; an undefined attribute keeps lookup with default
+                value attr_val = attribute->is_none() ? item : get_attribute(item, attribute, default_val);
                 out->push_back(attr_val);
             }
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
@@ -1469,6 +1511,7 @@ const func_builtins & value_array_t::get_builtins() const {
             return arr_editable->pop_at(index);
         }},
         {"sort", [](const func_args & args) -> value {
+            args.ensure_kwargs({"reverse", "case_sensitive", "attribute"});
             args.ensure_count(1, 4);
             if (!is_val<value_array>(args.get_pos(0))) {
                 throw raised_exception("sort: first argument must be an array");
@@ -1487,7 +1530,7 @@ const func_builtins & value_array_t::get_builtins() const {
                 for (const auto & attr : attrs) {
                     value val_a = a;
                     value val_b = b;
-                    if (!attr->is_undefined()) {
+                    if (has_attribute(attr)) {
                         val_a = get_attribute(a, attr, undef);
                         val_b = get_attribute(b, attr, undef);
                     }
@@ -1509,71 +1552,22 @@ const func_builtins & value_array_t::get_builtins() const {
             std::reverse(arr.begin(), arr.end());
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
-        {"min", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_array>();
-            value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
-            value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            const bool case_sensitive = val_case->as_bool(); // undefined == false
-            value undef = mk_val<value_undefined>();
-            const auto & arr = args.get_pos(0)->as_array();
-            if (arr.empty()) {
-                return undef;
-            }
-            value result = arr[0];
-            for (const auto & item : arr) {
-                value val_arr = item;
-                value val_cmp = result;
-                if (!attribute->is_undefined()) {
-                    val_arr = get_attribute(val_arr, attribute, undef);
-                    val_cmp = get_attribute(val_cmp, attribute, undef);
-                }
-                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::lt)) {
-                    result = item;
-                }
-            }
-            return result;
-        }},
-        {"max", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_array>();
-            value val_case    = args.get_kwarg_or_pos("case_sensitive", 1);
-            value attribute   = args.get_kwarg_or_pos("attribute",      2);
-            const bool case_sensitive = val_case->as_bool(); // undefined == false
-            value undef = mk_val<value_undefined>();
-            const auto & arr = args.get_pos(0)->as_array();
-            if (arr.empty()) {
-                return undef;
-            }
-            value result = arr[0];
-            for (const auto & item : arr) {
-                value val_arr = item;
-                value val_cmp = result;
-                if (!attribute->is_undefined()) {
-                    val_arr = get_attribute(val_arr, attribute, undef);
-                    val_cmp = get_attribute(val_cmp, attribute, undef);
-                }
-                if (value_compare(normalize_case(val_arr, case_sensitive), normalize_case(val_cmp, case_sensitive), value_compare_op::gt)) {
-                    result = item;
-                }
-            }
-            return result;
-        }},
+        {"min", array_extremum<value_compare_op::lt>},
+        {"max", array_extremum<value_compare_op::gt>},
         {"unique", [](const func_args & args) -> value {
+            args.ensure_kwargs({"case_sensitive", "attribute"});
             args.ensure_count(1, 3);
             args.ensure_vals<value_array>();
             value val       = args.get_pos(0);
             value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
             value attribute = args.get_kwarg_or_pos("attribute",      2);
             const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool has_attr = has_attribute(attribute);
             value undef = mk_val<value_undefined>();
             std::vector<value> result;
             std::vector<value> seen;
             for (const auto & item : val->as_array()) {
-                value key = item;
-                if (!attribute->is_undefined()) {
-                    key = get_attribute(item, attribute, undef);
-                }
+                value key = has_attr ? get_attribute(item, attribute, undef) : item;
                 key = normalize_case(key, case_sensitive);
                 bool dup = false;
                 for (const auto & s : seen) {
