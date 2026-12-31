@@ -957,6 +957,9 @@ static bool ggml_metal_fusion_match_raw_pattern(
         if (gf->nodes[node_idx + i]->op != ops[i]) {
             return false;
         }
+        if (i + 1 < (int) ops.size() && (gf->nodes[node_idx + i]->flags & GGML_TENSOR_FLAG_SELECT)) {
+            return false;
+        }
     }
 
     return true;
@@ -1260,6 +1263,17 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
                 ok = false;
                 break;
             }
+            if (j + 1 < n_ops) {
+                for (int k = node_idxs[idx + j]; k < node_idxs[idx + j + 1]; k++) {
+                    if (gf->nodes[k]->flags & GGML_TENSOR_FLAG_SELECT) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    break;
+                }
+            }
         }
         if (!ok) {
             continue;
@@ -1337,6 +1351,9 @@ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
     for (int i = idx; i < gf->n_nodes && n_idxs < GGML_METAL_FUSION_MAX; i++) {
         if (!ggml_op_is_empty(gf->nodes[i]->op)) {
             idxs[n_idxs++] = i;
+        }
+        if (gf->nodes[i]->flags & GGML_TENSOR_FLAG_SELECT) {
+            break;
         }
     }
     if (n_idxs == 0) {
