@@ -1213,6 +1213,10 @@ void fa_vec_clear_override() {
     g_override_set = false;
 }
 
+bool fa_vec_has_override() {
+    return g_override_set;
+}
+
 fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01) {
     if (g_override_set) {
         return g_override_cfg;
