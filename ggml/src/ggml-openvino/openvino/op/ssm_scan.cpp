@@ -13,6 +13,7 @@
 #include <openvino/op/gather.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/shape_of.hpp>
+#include <openvino/op/slice.hpp>
 #include <openvino/op/softplus.hpp>
 
 namespace ov {
@@ -33,7 +34,17 @@ OutputVector translate_ssm_scan(const NodeContext & context) {
     const auto x = process_view_input_new(context, 1);
     const auto flat = v0::Constant::create(element::i64, {1}, {-1});
     const auto axis0 = v0::Constant::create(element::i64, {}, {0});
-    const auto ids = std::make_shared<v1::Reshape>(process_view_input_new(context, 6), flat, false);
+    ov::Output<ov::Node> rows;
+    if (context.has_input("s_copy_active_slot_len")) {
+        // The converted graph is reused for other sequence counts, so the active rows are sliced at runtime.
+        rows = std::make_shared<v8::Slice>(context.get_input(6), v0::Constant::create(element::i64, {1}, {0}),
+                                           context.get_input("s_copy_active_slot_len"),
+                                           v0::Constant::create(element::i64, {1}, {1}),
+                                           v0::Constant::create(element::i64, {1}, {3}));
+    } else {
+        rows = process_view_input_new(context, 6);
+    }
+    const auto ids = std::make_shared<v1::Reshape>(rows, flat, false);
     const auto state = std::make_shared<v8::Gather>(process_view_input_new(context, 0), ids, axis0);
     const auto a = std::make_shared<v1::Reshape>(process_view_input_new(context, 3), flat, false);
     const auto dt_shape = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(x),

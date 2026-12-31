@@ -26,6 +26,19 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
+// fusion debugging / test-fusion interface
+struct ggml_cuda_fusion_info;
+
+struct ggml_cuda_fusion_info * ggml_cuda_fusion_info_get(int device);
+void ggml_cuda_fusion_info_stats_init (struct ggml_cuda_fusion_info * finfo);
+void ggml_cuda_fusion_info_stats_reset(struct ggml_cuda_fusion_info * finfo);
+int  ggml_cuda_fusion_info_stats_get  (struct ggml_cuda_fusion_info * finfo, const char ** labels, uint64_t * counts, int n);
+void ggml_cuda_fusion_info_set_enabled(struct ggml_cuda_fusion_info * finfo, bool enabled);
+
+bool ggml_cuda_fusion_disabled(int device);
+bool ggml_cuda_fusion_stats_enabled(int device);
+void ggml_cuda_fusion_count(int device, const char * label);
+
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 
@@ -37,3 +50,6 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// move MUL_MATs on one src1 together for MMVQ groups, return whether groups exist (called from graph_optimize)
+bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);

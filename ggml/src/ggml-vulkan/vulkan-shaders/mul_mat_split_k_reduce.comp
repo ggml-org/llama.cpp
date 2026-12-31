@@ -11,29 +11,47 @@ layout (binding = 0) readonly buffer A {float data_a[];};
 layout (binding = 0) readonly buffer A4 {vec4 data_a4[];};
 #ifdef DATA_D_BF16
 layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
-layout (binding = 2) readonly buffer SCALE {float data_scale[];};
 #else
 layout (binding = 1) writeonly buffer D {float data_d[];};
 layout (binding = 1) writeonly buffer D4 {vec4 data_d4[];};
+#define FLOAT_TO_D(x) (x)
+#endif
+#if defined(DATA_D_BF16) || defined(FP8_ACTIVATIONS)
+layout (binding = 2) readonly buffer SCALE {float data_scale[];};
+#endif
+#ifdef FP8_ACTIVATIONS
+layout (binding = 3) readonly buffer B {uvec4 data_b[];};
 #endif
 
 layout (push_constant) uniform parameter {
     uint ne;
     uint k_num;
-#ifdef DATA_D_BF16
+#if defined(FP8_ACTIVATIONS)
+    uint stride_scale;
+    uint M;
+    uint activation_stride;
+#elif defined(DATA_D_BF16)
     uint scale_ne0;
 #endif
 } p;
 
-#ifdef DATA_D_BF16
+// i0 is a flattened output index
+#if defined(FP8_ACTIVATIONS)
+float apply_scales(const float val, const uint i0) {
+    const uint row = i0 / p.M;
+    const float activation_scale = uintBitsToFloat(data_b[(row + 1) * (p.activation_stride / 16) - 1].x);
+    return val * activation_scale * data_scale[(i0 - row * p.M) * p.stride_scale];
+}
+#elif defined(DATA_D_BF16)
 // Folds the weight scale into the bf16 store, before the single rounding
-float apply_weight_scale(const float val, const uint i0) {
+float apply_scales(const float val, const uint i0) {
     if (p.scale_ne0 == 0) {
         return val;
     }
-    // i0 is a flattened output index, so a per-channel scale needs the modulo
     return val * data_scale[i0 % p.scale_ne0];
 }
+#else
+#define apply_scales(val, i0) (val)
 #endif
 
 void main() {
@@ -52,11 +70,14 @@ void main() {
             result += data_a4[(i * p.ne + idx) / 4];
         }
 
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            result[j] = apply_scales(result[j], idx + j);
+        }
+
 #ifdef DATA_D_BF16
-        data_d[idx]     = FLOAT_TO_D(apply_weight_scale(result.x, idx));
-        data_d[idx + 1] = FLOAT_TO_D(apply_weight_scale(result.y, idx + 1));
-        data_d[idx + 2] = FLOAT_TO_D(apply_weight_scale(result.z, idx + 2));
-        data_d[idx + 3] = FLOAT_TO_D(apply_weight_scale(result.w, idx + 3));
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            data_d[idx + j] = FLOAT_TO_D(result[j]);
+        }
 #else
         data_d4[idx / 4] = result;
 #endif
@@ -69,11 +90,7 @@ void main() {
                     result += data_a[i * p.ne + idx + j];
                 }
 
-#ifdef DATA_D_BF16
-                data_d[idx + j] = FLOAT_TO_D(apply_weight_scale(result, idx + j));
-#else
-                data_d[idx + j] = result;
-#endif
+                data_d[idx + j] = FLOAT_TO_D(apply_scales(result, idx + j));
             }
         }
     }

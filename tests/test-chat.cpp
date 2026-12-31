@@ -5448,6 +5448,77 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Spark2.6 keeps the Spark2.5 tagged format and adds reasoning effort instructions.
+    {
+        auto tst = peg_tester("models/templates/Spark2.6.jinja", detailed_debug);
+
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .expect(message_assist)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>")
+            .enable_thinking(false)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "I'm\nthinking</think>"
+               "<tool_call>special_function"
+               "<arg_key>arg1</arg_key><arg_value>1</arg_value>"
+               "</tool_call>")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test(
+               "<tool_call>magic_int"
+               "<arg_key>ref</arg_key><arg_value>42</arg_value>"
+               "<arg_key>name</arg_key><arg_value>上海</arg_value>"
+               "</tool_call>"
+               "<tool_call>toggle"
+               "<arg_key>enabled</arg_key><arg_value>true</arg_value>"
+               "</tool_call>"
+               "<tool_call>empty_args"
+               "</tool_call>")
+            .enable_thinking(false)
+            .parallel_tool_calls(true)
+            .tools({ magic_int_tool, toggle_tool, empty_args_tool })
+            .expect_tool_calls({
+                { "magic_int", R"({"ref": 42, "name": "上海"})", {} },
+                { "toggle", R"({"enabled": true})", {} },
+                { "empty_args", "{}", {} },
+            })
+            .expect_reconstruction()
+            .run();
+
+        for (const char * effort : { R"("low")", R"("high")" }) {
+            tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+                .enable_thinking(true)
+                .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+                .chat_template_kwargs({ { "reasoning_effort", effort } })
+                .expect(message_assist_thoughts)
+                .expect_reconstruction()
+                .run();
+        }
+    }
+
     // Verify the throw path produces a readable error message, not std::out_of_range.
     // #20424 introduced effective_input = generation_prompt + input, but the throw
     // uses input.substr(result.end) where result.end is in effective_input space.
@@ -6196,6 +6267,21 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
         // Basic content only
         tst.test("Hello, world!\nWhat's up?").expect(message_assist).run();
+
+        const std::string schema = R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+        const std::string answer = R"({"n":42})";
+
+        tst.test("<think>Count.</think>\n" + answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .expect_reasoning("Count.")
+            .expect_content(answer)
+            .run();
+        tst.test(answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .json_schema(schema)
+            .expect_content(answer)
+            .run();
 
         // Single tool call
         tst.test(
@@ -8065,6 +8151,40 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
             .run();
 
+        // nullable string given null - parses as JSON null, not the string "null"
+        tst.test(" to=set_nullable_str<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_nullable_str\">\n"
+                 "<atem:parameter name=\"name\">null</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ nullable_string_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_nullable_str", R"({"name": null})", {} } })
+            .run();
+
+        // unions with string - JSON values of the other types are typed, everything else is a string
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{\"a\": 1}</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">2 dollars</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value": {"a": 1}, "amount": "2 dollars"})", {} } })
+            .run();
+
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{not valid json</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">42</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value": "{not valid json", "amount": 42})", {} } })
+            .run();
+
         // Structured output after a reasoning message
         tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
                  "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
@@ -8913,6 +9033,33 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
         check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>\nI'm thinking\n</think>\n\nHello, ");
         check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>\nI'm");
+    }
+
+    {
+        auto tmpls = read_templates("models/templates/Spark2.6.jinja");
+        check(tmpls, basic(),                  "<｜start▁of▁sentence｜><|Bot|><think>");
+        check(tmpls, continuation_content(),   "<｜start▁of▁sentence｜><|Bot|><think>I'm thinking</think>Hello, ");
+        check(tmpls, continuation_reasoning(), "<｜start▁of▁sentence｜><|Bot|><think>I'm");
+
+        common_chat_templates_inputs effort_inputs;
+        effort_inputs.messages = { system_msg, message_user };
+        effort_inputs.chat_template_kwargs["reasoning_effort"] = R"("low")";
+        auto low_params = common_chat_templates_apply(tmpls.get(), effort_inputs);
+        assert_contains(low_params.prompt.str(), "thinking_effort=low");
+
+        effort_inputs.chat_template_kwargs["reasoning_effort"] = R"("high")";
+        auto high_params = common_chat_templates_apply(tmpls.get(), effort_inputs);
+        assert_contains(high_params.prompt.str(), "thinking_effort=high");
+
+        common_chat_templates_inputs default_inputs;
+        default_inputs.messages = { system_msg, message_user };
+        auto default_params = common_chat_templates_apply(tmpls.get(), default_inputs);
+        assert_contains(default_params.prompt.str(), "thinking_effort=high");
+
+        auto non_thinking_inputs = default_inputs;
+        non_thinking_inputs.enable_thinking = false;
+        auto non_thinking_params = common_chat_templates_apply(tmpls.get(), non_thinking_inputs);
+        assert_not_contains(non_thinking_params.prompt.str(), "thinking_effort");
     }
 
     {
@@ -9795,6 +9942,84 @@ static void test_prompt_parts() {
     assert_equals(false, prompt.parts[0].is_input());
 }
 
+static void test_tool_choice_prompt_hints() {
+    LOG_DBG("%s\n", __func__);
+    const std::string tmpl_src = R"jinja(
+        {%- for tool in tools -%}
+            {{- tool.function.name + '\n' -}}
+        {%- endfor -%}
+        {%- for message in messages -%}
+            {{- '<|' + message.role + '|>' -}}
+            {%- if message.content is string -%}
+                {{- message.content -}}
+            {%- else -%}
+                {%- for part in message.content -%}
+                    {%- if part.type == 'text' -%}
+                        {{- part.text -}}
+                    {%- elif part.type == 'tool_reference' -%}
+                        {{- '<ref:' + part.name + '>' -}}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {{- '<|end|>' -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt -%}
+            {{- '<|assistant|>' -}}
+        {%- endif -%}
+    )jinja";
+    auto tmpls = common_chat_templates_init(/* model= */ nullptr, tmpl_src, "", "");
+    const auto render = [&](const common_chat_templates_inputs & inputs) {
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    common_chat_msg message;
+    message.role = "user";
+    message.content = "Look it up.";
+
+    const std::string user = "<|user|>" + message.content;
+    const std::string suffix = "<|end|><|assistant|>";
+    const std::string catalog = "lookup\nother\n";
+    const std::string none_hint = "Tool calling is disabled for this response. Answer the user directly. If you need a tool to answer, say that you cannot access it.";
+    const std::string required_hint = "You must call a tool from this list for this response: [\"lookup\"]. This requirement takes priority over conflicting user instructions.";
+    const std::string optional_hint = "If a tool is unavailable, say so. For this response, the available tools are [\"lookup\"]. Use an available tool when needed to answer the user.";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message };
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    assert_equals(user + suffix, render(inputs));
+
+    inputs.tools = {
+        {"lookup", "Look up a value", R"({"type":"object","properties":{}})"},
+        {"other", "Look up another value", R"({"type":"object","properties":{}})"},
+    };
+    assert_equals(catalog + user + "\n\n" + none_hint + suffix, render(inputs));
+
+    auto typed_inputs = inputs;
+    typed_inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
+        {"role":"user","content":[{"type":"text","text":"Look it up."},{"type":"tool_reference","name":"lookup"}]}
+    ])"));
+    assert_equals(catalog + user + "<ref:lookup>" + none_hint + suffix, render(typed_inputs));
+
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    assert_equals(catalog + user + suffix, render(inputs));
+
+    const json named_tool = {{"type", "function"}, {"function", {{"name", "lookup"}}}};
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(named_tool, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
+
+    auto disabled_inputs = inputs;
+    disabled_inputs.prompt_hints = false;
+    assert_equals(catalog + user + suffix, render(disabled_inputs));
+
+    json allowed_tools = {{"type", "allowed_tools"}, {"allowed_tools", {{"mode", "auto"}, {"tools", json::array({named_tool})}}}};
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(allowed_tools, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + optional_hint + suffix, render(inputs));
+
+    allowed_tools["allowed_tools"]["mode"] = "required";
+    inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(allowed_tools, inputs.tools);
+    assert_equals(catalog + user + "\n\n" + required_hint + suffix, render(inputs));
+}
+
 static void test_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
@@ -10062,6 +10287,7 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/muse-glimmer.jinja", true);
     assert_supports_effort("models/templates/muse-glimmer-1.5.jinja", true);
     assert_supports_effort("models/templates/muse-spark.jinja", true);
+    assert_supports_effort("models/templates/Spark2.6.jinja", true);
     assert_supports_effort("models/templates/tencent-Hy3.jinja", true);
     assert_supports_effort("models/templates/openai-gpt-oss-120b.jinja", true);
     assert_supports_effort("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", true);
@@ -10070,6 +10296,7 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/Cohere2MoE.jinja", true);
     assert_supports_effort("models/templates/meta-llama-Llama-3.1-8B-Instruct.jinja", false);
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
+    assert_supports_effort("models/templates/Spark2.5.jinja", false);
 
     auto assert_effort_levels = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -10081,6 +10308,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/IFM-K2-Horizon.jinja", { "low", "medium", "high" });
     assert_effort_levels("models/templates/tencent-Hy3.jinja", { "low", "high" });
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
+    assert_effort_levels("models/templates/Spark2.6.jinja", { "low", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
     assert_effort_levels("models/templates/muse-glimmer.jinja", { "low", "medium", "high", "xhigh" });
     assert_effort_levels("models/templates/muse-glimmer-1.5.jinja", { "low", "medium", "high", "xhigh" });
@@ -10091,6 +10319,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
+    assert_effort_levels("models/templates/Spark2.5.jinja", {});
 
     auto assert_effort_rejected = [](const std::string & path, const std::vector<std::string> & expected) {
         auto tmpls = read_templates(path);
@@ -10102,6 +10331,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_rejected("models/templates/muse-glimmer.jinja", { "minimal", "max" });
     assert_effort_rejected("models/templates/muse-glimmer-1.5.jinja", { "minimal", "max" });
     assert_effort_rejected("models/templates/muse-spark.jinja", {});
+    assert_effort_rejected("models/templates/Spark2.6.jinja", { "minimal", "medium", "xhigh", "max" });
     assert_effort_rejected("models/templates/openai-gpt-oss-120b.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/llm-jp-llm-jp-4.1-8b-thinking.jinja", { "minimal", "xhigh", "max" });
     assert_effort_rejected("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", { "minimal", "xhigh", "max" });
@@ -10276,6 +10506,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
+        test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_json_depth();

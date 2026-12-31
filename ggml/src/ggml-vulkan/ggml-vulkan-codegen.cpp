@@ -92,7 +92,7 @@ static const char * glu_activation_function(ggml_glu_op op) {
 
 // Types the generated code can read and write.
 static bool supported_type(ggml_type type) {
-    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 }
 
 // The push constants are the anchor's, followed by an element offset (uint) for each tensor.
@@ -687,7 +687,7 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     const ggml_tensor * anchor = cgraph->nodes[anchor_idx];
     // An empty anchor is never dispatched, and the shape math would divide by zero. In planning mode,
     // the layout isn't checked (see step_layout).
-    if (anchor->type != GGML_TYPE_F32 || (!rules.plan && (!ggml_is_contiguous(anchor) || ggml_is_empty(anchor)))) {
+    if ((anchor->type != GGML_TYPE_F32 && anchor->type != GGML_TYPE_BF16) || (!rules.plan && (!ggml_is_contiguous(anchor) || ggml_is_empty(anchor)))) {
         return false;
     }
     ep.plan = rules.plan;
@@ -770,7 +770,22 @@ const char * ggml_vk_codegen_name(const ggml_tensor * anchor, const vk_epilogue 
 //
 
 static const char * glsl_type(ggml_type type) {
-    return type == GGML_TYPE_F16 ? "float16_t" : "float";
+    switch (type) {
+        case GGML_TYPE_F32:  return "float";
+        case GGML_TYPE_F16:  return "float16_t";
+        case GGML_TYPE_BF16: return "uint16_t";
+        default:             return "int";
+    }
+}
+
+// GLSL expression that converts a stored element of the given type to float.
+static std::string to_float(ggml_type type, const std::string & v) {
+    return type == GGML_TYPE_BF16 ? "bf16_to_fp32(uint32_t(" + v + "))" : "float(" + v + ")";
+}
+
+// GLSL expression that converts a float to a stored element of the given type.
+static std::string from_float(ggml_type type, const std::string & v) {
+    return std::string(glsl_type(type)) + (type == GGML_TYPE_BF16 ? "(fp32_to_bf16(" + v + "))" : "(" + v + ")");
 }
 
 // GLSL expression for an element of entry i of vk_epilogue::tensors, read or written through the
@@ -884,7 +899,8 @@ static std::string load_index(const vk_epilogue & ep, int tensor, const std::str
 }
 
 static std::string load(const vk_epilogue & ep, int tensor, const int64_t ne[GGML_MAX_DIMS]) {
-    return "float(" + element(ep, tensor, element_offset(ne, ep.tensors[tensor].tensor)) + ")";
+    const ggml_tensor * t = ep.tensors[tensor].tensor;
+    return to_float(t->type, element(ep, tensor, element_offset(ne, t)));
 }
 
 // Emits the GLSL of one step, which updates x, the element at flat index idx of the step's result.
@@ -943,8 +959,8 @@ static void emit_step(std::ostringstream & c, const vk_epilogue & ep, const vk_e
                  in << "    const int id = " << load_index(ep, s.index, coordinate(1, s.ne) + " * " + u32(element_stride(ids, 0)) + " + " +
                                                                   coordinate(2, s.ne) + " * " + u32(element_stride(ids, 1))) << ";\n" <<
                  in << "    if (id >= 0) {\n" <<
-                 in << "        x = x + float(" << element(ep, s.operand, coordinate(0, s.ne) + " * " + u32(element_stride(bias, 0)) +
-                                                           " + uint(id) * " + u32(element_stride(bias, 1))) << ");\n" <<
+                 in << "        x = x + " << to_float(bias->type, element(ep, s.operand, coordinate(0, s.ne) + " * " + u32(element_stride(bias, 0)) +
+                                                           " + uint(id) * " + u32(element_stride(bias, 1)))) << ";\n" <<
                  in << "    }\n" <<
                  in << "}\n";
             break;
@@ -986,7 +1002,7 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
         }
         const std::string c_x = coord[dim];
         coord[dim] = last->x_is_src1 ? "(" + c_x + " + " + u32(n_other) + ")" : c_x;
-        c << in << element(ep, out, offset_of(dst, coord)) << " = " << glsl_type(dst->type) << "(x);\n" <<
+        c << in << element(ep, out, offset_of(dst, coord)) << " = " << from_float(dst->type, "x") << ";\n" <<
              in << "for (uint k = 0u; k < " << u32((n_other + n - 1) / n) << "; ++k) {\n" <<
              in << "    const uint c = " << c_x << " + k * " << u32(n) << ";\n" <<
              in << "    if (c < " << u32(n_other) << ") {\n";
@@ -998,7 +1014,7 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
              in << "}\n";
         return;
     }
-    c << in << element(ep, out, dst_offset) << " = " << glsl_type(dst->type) << "(x);\n";
+    c << in << element(ep, out, dst_offset) << " = " << from_float(dst->type, "x") << ";\n";
 }
 
 // Emits an if block that only runs for the elements of the trunk's result that view v contains.
@@ -1133,9 +1149,8 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
     // one binding per buffer, read only or written only (an output is never read)
     for (size_t b = 0; b < ep.buffers.size(); ++b) {
         const ggml_tensor * t = ep.buffers[b].tensor;
-        const char * type = t->type == GGML_TYPE_F16 ? "float16_t" : t->type == GGML_TYPE_F32 ? "float" : "int";
         c << "layout(binding = " << first_binding + b << ") " << (ep.buffers[b].written ? out_access : in_access) <<
-             " buffer epilogue_block" << b << " { " << type << " v[]; } epilogue_buffer" << b << ";\n";
+             " buffer epilogue_block" << b << " { " << glsl_type(t->type) << " v[]; } epilogue_buffer" << b << ";\n";
     }
     c << "\n";
     // The code is specific to the anchor's row size anyway. rms_norm uses this to compile its loop
@@ -1224,7 +1239,7 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
         return it->second;
     }
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data());
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt);
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         cache[std::string()] = nullptr;
@@ -1291,7 +1306,7 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
 
     const auto t_start = std::chrono::steady_clock::now();
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), epilogue, ep.tensors.size());
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {
@@ -1342,8 +1357,8 @@ void ggml_vk_codegen_dispatch_args(const ggml_backend_vk_context * ctx,
     args.push_constants.assign(epilogue_push_constant_size((uint32_t) anchor_pc_size, 0) / 4, 0);
     memcpy(args.push_constants.data(), anchor_pc, anchor_pc_size);
     for (const vk_epilogue_tensor & t : ep.tensors) {
-        // the element size of the binding: float16_t, or 4 bytes (float, int)
-        const size_t esize = t.tensor->type == GGML_TYPE_F16 ? 2 : 4;
+        // the element size of the binding: 2 bytes (F16, BF16), or 4 bytes (float, int)
+        const size_t esize = t.tensor->type == GGML_TYPE_F16 || t.tensor->type == GGML_TYPE_BF16 ? 2 : 4;
         args.push_constants.push_back((uint32_t) ((args.misalign[t.buffer] + t.offset) / esize));
     }
 }
@@ -1358,7 +1373,7 @@ struct vk_epilogue_anchor_info {
 };
 static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     const ggml_tensor * node = cgraph->nodes[i];
-    const bool f32 = node->src[0] && node->src[0]->type == GGML_TYPE_F32;
+    const bool f32_or_bf16 = node->src[0] && (node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_BF16);
     // A weight scale that the mat-vec doesn't fold is applied after the epilogue, which is too late.
     auto const scale_folded = [](const ggml_tensor * scale) { return !scale || ggml_vk_mat_vec_folds_weight_scale(scale); };
     // When planning, only src0's type is checked, because the mat-vec path depends on the shapes.
@@ -1369,28 +1384,44 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
     switch (node->op) {
         case GGML_OP_MUL_MAT:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+                if (ggml_vk_can_use_mul_mat_small_k(ctx->device, node)) {
+                    return { node->src[2] ? 0 : sizeof(vk_op_mul_mat_small_k_push_constants), 3 };
+                }
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
             }
-            return { ggml_vk_mul_mat_path(ctx, node) == VK_MUL_MAT_VEC && scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 5 };
+            switch (ggml_vk_mul_mat_path(ctx, node)) {
+                case VK_MUL_MAT_VEC:
+                    return { scale_folded(node->src[2]) ? sizeof(vk_mat_vec_push_constants) : 0, 4 };
+                // These paths apply weight scales in a later dispatch.
+                case VK_MUL_MAT_VEC_P021:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_p021_push_constants), 4 };
+                case VK_MUL_MAT_VEC_NC:
+                    return { node->src[2] ? 0 : sizeof(vk_mat_vec_nc_push_constants), 4 };
+                case VK_MUL_MAT_SMALL_K:
+                    return { node->src[2] ? 0 : sizeof(vk_op_mul_mat_small_k_push_constants), 3 };
+                default:
+                    return { 0, 0 };
+            }
         case GGML_OP_MUL_MAT_ID:
             if (plan) {
-                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+                return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
         case GGML_OP_UNARY:
-            return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
+            return { f32_or_bf16 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
-            return { f32 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
+            return { f32_or_bf16 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
         case GGML_OP_RMS_NORM:
-            return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
+            return { f32_or_bf16 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
-            return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
+            return { f32_or_bf16 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
+        case GGML_OP_OUT_PROD:
+            return { sizeof(vk_op_binary_push_constants), 3 };
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV: {
-            auto const float_type = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16; };
-            const bool ok = float_type(node->src[0]) && float_type(node->src[1]);
+            const bool ok = supported_type(node->src[0]->type) && supported_type(node->src[1]->type);
             return { ok ? sizeof(vk_op_binary_push_constants) : 0, node->op == GGML_OP_ADD ? 4u : 3u };
         }
         default:
@@ -1596,7 +1627,14 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     // Compile before skipping graph nodes or recording their memory dependencies.
     const ggml_tensor * node = ep.anchor;
     vk_pipeline anchor;
-    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+    const vk_mul_mat_path path = node->op == GGML_OP_MUL_MAT ? ggml_vk_mul_mat_path(ctx, node) : VK_MUL_MAT_VEC;
+    if (path == VK_MUL_MAT_VEC_P021) {
+        anchor = ggml_vk_mat_vec_p021_pipeline(ctx, node);
+    } else if (path == VK_MUL_MAT_VEC_NC) {
+        anchor = ggml_vk_mat_vec_nc_pipeline(ctx, node);
+    } else if (path == VK_MUL_MAT_SMALL_K) {
+        anchor = ctx->device->pipeline_mul_mat_small_k[node->src[0]->type][node->src[1]->type == GGML_TYPE_BF16][node->type == GGML_TYPE_BF16];
+    } else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
         bool quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
     } else {
@@ -1727,14 +1765,16 @@ int vk_epilogue_planner::first_hazard(int anchor, const placement & p, const std
     return -1;
 }
 
-// graph_compute only finds a node as the reader of a view if the view comes first, so the views are placed too.
+// The views that the fused nodes read are placed with them, so that each view comes before the node that reads it.
+// graph_compute and the meta backend rely on this order. This includes views that come before the anchor in the
+// graph, since they may not have been placed yet.
 std::vector<int> vk_epilogue_planner::nodes_to_place(int anchor, const placement & p, const std::vector<int> & fused) const {
     std::vector<int> pulled = fused;
     for (int k : fused) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             for (const ggml_tensor * v = graph->nodes[k]->src[s]; v && ggml_op_is_empty(v->op); v = v->src[0]) {
                 auto it = node_index.find(v);
-                if (it == node_index.end() || it->second <= anchor || p.used[it->second] || in_current_set(p, it->second)) {
+                if (it == node_index.end() || p.used[it->second] || in_current_set(p, it->second)) {
                     break;
                 }
                 pulled.push_back(it->second);

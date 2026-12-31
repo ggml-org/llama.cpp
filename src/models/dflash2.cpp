@@ -215,10 +215,15 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         return;
     }
 
-    ggml_tensor * inp_tokens = build_inp_tokens();
-    ggml_tensor * cur        = build_layers(inp_tokens);
+    const bool is_block = is_draft_block(*this);
+
+    ggml_tensor * inp_tokens  = build_inp_tokens();
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
+    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
 
     build_logits(cur);
 
-    build_dflash2_selector(*this, model, inp_tokens);
+    if (is_block) {
+        build_dflash2_selector(*this, model, inp_tokens);
+    }
 }
