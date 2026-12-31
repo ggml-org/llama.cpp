@@ -41,6 +41,7 @@ int llama_cli(int argc, char ** argv) {
         return 1;
     }
 
+    common_set_process_title(params);
     llama_backend_init();
     llama_numa_init(params.numa);
 

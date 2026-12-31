@@ -3183,7 +3183,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 }
             }
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ALIAS"));
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ALIAS"));
+    add_opt(common_arg(
+        {"--process-title", "--process-title-template"}, "TEMPLATE",
+        "set the title shown in process lists, e.g. '{alias} {worker} {context-length}'; also supports {service} and {pid}",
+        [](common_params & params, const std::string & value) { params.process_title = value; }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--process-worker"}, "NAME", "worker name for {worker} in the process title",
+        [](common_params & params, const std::string & value) { params.process_worker = value; }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--process-name-prefix"}, "NAME", "service name for {service} in the process title (default: llama.cpp)",
+        [](common_params & params, const std::string & value) { params.process_name_prefix = value; }
+    ).set_examples({LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--tags"}, "STRING",
         "set model tags, comma-separated (informational, not used for routing)",

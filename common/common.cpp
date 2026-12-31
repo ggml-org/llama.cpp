@@ -30,6 +30,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -401,6 +402,92 @@ bool parse_cpu_mask(const std::string & mask, bool (&boolmask)[GGML_MAX_N_THREAD
     }
 
     return true;
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+static char * process_title_buffer;
+static size_t process_title_capacity;
+static size_t process_title_max_bytes;
+#endif
+
+char ** common_process_title_init(int argc, char ** argv) {
+#if defined(__linux__) || defined(__APPLE__)
+    // Keep the original arguments available for router children after replacing the title.
+    static std::vector<std::string> args;
+    static std::vector<char *> pointers;
+    args.assign(argv, argv + argc);
+    for (auto & arg : args) {
+        pointers.push_back(arg.data());
+    }
+    pointers.push_back(nullptr);
+
+    process_title_buffer = argv[0];
+    char * end = argv[0];
+    for (int i = 0; i < argc && argv[i] == end; ++i) {
+        size_t size = strlen(argv[i]) + 1;
+        process_title_capacity += size;
+        // Keep one terminator per argument: macOS ps reads argc strings.
+        process_title_max_bytes += size - 1;
+        end = argv[i] + size;
+    }
+    return pointers.data();
+#else
+    (void) argc;
+    return argv;
+#endif
+}
+
+std::string common_format_process_title(const common_params & params, int64_t pid, size_t max_bytes) {
+    const std::string pid_text = std::to_string(pid);
+    const std::string ctx_text = params.n_ctx == 0 ? "auto" : std::to_string(params.n_ctx);
+    std::string_view fmt = params.process_title;
+    std::string title;
+    while (!fmt.empty() && title.size() < max_bytes) {
+        const bool field = fmt.front() == '{';
+        size_t end = field ? fmt.find('}') : fmt.find('{');
+        size_t count = end == fmt.npos ? fmt.size() : end + (field ? 1 : 0);
+        std::string_view part = fmt.substr(0, count);
+        fmt.remove_prefix(count);
+        if (part == "{alias}") {
+            part = params.model_alias.empty() ? std::string_view{} : std::string_view(*params.model_alias.begin());
+        } else if (part == "{worker}") {
+            part = params.process_worker;
+        } else if (part == "{service}") {
+            part = params.process_name_prefix;
+        } else if (part == "{pid}") {
+            part = pid_text;
+        } else if (part == "{context-length}") {
+            part = ctx_text;
+        }
+        size_t remaining = max_bytes - title.size();
+        if (part.size() > remaining) {
+            while (remaining > 0 && (static_cast<unsigned char>(part[remaining]) & 0xc0) == 0x80) {
+                --remaining;
+            }
+            title.append(part.substr(0, remaining));
+            break;
+        }
+        title.append(part);
+    }
+    return title;
+}
+
+void common_set_process_title(const common_params & params) {
+    if (params.process_title.empty()) {
+        return;
+    }
+#if defined(__linux__) || defined(__APPLE__)
+    if (process_title_capacity == 0) {
+        return;
+    }
+    const std::string title = common_format_process_title(params, getpid(), process_title_max_bytes);
+    if (!title.empty()) {
+        memcpy(process_title_buffer, title.data(), title.size());
+        memset(process_title_buffer + title.size(), 0, process_title_capacity - title.size());
+    }
+#else
+    fprintf(stderr, "warning: --process-title is unsupported on this platform\n");
+#endif
 }
 
 void common_init() {

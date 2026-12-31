@@ -647,6 +647,30 @@ static void test(void) {
 
 int main(void) {
     try {
+        common_params params;
+        params.process_title = "{service}:{alias}:{worker}:{pid}:{context-length}:{alias}:{unknown}";
+        params.model_alias.insert("model-{pid}");
+        params.process_worker = "TP0";
+        assert(common_format_process_title(params, 42, 128) == "llama.cpp:model-{pid}:TP0:42:auto:model-{pid}:{unknown}");
+        params.process_title = "ctx={context-length} {unterminated";
+        params.n_ctx = 4096;
+        assert(common_format_process_title(params, 42, 128) == "ctx=4096 {unterminated");
+        params.process_title = "fixed title";
+        assert(common_format_process_title(params, 42, 128) == "fixed title");
+        params.process_title = "{worker}{alias}";
+        params.process_worker.clear();
+        params.model_alias.clear();
+        assert(common_format_process_title(params, 42, 8).empty());
+        params.model_alias = {"zebra", "alpha"};
+        assert(common_format_process_title(params, 42, 5) == "alpha");
+        params.process_worker = "\xe4\xb8\xad";
+        assert(common_format_process_title(params, 42, 0).empty());
+        assert(common_format_process_title(params, 42, 2).empty());
+        assert(common_format_process_title(params, 42, 3) == params.process_worker);
+        params.process_title = "x{worker}{worker}";
+        assert(common_format_process_title(params, 42, 3) == "x");
+        params.process_worker.assign(4096, 'w');
+        assert(common_format_process_title(params, 42, 6) == "xwwwww");
         test();
     } catch (std::exception & e) {
         fprintf(stderr, "test-arg-parser: exception: %s\n", e.what());

@@ -195,6 +195,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--video-timestamp-interval N` | interval in milliseconds between text timestamps (default: 5000)<br/>(env: LLAMA_ARG_VIDEO_TIMESTAMP_INTERVAL) |
 | `--video-ffmpeg-dir DIR` | path to the directory containing ffmpeg and ffprobe (default: search in PATH)<br/>(env: LLAMA_ARG_VIDEO_FFMPEG_DIR) |
 | `-a, --alias STRING` | set model name aliases, comma-separated (to be used by API)<br/>(env: LLAMA_ARG_ALIAS) |
+| `--process-title, --process-title-template TEMPLATE` | set the title shown in process lists, e.g. '{alias} {worker} {context-length}'; also supports {service} and {pid} |
+| `--process-worker NAME` | worker name for {worker} in the process title |
+| `--process-name-prefix NAME` | service name for {service} in the process title (default: llama.cpp) |
 | `--tags STRING` | set model tags, comma-separated (informational, not used for routing)<br/>(env: LLAMA_ARG_TAGS) |
 | `--embd-normalize N` | normalisation for embeddings (default: 2) (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm) |
 | `--host HOST` | IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: 127.0.0.1)<br/>(env: LLAMA_ARG_HOST) |
@@ -355,6 +358,14 @@ services:
       LLAMA_ARG_ENDPOINT_METRICS: 1
       LLAMA_ARG_PORT: 8080
 ```
+
+### Process title
+
+Use `--process-title '{alias} {worker} ctx={context-length}' --alias chat --process-worker TP0 -c 4096` to show `chat TP0 ctx=4096` in a process list. The same options work with `llama-cli`. A title without placeholders is used literally.
+
+`{alias}` uses the first sorted model alias, `{worker}` uses `--process-worker`, and `{context-length}` uses the configured context size (`auto` for `-c 0`). `{service}` uses `--process-name-prefix` (default `llama.cpp`) and `{pid}` uses the process ID. When no alias is specified, the server uses the model name if available. If there is no effective alias or worker name, its placeholder expands to an empty string. An entirely empty result leaves the original command line visible. Unknown placeholders are kept as written.
+
+On Linux and macOS, use the command-line column (e.g. `ps -ww -o args= -p PID`). The title fits in the original argument space and may be truncated. Other platforms keep the original title and log a warning.
 
 ### Prompt cache on disk
 

@@ -544,6 +544,9 @@ struct common_params {
 
     struct common_params_model model;
 
+    std::string process_title;
+    std::string process_worker;
+    std::string process_name_prefix = "llama.cpp";
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
     std::string hf_token             = ""; // HF token (aka bearer token)                                   // NOLINT
@@ -843,6 +846,9 @@ struct common_params {
 // call once at the start of a program if it uses libcommon
 // initializes the logging system and prints info about the build
 void common_init();
+char ** common_process_title_init(int argc, char ** argv);
+std::string common_format_process_title(const common_params & params, int64_t pid, size_t max_bytes);
+void common_set_process_title(const common_params & params);
 
 void common_params_print_info(const common_params & params, bool print_devices = true);
 std::string common_params_get_system_info(const common_params & params);
