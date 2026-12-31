@@ -601,7 +601,8 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
     if (ask) {
         if (t->op == GGML_OP_MUL_MAT_ID) { return true; } // collect all indirect matrix multiplications
         // why are small batches ignored (<16 tokens)?
-        if (src1->ne[1] < 16 || src1->type != GGML_TYPE_F32) { return false; }
+        const int64_t n_mat = src0->ne[2] * src0->ne[3];
+        if (n_mat <= 0 || ggml_nrows(src1) / n_mat < 16 || src1->type != GGML_TYPE_F32) { return false; }
         const bool is_output = wname == "output.weight" || wname == "token_embd.weight" || wname == "nextn.post_projection.weight";
         const bool is_nextn  = wname == "nextn.pre_projection.weight";
         if (!(wname.substr(0, 4) == "blk." || (m_params.process_output && is_output) || (m_params.load_mtp && is_nextn))) { return false; }
