@@ -1,0 +1,356 @@
+#version 450
+
+// MUL_MAT_ID for few rows per expert. One lane per weight row, weights go from the buffer to registers (no shared memory, no barriers).
+// The activation rows of a tile are at workgroup-uniform addresses, so they can be scalar loads.
+// The expert tile list of count_experts is used, with a row tile size of NC.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+#include "types.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(DATA_A_Q4_K)
+layout (binding = 0) readonly buffer A {block_q4_K_packed128 data_a[];};
+#elif defined(DATA_A_Q5_K)
+layout (binding = 0) readonly buffer A {block_q5_K_packed128 data_a[];};
+#elif defined(DATA_A_Q6_K)
+// 210-byte blocks are only 2-byte aligned: read dwords and shift
+layout (binding = 0) readonly buffer A {uint data_a[];};
+#else
+#error unimplemented
+#endif
+// q8_1_x4 block: 9 uvec4, one of 4 x (d, d * sum) as f16 and 8 of int8
+layout (binding = 1) readonly buffer B {uvec4 data_b[];};
+layout (binding = 1) readonly buffer B32 {uint data_b32[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+layout (binding = 3) readonly buffer IDS {int data_ids[];};
+layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+
+layout (push_constant) uniform parameter
+{
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint nei0;
+    uint nei1;
+    uint nbi1;
+    uint ne11;
+    uint n_experts;
+    uint row_ids_offset;
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 128;  // = weight rows per workgroup
+layout (constant_id = 1) const uint NC = 16;           // activation rows per tile (multiple of 4)
+
+// first uvec4 of each activation row in the tile
+uint b_base[NC];
+
+// sub-block inner (0..3) of q8_1_x4 block outer of tile row c
+void fetch_b(uint c, uint outer, uint inner, out ivec4 b0, out ivec4 b1, out vec2 ds) {
+    const uint ib = b_base[c] + outer * 9u;
+    b0 = ivec4(data_b[ib + 1u + inner * 2u]);
+    b1 = ivec4(data_b[ib + 2u + inner * 2u]);
+    ds = unpackHalf2x16(data_b32[ib * 4u + inner]);
+}
+
+// the operands are too small to saturate
+int dot4(int a, int b, int acc) {
+    return dotPacked4x8AccSatEXT(a, b, acc);
+}
+
+// A lane walks its row in iterations: the weights that are loaded together and used for all tile rows.
+
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+
+// iteration = 2 sub-blocks (low and high nibbles of the same 32 bytes), 4 per superblock
+#define ITERS_PER_SB 4u
+
+struct witer {
+    uvec4 hdr;      // d, dmin, 12 bytes of 6-bit scales/mins
+    uvec4 qs0;      // 32 bytes of nibbles
+    uvec4 qs1;
+#if defined(DATA_A_Q5_K)
+    uvec4 qh0;      // 32 bytes of fifth bits (whole superblock)
+    uvec4 qh1;
+#endif
+};
+
+// a whole superblock, loaded once for all its iterations
+struct wblk {
+#if defined(DATA_A_Q4_K)
+    uvec4 v[9];
+#else
+    uvec4 v[11];
+#endif
+};
+
+wblk load_wblk(uint ib) {
+    wblk w;
+#if defined(DATA_A_Q4_K)
+    [[unroll]] for (uint i = 0; i < 9; i++) { w.v[i] = data_a[ib].q4k[i]; }
+#else
+    [[unroll]] for (uint i = 0; i < 11; i++) { w.v[i] = data_a[ib].q5k[i]; }
+#endif
+    return w;
+}
+
+witer select_iter(const wblk w, uint g) {
+    witer r;
+    r.hdr = w.v[0];
+#if defined(DATA_A_Q4_K)
+    const uint q0 = 1;
+#else
+    r.qh0 = w.v[1];
+    r.qh1 = w.v[2];
+    const uint q0 = 3;
+#endif
+    // branches, to avoid dynamic register indexing
+    if (g == 0u)      { r.qs0 = w.v[q0 + 0]; r.qs1 = w.v[q0 + 1]; }
+    else if (g == 1u) { r.qs0 = w.v[q0 + 2]; r.qs1 = w.v[q0 + 3]; }
+    else if (g == 2u) { r.qs0 = w.v[q0 + 4]; r.qs1 = w.v[q0 + 5]; }
+    else              { r.qs0 = w.v[q0 + 6]; r.qs1 = w.v[q0 + 7]; }
+    return r;
+}
+
+uint scale_byte(const uvec4 hdr, uint idx) {
+    return (hdr[1 + (idx >> 2)] >> (8u * (idx & 3u))) & 0xFFu;
+}
+
+// 6-bit scale and min of sub-block s (0..7)
+void get_scale_min(const uvec4 hdr, uint s, out float sc, out float mn) {
+    const uint j = s & 3u;
+    uint scv, mnv;
+    if (s < 4u) {
+        scv = scale_byte(hdr, j) & 0x3Fu;
+        mnv = scale_byte(hdr, j + 4u) & 0x3Fu;
+    } else {
+        const uint sj  = scale_byte(hdr, j);
+        const uint sj4 = scale_byte(hdr, j + 4u);
+        const uint sj8 = scale_byte(hdr, j + 8u);
+        scv = (sj8 & 0x0Fu) | ((sj >> 6) << 4);
+        mnv = (sj8 >> 4)    | ((sj4 >> 6) << 4);
+    }
+    sc = float(scv);
+    mn = float(mnv);
+}
+
+void compute_iter(const witer w, uint sb, uint g, uint nc, inout float acc[NC]) {
+    const vec2 dm = vec2(unpackHalf2x16(w.hdr.x));
+
+    [[unroll]] for (uint t = 0; t < 2; t++) {      // t = 0: low nibbles (sub-block 2g), 1: high nibbles (2g + 1)
+        const uint s = 2u * g + t;
+        float sc, mn;
+        get_scale_min(w.hdr, s, sc, mn);
+        const float A  = dm.x * sc;
+        const float Mn = -(dm.y * mn);
+
+        int q[8];
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint raw = (i < 4) ? w.qs0[i & 3] : w.qs1[i & 3];
+            uint v = (raw >> (4u * t)) & 0x0F0F0F0Fu;
+#if defined(DATA_A_Q5_K)
+            const uint qh = (i < 4) ? w.qh0[i & 3] : w.qh1[i & 3];
+            v |= ((qh >> s) & 0x01010101u) << 4;
+#endif
+            q[i] = int(v);
+        }
+
+        const uint outer = (sb << 1) + (s >> 2);
+        const uint inner = s & 3u;
+        [[unroll]] for (uint c0 = 0; c0 < NC; c0 += 4) {
+            if (c0 < nc) {
+                [[unroll]] for (uint cc = 0; cc < 4; cc++) {
+                    const uint c = c0 + cc;
+                    ivec4 b0, b1;
+                    vec2 ds;
+                    fetch_b(c, outer, inner, b0, b1, ds);
+                    int d = 0;
+                    d = dot4(q[0], b0.x, d);
+                    d = dot4(q[1], b0.y, d);
+                    d = dot4(q[2], b0.z, d);
+                    d = dot4(q[3], b0.w, d);
+                    d = dot4(q[4], b1.x, d);
+                    d = dot4(q[5], b1.y, d);
+                    d = dot4(q[6], b1.z, d);
+                    d = dot4(q[7], b1.w, d);
+                    acc[c] = fma(float(d) * A, ds.x, fma(Mn, ds.y, acc[c]));
+                }
+            }
+        }
+    }
+}
+
+#elif defined(DATA_A_Q6_K)
+
+// iteration = 4 sub-blocks (64 bytes of low bits, 32 bytes of high bits), 2 per superblock
+#define ITERS_PER_SB 2u
+
+struct witer {
+    uint ql[16];     // 64 bytes
+    uint qh[8];      // 32 bytes
+    uint sc[2];      // 8 int8 scales (two per sub-block)
+    float d;
+};
+
+struct wblk {
+    uint ql[32];
+    uint qh[16];
+    uint sc[4];
+    float d;
+};
+
+wblk load_wblk(uint ib) {
+    // block ib starts at byte 210 * ib = 4 * (52 * ib + ib / 2) + 2 * (ib & 1)
+    const uint base = ib * 52u + (ib >> 1);
+    const bool odd = (ib & 1u) != 0u;
+    uint raw[53];
+    [[unroll]] for (uint i = 0; i < 53; i++) {
+        raw[i] = data_a[base + i];
+    }
+    // odd blocks start 2 bytes into a dword
+    wblk w;
+    [[unroll]] for (uint i = 0; i < 32; i++) {
+        w.ql[i] = odd ? ((raw[i] >> 16) | (raw[i + 1] << 16)) : raw[i];
+    }
+    [[unroll]] for (uint i = 0; i < 16; i++) {
+        w.qh[i] = odd ? ((raw[32 + i] >> 16) | (raw[33 + i] << 16)) : raw[32 + i];
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        w.sc[i] = odd ? ((raw[48 + i] >> 16) | (raw[49 + i] << 16)) : raw[48 + i];
+    }
+    w.d = unpackHalf2x16(odd ? (raw[52] >> 16) : (raw[52] & 0xFFFFu)).x;
+    return w;
+}
+
+witer select_iter(const wblk w, uint g) {
+    witer r;
+    r.d = w.d;
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        r.sc[i] = (g == 0u) ? w.sc[i] : w.sc[2 + i];
+    }
+    [[unroll]] for (uint i = 0; i < 16; i++) {
+        r.ql[i] = (g == 0u) ? w.ql[i] : w.ql[16 + i];
+    }
+    [[unroll]] for (uint i = 0; i < 8; i++) {
+        r.qh[i] = (g == 0u) ? w.qh[i] : w.qh[8 + i];
+    }
+    return r;
+}
+
+void compute_iter(const witer w, uint sb, uint g, uint nc, inout float acc[NC]) {
+
+    [[unroll]] for (uint j = 0; j < 4; j++) {   // sub-block 4g + j
+        const uint ql_shift = (j >> 1) * 4u;
+        const uint qh_shift = j * 2u;
+
+        int q[8];
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint ql = (w.ql[(j & 1u) * 8 + i] >> ql_shift) & 0x0F0F0F0Fu;
+            const uint qh = ((w.qh[i] >> qh_shift) & 0x03030303u) << 4;
+            // subtract 32 from each byte via bit tricks (no repacking)
+            q[i] = int((((ql | qh) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+
+        // two int8 scales per sub-block: values 0..15 and 16..31
+        const uint scw = w.sc[j >> 1];
+        const int sc0 = bitfieldExtract(int(scw), int((j & 1u) * 16u), 8);
+        const int sc1 = bitfieldExtract(int(scw), int((j & 1u) * 16u + 8u), 8);
+
+        const uint s = g * 4u + j;
+        const uint outer = (sb << 1) + (s >> 2);
+        const uint inner = s & 3u;
+        [[unroll]] for (uint c0 = 0; c0 < NC; c0 += 4) {
+            if (c0 < nc) {
+                [[unroll]] for (uint cc = 0; cc < 4; cc++) {
+                    const uint c = c0 + cc;
+                    ivec4 b0, b1;
+                    vec2 ds;
+                    fetch_b(c, outer, inner, b0, b1, ds);
+                    int lo = 0, hi = 0;
+                    lo = dot4(q[0], b0.x, lo);
+                    lo = dot4(q[1], b0.y, lo);
+                    lo = dot4(q[2], b0.z, lo);
+                    lo = dot4(q[3], b0.w, lo);
+                    hi = dot4(q[4], b1.x, hi);
+                    hi = dot4(q[5], b1.y, hi);
+                    hi = dot4(q[6], b1.z, hi);
+                    hi = dot4(q[7], b1.w, hi);
+                    acc[c] = fma(float(lo * sc0 + hi * sc1), w.d * ds.x, acc[c]);
+                }
+            }
+        }
+    }
+}
+#endif
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile_idx >= data_row_map[0]) {
+        return;
+    }
+    const uint expert_idx = data_row_map[1 + 2 * tile_idx];
+    const uint nc = data_row_map[2 + 2 * tile_idx];          // valid activation rows in this tile
+    const uint row_begin = tile_idx * NC;
+
+    const uint row = gl_WorkGroupID.x * BLOCK_SIZE + gl_LocalInvocationID.x;
+    const bool row_ok = row < p.M;
+    // lanes past the last row read the last row, to stay in bounds
+    const uint row_ld = min(row, p.M - 1u);
+
+    uint rid_packed[NC];
+    [[unroll]] for (uint c = 0; c < NC; c++) {
+        rid_packed[c] = 0;
+        b_base[c] = 0;
+        if (c < nc) {
+            const uint packed_row_id = data_row_map[p.row_ids_offset + row_begin + c];
+            rid_packed[c] = packed_row_id;
+            b_base[c] = (((packed_row_id >> 16) * p.batch_stride_b + ((packed_row_id & 0xffffu) % p.ne11) * p.stride_b) / (4u * QUANT_K_Q8_1)) * 9u;
+        }
+    }
+
+    const uint nsb = p.K / QUANT_K;
+    const uint ib_row = expert_idx * (p.batch_stride_a / QUANT_K) + row_ld * (p.stride_a / QUANT_K);
+
+    float acc[NC];
+    [[unroll]] for (uint c = 0; c < NC; c++) {
+        acc[c] = 0.0;
+    }
+
+    // load the next superblock before the current one is used
+    wblk cur = load_wblk(ib_row);
+    for (uint sb = 0; sb < nsb; sb++) {
+        wblk nxt = cur;
+        if (sb + 1 < nsb) {
+            nxt = load_wblk(ib_row + sb + 1);
+        }
+        [[dont_unroll]] for (uint g = 0; g < ITERS_PER_SB; g++) {
+            compute_iter(select_iter(cur, g), sb, g, nc, acc);
+        }
+        cur = nxt;
+    }
+
+    if (row_ok) {
+        [[unroll]] for (uint c = 0; c < NC; c++) {
+            if (c < nc) {
+                const uint rid_x = rid_packed[c] & 0xffffu;
+                const uint rid_y = rid_packed[c] >> 16;
+                data_d[rid_y * p.batch_stride_d + rid_x * p.stride_d + row] = acc[c];
+            }
+        }
+    }
+}
