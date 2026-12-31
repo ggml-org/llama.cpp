@@ -2500,6 +2500,7 @@ void llama_context::dfly_init(llama_context * target) {
 
     auto inputs = std::make_unique<llama_dfly_inputs>();
     inputs->cparams_tgt = &target->cparams;
+    const auto k_rot = dfly_kv(target)->get_k_rot();
     for (int il : model.target_layer_ids) {
         if ((uint32_t) il >= hp.n_layer() || !hp.is_indexer_full(il) || hp.is_swa(il)) {
             throw std::runtime_error("DFly2 requires sparse target layers");
@@ -2512,6 +2513,7 @@ void llama_context::dfly_init(llama_context * target) {
             throw std::runtime_error("DFly2 requires matching rotary dimensions on every target layer");
         }
         inputs->keys.push_back(k);
+        inputs->k_rot.push_back(k_rot[il]);
     }
 
     dfly_inputs = std::move(inputs);

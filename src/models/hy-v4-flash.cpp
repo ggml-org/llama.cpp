@@ -935,12 +935,21 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
     ggml_tensor * Kcur = ggml_concat(ctx0, kv_cmpr, k_pe, 0);
     ggml_tensor * Vcur = kv_cmpr;
 
+    // V is a view of the cached K: with rotated keys the latent output is rotated back before wv_b
+    ggml_tensor * k_rot = hparams.is_swa(il) ? inp_attn->get_swa()->self_k_rot[il] : inp_attn->get_dsa()->self_k_rot_mla[il];
+    ggml_tensor * v_mla = k_rot ? nullptr : layer.wv_b;
+
+    if (k_rot) {
+        Qcur = llama_mul_mat_hadamard(ctx0, Qcur, k_rot);
+        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, k_rot);
+    }
+
     ggml_tensor * attn;
 
     if (hparams.is_swa(il)) {
         attn = build_attn(inp_attn->get_swa(),
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, layer.wv_b, kq_scale, il);
+                Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, v_mla, kq_scale, il);
     } else {
         // as build_attn of the DSA input, with the cells of the picked pools instead of a top-k of cells
         auto * inp_dsa = inp_attn->get_dsa();
@@ -959,7 +968,15 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         ggml_tensor * k = mctx_mla->get_k(ctx0, il);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-        attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il);
+        attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, v_mla, n_sel, kq_scale, il);
+    }
+
+    if (k_rot) {
+        attn = ggml_reshape_3d(ctx0, attn, kv_lora_rank, n_head_l, n_tokens);
+        attn = llama_mul_mat_hadamard(ctx0, attn, k_rot);
+        attn = build_lora_mm(layer.wv_b, ggml_permute(ctx0, attn, 0, 2, 1, 3));
+        attn = ggml_cont(ctx0, ggml_permute(ctx0, attn, 0, 2, 1, 3));
+        attn = ggml_reshape_2d(ctx0, attn, attn->ne[0]*attn->ne[1], attn->ne[2]);
     }
     cb(attn, "attn_kqv", il);
 
