@@ -2864,7 +2864,96 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+
+    // Function starts with initializing constants in zmm registers, this improves throughput a bit
+    _mm_prefetch(x, _MM_HINT_T0);
+    _mm_prefetch(y, _MM_HINT_T0);
+
+    const __m512i shifts64 = _mm512_set_epi64(21, 14, 7, 0, 21, 14, 7, 0);
+    const __m256i shifts = _mm256_set_epi32(21, 14, 7, 0, 21, 14, 7, 0);
+    const __m256i c_127 = _mm256_set1_epi32(0x7f);
+    const __m512i c_7f = _mm512_set1_epi8(0x7f);
+    // 1-bit sign LUT corresponsing to keven_signs_q2xs[7, 15, ...]
+    // Higher 64 bits are missing but they are exact inversions
+    const uint64_t bit_lut = 0x6996966996696996;
+    // Adjust LUT for VPRORVQ instruction (will be precomputed by the compiler)
+    const __m512i s_lut = _mm512_set1_epi64((bit_lut << 7) | (bit_lut >> (64 - 7)));
+
+    // VPERMD index table for 'ls' bits, inspired by the codegen itself that drifted away from this
+    const __m512i ls_bcst[4] = {
+        _mm512_set_epi32(2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0),
+        _mm512_set_epi32(6, 6, 6, 6, 6, 6, 6, 6, 4, 4, 4, 4, 4, 4, 4, 4),
+        _mm512_set_epi32(10, 10, 10, 10, 10, 10, 10, 10, 8, 8, 8, 8, 8, 8, 8, 8),
+        _mm512_set_epi32(14, 14, 14, 14, 14, 14, 14, 14, 12, 12, 12, 12, 12, 12, 12, 12),
+    };
+
+    // Similar index table for main sign lookups
+    const __m512i sign_bcst[4] = {
+        _mm512_set_epi32(3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1),
+        _mm512_set_epi32(7, 7, 7, 7, 7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5),
+        _mm512_set_epi32(11, 11, 11, 11, 11, 11, 11, 11, 9, 9, 9, 9, 9, 9, 9, 9),
+        _mm512_set_epi32(15, 15, 15, 15, 15, 15, 15, 15, 13, 13, 13, 13, 13, 13, 13, 13),
+    };
+
+    __m512 accumf = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint16_t * GGML_RESTRICT q2 = x[i].qs;
+        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
+        __m512i sumi0 = _mm512_setzero_si512();
+        const __m512i q2_512 = _mm512_loadu_si512((const __m512i *)q2);
+        // packed (x >> 28)*2+1, cast to i64 (incomplete, dirty)
+        const __m512i ls512_0 = _mm512_srli_epi64(q2_512, 27+32);
+        // Make i16 pairs (prepare for VPERMD, cheaper than full-table word shuffle on old Skylake-X+)
+        const __m512i ls512_p = _mm512_slli_epi64(ls512_0, 16);
+        // Apply +1 to the pair at once, should compile to vpternlogd
+        const __m512i ls512 = _mm512_or_si512(_mm512_or_si512(ls512_p, ls512_0), _mm512_set1_epi64(0x10001));
+        const __m512i q2_signs = _mm512_shuffle_epi32(q2_512, 0xb1);
+        #pragma GCC unroll 4
+        for (int ib64 = 0; ib64 < QK_K/64; ib64 += 1, q8 += 64) {
+            const __m512i q8_v = _mm512_loadu_si512((const __m512i *)q8);
+            // Load from grid LUT
+            const __m128i aux128 = _mm_load_si128((const __m128i *)q2 + ib64);
+            //const __m128i aux128 = vextract128[ib64](q2_512);
+            const __m256i idx = _mm256_cvtepu8_epi32(_mm_cvtepi64_epi32(aux128));
+            const __m512i q2_v = _mm512_i32gather_epi64(idx, iq2xxs_grid, 8);
+        #if 1
+            // Spread sign data: each 7 bits in 64 bit lane
+            const __m512i shuf = _mm512_permutexvar_epi32(sign_bcst[ib64], q2_512);
+            //const __m512i shuf = _mm512_permutexvar_epi32(ls_bcst[0], _mm512_castsi128_si512(vextract128[ib64](q2_signs)));
+            const __m512i s_i64 = _mm512_srlv_epi64(shuf, shifts64); // dirty
+            // each 8-bit sign group: 1 msb sign from bit LUT, 7 others from 7-bit value itself
+            // msb sign is then inverted by 7th (msb) bit of the value because our LUT is truncated to 64 bit
+            const __m512i s_v1 = _mm512_rorv_epi64(s_lut, s_i64); // LUT -> bits[7], dirty
+            const __m512i s_v2 = _mm512_xor_si512(_mm512_slli_epi64(s_i64, 1), s_v1); // bits[7] ^= ...
+            const __m512i s_v3 = _mm512_ternarylogic_epi64(s_i64, s_v2, c_7f, 0xe4); // (A & C) | (B & ~C)
+            const uint64_t s_u64 = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(s_v3));
+            const __m512i q8s_v = _mm512_mask_sub_epi8(q8_v, s_u64, _mm512_setzero_si512(), q8_v);
+        #else
+            // LUT gather version (restoring it changes 45% cpu time share of this function to 50%)
+            const __m256i shuf = _mm256_shuffle_epi32(_mm256_cvtepu32_epi64(vextract128[ib64](q2_512)), 0xaa);
+            const __m256i smask = _mm256_srlv_epi32(shuf, shifts); // dirty
+            const __m512i s2_v = _mm512_i32gather_epi64(_mm256_and_si256(smask, c_127), keven_signs_q2xs, 8);
+            const __m512i q8s_v = mm512_sign_epi8_nonzero(q8_v, s2_v); // signs64 are always 1/-1
+        #endif
+            const __m512i dot0  = _mm512_maddubs_epi16(q2_v, q8s_v);
+            const __m512i ls = _mm512_permutexvar_epi32(ls_bcst[ib64], ls512);
+        #if defined(__AVX512VNNI__)
+            sumi0 = _mm512_dpwssd_epi32(sumi0, dot0, ls);
+        #else
+            sumi0 = _mm512_add_epi32(sumi0, _mm512_madd_epi16(dot0, ls));
+        #endif
+        }
+
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+
+        accumf = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi0), accumf);
+    }
+
+    const __m256 accum256 = _mm256_add_ps(_mm512_extractf32x8_ps(accumf, 1), _mm512_extractf32x8_ps(accumf, 0));
+    *s = 0.125f * hsum_float_8(accum256);
+
+#elif defined(__AVX2__)
 
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
 
