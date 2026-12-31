@@ -697,6 +697,7 @@ public:
     func_args(context & ctx) : ctx(ctx) {}
     value get_kwarg(const std::string & key, value default_val) const;
     value get_kwarg_or_pos(const std::string & key, size_t pos) const;
+    value get_kwarg_or_pos(const std::string & key, size_t pos, value default_val) const;
     value get_pos(size_t pos) const;
     value get_pos(size_t pos, value default_val) const;
     const std::vector<value> & get_args() const;

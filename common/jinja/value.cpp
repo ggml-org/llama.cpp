@@ -46,6 +46,21 @@ value func_args::get_kwarg_or_pos(const std::string & key, size_t pos) const {
     return val;
 }
 
+value func_args::get_kwarg_or_pos(const std::string & key, size_t pos, value default_val) const {
+    for (const auto & arg : args) {
+        if (is_val<value_kwarg>(arg)) {
+            auto * kwarg = cast_val<value_kwarg>(arg);
+            if (kwarg->key == key) {
+                return kwarg->val;
+            }
+        }
+    }
+    if (pos < count() && !is_val<value_kwarg>(args[pos])) {
+        return args[pos];
+    }
+    return default_val;
+}
+
 value func_args::get_pos(size_t pos) const {
     if (count() > pos) {
         return args[pos];
@@ -434,12 +449,14 @@ static value select_or_reject(const func_args & args) {
 
 static value default_value(const func_args & args) {
     args.ensure_count(1, 3);
-    value val_check = args.get_kwarg_or_pos("boolean", 2);
+    value val         = args.get_pos(0);
+    value val_default = args.get_kwarg_or_pos("default_value", 1, mk_val<value_string>(""));
+    value val_check   = args.get_kwarg_or_pos("boolean",       2);
     bool check_bool = val_check->as_bool(); // undefined == false
     bool no_value = check_bool
-        ? (!args.get_pos(0)->as_bool())
-        : (args.get_pos(0)->is_undefined() || args.get_pos(0)->is_none());
-    return no_value ? args.get_pos(1, mk_val<value_string>("")) : args.get_pos(0);
+        ? (!val->as_bool())
+        : (val->is_undefined() || val->is_none());
+    return no_value ? val_default : val;
 }
 
 static value toobject(const func_args & args) {
