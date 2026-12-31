@@ -417,7 +417,7 @@ static std::vector<float> resample_sinc(const std::vector<float> & pcm, int rate
     return out;
 }
 
-static constexpr int32_t MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS = 600;
+static constexpr int32_t MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS = 3600;
 
 static int32_t resolve_audio_max_seconds(int32_t audio_max_seconds) {
     return audio_max_seconds <= 0 ? MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS : audio_max_seconds;

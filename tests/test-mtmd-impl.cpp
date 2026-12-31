@@ -988,7 +988,7 @@ static std::vector<uint8_t> make_wav_16bit(int rate, size_t n_samples) {
 
 MAKE_TEST(test_audio_max_seconds) {
     const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
-    t.assert_equal("default limit", 600, opt.audio_max_seconds);
+    t.assert_equal("default limit", 3600, opt.audio_max_seconds);
 
     // 1 s at 16 kHz, the model rate
     const std::vector<uint8_t> wav_1s = make_wav_16bit(16000, 16000);
@@ -1010,9 +1010,9 @@ MAKE_TEST(test_audio_max_seconds) {
     t.assert_true("sinc accepts", mtmd_helper_decode_audio(wav_2s.data(), wav_2s.size(), 16000, pcm, true, 2));
     t.assert_equal("sinc resampled samples", (size_t) 32000, pcm.size());
 
-    // 601 s at 1000 Hz, rejected by the default limit
-    const std::vector<uint8_t> wav_601s = make_wav_16bit(1000, 601 * 1000);
-    t.assert_true("default limit rejects", !mtmd_helper_decode_audio(wav_601s.data(), wav_601s.size(), 16000, pcm, false, 0));
+    // 1 h + 1 s at 1000 Hz, rejected by the default limit
+    const std::vector<uint8_t> wav_3601s = make_wav_16bit(1000, 3601 * 1000);
+    t.assert_true("default limit rejects", !mtmd_helper_decode_audio(wav_3601s.data(), wav_3601s.size(), 16000, pcm, false, 0));
 }
 
 MAKE_TEST(test_audio_resample_sinc) {
