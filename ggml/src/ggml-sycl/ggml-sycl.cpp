@@ -138,7 +138,8 @@ int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
 int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
 int g_ggml_sycl_xmx_emulated_hw = 0;
 int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
-int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_DEFAULT;
+int g_ggml_sycl_fp16 = 0;
+int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 int g_ggml_sycl_gdn_chunked = 1;
 static const char * ggml_sycl_dynamic_precision_names[] = { "F16", "BF16", "TF32", "F32" };
@@ -451,6 +452,7 @@ static void ggml_check_sycl() try {
     if (!initialized) {
         initialize_sycl_begining();
 
+        g_ggml_sycl_fp16 = ggml_sycl_get_env("GGML_SYCL_OPT_BY_F16", 0);
         g_ggml_sycl_debug = ggml_sycl_get_env("GGML_SYCL_DEBUG", 0);
         g_ggml_sycl_dev_debug = ggml_sycl_get_env("GGML_SYCL_DEV_DEBUG", 0);
         g_ggml_sycl_fa_tile_debug = ggml_sycl_get_env("GGML_SYCL_FA_TILE_DEBUG", 0);
@@ -514,7 +516,8 @@ static void ggml_check_sycl() try {
             g_ggml_sycl_xmx_emulated_hw = 0;
         }
         g_ggml_sycl_dynamic_precision =
-            ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_DEFAULT);
+            ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_PRECISION",
+                                        g_ggml_sycl_fp16 ? GGML_SYCL_DYNAMIC_PRECISION_F16 : GGML_SYCL_DYNAMIC_PRECISION_F32);
         g_ggml_sycl_dynamic_required_precision =
             ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_REQUIRED_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_F32);
         g_ggml_sycl_gdn_chunked = ggml_sycl_get_env("GGML_SYCL_GDN_CHUNKED", 1);
@@ -571,12 +574,6 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_DNNL: no\n");
 #endif
 
-#if defined(GGML_SYCL_F16)
-        GGML_LOG_INFO("  GGML_SYCL_F16: yes\n");
-#else
-        GGML_LOG_INFO("  GGML_SYCL_F16: no\n");
-#endif
-
 #if defined(GGML_SYCL_XMX_EMULATION)
         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATION: yes (dpas and joint_matrix in software, slow)\n");
 #else
@@ -614,6 +611,7 @@ static void ggml_check_sycl() try {
 
         //Print the running environment variables for SYCL backend
         GGML_LOG_INFO("Running with Environment Variables:\n");
+        GGML_LOG_INFO("  GGML_SYCL_OPT_BY_F16: %d\n", g_ggml_sycl_fp16);
         GGML_LOG_INFO("  GGML_SYCL_DEBUG: %d\n", g_ggml_sycl_debug);
         GGML_LOG_INFO("  GGML_SYCL_DEV_DEBUG: %d\n", g_ggml_sycl_dev_debug);
         GGML_LOG_INFO("  GGML_SYCL_FA_TILE_DEBUG: %d\n", g_ggml_sycl_fa_tile_debug);
@@ -2539,6 +2537,8 @@ static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
     const int row_dst = row_x;
     const int idst = channel*nrows_dst + row_dst;
 
+    GGML_UNUSED(stride3_x);
+
     float tmp = 0.0f;
 
     for (int col_x0 = 0; col_x0 < ncols_x; col_x0 += item_ct1.get_local_range(2)) {
@@ -2583,6 +2583,8 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
     const int idst = channel*nrows_dst + row_dst;
 
     float tmp = 0.0f;
+
+    GGML_UNUSED(stride3_x);
 
     for (int col_x0 = 0; col_x0 < ncols_x;
          col_x0 += item_ct1.get_local_range(2)) {
@@ -3445,19 +3447,19 @@ inline void ggml_sycl_op_mul_mat_sycl(
     const int64_t ne0 = dst->ne[0]; // used by MKL only
     // the main device has a larger memory buffer to hold the results from all GPUs
     // ldc == nrows of the matrix that cuBLAS writes into
-    int ldc = id == ctx.device ? ne0 : row_diff; // used by MKL only
-
-#ifdef GGML_SYCL_F16
-    bool use_fp16 = true;  // TODO(Yu) SYCL capability check
-#else
-    bool use_fp16 = false;
-#endif
+        int ldc = id == ctx.device ? ne0 : row_diff; // used by MKL only
+        bool use_fp16 = g_ggml_sycl_fp16;
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    // oneDNN's jit gemm for m=1, k=1 assumes 4-byte aligned operands (libdnnl 3.13).
+    // At an odd element offset the output shifts by one column. A batch slice stride
+    // can put src0_dd_i there. Those shapes take the f32 route below instead.
+    const bool dnnl_m1k1_unaligned = row_diff == 1 && ne10 == 1 && ((uintptr_t) src0_dd_i % 4 != 0);
+
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
         ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1]) {
+        row_diff == src0->ne[1] && !dnnl_m1k1_unaligned) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
         if (src1->type != GGML_TYPE_BF16) {
@@ -4108,8 +4110,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                         scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                              /*num_src=*/2, " : converting src1 to Q8_1");
                         try {
-                            quantize_row_q8_1_sycl<quantize_q8_1>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
-                                                                  src1_padded_col_size, stream);
+                            quantize_row_q8_1_sycl<quantize_f>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
+                                                               src1_padded_col_size, stream);
                         } catch (const sycl::exception & exc) {
                             std::cerr << "Quantize_row_q8_1_sycl error" << exc.what()
                                       << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
@@ -4266,11 +4268,11 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
-    GGML_ASSERT(src0->type == GGML_TYPE_F16
 #ifdef GGML_SYCL_HAS_BF16
-                || src0->type == GGML_TYPE_BF16
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+#else
+    GGML_ASSERT(src0->type == GGML_TYPE_F16);
 #endif
-    );
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->ne[1] == 1);
     GGML_ASSERT(src1->ne[3] == 1);
@@ -5555,10 +5557,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
         use_dequantize_mul_mat_vec = false;
     }
-#ifdef GGML_SYCL_F16
     // dmmv may convert src1 to f16 in this build [TAG_GGML_PREC]
-    use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
-#endif
+    if (g_ggml_sycl_fp16) {
+        use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
+    }
 
     bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx.device, src0, src1, dst);
 
@@ -7443,12 +7445,10 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
         return true;
     }
 #endif
-#ifdef GGML_SYCL_F16
-    if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && ggml_is_contiguous(src0) &&
+    if (g_ggml_sycl_fp16 && (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && ggml_is_contiguous(src0) &&
         ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
         return true;
     }
-#endif
     // the F32 branch only uses oneDNN for large GEMMs and calls oneMKL directly otherwise
     const int64_t gemm_flops = src0->ne[1] * src1->ne[1] * src0->ne[0];
     return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS;

@@ -328,6 +328,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_hy_v4(params);
         case LLM_ARCH_HY_V4_FLASH:
             return new llama_model_hy_v4_flash(params);
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
+            return new llama_model_hy_v4_next_dfly(params);
         case LLM_ARCH_SMOLLM3:
             return new llama_model_smollm3(params);
         case LLM_ARCH_OPENAI_MOE:
@@ -1343,12 +1345,14 @@ static const std::map<std::string, std::pair<llm_ffn_op_type, llm_ffn_op_type>> 
     { "swish",             { LLM_FFN_SWIGLU,    LLM_FFN_SILU } },
     { "swiglu",            { LLM_FFN_SWIGLU,    LLM_FFN_SWIGLU } },
     { "relu",              { LLM_FFN_REGLU,     LLM_FFN_RELU } },
+    { "relu2",             { LLM_FFN_RELU_SQR,  LLM_FFN_RELU_SQR } },
     { "reglu",             { LLM_FFN_REGLU,     LLM_FFN_REGLU } },
 };
 
 // transformers names, "gelu" is the exact (erf) variant
 static const std::map<std::string, ggml_unary_op> LLM_CLS_ACT_TYPES_FROM_STRING = {
     { "gelu", GGML_UNARY_OP_GELU_ERF },
+    { "relu", GGML_UNARY_OP_RELU     },
     { "silu", GGML_UNARY_OP_SILU     },
     { "tanh", GGML_UNARY_OP_TANH     },
 };
@@ -3535,6 +3539,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
             // VL files carry mrope sections; text-only files keep NORM rope
             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NORM;
         // HY_V4 rotates consecutive pairs, matching the reference implementation
+        case LLM_ARCH_HY_V4_NEXT_DFLY:
         case LLM_ARCH_HY_V4:
             return LLAMA_ROPE_TYPE_NORM;
         // HY_V4_FLASH keeps the interleaved rope rows and reorders them in the graph for M-RoPE (see src/models/hy-v4-flash.cpp)
@@ -3790,8 +3795,7 @@ bool llama_model_has_encoder(const llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_COHERE_ASR_V2:
-        case LLM_ARCH_EAGLE3:
-        case LLM_ARCH_DFLASH:    return true;
+        case LLM_ARCH_EAGLE3:    return true;
         default:                 return false;
     }
 }

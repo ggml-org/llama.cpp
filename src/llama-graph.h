@@ -486,6 +486,8 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    std::vector<ggml_tensor *> self_k_rot;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
@@ -520,6 +522,7 @@ public:
     llm_attn_mask self_attn_mask_mla;
     llm_attn_mask self_attn_mask_lid;
 
+    std::vector<ggml_tensor *> self_k_rot_mla;
     std::vector<ggml_tensor *> self_k_rot_lid;
 
     const llama_hparams hparams;
@@ -937,6 +940,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    bool is_reserve = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1005,6 +1010,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.dfly_layers             == other.cparams.dfly_layers             &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
@@ -1078,6 +1084,12 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    // DFly2: on the target, the KV cells selected by each output row [top_k, n_outputs], per exported layer
+    //        on the draft, the proposed tokens and their confidence [n_seq*n_draft]
+    std::map<int, ggml_tensor *> t_dfly_cells;
+    ggml_tensor * t_dfly_tokens = nullptr;
+    ggml_tensor * t_dfly_conf   = nullptr;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1174,6 +1186,7 @@ struct llm_graph_context {
     const int64_t n_tokens;
     const int64_t n_outputs;
     const int32_t n_ctx_orig; // yarn
+    const bool    is_reserve;
 
     const enum llama_pooling_type pooling_type;
     const enum llama_rope_type    rope_type;
