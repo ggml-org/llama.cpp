@@ -1641,6 +1641,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
                 default:
                     return false;
             }
+        case GGML_TYPE_I16:
+            return tdst == GGML_TYPE_I16;
         case GGML_TYPE_I32:
             return tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_I32;
         default:
