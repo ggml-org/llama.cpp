@@ -118,6 +118,58 @@ static inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy)
 #endif
 }
 
+#if defined(__AVX512F__)
+// Emulate sign op with assumption that sign is never 0
+static inline __m512i mm512_sign_epi8_nonzero(__m512i a, __m512i b) {
+    __mmask64 blt0 = _mm512_movepi8_mask(b);
+    return _mm512_mask_sub_epi8(a, blt0, _mm512_setzero_si512(), a);
+}
+// mul_add_epi8 version for AVX-512, ~4 instructions against 3
+static inline __m512i mm512_mul_add_epi8(const __m512i x, const __m512i y) {
+    const __m512i ax = _mm512_abs_epi8(x); // direct equivalent of sign(x, x)
+    const __m512i sy = mm512_sign_epi8_nonzero(y, x); // -y where x<0, else y, zero sign case doesn't matter
+    return _mm512_maddubs_epi16(ax, sy);
+}
+
+static inline __m128i vextracti32x4_0(__m512i x) {
+    return _mm512_castsi512_si128(x);
+}
+static inline __m128i vextracti32x4_1(__m512i x) {
+#if 1
+    return _mm512_extracti32x4_epi32(x, 1);
+#else
+    __m128i result;
+    __asm__("vextracti32x4 $1, %1, %0" : "=x"(result) : "v"(x));
+    return result;
+#endif
+}
+static inline __m128i vextracti32x4_2(__m512i x) {
+#if 1
+    return _mm512_extracti32x4_epi32(x, 2);
+#else
+    __m128i result;
+    __asm__("vextracti32x4 $2, %1, %0" : "=x"(result) : "v"(x));
+    return result;
+#endif
+}
+static inline __m128i vextracti32x4_3(__m512i x) {
+#if 1
+    return _mm512_extracti32x4_epi32(x, 3);
+#else
+    __m128i result;
+    __asm__("vextracti32x4 $3, %1, %0" : "=x"(result) : "v"(x));
+    return result;
+#endif
+}
+// Table to execute vextracti32x4 based on 'variable' loop idx (loop that will unroll in reality)
+static __m128i(*const vextract128[4])(__m512i) = {
+    vextracti32x4_0,
+    vextracti32x4_1,
+    vextracti32x4_2,
+    vextracti32x4_3,
+};
+#endif
+
 // multiply int8_t, add results pairwise twice and return as float vector
 static inline __m256 mul_sum_i8_pairs_float(const __m256i x, const __m256i y) {
 #if __AVXVNNIINT8__
@@ -536,6 +588,19 @@ static inline __m256i get_scale_shuffle_k4(int i) {
         14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15
     };
     return _mm256_loadu_si256((const __m256i*)k_shuffle + i);
+}
+static inline __m512i get_scale_shuffle_k4_512(int i) {
+    static const uint8_t k_shuffle[256] = {
+         0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+         2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+         4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
+         6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+         8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,
+        10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+        12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,
+        14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15
+    };
+    return _mm512_loadu_si512((const __m512i*)k_shuffle + i);
 }
 static inline __m128i get_scale_shuffle(int i) {
     static const uint8_t k_shuffle[128] = {
