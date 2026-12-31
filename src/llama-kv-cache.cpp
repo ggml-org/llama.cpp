@@ -57,6 +57,9 @@ static bool llama_kv_padding_device_supported(ggml_backend_dev_t dev) {
         return false;
     }
     auto reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg) {
+        return false;
+    }
     using supports_fn = bool (*)(ggml_backend_dev_t);
     auto supports = (supports_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_supports_kv_padding");
     return supports && supports(dev);
@@ -1658,9 +1661,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t n_embd_k_gqa = k->ne[0];
-
-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    assert(k->ne[0] == hparams.n_embd_k_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 

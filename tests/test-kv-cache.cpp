@@ -46,7 +46,7 @@ struct padding_env {
     }
 };
 
-static std::unique_ptr<llama_model> padding_model(ggml_backend_dev_t dev) {
+static std::unique_ptr<llama_model> padding_model(ggml_backend_dev_t dev, llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER) {
     gguf_context_ptr meta(gguf_init_empty());
     gguf_set_val_str(meta.get(), "general.architecture", "llama");
     gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
@@ -60,6 +60,7 @@ static std::unique_ptr<llama_model> padding_model(ggml_backend_dev_t dev) {
     ggml_backend_dev_t devices[] = { dev, nullptr };
     auto params = llama_model_default_params();
     params.devices = devices;
+    params.split_mode = split_mode;
     params.n_gpu_layers = dev ? 99 : 0;
     params.no_alloc = true;
     std::unique_ptr<llama_model> model(llama_model_init_from_user(meta.get(), [](ggml_tensor *, void *) {}, nullptr, params));
@@ -184,6 +185,45 @@ static void test_padding_layout(ggml_backend_dev_t dev) {
         }
     }
     std::printf("KV padding constructor/layout tests passed (%s)\n", dev ? ggml_backend_dev_name(dev) : "CPU compact fallback");
+}
+
+static void test_padding_tensor_split() {
+    padding_env env;
+    auto * cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu);
+    // Exercise tensor-split placement without requiring multiple physical GPUs.
+    auto model = padding_model(cpu, LLAMA_SPLIT_MODE_TENSOR);
+    auto & hp = model->hparams;
+    hp.n_embd_head_k_full = hp.n_embd_head_v_full = 128;
+    hp.n_head_arr.fill(32);
+    hp.n_head_kv_arr.fill(8);
+
+    for (const char * value : {static_cast<const char *>(nullptr), "1", "0"}) {
+        padding_env::set(value);
+        // Nontransposed F16 K/V is the flash-attention cache layout.
+        llama_kv_cache kv(*model, true, hp, GGML_TYPE_F16, GGML_TYPE_F16, false, true, false, 32, 3, 0,
+                LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        ggml_context_ptr ctx(ggml_init({32 * ggml_tensor_overhead(), nullptr, true}));
+        GGML_ASSERT(kv.get_layer_ids().size() == 3);
+        for (uint32_t il : kv.get_layer_ids()) {
+            auto * dev = model->dev_layer(il);
+            GGML_ASSERT(dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META);
+            GGML_ASSERT(ggml_backend_dev_backend_reg(dev) == nullptr);
+            auto * k = kv.get_k_storage(il);
+            GGML_ASSERT(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer)) == dev);
+            GGML_ASSERT(k->ne[0] == 1024 && k->ne[1] == 32 && k->ne[2] == 3);
+            GGML_ASSERT(k->nb[1] == 2048 && k->nb[2] == 65536);
+            GGML_ASSERT(!k->view_src && ggml_is_contiguous(k));
+            llama_kv_cache::slot_info slot;
+            slot.s0 = slot.s1 = 1;
+            for (auto * view : {kv.get_k(ctx.get(), il, 32, slot), kv.get_v(ctx.get(), il, 32, slot)}) {
+                GGML_ASSERT(view->ne[0] == 128 && view->ne[1] == 8 && view->ne[2] == 32 && view->ne[3] == 1);
+                GGML_ASSERT(view->nb[0] == 2 && view->nb[1] == 256 && view->nb[2] == 2048 && view->nb[3] == 65536);
+                GGML_ASSERT(view->view_offs == 65536);
+            }
+        }
+    }
+    std::printf("KV padding tensor-split compact fallback passed (default/on/off, 3 layers, 3 streams)\n");
 }
 
 struct cache_state_writer : llama_io_write_i {
@@ -412,6 +452,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     test_padding_layout(nullptr);
+    test_padding_tensor_split();
     test_padding_state(nullptr);
     if (argc == 3 && std::strcmp(argv[1], "--padding-device") == 0) {
         ggml_backend_load_all();
