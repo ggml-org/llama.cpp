@@ -2664,7 +2664,11 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
 }
 
 static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
-    if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
+    // the meta backend (-sm tensor) passes graphs with tensors in its own buffers
+    if (tensor->data == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_hexagon(tensor->buffer)) {
+        return;
+    }
+    if (ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
         return;
     }
     HEX_VERBOSE("ggml-hex: %s rt-repack %s|size %zu\n", sess->c_name(), htp_format_tensor(tensor, HTP_OPFMT_TENSOR).c_str(), ggml_nbytes(tensor));
