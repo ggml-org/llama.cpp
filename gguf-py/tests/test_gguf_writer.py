@@ -4,7 +4,31 @@ import subprocess
 import numpy as np
 import pytest
 
-from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, quantize, dequantize
+from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, SpecialVocab, quantize, dequantize
+
+
+def test_chat_templates_without_tokenizer_config(tmp_path):
+    (tmp_path / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+    extra = tmp_path / "additional_chat_templates"
+    extra.mkdir()
+    (extra / "tool_use.jinja").write_text("{{ tools }}", encoding="utf-8")
+
+    path = tmp_path / "templates.gguf"
+    writer = GGUFWriter(path, "llama")
+    SpecialVocab(tmp_path).add_to_gguf(writer)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.close()
+
+    fields = GGUFReader(path).fields
+    assert fields["tokenizer.chat_template"].contents() == "{{ messages }}"
+    assert fields["tokenizer.chat_template.tool_use"].contents() == "{{ tools }}"
+
+
+def test_chat_template_json_with_empty_tokenizer_config(tmp_path):
+    (tmp_path / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "chat_template.json").write_text('{"chat_template": "{{ messages }}"}', encoding="utf-8")
+    assert SpecialVocab(tmp_path).chat_template == "{{ messages }}"
 
 
 @pytest.mark.parametrize("use_temp_file", [False, True])
