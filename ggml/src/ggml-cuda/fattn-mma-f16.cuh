@@ -1920,6 +1920,19 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
 }
 
+// K/V row indices of a tile, nullptr if the K/V rows are contiguous
+template<bool use_sparse, bool use_kv_rows>
+static __device__ __forceinline__ const int32_t * flash_attn_ext_f16_get_indices(
+        const int32_t * const sparse_indices, const int32_t * const KV_rows, const int sequence, const int jt,
+        const int iter_j, const int32_t ne11, const int32_t ne33) {
+    const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                              (use_kv_rows || KV_rows) ? KV_rows + int64_t(sequence)*ne11 : nullptr;
+    if constexpr (use_kv_rows) {
+        GGML_CUDA_ASSUME(indices != nullptr);
+    }
+    return indices;
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool use_kv_rows, ggml_type type_K, ggml_type type_V>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
@@ -2103,12 +2116,7 @@ static __global__ void flash_attn_ext_f16(
 
         const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
         const float * sinks_f = sinks ? sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
-        const int32_t * indices = use_sparse  ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
-                                  use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 :
-                                  KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
-        if constexpr (use_kv_rows) {
-            GGML_CUDA_ASSUME(indices != nullptr);
-        }
+        const int32_t * indices = flash_attn_ext_f16_get_indices<use_sparse, use_kv_rows>(sparse_indices, KV_rows_ptr, sequence, jt, iter_j, ne11, ne33);
 
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
 
@@ -2162,12 +2170,7 @@ static __global__ void flash_attn_ext_f16(
 
     const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
     const float * sinks_f = sinks ? sinks + (bias_indexed && ncols2 > 1 ? z_KV*gqa_ratio : zt_Q) : nullptr;
-    const int32_t * indices = use_sparse  ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
-                              use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 :
-                              KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
-    if constexpr (use_kv_rows) {
-        GGML_CUDA_ASSUME(indices != nullptr);
-    }
+    const int32_t * indices = flash_attn_ext_f16_get_indices<use_sparse, use_kv_rows>(sparse_indices, KV_rows_ptr, sequence, jt, iter_j, ne11, ne33);
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
 
