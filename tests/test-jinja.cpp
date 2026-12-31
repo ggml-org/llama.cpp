@@ -2341,6 +2341,12 @@ static void test_tests(testing & t) {
         "yes"
     );
 
+    test_template(t, "is le",
+        "{{ x is le 2 }} {{ x is le(1) }} {{ 'a' is le 'b' }}",
+        {{"x", 2}},
+        "True False True"
+    );
+
     test_template(t, "is lt",
         "{{ 'yes' if 2 is lt 3 }}",
         json::object(),
@@ -2819,6 +2825,18 @@ static void test_array_methods(testing & t) {
             {{"name", "c"}, {"value", 5}}
         })}},
         "b c "
+    );
+
+    test_template(t, "array|selectattr with comparison aliases",
+        "{% for op in ['==', '!=', '>', '>=', '<', '<='] %}"
+        "[{{ items|selectattr('value', op, 2)|map(attribute='name')|join }}]"
+        "{% endfor %}",
+        {{"items", json::array({
+            {{"name", "a"}, {"value", 1}},
+            {{"name", "b"}, {"value", 2}},
+            {{"name", "c"}, {"value", 3}}
+        })}},
+        "[b][ac][c][bc][a][ab]"
     );
 
     test_template(t, "array|selectattr with dotted attribute",

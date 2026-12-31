@@ -116,7 +116,7 @@ using func_hptr = value(const func_args &);
 using func_handler = std::function<func_hptr>;
 using func_builtins = std::map<std::string, func_handler>;
 
-enum value_compare_op { eq, ge, gt, lt, ne };
+enum value_compare_op { eq, ge, gt, le, lt, ne };
 bool value_compare(const value & a, const value & b, value_compare_op op);
 
 struct value_t {
