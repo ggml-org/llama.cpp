@@ -453,6 +453,13 @@ class NemotronHModel(GraniteHybridModel):
 
         has_moe_params = "num_experts_per_tok" in llm_config
         layers_block_type = llm_config.get("layers_block_type")
+        if layers_block_type is not None:
+            # transformers 5 sets the MoE defaults for dense checkpoints too, the layer types tell them apart
+            has_moe_params = "moe" in layers_block_type
+            if not has_moe_params:
+                for key in ("num_experts_per_tok", "n_routed_experts", "n_group", "topk_group"):
+                    hparams.pop(key, None)
+                    hparams.get("text_config", {}).pop(key, None)
 
         if has_moe_params:
             self.model_arch = gguf.MODEL_ARCH.NEMOTRON_H_MOE
@@ -482,7 +489,8 @@ class NemotronHModel(GraniteHybridModel):
             self._mlp_layers = [i for i, val in enumerate(pattern) if val == ("E" if self.is_moe else "-")]
         else:
             self._ssm_layers = [i for i, val in enumerate(pattern) if val in self._SSM_LAYER_TYPES]
-            self._mlp_layers = [i for i, val in enumerate(pattern) if val in self._MLP_LAYER_TYPES]
+            mlp_layer_types = self._MLP_LAYER_TYPES if self.is_moe else {"mlp"}
+            self._mlp_layers = [i for i, val in enumerate(pattern) if val in mlp_layer_types]
 
         # `--no-mtp` drops it entirely; `--mtp` exports only the MTP head
         self._mtp_bid: int | None = None

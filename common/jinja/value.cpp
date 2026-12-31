@@ -1176,7 +1176,10 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             std::string indent;
             if (is_val<value_int>(val_width)) {
-                indent.assign(val_width->as_int(), ' ');
+                const int64_t width = val_width->as_int();
+                if (width > 0) {
+                    indent.assign(static_cast<size_t>(width), ' ');
+                }
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
@@ -1355,10 +1358,10 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!attribute->is_undefined()) {
                     val_arr = get_attribute(val_arr, attribute, undef);
                 }
-                if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
-                    throw raised_exception("join() can only join arrays of strings or numerics");
+                // like python, an undefined item renders as an empty string
+                if (!val_arr->is_undefined()) {
+                    res->val_str.append(val_arr->as_string());
                 }
-                res->val_str.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
                     res->val_str.append(delim);
                 }

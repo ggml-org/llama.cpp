@@ -48,8 +48,8 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
     uint32_t large_group_work_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
-    // bf16-dst fixup only, see vk_mat_mat_push_constants
-    uint32_t scale_ne0;
+    uint32_t scale_ne0; // bf16 dst, see vk_mat_mat_push_constants; native FP8: weight scale stride
+    uint32_t activation_stride; // native FP8 only
 };
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
@@ -59,11 +59,13 @@ struct vk_matmul_reduce_push_constants {
     uint32_t k_num;
 };
 
-struct vk_matmul_reduce_bf16_push_constants {
+struct vk_matmul_reduce_scaled_push_constants {
     uint32_t ne;
     uint32_t k_num;
-    // bf16-dst reduce only, see vk_mat_mat_push_constants
-    uint32_t scale_ne0;
+    uint32_t scale_ne0; // bf16 dst, see vk_mat_mat_push_constants; native FP8: weight scale stride
+    // native FP8 only
+    uint32_t M;
+    uint32_t activation_stride;
 };
 
 struct vk_op_mul_mat_scale_push_constants {
@@ -76,7 +78,6 @@ struct vk_op_mul_mat_scale_push_constants {
     uint32_t ne_012mp; uint32_t ne_012L;
     uint32_t ne_01mp;  uint32_t ne_01L;
     uint32_t ne_0mp;   uint32_t ne_0L;
-    uint32_t activation_stride;
 };
 
 struct vk_mat_vec_push_constants {
@@ -915,7 +916,10 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t misalign_offsets; // q, k, v
 };
+
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
 
 // mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
 struct vk_op_moe_vec_push_constants {
@@ -954,6 +958,7 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
     uint32_t nc, ncs, nr, n_t, n_s;
+    uint32_t misalign_offsets;
 };
 
 struct vk_op_conv2d_push_constants {
@@ -1174,6 +1179,17 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
 
     GGML_UNUSED(src1);
     GGML_UNUSED(src2);
+    GGML_UNUSED(src3);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_ssm_conv_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    const uint32_t src0_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    const uint32_t src1_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    const uint32_t bias_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    const uint32_t dst_offset  = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+
+    p.misalign_offsets = (src0_offset << 24) | (src1_offset << 16) | (bias_offset << 8) | dst_offset;
+
     GGML_UNUSED(src3);
 }
 
