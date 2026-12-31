@@ -143,12 +143,12 @@ void soft_max(uint num_iters) {
 #if USE_SUBGROUP_OPS && USE_SINGLE_SUBGROUP
     const uint tid = gl_SubgroupInvocationID;
     const uint rowx = first_row + gl_SubgroupID;
-    // Keep the whole workgroup in both reductions, even in a partial last workgroup.
-    const uint ncols = rowx < p.nrows_x ? p.KX : 0u;
+    if (rowx >= p.nrows_x) {
+        return;
+    }
 #else
     const uint tid = gl_LocalInvocationID.x;
     const uint rowx = first_row;
-    const uint ncols = p.KX;
 #endif
 
     const uint32_t i03 = rowx / (p.ne01 * p.ne02);
@@ -173,7 +173,7 @@ void soft_max(uint num_iters) {
     }
 
     // Find max
-    FLOAT_TYPE max_val = (ncols == 0u || p.has_sinks == 0) ? FLOAT_TYPE(NEG_INF) : FLOAT_TYPE(data_c[i02]);
+    FLOAT_TYPE max_val = p.has_sinks == 0 ? FLOAT_TYPE(NEG_INF) : FLOAT_TYPE(data_c[i02]);
 
     // Cache values while we compute the max, so we don't need to read them
     // again when we're ready to compute exp(x-max).
@@ -184,18 +184,18 @@ void soft_max(uint num_iters) {
         const uint col = col0 + tid;
 
         FLOAT_TYPE a = FLOAT_TYPE(0);
-        if (col < ncols) {
+        if (col < p.KX) {
             a = data_a[rowx * p.KX + col];
         }
 
         FLOAT_TYPE b = FLOAT_TYPE(0);
-        if (p.KY > 0 && col < ncols) {
+        if (p.KY > 0 && col < p.KX) {
             b = data_b[rowy_start + col];
         }
 
         FLOAT_TYPE v = a * p.scale + slope * b;
 
-        if (col < ncols) {
+        if (col < p.KX) {
             max_val = max(max_val, v);
         }
 
@@ -213,7 +213,7 @@ void soft_max(uint num_iters) {
     [[unroll]] for (uint col0 = 0, idx = 0; idx < num_iters; col0 += BLOCK_SIZE, ++idx) {
         const uint col = col0 + tid;
 
-        if (col >= ncols) {
+        if (col >= p.KX) {
             break;
         }
 
@@ -236,9 +236,6 @@ void soft_max(uint num_iters) {
 
     // reduce across the workgroup
     sum = wg_reduce_sum(sum);
-    if (ncols == 0u) {
-        return;
-    }
 
     if (p.has_sinks != 0) {
         sum += FLOAT_TYPE(exp(FLOAT_TYPE(data_c[i02]) - max_val));
@@ -249,7 +246,7 @@ void soft_max(uint num_iters) {
     [[unroll]] for (uint col0 = 0, idx = 0; idx < num_iters; col0 += BLOCK_SIZE, ++idx) {
         const uint col = col0 + tid;
 
-        if (col >= ncols) {
+        if (col >= p.KX) {
             continue;
         }
 

@@ -4876,8 +4876,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const bool soft_max_single_sg = soft_max_req_sg > 0;
     const uint32_t soft_max_rows_per_wg = (soft_max_single_sg &&
                                           device->max_workgroup_subgroups >= 4 &&
-                                          device->subgroup_size * 4 <= device->properties.limits.maxComputeWorkGroupInvocations &&
-                                          4 <= device->properties.limits.maxComputeWorkGroupSize[1])
+                                          device->subgroup_size * 4 <= device->properties.limits.maxComputeWorkGroupInvocations)
                                          ? 4u : 1u;
     const bool soft_max_base_sg   = soft_max_single_sg || (soft_max_subgroups && (device->subgroup_size % soft_max_max_sg == 0));
     const bool soft_max_wg128_sg  = soft_max_subgroups && (128u  % soft_max_max_sg == 0);
