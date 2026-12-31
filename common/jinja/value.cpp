@@ -1300,7 +1300,7 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-// attribute=none is jinja2's default for "no attribute lookup"
+// attribute=none is Jinja2's default for "no attribute lookup"
 static bool has_attribute(const value & attr) {
     return !attr->is_undefined() && !attr->is_none();
 }
@@ -1484,6 +1484,7 @@ const func_builtins & value_array_t::get_builtins() const {
             auto out = mk_val<value_array>();
             auto arr = val->as_array();
             for (const auto & item : arr) {
+                // only attribute=none skips lookup; an undefined attribute keeps lookup with default
                 value attr_val = attribute->is_none() ? item : get_attribute(item, attribute, default_val);
                 out->push_back(attr_val);
             }
