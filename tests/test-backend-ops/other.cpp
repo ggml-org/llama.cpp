@@ -4355,6 +4355,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // transposed copy over several 32x32 tiles, with partial tiles at the edges
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I32, GGML_TYPE_I16}) {
         test_cases.emplace_back(new test_cpy(type, type, {100, 70, 3, 2}, {-1,-1,-1,-1}, {1, 0, 2, 3}));
+        test_cases.emplace_back(new test_cpy(type, type, {100, 70, 3, 1}, {-1,-1,-1,-1}, {1, 0, 2, 3}));
     }
     // smallest transposed matrix that takes the tiled path
     test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {32, 8, 2, 1}, {-1,-1,-1,-1}, {1, 0, 2, 3}));
