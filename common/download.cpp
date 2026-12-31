@@ -1076,9 +1076,12 @@ std::vector<common_cached_model_info> common_list_cached_models() {
         if (!is_listed_model(split)) {
             continue;
         }
-        if (seen.insert(f.repo_id + ":" + split.tag).second) {
-            result.push_back({f.repo_id, split.tag});
+        const std::string key = f.repo_id + ":" + split.tag;
+        if (seen.count(key) || common_get_gguf_info(f.local_path).is_draft) {
+            continue;
         }
+        seen.insert(key);
+        result.push_back({f.repo_id, split.tag});
     }
 
     return result;

@@ -6,6 +6,8 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
 #include "http.h"
 #include "log.h"
 
@@ -514,6 +516,79 @@ static void test_shared_removal() {
     REQUIRE(!common_download_remove("test/alone:BF16"));
 
     fs::remove_all(cache_dir / "models--test--alone");
+}
+
+static void cache_put_gguf(const std::string & repo_id, const std::string & path, const char * arch) {
+    namespace fs = std::filesystem;
+
+    const fs::path local = cached(repo_id, path);
+    fs::create_directories(local.parent_path());
+
+    gguf_context_ptr ctx(gguf_init_empty());
+    REQUIRE(ctx != nullptr);
+    gguf_set_val_str(ctx.get(), "general.architecture", arch);
+    REQUIRE(gguf_write_to_file(ctx.get(), local.string().c_str(), true));
+
+    const fs::path ref = local.parent_path().parent_path().parent_path() / "refs" / "main";
+    fs::create_directories(ref.parent_path());
+    if (!fs::exists(ref)) {
+        std::ofstream(ref) << COMMIT << "\n";
+    }
+}
+
+static void test_cached_draft_listing() {
+    namespace fs = std::filesystem;
+
+    printf("test-model-resolution: cached draft listing\n");
+
+    g_context = "cached draft listing";
+    g_repos.clear();
+
+    // standalone draft-only repos (mixed-case DSpark, eagle3, gemma4-assistant, hy_v4_next_dfly)
+    cache_put_gguf("LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF", "LFM2.5-8B-A1B-DSpark-Q4_K_M.gguf", "dflash");
+    cache_put_gguf("test/eagle3-standalone",             "Model-Eagle3-Q8_0.gguf",           "eagle3");
+    cache_put_gguf("test/gemma4-assistant",              "Model-Assistant-Q8_0.gguf",        "gemma4-assistant");
+    cache_put_gguf("test/hy-v4-dfly",                    "Model-DFly2-Q8_0.gguf",            "hy_v4_next_dfly");
+
+    // normal target model and a full model with -MTP- in its filename
+    cache_put_gguf("LiquidAI/LFM2.5-8B-A1B-GGUF", "LFM2.5-8B-A1B-Q4_K_M.gguf", "lfm2moe");
+    cache_put_gguf("test/mtp-full",               "Model-MTP-Q4_K_M.gguf",     "qwen35");
+
+    // repo with both a draft-only file and a runnable model at the same quant tag
+    cache_put_gguf("test/mixed-tag", "A-DSpark-Q4_K_M.gguf", "dflash");
+    cache_put_gguf("test/mixed-tag", "Z-Target-Q4_K_M.gguf", "lfm2moe");
+
+    std::vector<std::string> listed;
+    for (const auto & m : common_list_cached_models()) {
+        listed.push_back(m.to_string());
+    }
+    std::sort(listed.begin(), listed.end());
+
+    const std::vector<std::string> expected = {
+        "LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M",
+        "test/mixed-tag:Q4_K_M",
+        "test/mtp-full:Q4_K_M",
+    };
+    REQUIRE(listed == expected);
+
+    // standalone draft repos must still resolve for download without --spec-type
+    g_repos["LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF"] = { "LFM2.5-8B-A1B-DSpark-Q4_K_M.gguf" };
+    common_download_opts opts;
+    auto plan = common_download_get_hf_plan(model_ref("LiquidAI/LFM2.5-8B-A1B-DSpark-GGUF:Q4_K_M"), opts);
+    REQUIRE_EQ(plan.primary.path, "LFM2.5-8B-A1B-DSpark-Q4_K_M.gguf");
+
+    for (const char * dir : {
+        "models--LiquidAI--LFM2.5-8B-A1B-DSpark-GGUF",
+        "models--LiquidAI--LFM2.5-8B-A1B-GGUF",
+        "models--test--eagle3-standalone",
+        "models--test--gemma4-assistant",
+        "models--test--hy-v4-dfly",
+        "models--test--mtp-full",
+        "models--test--mixed-tag",
+    }) {
+        fs::remove_all(cache_dir / dir);
+    }
+    g_repos.clear();
 }
 
 //
@@ -2952,6 +3027,7 @@ int main(void) {
     test_plan_partials();
     test_sidecar_removal();
     test_shared_removal();
+    test_cached_draft_listing();
     test_real_repos();
     test_task_assembly();
 
