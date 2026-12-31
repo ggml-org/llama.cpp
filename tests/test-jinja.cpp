@@ -828,6 +828,107 @@ static void test_expressions(testing & t) {
         "fedc"
     );
 
+    test_template(t, "string slice negative step to -1",
+        "{{ 'abcdef'[:-1:-1] }}|{{ 'abcdef'[3:-1:-1] }}|{{ 'abcdef'[1:-1:-1] }}|"
+        "{{ 'abcdef'[-1:-1:-1] }}|{{ 'abcdef'[0:-1:-1] }}",
+        json::object(),
+        "||||"
+    );
+
+    test_template(t, "string slice negative step bounds",
+        "{{ 'abcdef'[5:0:-1] }}|{{ 'abcdef'[5:-1:-1] }}|{{ 'abcdef'[5:-7:-1] }}|{{ ''[:-1:-1] }}|{{ 'a'[:-1:-1] }}",
+        json::object(),
+        "fedcb||fedcba||"
+    );
+
+    test_template(t, "array slice negative step to -1",
+        "{{ [1, 2, 3][:-1:-1]|string }}|{{ [1, 2, 3][1:-1:-1]|string }}|"
+        "{{ [1, 2, 3][0:-1:-1]|string }}|{{ [1, 2, 3][::-1]|string }}",
+        json::object(),
+        "[]|[]|[]|[3, 2, 1]"
+    );
+
+    test_template(t, "tuple slice negative step to -1",
+        "{{ ('a', 'b', 'c')[:-1:-1]|string }}|{{ ('a', 'b', 'c')[1:-1:-1]|string }}",
+        json::object(),
+        "()|()"
+    );
+
+    test_template(t, "slice with none bounds",
+        "{{ 'abcdef'[none:2] }}|{{ 'abcdef'[1:none] }}|{{ 'abcdef'[none:none:-1] }}|"
+        "{{ 'abcdef'[::none] }}|{{ [1, 2, 3][none:-1:-1]|string }}",
+        json::object(),
+        "ab|bcdef|fedcba|abcdef|[]"
+    );
+
+    test_template(t, "slice with out-of-bounds and large step",
+        "{{ 'abcdef'[-1:-10:-2] }}|{{ 'abcdef'[10:2:-1] }}|{{ 'abcdef'[-10:10:1] }}|"
+        "{{ 'abcdef'[::100] }}|{{ 'abcdef'[::-100] }}|{{ ''[::-1] }}|"
+        "{{ 'abcdef'[true:3] }}|{{ 'abcdef'[false:true] }}",
+        json::object(),
+        "fdb|fed|abcdef|a|f||bc|a"
+    );
+
+    test_template_error(t, "slice zero step",
+        "{{ 'abcdef'[::0] }}",
+        "slice step cannot be zero"
+    );
+
+    test_template_error(t, "slice undefined bound",
+        "{{ 'abcdef'[undefined:2] }}",
+        "slice indices must be integers or None"
+    );
+
+    test_template_error(t, "slice undefined stop",
+        "{{ 'abcdef'[1:undefined] }}",
+        "slice indices must be integers or None"
+    );
+
+    test_template_error(t, "slice undefined step",
+        "{{ 'abcdef'[::undefined] }}",
+        "slice indices must be integers or None"
+    );
+
+    test_template_error(t, "slice float bound",
+        "{{ 'abcdef'[1.5:2] }}",
+        "slice indices must be integers or None"
+    );
+
+    test_template_error(t, "slice float stop",
+        "{{ 'abcdef'[1:2.5] }}",
+        "slice indices must be integers or None"
+    );
+
+    test_template_error(t, "slice float step",
+        "{{ 'abcdef'[::1.5] }}",
+        "slice indices must be integers or None"
+    );
+
+    if (!g_python_mode) {
+        test_template(t, "slice builtin direct calls",
+            "{{ 'abcdef'.slice(3) }}|{{ 'abcdef'|slice(1, 3) }}|{{ 'abcdef'.slice(none, none, -1) }}|"
+            "{{ [1, 2, 3].slice(2)|string }}|{{ [1, 2, 3]|slice(1, 3)|string }}|"
+            "{{ [1, 2, 3].slice(none, -1, -1)|string }}",
+            json::object(),
+            "abc|bc|fedcba|[1, 2]|[2, 3]|[]"
+        );
+    }
+
+    test_template_error(t, "slice rejects keyword arguments",
+        "{{ 'abcdef'.slice(stop=2) }}",
+        "unexpected keyword argument 'stop'"
+    );
+
+    test_template_error(t, "slice filter rejects keyword step",
+        "{{ 'abcdef'|slice(1, step=2) }}",
+        "unexpected keyword argument 'step'"
+    );
+
+    test_template_error(t, "slice missing arguments",
+        "{{ 'abcdef'.slice() }}",
+        "expected between 2 and 4 arguments"
+    );
+
     test_template(t, "arithmetic",
         "{{ (a + b) * c }}",
         {{"a", 2}, {"b", 3}, {"c", 4}},
