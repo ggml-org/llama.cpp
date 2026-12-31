@@ -9,6 +9,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
 
+#include "types.glsl"
+
 // Caller guarantees valid spec constants: S_V % COLS_PER_WG == 0 and S_V % LANES_PER_COLUMN == 0,
 // so no bounds checking is needed. COLS_PER_LANE <= LANES_PER_COLUMN.
 layout(constant_id = 0) const uint S_V = 128;
@@ -50,11 +52,22 @@ layout(push_constant) uniform Parameters {
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
+    uint misalign_offsets;
 };
 
-layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
-layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
-layout(binding = 2) readonly  buffer VBuf     { FLOAT_TYPE data_v[];     };
+uint get_q_offset() { return misalign_offsets >> 16; }
+uint get_k_offset() { return (misalign_offsets >> 8) & 0xFF; }
+uint get_v_offset() { return misalign_offsets & 0xFF; }
+
+#if defined(DATA_A_BF16)
+#define QKV_TYPE uint16_t
+#else
+#define QKV_TYPE FLOAT_TYPE
+#endif
+
+layout(binding = 0) readonly  buffer QBuf     { QKV_TYPE   data_q[];     };
+layout(binding = 1) readonly  buffer KBuf     { QKV_TYPE   data_k[];     };
+layout(binding = 2) readonly  buffer VBuf     { QKV_TYPE   data_v[];     };
 layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
 layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
@@ -65,6 +78,16 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
 layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
+
+#if defined(DATA_A_BF16)
+FLOAT_TYPE load_q(uint i) { return bf16_to_fp32(uint32_t(data_q[i])); }
+FLOAT_TYPE load_k(uint i) { return bf16_to_fp32(uint32_t(data_k[i])); }
+FLOAT_TYPE load_v(uint i) { return bf16_to_fp32(uint32_t(data_v[i])); }
+#else
+FLOAT_TYPE load_q(uint i) { return data_q[i]; }
+FLOAT_TYPE load_k(uint i) { return data_k[i]; }
+FLOAT_TYPE load_v(uint i) { return data_v[i]; }
+#endif
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared vec3 temp[SUBGROUP_SIZE];
@@ -225,9 +248,9 @@ void main() {
     uint attn_off = (seq_id * n_tokens * H + head_id) * S_V;
 
     for (uint t = 0; t < n_tokens; t++) {
-        const uint q_off = iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
-        const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
+        const uint q_off = get_q_offset() + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const uint k_off = get_k_offset() + iq3 * sk3 + t * sk2 + iq1 * sk1;
+        const uint v_off = get_v_offset() + seq_id * sv3 + t * sv2 + head_id * sv1;
         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
         const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
 
@@ -235,8 +258,8 @@ void main() {
         FLOAT_TYPE q_reg[ROWS_PER_LANE];
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             const uint i = row_index(r, lane);
-            k_reg[r] = FLOAT_TYPE(data_k[k_off + i]);
-            q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
+            k_reg[r] = load_k(k_off + i);
+            q_reg[r] = load_q(q_off + i);
         }
 
         FLOAT_TYPE g_exp[ROWS_PER_LANE];
@@ -255,7 +278,7 @@ void main() {
 
         FLOAT_TYPE attn_out = 0.0;
         [[unroll]] for (uint c = 0; c < COLS_PER_LANE; c++) {
-            const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col0 + c]);
+            const FLOAT_TYPE v_val = load_v(v_off + col0 + c);
 
             FLOAT_TYPE attn_col;
             if (SINGLE_REDUCTION) {

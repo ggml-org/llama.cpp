@@ -25,6 +25,14 @@ public:
     bool run_on_model(const std::shared_ptr<ov::Model> & model) override;
 };
 
+// The graph of a draft model (DFlash, DSpark) returns token ids as f32 and ids above 65504 overflow f16. Keep the cast
+// from integer and the ops that only move data between it and a model output in f32.
+class KeepTokenIdsFP32 : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("ov::frontend::ggml::pass::KeepTokenIdsFP32")
+    bool run_on_model(const std::shared_ptr<ov::Model> & model) override;
+};
+
 }  // namespace pass
 }  // namespace ggml
 }  // namespace frontend

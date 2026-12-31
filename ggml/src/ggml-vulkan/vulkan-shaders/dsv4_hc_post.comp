@@ -2,6 +2,8 @@
 
 #extension GL_EXT_control_flow_attributes : require
 
+#include "types.glsl"
+
 // Fan one stream back out to hc streams and add the combination-weighted
 // residuals:
 //
@@ -39,11 +41,11 @@ layout(push_constant) uniform parameter
     float gate_scale_out;
 };
 
-layout(binding = 0, std430) readonly buffer X { float data_x[]; };
-layout(binding = 1, std430) readonly buffer R { float data_r[]; };
-layout(binding = 2, std430) readonly buffer P { float data_p[]; };
-layout(binding = 3, std430) readonly buffer C { float data_c[]; };
-layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 0, std430) readonly buffer X { A_TYPE data_x[]; };
+layout(binding = 1, std430) readonly buffer R { A_TYPE data_r[]; };
+layout(binding = 2, std430) readonly buffer P { A_TYPE data_p[]; };
+layout(binding = 3, std430) readonly buffer C { A_TYPE data_c[]; };
+layout(binding = 4, std430) writeonly buffer D { D_TYPE data_d[]; };
 
 const uint hc = 4;
 
@@ -55,13 +57,13 @@ void main() {
     const uint it  = gl_WorkGroupID.y;
 
     if (tid < hc) {
-        const float p = data_p[p_offset + tid * nbp0 + it * nbp1];
+        const float p = A_TO_FLOAT(data_p[p_offset + tid * nbp0 + it * nbp1]);
         post_s[tid] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
     }
     if (HAS_COMB == 1 && tid < hc * hc) {
         const uint idst = tid & 3;
         const uint isrc = tid >> 2;
-        comb_s[tid] = data_c[c_offset + idst * nbc0 + isrc * nbc1 + it * nbc2];
+        comb_s[tid] = A_TO_FLOAT(data_c[c_offset + idst * nbc0 + isrc * nbc1 + it * nbc2]);
     }
     barrier();
 
@@ -71,14 +73,14 @@ void main() {
         return;
     }
 
-    const float xv = data_x[x_offset + i0 * nbx0 + it * nbx1];
+    const float xv = A_TO_FLOAT(data_x[x_offset + i0 * nbx0 + it * nbx1]);
 
     const uint rb = r_offset + i0 * nbr0 + it * nbr2;
 
     float r[hc];
     [[unroll]]
     for (uint isrc = 0; isrc < hc; ++isrc) {
-        r[isrc] = data_r[rb + isrc * nbr1];
+        r[isrc] = A_TO_FLOAT(data_r[rb + isrc * nbr1]);
     }
 
     [[unroll]]
@@ -92,6 +94,6 @@ void main() {
         } else {
             result += r[idst];
         }
-        data_d[d_offset + i0 * nbd0 + idst * nbd1 + it * nbd2] = result;
+        data_d[d_offset + i0 * nbd0 + idst * nbd1 + it * nbd2] = FLOAT_TO_D(result);
     }
 }

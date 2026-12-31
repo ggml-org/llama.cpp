@@ -1676,6 +1676,12 @@ static void test_filters(testing & t) {
         "foo\n>>>>bar"
     );
 
+    test_template(t, "indent with zero and negative width",
+        "{{ data|indent(0) }}|{{ data|indent(-1) }}|{{ data|indent(width=-5, first=true, blank=true) }}",
+        {{ "data", "foo\n\nbar" }},
+        "foo\n\nbar|foo\n\nbar|foo\n\nbar"
+    );
+
     test_template(t, "chained filters",
         "{{ '  HELLO  '|trim|lower }}",
         json::object(),

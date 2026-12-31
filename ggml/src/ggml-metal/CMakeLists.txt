@@ -192,12 +192,17 @@ else()
         message(STATUS "Metal SDK ${METAL_SDK_VERSION} does not support the tensor API, skipping ggml-tensor.metallib")
     endif()
 
+    set(METAL_OS_MIN "")
     if (GGML_METAL_MACOSX_VERSION_MIN)
-        message(STATUS "Adding  -mmacosx-version-min=${GGML_METAL_MACOSX_VERSION_MIN} flag to metal compilation")
-        list   (APPEND XC_FLAGS -mmacosx-version-min=${GGML_METAL_MACOSX_VERSION_MIN})
+        set(METAL_OS_MIN ${GGML_METAL_MACOSX_VERSION_MIN})
     elseif (NOT GGML_METAL_TARGET_OS STREQUAL "macos" AND CMAKE_OSX_DEPLOYMENT_TARGET)
-        message(STATUS "Adding  -mtargetos=${GGML_METAL_TARGET_OS}${CMAKE_OSX_DEPLOYMENT_TARGET}${METAL_TARGET_SIM} flag to metal compilation")
-        list   (APPEND XC_FLAGS -mtargetos=${GGML_METAL_TARGET_OS}${CMAKE_OSX_DEPLOYMENT_TARGET}${METAL_TARGET_SIM})
+        set(METAL_OS_MIN ${CMAKE_OSX_DEPLOYMENT_TARGET})
+    endif()
+
+    set(XC_FLAGS_TARGET "")
+    if (METAL_OS_MIN)
+        message(STATUS "Adding  -mtargetos=${GGML_METAL_TARGET_OS}${METAL_OS_MIN}${METAL_TARGET_SIM} flag to metal compilation")
+        set(XC_FLAGS_TARGET -mtargetos=${GGML_METAL_TARGET_OS}${METAL_OS_MIN}${METAL_TARGET_SIM})
     endif()
 
     if (GGML_METAL_STD)
@@ -213,7 +218,7 @@ else()
         list(APPEND AIR_FILES ${AIR})
         add_custom_command(
             OUTPUT ${AIR}
-            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS} -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${src} -o ${AIR}
+            COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS} ${XC_FLAGS_TARGET} -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${src} -o ${AIR}
             DEPENDS ${src} ${METALLIB_KERNELS_FA_SHARED} kernels/common.h kernels/dequantize.h kernels/quantize.h ${METALLIB_COMMON} ggml-metal-impl.h
             COMMENT "Compiling ${src}"
             VERBATIM
@@ -226,7 +231,11 @@ else()
     if (GGML_METAL_HAS_TENSOR_LIB)
         set(AIR_MM_TENSOR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/mul_mm_tensor_tensor.air")
         # the tensor API needs OS 26+
-        set(XC_FLAGS_TENSOR ${XC_FLAGS} -mtargetos=${GGML_METAL_TARGET_OS}26.0${METAL_TARGET_SIM})
+        set(METAL_OS_MIN_TENSOR 26.0)
+        if (METAL_OS_MIN VERSION_GREATER 26.0)
+            set(METAL_OS_MIN_TENSOR ${METAL_OS_MIN})
+        endif()
+        set(XC_FLAGS_TENSOR ${XC_FLAGS} -mtargetos=${GGML_METAL_TARGET_OS}${METAL_OS_MIN_TENSOR}${METAL_TARGET_SIM})
         add_custom_command(
             OUTPUT ${AIR_MM_TENSOR}
             COMMAND xcrun -sdk ${METAL_SDK} metal ${XC_FLAGS_TENSOR} -DGGML_METAL_HAS_TENSOR -DGGML_METAL_HAS_BF16 -I ${CMAKE_RUNTIME_OUTPUT_DIRECTORY} -c ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/kernels/mul_mm_tensor.metal -o ${AIR_MM_TENSOR}

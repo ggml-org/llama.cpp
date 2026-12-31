@@ -1535,6 +1535,7 @@ private:
         try {
             decision.init(model_tgt);
             decision.n_spans_max = llama_n_spans_max(ctx_tgt);
+            decision.causal_attn = llama_get_causal_attn(ctx_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
@@ -7715,8 +7716,8 @@ void server_routes::init_routes() {
     // same with handle_chat_completions, but without inference part
     this->post_apply_template = [this](const server_http_req & req) {
         auto res = create_response();
-        std::vector<raw_buffer> files; // dummy, unused
-        common_chat_session session;   // dummy, unused
+        std::vector<raw_buffer> files;
+        common_chat_session session;
         json body = json::parse(req.body);
         if (has_disallowed_mongrelkv_fields(body)) {
             res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
@@ -7728,6 +7729,12 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // /completion uses the server marker, while chat uses a fresh marker for each request.
+        if (!files.empty()) {
+            std::string prompt = data.at("prompt");
+            string_replace_all(prompt, session.media_marker(), get_media_marker());
+            data.at("prompt") = std::move(prompt);
+        }
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };
