@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -794,6 +795,66 @@ struct case_noalloc : ctx_test {
     }
 };
 
+// Alternate embedding and token inputs like DFlash2, using the same small model for both contexts.
+struct case_draft_reuse : ctx_test {
+    const char * name() const override { return "draft_reuse"; }
+
+    const char * description() const override {
+        return "a full draft block reuses its graph across a full embedding injection";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        if (llama_arch_from_string(arch_name) != LLM_ARCH_LLAMA) {
+            return "uses the llama test model";
+        }
+        if (llama_model_n_devices(mr.model) > 1 || mr.params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            return "requires single-device graph arenas";
+        }
+        for (const char * key : { "LLAMA_GRAPH_ARENAS_DISABLE", "LLAMA_GRAPH_REUSE_DISABLE" }) {
+            const char * value = std::getenv(key);
+            if (value && std::atoi(value)) {
+                return "graph reuse or arenas disabled";
+            }
+        }
+        return {};
+    }
+
+    case_result run(model_run & mr) const override {
+        constexpr llama_pos block = 4;
+        auto params = common_context_params_to_llama(mr.params);
+        params.n_ctx     = 256;
+        params.n_seq_max = 1;
+        params.n_batch   = block;
+        params.n_ubatch  = block;
+
+        auto tgt = init_ctx(mr.model, params, 0);
+        CTX_REQUIRE(tgt, "failed to create target context");
+        params.ctx_other = tgt.get();
+        auto dft = init_ctx(mr.model, params, 0);
+        CTX_REQUIRE(dft, "failed to create draft context");
+        llama_set_embeddings_nextn(dft.get(), true, false);
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        std::vector<float> embd(llama_model_n_embd_inp(mr.model), 0.0f);
+        for (int step = 0; step < 2; ++step) {
+            const llama_pos pos = 2*step*block;
+            common_batch batch(dft.get());
+            for (llama_pos i = pos; i < pos + block; ++i) {
+                batch.add_embd({ embd.data(), 1, embd.size() }, &i, 0, false);
+            }
+            CTX_REQUIRE(llama_process(dft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "injection failed");
+            const int32_t reused = llama_perf_context(dft.get()).n_reused;
+            CTX_REQUIRE(decode_gen(dft.get(), n_vocab, 0, pos + block, pos + 2*block), "draft failed");
+            if (step > 0) {
+                CTX_REQUIRE(llama_perf_context(dft.get()).n_reused == reused + 1, "full draft graph was rebuilt");
+            }
+        }
+        return case_result::pass();
+    }
+};
+
 struct case_comp_padding : ctx_test {
     const char * name() const override { return "comp_padding"; }
 
@@ -868,6 +929,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
+    cases.push_back(std::make_unique<case_draft_reuse>());
     cases.push_back(std::make_unique<case_comp_padding>());
 
     return cases;

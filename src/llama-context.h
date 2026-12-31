@@ -507,10 +507,9 @@ private:
 
     // The arenas of the most recently used graph topologies (llm_graph_params::allow_reuse), up to gf_res_max of them.
     // Each one keeps its graph and, through the graph, its CUDA graphs. When all are taken, the least recently used
-    // arena takes the new topology. An arena for ubatches smaller than n_ubatch also gets its own scheduler, which
-    // shares the compute buffers of the main one, so alternating ubatch shapes (speculative decoding, several
-    // sequences) keep their graphs allocated and reuse them instead of rebuilding and re-splitting them at every
-    // change. Full ubatches (prefill) use the main scheduler.
+    // arena takes the new topology. Small ubatches and draft token blocks get their own schedulers that share
+    // the compute buffers of the main one. Alternating topologies can then reuse their allocated graphs.
+    // Full prefill ubatches use the main scheduler.
     struct gf_res_arena {
         llm_graph_result_ptr   res;
         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology

@@ -2396,9 +2396,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto & arena = get_gf_res_prev(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
 
-    // full ubatches use the main scheduler. Backend samplers also stay on it so that only the last graph can
-    // be reused: build_sampling() replaces the sampler input tensors each time it builds a graph.
-    const bool on_main = !gf_res_scheds || !sampling.samplers.empty() || ubatch.n_tokens >= cparams.n_ubatch;
+    // A draft block can fill the ubatch and alternate with a full injection of target features.
+    // Keep the token graph on its own scheduler so the injection does not displace it.
+    const bool draft_block = ctx_parent && ubatch.token && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+
+    // Backend samplers stay on the main scheduler: build_sampling() replaces their input tensors on each graph build.
+    const bool on_main = !gf_res_scheds || !sampling.samplers.empty() || (ubatch.n_tokens >= cparams.n_ubatch && !draft_block);
 
     if (!on_main && !arena.sched) {
         // graph_max_nodes() is an upper bound that is much larger than most graphs, and each scheduler allocates host
