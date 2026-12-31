@@ -57,7 +57,6 @@ struct common_speculative_tree_node {
     llama_token token  = LLAMA_TOKEN_NULL;
     int32_t     parent = -1; // -1 = anchor root, else index in [0, N-1]
     int32_t     depth  = 0;
-    float       q_prob = 1.0f;
 };
 
 struct common_speculative_draft_params {

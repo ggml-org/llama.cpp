@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
-#include <random>
 #include <string>
 #include <vector>
 #include <utility>
@@ -173,7 +172,6 @@ int main(int argc, char ** argv) {
 
     llama_tokens draft;
     std::vector<common_speculative_tree_node> draft_tree;
-    std::mt19937 tree_rng(params.sampling.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : params.sampling.seed);
     bool tree_seqs_inited = false;
     const int32_t max_tree_seqs = std::min((int32_t) params.n_parallel, 32);
 
@@ -247,6 +245,13 @@ int main(int argc, char ** argv) {
                 if (n_leaves > max_tree_seqs) {
                     LOG_WRN("%s: tree has %d leaves (max %d), falling back to linear verification\n",
                             __func__, n_leaves, max_tree_seqs);
+                    if (tree_seqs_inited) {
+                        auto * mem_tgt = llama_get_memory(ctx_tgt);
+                        for (int32_t s = 1; s < max_tree_seqs; ++s) {
+                            llama_memory_seq_rm(mem_tgt, (llama_seq_id) s, -1, -1);
+                        }
+                        tree_seqs_inited = false;
+                    }
                     draft_tree.clear();
                 } else {
                     for (int32_t u = n_nodes - 1; u >= 0; --u) {
@@ -282,86 +287,25 @@ int main(int argc, char ** argv) {
                         break;
                     }
 
-                    // walk tree: greedy when temp <= 0, lossless O(1)-Z rejection sampling otherwise
-                    const bool sample_tree = params.sampling.temp > 0.0f;
-                    std::uniform_real_distribution<double> u01(0.0, 1.0);
-                    std::vector<double>      p_res;
-                    std::vector<llama_token> seen_toks;
+                    // target-first exact matching: unbiased for any sampler chain since the tree is deterministic
                     std::vector<int32_t>     acc_rows = { 0 };
                     std::vector<llama_pos>   acc_pos  = { n_past };
                     std::vector<llama_token> ids;
                     int32_t cur = 0; // batch index (0 = anchor, 1+u = node u)
 
                     while (true) {
-                        const llama_token id_tgt = common_sampler_sample(smpl.get(), ctx_tgt, cur, sample_tree);
-                        int32_t     hit = -1;
-                        llama_token tok = id_tgt;
+                        const llama_token id_tgt = common_sampler_sample(smpl.get(), ctx_tgt, cur);
+                        common_sampler_accept(smpl.get(), id_tgt, true);
 
-                        if (!sample_tree) {
-                            for (int32_t u = 0; u < n_nodes; ++u) {
-                                if (draft_tree[u].parent == cur - 1 && draft_tree[u].token == id_tgt) {
-                                    hit = u;
-                                    break;
-                                }
-                            }
-                        } else {
-                            const auto * cur_p = common_sampler_get_candidates(smpl.get(), true);
-                            p_res.resize(cur_p->size);
-                            double z_mass = 0.0;
-                            for (size_t k = 0; k < cur_p->size; ++k) {
-                                p_res[k] = (double) cur_p->data[k].p;
-                                z_mass  += p_res[k];
-                            }
-
-                            seen_toks.clear();
-                            if (z_mass > 0.0) {
-                                for (int32_t u = 0; u < n_nodes; ++u) {
-                                    if (draft_tree[u].parent != cur - 1) {
-                                        continue;
-                                    }
-                                    const llama_token tk = draft_tree[u].token;
-                                    if (std::find(seen_toks.begin(), seen_toks.end(), tk) != seen_toks.end()) {
-                                        continue;
-                                    }
-                                    seen_toks.push_back(tk);
-
-                                    int64_t k_idx = -1;
-                                    for (size_t k = 0; k < cur_p->size; ++k) {
-                                        if (cur_p->data[k].id == tk) {
-                                            k_idx = (int64_t) k;
-                                            break;
-                                        }
-                                    }
-
-                                    const double qv = std::max(1e-12, (double) draft_tree[u].q_prob);
-                                    const double pu = k_idx >= 0 ? p_res[k_idx] : 0.0;
-                                    if (u01(tree_rng) < std::min(1.0, (pu / z_mass) / qv)) {
-                                        hit = u;
-                                        tok = tk;
-                                        break;
-                                    } else if (k_idx >= 0) {
-                                        const double delta = std::min(pu, qv * z_mass);
-                                        p_res[k_idx] = std::max(0.0, pu - delta);
-                                        z_mass       = std::max(1e-12, z_mass - delta);
-                                    }
-                                }
-                            }
-
-                            if (hit < 0 && z_mass > 0.0 && cur_p->size > 0) {
-                                double r = u01(tree_rng) * z_mass;
-                                tok = cur_p->data[cur_p->size - 1].id;
-                                for (size_t k = 0; k < cur_p->size; ++k) {
-                                    r -= p_res[k];
-                                    if (r <= 0.0) {
-                                        tok = cur_p->data[k].id;
-                                        break;
-                                    }
-                                }
+                        int32_t hit = -1;
+                        for (int32_t u = 0; u < n_nodes; ++u) {
+                            if (draft_tree[u].parent == cur - 1 && draft_tree[u].token == id_tgt) {
+                                hit = u;
+                                break;
                             }
                         }
 
-                        common_sampler_accept(smpl.get(), tok, true);
-                        ids.push_back(tok);
+                        ids.push_back(id_tgt);
                         if (hit < 0 || (int32_t) ids.size() > n_draft_max) {
                             break;
                         }

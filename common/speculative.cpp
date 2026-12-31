@@ -1816,11 +1816,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
 
                 const float tau_rank = 1.5f;
-                const float tau_q    = dp.temp > 0.0f ? dp.temp : 1.0f;
 
                 struct cand_node {
                     float       cum_lp;
-                    float       q_prob;
                     int32_t     parent;
                     int32_t     depth;
                     int32_t     k_idx;
@@ -1830,28 +1828,23 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 std::vector<cand_node> frontier;
                 frontier.reserve((size_t) dp.tree_max_nodes * top_k);
                 std::vector<float> p_rank(top_k);
-                std::vector<float> p_q(top_k);
 
                 auto push_children = [&](int32_t par_node, int32_t d, int32_t prev_k, float par_lp) {
                     const float * row = lattice + (size_t) (beg + 1 + d) * n_embd_dec;
                     const float * sc  = row + top_k + (size_t) prev_k * top_k;
                     const float   mx  = *std::max_element(sc, sc + top_k);
 
-                    float sm_r = 0.0f;
-                    float sm_q = 0.0f;
+                    float sm = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         p_rank[k] = std::exp((sc[k] - mx) / tau_rank);
-                        sm_r     += p_rank[k];
-                        p_q[k]    = std::exp((sc[k] - mx) / tau_q);
-                        sm_q     += p_q[k];
+                        sm       += p_rank[k];
                     }
-                    if (sm_r <= 0.0f || sm_q <= 0.0f) {
+                    if (sm <= 0.0f) {
                         return;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
-                        const float pr = p_rank[k] / sm_r;
-                        const float pq = p_q[k] / sm_q;
-                        frontier.push_back({ par_lp + std::log(std::max(1e-12f, pr)), pq, par_node, d, k, (llama_token) row[k] });
+                        const float pr = p_rank[k] / sm;
+                        frontier.push_back({ par_lp + std::log(std::max(1e-12f, pr)), par_node, d, k, (llama_token) row[k] });
                     }
                 };
 
@@ -1865,7 +1858,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     frontier.pop_back();
 
                     const int32_t u = (int32_t) tree.size();
-                    tree.push_back({ best.tok, best.parent, best.depth, best.q_prob });
+                    tree.push_back({ best.tok, best.parent, best.depth });
 
                     if (best.depth + 1 < n_depth) {
                         push_children(u, best.depth + 1, best.k_idx, best.cum_lp);
