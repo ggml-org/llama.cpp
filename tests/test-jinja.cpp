@@ -1507,6 +1507,28 @@ static void test_filters(testing & t) {
         "xyz"
     );
 
+    test_template(t, "sort with attribute=none",
+        "{{ [3, 1, 2]|sort(attribute=none)|join(',') }}|{{ [3, 1, 2]|sort(false, false, none)|join(',') }}|"
+        "{{ ['b', 'A', 'a']|sort(reverse=true, attribute=none)|join(',') }}|"
+        "{{ ['b', 'A', 'a']|sort(case_sensitive=true, attribute=none)|join(',') }}",
+        json::object(),
+        "1,2,3|1,2,3|b,A,a|A,a,b"
+    );
+
+    test_template(t, "unique with attribute=none",
+        "{{ [2, 1, 2]|unique(attribute=none)|join(',') }}|{{ [2, 1, 2]|unique(false, none)|join(',') }}|"
+        "{{ ['a', 'A', 'b']|unique(attribute=none)|join(',') }}|"
+        "{{ ['a', 'A', 'b']|unique(case_sensitive=true, attribute=none)|join(',') }}",
+        json::object(),
+        "2,1|2,1|a,b|a,A,b"
+    );
+
+    test_template(t, "join with attribute=none",
+        "{{ [1, 2, 3]|join(',', attribute=none) }}|{{ [1, 2, 3]|join(',', none) }}",
+        json::object(),
+        "1,2,3|1,2,3"
+    );
+
     test_template(t, "join",
         "{{ items|join(', ') }}",
         {{"items", json::array({"a", "b", "c"})}},
@@ -3171,6 +3193,46 @@ static void test_array_methods(testing & t) {
         })}},
         "{\"k\": \"B\"}"
     );
+
+    test_template(t, "array|sum with attribute=none",
+        "{{ [1, 2, 3]|sum(attribute=none) }},{{ [1, 2, 3]|sum(none, 10) }},{{ []|sum(attribute=none) }}",
+        json::object(),
+        "6,16,0"
+    );
+
+    test_template(t, "array|min and max with attribute=none",
+        "{{ [3, 1, 2]|min(attribute=none) }},{{ [3, 1, 2]|min(false, none) }},"
+        "{{ [1, 3, 2]|max(attribute=none) }},{{ [1, 3, 2]|max(false, none) }},"
+        "{{ ['B', 'a']|min(case_sensitive=true, attribute=none) }},"
+        "{{ ['B', 'a']|max(case_sensitive=true, attribute=none) }}",
+        json::object(),
+        "1,1,3,3,B,a"
+    );
+
+    test_template(t, "array|map with attribute=none",
+        "{{ [{'a': 1}, {}]|map(attribute=none)|list|tojson }}|"
+        "{{ [{'a': 1}, {}]|map(attribute=none, default='x')|list|tojson }}|"
+        "{{ [1, 2]|map(attribute=missing, default='x')|list|tojson }}",
+        json::object(),
+        "[{\"a\": 1}, {}]|[{\"a\": 1}, {}]|[\"x\", \"x\"]"
+    );
+
+    test_template_error(t, "array|map rejects default without attribute",
+        "{{ [1, 2]|map(default='x') }}",
+        "map: requires a filter or attribute argument"
+    );
+
+    test_template_error(t, "array|map rejects unknown keyword",
+        "{{ [{'a': 1}]|map(attribute='a', typo='x') }}",
+        "unexpected keyword argument 'typo'"
+    );
+
+    for (const std::string filter : {"sort", "min", "max", "unique"}) {
+        test_template_error(t, filter + " rejects unknown keyword",
+            "{{ [1, 2]|" + filter + "(typo='x') }}",
+            "unexpected keyword argument 'typo'"
+        );
+    }
 
     test_template(t, "array|map with filter int materialized",
         "{{ arr|map('int')|list|join(',') }}",
