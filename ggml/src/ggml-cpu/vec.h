@@ -1739,6 +1739,32 @@ inline static void ggml_vec_sum_bf16_ggf(const int n, float * s, const ggml_bf16
 
 inline static void ggml_vec_max_f32(const int n, float * s, const float * x) {
 #ifndef GGML_USE_ACCELERATE
+#if defined(__riscv_v)
+    if (n >= 32) {
+        const size_t vlmax = __riscv_vsetvlmax_e32m4();
+        vfloat32m4_t vmax = __riscv_vfmv_v_f_f32m4(-INFINITY, vlmax);
+        int i = 0;
+        while (i < n) {
+            const size_t vl = __riscv_vsetvl_e32m4(n - i);
+            const vfloat32m4_t v = __riscv_vle32_v_f32m4(x + i, vl);
+            if (__riscv_vfirst_m_b8(__riscv_vmfne_vv_f32m4_b8(v, v, vl), vl) >= 0) {
+                break;
+            }
+            vmax = __riscv_vfmax_vv_f32m4_tu(vmax, vmax, v, vl);
+            i += vl;
+        }
+
+        // Preserve the scalar MAX order for NaNs and signed zero.
+        if (i == n) {
+            const vfloat32m1_t init = __riscv_vfmv_v_f_f32m1(-INFINITY, 1);
+            const float result = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(vmax, init, vlmax));
+            if (result != 0.0f) {
+                *s = result;
+                return;
+            }
+        }
+    }
+#endif
     float max = -INFINITY;
     for (int i = 0; i < n; ++i) {
         max = MAX(max, x[i]);
