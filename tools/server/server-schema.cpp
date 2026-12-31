@@ -276,7 +276,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     // handle both "json_schema" and "grammar"
     add((new field_json("json_schema"))
         ->add_alias("grammar")
-        ->set_desc("Set a JSON schema (json_schema) or GBNF grammar string (grammar) for constrained generation. json_schema takes precedence if both are provided")
+        ->set_desc("Set a JSON schema (json_schema) or GBNF grammar string (grammar) for constrained generation. json_schema is used only when grammar is omitted or null")
         ->set_handler([&](field_eval_context & ctx, const json & data) {
             auto & params = ctx.params;
             if (has_value(data, "json_schema") && !has_value(data, "grammar")) {
