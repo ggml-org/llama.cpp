@@ -264,7 +264,10 @@ extern "C" {
         // slots above upstream types; type_traits is sized to COUNT (144) with 44..141 unused.
         GGML_TYPE_PQ2_0 = 142,
         GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        GGML_TYPE_PQ2_0M = 144, // Prism-private pq2_0 with per-block min, group 128
+        GGML_TYPE_PQ1_0 = 145,  // Prism-private binary, group 64 (sign bit per weight)
+        GGML_TYPE_PTQ1_G = 146, // Prism-private ternary with per-16 gains, group 128
+        GGML_TYPE_COUNT   = 147,
     };
 
     // [TAG_GGML_PREC]

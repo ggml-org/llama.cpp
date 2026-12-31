@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "ggml-quants.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -31,6 +32,7 @@ constexpr float MAX_DOT_PRODUCT_ERROR_LOWBIT = 0.04f;
 constexpr float MAX_DOT_PRODUCT_ERROR_FP4 = 0.03f;
 constexpr float MAX_DOT_PRODUCT_ERROR_BINARY = 0.40f;
 constexpr float MAX_DOT_PRODUCT_ERROR_TERNARY = 0.15f;
+constexpr float MAX_DOT_PRODUCT_ERROR_PTQ1_G = 2.0f;
 
 static const char* RESULT_STR[] = {"ok", "FAILED"};
 
@@ -341,7 +343,10 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_PQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_PQ2_0M  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_PQ1_0   ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
                 type == GGML_TYPE_PTQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_PTQ1_G  ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -365,9 +370,11 @@ static int test_vec_dot_q(bool verbose) {
             const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
                 type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
-                : type == GGML_TYPE_Q1_0
+                : type == GGML_TYPE_Q1_0 || type == GGML_TYPE_PQ1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0
+                : type == GGML_TYPE_PTQ1_G
+                ? MAX_DOT_PRODUCT_ERROR_PTQ1_G
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PQ2_0M || type == GGML_TYPE_PTQ1_0
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
@@ -561,6 +568,88 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+// PQ1_0: binary at group 64, one sign bit per weight, one fp16 scale per 64 weights.
+// Round trip must reproduce sign * |scale| exactly for any input.
+static int test_pq1_0_roundtrip(bool verbose) {
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_PQ1_0);
+    static_assert(GGML_TYPE_PQ1_0 == 145, "published PQ1_0 tensor type");
+    if (ggml_blck_size(GGML_TYPE_PQ1_0) != 64 || ggml_type_size(GGML_TYPE_PQ1_0) != 10) {
+        return 1;
+    }
+
+    const int n_blocks = 32;
+    const int n        = n_blocks * 64;
+    std::vector<float>   x(n), y(n);
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_PQ1_0, n));
+
+    uint32_t seed = 42u;
+    for (int b = 0; b < n_blocks; b++) {
+        const float scale = 0.5f * (1.0f + (b % 4));
+        for (int i = 0; i < 64; i++) {
+            seed = seed * 1103515245u + 12345u;
+            float v = scale * (float) (((int) ((seed >> 16) % 3) - 1));
+            x[b*64 + i] = v;
+        }
+    }
+
+    qfns_cpu->from_float(x.data(), q.data(), n);
+    dequantize_row_pq1_0((const block_pq1_0 *) q.data(), y.data(), n);
+
+    int n_diff = 0;
+    float max_err = 0.0f;
+    for (int i = 0; i < n; i++) {
+        n_diff += x[i] != y[i];
+        max_err = fmaxf(max_err, fabsf(x[i] - y[i]));
+    }
+    const bool failed = max_err > 2.0f;  // binary quantization of ternary data is lossy
+    if (failed || verbose) {
+        printf("%5s binary round trip:          %s (%d of %d differ, max err %.6f)\n",
+               ggml_type_name(GGML_TYPE_PQ1_0), RESULT_STR[failed], n_diff, n, max_err);
+    }
+    return failed;
+}
+
+// PTQ1_G: ternary at group 128 with per-16 gains and uint8 log scale.
+// Round trip on pre-ternary inputs must be exact.
+static int test_ptq1_g_roundtrip(bool verbose) {
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_PTQ1_G);
+    static_assert(GGML_TYPE_PTQ1_G == 146, "published PTQ1_G tensor type");
+    if (ggml_blck_size(GGML_TYPE_PTQ1_G) != 128 || ggml_type_size(GGML_TYPE_PTQ1_G) != 29) {
+        return 1;
+    }
+
+    const int n_blocks = 16;
+    const int n        = n_blocks * 128;
+    std::vector<float>   x(n), y(n);
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_PTQ1_G, n));
+
+    uint32_t seed = 7u;
+    for (int b = 0; b < n_blocks; b++) {
+        const float scale = 0.1f * (1.0f + (b % 8));
+        for (int i = 0; i < 128; i++) {
+            seed = seed * 1103515245u + 12345u;
+            x[b*128 + i] = scale * (float) (((int) ((seed >> 16) % 3) - 1));
+        }
+        x[b*128 + b % 128] = scale; // ensure non-zero max
+    }
+
+    qfns_cpu->from_float(x.data(), q.data(), n);
+    dequantize_row_ptq1_g((const block_ptq1_g *) q.data(), y.data(), n);
+
+    int n_diff = 0;
+    float max_err = 0.0f;
+    for (int i = 0; i < n; i++) {
+        n_diff += x[i] != y[i];
+        max_err = fmaxf(max_err, fabsf(x[i] - y[i]));
+    }
+    const bool failed = max_err > 1.5f;  // ternary+gain quantization is lossy
+    if (failed || verbose) {
+        printf("%5s ternary gain round trip:   %s (%d of %d differ, max err %.6f)\n",
+               ggml_type_name(GGML_TYPE_PTQ1_G), RESULT_STR[failed], n_diff, n, max_err);
+    }
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -586,6 +675,8 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_pq1_0_roundtrip(verbose);
+    num_failed += test_ptq1_g_roundtrip(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

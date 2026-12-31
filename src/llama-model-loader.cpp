@@ -43,6 +43,9 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
         case LLAMA_FTYPE_MOSTLY_PQ2_0: name = LLAMA_FTYPE_PREFIX "PQ2_0 - 2.13 bpw (group 128)"; break;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0: name = LLAMA_FTYPE_PREFIX "PTQ1_0 - 1.75 bpw ternary (group 128)"; break;
+        case LLAMA_FTYPE_MOSTLY_PQ2_0M: name = LLAMA_FTYPE_PREFIX "PQ2_0M - 2.13 bpw quantization (group 128, Prism)"; break;
+        case LLAMA_FTYPE_MOSTLY_PQ1_0:   name = LLAMA_FTYPE_PREFIX "PQ1_0 - 1.25 bpw binarization (group 64, Prism)"; break;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_G:  name = LLAMA_FTYPE_PREFIX "PTQ1_G - 1.81 bpw ternarization (group 128, Prism)"; break;
         case LLAMA_FTYPE_MOSTLY_PQ2_0_LEGACY: name = LLAMA_FTYPE_PREFIX "PQ2_0 - 2.13 bpw (group 128, legacy ftype)"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
@@ -877,6 +880,9 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
             case GGML_TYPE_PQ2_0: ftype = LLAMA_FTYPE_MOSTLY_PQ2_0; break;
+            case GGML_TYPE_PQ2_0M: ftype = LLAMA_FTYPE_MOSTLY_PQ2_0M; break;
+            case GGML_TYPE_PQ1_0:   ftype = LLAMA_FTYPE_MOSTLY_PQ1_0;   break;
+            case GGML_TYPE_PTQ1_G:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_G;  break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

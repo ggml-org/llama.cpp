@@ -3763,6 +3763,7 @@ llama_test_moe_cache_host_info llama_moe_cache::host_info() const {
     res.fallback      = pimpl->stats_host.fallback_experts;
     res.large_hits    = pimpl->stats_tier.hits;
     res.large_misses  = pimpl->stats_tier.misses;
+    return res;
 	}
 void llama_moe_cache::set_moe_residency(llama_moe_residency * residency) {
     pimpl->residency = residency;

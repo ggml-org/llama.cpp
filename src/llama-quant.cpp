@@ -489,7 +489,10 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_PTQ1_0:
-        case GGML_TYPE_PQ2_0: return GGML_TYPE_Q4_0;
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PQ2_0M: return GGML_TYPE_Q4_0;
+        case GGML_TYPE_PQ1_0:   return GGML_TYPE_Q4_0;
+        case GGML_TYPE_PTQ1_G:  return GGML_TYPE_Q4_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
@@ -3358,6 +3361,9 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
         case LLAMA_FTYPE_MOSTLY_PQ2_0: return GGML_TYPE_PQ2_0;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0: return GGML_TYPE_PTQ1_0;
+        case LLAMA_FTYPE_MOSTLY_PQ2_0M: return GGML_TYPE_PQ2_0M;
+        case LLAMA_FTYPE_MOSTLY_PQ1_0:   return GGML_TYPE_PQ1_0;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_G:  return GGML_TYPE_PTQ1_G;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
 
