@@ -136,8 +136,15 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    ggml_tensor * unary       = ggml_get_rows(ctx0, logits_rows, candidates);
+
+    // with -sm tensor the lm_head is split by vocab and no device has full logits rows: pick the candidates on the CPU
+    ggml_backend_buffer_t buf_head = llama_model_dflash::get_lm_head(g, model)->buffer;
+    if (buf_head && ggml_backend_dev_type(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf_head))) == GGML_BACKEND_DEVICE_TYPE_META) {
+        ggml_backend_sched_set_tensor_backend(g.sched, candidates, g.backend_cpu);
+        ggml_backend_sched_set_tensor_backend(g.sched, unary,      g.backend_cpu);
+    }
+    unary = ggml_reshape_2d(ctx0, unary, top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
