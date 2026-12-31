@@ -2463,7 +2463,11 @@ void quantize_row_ptq1_g(const float * GGML_RESTRICT x, void * GGML_RESTRICT yv,
             trit[16*c + e] = (uint8_t)(t + 1);
         }
     }
-    // Pack trits into PTQ1_0 layout
+    // Pack trits into PTQ1_0 layout, matching quantize_row_ptq1_0_ref exactly:
+    // stage sizes {32,16,8}; `j + c <= sizeof(y->qs)` skips stage 0 (32 > 24) and
+    // covers qs[0..15] with stage 1, qs[16..23] with stage 2. Trit index `ti`
+    // advances sequentially through all 128 trits.
+    size_t ti = 0;
     size_t j = 0;
     for (size_t st = 0; st < 3; ++st) {
         const size_t c = ptq1_0_stages[st];
@@ -2471,7 +2475,7 @@ void quantize_row_ptq1_g(const float * GGML_RESTRICT x, void * GGML_RESTRICT yv,
             for (size_t m = 0; m < c; ++m) {
                 uint8_t q = 0;
                 for (size_t n = 0; n < 5; ++n) {
-                    int xi = trit[j + m + n*c];
+                    int xi = trit[ti++];
                     q *= 3;
                     q += xi;
                 }
@@ -2483,7 +2487,7 @@ void quantize_row_ptq1_g(const float * GGML_RESTRICT x, void * GGML_RESTRICT yv,
     for (size_t h = 0; h < sizeof(y->qh); ++h) {
         uint8_t q = 0;
         for (size_t m = 0; m < 4; ++m) {
-            int xi = trit[h + m*sizeof(y->qh)];
+            int xi = trit[ti++];
             q *= 3;
             q += xi;
         }
