@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import struct
 import sys
 import tempfile
@@ -408,7 +407,6 @@ class GGUFWriter:
             return
 
         tensor.tofile(self.temp_file)
-        self.write_padding(self.temp_file, tensor.nbytes)
 
     def write_padding(self, fp: IO[bytes], n: int, align: int | None = None) -> None:
         pad = GGUFWriter.ggml_pad(n, align if align is not None else self.data_alignment) - n
@@ -494,11 +492,19 @@ class GGUFWriter:
                     self.write_padding(fout, ti.nbytes)
                     ti.tensor = None
         else:
-            self.temp_file.seek(0)
-
-            shutil.copyfileobj(self.temp_file, self.fout[0 if not self.small_first_shard else 1])
+            with self.temp_file as temp_file:
+                temp_file.seek(0)
+                for fout, tensors in zip(self.fout, self.tensors):
+                    for name, ti in tensors.items():
+                        remaining = ti.nbytes
+                        while remaining:
+                            chunk = temp_file.read(min(remaining, 1024 * 1024))
+                            if not chunk:
+                                raise ValueError(f"Unexpected end of temporary file while reading tensor {name!r}")
+                            fout.write(chunk)
+                            remaining -= len(chunk)
+                        self.write_padding(fout, ti.nbytes)
             self.flush()
-            self.temp_file.close()
 
         self.state = WriterState.WEIGHTS
 
