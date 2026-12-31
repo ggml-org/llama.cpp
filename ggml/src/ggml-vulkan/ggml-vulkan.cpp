@@ -4147,10 +4147,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                  disable_robustness, require_full_subgroups, required_subgroup_size, true);
     };
 
-#define OCP_DMMV_SHADERS(NAME, REDUC) (device->ocp_fp4 ? NAME ## _ocp[REDUC] : NAME[REDUC])
+#define OCP_DMMV_SHADERS(NAME, REDUC) (*(device->ocp_fp4 ? &NAME ## _ocp[REDUC] : &NAME[REDUC]))
 
-#define FP8_DMMV_SHADERS(NAME, REDUC) (device->float8_native ? NAME ## _native[REDUC] : NAME[REDUC])
-#define BF16_DMMV_SHADERS(NAME, REDUC) (device->bf16_native ? NAME ## _native[REDUC] : NAME[REDUC])
+#define FP8_DMMV_SHADERS(NAME, REDUC) (*(device->float8_native ? &NAME ## _native[REDUC] : &NAME[REDUC]))
+#define BF16_DMMV_SHADERS(NAME, REDUC) (*(device->bf16_native ? &NAME ## _native[REDUC] : &NAME[REDUC]))
 
     // Intel spills registers with more than 4 B columns per pass for some types
     const uint32_t dmmv_col_chunk = device->vendor_id == VK_VENDOR_ID_INTEL ? 4 : 8;
