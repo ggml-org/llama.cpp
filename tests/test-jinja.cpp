@@ -2259,6 +2259,11 @@ static void test_macros(testing & t) {
         json::object(),
         "x-z"
     );
+
+    test_template_error(t, "macro keyword argument missing earlier required parameter",
+        "{% macro f(a, b) %}{{ a }}-{{ b }}{% endmacro %}{{ f(b=2) }}",
+        "Not enough arguments provided to 'f'"
+    );
 }
 
 static void test_namespace(testing & t) {
