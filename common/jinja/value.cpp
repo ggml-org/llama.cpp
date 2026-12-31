@@ -17,6 +17,8 @@
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 
 #define FILENAME "jinja-value"
 
@@ -83,54 +85,90 @@ void func_args::ensure_kwargs(std::initializer_list<const char *> names) const {
     }
 }
 
+static int64_t adjust_slice_bound(
+        std::optional<int64_t> bound,
+        int64_t default_val,
+        int64_t len,
+        int64_t min_val,
+        int64_t max_val) {
+    if (!bound.has_value()) {
+        return default_val;
+    }
+    int64_t val = *bound;
+    if (val < 0) {
+        val += len;
+    }
+    return std::clamp(val, min_val, max_val);
+}
+
+static std::optional<int64_t> slice_arg_to_int(const value & val) {
+    if (val->is_none()) {
+        return std::nullopt;
+    }
+    if (!is_val<value_int>(val) && !is_val<value_bool>(val)) {
+        throw raised_exception("slice indices must be integers or None, got " + val->type());
+    }
+    return val->as_int();
+}
+
 /**
  * Function that mimics Python's array slicing.
  */
 template<typename T>
-static T slice(const T & array, int64_t start, int64_t stop, int64_t step = 1) {
-    int64_t len = static_cast<int64_t>(array.size());
-    int64_t direction = (step > 0) ? 1 : ((step < 0) ? -1 : 0);
+static T slice(const T & array, std::optional<int64_t> start, std::optional<int64_t> stop, int64_t step = 1) {
+    if (step == 0) {
+        throw raised_exception("slice step cannot be zero");
+    }
+    const int64_t len = static_cast<int64_t>(array.size());
     int64_t start_val = 0;
-    int64_t stop_val = 0;
-    if (direction >= 0) {
-        start_val = start;
-        if (start_val < 0) {
-            start_val = std::max(len + start_val, (int64_t)0);
-        } else {
-            start_val = std::min(start_val, len);
-        }
-
-        stop_val = stop;
-        if (stop_val < 0) {
-            stop_val = std::max(len + stop_val, (int64_t)0);
-        } else {
-            stop_val = std::min(stop_val, len);
-        }
+    int64_t stop_val  = 0;
+    if (step > 0) {
+        start_val = adjust_slice_bound(start, 0,   len, 0, len);
+        stop_val  = adjust_slice_bound(stop,  len, len, 0, len);
     } else {
-        start_val = start;
-        if (start_val < 0) {
-            start_val = std::max(len + start_val, (int64_t)0);
-        } else {
-            start_val = std::min(start_val, len - 1);
-        }
+        start_val = adjust_slice_bound(start, len - 1, len, -1, len - 1);
+        stop_val  = adjust_slice_bound(stop,  -1,      len, -1, len - 1);
+    }
 
-        stop_val = stop;
-        if (stop_val < -1) {
-            stop_val = std::max(len + stop_val, (int64_t)-1);
-        } else {
-            stop_val = std::min(stop_val, len - 1);
-        }
-    }
     T result;
-    if (direction == 0) {
-        return result;
-    }
-    for (int64_t i = start_val; direction * i < direction * stop_val; i += step) {
-        if (i >= 0 && i < len) {
-            result.push_back(array[static_cast<size_t>(i)]);
+    if (step > 0 && start_val < stop_val) {
+        const uint64_t ustep = static_cast<uint64_t>(step);
+        const uint64_t count = static_cast<uint64_t>(stop_val - start_val - 1) / ustep + 1;
+        result.reserve(static_cast<size_t>(count));
+        for (uint64_t k = 0; k < count; k++) {
+            result.push_back(array[static_cast<size_t>(static_cast<uint64_t>(start_val) + k * ustep)]);
+        }
+    } else if (step < 0 && start_val > stop_val) {
+        const uint64_t ustep = step == std::numeric_limits<int64_t>::min()
+            ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1
+            : static_cast<uint64_t>(-step);
+        const uint64_t count = static_cast<uint64_t>(start_val - stop_val - 1) / ustep + 1;
+        result.reserve(static_cast<size_t>(count));
+        for (uint64_t k = 0; k < count; k++) {
+            result.push_back(array[static_cast<size_t>(static_cast<uint64_t>(start_val) - k * ustep)]);
         }
     }
     return result;
+}
+
+template<typename T>
+static T slice(const T & array, const func_args & args) {
+    args.ensure_count(2, 4);
+
+    std::optional<int64_t> start = 0;
+    std::optional<int64_t> stop;
+    int64_t step = 1;
+
+    if (args.count() == 2) {
+        stop = slice_arg_to_int(args.get_pos(1));
+    } else {
+        start = slice_arg_to_int(args.get_pos(1));
+        stop  = slice_arg_to_int(args.get_pos(2));
+        if (args.count() == 4) {
+            step = slice_arg_to_int(args.get_pos(3)).value_or(1);
+        }
+    }
+    return slice(array, start, stop, step);
 }
 
 template<typename T>
@@ -1128,33 +1166,12 @@ const func_builtins & value_string_t::get_builtins() const {
             }
         }},
         {"slice", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_string, value_int, value_int, value_int>(true, true, false, false);
-
-            auto arg0 = args.get_pos(1);
-            auto arg1 = args.get_pos(2, mk_val<value_undefined>());
-            auto arg2 = args.get_pos(3, mk_val<value_undefined>());
-
-            int64_t start, stop, step;
-            if (args.count() == 1) {
-                start = 0;
-                stop = arg0->as_int();
-                step = 1;
-            } else if (args.count() == 2) {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = 1;
-            } else {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = arg2->as_int();
-            }
-            if (step == 0) {
-                throw raised_exception("slice step cannot be zero");
-            }
+            args.ensure_count(2, 4);
             auto input = args.get_pos(0);
+            args.ensure_val<value_string>(input);
+
             // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
-            auto sliced = slice(input->as_string().str(), start, stop, step);
+            auto sliced = slice(input->as_string().str(), args);
             auto res = mk_val<value_string>(sliced);
             res->val_str.mark_input_based_on(input->as_string());
             return res;
@@ -1307,32 +1324,11 @@ const func_builtins & value_array_t::get_builtins() const {
             return mk_val<value_int>(static_cast<int64_t>(arr.size()));
         }},
         {"slice", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_array, value_int, value_int, value_int>(true, true, false, false);
+            args.ensure_count(2, 4);
+            auto val = args.get_pos(0);
+            args.ensure_val<value_array>(val);
 
-            auto val  = args.get_pos(0);
-            auto arg0 = args.get_pos(1);
-            auto arg1 = args.get_pos(2, mk_val<value_undefined>());
-            auto arg2 = args.get_pos(3, mk_val<value_undefined>());
-
-            int64_t start, stop, step;
-            if (args.count() == 1) {
-                start = 0;
-                stop = arg0->as_int();
-                step = 1;
-            } else if (args.count() == 2) {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = 1;
-            } else {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = arg2->as_int();
-            }
-            if (step == 0) {
-                throw raised_exception("slice step cannot be zero");
-            }
-            auto arr = slice(val->as_array(), start, stop, step);
+            auto arr = slice(val->as_array(), args);
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
         {"selectattr", select_or_reject<false, true>},
