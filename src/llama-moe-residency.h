@@ -7,9 +7,7 @@
 
 struct llama_model;
 
-// bounded resident cache for mmap-backed MoE expert weights, meant for machines where the experts do not fit in RAM
-// keeps the hottest experts pinned in RAM within a fixed budget and releases the cold ones back to the OS,
-// the released experts stream again from the GGUF file on the next access
+// bounded resident cache for mmap-backed MoE expert weights, meant for machines where the experts do not fit in RAM. Keeps the hottest experts pinned in RAM within a fixed budget and releases the cold ones back to the OS. The released experts stream again from the GGUF file on the next access.
 class llama_moe_residency {
 public:
     llama_moe_residency(const llama_model & model, size_t budget, const char * usage_file = nullptr);

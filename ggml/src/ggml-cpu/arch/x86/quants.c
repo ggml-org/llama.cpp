@@ -1502,9 +1502,7 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
-// PQ2_0 x Q8_0. Values are 2-bit codes q in 0..3, weight (q-1)*d. Split into
-// bit planes: (q-1)*y = b0*y + 2*b1*y - y, each plane summed with the same
-// conditional-negate idiom as q1_0 above. One 128-wide block covers 4 Q8_0 blocks.
+// PQ2_0 x Q8_0. Values are 2-bit codes q in 0..3, weight (q-1)*d. Split into bit planes: (q-1)*y = b0*y + 2*b1*y - y, each plane summed with the same conditional-negate idiom as q1_0 above. One 128-wide block covers 4 Q8_0 blocks.
 void ggml_vec_dot_pq2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK_PQ2_0;
     const int nb = n / qk;

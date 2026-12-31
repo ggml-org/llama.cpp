@@ -213,9 +213,7 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
-// PQ2_0: Prism-private Q2_0 at group size 128. Same 2-bit codec as Q2_0
-// (group 64) but one fp16 scale per 128 weights (~5% smaller). Distinct ggml
-// type (142) so it coexists with upstream's group-64 Q2_0 (type 42).
+// PQ2_0: Prism-private Q2_0 at group size 128. Same 2-bit codec as Q2_0 (group 64) but one fp16 scale per 128 weights (~5% smaller). Distinct ggml type (142) so it coexists with upstream's group-64 Q2_0 (type 42).
 #define QK_PQ2_0 128
 typedef struct {
     ggml_half d;                // delta (scale)
@@ -234,8 +232,7 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0/64 + (QK_PTQ1_0 - 4*QK_PTQ1_0/64)/5, "wrong ptq1_0 block size/padding");
 
-// PQ2_0M: PQ2_0 with per-block min (like Q6_K/Q8_K M variants). Same 2-bit packing,
-// block size 128, but each block stores an fp16 min so the range can be offset from zero.
+// PQ2_0M: PQ2_0 with per-block min (like Q6_K/Q8_K M variants). Same 2-bit packing, block size 128, but each block stores an fp16 min so the range can be offset from zero.
 #define QK_PQ2_0M 128
 typedef struct {
     ggml_half d;                // delta (scale)
@@ -244,9 +241,7 @@ typedef struct {
 } block_pq2_0m;
 static_assert(sizeof(block_pq2_0m) == 2 * sizeof(ggml_half) + QK_PQ2_0M / 4, "wrong pq2_0m block size/padding");
 
-// PQ1_0: Prism-private binary at group size 64. Same codec as Q1_0 (one sign bit per weight,
-// LSB first, one fp16 scale). For weights whose contraction dim is a multiple of 64 but not 128.
-// Block: ggml_half d + 8 bytes qs = 10 bytes/64 weights = 1.25 bpw.
+// PQ1_0: Prism-private binary at group size 64. Same codec as Q1_0 (one sign bit per weight, LSB first, one fp16 scale). For weights whose contraction dim is a multiple of 64 but not 128. Block: ggml_half d + 8 bytes qs = 10 bytes/64 weights = 1.25 bpw.
 #define QK_PQ1_0 64
 typedef struct {
     ggml_half d;                 // delta (scale)
@@ -254,8 +249,7 @@ typedef struct {
 } block_pq1_0;
 static_assert(sizeof(block_pq1_0) == sizeof(ggml_half) + QK_PQ1_0 / 8, "wrong pq1_0 block size/padding");
 
-// PTQ1_G: Group-128 ternary with PTQ1_0 trit layout, eight 2-bit per-16 gain indices,
-// and uint8 log scale 2^((s-128)/24). Block: 24 + 2 + 2 + 1 = 29 bytes/128 weights = 1.8125 bpw.
+// PTQ1_G: Group-128 ternary with PTQ1_0 trit layout, eight 2-bit per-16 gain indices, and uint8 log scale 2^((s-128)/24). Block: 24 + 2 + 2 + 1 = 29 bytes/128 weights = 1.8125 bpw.
 #define QK_PTQ1_G 128
 typedef struct {
     uint8_t qs[(QK_PTQ1_G - 4*QK_PTQ1_G/64)/5];
