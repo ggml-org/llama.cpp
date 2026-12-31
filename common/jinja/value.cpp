@@ -433,13 +433,13 @@ static value select_or_reject(const func_args & args) {
 }
 
 static value default_value(const func_args & args) {
-    args.ensure_count(2, 3);
+    args.ensure_count(1, 3);
     value val_check = args.get_kwarg_or_pos("boolean", 2);
     bool check_bool = val_check->as_bool(); // undefined == false
     bool no_value = check_bool
         ? (!args.get_pos(0)->as_bool())
         : (args.get_pos(0)->is_undefined() || args.get_pos(0)->is_none());
-    return no_value ? args.get_pos(1) : args.get_pos(0);
+    return no_value ? args.get_pos(1, mk_val<value_string>("")) : args.get_pos(0);
 }
 
 static value toobject(const func_args & args) {
