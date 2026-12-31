@@ -29,7 +29,12 @@ set(MTMD_CORE_SOURCES
     mtmd-impl.h
     mtmd-model.h
     mtmd-graph.h
+    mtmd-hw-apple.h
 )
+
+if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    list(APPEND MTMD_CORE_SOURCES mtmd-hw-apple.mm)
+endif()
 
 if (MTMD_VIDEO)
     list(APPEND MTMD_CORE_SOURCES mtmd-helper-video-ffmpeg.cpp)
@@ -131,6 +136,21 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::wuffs vendor::sheredom)
+if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    set_source_files_properties(mtmd-hw-apple.mm PROPERTIES
+        LANGUAGE CXX
+        COMPILE_FLAGS "-x objective-c++ -fobjc-arc -Wno-pedantic"
+        SKIP_UNITY_BUILD_INCLUSION ON
+    )
+    target_link_libraries (mtmd PRIVATE
+        "-framework Foundation"
+        "-framework CoreGraphics"
+        "-framework CoreVideo"
+        "-framework ImageIO"
+        "-framework IOSurface"
+        "-framework Accelerate"
+    )
+endif()
 target_include_directories(mtmd PUBLIC  .)
 target_compile_features   (mtmd PRIVATE cxx_std_17)
 
@@ -220,4 +240,20 @@ if (LLAMA_BUILD_TOOLS)
     set_target_properties(llama-mtmd-debug PROPERTIES OUTPUT_NAME llama-mtmd-debug)
     target_link_libraries(llama-mtmd-debug PRIVATE llama-common mtmd Threads::Threads)
     target_compile_features(llama-mtmd-debug PRIVATE cxx_std_17)
+endif()
+
+if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" AND LLAMA_BUILD_TESTS)
+    add_executable(test-mtmd-hw-apple test-mtmd-hw-apple.mm mtmd-hw-apple.mm)
+    target_include_directories(test-mtmd-hw-apple PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_source_files_properties(test-mtmd-hw-apple.mm mtmd-hw-apple.mm PROPERTIES
+        LANGUAGE CXX
+        COMPILE_FLAGS "-x objective-c++ -fobjc-arc -Wno-pedantic"
+        SKIP_UNITY_BUILD_INCLUSION ON
+    )
+    target_compile_features(test-mtmd-hw-apple PRIVATE cxx_std_17)
+    target_link_libraries(test-mtmd-hw-apple PRIVATE
+        "-framework Foundation" "-framework CoreGraphics" "-framework CoreVideo"
+        "-framework ImageIO" "-framework IOSurface" "-framework Accelerate")
+    add_test(NAME test-mtmd-hw-apple
+        COMMAND test-mtmd-hw-apple ${CMAKE_CURRENT_SOURCE_DIR}/test-1.jpeg)
 endif()
