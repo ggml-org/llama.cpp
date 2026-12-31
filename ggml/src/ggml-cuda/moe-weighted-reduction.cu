@@ -29,7 +29,10 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
     dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
 }
 
-template <typename T> struct moe_vec { static constexpr int n = 16 / sizeof(T); };
+template <typename T> struct alignas(16) moe_vec {
+    static constexpr int n = 16 / sizeof(T);
+    T v[n];
+};
 
 // 16-byte vector path: dim 0 is contiguous, n_embd is a multiple of the vector width,
 // and experts / dst are 16-byte aligned. Op order matches the scalar kernel above.
@@ -40,10 +43,10 @@ static __global__ void moe_weighted_reduction_vec(const T *     __restrict__ exp
                                                   T *           __restrict__ dst,
                                                   const int64_t n_embd,
                                                   const int     n_expert_used) {
-    constexpr int V     = moe_vec<T>::n;
-    const int64_t token = blockIdx.x;
-    const int64_t col   = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * V;
-    if (col >= n_embd) {
+    constexpr int V       = moe_vec<T>::n;
+    const int64_t token   = blockIdx.x;
+    const int64_t vec_col = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (vec_col * V >= n_embd) {
         return;
     }
 
@@ -51,33 +54,30 @@ static __global__ void moe_weighted_reduction_vec(const T *     __restrict__ exp
     const float    first_scale = has_scale ? expert_scale[first_row] : 1.0f;
     const float    first_w     = weights[first_row];
 
-    const int4 raw0 = *reinterpret_cast<const int4 *>(experts + first_row * n_embd + col);
-    const T *  e0   = reinterpret_cast<const T *>(&raw0);
+    const moe_vec<T> e0 = ((const moe_vec<T> *) (experts + first_row * n_embd))[vec_col];
     float sum[V];
 #pragma unroll
     for (int j = 0; j < V; ++j) {
-        sum[j] = (ggml_cuda_cast<float>(e0[j]) * first_scale) * first_w;
+        sum[j] = (ggml_cuda_cast<float>(e0.v[j]) * first_scale) * first_w;
     }
 
     for (int expert = 1; expert < n_expert_used; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float    scale = has_scale ? expert_scale[row] : 1.0f;
-        const float    w     = weights[row];
-        const int4     raw   = *reinterpret_cast<const int4 *>(experts + row * n_embd + col);
-        const T *      e     = reinterpret_cast<const T *>(&raw);
+        const uint64_t   row   = first_row + expert;
+        const float      scale = has_scale ? expert_scale[row] : 1.0f;
+        const float      w     = weights[row];
+        const moe_vec<T> e     = ((const moe_vec<T> *) (experts + row * n_embd))[vec_col];
 #pragma unroll
         for (int j = 0; j < V; ++j) {
-            sum[j] += (ggml_cuda_cast<float>(e[j]) * scale) * w;
+            sum[j] += (ggml_cuda_cast<float>(e.v[j]) * scale) * w;
         }
     }
 
-    int4 out_raw;
-    T *  out_e = reinterpret_cast<T *>(&out_raw);
+    moe_vec<T> out;
 #pragma unroll
     for (int j = 0; j < V; ++j) {
-        out_e[j] = ggml_cuda_cast<T>(sum[j]);
+        out.v[j] = ggml_cuda_cast<T>(sum[j]);
     }
-    *reinterpret_cast<int4 *>(dst + token * n_embd + col) = out_raw;
+    ((moe_vec<T> *) (dst + token * n_embd))[vec_col] = out;
 }
 
 template <typename T>
