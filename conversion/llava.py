@@ -95,6 +95,13 @@ class LlavaVisionModel(MmprojModel):
             if "spatial_merge_size" in self.global_config:
                 self.gguf_writer.add_vision_spatial_merge_size(self.global_config["spatial_merge_size"])
 
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        # keep the token embedding, which is needed to extract [IMG_BREAK]
+        if item[0].endswith("embed_tokens.weight"):
+            return item
+        return super().filter_tensors(item)
+
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         n_head = (
             self.hparams["num_attention_heads"] if not self.is_mistral_format else self.find_vparam(["num_attention_heads"])
