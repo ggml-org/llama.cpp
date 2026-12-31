@@ -1155,8 +1155,7 @@ const func_builtins & value_string_t::get_builtins() const {
             auto input = args.get_pos(0);
             const std::string str = input->as_string().str();
             std::string sliced;
-            if (utf8_length(str) == str.size()) {
-                // every character is one byte
+            if (is_ascii(str)) {
                 sliced = slice(str, start, stop, step);
             } else {
                 for (const auto & c : slice(utf8_chars(str), start, stop, step)) {

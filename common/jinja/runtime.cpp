@@ -564,11 +564,13 @@ value for_statement::execute_impl(context & ctx) const {
 
     if (is_val<value_string>(iterable_val)) {
         const std::string str = iterable_val->as_string().str();
-        const auto str_chars = utf8_chars(str);
         std::vector<value> chars;
-        chars.reserve(str_chars.size());
-        for (const auto & c : str_chars) {
-            chars.push_back(mk_val<value_string>(std::string(c)));
+        chars.reserve(utf8_length(str));
+        size_t pos = 0;
+        while (pos < str.size()) {
+            const size_t size = utf8_char_size(str, pos);
+            chars.push_back(mk_val<value_string>(str.substr(pos, size)));
+            pos += size;
         }
         iterable_val = mk_val<value_array>(std::move(chars));
     }
@@ -1007,9 +1009,7 @@ value member_expression::execute_impl(context & ctx) const {
                         : -1;
                 }
                 if (index >= 0 && static_cast<uint64_t>(index) < len) {
-                    const auto i = static_cast<size_t>(index);
-                    // same length in bytes and characters: every character is one byte
-                    val = mk_val<value_string>(len == str.size() ? str.substr(i, 1) : std::string(utf8_char_at(str, i)));
+                    val = mk_val<value_string>(std::string(utf8_char_at(str, static_cast<size_t>(index))));
                 }
             }
 
