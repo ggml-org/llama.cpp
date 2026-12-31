@@ -2706,6 +2706,9 @@ std::string mongrelkv_model_format_name(const struct llama_model * model, llama_
 }
 
 bool mongrelkv_scope_has_local(uint8_t scope_id) {
+    if (scope_id == MONGRELKV_SCOPE_GENERIC_GLOBAL) {
+        return false;
+    }
     const uint16_t * ids = nullptr;
     size_t n = 0;
     if (!scope_layers(scope_id, ids, n)) {
@@ -3155,15 +3158,25 @@ bool mongrelkv_parse(
         return false;
     }
 
+    const bool is_generic_global = (scope_id == MONGRELKV_SCOPE_GENERIC_GLOBAL);
     const uint16_t * exp_ids = nullptr;
     size_t exp_n_layers = 0;
-    if (!scope_layers(scope_id, exp_ids, exp_n_layers)) {
-        err = "MongrelKV unknown scope_id " + std::to_string(scope_id);
-        return false;
-    }
-    if (static_cast<size_t>(n_layers) != exp_n_layers || exp_n_layers > MONGRELKV_MAX_LAYERS) {
-        err = "MongrelKV n_layers (" + std::to_string(n_layers) + ") does not match scope " + std::to_string(scope_id);
-        return false;
+    if (is_generic_global) {
+        if (n_layers == 0u || static_cast<size_t>(n_layers) > MONGRELKV_MAX_LAYERS) {
+            err = "MongrelKV generic_global n_layers (" + std::to_string(n_layers) + ") must be in [1, " +
+                  std::to_string(MONGRELKV_MAX_LAYERS) + "]";
+            return false;
+        }
+        exp_n_layers = static_cast<size_t>(n_layers);
+    } else {
+        if (!scope_layers(scope_id, exp_ids, exp_n_layers)) {
+            err = "MongrelKV unknown scope_id " + std::to_string(scope_id);
+            return false;
+        }
+        if (static_cast<size_t>(n_layers) != exp_n_layers || exp_n_layers > MONGRELKV_MAX_LAYERS) {
+            err = "MongrelKV n_layers (" + std::to_string(n_layers) + ") does not match scope " + std::to_string(scope_id);
+            return false;
+        }
     }
 
     bool is_v2 = false;
@@ -3196,6 +3209,7 @@ bool mongrelkv_parse(
     size_t pos = MONGRELKV_HEADER_BYTES;
     const size_t desc_sz = is_v2 ? MONGRELKV_V2_DESC_BYTES : MONGRELKV_V1_DESC_BYTES;
     size_t expanded_fp32_bytes = 0;
+    uint16_t prev_layer_id = 0;
 
     for (size_t i = 0; i < exp_n_layers; ++i) {
         size_t desc_end = 0;
@@ -3206,11 +3220,17 @@ bool mongrelkv_parse(
         const uint8_t * d = data + pos;
         const uint16_t layer_id = read_u16_le(d);
         const uint16_t head_dim = read_u16_le(d + 2);
-        if (layer_id != exp_ids[i]) {
+        if (is_generic_global) {
+            if (i > 0u && layer_id <= prev_layer_id) {
+                err = "MongrelKV generic_global layer IDs must be strictly ascending without duplicates";
+                return false;
+            }
+            prev_layer_id = layer_id;
+        } else if (layer_id != exp_ids[i]) {
             err = "MongrelKV layer[" + std::to_string(i) + "] id mismatch";
             return false;
         }
-        const bool exp_global = mongrelkv_is_global_layer(layer_id);
+        const bool exp_global = is_generic_global ? true : mongrelkv_is_global_layer(layer_id);
         if (head_dim == 0 || (head_dim % 2u) != 0 || head_dim > MONGRELKV_MAX_HEAD_DIM) {
             err = "MongrelKV layer " + std::to_string(layer_id) + " invalid head_dim";
             return false;
@@ -4550,13 +4570,27 @@ bool mongrelkv_encode_v2(
         }
     } guard { out_blob, ok };
 
+    const bool is_generic_global = (scope_id == MONGRELKV_SCOPE_GENERIC_GLOBAL);
     const uint16_t * exp_ids = nullptr;
     size_t exp_n_layers = 0;
-    if (!scope_layers(scope_id, exp_ids, exp_n_layers)) {
-        err = "unknown scope_id for MongrelKV v2 encode";
-        return false;
+    if (is_generic_global) {
+        if (layers.empty() || layers.size() > MONGRELKV_MAX_LAYERS) {
+            err = "MongrelKV v2 generic_global layer count must be in [1, " +
+                  std::to_string(MONGRELKV_MAX_LAYERS) + "]";
+            return false;
+        }
+        exp_n_layers = layers.size();
+    } else {
+        if (!scope_layers(scope_id, exp_ids, exp_n_layers)) {
+            err = "unknown scope_id for MongrelKV v2 encode";
+            return false;
+        }
+        if (layers.size() != exp_n_layers) {
+            err = "invalid geometry or layer count for MongrelKV v2 encode";
+            return false;
+        }
     }
-    if (n_kv_heads == 0 || n_tokens == 0 || layers.size() != exp_n_layers) {
+    if (n_kv_heads == 0 || n_tokens == 0) {
         err = "invalid geometry or layer count for MongrelKV v2 encode";
         return false;
     }
@@ -4567,7 +4601,16 @@ bool mongrelkv_encode_v2(
     std::vector<size_t> exp_scales_lens(exp_n_layers, 0);
     for (size_t i = 0; i < exp_n_layers; ++i) {
         const auto & inp = layers[i];
-        if (inp.layer_id != exp_ids[i] || !inp.k_f32 || !inp.v_f32) {
+        if (!inp.k_f32 || !inp.v_f32) {
+            err = "MongrelKV v2 encode null K/V pointer";
+            return false;
+        }
+        if (is_generic_global) {
+            if (i > 0u && inp.layer_id <= layers[i - 1u].layer_id) {
+                err = "MongrelKV v2 generic_global layer IDs must be strictly ascending without duplicates";
+                return false;
+            }
+        } else if (inp.layer_id != exp_ids[i]) {
             err = "MongrelKV v2 encode layer mismatch or null pointer";
             return false;
         }
@@ -4782,6 +4825,39 @@ bool mongrelkv_model_is_compatible(const struct llama_model * model) {
         }
         if ((n_scope_global == 0 || n_scope_global == n_model_global) &&
             (n_scope_swa    == 0 || n_scope_swa    == n_model_swa)) {
+            return true;
+        }
+    }
+
+    // Generic global-only MKKV (scope_id = 8): accept any pure-attention model
+    // (mixed SWA+global like Gemma 4 E2B / 26B-A4B / 31B, or all-global pure-GQA
+    // like Hy-MT3 48L) whose global KV-owning layers fit in MONGRELKV_MAX_LAYERS
+    // and share uniform n_kv_heads with valid head_dim % 32 == 0.
+    // Check geometry across GLOBAL layers only (SWA layers may differ).
+    if (n_model_global > 0u && n_model_global <= MONGRELKV_MAX_LAYERS) {
+        bool     generic_ok      = true;
+        uint32_t common_n_kv     = 0u;
+        uint32_t common_head_dim = 0u;
+        for (uint16_t il : attn_layers) {
+            if (llama_model_is_swa_layer(model, il)) {
+                continue;
+            }
+            const uint32_t n_kv = llama_model_n_head_kv_layer(model, il);
+            const uint32_t hd   = llama_model_n_embd_head_k_layer(model, il);
+            if (n_kv == 0u || n_kv > std::numeric_limits<uint16_t>::max() ||
+                hd == 0u || hd > MONGRELKV_MAX_HEAD_DIM || (hd % 32u) != 0u) {
+                generic_ok = false;
+                break;
+            }
+            if (common_n_kv == 0u) {
+                common_n_kv     = n_kv;
+                common_head_dim = hd;
+            } else if (common_n_kv != n_kv || common_head_dim != hd) {
+                generic_ok = false;
+                break;
+            }
+        }
+        if (generic_ok && common_n_kv > 0u) {
             return true;
         }
     }
@@ -5166,6 +5242,26 @@ bool mongrelkv_inject_into_context(
         std::vector<mkkv_layer_plan> plans(parsed.n_layers);
         std::vector<float> rope_factors;
 
+        uint32_t n_model_global = 0u;
+        uint32_t n_model_swa    = 0u;
+        const int32_t n_model_layer = llama_model_n_layer(model);
+        for (int32_t il = 0; il < n_model_layer; ++il) {
+            if (llama_model_is_recurrent_layer(model, il)) {
+                err = "MKKV attention-only pages cannot be injected into hybrid recurrent models";
+                return false;
+            }
+            if (!llama_model_has_kv_layer(model, il)) {
+                continue;
+            }
+            if (llama_model_is_swa_layer(model, il)) {
+                ++n_model_swa;
+            } else {
+                ++n_model_global;
+            }
+        }
+
+        uint32_t n_page_global = 0u;
+        uint32_t n_page_swa    = 0u;
         for (size_t i = 0; i < parsed.n_layers; ++i) {
             const auto & lv = parsed.layers[i];
             const int32_t il = static_cast<int32_t>(lv.layer_id);
@@ -5184,6 +5280,11 @@ bool mongrelkv_inject_into_context(
             if (parsed.n_kv_heads != model_n_kv || lv.head_dim != model_hd) {
                 err = "MongrelKV layer " + std::to_string(il) + " geometry mismatches loaded model";
                 return false;
+            }
+            if (model_is_global) {
+                ++n_page_global;
+            } else {
+                ++n_page_swa;
             }
 
             auto & pl = plans[i];
@@ -5264,6 +5365,19 @@ bool mongrelkv_inject_into_context(
                             ? MKKV_ZEROCOPY_BF16 : MKKV_NATIVE;
                 }
             }
+        }
+
+        if (n_page_global == 0u) {
+            err = "MongrelKV SWA-only pages are unsupported; global KV layers are required";
+            return false;
+        }
+        if (n_page_global != n_model_global ||
+            (n_page_swa != 0u && n_page_swa != n_model_swa)) {
+            err = "MongrelKV page global/SWA layer count (" + std::to_string(n_page_global) + "/" +
+                  std::to_string(n_page_swa) + ") does not cover loaded model (" +
+                  std::to_string(n_model_global) + "/" + std::to_string(n_model_swa) +
+                  "); 100% global-layer coverage is required";
+            return false;
         }
 
         const auto t_dq0 = std::chrono::steady_clock::now();
@@ -6037,23 +6151,43 @@ bool mongrelkv_extract_from_context(
     llama_synchronize(ctx);
 
     // -----------------------------------------------------------------------
-    // 1. Pure-attention Bolt MKKV v2 extraction
+    // 1. Pure-attention MKKV v2 extraction (Bolt fa_5_11_17_23 or generic_global)
     // -----------------------------------------------------------------------
     if (!llama_memory_supports_hybrid_state(mem)) {
-        const uint16_t lids[4] = {5, 11, 17, 23};
-        const uint32_t n_kv_heads_u32 = llama_model_n_head_kv_layer(model, lids[0]);
-        const uint32_t head_dim_u32   = llama_model_n_embd_head_k_layer(model, lids[0]);
-        if (n_kv_heads_u32 == 0u || n_kv_heads_u32 > std::numeric_limits<uint16_t>::max() ||
-            head_dim_u32 == 0u   || head_dim_u32 > MONGRELKV_MAX_HEAD_DIM) {
-            err = "model layer geometry incompatible with Bolt MKKV extraction";
+        const int32_t n_layer = llama_model_n_layer(model);
+        std::vector<uint16_t> global_lids;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if (llama_model_has_kv_layer(model, il) && !llama_model_is_swa_layer(model, il)) {
+                global_lids.push_back(static_cast<uint16_t>(il));
+            }
+        }
+        if (global_lids.empty() || global_lids.size() > MONGRELKV_MAX_LAYERS) {
+            err = "model global KV layer count (" + std::to_string(global_lids.size()) +
+                  ") unsupported for MKKV extraction (expected 1.." +
+                  std::to_string(MONGRELKV_MAX_LAYERS) + ")";
             return false;
         }
-        for (int i = 0; i < 4; ++i) {
-            const int32_t il = static_cast<int32_t>(lids[i]);
-            if (!llama_model_has_kv_layer(model, il) || llama_model_is_swa_layer(model, il) ||
-                llama_model_n_head_kv_layer(model, il) != n_kv_heads_u32 ||
+
+        const bool is_bolt_fa4 = (global_lids.size() == 4u &&
+                                  global_lids[0] == 5u &&
+                                  global_lids[1] == 11u &&
+                                  global_lids[2] == 17u &&
+                                  global_lids[3] == 23u);
+        const uint8_t scope_id = is_bolt_fa4 ? MONGRELKV_SCOPE_FA_5_11_17_23 : MONGRELKV_SCOPE_GENERIC_GLOBAL;
+
+        const uint32_t n_kv_heads_u32 = llama_model_n_head_kv_layer(model, global_lids[0]);
+        const uint32_t head_dim_u32   = llama_model_n_embd_head_k_layer(model, global_lids[0]);
+        if (n_kv_heads_u32 == 0u || n_kv_heads_u32 > std::numeric_limits<uint16_t>::max() ||
+            head_dim_u32 == 0u   || head_dim_u32 > MONGRELKV_MAX_HEAD_DIM) {
+            err = "model global layer geometry incompatible with MKKV extraction";
+            return false;
+        }
+        for (uint16_t lid : global_lids) {
+            const int32_t il = static_cast<int32_t>(lid);
+            if (llama_model_n_head_kv_layer(model, il) != n_kv_heads_u32 ||
                 llama_model_n_embd_head_k_layer(model, il) != head_dim_u32) {
-                err = "model global KV layer " + std::to_string(il) + " incompatible with Bolt fa_5_11_17_23 extraction";
+                err = "model global KV layer " + std::to_string(il) +
+                      " geometry differs across global layers (MKKV requires uniform global n_kv_heads/head_dim)";
                 return false;
             }
         }
@@ -6064,43 +6198,55 @@ bool mongrelkv_extract_from_context(
             err = "MKKV extraction element count overflow";
             return false;
         }
-
-        std::vector<std::vector<float>> k_bufs(4, std::vector<float>(elems));
-        std::vector<std::vector<float>> v_bufs(4, std::vector<float>(elems));
-        std::vector<llama_kv_layer_mut_view> mviews(4);
-        for (int i = 0; i < 4; ++i) {
-            mviews[i] = {lids[i], n_kv_heads, head_dim, k_bufs[i].data(), v_bufs[i].data()};
+        size_t total_decoded_bytes = 0;
+        if (!checked_byte_len({global_lids.size(), n_tokens, n_kv_heads, head_dim, 2u * sizeof(float)},
+                              MONGRELKV_MAX_DECODED_BYTES, total_decoded_bytes)) {
+            err = "MKKV extraction expanded FP32 K+V size exceeds 256 MiB decoded memory budget";
+            return false;
         }
-        if (llama_memory_seq_extract_sparse_kv(mem, seq_id, 0, n_tokens, mviews.data(), 4) != 0) {
+
+        const size_t n_extract = global_lids.size();
+        std::vector<mongrelkv_quant> layer_quants(n_extract, MONGRELKV_QUANT_INT4_G32);
+        for (size_t i = 0; i < n_extract; ++i) {
+            if (quant_preset == "bf16") {
+                layer_quants[i] = MONGRELKV_QUANT_BF16;
+            } else if (quant_preset == "int8") {
+                layer_quants[i] = MONGRELKV_QUANT_INT8_G32;
+            } else if (quant_preset == "int4") {
+                layer_quants[i] = MONGRELKV_QUANT_INT4_G32;
+            } else if (quant_preset.empty() || quant_preset == "lastq8_restq4" ||
+                       (is_bolt_fa4 && quant_preset == "l23q8_restq4")) {
+                layer_quants[i] = (i + 1u == n_extract) ? MONGRELKV_QUANT_INT8_G32 : MONGRELKV_QUANT_INT4_G32;
+            } else {
+                err = "unknown MKKV quant preset: " + quant_preset;
+                return false;
+            }
+        }
+
+        std::vector<std::vector<float>> k_bufs(n_extract, std::vector<float>(elems));
+        std::vector<std::vector<float>> v_bufs(n_extract, std::vector<float>(elems));
+        std::vector<llama_kv_layer_mut_view> mviews(n_extract);
+        for (size_t i = 0; i < n_extract; ++i) {
+            mviews[i] = {global_lids[i], n_kv_heads, head_dim, k_bufs[i].data(), v_bufs[i].data()};
+        }
+        if (llama_memory_seq_extract_sparse_kv(
+                mem, seq_id, 0, n_tokens, mviews.data(), static_cast<uint32_t>(n_extract)) != 0) {
             err = "llama_memory_seq_extract_sparse_kv failed";
             return false;
         }
-        std::vector<mongrelkv_layer_encode_input> enc(4);
-        for (int i = 0; i < 4; ++i) {
-            mongrelkv_quant q = MONGRELKV_QUANT_INT4_G32;
-            if (quant_preset == "bf16") {
-                q = MONGRELKV_QUANT_BF16;
-            } else if (quant_preset == "int8") {
-                q = MONGRELKV_QUANT_INT8_G32;
-            } else if (quant_preset == "int4") {
-                q = MONGRELKV_QUANT_INT4_G32;
-            } else if (quant_preset.empty() || quant_preset == "l23q8_restq4") {
-                q = (lids[i] == 23) ? MONGRELKV_QUANT_INT8_G32 : MONGRELKV_QUANT_INT4_G32;
-            } else {
-                err = "unknown Bolt MKKV quant preset: " + quant_preset;
-                return false;
-            }
-            enc[i] = {lids[i], head_dim, q, k_bufs[i].data(), v_bufs[i].data()};
+        std::vector<mongrelkv_layer_encode_input> enc(n_extract);
+        for (size_t i = 0; i < n_extract; ++i) {
+            enc[i] = {global_lids[i], head_dim, layer_quants[i], k_bufs[i].data(), v_bufs[i].data()};
         }
-        if (!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, out_blob, err)) {
+        if (!mongrelkv_encode_v2(scope_id, n_kv_heads, n_tokens, enc, out_blob, err)) {
             return false;
         }
         if (out_summary) {
             out_summary->format        = MONGRELKV_FORMAT_MKKV;
-            out_summary->scope_id      = MONGRELKV_SCOPE_FA_5_11_17_23;
+            out_summary->scope_id      = scope_id;
             out_summary->n_kv_heads    = n_kv_heads;
             out_summary->n_tokens      = n_tokens;
-            out_summary->n_layers      = 4;
+            out_summary->n_layers      = static_cast<uint16_t>(n_extract);
             out_summary->has_local     = false;
             out_summary->has_recurrent = false;
         }

@@ -2279,6 +2279,254 @@ static void test_direct_native_staging_and_parallel_validation() {
     }
 }
 
+static void test_generic_global_scope_8_and_negatives() {
+    std::string err;
+
+    // Scope property checks: scope_id = 8 is global-only; unknown scope 9 fails closed as local.
+    CHECK(!mongrelkv_scope_has_local(MONGRELKV_SCOPE_GENERIC_GLOBAL),
+          "MONGRELKV_SCOPE_GENERIC_GLOBAL must have has_local == false");
+    CHECK(mongrelkv_scope_has_local(9u),
+          "unknown scope_id 9 must fail closed with has_local == true");
+    CHECK(MONGRELKV_MAX_BLOB_BYTES == 256u * 1024u * 1024u,
+          "MONGRELKV_MAX_BLOB_BYTES must remain normative 256 MiB");
+    CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
+          "MONGRELKV_MAX_DECODED_BYTES must remain normative 256 MiB");
+
+    // 1. Positive v2 roundtrips for Gemma 4 30L (26B-A4B), Gemma 4 60L (31B),
+    //    Gemma 4 E2B, and pure-GQA 48L (Hy-MT3).
+    struct generic_case {
+        const char *          name;
+        std::vector<uint16_t> lids;
+        uint16_t              n_kv_heads;
+        uint16_t              head_dim;
+        uint32_t              n_tokens;
+    };
+    std::vector<uint16_t> pure_gqa_48;
+    pure_gqa_48.reserve(48u);
+    for (uint16_t i = 0; i < 48u; ++i) {
+        pure_gqa_48.push_back(i);
+    }
+    const std::vector<generic_case> cases = {
+        { "gemma4_30l_26b_a4b", { 5, 11, 17, 23, 29 }, 2u, 512u, 4u },
+        { "gemma4_60l_31b",     { 5, 11, 17, 23, 29, 35, 41, 47, 53, 59 }, 2u, 512u, 4u },
+        { "gemma4_e2b",         { 4, 9, 14 }, 2u, 512u, 4u },
+        { "pure_gqa_48l",       pure_gqa_48, 4u, 128u, 2u },
+    };
+
+    for (const auto & tc : cases) {
+        const size_t n_l = tc.lids.size();
+        const size_t elems = static_cast<size_t>(tc.n_tokens) * tc.n_kv_heads * tc.head_dim;
+        std::vector<std::vector<float>> k_src(n_l, std::vector<float>(elems));
+        std::vector<std::vector<float>> v_src(n_l, std::vector<float>(elems));
+        std::vector<mongrelkv_layer_encode_input> enc(n_l);
+
+        for (size_t i = 0; i < n_l; ++i) {
+            for (size_t j = 0; j < elems; ++j) {
+                const float ph = static_cast<float>((tc.lids[i] + 1u) * 13u + (j % 89u)) * 0.03125f;
+                k_src[i][j] = std::sin(ph) * 1.5f;
+                v_src[i][j] = std::cos(ph * 1.1f) * 1.25f;
+            }
+            const mongrelkv_quant q = (i + 1u == n_l)
+                    ? MONGRELKV_QUANT_INT8_G32
+                    : MONGRELKV_QUANT_INT4_G32;
+            enc[i] = { tc.lids[i], tc.head_dim, q, k_src[i].data(), v_src[i].data() };
+        }
+
+        std::vector<uint8_t> blob;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, tc.n_kv_heads, tc.n_tokens, enc, blob, err), err.c_str());
+        CHECK(blob.size() >= MONGRELKV_HEADER_BYTES && blob[6] == MONGRELKV_SCOPE_GENERIC_GLOBAL,
+              "encoded header byte 6 must be scope_id=8");
+
+        mongrelkv_parsed parsed;
+        CHECK(mongrelkv_parse(blob.data(), blob.size(), parsed, err), err.c_str());
+        CHECK(parsed.version == 2u && parsed.is_mixed_v2, "expected MKKV v2");
+        CHECK(parsed.scope_id == MONGRELKV_SCOPE_GENERIC_GLOBAL, "scope_id must be 8");
+        CHECK(parsed.n_layers == n_l && parsed.layers.size() == n_l, "n_layers mismatch");
+        CHECK(mongrelkv_validate_numeric(parsed, err), err.c_str());
+
+        for (size_t i = 0; i < n_l; ++i) {
+            CHECK(parsed.layers[i].layer_id == tc.lids[i], "layer_id mismatch");
+            CHECK(parsed.layers[i].is_global, "generic_global layers must unconditionally have is_global=true");
+            CHECK(parsed.layers[i].quant == enc[i].quant, "layer quant mismatch");
+            std::vector<float> kd, vd;
+            CHECK(mongrelkv_dequant_layer(parsed.layers[i], tc.n_tokens, tc.n_kv_heads, kd, vd, err), err.c_str());
+            float max_ek = 0.0f, max_ev = 0.0f;
+            for (size_t j = 0; j < elems; ++j) {
+                max_ek = std::max(max_ek, std::fabs(kd[j] - k_src[i][j]));
+                max_ev = std::max(max_ev, std::fabs(vd[j] - v_src[i][j]));
+            }
+            const float tol = (enc[i].quant == MONGRELKV_QUANT_INT8_G32) ? 0.02f : 0.25f;
+            CHECK(max_ek <= tol && max_ev <= tol, "generic_global dequant error too large");
+        }
+
+        // Page store accepts generic_global pages with has_local == false
+        mongrelkv_page_store store(blob.size() * 2u, 4u);
+        std::shared_ptr<const mongrelkv_stored_page> sp;
+        auto blob_copy = blob;
+        CHECK(store.put("tenant_g4", tc.name, std::move(blob_copy), sp, err) == 200, err.c_str());
+        CHECK(sp && sp->scope_id == MONGRELKV_SCOPE_GENERIC_GLOBAL && !sp->has_local,
+              "stored generic_global page metadata mismatch");
+    }
+
+    // 2. Hand-built MKKV v1 generic_global for Gemma 4 E2B ([4, 9, 14]) — verifies is_global == 1 accepted,
+    //    and is_global == 0 or 2 rejected fail-closed!
+    {
+        const uint16_t n_kv_heads = 2u;
+        const uint32_t n_tokens   = 1u;
+        const uint16_t head_dim   = 64u;
+        const uint16_t lids[3]    = { 4u, 9u, 14u };
+        const uint32_t data_len   = static_cast<uint32_t>(n_tokens) * n_kv_heads * head_dim * 2u; // BF16
+        std::vector<uint8_t> v1;
+        v1.insert(v1.end(), { 'M', 'K', 'K', 'V' });
+        push_u16_le(v1, 1u); // v1
+        v1.push_back(MONGRELKV_SCOPE_GENERIC_GLOBAL);
+        v1.push_back(0u); // v1 bf16
+        push_u16_le(v1, 0u); // group_size
+        push_u16_le(v1, n_kv_heads);
+        push_u32_le(v1, n_tokens);
+        push_u16_le(v1, 3u);
+        push_u16_le(v1, 0u);
+
+        const size_t l0_desc_off = v1.size();
+        const size_t layer_stride = MONGRELKV_V1_DESC_BYTES + 2u * data_len;
+        for (int i = 0; i < 3; ++i) {
+            push_u16_le(v1, lids[i]);
+            push_u16_le(v1, head_dim);
+            v1.push_back(1u); // is_global MUST be 1
+            v1.push_back(0u); // reserved
+            push_u32_le(v1, data_len);
+            push_u32_le(v1, data_len);
+            push_u32_le(v1, 0u);
+            push_u32_le(v1, 0u);
+            v1.insert(v1.end(), 2u * data_len, 0u);
+        }
+
+        mongrelkv_parsed pv1;
+        CHECK(mongrelkv_parse(v1.data(), v1.size(), pv1, err), err.c_str());
+        CHECK(pv1.version == 1u && pv1.scope_id == MONGRELKV_SCOPE_GENERIC_GLOBAL && pv1.n_layers == 3u,
+              "v1 generic_global parse mismatch");
+        for (int i = 0; i < 3; ++i) {
+            CHECK(pv1.layers[i].layer_id == lids[i] && pv1.layers[i].is_global,
+                  "v1 generic_global layer_id/is_global mismatch");
+        }
+
+        // Negative: v1 is_global = 0 and is_global = 2 must fail closed!
+        for (uint8_t bad_ig : { (uint8_t) 0u, (uint8_t) 2u }) {
+            auto bad = v1;
+            bad[l0_desc_off + 4u] = bad_ig;
+            CHECK(!mongrelkv_parse(bad.data(), bad.size(), pv1, err),
+                  "v1 generic_global must reject is_global != 1");
+        }
+
+        // Negative: unsorted (9, 4, 14) and duplicate (4, 4, 14) layer IDs in v1 must fail closed!
+        {
+            auto unsorted = v1;
+            unsorted[l0_desc_off + 0u] = 9u;
+            unsorted[l0_desc_off + layer_stride + 0u] = 4u;
+            CHECK(!mongrelkv_parse(unsorted.data(), unsorted.size(), pv1, err),
+                  "v1 generic_global must reject unsorted layer IDs");
+
+            auto dup = v1;
+            dup[l0_desc_off + layer_stride + 0u] = 4u;
+            CHECK(!mongrelkv_parse(dup.data(), dup.size(), pv1, err),
+                  "v1 generic_global must reject duplicate layer IDs");
+        }
+    }
+
+    // 3. Negative v2 tests: unsorted, duplicate, n_layers = 0, n_layers = 65, reserved != 0, quant_id = 0
+    {
+        const std::vector<float> z(64u, 0.25f);
+        std::vector<uint8_t> out;
+
+        // n_layers = 0 in encode & parse
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, 1u, 1u, {}, out, err),
+              "encode_v2 must reject generic_global n_layers=0");
+        {
+            std::vector<uint8_t> hdr0 = {
+                'M','K','K','V', 2,0, MONGRELKV_SCOPE_GENERIC_GLOBAL, 0xFF, 0,0,
+                1,0, 1,0,0,0, 0,0, 0,0
+            };
+            mongrelkv_parsed p;
+            CHECK(!mongrelkv_parse(hdr0.data(), hdr0.size(), p, err),
+                  "parse must reject generic_global n_layers=0");
+        }
+
+        // n_layers = 65 (> MONGRELKV_MAX_LAYERS) in encode & parse
+        {
+            std::vector<mongrelkv_layer_encode_input> too_many(65u);
+            for (uint16_t i = 0; i < 65u; ++i) {
+                too_many[i] = { i, 64u, MONGRELKV_QUANT_BF16, z.data(), z.data() };
+            }
+            CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, 1u, 1u, too_many, out, err),
+                  "encode_v2 must reject generic_global n_layers=65");
+
+            std::vector<uint8_t> hdr65 = {
+                'M','K','K','V', 2,0, MONGRELKV_SCOPE_GENERIC_GLOBAL, 0xFF, 0,0,
+                1,0, 1,0,0,0, 65,0, 0,0
+            };
+            mongrelkv_parsed p;
+            CHECK(!mongrelkv_parse(hdr65.data(), hdr65.size(), p, err),
+                  "parse must reject generic_global n_layers=65");
+        }
+
+        // Unsorted and duplicate layer IDs in encode_v2
+        {
+            std::vector<mongrelkv_layer_encode_input> uns = {
+                { 11u, 64u, MONGRELKV_QUANT_BF16, z.data(), z.data() },
+                { 5u,  64u, MONGRELKV_QUANT_BF16, z.data(), z.data() },
+            };
+            CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, 1u, 1u, uns, out, err),
+                  "encode_v2 must reject unsorted generic_global layer IDs");
+
+            std::vector<mongrelkv_layer_encode_input> dup = {
+                { 5u, 64u, MONGRELKV_QUANT_BF16, z.data(), z.data() },
+                { 5u, 64u, MONGRELKV_QUANT_BF16, z.data(), z.data() },
+            };
+            CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, 1u, 1u, dup, out, err),
+                  "encode_v2 must reject duplicate generic_global layer IDs");
+        }
+
+        // Unsorted, duplicate, quant_id=0, reserved0/reserved1 != 0 in v2 parse
+        {
+            std::vector<mongrelkv_layer_encode_input> ok2 = {
+                { 5u,  64u, MONGRELKV_QUANT_BF16, z.data(), z.data() },
+                { 29u, 64u, MONGRELKV_QUANT_INT8_G32, z.data(), z.data() },
+            };
+            std::vector<uint8_t> good2;
+            CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, 1u, 1u, ok2, good2, err), err.c_str());
+
+            const size_t l1_off = MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES + 2u * (64u * 2u);
+            mongrelkv_parsed p;
+
+            auto uns = good2;
+            uns[MONGRELKV_HEADER_BYTES + 0u] = 29u;
+            uns[l1_off + 0u] = 5u;
+            CHECK(!mongrelkv_parse(uns.data(), uns.size(), p, err),
+                  "v2 parse must reject unsorted generic_global layer IDs");
+
+            auto dup = good2;
+            dup[l1_off + 0u] = 5u;
+            CHECK(!mongrelkv_parse(dup.data(), dup.size(), p, err),
+                  "v2 parse must reject duplicate generic_global layer IDs");
+
+            auto q0 = good2;
+            q0[MONGRELKV_HEADER_BYTES + 4u] = 0u;
+            CHECK(!mongrelkv_parse(q0.data(), q0.size(), p, err),
+                  "v2 parse must reject layer_quant_id=0 in generic_global");
+
+            auto r0 = good2;
+            r0[MONGRELKV_HEADER_BYTES + 6u] = 1u;
+            CHECK(!mongrelkv_parse(r0.data(), r0.size(), p, err),
+                  "v2 parse must reject reserved0 != 0 in generic_global");
+
+            auto r1 = good2;
+            r1[MONGRELKV_HEADER_BYTES + 7u] = 1u;
+            CHECK(!mongrelkv_parse(r1.data(), r1.size(), p, err),
+                  "v2 parse must reject reserved1 != 0 in generic_global");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -2333,11 +2581,12 @@ int main(int argc, char ** argv) {
     test_conformance_fixtures_if_present();
     test_fast_sha256_parity();
     test_direct_native_staging_and_parallel_validation();
+    test_generic_global_scope_8_and_negatives();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (13/13 test suites)\n");
+    std::printf("test-mongrelkv PASSED (14/14 test suites)\n");
     return 0;
 }

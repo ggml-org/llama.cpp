@@ -40,14 +40,15 @@ enum mongrelkv_page_format : uint8_t {
 };
 
 enum mongrelkv_scope : uint8_t {
-    MONGRELKV_SCOPE_FULL_0_23     = 0,
-    MONGRELKV_SCOPE_TOP_17_23     = 1,
-    MONGRELKV_SCOPE_DONOR_22_23   = 2,
-    MONGRELKV_SCOPE_DONOR_23_ONLY = 3,
-    MONGRELKV_SCOPE_FA_5_11_17_23 = 4,
-    MONGRELKV_SCOPE_FA_PLUS_22    = 5,
-    MONGRELKV_SCOPE_FA_PLUS_TOP17 = 6,
-    MONGRELKV_SCOPE_TOP_11_23     = 7,
+    MONGRELKV_SCOPE_FULL_0_23      = 0,
+    MONGRELKV_SCOPE_TOP_17_23      = 1,
+    MONGRELKV_SCOPE_DONOR_22_23    = 2,
+    MONGRELKV_SCOPE_DONOR_23_ONLY  = 3,
+    MONGRELKV_SCOPE_FA_5_11_17_23  = 4,
+    MONGRELKV_SCOPE_FA_PLUS_22     = 5,
+    MONGRELKV_SCOPE_FA_PLUS_TOP17  = 6,
+    MONGRELKV_SCOPE_TOP_11_23      = 7,
+    MONGRELKV_SCOPE_GENERIC_GLOBAL = 8,
 };
 
 enum mongrelkv_quant : uint8_t {
@@ -514,7 +515,8 @@ bool mongrelkv_inject_into_context(
         bool * out_kv_full = nullptr);
 
 // Extract a live sequence's state from ctx and encode into the model's canonical page format:
-//   - Bolt / pure-attention -> MKKV v2 (presets: "l23q8_restq4", "bf16", "int8", "int4")
+//   - Bolt / pure-attention -> MKKV v2 (scope_id=4 for Bolt {5,11,17,23}, scope_id=8 generic_global otherwise;
+//                              presets: "lastq8_restq4", "l23q8_restq4" [Bolt], "bf16", "int8", "int4")
 //   - Cascade 3 hybrid      -> CHSP v1/v2 (presets: "chsp_k8v4_l5k4v8", "chsp_k8v4_l5k4v8_rec8", "chsp_v1", "chsp_v2_int8", "chsp_v2_bf16")
 //   - Qwen4 hybrid          -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16") prefix_tokens must be supplied (len == n_tokens) for MHSP (PLE + prefix_token_sha256).
 bool mongrelkv_extract_from_context(
