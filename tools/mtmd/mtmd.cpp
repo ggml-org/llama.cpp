@@ -280,6 +280,7 @@ enum mtmd_pos_type {
 
 
 struct mtmd_image_tokens {
+    // nx and ny are the internal output token grid. Public output dimensions depend on the position type.
     uint32_t nx = 0; // number of tokens in x direction
     uint32_t ny = 0; // number of tokens in y direction
     mtmd_pos_type pos = MTMD_POS_TYPE_NORMAL;
@@ -310,6 +311,14 @@ struct mtmd_image_tokens {
         }
         return nx * ny * nz;
     }
+
+    uint32_t output_nx() const {
+        return pos == MTMD_POS_TYPE_NORMAL || pos == MTMD_POS_TYPE_SENSENOVA_U1 ? n_tokens() : nx;
+    }
+
+    uint32_t output_ny() const {
+        return pos == MTMD_POS_TYPE_NORMAL || pos == MTMD_POS_TYPE_SENSENOVA_U1 ? 1 : ny;
+    }
     mtmd_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
 
@@ -336,10 +345,9 @@ struct mtmd_image_tokens {
         if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
             return false;
         }
-        // without M-RoPE, nx is only the number of tokens: images of different shapes can have the same nx/ny
-        const auto & imgs       = batch_f32.entries;
-        const auto & imgs_other = other.batch_f32.entries;
-        return !imgs.empty() && !imgs_other.empty() && imgs[0].get_size() == imgs_other[0].get_size();
+        // the graph uses one input image shape for the whole batch
+        return !batch_f32.entries.empty() && !other.batch_f32.entries.empty() &&
+            batch_f32.entries[0].get_size() == other.batch_f32.entries[0].get_size();
     }
 
     mtmd_image_tokens clone() {
@@ -2242,12 +2250,12 @@ struct mtmd_tokenizer {
                 // [QWEN_VIDEO] improve this in the future
                 image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
 
-                if (mtmd_decode_use_mrope(ctx)) {
-                    // for Qwen2VL, we need this information for M-RoPE decoding positions
-                    image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
-                    image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                const uint32_t nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
+                const uint32_t ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                if (mtmd_decode_use_mrope(ctx) || (size_t) nx * ny == (size_t) ctx->ctx_v->model.n_output_tokens(&preproc_out.entries[0], is_video)) {
+                    image_tokens->nx = nx;
+                    image_tokens->ny = ny;
                 } else {
-                    // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
                     image_tokens->ny = 1;
                 }
@@ -5434,11 +5442,11 @@ size_t mtmd_image_tokens_get_n_tokens(const mtmd_image_tokens * image_tokens) {
 }
 
 size_t mtmd_image_tokens_get_nx(const mtmd_image_tokens * image_tokens) {
-    return image_tokens->nx;
+    return image_tokens->output_nx();
 }
 
 size_t mtmd_image_tokens_get_ny(const mtmd_image_tokens * image_tokens) {
-    return image_tokens->ny;
+    return image_tokens->output_ny();
 }
 
 // map a tile coordinate onto the canvas like the reference: round(linspace(0, span - 1, n)), round() breaks ties to even, matching nearbyint

@@ -5017,6 +5017,15 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) con
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+        case PROJECTOR_TYPE_GEMMA3:
+        case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_GEMMA4UV:
+        case PROJECTOR_TYPE_IDEFICS3:
+        case PROJECTOR_TYPE_COHERE2V:
+        case PROJECTOR_TYPE_INTERNVL:
+        case PROJECTOR_TYPE_NEMOTRON_V2_VL:
+        case PROJECTOR_TYPE_NEMOTRON_OMNI:
+        case PROJECTOR_TYPE_LLAMA4:
             {
                 const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
                 return img->nx() / (params.patch_size * eff_ds);
@@ -5059,6 +5068,15 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) con
         case PROJECTOR_TYPE_YOUTUVL:
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+        case PROJECTOR_TYPE_GEMMA3:
+        case PROJECTOR_TYPE_GEMMA4V:
+        case PROJECTOR_TYPE_GEMMA4UV:
+        case PROJECTOR_TYPE_IDEFICS3:
+        case PROJECTOR_TYPE_COHERE2V:
+        case PROJECTOR_TYPE_INTERNVL:
+        case PROJECTOR_TYPE_NEMOTRON_V2_VL:
+        case PROJECTOR_TYPE_NEMOTRON_OMNI:
+        case PROJECTOR_TYPE_LLAMA4:
             {
                 const int eff_ds = params.n_merge * (is_video ? params.video_pool_factor : 1);
                 return img->ny() / (params.patch_size * eff_ds);
