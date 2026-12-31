@@ -170,7 +170,7 @@ float StoreState(const in uint32_t r, const in uint32_t c, const in float elem,
 
 float LoadV(const in uint32_t r, const in uint32_t c, const in float elem,
             const in uint32_t v_base, const in uint32_t sv2, const in uint32_t valid) {
-    return r < valid ? data_v[v_base + r * sv2 + c] : 0.0;
+    return r < valid ? float(data_v[v_base + r * sv2 + c]) : 0.0;
 }
 
 // sh_beta[r] == 0 for r >= valid
@@ -212,10 +212,10 @@ void prefetch(const uint t0, const uint iq1, const uint iq3, const uint seq_id, 
         q[j] = 0.0;
         k[j] = 0.0;
         if (t < n) {
-            const uint q_off = iq3 * p.sq3 + (t0 + t) * p.sq2 + iq1 * p.sq1 + i % D;
-            const uint k_off = iq3 * p.sk3 + (t0 + t) * p.sk2 + iq1 * p.sk1 + i % D;
-            q[j] = data_q[q_off] * p.scale;
-            k[j] = data_k[k_off];
+            const uint q_off = get_q_offset() + iq3 * p.sq3 + (t0 + t) * p.sq2 + iq1 * p.sq1 + i % D;
+            const uint k_off = get_k_offset() + iq3 * p.sk3 + (t0 + t) * p.sk2 + iq1 * p.sk1 + i % D;
+            q[j] = float(data_q[q_off]) * p.scale;
+            k[j] = float(data_k[k_off]);
         }
     }
     g = 0.0;
@@ -399,7 +399,7 @@ void main() {
             gram_pmat(sg);
         } else if (sg - 2 * CT < VT) {
             const uint c_o = (sg - 2 * CT) * TN;
-            const uint v_base = seq_id * p.sv3 + head_id * p.sv1 + v0 + c_o + t0 * p.sv2;
+            const uint v_base = get_v_offset() + seq_id * p.sv3 + head_id * p.sv1 + v0 + c_o + t0 * p.sv2;
             coopmat<float, SG, C, TN, MACC> vmat = coopmat<float, SG, C, TN, MACC>(0);
             coopMatPerElementEXT(vmat, vmat, LoadV, v_base, p.sv2, valid);
             coopmat<float, SG, C, TN, MACC> qs = coopmat<float, SG, C, TN, MACC>(0);

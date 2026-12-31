@@ -251,8 +251,19 @@ int main(int argc, char ** argv) {
         check("afmoe digits", "12\u00B234567", pre.regexes, false, { "12", "\u00B2", "34", "567" });
     }
 
+    {
+        const auto pre = llama_vocab_get_bpe_pre(LLAMA_VOCAB_PRE_TYPE_YOUTU);
+        const std::string jamo = "\uA960\uA97C\uD7B0\uD7C6\uD7CB\uD7FB";
+        check("youtu extended jamo", "a" + jamo + "b", pre.regexes, false, { "a", jamo, "b" });
+        check("youtu hangul tone marks", "\u1100\u302E\u3001\u302F\u1100", { pre.regexes[0] }, false,
+            { "\u1100\u302E", "\u3001\u302F", "\u1100" });
+    }
+
     // text made of many scripts, to compare the hand-written splitters with the regex engine
-    std::vector<std::vector<uint32_t>> texts;
+    std::vector<std::vector<uint32_t>> texts = {
+        unicode_cpts_from_utf8("a\u1100\u1161\u11A8b"),
+        unicode_cpts_from_utf8("a\uA960\uD7B0\uD7CB\u302E\u3001\u302F\u3200\u3260\uFFA1b"),
+    };
     {
         const std::vector<std::string> pool = {
             "a", "b", "z", "A", "B", "Z", "0", "1", "9", " ", " ", " ", "\t", "\n", "\r\n", "\n\n", "  ", ".", ",", "!", "?", "'", "\"", "-", "_", "/", "(", ")", "$", "+", "<", "|", "~",

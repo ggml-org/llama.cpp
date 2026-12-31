@@ -2,9 +2,11 @@
 // what the microphone offers per model, the recording row, dictated text written into the
 // message around what the user types, and a voice message whose transcript comes later.
 
+import '../../src/app.css';
 import { modelServerProps, seedStores } from '../stories/chat/form/fixtures';
 import { deferred, FakeVoiceRecorder } from '../stories/voice/fake-voice-recorder.svelte';
 import ChatFormVoiceTestWrapper from './components/ChatFormVoiceTestWrapper.svelte';
+import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
 import { VoiceTranscriptStatus } from '@ggml-org/llama-ui/voice';
 import { VoiceRecorderStatus } from '@ggml-org/llama-voice';
@@ -19,7 +21,7 @@ import { voiceTranscriptsStore } from '#lib/stores/index.ts';
 import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { userEvent } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
 let restore: (() => void) | undefined;
@@ -397,6 +399,35 @@ describe('recording', () => {
 			.toBeNull();
 	});
 
+	it('makes room for the waveform on a phone and restores the controls after cancel', async ({
+		onTestFinished
+	}) => {
+		const { innerHeight, innerWidth } = window;
+
+		onTestFinished(() => page.viewport(innerWidth, innerHeight));
+		await page.viewport(390, 844);
+		seed(true);
+
+		const { recordingRow, screen } = await renderForm();
+		const model = screen.getByRole('button', { name: /Qwen/i }).element();
+		const add = screen.container.querySelector('.file-upload-button');
+
+		expect(model).toBeVisible();
+		expect(add).toBeVisible();
+		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last().click();
+		await expect.poll(recordingRow).toBeTruthy();
+
+		const waveform = recordingRow()?.querySelector('[data-slot="voice-waveform-live"]');
+
+		expect(waveform?.getBoundingClientRect().width).toBeGreaterThan(100);
+		expect(model).not.toBeVisible();
+		expect(add).not.toBeVisible();
+
+		await screen.getByRole('button', { name: 'Cancel recording' }).click();
+		expect(model).toBeVisible();
+		expect(add).toBeVisible();
+	});
+
 	it('shows the live waveform with cancel and stop, and Escape drops it', async () => {
 		seed(true);
 
@@ -423,6 +454,25 @@ describe('recording', () => {
 });
 
 describe('dictation', () => {
+	it('replaces a backwards selection through refinement and undoes it once', async () => {
+		seed(true, VoiceInputMode.DICTATION);
+		const { editor, recorder, screen, state, type } = await renderForm();
+		const transcript = deferred<string>();
+
+		recorder.transcript = transcript.promise;
+		type(0, 'Hello Anna!');
+		editor.dispatch({ selection: { anchor: 10, head: 6 } });
+		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
+		await expect.poll(() => recorder.status).toBe(VoiceRecorderStatus.RECORDING);
+		recorder.say('jo');
+		await expect.poll(() => state.value).toBe('Hello jo!');
+		await screen.getByRole('button', { name: 'Stop recording' }).last().click();
+		transcript.resolve('Joe');
+		await expect.poll(() => state.value).toBe('Hello Joe!');
+		undo(editor);
+		await expect.poll(() => state.value).toBe('Hello Anna!');
+	});
+
 	it('writes the live text into the message, keeping what is typed around it', async () => {
 		seed(true, VoiceInputMode.DICTATION);
 

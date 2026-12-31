@@ -8,6 +8,23 @@
 
 #define LLAMA_MAX_SEQ 256
 
+struct llama_cparams;
+
+// State of a DFly2 draft context. Only the active sequences are packed into the draft graph.
+struct llama_dfly_inputs {
+    struct row {
+        std::vector<float> hidden;               // normalized target hidden state of the last accepted token
+        std::vector<std::vector<int32_t>> cells; // per draft layer, the target KV cells that the block attends to
+    };
+
+    // set once, when the draft attaches to its target
+    const llama_cparams * cparams_tgt = nullptr; // rotation settings of the target layers
+    std::vector<ggml_tensor *> keys;             // per draft layer, the MLA K rows of its target layer
+
+    int32_t n_draft = 0; // proposals per block
+    std::vector<row> rows;
+};
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -58,12 +75,15 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+    ggml_type act_type_req;  // activation type requested by the user
+    ggml_type act_type;      // activation type of the graph: act_type_req if the checks pass, else F32, see resolve_act_type()
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    size_t moe_cache_host_size;
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
@@ -80,6 +100,8 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+    std::vector<int32_t> dfly_layers;   // sorted layers whose selected KV cells an attached DFly2 draft reads
+    llama_dfly_inputs * dfly = nullptr; // owned by the DFly2 draft context
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;

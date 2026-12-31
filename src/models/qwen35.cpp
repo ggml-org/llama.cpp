@@ -212,7 +212,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         }
 
         // Residual connection
-        cur = ggml_add(ctx0, cur, inpSA);
+        cur = build_add_act(cur, inpSA);
         cb(cur, "attn_residual", il);
 
         // Save the tensor before post-attention norm for residual connection
@@ -227,7 +227,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
-        cur = ggml_add(ctx0, cur, ffn_residual);
+        cur = build_add_act(cur, ffn_residual);
         cb(cur, "post_ffn", il);
 
         cur = build_cvec(cur, il);
@@ -307,7 +307,7 @@ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated_silu = ggml_silu(ctx0, gate);
 
-    return ggml_mul(ctx0, normalized, gated_silu);
+    return build_mul_act(normalized, gated_silu);
 }
 
 ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
@@ -375,7 +375,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = build_mul_act(cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
@@ -411,6 +411,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     auto qkvz = build_qkvz(cur, il);
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
+
+    // beta and alpha stay F32: the delta net reads F32 gates
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
@@ -518,6 +522,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
+
+    ggml_set_compute_type(ctx0, act_type);
 
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
@@ -661,12 +667,13 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     // the sigmoid reads the strided gate view in place: gate the attention output per head
     cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
-    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+    cur = build_mul_act(cur, gate_sigmoid);
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cur = build_lora_mm(layer.wo, cur);
     cb(cur, "mtp_attn_out", il);
 
-    cur = ggml_add(ctx0, cur, inpSA);
+    cur = build_add_act(cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
 
     ggml_tensor * ffn_residual = cur;
@@ -681,7 +688,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(cur, "mtp_ffn_out", il);
 
-    cur = ggml_add(ctx0, cur, ffn_residual);
+    cur = build_add_act(cur, ffn_residual);
     cb(cur, "mtp_post_ffn", il);
 
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
@@ -701,6 +708,8 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
+    // the logits stay F32: with d2t the LM head result is scattered before build_out_f32 sees it
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
