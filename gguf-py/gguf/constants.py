@@ -363,6 +363,17 @@ class Keys:
     class WKV:
         HEAD_SIZE = "{arch}.wkv.head_size"
 
+    class DFly:
+        SCHEMA_VERSION           = "{arch}.schema_version"
+        TARGET_KV_LAYERS         = "{arch}.target_kv_layers"
+        TARGET_INDEX_LAYERS      = "{arch}.target_index_layers"
+        TARGET_INDEX_TOP_K       = "{arch}.target_index_top_k"
+        HIDDEN_CORRECTION_LENGTH = "{arch}.hidden_correction_length"
+        LOGIT_CORRECTION_RANK    = "{arch}.logit_correction_rank"
+        MTP_FUSION               = "{arch}.mtp_fusion"
+        ROPE_LAYOUT              = "{arch}.rope_layout"
+        SOURCE_MROPE_SECTIONS    = "{arch}.source_mrope_sections"
+
     class LiliCorr:
         HIDDEN_SIZE     = "lilicorr.hidden_size"
         CANDIDATE_TOPK  = "lilicorr.candidate_topk"
@@ -718,6 +729,7 @@ class MODEL_ARCH(IntEnum):
     GLM4             = auto()
     GLM4_MOE         = auto()
     GLM_DSA          = auto()
+    GLM_LOOP         = auto()
     GLM5_NEXT        = auto()
     BITNET           = auto()
     T5               = auto()
@@ -758,11 +770,13 @@ class MODEL_ARCH(IntEnum):
     HY_V3            = auto()
     HY_V4            = auto()
     HY_V4_FLASH      = auto()
+    HY_V4_NEXT_DFLY  = auto()
     SMOLLM3          = auto()
     GPT_OSS          = auto()
     LFM2             = auto()
     LFM2MOE          = auto()
     LFM3             = auto()
+    QUARK            = auto()
     ZAYA1            = auto()
     DREAM            = auto()
     SMALLTHINKER     = auto()
@@ -860,6 +874,9 @@ class MODEL_TENSOR(IntEnum):
     ATTN_POST_NORM       = auto()
     ATTN_ROT_EMBD        = auto()
     ATTN_SINKS           = auto()
+    ATTN_VALUE_RES_Z     = auto() # quark
+    ATTN_VALUE_RES_LAMBDA= auto() # quark
+    LOCAL_MIX            = auto() # quark
     ATTN_SSMAX           = auto()
     ATTN_GATE            = auto()
     ATTN_RESID_ALPHA     = auto()
@@ -910,6 +927,8 @@ class MODEL_TENSOR(IntEnum):
     MOE_LATENT_UP        = auto() # nemotron 3 super
     FFN_POST_CONV        = auto()
     FFN_RES_QUERY        = auto()
+    LOOP_GATE_0          = auto()
+    LOOP_GATE_1          = auto()
     LOOP_MSG_QUERY       = auto()
     LOOP_Q_CTRL_DOWN     = auto()
     LOOP_Q_CTRL_GAIN     = auto()
@@ -1573,6 +1592,20 @@ class MODEL_TENSOR(IntEnum):
     ENGRAM_LOOKUP_NORM     = auto()
     ENGRAM_PRE_GAMMA       = auto()
     ENGRAM_HC_SCALE        = auto()
+    DFLY_FUSION_ENORM      = auto()
+    DFLY_FUSION_HNORM      = auto()
+    DFLY_FUSION_EH         = auto()
+    DFLY_FUSION_GATE       = auto()
+    DFLY_FUSION_GATE1      = auto()
+    DFLY_FUSION_GATE2      = auto()
+    DFLY_CORRECTION_ENORM  = auto()
+    DFLY_CORRECTION_HNORM  = auto()
+    DFLY_CORRECTION_GATE   = auto()
+    DFLY_CORRECTION_UP     = auto()
+    DFLY_CORRECTION_DOWN   = auto()
+    DFLY_CORRECTION_SCALE  = auto()
+    DFLY_CORRECTION_OUT    = auto()
+    DFLY_CONFIDENCE        = auto()
     DFLASH_ATTN_CONV_BASE  = auto()
     DFLASH_ATTN_CONV_PROJ  = auto()
     DFLASH_FFN_CONV_BASE   = auto()
@@ -1761,6 +1794,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.GLM4:             "glm4",
     MODEL_ARCH.GLM4_MOE:         "glm4moe",
     MODEL_ARCH.GLM_DSA:          "glm-dsa",
+    MODEL_ARCH.GLM_LOOP:         "glm-loop",
     MODEL_ARCH.GLM5_NEXT:        "glm5-next",
     MODEL_ARCH.BITNET:           "bitnet",
     MODEL_ARCH.T5:               "t5",
@@ -1802,11 +1836,13 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.HY_V3:            "hy_v3",
     MODEL_ARCH.HY_V4:            "hy_v4",
     MODEL_ARCH.HY_V4_FLASH:      "hy_v4_flash",
+    MODEL_ARCH.HY_V4_NEXT_DFLY:  "hy_v4_next_dfly",
     MODEL_ARCH.SMOLLM3:          "smollm3",
     MODEL_ARCH.GPT_OSS:          "gpt-oss",
     MODEL_ARCH.LFM2:             "lfm2",
     MODEL_ARCH.LFM2MOE:          "lfm2moe",
     MODEL_ARCH.LFM3:             "lfm3",
+    MODEL_ARCH.QUARK:            "quark",
     MODEL_ARCH.ZAYA1:            "zaya1",
     MODEL_ARCH.DREAM:            "dream",
     MODEL_ARCH.SMALLTHINKER:     "smallthinker",
@@ -1900,6 +1936,9 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ATTN_OUT:                  "blk.{bid}.attn_output",
     MODEL_TENSOR.ATTN_ROT_EMBD:             "blk.{bid}.attn_rot_embd",
     MODEL_TENSOR.ATTN_SINKS:                "blk.{bid}.attn_sinks",
+    MODEL_TENSOR.ATTN_VALUE_RES_Z:          "blk.{bid}.attn_value_res_z",
+    MODEL_TENSOR.ATTN_VALUE_RES_LAMBDA:     "blk.{bid}.attn_value_res_lambda",
+    MODEL_TENSOR.LOCAL_MIX:                 "blk.{bid}.local_mix",
     MODEL_TENSOR.ATTN_SSMAX:                "blk.{bid}.attn_ssmax",
     MODEL_TENSOR.ATTN_GATE:                 "blk.{bid}.attn_gate",
     MODEL_TENSOR.ATTN_RESID_ALPHA:          "blk.{bid}.attn_resid_alpha",
@@ -1954,6 +1993,8 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.MOE_LATENT_UP:             "blk.{bid}.ffn_latent_up",        # nemotron 3 super
     MODEL_TENSOR.FFN_POST_CONV:             "blk.{bid}.ffn_post_conv",
     MODEL_TENSOR.FFN_RES_QUERY:             "blk.{bid}.ffn_res_query",
+    MODEL_TENSOR.LOOP_GATE_0:               "loop_gate_0",
+    MODEL_TENSOR.LOOP_GATE_1:               "loop_gate_1",
     MODEL_TENSOR.LOOP_MSG_QUERY:            "blk.{bid}.loop_msg_query",
     MODEL_TENSOR.LOOP_Q_CTRL_DOWN:          "blk.{bid}.loop_q_ctrl_down",
     MODEL_TENSOR.LOOP_Q_CTRL_GAIN:          "blk.{bid}.loop_q_ctrl_gain",
@@ -2655,6 +2696,20 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ENGRAM_LOOKUP_NORM:        "blk.{bid}.engram_lookup_norm",
     MODEL_TENSOR.ENGRAM_PRE_GAMMA:          "blk.{bid}.engram_pre_gamma",
     MODEL_TENSOR.ENGRAM_HC_SCALE:           "blk.{bid}.engram_hc_scale",
+    MODEL_TENSOR.DFLY_FUSION_ENORM:         "dfly_fusion_enorm",
+    MODEL_TENSOR.DFLY_FUSION_HNORM:         "dfly_fusion_hnorm",
+    MODEL_TENSOR.DFLY_FUSION_EH:            "dfly_fusion_eh",
+    MODEL_TENSOR.DFLY_FUSION_GATE:          "dfly_fusion_gate",
+    MODEL_TENSOR.DFLY_FUSION_GATE1:         "dfly_fusion_gate1",
+    MODEL_TENSOR.DFLY_FUSION_GATE2:         "dfly_fusion_gate2",
+    MODEL_TENSOR.DFLY_CORRECTION_ENORM:     "dfly_correction_enorm",
+    MODEL_TENSOR.DFLY_CORRECTION_HNORM:     "dfly_correction_hnorm",
+    MODEL_TENSOR.DFLY_CORRECTION_GATE:      "dfly_correction_gate",
+    MODEL_TENSOR.DFLY_CORRECTION_UP:        "dfly_correction_up",
+    MODEL_TENSOR.DFLY_CORRECTION_DOWN:      "dfly_correction_down",
+    MODEL_TENSOR.DFLY_CORRECTION_SCALE:     "dfly_correction_scale",
+    MODEL_TENSOR.DFLY_CORRECTION_OUT:       "dfly_correction_out",
+    MODEL_TENSOR.DFLY_CONFIDENCE:           "dfly_confidence",
     MODEL_TENSOR.DFLASH_ATTN_CONV_BASE:     "blk.{bid}.attn_conv_base",
     MODEL_TENSOR.DFLASH_ATTN_CONV_PROJ:     "blk.{bid}.attn_conv_proj",
     MODEL_TENSOR.DFLASH_FFN_CONV_BASE:      "blk.{bid}.ffn_conv_base",
@@ -5771,7 +5826,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
         MODEL_TENSOR.FFN_EXP_PROBS_B,
-        # NextN/MTP tensors - preserved but unused
+        # NextN/MTP tensors
         MODEL_TENSOR.NEXTN_EH_PROJ,
         MODEL_TENSOR.NEXTN_EMBED_TOKENS,
         MODEL_TENSOR.NEXTN_ENORM,
@@ -6386,6 +6441,39 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_DOWN_SHEXP,
         MODEL_TENSOR.FFN_UP_SHEXP,
     ],
+    MODEL_ARCH.HY_V4_NEXT_DFLY: [
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_SINKS,
+        MODEL_TENSOR.ATTN_Q_A,
+        MODEL_TENSOR.ATTN_Q_A_NORM,
+        MODEL_TENSOR.ATTN_Q_B,
+        MODEL_TENSOR.ATTN_KV_A_MQA,
+        MODEL_TENSOR.ATTN_KV_A_NORM,
+        MODEL_TENSOR.ATTN_K_B,
+        MODEL_TENSOR.ATTN_V_B,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.DFLY_FUSION_ENORM,
+        MODEL_TENSOR.DFLY_FUSION_HNORM,
+        MODEL_TENSOR.DFLY_FUSION_EH,
+        MODEL_TENSOR.DFLY_FUSION_GATE,
+        MODEL_TENSOR.DFLY_FUSION_GATE1,
+        MODEL_TENSOR.DFLY_FUSION_GATE2,
+        MODEL_TENSOR.DFLY_CORRECTION_ENORM,
+        MODEL_TENSOR.DFLY_CORRECTION_HNORM,
+        MODEL_TENSOR.DFLY_CORRECTION_GATE,
+        MODEL_TENSOR.DFLY_CORRECTION_UP,
+        MODEL_TENSOR.DFLY_CORRECTION_DOWN,
+        MODEL_TENSOR.DFLY_CORRECTION_SCALE,
+        MODEL_TENSOR.DFLY_CORRECTION_OUT,
+        MODEL_TENSOR.DFLY_CONFIDENCE,
+    ],
     MODEL_ARCH.HY_V4_FLASH: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
@@ -6505,6 +6593,33 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.CLS,
         MODEL_TENSOR.CLS_NORM,
         MODEL_TENSOR.CLS_OUT,
+    ],
+    MODEL_ARCH.QUARK: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.TOKEN_EMBD_NORM,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ROPE_FREQS,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_SINKS,
+        MODEL_TENSOR.ATTN_VALUE_RES_Z,
+        MODEL_TENSOR.ATTN_VALUE_RES_LAMBDA,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.SHORTCONV_CONV,
+        MODEL_TENSOR.SHORTCONV_INPROJ,
+        MODEL_TENSOR.SHORTCONV_OUTPROJ,
+        MODEL_TENSOR.LOCAL_MIX,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_POST_NORM,
     ],
     MODEL_ARCH.LFM2MOE: [
         MODEL_TENSOR.TOKEN_EMBD,
@@ -7672,6 +7787,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
     ],
 }
 
+MODEL_TENSORS[MODEL_ARCH.GLM_LOOP] = [
+    *MODEL_TENSORS[MODEL_ARCH.GLM_DSA],
+    MODEL_TENSOR.LOOP_GATE_0,
+    MODEL_TENSOR.LOOP_GATE_1,
+]
+
 # tensors that will not be serialized
 MODEL_TENSOR_SKIP: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
     MODEL_ARCH.LLAMA: [
@@ -8030,6 +8151,7 @@ class VisionProjectorType:
     MINIMAXM3      = "minimax_m3"
     MINICPMV4_6    = "minicpmv4_6"
     MINICPMV4_7    = "minicpmv4_7"
+    MINICPMO5_5    = "minicpmo5_5"
     MINICPM_OCR_1_0 = "minicpm_ocr_1_0"
     GRANITE_SPEECH = "granite_speech"  # audio
     NEMOTRON_TRANSCRIBE = "nemotron_transcribe"  # audio
@@ -8039,6 +8161,7 @@ class VisionProjectorType:
     MIMO_AUDIO     = "mimo_audio"
     GRANITE4_VISION = "granite4_vision"
     MUSE_GLIMMER   = "muse-glimmer"
+    MUSE_GLIMMER_1_5 = "muse-glimmer-1.5"
     COHERE2V       = "cohere2v"
     D1OMNI_V       = "d1omni_v"  # lfm2 vision, without separator tokens
     D1OMNI_A       = "d1omni_a"  # lfm2a audio, with a residual block after the projector

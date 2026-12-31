@@ -39,6 +39,8 @@ struct mtmd_image_preprocessor {
     virtual mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const { return preprocess(img); }
     // frame size of a video with n_frames sampled frames, as the reference video processor; false if none
     virtual bool get_video_frame_size(int /*n_frames*/, int /*width*/, int /*height*/, mtmd_image_size & /*out*/) const { return false; }
+    // model-specific max sampled video frames (0 = use template default)
+    virtual int get_video_max_frames() const { return 0; }
 };
 
 /**
@@ -155,6 +157,7 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
     // the video helper sizes the frames (get_video_frame_size), they are only snapped to the grid
     mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
     bool get_video_frame_size(int n_frames, int width, int height, mtmd_image_size & out) const override;
+    int get_video_max_frames() const override;
 
     mtmd_image_preproc_out resize_to(const mtmd_image_u8 & img, const mtmd_image_size & size) const;
     // with temporal_factor > 1 it is the Qwen3-VL video variant over n_frames
@@ -349,10 +352,24 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
 };
 
+// Granite Docling V2: split the page into image_size tiles on the aspect-closest grid allowed by the tile budget, then add a thumbnail of the whole page when split (tiles first, thumbnail last).
+struct mtmd_image_preprocessor_granite_docling_v2 : mtmd_image_preprocessor_llava_uhd {
+    mtmd_image_preprocessor_granite_docling_v2(const mtmd_model * model) : mtmd_image_preprocessor_llava_uhd(model) {}
+    mtmd_image_preprocessor_granite_docling_v2(const mtmd_hparams & hparams) : mtmd_image_preprocessor_llava_uhd(hparams) {}
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+
+    // per-page tile budget (HF get_page_max_patches / get_tile_budget)
+    int get_page_max_patches(const mtmd_image_size & orig) const;
+    // aspect-closest grid (HF get_optimal_tiled_canvas), grid_x = columns, grid_y = rows
+    void get_optimal_tiled_canvas(const mtmd_image_size & orig, int max_patches, int & grid_x, int & grid_y) const;
+};
+
 // pick the patch grid closest to the input aspect ratio under the per-image token cap, stretch-resize.
 struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
     mtmd_image_preprocessor_muse_glimmer(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
+    int get_video_max_frames() const override;
 };
 
 // pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels

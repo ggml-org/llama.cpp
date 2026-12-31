@@ -90,7 +90,7 @@ bool make_rope_table(const NodeContext & context,
     std::iota(positions.begin(), positions.end(), 0);
     auto all_pos = std::make_shared<ov::op::v0::Constant>(inp_pos->get_output_element_type(0),
                                                           ov::Shape{1, 1, 1, (size_t) n_pos}, positions);
-    auto table = make_sin_cos(op_params, all_pos, rope_freqs_weight, mode, false, head_dim);
+    auto table = make_sin_cos(op_params, all_pos, rope_freqs_weight, mode, head_dim);
     auto folded = std::make_shared<ov::Model>(ov::OutputVector{table.first, table.second}, ov::ParameterVector{});
     ov::pass::Manager manager;
     manager.register_pass<ov::pass::ConstantFolding>();
@@ -154,8 +154,14 @@ OutputVector translate_rope(const NodeContext & context) {
             rope_freqs_weight = context.get_input(2).get_node_shared_ptr();
         }
         std::pair<Output<Node>, Output<Node>> sin_cos;
-        if (!make_rope_table(context, op_params, inp_pos, rope_freqs_weight, mode, head_dim, sin_cos)) {
-            sin_cos = make_sin_cos(op_params, inp_pos, rope_freqs_weight, mode, false, head_dim);
+        const bool table = make_rope_table(context, op_params, inp_pos, rope_freqs_weight, mode, head_dim, sin_cos);
+        if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
+            GGML_LOG_INFO("ggml-openvino: RoPE translation mode=%d dims=%d ctx=%d path=%s factors=%d\n", op_params[2],
+                          op_params[1], context.get_ctx_size(), table ? "host_table" : "angles",
+                          rope_freqs_weight != nullptr);
+        }
+        if (!table) {
+            sin_cos = make_sin_cos(op_params, inp_pos, rope_freqs_weight, mode, head_dim);
         }
         sin_theta_node = sin_cos.first;
         cos_theta_node = sin_cos.second;

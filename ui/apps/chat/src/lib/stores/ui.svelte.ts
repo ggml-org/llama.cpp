@@ -17,11 +17,10 @@ import {
 	SIDEBAR_SECTION_ORDER_LOCALSTORAGE_KEY,
 	SIDEBAR_WIDTH_LOCALSTORAGE_KEY
 } from '#lib/constants/index.ts';
-import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
+import { SidebarAction } from '#lib/enums/index.ts';
 import { deviceStore } from '#lib/stores/device.svelte.ts';
 import { isHuggingFaceModelSearchOn } from '#lib/stores/huggingface.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
-import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { Group } from '#lib/types/groups.js';
 import { remToPx } from '#lib/utils/css.ts';
 import { goto } from '#lib/utils/navigation.ts';
@@ -120,9 +119,6 @@ class UiStore {
 	/** Set while the user drags the sidebar edge, so width transitions can step aside. */
 	isSidebarResizing = $state(false);
 
-	/** Open state of the MCP servers dialog. */
-	mcpServersOpen = $state(false);
-
 	/** Model the details drawer shows, a qualified id or a raw model name. */
 	modelDetailsFocus = $state<string | null>(null);
 
@@ -217,9 +213,6 @@ class UiStore {
 	isSidebarActionShown(action: SidebarAction | undefined): boolean {
 		if (action === SidebarAction.MANAGE_MODELS) return this.isModelsManagerShown;
 
-		// the MCP servers wait behind Enable MCP, on any llama-server
-		if (action === SidebarAction.MCP_SERVERS) return toolsStore.isSourceEnabled(ToolSource.MCP);
-
 		return true;
 	}
 
@@ -259,11 +252,6 @@ class UiStore {
 	/** Open the group picker, which calls `onSelect` with the picked group. */
 	openGroupPicker(options: GroupPickerOptions): void {
 		this.groupPicker = options;
-	}
-
-	/** Open the MCP servers dialog. */
-	openMcpServers(): void {
-		this.mcpServersOpen = true;
 	}
 
 	/** Open the model details drawer over the current page, without leaving it. */

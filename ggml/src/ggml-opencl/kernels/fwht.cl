@@ -6,19 +6,20 @@ kernel void kernel_fwht(
         global char * dst,
         ulong offset_dst,
         int n,
-        ulong ne1,
-        ulong ne2,
+        uint ne1,
+        uint ne2,
         ulong nb1,
         ulong nb2,
         ulong nb3,
         float scale,
         local float * work) {
-    const ulong row = get_group_id(1);
-    const ulong i1 = row % ne1;
-    const ulong i2 = row / ne1 % ne2;
-    const ulong i3 = row / ne1 / ne2;
+    // 32-bit row index math: 64-bit division is emulated on the GPU and made this kernel ~20x slower (the host checks the row count fits)
+    const uint row = get_group_id(1);
+    const uint i1 = row % ne1;
+    const uint i2 = row / ne1 % ne2;
+    const uint i3 = row / ne1 / ne2;
     global const SRC_TYPE * x = (global const SRC_TYPE *)(src + offset_src + i1*nb1 + i2*nb2 + i3*nb3);
-    global float * y = (global float *)(dst + offset_dst) + row*n;
+    global float * y = (global float *)(dst + offset_dst) + (ulong)row*n;
     const int tid = get_local_id(0);
     const int nth = get_local_size(0);
 

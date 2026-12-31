@@ -11,13 +11,6 @@
  */
 
 /**
- * **DialogMcpServers** - MCP servers dialog, opened with `uiStore.openMcpServers`
- *
- * Shows the pages extensions contribute to manage from Settings, the MCP servers among them.
- */
-export { default as DialogMcpServers } from './DialogMcpServers.svelte';
-
-/**
  * **DialogSettingsChat** - Chat settings shown in a modal dialog
  *
  * Wraps the full SettingsChat layout (sidebar, mobile header, fields, footer)
@@ -121,6 +114,13 @@ export { default as DialogConversationArchive } from './DialogConversationArchiv
  * phone's row menu, while the surface keeps the pending model so its copy stays rendered.
  */
 export { default as DialogConfirmDictationUnlink } from './DialogConfirmDictationUnlink.svelte';
+
+/**
+ * **DialogConfirmMcpOff** - Confirm turning Enable MCP off
+ *
+ * The model loses every tool in chats, the MCP servers' and the browser's. Rendered by the settings dialog and the phone's settings sheet.
+ */
+export { default as DialogConfirmMcpOff } from './DialogConfirmMcpOff.svelte';
 
 /**
  * **DialogConversationDelete** - Confirm deleting a conversation

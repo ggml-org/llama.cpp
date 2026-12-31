@@ -16,4 +16,7 @@
 // try to fuse the chain that starts at node i, returns the number of following nodes consumed (0: no fusion)
 int ggml_sycl_try_fuse_inkling2(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i);
 
+// the number of nodes of the fused depth mix that starts at node i, 0 if there is none
+int ggml_sycl_inkling2_depth_mix_nodes(const ggml_cgraph * cgraph, int i);
+
 #endif  // GGML_SYCL_INKLING2_HPP

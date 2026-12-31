@@ -168,6 +168,38 @@ add_custom_command(
     COMMENT "Embed Vulkan shader sources"
     VERBATIM)
 
+# Compile a test shader that requires every extension used by the Vulkan shaders.
+# Shader edits trigger a rescan. The probe source changes only when the extension list changes.
+if (CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+    message(WARNING "Skipping Vulkan shaderc feature check because no cross-compiling emulator is configured")
+else()
+    set(probe_dir "${CMAKE_CURRENT_BINARY_DIR}/shaderc-test/$<CONFIG>")
+    set(probe_inputs "${CMAKE_CURRENT_BINARY_DIR}/shaderc-test-inputs.txt")
+    set(probe_generator "${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate-shaderc-test.cmake")
+    # Changes to the list itself must also trigger a scan, including when a shader is removed.
+    string(JOIN "\n" input_list ${_ggml_vk_shader_files} ${includes})
+    file(CONFIGURE OUTPUT "${probe_inputs}" CONTENT "${input_list}" @ONLY)
+
+    add_custom_command(OUTPUT "${probe_dir}/scan.stamp"
+        BYPRODUCTS "${probe_dir}/test-shaderc.cpp"
+        COMMAND ${CMAKE_COMMAND} "-Dinputs=${probe_inputs}" "-Doutput=${probe_dir}/test-shaderc.cpp" -P "${probe_generator}"
+        COMMAND ${CMAKE_COMMAND} -E touch "${probe_dir}/scan.stamp"
+        DEPENDS ${_ggml_vk_shader_files} ${includes} "${probe_inputs}" "${probe_generator}" cmake/test-shaderc.cpp.in
+        COMMENT "Scanning Vulkan shader extensions" VERBATIM)
+    add_custom_target(ggml-vulkan-scan-extensions DEPENDS "${probe_dir}/scan.stamp")
+    add_executable(ggml-vulkan-test-shaderc EXCLUDE_FROM_ALL "${probe_dir}/test-shaderc.cpp")
+    add_dependencies(ggml-vulkan-test-shaderc ggml-vulkan-scan-extensions)
+    target_link_libraries(ggml-vulkan-test-shaderc PRIVATE ggml-vulkan::shaderc)
+
+    add_custom_command(OUTPUT "${probe_dir}/passed.stamp"
+        COMMAND ggml-vulkan-test-shaderc
+        COMMAND ${CMAKE_COMMAND} -E touch "${probe_dir}/passed.stamp"
+        DEPENDS ggml-vulkan-test-shaderc
+        COMMENT "Checking Vulkan shader extensions with shaderc" VERBATIM)
+    add_custom_target(ggml-vulkan-check-shaderc DEPENDS "${probe_dir}/passed.stamp")
+    add_dependencies(ggml-vulkan ggml-vulkan-check-shaderc)
+endif()
+
 target_sources(ggml-vulkan PRIVATE ${_ggml_vk_header} ${variants})
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 source_group("Generated Vulkan shaders" FILES ${_ggml_vk_header} ${variants} ${sources})

@@ -35,12 +35,14 @@ struct server_prompt {
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
+    int32_t last_user_end = -1;
 
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
+        last_user_end = -1;
     }
 
     int n_tokens() const {
@@ -54,6 +56,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
+            last_user_end,
         };
     }
 
@@ -217,7 +220,7 @@ private:
 // what the scheduler needs to know about a slot
 struct server_slot_info {
     int id = -1;
-    const server_task * task = nullptr; // only for logging
+    const server_task * task = nullptr; // for logging and the KV preemption policy
 
     bool is_processing = false;
     int64_t t_last_used = -1;
@@ -231,6 +234,14 @@ struct server_slot_info {
 
     // tokens of the task that are processed, -1 if the task has not started yet
     int32_t n_task_done = -1;
+    // KV preemption
+    bool is_running = false; // processes its prompt or generates
+    bool is_paused = false; // paused because the KV cache was full, its cells are freed
+    bool is_alora = false;
+    bool is_text_only = true; // the tokens can be replayed from the history, media chunks cannot
+    bool audio_wait = false;
+    uint64_t preempt_epoch = 0; // number of released requests when it was paused
+    int32_t n_preempt_tokens = 0; // tokens that a paused request has to recompute
 };
 
 struct server_slot_plan {
@@ -256,6 +267,9 @@ struct server_slot_sched {
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;
 
+    // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
+    int32_t n_save_min = 256;
+
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
 
@@ -264,9 +278,17 @@ struct server_slot_sched {
 
     // lora: the lora config of the task
     // prompt_cache: nullptr if disabled
+    // no slot while a request is paused
     server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
 
     // id_slot: the slot of the task
     // n_have: tokens of the task that its slot already has
     server_slot_donor select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const;
+    // the KV cache is full: the request to pause so that the token of the slot `id_failed` can get a cell, -1 if none can be paused
+    // n_undecoded: for each slot, the tokens in the batch that are not decoded yet, so they have no cells
+    int select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const;
+
+    // a paused request resumes after another request is released and its tokens fit next to the running ones, or when no other request can release cells
+    // n_release: number of released requests so far, n_ctx: size of the KV cache in tokens
+    bool can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const;
 };

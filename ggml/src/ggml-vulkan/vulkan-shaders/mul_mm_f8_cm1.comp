@@ -7,6 +7,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_8bit_storage : require
 
+#ifdef DATA_D_BF16
+#include "types.glsl"
+#else
+#define D_TYPE float
+#define FLOAT_TO_D(x) (x)
+#endif
+
 layout(local_size_x = 128) in;
 
 layout(constant_id = 0) const bool ALIGNED_A = true;
@@ -24,7 +31,7 @@ layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
 layout(binding = 0) readonly buffer AScalar { uint data_a_scalar[]; };
 layout(binding = 0) readonly buffer AByte { uint8_t data_a_byte[]; };
 layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
-layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 2) writeonly buffer D { D_TYPE data_d[]; };
 layout(binding = 3) readonly buffer AScales { float data_a_scale[]; };
 #ifdef MUL_MAT_ID
 layout(binding = 4) readonly buffer RowMap { uint data_row_map[]; };
@@ -49,6 +56,8 @@ layout(push_constant) uniform parameter {
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
     uint stride_a_k;
     uint stride_scale;
     uint stride_scale_expert;
@@ -60,6 +69,8 @@ layout(push_constant) uniform parameter {
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint stride_a_k;
+    uint stride_a_3;
     uint padded_N;
     uint k_units_per_tile;
     uint work_units_per_group;
@@ -72,8 +83,6 @@ layout(push_constant) uniform parameter {
     uint broadcast3_mp;
     uint div_Ls0;
     uint div_Ls1;
-    uint stride_a_k;
-    uint stride_a_3;
     uint stride_scale;
 #endif
 } p;
@@ -211,10 +220,11 @@ void mul_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_offset
             const uint d_offset = (row_id >> 16) * p.batch_stride_d + (row_id & 0xffffu) * p.stride_d;
             const uint scale_idx = expert * p.stride_scale_expert + m * p.stride_scale;
             const float scale_b = uintBitsToFloat(data_b[(b_offsets[n] + scale_offset) / 16].x);
-            data_d[d_offset + m] = buf_d[i] * scale_b * data_a_scale[scale_idx];
+            data_d[d_offset + m] = FLOAT_TO_D(buf_d[i] * scale_b * data_a_scale[scale_idx]);
 #else
             float value = buf_d[i];
-            if (!stream_k && p.k_split == p.K) {
+            // Partial sums are scaled when they are combined.
+            if (k_begin == 0 && k_end == p.K) {
                 const float scale_b = uintBitsToFloat(data_b[(b_offset + n * p.stride_b + scale_offset) / 16].x);
                 value *= scale_b;
                 if (p.stride_scale != ~0u) {
@@ -223,9 +233,13 @@ void mul_tile(uint m_base, uint n_base, uint n_end, uint a_offset, uint b_offset
             }
             if (stream_k && k_end < p.K) {
                 data_scratch[group * BM * BN + i] = value;
+#ifdef DATA_D_BF16
+            } else if (stream_k && k_begin != 0) {
+                data_scratch[(gl_NumWorkGroups.x + group) * BM * BN + i] = value;
+#endif
             } else {
                 const uint d_offset = (batch + split * p.num_batches) * p.batch_stride_d;
-                data_d[d_offset + n * p.stride_d + m] = value;
+                data_d[d_offset + n * p.stride_d + m] = FLOAT_TO_D(value);
             }
 #endif
         }

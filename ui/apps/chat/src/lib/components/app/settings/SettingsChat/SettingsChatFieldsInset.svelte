@@ -269,12 +269,13 @@
 	>
 		{@render rowLabel(field)}
 
-		<SettingsFieldRevert fieldKey={field.key} />
-
+		<!-- bound to the config both ways, so a change that is asked about first shows its saved value until it is saved -->
 		<Switch
-			checked={fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key])}
+			bind:checked={
+				() => fieldDefaults.isForcedOn(field) || Boolean(localConfig[field.key]),
+				(checked) => onConfigChange(field.key, checked)
+			}
 			disabled={locked}
-			onCheckedChange={(checked) => onConfigChange(field.key, checked)}
 			size="lg"
 		/>
 	</InsetListRow>

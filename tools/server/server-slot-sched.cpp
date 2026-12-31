@@ -7,11 +7,18 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <regex>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 //
 // server_prompt
@@ -75,7 +82,7 @@ static const char * FILE_EXT_TMP = ".tmp";
 
 // of any compat id, other files in the directory are left alone
 static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
-static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
+static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp(\\.[0-9A-Za-z]{6})?");
 
 struct server_cache_disk_header {
     uint32_t magic   = 0x48434143; // "CACH"
@@ -133,8 +140,31 @@ static void consume_bytes(uint64_t & remaining, uint64_t size) {
     remaining -= size;
 }
 
-static void write_bytes(std::ofstream & out, const void * data, size_t size) {
-    out.write((const char *) data, size);
+// the errors are checked with ferror() at the end
+static void write_bytes(FILE * out, const void * data, size_t size) {
+    if (size > 0) {
+        fwrite(data, 1, size, out);
+    }
+}
+
+// a new file that only its owner can access, path gets a unique suffix
+static FILE * open_tmp(fs::path & path) {
+#if defined(_WIN32)
+    return _wfopen(path.c_str(), L"wb");
+#else
+    std::string name = path.string() + ".XXXXXX";
+    const int fd = mkstemp(name.data());
+    if (fd < 0) {
+        return nullptr;
+    }
+    path = name;
+    FILE * res = fdopen(fd, "wb");
+    if (!res) {
+        close(fd);
+        unlink(name.c_str());
+    }
+    return res;
+#endif
 }
 
 // reads the header and the tokens, the stream is left at the start of the state
@@ -379,11 +409,16 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     const int64_t t_start = ggml_time_us();
 
     const fs::path path     = dir / name;
-    const fs::path path_tmp = dir / (name + FILE_EXT_TMP);
+    fs::path       path_tmp = dir / (name + FILE_EXT_TMP);
 
     std::error_code ec;
     {
-        std::ofstream out(path_tmp, std::ios::binary | std::ios::trunc);
+        // write only through this handle, another user can replace the file at path_tmp
+        FILE * out = open_tmp(path_tmp);
+        if (!out) {
+            SRV_ERR("failed to create '%s': %s\n", path_tmp.string().c_str(), strerror(errno));
+            return false;
+        }
 
         write_bytes(out, &header, sizeof(header));
         write_bytes(out, tokens_data.data(), tokens_data.size());
@@ -405,8 +440,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
             write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
         }
 
-        out.close();
-        if (!out.good()) {
+        const bool ok = ferror(out) == 0;
+        if (fclose(out) != 0 || !ok) {
             SRV_ERR("failed to write '%s'\n", path_tmp.string().c_str());
             fs::remove(path_tmp, ec);
             return false;
@@ -953,6 +988,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     bool update_cache = false;
 
+    // a new request would take the cells that a paused request needs to resume, so it waits
+    for (const auto & slot : slots) {
+        if (slot.is_paused) {
+            return {};
+        }
+    }
+
     // if a specific slot is requested, use it (still goes through cache update logic below)
     if (task.id_slot != -1 && !slots.empty()) {
         // note: allow id_slot to be out of bounds (wrap around)
@@ -978,6 +1020,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // find the slot that has at least n% prompt similarity
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
+        int32_t n_keep = 0;
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -1013,6 +1056,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
+                n_keep = lcp_len;
 
                 ret = &slot;
             }
@@ -1020,16 +1064,19 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
         if (ret != nullptr) {
             // empty slot: nothing to keep, avoid 0/0
-            const float f_keep = ret->prompt->tokens.size() > 0 ?
-                (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size() : 0.0f;
+            const int32_t n_tokens = ret->prompt->n_tokens();
+            const float f_keep = n_tokens > 0 ? float(n_keep) / n_tokens : 0.0f;
 
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                         f_sim_best, slot_prompt_similarity, f_keep);
             }
 
-            // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            // without the last user message of the slot, the task belongs to another conversation
+            const bool is_other = n_keep < ret->prompt->last_user_end && n_tokens - n_keep >= n_save_min;
+
+            // if we are about to lose another conversation or a large portion of the existing context - save it in the prompt cache
+            if (is_other || f_keep < 0.5f) {
                 update_cache = true;
             }
         }
@@ -1122,4 +1169,135 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
     }
 
     return ret;
+}
+
+// can the request of this slot be paused and recomputed later?
+static bool can_preempt(const server_slot_info & slot) {
+    // an idle slot holds no request, and only plain completions are replayed: the other task types are stateless (embedding, rerank) or run their own decode loop (TTS, realtime)
+    if (!slot.is_processing || !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+        return false;
+    }
+
+    // parallel completions (several outputs from one prompt): the children wait for the shared prefix of the parent and share its cells, pausing either side could break that hand-over
+    // requests that only reuse a cached prefix are fine
+    if (slot.task->is_parent() || slot.task->is_child() || slot.task->n_tokens_shared > 0) {
+        return false;
+    }
+
+    // the tokens before the invocation of an aLoRA are processed without the adapter, the recompute does not
+    if (slot.is_alora) {
+        return false;
+    }
+
+    if (slot.is_paused) {
+        // only when the recompute is under way, otherwise it holds no cells
+        if (slot.prompt->n_tokens() == 0) {
+            return false;
+        }
+    } else if (!slot.is_running) {
+        return false;
+    }
+
+    return slot.is_text_only;
+}
+
+// is the request of this slot running and able to release cells when it ends?
+static bool can_release_cells(const server_slot_info & slot) {
+    if (!slot.is_processing || slot.audio_wait) {
+        return false;
+    }
+
+    // they drive their own decode loop and may stay open, nothing is gained by waiting for them
+    if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+        return false;
+    }
+
+    // paused requests that are not recomputing yet do not run
+    return !slot.is_paused || slot.prompt->n_tokens() > 0;
+}
+
+int server_slot_sched::select_preempt_victim(const std::vector<server_slot_info> & slots, int id_failed, const std::vector<int32_t> & n_undecoded) const {
+    GGML_ASSERT(slots.size() == n_undecoded.size());
+
+    const server_slot_info * victim = nullptr;
+    int32_t n_cached_victim = 0;
+    int n_candidates = 0;
+
+    for (size_t i = 0; i < slots.size(); i++) {
+        const auto & slot = slots[i];
+
+        if (!can_preempt(slot)) {
+            continue;
+        }
+
+        // tokens of this slot with cells in the cache
+        const int32_t n_cached = slot.prompt->n_tokens() - n_undecoded[i];
+        GGML_ASSERT(n_cached >= 0);
+
+        // a request with nothing in the cache frees nothing
+        if (n_cached == 0) {
+            continue;
+        }
+
+        n_candidates++;
+
+        // pause the newest request
+        if (!victim || slot.task->id > victim->task->id) {
+            victim = &slot;
+            n_cached_victim = n_cached;
+        }
+    }
+
+    if (!victim) {
+        return -1;
+    }
+
+    // the request that cannot get a cell is the only one that can be paused, it waits for the others that cannot be paused, unless they do not exist: then it does not fit on its own
+    if (n_candidates == 1 && victim->id == id_failed) {
+        const bool has_others = std::any_of(slots.begin(), slots.end(), [&](const server_slot_info & slot) {
+            return slot.id != victim->id && can_release_cells(slot);
+        });
+
+        if (!has_others) {
+            return -1;
+        }
+    }
+
+    SLT_WRN(*victim, "KV cache is full, pausing the request to recompute it later, n_tokens = %d, n_slots_busy = %d\n", n_cached_victim, n_candidates);
+
+    return victim->id;
+}
+
+bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, int id_slot, uint64_t n_release, int32_t n_ctx) const {
+    const server_slot_info * slot = nullptr;
+    for (const auto & other : slots) {
+        if (other.id == id_slot) {
+            slot = &other;
+            break;
+        }
+    }
+
+    GGML_ASSERT(slot);
+
+    if (slot->prompt->n_tokens() > 0) {
+        return true; // recompute under way
+    }
+
+    // tokens held by the running requests, each one also needs a cell for its next token
+    // a request that recomputes is going to hold all of its tokens again
+    int64_t n_others = 0;
+
+    for (const auto & other : slots) {
+        if (other.id != slot->id && can_release_cells(other)) {
+            n_others += (other.is_paused ? other.n_preempt_tokens : other.prompt->n_tokens()) + 1;
+        }
+    }
+
+    if (n_others == 0) {
+        return true;
+    }
+
+    // the recompute would fill the cache and pause a request again, which wastes the work
+    return slot->preempt_epoch != n_release &&
+           n_others + (int64_t) slot->n_preempt_tokens + 1 <= (int64_t) n_ctx;
 }

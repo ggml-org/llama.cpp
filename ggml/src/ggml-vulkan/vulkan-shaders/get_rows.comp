@@ -3,10 +3,21 @@
 #include "types.glsl"
 #include "generic_binary_head.glsl"
 
-layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint WG_X = 512;
+layout(constant_id = 2) const uint WG_Y = 1;
+layout(local_size_x_id = 1, local_size_y_id = 2, local_size_z = 1) in;
+
+#if defined(A_TYPE_VEC4)
+// four values per invocation
+layout(constant_id = 3) const bool VEC4 = false;
+layout (binding = 0) readonly buffer A4 {A_TYPE_VEC4 data_a4[];};
+layout (binding = 2) writeonly buffer D4 {D_TYPE_VEC4 data_d4[];};
+#else
+const bool VEC4 = false;
+#endif
 
 void main() {
-    const uint i00 = gl_GlobalInvocationID.x;
+    const uint i00 = gl_GlobalInvocationID.x * (VEC4 ? 4 : 1);
 
     if (i00 >= p.ne00) {
         return;
@@ -25,18 +36,24 @@ void main() {
             const uint a_offset = get_aoffset() + i01*p.nb01 + i11*p.nb02 + i12*p.nb03;
             const uint d_offset = get_doffset() + i10*p.nb21 + i11*p.nb22 + i12*p.nb23;
 
+            if (VEC4) {
+#if defined(A_TYPE_VEC4)
+                data_d4[(d_offset + i00) / 4] = D_TYPE_VEC4(data_a4[(a_offset + i00) / 4]);
+#endif
+            } else {
 #if defined(DATA_A_BF16)
-            TEMP_TYPE v = TEMP_TYPE(bf16_to_fp32(data_a[a_offset + i00]));
+                TEMP_TYPE v = TEMP_TYPE(bf16_to_fp32(data_a[a_offset + i00]));
 #elif defined(DATA_A_F8_E4M3)
-            TEMP_TYPE v = TEMP_TYPE(e4m3_to_fp32(data_a[a_offset + i00]));
+                TEMP_TYPE v = TEMP_TYPE(e4m3_to_fp32(data_a[a_offset + i00]));
 #else
-            TEMP_TYPE v = TEMP_TYPE(data_a[a_offset + i00]);
+                TEMP_TYPE v = TEMP_TYPE(data_a[a_offset + i00]);
 #endif
 #ifndef OPTIMIZATION_ERROR_WORKAROUND
-            data_d[d_offset + i00] = D_TYPE(v);
+                data_d[d_offset + i00] = D_TYPE(v);
 #else
-            data_d[d_offset + i00] = D_TYPE(v);
+                data_d[d_offset + i00] = D_TYPE(v);
 #endif
+            }
             gid_y += gl_WorkGroupSize.y * gl_NumWorkGroups.y;
         }
         gid_z += gl_WorkGroupSize.z * gl_NumWorkGroups.z;

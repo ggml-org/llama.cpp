@@ -1,7 +1,11 @@
 <script lang="ts">
 	import * as Dialog from '@ggml-org/llama-ui/ui/dialog';
 	import { SettingsChat } from '#lib/components/app/settings/index.ts';
-	import { SETTINGS_DIALOG_MAX_WIDTH, SETTINGS_KEYS } from '#lib/constants/index.ts';
+	import {
+		SETTINGS_DIALOG_MAX_HEIGHT,
+		SETTINGS_DIALOG_MAX_WIDTH,
+		SETTINGS_KEYS
+	} from '#lib/constants/index.ts';
 	import { deviceStore, settingsStore } from '#lib/stores/index.ts';
 
 	interface Props {
@@ -30,7 +34,7 @@
 		     and the fade have something to happen against. With the menu the height holds still
 		     between sections; General alone is as tall as its settings -->
 	<Dialog.Content
-		class="md:max-h-[min(calc(100vh-4rem),44rem)]! md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out {showMenu
+		class="{SETTINGS_DIALOG_MAX_HEIGHT} md:w-[calc(100vw-4rem)]! transition-[max-width] duration-300 ease-out backdrop-filter-none! {showMenu
 			? `md:h-[calc(100vh-4rem)]! ${SETTINGS_DIALOG_MAX_WIDTH.WITH_MENU}`
 			: SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU}"
 		onOpenAutoFocus={(event) => {
@@ -39,6 +43,14 @@
 		}}
 		variant="panel"
 	>
+		<!-- the dialog's own frosting, on a layer beside the content and not on the dialog: WebKit
+		     draws no backdrop blur inside an element that has one, and the back button of an MCP
+		     server's details needs its own over what scrolls under it -->
+		<div
+			aria-hidden="true"
+			class="pointer-events-none absolute inset-0 -z-10 rounded-[inherit] backdrop-blur-(--blur-surface) backdrop-saturate-150"
+		></div>
+
 		<!-- the title and the close stay put, the body scrolls on its own below them -->
 		<Dialog.Header variant="bar">
 			<Dialog.Title>{TITLE}</Dialog.Title>

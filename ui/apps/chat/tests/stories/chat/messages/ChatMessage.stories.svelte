@@ -85,12 +85,6 @@
 />
 
 <Story
-	args={{ message: userMarkdownMessage }}
-	beforeEach={() => seedChatStory({ settings: { renderUserContentAsMarkdown: false } })}
-	name="UserPlainText"
-/>
-
-<Story
 	args={{ message: userWithAttachmentsMessage }}
 	beforeEach={() => seedChatStory()}
 	name="UserWithAttachments"

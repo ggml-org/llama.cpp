@@ -8,7 +8,6 @@ export const SETTINGS_KEYS = {
 	AGENTIC_AUTO_COMPACT: 'agenticAutoCompact',
 	AGENTIC_AUTO_COMPACT_BUDGET_PERCENT: 'agenticAutoCompactBudgetPercent',
 	AGENTIC_MAX_TURNS: 'agenticMaxTurns',
-	ALWAYS_SHOW_MESSAGE_STATS: 'alwaysShowMessageStats',
 	API_KEY: 'apiKey',
 	BACKEND_SAMPLING: 'backend_sampling',
 	COMPACTION_PRESERVED_STEPS: 'compactionPreservedSteps',
@@ -29,7 +28,6 @@ export const SETTINGS_KEYS = {
 	ENABLE_MCP: 'enableMcp',
 	EXCLUDE_REASONING_FROM_CONTEXT: 'excludeReasoningFromContext',
 	FREQUENCY_PENALTY: 'frequency_penalty',
-	FULL_HEIGHT_BLOCKS: 'fullHeightBlocks',
 	GROUP_MODELS_BY_FAMILY: 'groupModelsByFamily',
 	LIVE_MARKDOWN_PREVIEW: 'liveMarkdownPreview',
 	MAX_TOKENS: 'max_tokens',
@@ -46,8 +44,6 @@ export const SETTINGS_KEYS = {
 	// Performance
 	PRE_ENCODE_CONVERSATION: 'preEncodeConversation',
 	PRESENCE_PENALTY: 'presence_penalty',
-	RENDER_THINKING_AS_MARKDOWN: 'renderThinkingAsMarkdown',
-	RENDER_USER_CONTENT_AS_MARKDOWN: 'renderUserContentAsMarkdown',
 	// Penalties
 	REPEAT_LAST_N: 'repeat_last_n',
 	REPEAT_PENALTY: 'repeat_penalty',

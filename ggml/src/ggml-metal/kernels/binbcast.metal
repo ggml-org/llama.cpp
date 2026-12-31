@@ -257,6 +257,92 @@ template [[host_name("kernel_bin_fuse_f8_e4m3_f16_f8_e4m3")]]  kernel kernel_bin
 template [[host_name("kernel_bin_fuse_f8_e4m3_bf16_f8_e4m3")]] kernel kernel_bin_fuse_f8_e4m3_t kernel_bin_fuse_f8_e4m3<bfloat>;
 #endif
 
+#if defined(GGML_METAL_HAS_BF16)
+template <typename T1>
+kernel void kernel_bin_fuse_bf16(
+        constant ggml_metal_kargs_bin & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+#define FC_OP FC_bin_op
+#define FC_F  FC_bin_f
+#define FC_RB FC_bin_rb
+#define FC_CB FC_bin_cb
+
+    if (FC_RB) {
+        // row broadcast
+        const uint i = tgpig.x*ntg.x + tpitg.x;
+        if (i >= (uint) args.ne0) {
+            return;
+        }
+
+        const uint i0 = tgpig.y*args.ne00 + i;
+        const uint i1 = FC_CB ? i%args.ne10 : i;
+
+        device const bfloat * src0_row = (device const bfloat *) (src0);
+        device       bfloat * dst_row  = (device       bfloat *) (dst);
+
+        float x = (float) src0_row[i0];
+
+        FOR_UNROLL (short j = 0; j < FC_F; ++j) {
+            const float y = (float) ((device const T1 *) (src1 + args.o1[j]))[i1];
+
+            if (FC_OP == 0) { x += y; }
+            if (FC_OP == 1) { x -= y; }
+            if (FC_OP == 2) { x *= y; }
+            if (FC_OP == 3) { x /= y; }
+        }
+
+        dst_row[i0] = bfloat(x);
+    } else {
+        const int i03 = tgpig.z;
+        const int i02 = tgpig.y;
+        const int i01 = tgpig.x;
+
+        if (i01 >= args.ne01) {
+            return;
+        }
+
+        const int i13 = i03%args.ne13;
+        const int i12 = i02%args.ne12;
+        const int i11 = i01%args.ne11;
+
+        device const bfloat * src0_ptr = (device const bfloat *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01 + args.offs);
+        device       bfloat * dst_ptr  = (device       bfloat *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1  + args.offs);
+
+        for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+            const int i10 = FC_CB ? i0%args.ne10 : i0;
+
+            float x = (float) src0_ptr[i0];
+
+            FOR_UNROLL (short j = 0; j < FC_F; ++j) {
+                const float y = (float) ((device const T1 *) (src1 + args.o1[j] + i13*args.nb13 + i12*args.nb12 + i11*args.nb11))[i10];
+
+                if (FC_OP == 0) { x += y; }
+                if (FC_OP == 1) { x -= y; }
+                if (FC_OP == 2) { x *= y; }
+                if (FC_OP == 3) { x /= y; }
+            }
+
+            dst_ptr[i0] = bfloat(x);
+        }
+    }
+
+#undef FC_OP
+#undef FC_F
+#undef FC_RB
+#undef FC_CB
+}
+
+typedef decltype(kernel_bin_fuse_bf16<float>) kernel_bin_fuse_bf16_t;
+
+template [[host_name("kernel_bin_fuse_bf16_bf16_bf16")]] kernel kernel_bin_fuse_bf16_t kernel_bin_fuse_bf16<bfloat>;
+template [[host_name("kernel_bin_fuse_bf16_f32_bf16")]]  kernel kernel_bin_fuse_bf16_t kernel_bin_fuse_bf16<float>;
+#endif
+
 kernel void kernel_add_id(
         constant ggml_metal_kargs_add_id & args,
         device const char * src0,

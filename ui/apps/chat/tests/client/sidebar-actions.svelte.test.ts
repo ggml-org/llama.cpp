@@ -1,11 +1,10 @@
 // The sidebar's actions are one list at its top: a new chat, a search, the models behind their
-// setting, the MCP servers behind theirs, and the settings - in that order, a chat first and the
-// app around it last.
-import { activateMcp } from '../helpers/mcp';
+// setting, and the settings - in that order, a chat first and the app around it last. MCP has no
+// key here: it is a section of the settings.
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
 import { MODELS_MANAGER_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
@@ -19,17 +18,8 @@ function labels(container: HTMLElement): string[] {
 }
 
 describe('sidebar actions', () => {
-	// the MCP row shows while MCP's tools are offered
-	beforeAll(activateMcp);
-
 	beforeEach(async () => {
 		await page.viewport(1280, 900);
-		// MCP is off by default
-		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
-	});
-
-	afterEach(() => {
-		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 
 	it('list a chat, a search, the models and the settings, in that order', async () => {
@@ -38,7 +28,7 @@ describe('sidebar actions', () => {
 		const screen = render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'MCP', 'Settings'])
+			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'Settings'])
 		);
 	});
 
@@ -47,19 +37,20 @@ describe('sidebar actions', () => {
 
 		const screen = render(SidebarNavigationActions, { class: '' });
 
-		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', 'MCP', 'Settings'])
-		);
+		await vi.waitFor(() => expect(labels(screen.container)).toEqual(['New', 'Search', 'Settings']));
 	});
 
-	it('hide the MCP servers with their setting', async () => {
-		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
-		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);
+	it('show no MCP key, with MCP on or off', async () => {
+		for (const enabled of [true, false]) {
+			settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, enabled);
 
-		const screen = render(SidebarNavigationActions, { class: '' });
+			const screen = render(SidebarNavigationActions, { class: '' });
 
-		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'Settings'])
-		);
+			await vi.waitFor(() => expect(labels(screen.container)).toContain('Settings'));
+			expect(labels(screen.container)).not.toContain('MCP');
+			screen.unmount();
+		}
+
+		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);
 	});
 });

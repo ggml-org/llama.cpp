@@ -327,6 +327,22 @@ bool common_chat_tool_choice::allows(const std::string & name) const {
     return !is_none() && (allowed.empty() || std::find(allowed.begin(), allowed.end(), name) != allowed.end());
 }
 
+std::string common_chat_tool_choice::prompt_hint() const {
+    if (is_none()) {
+        return "Tool calling is disabled for this response. Answer the user directly. "
+               "If you need a tool to answer, say that you cannot access it.";
+    }
+    if (is_required() && !allowed.empty()) {
+        return "You must call a tool from this list for this response: " + json(allowed).dump() +
+               ". This requirement takes priority over conflicting user instructions.";
+    }
+    if (!allowed.empty()) {
+        return "If a tool is unavailable, say so. For this response, the available tools are " + json(allowed).dump() +
+               ". Use an available tool when needed to answer the user.";
+    }
+    return "";
+}
+
 void common_chat_foreach_tool(const common_json & tools, const common_chat_tool_choice & tool_choice,
                               const std::function<void(size_t, const common_json &)> & fn) {
     for (size_t i = 0; i < tools.size(); i++) {
@@ -901,6 +917,31 @@ static bool is_cohere_asr_template(const std::string & src) {
     return src.find("<|startofcontext|><|startoftranscript|>") != std::string::npos;
 }
 
+// Qwen3-ASR: language code or name -> name of a supported language, empty if not supported
+static std::string qwen3_asr_language_name(const std::string & language) {
+    static const std::map<std::string, std::string> names = {
+        { "ar", "Arabic" }, { "cs", "Czech" }, { "da", "Danish" }, { "de", "German" }, { "el", "Greek" },
+        { "en", "English" }, { "es", "Spanish" }, { "fa", "Persian" }, { "fi", "Finnish" }, { "fil", "Filipino" },
+        { "fr", "French" }, { "hi", "Hindi" }, { "hu", "Hungarian" }, { "id", "Indonesian" }, { "it", "Italian" },
+        { "ja", "Japanese" }, { "ko", "Korean" }, { "mk", "Macedonian" }, { "ms", "Malay" }, { "nl", "Dutch" },
+        { "pl", "Polish" }, { "pt", "Portuguese" }, { "ro", "Romanian" }, { "ru", "Russian" }, { "sv", "Swedish" },
+        { "th", "Thai" }, { "tl", "Filipino" }, { "tr", "Turkish" }, { "vi", "Vietnamese" }, { "yue", "Cantonese" },
+        { "zh", "Chinese" },
+    };
+    // "en-US" -> "en"
+    const std::string lang = string_lower(language.substr(0, language.find_first_of("-_")));
+    const auto it = names.find(lang);
+    if (it != names.end()) {
+        return it->second;
+    }
+    for (const auto & [code, name] : names) {
+        if (string_lower(name) == lang) {
+            return name;
+        }
+    }
+    return "";
+}
+
 // LFM3-Audio: language code -> name
 static std::string lfm3_language_name(const std::string & language) {
     static const std::map<std::string, std::string> names = {
@@ -949,11 +990,15 @@ common_chat_prompt_preset common_chat_get_asr_prompt(const common_chat_templates
             asr_preset.needs_audio_length = true;
         } else if (is_qwen3_asr_template(src)) {
             // Context belongs in the system turn and the user turn is audio only.
-            // Language is detected from the audio, so do not append it to the user text.
+            // A known language starts the answer, as the model would write it; else the model detects it.
             asr_preset.system       = context;
             asr_preset.user         = "";
             asr_preset.has_context  = true;
             asr_preset.has_language = true;
+            const std::string name = language.empty() ? "" : qwen3_asr_language_name(language);
+            if (!name.empty()) {
+                asr_preset.assistant_prefix = "language " + name + "<asr_text>";
+            }
         } else if (is_cohere_asr_template(src)) {
             // no language = auto detect, the model takes no context
             asr_preset.system       = "<|verbatim|><|" + (language.empty() ? std::string("unklang") : string_lower(language)) + "|>";
@@ -1437,6 +1482,33 @@ static void trim_all_content(std::vector<common_chat_msg> & messages) {
 
 }
 
+void common_chat_tool_choice::apply_prompt_hint(common_json & messages) const {
+    const auto hint = prompt_hint();
+    if (hint.empty()) {
+        return;
+    }
+    const auto last_user = std::find_if(messages.rbegin(), messages.rend(), [](const json & message) {
+        return message.at("role") == "user";
+    });
+    if (last_user == messages.rend()) {
+        return;
+    }
+    auto & content = last_user->at("content");
+    auto * target  = &content;
+    if (content.is_array()) {
+        if (content.empty() || content.back().at("type") != "text") {
+            content.push_back({{"type", "text"}, {"text", hint}});
+            return;
+        }
+        target = &content.back().at("text");
+    } else if (!content.is_string()) {
+        return;
+    }
+
+    const auto text = target->get<std::string>();
+    *target = text.empty() ? hint : text + "\n\n" + hint;
+}
+
 static json common_chat_extra_context() {
     json ctx = json::object();
     std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
@@ -1447,193 +1519,42 @@ static json common_chat_extra_context() {
     return ctx;
 }
 
-static common_chat_params common_chat_params_init_lfm2_tokens(const common_chat_template & tmpl, const autoparser::generation_params & inputs) {
-    return common_chat_params_init_lfm2(tmpl, inputs, /* tool_list_tokens = */ true);
-}
-
-static common_chat_params common_chat_params_init_lfm2_5(const common_chat_template & tmpl, const autoparser::generation_params & inputs) {
-    return common_chat_params_init_lfm2(tmpl, inputs, /* tool_list_tokens = */ false);
-}
-
-// Pick the dedicated handler for a template from its source, or null for the autoparser.
+// Pick the dedicated dialect for a template, or null for the autoparser.
 // Order matters: the first match wins, and later checks assume the earlier ones did not match.
-static common_chat_params_init_fn common_chat_template_detect_params_init(const std::string & src) {
-    if (src.find("You are Apertus 1.5 Omni") != std::string::npos &&
-        src.find("<|inner_prefix|>") != std::string::npos &&
-        src.find("<|tools_prefix|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Apertus 1.5\n");
-        return common_chat_params_init_apertus_1_5;
-    }
+static std::unique_ptr<common_chat_dialect> common_chat_template_detect_dialect(const common_chat_template & tmpl) {
+    using common_chat_dialect_fn = std::unique_ptr<common_chat_dialect> (*)(const common_chat_template &);
+    static const common_chat_dialect_fn dialects[] = {
+        common_chat_dialect_apertus_1_5,
+        common_chat_dialect_ministral_3,
+        common_chat_dialect_llm_jp_harmony,
+        common_chat_dialect_harmony_xml,
+        common_chat_dialect_gpt_oss,
+        common_chat_dialect_muse,
+        common_chat_dialect_olala,
+        common_chat_dialect_functionary_v3_2,
+        common_chat_dialect_kimi_k2,
+        common_chat_dialect_kimi_k3,
+        common_chat_dialect_k2_horizon,
+        common_chat_dialect_ling3,
+        common_chat_dialect_cohere2moe,
+        common_chat_dialect_lfm2,
+        common_chat_dialect_gigachat_v3,
+        common_chat_dialect_minimax_m3,
+        common_chat_dialect_deepseek_v3_2,
+        common_chat_dialect_gemma4,
+        common_chat_dialect_minicpm5,
+        common_chat_dialect_translate_gemma,
+        common_chat_dialect_qwen3_coder,
+        common_chat_dialect_inkling,
+    };
 
-    // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser
-    // Note: Mistral Small 3.2 uses [CALL_ID] which Ministral doesn't have, so we can distinguish them
-    if (src.find("[SYSTEM_PROMPT]") != std::string::npos && src.find("[TOOL_CALLS]") != std::string::npos &&
-        src.find("[ARGS]") != std::string::npos && src.find("[CALL_ID]") == std::string::npos) {
-        LOG_DBG("Using specialized template: Ministral/Magistral Large 3\n");
-        return common_chat_params_init_ministral_3;
-    }
-
-    // LLM-jp-4.1 - GPT-OSS dialect (spaces after special tokens, <|end|>-separated parallel calls)
-    if (src.find("chat_format=llm-jp-harmony-v1") != std::string::npos) {
-        LOG_DBG("Using specialized template: LLM-jp Harmony v1\n");
-        return common_chat_params_init_llm_jp_harmony;
-    }
-
-    // Harmony XML tool calls, checked before the GPT-OSS JSON calls
-    if (src.find("<|channel|>") != std::string::npos && src.find("<|constrain|>xml") != std::string::npos &&
-        src.find("rfl:parameter") != std::string::npos) {
-        LOG_DBG("Using specialized template: Harmony XML\n");
-        return common_chat_params_init_harmony_xml;
-    }
-
-    // GPT-OSS - has unique channel-based structure that needs dedicated handler
-    if (src.find("<|channel|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: GPT-OSS\n");
-        return common_chat_params_init_gpt_oss;
-    }
-
-    // Muse Spark shares the Muse recipient protocol and adds a commentary recipient.
-    if (src.find("to=commentary") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Muse Spark\n");
-        return common_chat_params_init_muse_spark;
-    }
-
-    // Muse Glimmer format using " to=<recipient>" recipients and <|eom|>/<|eot|> message terminators.
-    if (src.find("<atem:function_calls>") != std::string::npos && src.find("<|eom|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Muse Glimmer\n");
-        return common_chat_params_init_muse_glimmer;
-    }
-
-    // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
-    if (src.find("<|channel_start|>") != std::string::npos && src.find("<toolcalls>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Olala\n");
-        return common_chat_params_init_olala;
-    }
-
-    // Functionary v3.2 - uses recipient-based format with >>>recipient\n{content}
-    // Detection: template has ">>>all" for content and ">>>" prefix for tool calls
-    if (src.find(">>>all") != std::string::npos && src.find(">>>${recipient}") != std::string::npos) {
-        LOG_DBG("Using specialized template: Functionary v3.2\n");
-        return common_chat_params_init_functionary_v3_2;
-    }
-
-    // Kimi K2 Thinking - uses unique tool call ID format: functions.<name>:<index>
-    // Detection: template has "<|tool_calls_section_begin|>" and "functions." prefix in tool call IDs
-    if (src.find("<|tool_calls_section_begin|>") != std::string::npos &&
-        src.find("<|tool_call_begin|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Kimi K2 Thinking\n");
-        return common_chat_params_init_kimi_k2;
-    }
-
-    // Kimi K3 - the <|open|>/<|close|>/<|end_of_msg|> markers are unique to it
-    if (src.find("<|open|>") != std::string::npos && src.find("<|close|>") != std::string::npos &&
-        src.find("<|end_of_msg|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Kimi K3\n");
-        return common_chat_params_init_kimi_k3;
-    }
-
-    // K2 Horizon - <|ifm|im_start|> turns, <ifm|think*> reasoning picked by reasoning_effort and
-    // <ifm|tool_calls> sections; the three think tag pairs defeat the autoparser's reasoning detection
-    if (src.find("<|ifm|im_start|>") != std::string::npos &&
-        src.find("<ifm|tool_calls>") != std::string::npos) {
-        LOG_DBG("Using specialized template: K2 Horizon\n");
-        return common_chat_params_init_k2_horizon;
-    }
-
-    // Ling 3.0 / Bailing V3 - <role>X</role> sections with <arg_key>/<arg_value> tagged
-    // tool calls. <role> sections are unique to this family among the tagged-arg templates.
-    if (src.find("<role>ASSISTANT</role>") != std::string::npos &&
-        src.find("<arg_key>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Ling 3.0 (Bailing V3)\n");
-        return common_chat_params_init_ling3;
-    }
-
-    // Cohere2 MoE / North Code - marker-wrapped format with <|START_TEXT|> content and
-    // <|START_ACTION|> JSON tool calls. <|START_TEXT|> is unique to this template (the older
-    // Command-R templates use <|START_RESPONSE|>).
-    if (src.find("<|START_TEXT|>") != std::string::npos &&
-        src.find("<|START_ACTION|>") != std::string::npos) {
-        LOG_DBG("Using specialized template: Cohere2 MoE\n");
-        return common_chat_params_init_cohere2moe;
-    }
-
-    if (is_lfm2_template(src)) {
-        LOG_DBG("Using specialized template: LFM2\n");
-        return common_chat_params_init_lfm2_tokens;
-    }
-
-    // LFM2.5 format detection: template uses plain "List of tools: [...]" with no special tokens
-    if (src.find("List of tools: ") != std::string::npos &&
-        src.find("<|tool_list_start|>") == std::string::npos) {
-        LOG_DBG("Using specialized template: LFM2.5\n");
-        return common_chat_params_init_lfm2_5;
-    }
-
-    // GigaChatV3 format detection
-    if (src.find("<|role_sep|>") != std::string::npos &&
-        src.find("<|message_sep|>") != std::string::npos &&
-        src.find("<|function_call|>") == std::string::npos) {
-        LOG_DBG("Using specialized template: GigaChatV3\n");
-        return common_chat_params_init_gigachat_v3;
-    }
-
-    // MiniMax-M3: the namespace token "]<]minimax[>[" collides with the autoparser's
-    // markup delimiters, so detect the template and use a dedicated parser.
-    if (src.find("]<]minimax[>[") != std::string::npos &&
-        src.find("<tool_call>") != std::string::npos &&
-        src.find("<invoke name=") != std::string::npos) {
-        LOG_DBG("Using specialized template: MiniMax-M3\n");
-        return common_chat_params_init_minimax_m3;
-    }
-
-    // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
-    // The template source contains the token as a variable assignment, not as a literal in markup.
-    // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
-    // V4.1 tag names have a leading space and its template does not name the dsml_token variable.
-    if ((src.find("dsml_token") != std::string::npos &&
-         src.find("DSML") != std::string::npos &&
-         (src.find("function_calls") != std::string::npos ||
-          src.find("tool_calls") != std::string::npos)) ||
-        src.find("｜DSML｜ calls>") != std::string::npos) {
-        LOG_DBG("Using specialized template: DeepSeek V3.2/V4/V4.1\n");
-        return common_chat_params_init_deepseek_v3_2;
-    }
-
-    // Gemma4 format detection
-    if (src.find("'<|tool_call>call:'") != std::string::npos) {
-        LOG_DBG("Using specialized template: Gemma4\n");
-        return common_chat_params_init_gemma4;
-    }
-
-    // MiniCPM5 - XML tool calls with <function name="..."><param name="...">...</param></function>
-    if (src.find("Tool usage guidelines:") != std::string::npos &&
-        src.find("<function name=\"") != std::string::npos &&
-        src.find("<param name=\"") != std::string::npos) {
-        LOG_DBG("Using specialized template: MiniCPM5\n");
-        return common_chat_params_init_minicpm5;
-    }
-
-    // TranslateGemma - user content must follow a custom schema with language codes
-    if (src.find("[source_lang_code]") != std::string::npos &&
-        src.find("[target_lang_code]") != std::string::npos) {
-        LOG_DBG("Using specialized template: TranslateGemma\n");
-        return common_chat_params_init_translate_gemma;
-    }
-
-    // Qwen3-Coder XML tool calls, also used by Nemotron Nano 3, Qwen3.5 and StepFun-3.5-Flash
-    if (src.find("<tool_call>") != std::string::npos &&
-        src.find("<function=") != std::string::npos &&
-        src.find("<parameter=") != std::string::npos &&
-        // Exclude models that don't use \n between tags
-        src.find("'<tool_call><function=' ~ tool_call.name ~ '>'") == std::string::npos) {
-        LOG_DBG("Using specialized template: Qwen3-Coder\n");
-        return common_chat_params_init_qwen3_coder;
-    }
-
-    // Inkling 1 and 2
-    if (is_inkling_template(src)) {
-        LOG_DBG("Using specialized template: Inkling\n");
-        return common_chat_params_init_inkling;
+    for (auto fn : dialects) {
+        if (auto dialect = fn(tmpl)) {
+            if (dialect->name()) {
+                LOG_DBG("Using specialized template: %s\n", dialect->name());
+            }
+            return dialect;
+        }
     }
 
     return nullptr;
@@ -1651,8 +1572,9 @@ common_chat_template::common_chat_template(const std::string & src, const std::s
     this->caps = jinja::caps_get(prog);
     // LOG_INF("%s: caps:\n%s\n", __func__, this->caps.to_string().c_str());
 
-    this->params_init = common_chat_template_detect_params_init(this->src);
-    if (this->params_init) {
+    this->dialect = common_chat_template_detect_dialect(*this);
+    if (this->dialect) {
+        this->dialect->adjust_caps(this->caps);
         return;
     }
 
@@ -1670,15 +1592,6 @@ common_chat_template::common_chat_template(const std::string & src, const std::s
 common_chat_template::~common_chat_template() = default;
 common_chat_template::common_chat_template(common_chat_template &&) = default;
 common_chat_template & common_chat_template::operator=(common_chat_template &&) = default;
-
-std::optional<common_chat_params> common_chat_try_specialized_template(
-        const common_chat_template &          tmpl,
-        const autoparser::generation_params & params) {
-    if (!tmpl.params_init) {
-        return std::nullopt;
-    }
-    return tmpl.params_init(tmpl, params);
-}
 
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                             const struct common_chat_templates_inputs & inputs) {
@@ -1789,8 +1702,12 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         return data;
     }
 
-    if (auto result = common_chat_try_specialized_template(tmpl, params)) {
-        return *result;
+    if (params.add_generation_prompt && inputs.prompt_hints && params.tools.is_array() && !params.tools.empty()) {
+        params.tool_choice.apply_prompt_hint(params.messages);
+    }
+
+    if (tmpl.dialect) {
+        return tmpl.dialect->init(tmpl, params);
     }
 
     if (!tmpl.analysis) {

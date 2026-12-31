@@ -25,7 +25,7 @@
 </script>
 
 <div class="flex flex-col gap-6 pb-4">
-	<McpServerBackButton class="-mb-2" onclick={onBack} />
+	<McpServerBackButton class="mb-2" onclick={onBack} />
 
 	<div class="flex flex-col gap-4 p-2">
 		<header class="flex items-start justify-between gap-3">
