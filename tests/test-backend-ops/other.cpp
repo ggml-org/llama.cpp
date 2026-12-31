@@ -4875,6 +4875,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 500,  40000, 1, 1 }, 16));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1100, 33000, 1, 1 }, 16));  // small k: unfused fallback
 
+    // fused radix full-row and multi-batch dispatch boundaries
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 513,   4,   1, 1 }, 513));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65536, 256, 1, 1 }, 512));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65536, 256, 1, 1 }, 512, true));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 65537, 256, 1, 1 }, 512));
+
 
     // exhaustive top_k tests
     //for (int i = 1; i < 9999; ++i) {
