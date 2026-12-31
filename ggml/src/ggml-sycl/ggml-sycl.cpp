@@ -3451,10 +3451,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
         bool use_fp16 = g_ggml_sycl_fp16;
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    // oneDNN's jit gemm for m=1, k=1 assumes 4-byte aligned operands (libdnnl 3.13).
+    // At an odd element offset the output shifts by one column. A batch slice stride
+    // can put src0_dd_i there. Those shapes take the f32 route below instead.
+    const bool dnnl_m1k1_unaligned = row_diff == 1 && ne10 == 1 && ((uintptr_t) src0_dd_i % 4 != 0);
+
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
         ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1]) {
+        row_diff == src0->ne[1] && !dnnl_m1k1_unaligned) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
         if (src1->type != GGML_TYPE_BF16) {
