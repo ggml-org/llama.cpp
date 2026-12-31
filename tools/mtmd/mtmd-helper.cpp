@@ -419,13 +419,9 @@ static std::vector<float> resample_sinc(const std::vector<float> & pcm, int rate
 
 static constexpr int32_t MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS = 3600;
 
-static int32_t resolve_audio_max_seconds(int32_t audio_max_seconds) {
-    return audio_max_seconds <= 0 ? MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS : audio_max_seconds;
-}
-
 // returns true if the buffer is a valid audio file
 static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono,
-                                  bool use_sinc, int32_t max_seconds) {
+                                  bool use_sinc) {
     ma_result result;
     const int channels = 1;
     // 0: the source rate, resampled below
@@ -450,7 +446,7 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
         ma_decoder_uninit(&decoder);
         return false;
     }
-    const int32_t limit_seconds = resolve_audio_max_seconds(max_seconds);
+    const int32_t limit_seconds = MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS;
     // the resampler rounds the output length up by one frame
     if (frame_count > (ma_uint64) limit_seconds * (ma_uint64) output_rate + 1) {
         LOG_ERR("%s: audio is longer than the limit of %d s\n", __func__, limit_seconds);
@@ -483,7 +479,7 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
         }
         if (resample_sinc_kernel_size(source_rate, target_sampler_rate) > RESAMPLE_SINC_MAX_KERNEL) {
             LOG_WRN("%s: no sinc resampling from %d Hz, the kernel would be too large\n", __func__, source_rate);
-            return decode_audio_from_buf(buf_in, len, target_sampler_rate, pcmf32_mono, false, max_seconds);
+            return decode_audio_from_buf(buf_in, len, target_sampler_rate, pcmf32_mono, false);
         }
         pcmf32_mono = resample_sinc(pcmf32_mono, source_rate, target_sampler_rate);
     }
@@ -497,8 +493,8 @@ std::vector<float> mtmd_helper_resample_sinc(const std::vector<float> & pcm, int
 }
 
 bool mtmd_helper_decode_audio(const unsigned char * buf, size_t len, int32_t target_rate,
-                              std::vector<float> & pcmf32, bool use_sinc, int32_t max_seconds) {
-    return audio_helpers::decode_audio_from_buf(buf, len, target_rate, pcmf32, use_sinc, max_seconds);
+                              std::vector<float> & pcmf32, bool use_sinc) {
+    return audio_helpers::decode_audio_from_buf(buf, len, target_rate, pcmf32, use_sinc);
 }
 
 struct mtmd_helper_resampler {
@@ -598,7 +594,7 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
             LOG_ERR("This model does not support audio input\n");
             return {nullptr, nullptr};
         }
-        if (!audio_helpers::decode_audio_from_buf(buf, len, sample_rate, pcmf32, opt.audio_resample_sinc, opt.audio_max_seconds)) {
+        if (!audio_helpers::decode_audio_from_buf(buf, len, sample_rate, pcmf32, opt.audio_resample_sinc)) {
             LOG_ERR("Unable to read WAV audio file from buffer\n");
             return {nullptr, nullptr};
         }
@@ -1179,7 +1175,6 @@ mtmd_helper_init_opt mtmd_helper_init_opt_default() {
     return {
         /* video_params        */ mtmd_helper_video_init_params_default(),
         /* audio_resample_sinc */ false,
-        /* audio_max_seconds   */ audio_helpers::MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS,
     };
 }
 
