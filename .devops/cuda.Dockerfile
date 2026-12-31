@@ -146,7 +146,10 @@ HEALTHCHECK CMD [ "curl", "-f", "http://localhost:8080/health" ]
 
 ENTRYPOINT [ "/app/llama-server" ]
 
-### RPC leader, server with the RPC backend library preloaded
+### RPC leader: same image as `server`; the RPC backend library (libggml-rpc.so)
+### is built into /app, so a leader only needs --rpc <worker>:50052 at runtime.
+### Keep leader and worker images at the same tag: libggml-rpc.so links against
+### the image's libggml-base/libggml-cuda, which have no stable ABI across builds.
 FROM base AS rpc-leader
 
 ENV LLAMA_ARG_HOST=0.0.0.0
@@ -156,11 +159,16 @@ COPY --from=build /app/full/llama /app/full/llama-server /app/
 
 WORKDIR /app
 
+EXPOSE 8080
+
 HEALTHCHECK CMD [ "curl", "-f", "http://localhost:8080/health" ]
 
 ENTRYPOINT [ "/app/llama-server" ]
 
-### RPC worker, ggml-rpc-server only
+### RPC worker: ggml-rpc-server only, for trusted cluster-internal networks
+### (see SECURITY.md). Run with -H 0.0.0.0 -p 50052 to accept remote
+### connections; -c enables the local tensor cache (LLAMA_CACHE) so a
+### restarted group does not resend weights over the network.
 FROM base AS rpc-worker
 
 COPY --from=build /app/full/ggml-rpc-server /app/
