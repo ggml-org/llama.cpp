@@ -685,12 +685,19 @@ const func_builtins & global_builtins() {
         {"test_is_undefined", test_type_fn<value_undefined>},
         {"test_is_eq", test_compare_fn<value_compare_op::eq>},
         {"test_is_equalto", test_compare_fn<value_compare_op::eq>},
+        {"test_is_==", test_compare_fn<value_compare_op::eq>},
         {"test_is_ge", test_compare_fn<value_compare_op::ge>},
+        {"test_is_>=", test_compare_fn<value_compare_op::ge>},
         {"test_is_gt", test_compare_fn<value_compare_op::gt>},
         {"test_is_greaterthan", test_compare_fn<value_compare_op::gt>},
+        {"test_is_>", test_compare_fn<value_compare_op::gt>},
+        {"test_is_le", test_compare_fn<value_compare_op::le>},
+        {"test_is_<=", test_compare_fn<value_compare_op::le>},
         {"test_is_lt", test_compare_fn<value_compare_op::lt>},
         {"test_is_lessthan", test_compare_fn<value_compare_op::lt>},
+        {"test_is_<", test_compare_fn<value_compare_op::lt>},
         {"test_is_ne", test_compare_fn<value_compare_op::ne>},
+        {"test_is_!=", test_compare_fn<value_compare_op::ne>},
         {"test_is_in", [](const func_args & args) -> value {
             args.ensure_count(2);
             auto needle   = args.get_pos(0);
@@ -1822,6 +1829,8 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                     return a->as_float() >= b->as_float();
                 } else if (op == value_compare_op::gt) {
                     return a->as_float() > b->as_float();
+                } else if (op == value_compare_op::le) {
+                    return a->as_float() <= b->as_float();
                 } else if (op == value_compare_op::lt) {
                     return a->as_float() < b->as_float();
                 } else if (op == value_compare_op::ne) {
@@ -1843,6 +1852,8 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
                     return a->as_string().str() >= b->as_string().str();
                 } else if (op == value_compare_op::gt) {
                     return a->as_string().str() > b->as_string().str();
+                } else if (op == value_compare_op::le) {
+                    return a->as_string().str() <= b->as_string().str();
                 } else if (op == value_compare_op::lt) {
                     return a->as_string().str() < b->as_string().str();
                 } else if (op == value_compare_op::ne) {
