@@ -995,7 +995,63 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
+static size_t ggml_metal_mul_mm_smem(int nr1, bool bc_out) {
+    // partial tiles reuse the input buffer to stage the output
+    const size_t smem_ab = (64 + nr1)*32*sizeof(ggml_fp16_t);
+    const size_t smem_c  = 64*nr1*sizeof(float);
+
+    return bc_out ? smem_c : smem_ab;
+}
+
+static bool ggml_metal_mul_mm_use_nr1_64(const ggml_tensor * op, const ggml_metal_device_props * props_dev) {
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+
+    if (tsrc1 != GGML_TYPE_F32) {
+        return false;
+    }
+
+    switch (tsrc0) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
+            break;
+        default:
+            return false;
+    }
+
+    const int64_t ne0  = op->ne[0];
+    const int64_t ne1  = op->ne[1];
+    const int64_t ne00 = op->src[0]->ne[0];
+
+    if (ne0 < 128 || ne1 < 128 || ne00 < 256) {
+        return false;
+    }
+
+    // pair 32-column tiles only when both halves have work
+    if ((ne1 + 31)/32 % 2 != 0) {
+        return false;
+    }
+
+    // cap each factor at the threshold to avoid overflow
+    const int64_t n_tg_x = std::min((ne1 + 63)/64, GGML_METAL_MIN_THREADGROUPS);
+    const int64_t n_tg_y = std::min((ne0 + 63)/64, GGML_METAL_MIN_THREADGROUPS);
+    const int64_t n_tg_z = std::min(op->src[1]->ne[2]*op->src[1]->ne[3], GGML_METAL_MIN_THREADGROUPS);
+
+    if (n_tg_x*n_tg_y*n_tg_z < GGML_METAL_MIN_THREADGROUPS) {
+        return false;
+    }
+
+    const bool bc_out = ne0 % 64 != 0 || ne1 % 64 != 0;
+    return ggml_metal_mul_mm_smem(64, bc_out) <= props_dev->max_theadgroup_memory_size;
+}
+
+static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_impl(ggml_metal_library_t lib, const ggml_tensor * op, int nr1, bool prec_f32, bool prec_bf16) {
     char base[256];
     char name[256];
 
@@ -1011,33 +1067,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
 
-    const bool has_tensor = props_dev->has_tensor;
+    const bool use_tensor = props_dev->has_tensor && !prec_f32 && aligned;
 
-    const bool prec_bf16 = props_dev->has_bfloat &&
-        ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
-        (has_tensor ? tsrc0 == GGML_TYPE_F32 : tsrc0 != GGML_TYPE_BF16);
-
-    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
-
-    const bool bc_out = has_tensor
+    const bool bc_out = use_tensor
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
-        : (op->ne[0] % 64  != 0 || op->ne[1] % 32  != 0);
+        : (op->ne[0] % 64  != 0 || op->ne[1] % nr1 != 0);
 
-    GGML_ASSERT(op->src[1]->ne[2] <= INT16_MAX && op->src[1]->ne[3] <= INT16_MAX);
     const int16_t ne12 = (int16_t) op->src[1]->ne[2];
     const int16_t ne13 = (int16_t) op->src[1]->ne[3];
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
-
-    const bool use_tensor = has_tensor && !prec_f32 && aligned;
 
     // src0 in the operand type can wrap device memory directly, which requires aligned rows
     const bool direct = use_tensor &&
         (tsrc0 == GGML_TYPE_F16 || (tsrc0 == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
         (op->src[0]->nb[1] % 16 == 0) && ((uintptr_t) op->src[0]->data % 16 == 0);
 
-    const char * infix = direct ? "_tensor_direct" : (use_tensor ? "_tensor" : "");
+    const char * infix  = direct ? "_tensor_direct" : (use_tensor ? "_tensor" : "");
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
+    if (nr1 == 64) {
+        suffix = "_nr1_64";
+    }
+
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
              base, bc_inp, bc_out, ne12, ne13, r2, r3);
@@ -1070,9 +1121,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         }
     } else {
         res.nr0 = 64;
-        res.nr1 = 32;
+        res.nr1 = nr1;
 
-        res.smem = prec_f32 ? 12288 : (bc_out ? 8192 : (4096 + 2048));
+        res.smem = prec_f32 ? 12288 : ggml_metal_mul_mm_smem(nr1, bc_out);
 
         if (tsrc0 == GGML_TYPE_F8_E4M3 && !prec_f32) {
             res.smem += 256*sizeof(uint16_t);
@@ -1082,6 +1133,32 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
 
     return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+
+    const ggml_type tsrc0 = op->src[0]->type;
+    const ggml_type tsrc1 = op->src[1]->type;
+
+    const bool has_tensor = props_dev->has_tensor;
+
+    const bool prec_bf16 = props_dev->has_bfloat &&
+        ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
+        (has_tensor ? tsrc0 == GGML_TYPE_F32 : tsrc0 != GGML_TYPE_BF16);
+
+    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
+
+    GGML_ASSERT(op->src[1]->ne[2] <= INT16_MAX && op->src[1]->ne[3] <= INT16_MAX);
+
+    if (!has_tensor && !prec_f32 && !prec_bf16 && ggml_metal_mul_mm_use_nr1_64(op, props_dev)) {
+        auto res = ggml_metal_library_get_pipeline_mul_mm_impl(lib, op, 64, prec_f32, prec_bf16);
+        if (res.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(res) >= res.nsg*32) {
+            return res;
+        }
+    }
+
+    return ggml_metal_library_get_pipeline_mul_mm_impl(lib, op, 32, prec_f32, prec_bf16);
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
