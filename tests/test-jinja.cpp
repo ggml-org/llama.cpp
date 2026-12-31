@@ -1511,6 +1511,18 @@ static void test_filters(testing & t) {
         "fallback"
     );
 
+    test_template(t, "default without fallback",
+        "[{{ y|default }}][{{ y|d }}]",
+        json::object(),
+        "[][]"
+    );
+
+    test_template(t, "default without fallback keeps value",
+        "{{ x|default }} {{ n|default }}",
+        {{"x", "actual"}, {"n", 0}},
+        "actual 0"
+    );
+
     test_template(t, "default (d alias) with falsy value",
         "{{ ''|d('fallback', true) }}",
         json::object(),
