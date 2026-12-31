@@ -2260,9 +2260,10 @@ static void test_macros(testing & t) {
         "x-z"
     );
 
-    test_template_error(t, "macro keyword argument missing earlier required parameter",
-        "{% macro f(a, b) %}{{ a }}-{{ b }}{% endmacro %}{{ f(b=2) }}",
-        "Not enough arguments provided to 'f'"
+    test_template(t, "macro keyword argument missing earlier parameter binds undefined",
+        "{% macro f(a, b) %}{{ 'undef' if a is undefined else a }}-{{ b }}{% endmacro %}{{ f(b=2) }}",
+        json::object(),
+        "undef-2"
     );
 }
 

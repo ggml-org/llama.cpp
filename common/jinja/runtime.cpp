@@ -800,12 +800,12 @@ static inline void bind_parameters(const std::string & name, const statements & 
         value param_value = args.get_kwarg_or_pos(param_name, i, nullptr);
         if (param_value) {
             JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
-        } else {
-            if (!default_expr) {
-                throw std::runtime_error("Not enough arguments provided to '" + name + "'");
-            }
+        } else if (default_expr) {
             param_value = default_expr->execute(args.ctx);
             JJ_DEBUG("  Binding parameter '%s' to default value of type %s", param_name.c_str(), param_value->type().c_str());
+        } else {
+            param_value = mk_val<value_undefined>();
+            JJ_DEBUG("  Binding parameter '%s' to undefined", param_name.c_str());
         }
         ctx.set_val(param_name, param_value);
     }
