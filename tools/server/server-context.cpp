@@ -5701,6 +5701,10 @@ server_context_meta server_context::get_meta() const {
         }
     }
 
+    const int slot_n_ctx = impl->n_ctx_slot();
+    const bool kv_unified = impl->params_base.kv_unified ||
+        (llama_n_seq_max(impl->ctx_tgt) > 1 && llama_n_ctx_seq(impl->ctx_tgt) == llama_n_ctx(impl->ctx_tgt));
+
     return server_context_meta {
         /* build_info              */ std::string(llama_build_info()),
         /* model_name              */ impl->model_name,
@@ -5717,7 +5721,8 @@ server_context_meta server_context::get_meta() const {
         /* has_audio_stream        */ impl->mtmd_cap.audio_stream,
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
-        /* slot_n_ctx              */ impl->n_ctx_slot(),
+        /* slot_n_ctx              */ slot_n_ctx,
+        /* n_ctx_pool              */ kv_unified ? impl->n_ctx : slot_n_ctx,
         /* n_ubatch                */ (int) llama_n_ubatch(impl->ctx_tgt),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
@@ -6169,6 +6174,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
     json props = {
         { "default_generation_settings", default_generation_settings_for_props },
         { "total_slots",                 params.n_parallel },
+        { "n_ctx_pool",                  meta.n_ctx_pool },
         { "model_alias",                 meta.model_name },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },

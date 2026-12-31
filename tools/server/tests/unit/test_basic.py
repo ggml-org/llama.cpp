@@ -64,6 +64,29 @@ def test_server_props():
     assert server.n_ctx is not None and server.n_slots is not None
     assert default_val["n_ctx"] == server.n_ctx / server.n_slots
     assert default_val["params"]["seed"] == server.seed
+    assert res.body["n_ctx_pool"] == default_val["n_ctx"]
+
+
+@pytest.mark.parametrize("requested_ctx, cap, pool", [
+    (512, 0, 512),
+    (1024, 256, 1024),
+    (900, 256, 1024),
+])
+def test_server_props_unified(monkeypatch, requested_ctx, cap, pool):
+    monkeypatch.setenv("LLAMA_ARG_KV_UNIFIED_PER_SLOT", str(cap))
+    server.kv_unified = True
+    server.n_ctx = requested_ctx
+    server.server_slots = True
+    server.start()
+
+    props = server.make_request("GET", "/props")
+    assert props.status_code == 200
+    assert props.body["default_generation_settings"]["n_ctx"] == (cap or pool)
+    slots = server.make_request("GET", "/slots")
+    assert slots.status_code == 200
+    assert len(slots.body) == server.n_slots
+    assert all(slot["n_ctx"] == (cap or pool) for slot in slots.body)
+    assert props.body["n_ctx_pool"] == pool
 
 
 def test_server_models():
