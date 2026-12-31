@@ -46,6 +46,25 @@ def test_split_size_resets_after_each_shard(tmp_path):
             np.testing.assert_array_equal(t.data, tensors[t.name])
 
 
+def test_shard_plan_uses_registered_tensors(tmp_path):
+    path = tmp_path / "resume.gguf"
+    writer = GGUFWriter(path, "llama", split_max_size=16, small_first_shard=True)
+    data = np.arange(2, dtype=np.float32)
+    for name in ("a", "b", "c"):
+        writer.add_tensor(name, data)
+    shards = writer.tensors
+    assert [list(shard) for shard in shards] == [[], ["a", "b"], ["c"]]
+
+    # Inspecting a plan does not finish registration. Only the current entries count.
+    shards[-1].pop("c")
+    for name in ("d", "e", "f"):
+        writer.add_tensor(name, data)
+    assert [list(shard) for shard in shards] == [[], ["a", "b"], ["d", "e"], ["f"]]
+    assert len(writer.format_shard_names(path)) == len(shards)
+    with pytest.raises(ValueError, match="Duplicated tensor name"):
+        writer.add_tensor("a", data)
+
+
 @pytest.mark.parametrize("alignment", [16, 256])
 def test_custom_alignment_in_split_files(tmp_path, alignment):
     path = tmp_path / "split.gguf"
