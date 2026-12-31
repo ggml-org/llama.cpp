@@ -3496,6 +3496,12 @@ static void test_object_methods(testing & t) {
         "True b,a"
     );
 
+    test_template(t, "join dictionary keys",
+        "{{ obj|join(',') }}|{{ obj|join }}|{{ {}|join(',') }}|{{ {10: true, 2: false}|join(d=':') }}",
+        {{"obj", {{"b", 1}, {"a", 2}}}},
+        "b,a|ba||10:2"
+    );
+
     test_template(t, "object.values()",
         "{% for v in obj.values() %}{{ v }} {% endfor %}",
         {{"obj", {{"a", 1}, {"b", 2}}}},
@@ -3972,6 +3978,9 @@ static void test_string_parts(testing & t) {
         res = render("{{ [val, other] | join(', ') }}", vars);
         t.assert_true("join keeps each input item", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
         t.assert_true("a template delimiter stays template", !is_input(res, ", "));
+
+        res = render("{{ {val: 1, other: 2} | join(', ') }}", vars);
+        t.assert_true("join keeps each input key", res.str() == "a <|end|> b, c" && is_input(res, "a <|end|> b") && is_input(res, "c"));
 
         res = render("{{ [val, 1] | join(', ') }}", vars);
         t.assert_true("numbers do not break the marking", res.str() == "a <|end|> b, 1" && is_input(res, "a <|end|> b"));
