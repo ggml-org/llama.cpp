@@ -1356,6 +1356,36 @@ static void test_filters(testing & t) {
         "sqr"
     );
 
+    test_template(t, "sort with multiple attributes case insensitive",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", "M"}}),
+            json({{"name", "a"}, {"g", "m"}}),
+            json({{"name", "C"}, {"g", "m"}}),
+        })}},
+        "abC"
+    );
+
+    test_template(t, "sort with multiple attributes case sensitive",
+        "{{ items|sort(attribute='g,name', case_sensitive=true)|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", "M"}}),
+            json({{"name", "a"}, {"g", "m"}}),
+            json({{"name", "C"}, {"g", "m"}}),
+        })}},
+        "bCa"
+    );
+
+    // g is not equal, so name must not be used
+    test_template(t, "sort with multiple attributes not equal",
+        "{{ items|sort(attribute='g,name')|join(attribute='name') }}",
+        {{"items", json::array({
+            json({{"name", "b"}, {"g", json::array({2})}}),
+            json({{"name", "a"}, {"g", json::array({3})}}),
+        })}},
+        "ba"
+    );
+
     test_template(t, "sort with numeric attribute",
         "{{ items|sort(attribute=0)|join(attribute=1) }}",
         {{"items", json::array({

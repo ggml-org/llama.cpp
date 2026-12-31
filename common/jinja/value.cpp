@@ -1475,11 +1475,8 @@ const func_builtins & value_array_t::get_builtins() const {
                     }
                     val_a = normalize_case(val_a, case_sensitive);
                     val_b = normalize_case(val_b, case_sensitive);
-                    if (value_compare(val_a, val_b, op)) {
-                        return true;
-                    }
-                    if (value_compare(val_b, val_a, op)) {
-                        return false;
+                    if (!value_compare(val_a, val_b, value_compare_op::eq)) {
+                        return value_compare(val_a, val_b, op);
                     }
                     // equal, try the next attribute
                 }
