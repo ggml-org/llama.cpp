@@ -103,7 +103,7 @@ struct cache_ref {
         list_of()[s] = c;
     }
 
-    // update the CRF of a key at its use, fma rounds the same on the host and on the devices
+    // update the CRF of a key at its use
     void use(int il, int32_t key) {
         const int64_t d = clock[il] - last_use[key];
         crf[key]      = fmaf(crf[key], d < n_decay ? decay[d] : 0.0f, 1.0f);
@@ -333,6 +333,20 @@ static bool check(std::string & err, const std::string & what, const ggml_tensor
     for (size_t i = 0; i < ref.size(); i++) {
         if (memcmp(&data[i], &ref[i], sizeof(T)) != 0) {
             err = what + ": element " + std::to_string(i) + " of " + std::to_string(ref.size()) + " differs";
+            return false;
+        }
+    }
+    return true;
+}
+
+// the device may round fma twice
+static bool check_crf(std::string & err, const std::string & what, const ggml_tensor * t, const std::vector<float> & ref) {
+    GGML_ASSERT(ref.size()*sizeof(float) == ggml_nbytes(t));
+    std::vector<float> data(ref.size());
+    ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+    for (size_t i = 0; i < ref.size(); i++) {
+        if (!(std::fabs(data[i] - ref[i]) <= 1e-6f*std::fabs(ref[i]))) {
+            err = what + ": element " + std::to_string(i) + " of " + std::to_string(ref.size()) + " is " + std::to_string(data[i]) + ", expected " + std::to_string(ref[i]);
             return false;
         }
     }
@@ -668,8 +682,8 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
             const std::string at = "run " + std::to_string(run) + ", cache " + std::to_string(ic) + ": ";
             ok = ok && check(err, at + "map",      c.map,      c.ref.map);
             ok = ok && check(err, at + "lru",      c.lru,      c.ref.lru);
-            ok = ok && check(err, at + "crf",      c.crf,      c.ref.crf);
-            ok = ok && check(err, at + "crf read", c.crf_read, c.ref.crf);
+            ok = ok && check_crf(err, at + "crf",      c.crf,      c.ref.crf);
+            ok = ok && check_crf(err, at + "crf read", c.crf_read, c.ref.crf);
             ok = ok && check(err, at + "last_use", c.last_use, c.ref.last_use);
             ok = ok && check(err, at + "clock",    c.clock,    c.ref.clock);
             if (share) {
