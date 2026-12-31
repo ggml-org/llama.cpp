@@ -17,6 +17,7 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
                      bool   no_alloc,
                 ggml_type   type_k,
                 ggml_type   type_v,
+                ggml_type   type_k_idx,
                      bool   v_trans,
                      bool   offload,
                      bool   unified,
@@ -61,7 +62,7 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
     kv_lid = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_lid, type_k, type_v,
+            model, no_alloc, hparams_lid, type_k_idx, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
 }

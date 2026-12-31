@@ -475,6 +475,22 @@ static void test(void) {
     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
     {
+        common_params p;
+        argv = {"binary_name", "-m", "model.gguf", "-ctk", "q4_0"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(common_context_params_to_llama(p).type_k_idx == GGML_TYPE_COUNT);
+
+        argv = {"binary_name", "-m", "model.gguf", "--cache-type-k-indexer", "q8_0", "-ctk", "q4_0", "-ctv", "f16"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        const auto ctx = common_context_params_to_llama(p);
+        assert(ctx.type_k     == GGML_TYPE_Q4_0);
+        assert(ctx.type_v     == GGML_TYPE_F16);
+        assert(ctx.type_k_idx == GGML_TYPE_Q8_0);
+
+        argv = {"binary_name", "-m", "model.gguf", "-ctki", "invalid"};
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+    }
+    {
         common_params moe_cache_params;
         argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "123"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));

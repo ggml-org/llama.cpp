@@ -22,6 +22,7 @@ public:
                             /* attn */
                 ggml_type   type_k,
                 ggml_type   type_v,
+                ggml_type   type_k_idx,
                      bool   v_trans,
                  uint32_t   kv_size,
                  uint32_t   n_swa,

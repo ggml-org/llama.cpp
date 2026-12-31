@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-dsa.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -269,6 +270,45 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    // independent indexer K cache type (type_k_idx)
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_DEEPSEEK32, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_embd_head_k_full = 64;
+        model->hparams.n_embd_head_v_full = 64;
+        model->hparams.n_embd_head_k_mla_impl = 64;
+        model->hparams.n_embd_head_v_mla_impl = 64;
+        model->hparams.indexer_head_size = 64;
+
+        llama_kv_cache_dsa kv_dsa(*model, true, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv_dsa.get_mla()->type_k() == GGML_TYPE_Q4_0);
+        GGML_ASSERT(kv_dsa.get_lid()->type_k() == GGML_TYPE_F16);
+
+        std::string errors;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                *static_cast<std::string *>(user_data) += text;
+            }
+        }, &errors);
+
+        auto params = llama_context_default_params();
+        params.type_k = GGML_TYPE_Q4_0;
+        params.type_v = GGML_TYPE_Q4_0;
+        params.type_k_idx = GGML_TYPE_F8_E4M3;
+        errors.clear();
+        GGML_ASSERT(llama_init_from_model(model.get(), params) == nullptr);
+        GGML_ASSERT(errors.find("FP8 cache is not supported for indexer keys") != std::string::npos);
+
+        model->hparams.indexer_head_size = 16;
+        params.type_k_idx = GGML_TYPE_Q4_0;
+        errors.clear();
+        GGML_ASSERT(llama_init_from_model(model.get(), params) == nullptr);
+        GGML_ASSERT(errors.find("is not divisible by the q4_0 block size") != std::string::npos);
+
+        llama_log_set(nullptr, nullptr);
     }
 
     llama_backend_free();

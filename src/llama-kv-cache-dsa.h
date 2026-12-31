@@ -19,6 +19,7 @@ public:
                          bool   no_alloc,
                     ggml_type   type_k,
                     ggml_type   type_v,
+                    ggml_type   type_k_idx,
                          bool   v_trans,
                          bool   offload,
                          bool   unified,
