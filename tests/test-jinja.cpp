@@ -1571,6 +1571,30 @@ static void test_filters(testing & t) {
         "fallback"
     );
 
+    test_template(t, "default with undefined fallback",
+        "{{ x|default(y) is undefined }}{{ x|default is undefined }}",
+        json::object(),
+        "TrueFalse"
+    );
+
+    test_template(t, "default with keyword argument",
+        "{{ y|default(default_value='fallback') }}",
+        json::object(),
+        "fallback"
+    );
+
+    test_template(t, "default without fallback",
+        "[{{ y|default }}][{{ y|d }}]",
+        json::object(),
+        "[][]"
+    );
+
+    test_template(t, "default without fallback keeps value",
+        "{{ x|default }} {{ n|default }}",
+        {{"x", "actual"}, {"n", 0}},
+        "actual 0"
+    );
+
     test_template(t, "default (d alias) with falsy value",
         "{{ ''|d('fallback', true) }}",
         json::object(),
