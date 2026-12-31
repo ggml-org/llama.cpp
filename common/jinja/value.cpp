@@ -663,7 +663,7 @@ const func_builtins & global_builtins() {
         {"test_is_string", test_type_fn<value_string>},
         {"test_is_integer", test_type_fn<value_int>},
         {"test_is_float", test_type_fn<value_float>},
-        {"test_is_number", test_type_fn<value_int, value_float>},
+        {"test_is_number", test_type_fn<value_int, value_float, value_bool>},
         {"test_is_iterable", test_type_fn<value_object, value_array, value_string, value_undefined>},
         {"test_is_sequence", test_type_fn<value_object, value_array, value_string, value_undefined>},
         {"test_is_mapping", test_type_fn<value_object>},
@@ -1321,16 +1321,20 @@ static value array_sum(const func_args & args) {
     value undef     = mk_val<value_undefined>();
     value attribute = args.get_kwarg_or_pos("attribute", 1);
     value start     = args.get_kwarg_or_pos("start",     2);
-    // same as the + operator: compute in double, int result if all operands are int
+    const auto & arr = args.get_pos(0)->as_array();
+    if (arr.empty() && start->is_numeric()) {
+        return start;
+    }
+    // compute in double and return an integer unless a float is present
     bool   is_float = is_val<value_float>(start);
     double sum      = start->is_undefined() ? 0.0 : start->as_float();
     const bool has_attr = has_attribute(attribute);
-    for (const auto & item : args.get_pos(0)->as_array()) {
+    for (const auto & item : arr) {
         value v = has_attr ? get_attribute(item, attribute, undef) : item;
         if (v->is_undefined() && has_attr) {
             throw raised_exception("sum: " + item->type() + " has no attribute '" + attribute->as_string().str() + "'");
         }
-        if (!is_val<value_int>(v) && !is_val<value_float>(v)) {
+        if (!v->is_numeric()) {
             throw raised_exception("sum: unsupported operand type " + v->type());
         }
         is_float = is_float || is_val<value_float>(v);

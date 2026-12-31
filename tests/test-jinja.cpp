@@ -2545,6 +2545,12 @@ static void test_tests(testing & t) {
         "yes"
     );
 
+    test_template(t, "is number with booleans",
+        "{{ true is number }} {{ false is number }} {{ true is integer }}",
+        json::object(),
+        "True True False"
+    );
+
     test_template(t, "is iterable",
         "{% if x is iterable %}yes{% endif %}",
         {{"x", json::array({1, 2, 3})}},
@@ -3156,6 +3162,13 @@ static void test_array_methods(testing & t) {
         "{{ [1, 2.5, 3]|sum }},{{ [1, 2]|sum(start=10) }},{{ items|sum(attribute='w') }},{{ []|sum }}",
         {{"items", json::array({{{"w", 1}}, {{"w", 2}}})}},
         "6.5,13,3,0"
+    );
+
+    test_template(t, "array|sum with booleans",
+        "{{ [true, false, true]|sum }},{{ [false, 2, true, 0.5]|sum }},"
+        "{{ items|sum(attribute='enabled', start=2) }},{{ []|sum(start=true) }}",
+        {{"items", json::array({{{"enabled", true}}, {{"enabled", false}}})}},
+        "2,3.5,3,True"
     );
 
     test_template(t, "array|min",
