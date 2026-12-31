@@ -13,28 +13,6 @@
 namespace jinja {
 
 //
-// string_part
-//
-
-bool string_part::is_uppercase() const {
-    for (char c : val) {
-        if (std::islower(static_cast<unsigned char>(c))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool string_part::is_lowercase() const {
-    for (char c : val) {
-        if (std::isupper(static_cast<unsigned char>(c))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-//
 // string
 //
 
@@ -125,22 +103,28 @@ uint32_t string::common_mark() const {
     return mark;
 }
 
-bool string::is_uppercase() const {
-    for (const auto & part : parts) {
-        if (!part.is_uppercase()) {
-            return false;
+static bool matches_case(const string & text, bool upper) {
+    bool only_uncased_ascii = true;
+    for (const auto & part : text.parts) {
+        for (unsigned char c : part.val) {
+            if (upper ? std::islower(c) : std::isupper(c)) {
+                return false;
+            }
+            // Keep the existing behavior for non-ASCII text until we can classify Unicode letters.
+            if (c >= 0x80 || std::isalpha(c)) {
+                only_uncased_ascii = false;
+            }
         }
     }
-    return true;
+    return !only_uncased_ascii;
+}
+
+bool string::is_uppercase() const {
+    return matches_case(*this, true);
 }
 
 bool string::is_lowercase() const {
-    for (const auto & part : parts) {
-        if (!part.is_lowercase()) {
-            return false;
-        }
-    }
-    return true;
+    return matches_case(*this, false);
 }
 
 bool string::is_alphanumeric() const {

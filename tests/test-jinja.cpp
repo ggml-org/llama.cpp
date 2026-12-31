@@ -2437,6 +2437,20 @@ static void test_tests(testing & t) {
         "yes"
     );
 
+    test_template(t, "case tests require a cased letter",
+        "{{ '' is lower }} {{ '' is upper }} {{ '123!' is lower }} {{ '123!' is upper }}|"
+        "{{ (x ~ '-1') is lower }} {{ ('1-' ~ y) is upper }} {{ (x ~ y) is lower }}",
+        {{"x", "abc"}, {"y", "XYZ"}},
+        "False False False False|True True False"
+    );
+
+    test_template(t, "case tests on mixed values",
+        "{{ items|select('lower')|join(',') }}|{{ items|select('upper')|join(',') }}|"
+        "{{ ['abc'] is lower }} {{ missing is upper }}",
+        {{"items", json::array({"a1", 42, true, nullptr, "B2", "Ab"})}},
+        "a1|B2|True False"
+    );
+
     test_template(t, "is sameas boolean",
         "{{ 'yes' if x is sameas(false) }}",
         {{"x", false}},

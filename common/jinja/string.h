@@ -29,8 +29,6 @@ struct string_part {
     std::string val;
 
     bool is_input() const { return mark != 0; }
-    bool is_uppercase() const;
-    bool is_lowercase() const;
 };
 
 struct string {
