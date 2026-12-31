@@ -2241,6 +2241,24 @@ static void test_macros(testing & t) {
         "{% macro f(n) %}{{ f(n + 1) }}{% endmacro %}{{ f(0) }}",
         "macro calls are nested more than 128 levels deep"
     );
+
+    test_template(t, "macro keyword argument skipping earlier default",
+        "{% macro greet(a='hello', b='world') %}{{ a }} {{ b }}{% endmacro %}{{ greet(b='jinja') }}",
+        json::object(),
+        "hello jinja"
+    );
+
+    test_template(t, "macro mixed positional and keyword arguments skipping default",
+        "{% macro f(a, b=1, c=2) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ f(10, c=30) }}",
+        json::object(),
+        "10-1-30"
+    );
+
+    test_template(t, "call block keyword argument skipping earlier default",
+        "{% macro m() %}{{ caller(b='z') }}{% endmacro %}{% call(a='x', b='y') m() %}{{ a }}-{{ b }}{% endcall %}",
+        json::object(),
+        "x-z"
+    );
 }
 
 static void test_namespace(testing & t) {
