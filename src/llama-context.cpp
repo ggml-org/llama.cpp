@@ -6,6 +6,9 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -19,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -255,6 +259,12 @@ llama_context::llama_context(
     ctx_parent = params.ctx_other;
 
     // TODO: more generic
+    if (model.arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
+        dfly_init(params.ctx_other);
+        cparams.ctx_other = params.ctx_other;
+        cparams.dfly = dfly_inputs.get();
+    }
+
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
             // TODO: change from runtime_error to llama_exception to avoid printing error message
@@ -406,6 +416,10 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
+    // resolved for each reserve, see resolve_act_type()
+    cparams.act_type_req = params.type_act;
+    cparams.act_type     = GGML_TYPE_F32;
+
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
         LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
@@ -414,6 +428,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_host_size = params.moe_cache_host_size;
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -670,7 +685,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -698,6 +713,11 @@ llama_context::llama_context(
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
     }
+    // the target exports the KV cells that its sparse layers select for as long as a draft is attached
+    if (dfly_inputs && ctx_parent->n_dfly++ == 0) {
+        ctx_parent->cparams.dfly_layers = model.target_layer_ids;
+        ctx_parent->sched_need_reserve = true;
+    }
 }
 
 llama_context::~llama_context() {
@@ -709,6 +729,13 @@ llama_context::~llama_context() {
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
+
+    if (dfly_inputs && --ctx_parent->n_dfly == 0) {
+        ctx_parent->synchronize();
+        ctx_parent->dfly_outputs.clear();
+        ctx_parent->cparams.dfly_layers.clear();
+        ctx_parent->sched_need_reserve = true;
+    }
 
     if (sched_child) {
         auto & children = ctx_parent->ctx_children;
@@ -844,6 +871,148 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 
     return fa_auto_disabled;
+}
+
+void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs) {
+    cparams.act_type = GGML_TYPE_F32;
+
+    if (cparams.act_type_req == GGML_TYPE_F32) {
+        return;
+    }
+
+    const ggml_type act_type = cparams.act_type_req;
+
+    std::string reason;
+    std::set<ggml_backend_dev_t> devs;
+
+    if (!llm_arch_supports_act_bf16(model.arch)) {
+        reason = "the model architecture is not supported";
+    } else if (loras && !loras->empty()) {
+        reason = "LoRA adapters are not supported";
+    } else if (cparams.cb_eval) {
+        // eval callbacks (imatrix, cvector-generator) read the activations as F32
+        reason = "eval callbacks are not supported";
+    } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        reason = "the tensor split mode is not supported";
+    } else if (!cparams.offload_kqv) {
+        reason = "the KV cache must be offloaded";
+    } else if (cparams.moe_cache_size > 0) {
+        reason = "the MoE cache is not supported";
+    } else {
+        // the CPU backend accepts most ops with any type in supports_op, so the check below cannot test the layers on the CPU
+        for (int il = 0; il <= (int) model.hparams.n_layer_all; ++il) {
+            ggml_backend_dev_t dev = il < (int) model.hparams.n_layer_all ? model.dev_layer(il) : model.dev_output();
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                reason = il < (int) model.hparams.n_layer_all ? "layer " + std::to_string(il) + " is on the CPU" : "the output layer is on the CPU";
+                break;
+            }
+            devs.insert(dev);
+        }
+    }
+
+    // every op of the prompt and token graphs that reads or writes the activation type must be supported by the device that runs it
+    // the graphs are checked before they reach the scheduler, which aborts on an op that no backend supports
+    if (reason.empty()) {
+        // the device of a weight or KV tensor that a GPU uses in place, else nullptr
+        auto buffer_dev = [](const ggml_tensor * t) -> ggml_backend_dev_t {
+            t = t->view_src ? t->view_src : t;
+            if (t->buffer == nullptr || llm_graph_buffer_cpu_only(t->buffer)) {
+                return nullptr;
+            }
+            return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+        };
+
+        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+        // the prompt graph with all sequences and with one, and the token graph
+        std::vector<std::pair<uint32_t, uint32_t>> shapes = { { n_tokens, n_seqs }, { n_seqs, n_seqs } };
+        if (n_seqs > 1) {
+            shapes.push_back({ n_tokens, 1 });
+        }
+
+        cparams.act_type = act_type;
+
+        // the backends check the result type of a matmul, but not always the types of the other ops
+        // so at least one matmul must write the activation type
+        bool mm_writes_act = false;
+
+        for (const auto & [n_tokens_probe, n_seqs_probe] : shapes) {
+            ggml_cgraph * gf = graph_build_reserve(n_tokens_probe, n_seqs_probe, std::min(n_tokens_probe, cparams.n_outputs_max), mctx);
+            if (!gf) {
+                throw std::runtime_error("failed to build graph for the activation type check");
+            }
+
+            for (int i = 0; i < ggml_graph_n_nodes(gf) && reason.empty(); ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+
+                bool uses_act_type = node->type == act_type;
+                ggml_backend_dev_t dev_node = nullptr;
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (node->src[j] == nullptr) {
+                        continue;
+                    }
+                    uses_act_type = uses_act_type || node->src[j]->type == act_type;
+                    dev_node = dev_node ? dev_node : buffer_dev(node->src[j]);
+                }
+                if (!uses_act_type) {
+                    continue;
+                }
+
+                // a matmul with weights in host memory must read and write F32, see llm_graph_f32_act()
+                // build_lora_mm() and build_lora_mm_id() do this, this check catches the other matmuls
+                const bool is_mm = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
+                const ggml_tensor * w = is_mm ? (node->src[0]->view_src ? node->src[0]->view_src : node->src[0]) : nullptr;
+                if (w && w->buffer != nullptr && buffer_dev(w) == nullptr && (node->type == act_type || node->src[1]->type == act_type)) {
+                    reason = format("the weights of %s (%s) are in host memory", ggml_op_desc(node), node->name);
+                    break;
+                }
+
+                // a node with a weight or KV source runs on the device of that source, the others can run on any layer device
+                ggml_backend_dev_t dev_bad = nullptr;
+                if (dev_node) {
+                    dev_bad = ggml_backend_dev_supports_op(dev_node, node) ? nullptr : dev_node;
+                } else {
+                    for (ggml_backend_dev_t dev : devs) {
+                        if (!ggml_backend_dev_supports_op(dev, node)) {
+                            dev_bad = dev;
+                            break;
+                        }
+                    }
+                }
+                if (dev_bad) {
+                    reason = format("%s (%s) is not supported on %s", ggml_op_desc(node), node->name, ggml_backend_dev_name(dev_bad));
+                }
+                mm_writes_act = mm_writes_act || (is_mm && node->type == act_type);
+            }
+
+            if (!reason.empty()) {
+                break;
+            }
+        }
+
+        if (reason.empty() && !mm_writes_act) {
+            reason = format("no matmul writes a %s result", ggml_type_name(act_type));
+        }
+
+        cparams.act_type = GGML_TYPE_F32;
+    }
+
+    if (reason.empty()) {
+        cparams.act_type = act_type;
+    }
+
+    // sched_reserve() runs again after setting changes, log only a new result
+    const std::string msg = reason.empty() ?
+        format("act_type = %s", ggml_type_name(act_type)) :
+        format("act_type = %s is not used, %s - using f32", ggml_type_name(act_type), reason.c_str());
+    if (msg != act_type_msg) {
+        act_type_msg = msg;
+        if (reason.empty()) {
+            LLAMA_LOG_INFO("%s: %s\n", __func__, msg.c_str());
+        } else {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, msg.c_str());
+        }
+    }
 }
 
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
@@ -1077,6 +1246,10 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
+    // the fused-op probes use F32 activations, the activation type is resolved after them
+    // a fused op without a BF16 version on its device makes the whole context use F32, the op is not unfused
+    cparams.act_type = GGML_TYPE_F32;
+
     // auto flash attention is resolved only in the first reserve, before anything is stored in the memory
     const bool fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);
 
@@ -1095,6 +1268,8 @@ void llama_context::sched_reserve() {
 
     // only the recreate above uses the memory parameters
     params_mem.mem_other = nullptr;
+
+    resolve_act_type(mctx.get(), n_seqs);
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
@@ -1176,6 +1351,28 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+    }
+
+    // reserve one draft block per sequence so multi-slot draft heads (DSpark Markov, DFlash2 selector)
+    // are sized up front and visible to --fit (model.no_alloc())
+    if (!cparams.training && model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 1) {
+        const uint32_t n_block_per_seq = std::min(model.hparams.dflash_block_size,
+                std::max<uint32_t>(1u, n_outputs_pp / n_seqs));
+        const uint32_t n_tokens_block = std::min(n_tokens, n_block_per_seq * n_seqs);
+        if (n_tokens_block > n_seqs && (n_tokens_block < n_tokens || model.hparams.dspark_f_rnn)) {
+            const uint32_t n_outputs_block = model.hparams.dspark_f_rnn ? 0 : n_tokens_block;
+            std::vector<size_t> block_sizes(backend_ptrs.size(), 0);
+            auto * gf = graph_reserve(n_tokens_block, n_seqs, n_outputs_block, mctx.get(),
+                    model.no_alloc(), model.no_alloc() ? block_sizes.data() : nullptr);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate compute draft block buffers");
+            }
+            if (model.no_alloc()) {
+                for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+                    backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], block_sizes[i]);
+                }
+            }
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -2257,7 +2454,253 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+//
+// DFly2: a draft context without a KV cache of its own, its block attends to rows of the target's MLA cache
+//
+
+// the MLA cache of an HY4 Flash context
+static llama_kv_cache * dfly_kv(const llama_context * target) {
+    return static_cast<llama_kv_cache_dsa_iswa *>(target->get_memory())->get_dsa()->get_mla();
+}
+
+void llama_context::dfly_init(llama_context * target) {
+    if (target == nullptr) {
+        throw std::runtime_error("DFly2 requires ctx_other to be set (this warning is normal during memory fitting)");
+    }
+    if (target->model.arch != LLM_ARCH_HY_V4_FLASH || !dynamic_cast<llama_kv_cache_dsa_iswa *>(target->get_memory())) {
+        throw std::runtime_error("DFly2 requires a paired HY4 Flash target with a DSA cache");
+    }
+    if (!target->cparams.causal_attn) {
+        throw std::runtime_error("DFly2 requires causal attention");
+    }
+
+    const auto & hp    = target->model.hparams;
+    const auto & draft = model.hparams;
+
+    // the draft was trained on the cells that the target's indexer selects
+    if (hp.n_embd != draft.n_embd || hp.n_lora_kv != draft.n_lora_kv || hp.n_rot() != draft.n_rot() ||
+        hp.indexer_top_k != draft.indexer_top_k || hp.indexer_kpool == 0 || hp.indexer_top_k % hp.indexer_kpool != 0 ||
+        !hp.indexer_kpool_select_tail || hp.rope_freq_base_train != draft.rope_freq_base_train ||
+        (hp.use_mrope() && hp.rope_sections != draft.rope_sections)) {
+        throw std::runtime_error("incompatible HY4 Flash DFly2 target geometry");
+    }
+
+    // Only the mask ID comes from the draft. All other IDs and both matrices belong to the target.
+    const auto & vocab     = model.vocab;
+    const auto & vocab_tgt = target->model.vocab;
+    const llama_token mask = vocab.token_mask();
+    if (vocab_tgt.n_tokens() != vocab.n_tokens() || vocab_tgt.get_type() != vocab.get_type() ||
+        vocab_tgt.get_token_data(mask).text != vocab.get_token_data(mask).text) {
+        throw std::runtime_error("incompatible DFly2 target vocabulary or mask token");
+    }
+
+    if (target->n_dfly > 0 && target->cparams.dfly_layers != model.target_layer_ids) {
+        throw std::runtime_error("the target already has a DFly2 draft that reads other layers");
+    }
+
+    auto inputs = std::make_unique<llama_dfly_inputs>();
+    inputs->cparams_tgt = &target->cparams;
+    const auto k_rot = dfly_kv(target)->get_k_rot();
+    for (int il : model.target_layer_ids) {
+        if ((uint32_t) il >= hp.n_layer() || !hp.is_indexer_full(il) || hp.is_swa(il)) {
+            throw std::runtime_error("DFly2 requires sparse target layers");
+        }
+        auto * k = dfly_kv(target)->get_k_storage(il);
+        if (!k || k->ne[0] != hp.n_lora_kv + hp.n_rot() || !ggml_is_matrix(k) || !ggml_is_contiguous(k)) {
+            throw std::runtime_error("DFly2 requires contiguous MLA keys");
+        }
+        if (target->model.get_rope_params(target->cparams, il).n_rot != (int32_t) draft.n_rot()) {
+            throw std::runtime_error("DFly2 requires matching rotary dimensions on every target layer");
+        }
+        inputs->keys.push_back(k);
+        inputs->k_rot.push_back(k_rot[il]);
+    }
+
+    dfly_inputs = std::move(inputs);
+}
+
+void llama_context::dfly_capture(const llama_ubatch & ubatch, const llm_graph_result & res) {
+    auto * h = res.t_h_nextn;
+    GGML_ASSERT(h && h->type == GGML_TYPE_F32 && h->ne[0] == model.hparams.n_embd);
+
+    // the hidden rows are indexed by token when the graph does not mask them
+    const bool      by_token = h->ne[1] == ubatch.n_tokens;
+    const llama_pos top_k    = model.hparams.indexer_top_k;
+
+    // the outputs of the ubatch share one host copy
+    auto rows = std::make_shared<dfly_rows>();
+
+    std::vector<int64_t> idx_h; // hidden row of each output
+    bool sparse = false;
+    for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+        if (!ubatch.output[t]) {
+            continue;
+        }
+        const int64_t i = idx_h.size();
+        // a sequence of at most top_k cells is visible in full
+        const bool selected = ubatch.pos[t] >= top_k;
+        sparse = sparse || selected;
+        for (int j = 0; j < ubatch.n_seq_id[t]; ++j) {
+            dfly_outputs[ubatch.seq_id[t][j]][ubatch.pos[t]] = { rows, i, selected };
+        }
+        idx_h.push_back(by_token ? t : i);
+    }
+    const int64_t n_out = idx_h.size();
+    if (n_out == 0) {
+        return;
+    }
+
+    auto read = [&](ggml_tensor * src, void * dst, int64_t i0, int64_t n) {
+        GGML_ASSERT(i0 + n <= src->ne[1]);
+        auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), src);
+        ggml_backend_tensor_get_async(backend, src, dst, i0*src->nb[1], n*src->nb[1]);
+    };
+
+    // one read per run of adjacent rows, a verified block is a single run
+    rows->hidden.resize(n_out*h->ne[0]);
+    for (int64_t i0 = 0, i1 = 0; i0 < n_out; i0 = i1) {
+        for (i1 = i0 + 1; i1 < n_out && idx_h[i1] == idx_h[i1 - 1] + 1; ++i1) {
+        }
+        read(h, rows->hidden.data() + i0*h->ne[0], idx_h[i0], i1 - i0);
+    }
+
+    if (sparse) {
+        rows->cells.resize(cparams.dfly_layers.size());
+        for (size_t i = 0; i < cparams.dfly_layers.size(); ++i) {
+            auto it = res.t_dfly_cells.find(cparams.dfly_layers[i]);
+            if (it != res.t_dfly_cells.end() && it->second->ne[0] == top_k) {
+                rows->cells[i].resize(n_out*top_k);
+                read(it->second, rows->cells[i].data(), 0, n_out);
+            }
+        }
+    }
+}
+
+bool llama_context::dfly_take(llama_seq_id seq_id, llama_pos pos, llama_dfly_inputs::row & row) {
+    auto seq = dfly_outputs.find(seq_id);
+    if (seq == dfly_outputs.end()) {
+        return false;
+    }
+    // the other rows belong to rejected tokens
+    const auto outputs = std::move(seq->second);
+    dfly_outputs.erase(seq);
+
+    auto it = outputs.find(pos - 1);
+    if (it == outputs.end()) {
+        return false;
+    }
+    const auto & out = it->second;
+
+    const auto * kv = dfly_kv(this);
+    const auto & cells   = kv->get_cells(seq_id);
+    const auto & ordered = cells.seq_pos_get(seq_id);
+    if (ordered.empty() || ordered.rbegin()->first != pos - 1) {
+        return false;
+    }
+
+    const size_t n_embd  = model.hparams.n_embd;
+    const size_t top_k   = model.hparams.indexer_top_k;
+    const size_t kpool   = model.hparams.indexer_kpool;
+    const size_t n_layer = cparams.dfly_layers.size();
+
+    const auto hidden = out.rows->hidden.begin() + out.i*n_embd;
+    row.hidden.assign(hidden, hidden + n_embd);
+    row.cells.assign(n_layer, {});
+
+    if (ordered.size() <= top_k) {
+        auto & all = row.cells[0];
+        for (const auto & cell : ordered) {
+            all.push_back(cell.second);
+        }
+        std::fill(row.cells.begin() + 1, row.cells.end(), all);
+        return true;
+    }
+    if (!out.selected) {
+        return false;
+    }
+
+    // The last pool repeats the boundary cell in its unused slots.
+    const size_t n_sel = top_k - kpool + (ordered.size() - 1)%kpool + 1;
+    for (size_t i = 0; i < n_layer; ++i) {
+        const auto & src = out.rows->cells[i];
+        if (src.size() < (out.i + 1)*top_k) {
+            return false;
+        }
+        const auto first = src.begin() + out.i*top_k;
+        row.cells[i].assign(first, first + n_sel);
+        for (int32_t cell : row.cells[i]) {
+            if ((uint32_t) cell >= kv->get_size() || cells.is_empty(cell) ||
+                    !cells.seq_has(cell, seq_id) || cells.pos_get(cell) >= pos) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool llama_context::dfly_draft(std::vector<llama_dfly_request> & requests, int32_t n_draft) {
+    if (!dfly_inputs || n_draft <= 0 || (uint32_t) n_draft >= model.hparams.dflash_block_size) {
+        return false;
+    }
+    auto * target = cparams.ctx_other;
+    target->synchronize();
+    dfly_inputs->n_draft = n_draft;
+    llama_batch_ext batch(this);
+    std::vector<llama_dfly_request *> active;
+    auto run = [&]() {
+        const int status = encode(batch);
+        dfly_inputs->rows.clear();
+        if (status != 0 || !gf_res_prev_active || !gf_res_prev_active->t_dfly_tokens || !gf_res_prev_active->t_dfly_conf) {
+            return false;
+        }
+        synchronize();
+        const size_t n = active.size();
+        std::vector<llama_token> ids(n*n_draft);
+        std::vector<float> confidence(n*n_draft);
+        ggml_backend_tensor_get(gf_res_prev_active->t_dfly_tokens, ids.data(), 0, ids.size()*sizeof(llama_token));
+        ggml_backend_tensor_get(gf_res_prev_active->t_dfly_conf, confidence.data(), 0, confidence.size()*sizeof(float));
+        for (size_t s = 0; s < n; ++s) {
+            for (int j = 0; j < n_draft; ++j) {
+                active[s]->tokens.push_back(ids[j*n + s]);
+                active[s]->confidence.push_back(confidence[j*n + s]);
+            }
+        }
+        batch.clear();
+        active.clear();
+        return true;
+    };
+
+    for (auto & r : requests) {
+        r.tokens.clear();
+        r.confidence.clear();
+        if (r.seq_id < 0 || (uint32_t) r.seq_id >= n_seq_max() || (uint32_t) r.seq_id >= target->n_seq_max() ||
+            r.pos <= 0 || r.pos > INT32_MAX - n_draft || r.anchor < 0 || (uint32_t) r.anchor >= model.vocab.n_tokens()) {
+            continue;
+        }
+        llama_dfly_inputs::row row;
+        if (!target->dfly_take(r.seq_id, r.pos, row)) {
+            continue;
+        }
+        const int idx = llama_batch_ext_add_token(&batch, r.seq_id, r.anchor);
+        if (idx < 0 || !batch.set_token_pos(idx, &r.pos) || !batch.set_output(idx, true)) {
+            dfly_inputs->rows.clear();
+            return false;
+        }
+        dfly_inputs->rows.emplace_back(std::move(row));
+        active.push_back(&r);
+        if (active.size() == n_ubatch() && !run()) {
+            return false;
+        }
+    }
+    return active.empty() || run();
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (dfly_inputs && dfly_inputs->rows.empty()) {
+        LLAMA_LOG_ERROR("%s: DFly2 requires llama_dfly_draft()\n", __func__);
+        return -1;
+    }
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2642,6 +3085,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // Retain every possible accepted boundary across microbatches. Other slots
+    // may have completed their verification in an earlier decode call.
+    if (!dfly_outputs.empty()) {
+        synchronize();
+        for (const auto & t : batch_inp.tokens) {
+            for (auto seq_id : t.seq_ids) {
+                dfly_outputs.erase(seq_id);
+            }
+        }
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
     if (!embd_seq.empty() || !embd_span.empty()) {
@@ -2905,6 +3359,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
+        if (n_dfly > 0 && n_outputs > 0) {
+            dfly_capture(ubatch, *res);
+        }
+
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before
@@ -3021,6 +3479,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 output_ids[out_ids[i]] = i;
             }
         }
+    }
+
+    // Device embeddings can replace the worst-case graph reservation used for text prefill.
+    if (batch_inp.has_device_embd()) {
+        sched_need_reserve = true;
     }
 
     // wait for the computation to finish (automatically done when obtaining the model output)
@@ -3414,23 +3877,12 @@ static void ubatch_prepare_reserve(
     }
 }
 
-ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
-    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
-
+ggml_cgraph * llama_context::graph_build_reserve(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx) {
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
-
-    ggml_backend_sched_reset(sched.get());
-
-    // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    for (auto & res : gf_res_prev) {
-        res->reset();
-    }
-    gf_res_prev_active = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3445,11 +3897,32 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    gparams.is_reserve = true;
 
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+
+    this->n_outputs = save_n_outputs;
+
+    return gf;
+}
+
+ggml_cgraph * llama_context::graph_reserve(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
+    GGML_ASSERT(n_outputs >= 1 || model.arch == LLM_ARCH_DFLASH);
+
+    ggml_backend_sched_reset(sched.get());
+
+    // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+
+    auto * gf = graph_build_reserve(n_tokens, n_seqs, n_outputs, mctx);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -3458,7 +3931,6 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
-    this->n_outputs = save_n_outputs;
 
     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
     for (auto & backend : backends) {
@@ -3516,6 +3988,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.is_reserve  =*/ false,
     };
 }
 
@@ -3645,7 +4118,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+            if (next < e && !lctx->moe_cache->upload_experts(backend, src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
@@ -3656,7 +4129,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(backend, src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
 
@@ -4670,6 +5143,10 @@ llama_test_moe_cache_borrow_info llama_context::moe_cache_borrow_info(ggml_backe
     return moe_cache ? moe_cache->borrow_info(dev) : llama_test_moe_cache_borrow_info{};
 }
 
+llama_test_moe_cache_host_info llama_context::moe_cache_host_info() const {
+    return moe_cache ? moe_cache->host_info() : llama_test_moe_cache_host_info{};
+}
+
 size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
     return moe_cache ? moe_cache->borrow_size(dev) : 0;
 }
@@ -4705,6 +5182,12 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     if (cparams.flash_attn) {
         LLAMA_LOG_INFO("%s: disabling flash attention, FLASH_ATTN_EXT has no backward pass\n", __func__);
         cparams.flash_attn = false;
+    }
+
+    // training keeps F32 activations, set before the reserve below
+    if (cparams.act_type_req != GGML_TYPE_F32) {
+        LLAMA_LOG_WARN("%s: act_type = %s is not used, training is not supported - using f32\n", __func__, ggml_type_name(cparams.act_type_req));
+        cparams.act_type_req = GGML_TYPE_F32;
     }
 
     // gradients cannot flow through the KV cache, so the attention reads the K and V of the current ubatch directly
@@ -4943,8 +5426,10 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.type_act                    =*/ GGML_TYPE_F32,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_host_size         =*/ 0,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
@@ -5075,6 +5560,11 @@ llama_context * llama_init_from_model(
                 return nullptr;
             }
         }
+    }
+
+    if (params.type_act != GGML_TYPE_F32 && params.type_act != GGML_TYPE_BF16) {
+        LLAMA_LOG_ERROR("%s: activation type %d is not supported, use f32 or bf16\n", __func__, (int) params.type_act);
+        return nullptr;
     }
 
     if (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED &&
@@ -5708,12 +6198,20 @@ llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const stru
     return ctx->moe_cache_borrow_info(dev);
 }
 
+llama_test_moe_cache_host_info llama_test_get_moe_cache_host_info(const struct llama_context * ctx) {
+    return ctx->moe_cache_host_info();
+}
+
 size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_size(dev);
 }
 
 bool llama_get_compute_shareable(const struct llama_context * ctx) {
     return ctx->sched_shareable();
+}
+
+bool llama_dfly_draft(llama_context * ctx, std::vector<llama_dfly_request> & requests, int32_t n_draft) {
+    return ctx && ctx->dfly_draft(requests, n_draft);
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

@@ -417,6 +417,7 @@ struct ggml_opencl_concat_kernels {
     cl_kernel kernel_concat_b4;
     cl_kernel kernel_concat_b8;
     cl_kernel kernel_concat_b4_pack;
+    cl_kernel kernel_concat_b4_t = nullptr;
 };
 
 struct ggml_opencl_conv_2d_kernels {
@@ -438,6 +439,7 @@ struct ggml_opencl_conv_3d_kernels {
 struct ggml_opencl_ssm_conv_kernels {
     cl_kernel kernel_ssm_conv_f32_f32;
     cl_kernel kernel_ssm_conv_f32_f32_4;
+    cl_kernel kernel_ssm_conv_f32_f32_lt;
 };
 
 struct ggml_opencl_gated_delta_net_kernels {
@@ -644,6 +646,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_mul_mv_q5_1_f32_flat;
     cl_kernel kernel_mul_mv_q4_K_f32;
     cl_kernel kernel_mul_mv_q4_K_f32_flat;
+    cl_kernel kernel_mul_mv_q4_K_f32_flat_ndst4 = nullptr; // few-row variant (Adreno): N_DST=4
     cl_kernel kernel_mul_mv_q5_K_f32;
     cl_kernel kernel_mul_mv_q5_K_f32_flat;
     cl_kernel kernel_mul_mv_q6_K_f32;
@@ -700,6 +703,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q4_0_f32;
     cl_kernel kernel_gemv_noshuffle_q4_0_f32;
     cl_kernel kernel_gemv_noshuffle_q4_0_f32_mc3;
+    cl_kernel kernel_gemv_noshuffle_q4_0_f32_splitk = nullptr;
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_32b_trans_ila_a8_bin;
     cl_kernel kernel_gemm_noshuffle_q4_0_f32_32b_trans_ila_a7_bin;
     cl_kernel kernel_gemm_noshuffle_q4_0_q8_1_dp4a_ila_a8_bin;
@@ -847,6 +851,7 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q5_k_q8_1_dp4a_ila_a8_bin;
     cl_kernel kernel_gemv_noshuffle_q5_k_f32_32b_trans;
     cl_kernel kernel_gemv_noshuffle_q5_0_f32;
+    cl_kernel kernel_gemv_noshuffle_q5_0_f32_splitk;
     cl_kernel kernel_gemm_noshuffle_q5_0_f32;
     cl_kernel kernel_gemm_noshuffle_q5_0_q8_1_dp4a;
     cl_kernel kernel_gemm_noshuffle_q5_0_q8_1_dp4a_wimg;
@@ -862,6 +867,9 @@ struct ggml_opencl_mul_mat_kernels {
     cl_kernel kernel_gemm_noshuffle_q4_1_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q5_0_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q8_0_f32_coopmat;
+    cl_kernel kernel_q8_0_flat_to_ns_pad = nullptr;
+    cl_kernel kernel_q8_0_flat_to_ns_pad_d = nullptr;
+    cl_kernel kernel_copy_rows_unpad_f32 = nullptr;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_coopmat;
     cl_kernel kernel_gemm_noshuffle_q4_k_f32_coopmat_q16;
     cl_kernel kernel_pack_b_f16_attn_coopmat;
@@ -1085,6 +1093,7 @@ void ggml_cl_solve_tri(ggml_backend_t backend, const ggml_tensor * src0, const g
 void ggml_cl_im2col(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_im2col_3d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_col2im_1d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cl_pool_1d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_pool_2d(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_argmax(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 void ggml_cl_lightning_indexer(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -1221,6 +1230,7 @@ void ggml_cl_load_kernels_solve_tri(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_im2col(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_im2col_3d(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_col2im_1d(ggml_backend_opencl_context * backend_ctx);
+void ggml_cl_load_kernels_pool_1d(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_pool_2d(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_argmax(ggml_backend_opencl_context * backend_ctx);
 void ggml_cl_load_kernels_lightning_indexer(ggml_backend_opencl_context * backend_ctx);

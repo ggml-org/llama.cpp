@@ -10,17 +10,26 @@ layout(push_constant) uniform Parameters {
     uint neq1, rq3;
     float scale;
     uint K;
-#ifdef GDN_REPLAY
     uint n_pend, keep;
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
-#endif
+    uint misalign_offsets;
 } p;
 
-layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
-layout(binding = 1) readonly  buffer KBuf     { float data_k[];     };
-layout(binding = 2) readonly  buffer VBuf     { float data_v[];     };
+uint get_q_offset() { return p.misalign_offsets >> 16; }
+uint get_k_offset() { return (p.misalign_offsets >> 8) & 0xFF; }
+uint get_v_offset() { return p.misalign_offsets & 0xFF; }
+
+#ifdef DATA_A_BF16
+#define QKV_TYPE bfloat16_t
+#else
+#define QKV_TYPE float
+#endif
+
+layout(binding = 0) readonly  buffer QBuf     { QKV_TYPE data_q[];  };
+layout(binding = 1) readonly  buffer KBuf     { QKV_TYPE data_k[];  };
+layout(binding = 2) readonly  buffer VBuf     { QKV_TYPE data_v[];  };
 layout(binding = 3) readonly  buffer GBuf     { float data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { float data_beta[];  };
 layout(binding = 5) readonly  buffer StateBuf { float data_state[]; };

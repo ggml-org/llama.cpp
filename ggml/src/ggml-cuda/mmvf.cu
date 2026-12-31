@@ -183,6 +183,7 @@ static __global__ void mul_mat_vec_f(
                         tmpx_gate = gate_x2[col2];
                     }
                 }
+                (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
@@ -217,6 +218,7 @@ static __global__ void mul_mat_vec_f(
                             tmpx_gate = __half22float2(gate_x2[col2]);
                         }
                     }
+                    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
                         const float2 tmpy = y2[j*stride_col_y2 + col2];
@@ -244,6 +246,7 @@ static __global__ void mul_mat_vec_f(
                             tmpx_gate = gate_x2[col2];
                         }
                     }
+                    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
                         const float2 tmpy = y2[j*stride_col_y2 + col2];
@@ -327,6 +330,7 @@ static __global__ void mul_mat_vec_f(
                         tmpx_gate = gate_x2[col2];
                     }
                 }
+                (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
@@ -352,6 +356,7 @@ static __global__ void mul_mat_vec_f(
                         tmpx_gate = mmvf_load_fp8x2(gate_x, col2);
                     }
                 }
+                (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
@@ -1035,9 +1040,10 @@ static bool ggml_cuda_mmvf_few_rows_beats_mmf(const ggml_type type_src0, const i
     return ne11 <= max_ncols && src0_ne[1]*nchannels_dst*ne11*256 <= nsm*std::min(src0_ne[0], max_k);
 }
 
-bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, ggml_type type_dst, int cc, int warp_size, int64_t ne11,
+bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, const ggml_tensor * src1, ggml_type type_dst, int cc, int warp_size, int64_t ne11,
         bool mul_mat_id, int64_t nchannels_dst) {
     const ggml_type type_src0 = src0->type;
+    const ggml_type type_src1 = src1->type;
     const int64_t * src0_ne = src0->ne;
     const size_t * src0_nb = src0->nb;
 
@@ -1050,7 +1056,8 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
         return false;
     }
 
-    if (!ggml_cuda_is_aligned(src0, 2*ts)) {
+    // both sources are read two elements at a time
+    if (!ggml_cuda_is_aligned(src0, 2*ts) || !ggml_cuda_is_aligned(src1, 2*ggml_type_size(type_src1))) {
         return false;
     }
 

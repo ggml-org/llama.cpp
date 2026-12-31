@@ -380,6 +380,12 @@ bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const gg
     if (k_floor_256 && threshold_ne0 > 256) {
         threshold_ne0 = 256;
     }
+    // X2-90: admit a long-K q4_0 weight from 256 rows (Qwen4's 260 x 8192 hc_*_down_inject),
+    // so prefill takes the dp4a GEMM instead of the generic one.
+    if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && tensor->type == GGML_TYPE_Q4_0 &&
+        tensor->ne[0] >= 8192 && threshold_ne1 > 256) {
+        threshold_ne1 = 256;
+    }
     bool threashold_ok = tensor->ne[0] >= threshold_ne0 && tensor->ne[1] >= threshold_ne1 &&
             tensor->ne[2] == 1 && tensor->ne[3] == 1;
 
@@ -930,6 +936,7 @@ void load_cl_kernels(ggml_backend_opencl_context * backend_ctx) {
     ggml_cl_load_kernels_im2col(backend_ctx);
     ggml_cl_load_kernels_im2col_3d(backend_ctx);
     ggml_cl_load_kernels_col2im_1d(backend_ctx);
+    ggml_cl_load_kernels_pool_1d(backend_ctx);
     ggml_cl_load_kernels_pool_2d(backend_ctx);
     ggml_cl_load_kernels_mul_mat(backend_ctx);
     ggml_cl_load_kernels_mul(backend_ctx);
