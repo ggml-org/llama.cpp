@@ -53,9 +53,10 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
                     for (bool sinks : { false, true }) {
                         for (int ne01 : ne01_pts) {
                             for (int ne11 : ne11_pts) {
+                                const bool v_is_view_of_k = s.dk == 576;
                                 test_flash_attn_ext tc(s.dk, s.dv, 4, { 1, 1 }, ne11, ne01,
                                                        true, sinks, 0.0f, 0.0f, GGML_PREC_F32,
-                                                       type_kv, type_kv);
+                                                       type_kv, type_kv, { 0, 1, 2, 3 }, true, v_is_view_of_k);
                                 if (params_filter != nullptr && !std::regex_search(tc.vars(), params_filter_regex)) { continue; }
                                 if (n_run == 0) { printf("Running FA vec slice tests\n"); }
 
