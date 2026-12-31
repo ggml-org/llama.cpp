@@ -1395,24 +1395,36 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (r_l[il] != nullptr) {
             const size_t r_size_row = r_l[il]->nb[1];
-            ggml_backend_tensor_memset(r_l[il], 0, cell_head * r_size_row, cell_count * r_size_row);
+            try {
+                ggml_backend_tensor_memset(r_l[il], 0, cell_head * r_size_row, cell_count * r_size_row);
+            } catch (...) {
+            }
         }
 
         if (s_l[il] != nullptr) {
             const size_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
-            ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
+            try {
+                ggml_backend_tensor_memset(s_l[il], 0, cell_head * s_size_row, cell_count * s_size_row);
+            } catch (...) {
+            }
         }
 
         if (p_l[il] != nullptr) {
             const size_t p_size_row = p_l[il]->nb[1];
-            ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
+            try {
+                ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
+            } catch (...) {
+            }
         }
 
         if (rs_replay) {
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t != nullptr) {
                     const size_t size_row = t->nb[1];
-                    ggml_backend_tensor_memset(t, 0, cell_head * size_row, cell_count * size_row);
+                    try {
+                        ggml_backend_tensor_memset(t, 0, cell_head * size_row, cell_count * size_row);
+                    } catch (...) {
+                    }
                 }
             }
         }
@@ -1764,7 +1776,8 @@ int32_t llama_memory_recurrent::seq_inject_hybrid(
         llama_pos pos_offset,
         uint32_t n_tokens,
         const llama_recurrent_layer_view * req_layers,
-        uint32_t n_layers) {
+        uint32_t n_layers,
+        llama_pinned_upload_ring * ext_uploader) {
     const int32_t vrc = validate_hybrid_inject(seq_id, pos_offset, n_tokens, req_layers, n_layers);
     if (vrc != 0) {
         return vrc;
@@ -1806,18 +1819,28 @@ int32_t llama_memory_recurrent::seq_inject_hybrid(
         set_rs_idx(seq_id, 0);
     }
 
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (!ext_uploader) {
+        ring.reset_batch_stats();
+    }
+
     bool committed = false;
     struct rollback_guard {
-        llama_memory_recurrent * self;
-        llama_seq_id             seq_id;
-        uint32_t                 cell_id;
-        bool                   & committed;
-        ~rollback_guard() {
+        llama_memory_recurrent   * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        uint32_t                   cell_id;
+        bool                     & committed;
+        ~rollback_guard() noexcept {
             if (!committed) {
-                self->state_clear(seq_id, cell_id, 1);
+                ring->abort_and_sync();
+                try {
+                    self->state_clear(seq_id, cell_id, 1);
+                } catch (...) {
+                }
             }
         }
-    } guard { this, seq_id, (uint32_t) cell_id, committed };
+    } guard { this, &ring, seq_id, (uint32_t) cell_id, committed };
 
     const uint32_t n_taps   = hparams.ssm_d_conv - 1;
     const uint32_t r_elems  = hparams.n_embd_r();
@@ -1829,6 +1852,24 @@ int32_t llama_memory_recurrent::seq_inject_hybrid(
 
     std::vector<float>   work_f32;
     std::vector<uint8_t> staging;
+
+    auto upload_rs_f32 = [&](ggml_tensor * dst_tensor, const float * src_f32, int64_t n_el, size_t row_bytes) -> bool {
+        const size_t dst_off = (size_t) cell_id * row_bytes;
+        ggml_backend_t async_backend = nullptr;
+        if (void * pinned = ring.try_begin_stage(dst_tensor, row_bytes, async_backend)) {
+            if (!rs_convert_from_f32(dst_tensor->type, src_f32, static_cast<uint8_t *>(pinned), n_el)) {
+                return false;
+            }
+            ring.commit_staged_1d(async_backend, dst_tensor, pinned, dst_off, row_bytes);
+            return true;
+        }
+        staging.resize(row_bytes);
+        if (!rs_convert_from_f32(dst_tensor->type, src_f32, staging.data(), n_el)) {
+            return false;
+        }
+        ring.upload_1d(dst_tensor, staging.data(), dst_off, row_bytes);
+        return true;
+    };
 
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
@@ -1849,21 +1890,16 @@ int32_t llama_memory_recurrent::seq_inject_hybrid(
             // rs_replay stores [n_taps + n_pend, conv_dim] (channel fastest); trailing n_pend rows stay zero
             std::memcpy(work_f32.data(), lv.r_f32, (size_t) r_elems * sizeof(float));
         }
-        const size_t r_row_bytes = r_tensor->nb[1];
-        staging.resize(r_row_bytes);
-        if (!rs_convert_from_f32(r_tensor->type, work_f32.data(), staging.data(), r_ne0)) {
+        if (!upload_rs_f32(r_tensor, work_f32.data(), r_ne0, r_tensor->nb[1])) {
             return -1;
         }
-        ggml_backend_tensor_set(r_tensor, staging.data(), (size_t) cell_id * r_row_bytes, r_row_bytes);
 
         // 2. Write recurrent state s_l[il]
         ggml_tensor * s_tensor = s_l[il];
         const size_t s_row_bytes = ggml_row_size(s_tensor->type, s_elems);
-        staging.resize(s_row_bytes);
-        if (!rs_convert_from_f32(s_tensor->type, lv.s_f32, staging.data(), s_elems)) {
+        if (!upload_rs_f32(s_tensor, lv.s_f32, s_elems, s_row_bytes)) {
             return -1;
         }
-        ggml_backend_tensor_set(s_tensor, staging.data(), (size_t) cell_id * s_row_bytes, s_row_bytes);
 
         // 3. Write PLE conv state p_l[il] if present
         if (p_l[il] != nullptr) {
@@ -1880,23 +1916,351 @@ int32_t llama_memory_recurrent::seq_inject_hybrid(
             } else {
                 std::memcpy(work_f32.data(), lv.p_f32, (size_t) p_elems * sizeof(float));
             }
-            const size_t p_row_bytes = p_tensor->nb[1];
-            staging.resize(p_row_bytes);
-            if (!rs_convert_from_f32(p_tensor->type, work_f32.data(), staging.data(), p_ne0)) {
+            if (!upload_rs_f32(p_tensor, work_f32.data(), p_ne0, p_tensor->nb[1])) {
                 return -1;
             }
-            ggml_backend_tensor_set(p_tensor, staging.data(), (size_t) cell_id * p_row_bytes, p_row_bytes);
         }
 
-        // 4. Zero rs_replay pending GDN input buffers for cell_id
+        // 4. Zero rs_replay pending GDN input buffers for cell_id asynchronously
         if (rs_replay) {
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t != nullptr) {
                     const size_t size_row = t->nb[1];
-                    ggml_backend_tensor_memset(t, 0, (size_t) cell_id * size_row, size_row);
+                    ring.upload_zeros(t, (size_t) cell_id * size_row, size_row);
                 }
             }
         }
+    }
+
+    if (!ext_uploader) {
+        ring.finish();
+    }
+
+    committed = true;
+    return 0;
+}
+
+static ggml_backend_buffer_type_t rs_tensor_buft(const ggml_tensor * t) {
+    if (!t) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    return buf ? ggml_backend_buffer_get_type(buf) : nullptr;
+}
+
+std::unique_ptr<llama_recr_hydrated_part> llama_memory_recurrent::capture_hydrated_part(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens) const {
+    if (!supports_hybrid_recurrent() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size ||
+        pos_offset != 0 || n_tokens == 0) {
+        return nullptr;
+    }
+    const int32_t cell_id = cells[seq_id].tail;
+    if (cell_id < 0 || (uint32_t) cell_id >= size || !cells[cell_id].has_seq_id(seq_id)) {
+        return nullptr;
+    }
+    const auto & cell = cells[cell_id];
+    const llama_pos expected_last_pos = pos_offset + (llama_pos) n_tokens - 1;
+    if (cell.pos != expected_last_pos || (rs_replay && cell.rs_pend != 0)) {
+        return nullptr;
+    }
+
+    const uint32_t rs_plane = (n_rs_seq != 0 && !rs_replay) ? rs_idx[seq_id] : 0u;
+    const uint32_t base_row = cell.src >= 0 ? (uint32_t) cell.src : (uint32_t) cell_id;
+    const uint32_t data_row = rs_plane * size + base_row;
+    const uint32_t s_elems  = hparams.n_embd_s();
+
+    auto part = std::make_unique<llama_recr_hydrated_part>();
+    part->n_tokens   = n_tokens;
+    part->pos_offset = pos_offset;
+    part->rs_replay  = rs_replay;
+
+    std::map<ggml_backend_buffer_type_t, size_t> buft_counts;
+    const uint32_t n_layer = hparams.n_layer();
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (!owns_layer(il)) {
+            continue;
+        }
+        auto * rt = r_l[il];
+        auto * st = s_l[il];
+        auto * pt = p_l[il];
+        auto * br = rs_tensor_buft(rt);
+        auto * bs = rs_tensor_buft(st);
+        auto * bp = pt ? rs_tensor_buft(pt) : nullptr;
+        if (!br || !bs || (pt && !bp)) {
+            return nullptr;
+        }
+        llama_recr_hydrated_layer hl = {};
+        hl.layer_idx = il;
+        hl.type_r    = rt->type;
+        hl.type_s    = st->type;
+        hl.type_p    = pt ? pt->type : GGML_TYPE_F32;
+        hl.r_ne0     = rt->ne[0];
+        hl.s_elems   = s_elems;
+        hl.p_ne0     = pt ? pt->ne[0] : 0;
+        hl.buft_r    = br;
+        hl.buft_s    = bs;
+        hl.buft_p    = bp;
+        part->layers.push_back(hl);
+        buft_counts[br] += 1u;
+        buft_counts[bs] += 1u;
+        if (pt) {
+            buft_counts[bp] += 1u;
+        }
+    }
+    if (part->layers.empty()) {
+        return nullptr;
+    }
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+    for (const auto & [buft, cnt] : buft_counts) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ cnt * ggml_tensor_overhead() + 4096u,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return nullptr;
+        }
+        ctx_map.emplace(buft, std::move(ctx));
+    }
+
+    size_t n_copy_pairs = 0;
+    for (auto & hl : part->layers) {
+        hl.r_tensor = ggml_new_tensor_1d(ctx_map.at(hl.buft_r).get(), hl.type_r, hl.r_ne0);
+        hl.s_tensor = ggml_new_tensor_1d(ctx_map.at(hl.buft_s).get(), hl.type_s, (int64_t) hl.s_elems);
+        if (!hl.r_tensor || !hl.s_tensor) {
+            return nullptr;
+        }
+        n_copy_pairs += 2u;
+        if (hl.buft_p) {
+            hl.p_tensor = ggml_new_tensor_1d(ctx_map.at(hl.buft_p).get(), hl.type_p, hl.p_ne0);
+            if (!hl.p_tensor) {
+                return nullptr;
+            }
+            n_copy_pairs += 1u;
+        }
+    }
+
+    for (auto & [buft, ctx] : ctx_map) {
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buf) {
+            return nullptr;
+        }
+        part->nbytes += ggml_backend_buffer_get_size(buf.get());
+        part->bufs.emplace_back(std::move(ctx), std::move(buf));
+    }
+
+    ggml_init_params vparams = {
+        /*.mem_size   =*/ (n_copy_pairs + 4u) * ggml_tensor_overhead() + 4096u,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr view_ctx(ggml_init(vparams));
+    if (!view_ctx) {
+        return nullptr;
+    }
+
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *>       dsts;
+    srcs.reserve(n_copy_pairs);
+    dsts.reserve(n_copy_pairs);
+
+    for (auto & hl : part->layers) {
+        const uint32_t il = hl.layer_idx;
+        ggml_tensor * rv = ggml_view_1d(view_ctx.get(), r_l[il], hl.r_ne0, (size_t) data_row * r_l[il]->nb[1]);
+        ggml_tensor * sv = ggml_view_1d(view_ctx.get(), s_l[il], (int64_t) hl.s_elems,
+                (size_t) data_row * ggml_row_size(s_l[il]->type, hl.s_elems));
+        if (!rv || !sv || ggml_backend_view_init(rv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+        srcs.push_back(rv);
+        dsts.push_back(hl.r_tensor);
+        srcs.push_back(sv);
+        dsts.push_back(hl.s_tensor);
+
+        if (hl.p_tensor) {
+            ggml_tensor * pv = ggml_view_1d(view_ctx.get(), p_l[il], hl.p_ne0, (size_t) data_row * p_l[il]->nb[1]);
+            if (!pv || ggml_backend_view_init(pv) != GGML_STATUS_SUCCESS) {
+                return nullptr;
+            }
+            srcs.push_back(pv);
+            dsts.push_back(hl.p_tensor);
+        }
+    }
+
+    if (!srcs.empty()) {
+        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+    }
+    return part;
+}
+
+int32_t llama_memory_recurrent::validate_restore_hydrated_part(
+        llama_seq_id seq_id,
+        const llama_recr_hydrated_part & part) const {
+    if (!supports_hybrid_recurrent() || seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size) {
+        return -1;
+    }
+    if (part.pos_offset != 0 || part.n_tokens == 0 || part.rs_replay != rs_replay || part.layers.size() != get_n_layers()) {
+        return -1;
+    }
+
+    uint32_t free_cells = size - used;
+    const int32_t cur_tail = cells[seq_id].tail;
+    if (cur_tail >= 0 && (uint32_t) cur_tail < size &&
+        cells[cur_tail].has_seq_id(seq_id) && cells[cur_tail].seq_id.size() == 1) {
+        ++free_cells;
+    }
+    if (free_cells == 0) {
+        return -2;
+    }
+
+    for (const auto & hl : part.layers) {
+        const uint32_t il = hl.layer_idx;
+        if (!owns_layer(il) || !hl.r_tensor || !hl.s_tensor) {
+            return -1;
+        }
+        if (r_l[il]->type != hl.type_r || r_l[il]->ne[0] != hl.r_ne0 || rs_tensor_buft(r_l[il]) != hl.buft_r ||
+            s_l[il]->type != hl.type_s || hparams.n_embd_s() != hl.s_elems || rs_tensor_buft(s_l[il]) != hl.buft_s) {
+            return -1;
+        }
+        if ((p_l[il] != nullptr) != (hl.p_tensor != nullptr)) {
+            return -1;
+        }
+        if (p_l[il] != nullptr && (p_l[il]->type != hl.type_p || p_l[il]->ne[0] != hl.p_ne0 || rs_tensor_buft(p_l[il]) != hl.buft_p)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int32_t llama_memory_recurrent::restore_hydrated_part(
+        llama_seq_id seq_id,
+        const llama_recr_hydrated_part & part,
+        bool prevalidated,
+        llama_pinned_upload_ring * ext_uploader) {
+    if (!prevalidated) {
+        const int32_t vrc = validate_restore_hydrated_part(seq_id, part);
+        if (vrc != 0) {
+            return vrc;
+        }
+    }
+
+    seq_rm(seq_id, -1, -1);
+
+    const uint32_t n_pos_pe = hparams.n_pos_per_embd();
+    llama_batch_allocr balloc(n_pos_pe);
+    llama_ubatch ubatch = balloc.ubatch_reserve(1, 1);
+    const llama_pos last_pos = part.pos_offset + (llama_pos) part.n_tokens - 1;
+    ubatch.seq_id_unq[0] = seq_id;
+    for (uint32_t sec = 0; sec < n_pos_pe; ++sec) {
+        ubatch.pos[sec] = last_pos;
+    }
+    ubatch.n_seq_id[0] = 1;
+    ubatch.seq_id[0]   = &seq_id;
+
+    if (!find_slot(ubatch)) {
+        return -2;
+    }
+
+    const int32_t cell_id = cells[seq_id].tail;
+    if (cell_id < 0 || (uint32_t) cell_id >= size || !cells[cell_id].has_seq_id(seq_id)) {
+        seq_rm(seq_id, -1, -1);
+        return -1;
+    }
+
+    cells[cell_id].pos     = last_pos;
+    cells[cell_id].src     = cell_id;
+    cells[cell_id].src0    = cell_id;
+    cells[cell_id].rs_max  = 0;
+    cells[cell_id].rs_pend = 0;
+    cells[cell_id].rs_rep  = 0;
+    if (n_rs_seq != 0) {
+        set_rs_idx(seq_id, 0);
+    }
+
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (!ext_uploader) {
+        ring.reset_batch_stats();
+    }
+
+    bool committed = false;
+    struct rollback_guard {
+        llama_memory_recurrent   * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        uint32_t                   cell_id;
+        bool                     & committed;
+        ~rollback_guard() noexcept {
+            if (!committed) {
+                ring->abort_and_sync();
+                try {
+                    self->state_clear(seq_id, cell_id, 1);
+                } catch (...) {
+                }
+            }
+        }
+    } guard { this, &ring, seq_id, (uint32_t) cell_id, committed };
+
+    size_t n_copy_pairs = 0;
+    for (const auto & hl : part.layers) {
+        n_copy_pairs += hl.p_tensor ? 3u : 2u;
+    }
+
+    ggml_init_params vparams = {
+        /*.mem_size   =*/ (n_copy_pairs + 4u) * ggml_tensor_overhead() + 4096u,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr view_ctx(ggml_init(vparams));
+    if (!view_ctx) {
+        return -1;
+    }
+
+    std::vector<const ggml_tensor *> srcs;
+    std::vector<ggml_tensor *>       dsts;
+    srcs.reserve(n_copy_pairs);
+    dsts.reserve(n_copy_pairs);
+
+    for (const auto & hl : part.layers) {
+        const uint32_t il = hl.layer_idx;
+        ggml_tensor * rv = ggml_view_1d(view_ctx.get(), r_l[il], hl.r_ne0, (size_t) cell_id * r_l[il]->nb[1]);
+        ggml_tensor * sv = ggml_view_1d(view_ctx.get(), s_l[il], (int64_t) hl.s_elems,
+                (size_t) cell_id * ggml_row_size(s_l[il]->type, hl.s_elems));
+        if (!rv || !sv || ggml_backend_view_init(rv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS) {
+            return -1;
+        }
+        srcs.push_back(hl.r_tensor);
+        dsts.push_back(rv);
+        srcs.push_back(hl.s_tensor);
+        dsts.push_back(sv);
+
+        if (hl.p_tensor) {
+            ggml_tensor * pv = ggml_view_1d(view_ctx.get(), p_l[il], hl.p_ne0, (size_t) cell_id * p_l[il]->nb[1]);
+            if (!pv || ggml_backend_view_init(pv) != GGML_STATUS_SUCCESS) {
+                return -1;
+            }
+            srcs.push_back(hl.p_tensor);
+            dsts.push_back(pv);
+        }
+
+        if (rs_replay) {
+            for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                if (t != nullptr) {
+                    const size_t size_row = t->nb[1];
+                    ring.upload_zeros(t, (size_t) cell_id * size_row, size_row);
+                }
+            }
+        }
+    }
+
+    if (!srcs.empty()) {
+        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+    }
+    if (rs_replay && !ext_uploader) {
+        ring.finish();
     }
 
     committed = true;

@@ -6206,6 +6206,47 @@ int32_t llama_memory_seq_extract_hybrid_state(
     }
 }
 
+struct llama_memory_hydrated_snapshot * llama_memory_seq_capture_hydrated_snapshot(
+        llama_memory_t mem,
+        llama_seq_id   seq_id,
+        llama_pos      pos_offset,
+        uint32_t       n_tokens) {
+    if (!mem) {
+        return nullptr;
+    }
+
+    try {
+        return mem->capture_hydrated_snapshot(seq_id, pos_offset, n_tokens).release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+size_t llama_memory_hydrated_snapshot_nbytes(
+        const struct llama_memory_hydrated_snapshot * snapshot) {
+    return snapshot ? snapshot->total_bytes : 0u;
+}
+
+int32_t llama_memory_seq_restore_hydrated_snapshot(
+        llama_memory_t                                mem,
+        llama_seq_id                                  seq_id,
+        const struct llama_memory_hydrated_snapshot * snapshot) {
+    if (!mem || !snapshot) {
+        return -1;
+    }
+
+    try {
+        return mem->restore_hydrated_snapshot(seq_id, *snapshot);
+    } catch (...) {
+        return -1;
+    }
+}
+
+void llama_memory_hydrated_snapshot_free(
+        struct llama_memory_hydrated_snapshot * snapshot) {
+    delete snapshot;
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.

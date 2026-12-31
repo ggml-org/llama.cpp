@@ -236,6 +236,186 @@ struct llama_memory_i {
         GGML_UNUSED(state);
         return -1;
     }
+
+    //
+    // device/native hydrated snapshot capture / restore
+    //
+
+    virtual std::unique_ptr<llama_memory_hydrated_snapshot> capture_hydrated_snapshot(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(pos_offset);
+        GGML_UNUSED(n_tokens);
+        return nullptr;
+    }
+
+    virtual int32_t restore_hydrated_snapshot(
+            llama_seq_id seq_id,
+            const llama_memory_hydrated_snapshot & snap) {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(snap);
+        return -1;
+    }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;
+
+// Reusable double-buffered pinned host staging ring for async H2D tensor uploads with a single end-of-batch synchronize.
+class llama_pinned_upload_ring {
+public:
+    static constexpr size_t DEFAULT_SLOT_BYTES =  8u * 1024u * 1024u;
+    static constexpr size_t MAX_SLOT_BYTES     = 32u * 1024u * 1024u;
+    static constexpr size_t ALIGN_BYTES        = 64u;
+
+    llama_pinned_upload_ring() = default;
+    ~llama_pinned_upload_ring() noexcept;
+
+    llama_pinned_upload_ring(const llama_pinned_upload_ring &) = delete;
+    llama_pinned_upload_ring & operator=(const llama_pinned_upload_ring &) = delete;
+
+    void reset_batch_stats();
+
+    // Acquire a contiguous pinned staging slice for direct conversion/packing into tensor's device stream.
+    // Returns nullptr for host buffers, non-async devices, or sizes exceeding the ring slot cap.
+    void * try_begin_stage(ggml_tensor * tensor, size_t nbytes, ggml_backend_t & out_backend);
+
+    // Enqueue an async 1D/2D H2D transfer from a slice previously obtained via try_begin_stage().
+    void commit_staged_1d(ggml_backend_t backend, ggml_tensor * tensor, const void * staged_ptr, size_t dst_offset, size_t nbytes);
+    void commit_staged_2d(
+            ggml_backend_t backend,
+            ggml_tensor * tensor,
+            const void * staged_ptr,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            size_t stride_data);
+
+    // Copy arbitrary host memory into tensor asynchronously through the pinned ring (chunks automatically if > slot cap).
+    void upload_1d(ggml_tensor * tensor, const void * src, size_t dst_offset, size_t nbytes);
+    void upload_2d(
+            ggml_tensor * tensor,
+            const void * src,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            size_t stride_data);
+    void upload_zeros(ggml_tensor * tensor, size_t dst_offset, size_t nbytes);
+
+    // Synchronize all touched upload backends once at the end of Phase 2.
+    void finish();
+
+    // Non-throwing synchronization for rollback paths prior to scrubbing device tensors.
+    void abort_and_sync() noexcept;
+
+    size_t last_sync_count()           const { return batch_sync_count; }
+    size_t last_async_transfer_count() const { return batch_async_transfers; }
+    size_t last_sync_transfer_count()  const { return batch_sync_transfers; }
+
+private:
+    struct ring_slot {
+        ggml_backend_buffer_ptr buf;
+        uint8_t *               ptr       = nullptr;
+        size_t                  cap       = 0;
+        size_t                  used      = 0;
+        ggml_backend_event_ptr  ev;
+        bool                    in_flight = false;
+    };
+
+    struct device_ring {
+        ggml_backend_dev_t dev     = nullptr;
+        ggml_backend_ptr   backend; // destroyed after slots
+        ring_slot          slots[2];
+        size_t             cur     = 0;
+        bool               touched = false;
+        bool               usable  = false;
+        bool               probed  = false;
+    };
+
+    device_ring * resolve_ring(ggml_tensor * tensor);
+    bool          ensure_slot_capacity(device_ring & ring, size_t needed);
+    uint8_t *     acquire_stage(device_ring & ring, size_t nbytes);
+
+    std::map<ggml_backend_dev_t, std::unique_ptr<device_ring>> rings;
+
+    size_t batch_sync_count      = 0;
+    size_t batch_async_transfers = 0;
+    size_t batch_sync_transfers  = 0;
+};
+
+struct llama_kv_hydrated_layer {
+    uint32_t                   layer_idx = 0;
+    uint32_t                   n_embd_k  = 0;
+    uint32_t                   n_embd_v  = 0;
+    ggml_type                  type_k    = GGML_TYPE_F32;
+    ggml_type                  type_v    = GGML_TYPE_F32;
+    bool                       v_trans   = false;
+    bool                       v_on_host = false;
+    ggml_backend_buffer_type_t buft_k    = nullptr;
+    ggml_backend_buffer_type_t buft_v    = nullptr;
+    ggml_tensor *              k_tensor  = nullptr;
+    ggml_tensor *              v_tensor  = nullptr;
+    std::vector<uint8_t>       v_host;
+};
+
+struct llama_kv_hydrated_part {
+    uint32_t                                                          n_tokens     = 0;
+    llama_pos                                                         pos_offset   = 0;
+    bool                                                              v_trans      = false;
+    bool                                                              is_indexer   = false;
+    bool                                                              has_tok_hist = false;
+    std::vector<llama_token>                                          tok_hist;
+    std::vector<llama_kv_hydrated_layer>                              layers;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
+    size_t                                                            nbytes       = 0;
+};
+
+struct llama_recr_hydrated_layer {
+    uint32_t                   layer_idx = 0;
+    ggml_type                  type_r    = GGML_TYPE_F32;
+    ggml_type                  type_s    = GGML_TYPE_F32;
+    ggml_type                  type_p    = GGML_TYPE_F32;
+    int64_t                    r_ne0     = 0;
+    uint32_t                   s_elems   = 0;
+    int64_t                    p_ne0     = 0;
+    ggml_backend_buffer_type_t buft_r    = nullptr;
+    ggml_backend_buffer_type_t buft_s    = nullptr;
+    ggml_backend_buffer_type_t buft_p    = nullptr;
+    ggml_tensor *              r_tensor  = nullptr;
+    ggml_tensor *              s_tensor  = nullptr;
+    ggml_tensor *              p_tensor  = nullptr;
+};
+
+struct llama_recr_hydrated_part {
+    uint32_t                                                          n_tokens   = 0;
+    llama_pos                                                         pos_offset = 0;
+    bool                                                              rs_replay  = false;
+    std::vector<llama_recr_hydrated_layer>                            layers;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
+    size_t                                                            nbytes     = 0;
+};
+
+enum llama_memory_hydrated_kind {
+    LLAMA_HYDRATED_KV          = 0,
+    LLAMA_HYDRATED_ISWA        = 1,
+    LLAMA_HYDRATED_HYBRID      = 2,
+    LLAMA_HYDRATED_HYBRID_ISWA = 3,
+    LLAMA_HYDRATED_HYBRID_IDX  = 4,
+};
+
+struct llama_memory_hydrated_snapshot {
+    llama_memory_hydrated_kind                kind           = LLAMA_HYDRATED_KV;
+    uint32_t                                  n_tokens       = 0;
+    llama_pos                                 pos_offset     = 0;
+    bool                                      has_swa        = false;
+    bool                                      has_idx        = false;
+    bool                                      idx_all_pooled = false;
+    std::unique_ptr<llama_kv_hydrated_part>   kv_base;
+    std::unique_ptr<llama_kv_hydrated_part>   kv_swa;
+    std::unique_ptr<llama_kv_hydrated_part>   kv_idx;
+    std::unique_ptr<llama_recr_hydrated_part> recr;
+    size_t                                    total_bytes    = 0;
+};

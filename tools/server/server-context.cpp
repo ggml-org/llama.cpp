@@ -1178,8 +1178,12 @@ public:
 
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
-    mongrelkv_page_store    mkkv_store;
-    mongrelkv_inline_budget mkkv_inline_budget;
+    mongrelkv_page_store           mkkv_store;
+    mongrelkv_inline_budget        mkkv_inline_budget;
+    mongrelkv_digest_cache         mkkv_digest_cache;
+    mongrelkv_immutable_path_cache mkkv_immutable_path_cache;
+    mongrelkv_hydrated_cache       mkkv_hydrated_cache;
+    std::string                    mkkv_page_dir;
 
     bool validate_mongrelkv_blob_for_model(
             const uint8_t * blob,
@@ -1192,6 +1196,54 @@ public:
                 blob,
                 blob_len,
                 out_summary,
+                err);
+    }
+
+    bool prepare_verified_mongrelkv_page(
+            const std::string & tenant_id,
+            std::vector<uint8_t> && blob,
+            std::shared_ptr<void> inline_lease,
+            const std::string & expected_sha256,
+            bool has_expected_crc32,
+            uint32_t expected_crc32,
+            std::shared_ptr<const mongrelkv_stored_page> & out_page,
+            std::string & err,
+            const std::string & requested_handle = "") {
+        return mongrelkv_prepare_verified_page(
+                model_tgt,
+                ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr,
+                tenant_id,
+                std::move(blob),
+                std::move(inline_lease),
+                expected_sha256,
+                has_expected_crc32,
+                expected_crc32,
+                &mkkv_digest_cache,
+                out_page,
+                err,
+                nullptr,
+                requested_handle);
+    }
+
+    bool load_mongrelkv_page_from_path(
+            const std::string & tenant_id,
+            const std::string & page_path,
+            const std::string & expected_sha256,
+            bool has_expected_crc32,
+            uint32_t expected_crc32,
+            std::shared_ptr<const mongrelkv_stored_page> & out_page,
+            std::string & err) {
+        return mkkv_immutable_path_cache.load_page(
+                model_tgt,
+                ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr,
+                tenant_id,
+                mkkv_page_dir,
+                page_path,
+                expected_sha256,
+                has_expected_crc32,
+                expected_crc32,
+                &mkkv_digest_cache,
+                out_page,
                 err);
     }
 
@@ -1215,9 +1267,35 @@ public:
                 MONGRELKV_DEFAULT_CACHE_BYTES);
     }
 
+    static size_t resolve_mkkv_hydrated_cache_bytes() {
+        return mongrelkv_parse_optional_cache_bytes_env(
+                std::getenv("LLAMA_MONGRELKV_HYDRATED_CACHE_BYTES"),
+                MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES);
+    }
+
+    static bool resolve_mkkv_immutable_path_cache_enabled() {
+        return mongrelkv_parse_bool_env(
+                std::getenv("LLAMA_MONGRELKV_IMMUTABLE_PAGE_CACHE"),
+                false);
+    }
+
+    static std::string resolve_mkkv_page_dir() {
+        const char * env = std::getenv("LLAMA_MONGRELKV_PAGE_DIR");
+        return env ? std::string(env) : std::string();
+    }
+
     server_context_impl()
         : mkkv_store(resolve_mkkv_cache_bytes(), MONGRELKV_DEFAULT_CACHE_ENTRIES),
-          mkkv_inline_budget(std::max(mkkv_store.max_bytes(), MONGRELKV_MAX_BLOB_BYTES)) {
+          mkkv_inline_budget(std::max(mkkv_store.max_bytes(), MONGRELKV_MAX_BLOB_BYTES)),
+          mkkv_digest_cache(MONGRELKV_DEFAULT_DIGEST_CACHE_ENTRIES),
+          mkkv_immutable_path_cache(
+                  resolve_mkkv_immutable_path_cache_enabled(),
+                  MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES,
+                  MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_ENTRIES),
+          mkkv_hydrated_cache(
+                  resolve_mkkv_hydrated_cache_bytes(),
+                  MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES),
+          mkkv_page_dir(resolve_mkkv_page_dir()) {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
 
@@ -1329,6 +1407,11 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+
+        // Release device-resident hydrated snapshots before tearing down llama_context / backends.
+        mkkv_hydrated_cache.invalidate();
+        mkkv_digest_cache.invalidate();
+        mkkv_immutable_path_cache.invalidate();
 
         spec.reset();
         spec_init.reset();
@@ -4585,29 +4668,39 @@ private:
 
                                 slot.prompt_clear();
 
+                                mongrelkv_inject_options inj_opts;
+                                inj_opts.pos_offset            = slot.task->mkkv_pos_offset;
+                                inj_opts.captured_token_origin = slot.task->mkkv_captured_token_origin;
+                                inj_opts.tenant_id             = page.tenant_id;
+                                inj_opts.isolation_salt        = slot.task->mkkv_isolation_salt;
+                                inj_opts.expected_sha256       = slot.task->mkkv_expected_sha256;
+                                inj_opts.has_expected_crc32    = slot.task->mkkv_has_expected_crc32;
+                                inj_opts.expected_crc32        = slot.task->mkkv_expected_crc32;
+                                inj_opts.prevalidated_numeric  = page.numeric_verified;
+
                                 mongrelkv_inject_stats inj_stats;
                                 std::string inj_err;
                                 bool kv_full = false;
-                                bool injected = mongrelkv_inject_into_context(
+                                bool injected = mongrelkv_inject_page_into_context(
                                         model_tgt,
                                         ctx_tgt,
                                         slot.id,
-                                        page.blob.data(),
-                                        page.blob.size(),
-                                        slot.task->mkkv_pos_offset,
+                                        page,
+                                        inj_opts,
+                                        &mkkv_hydrated_cache,
                                         &inj_stats,
                                         inj_err,
                                         &kv_full);
                                 while (!injected && kv_full && try_clear_idle_slots()) {
                                     inj_err.clear();
                                     kv_full = false;
-                                    injected = mongrelkv_inject_into_context(
+                                    injected = mongrelkv_inject_page_into_context(
                                             model_tgt,
                                             ctx_tgt,
                                             slot.id,
-                                            page.blob.data(),
-                                            page.blob.size(),
-                                            slot.task->mkkv_pos_offset,
+                                            page,
+                                            inj_opts,
+                                            &mkkv_hydrated_cache,
                                             &inj_stats,
                                             inj_err,
                                             &kv_full);
@@ -4626,8 +4719,9 @@ private:
                                 slot.mkkv_dequant_ms = inj_stats.dequant_ms;
                                 slot.mkkv_inject_ms  = inj_stats.inject_ms;
 
-                                SLT_INF(slot, "injected MongrelKV page: n_tokens=%u, n_layers=%u, pos_offset=%d, dequant_ms=%.2f, inject_ms=%.2f\n",
+                                SLT_INF(slot, "injected MongrelKV page: n_tokens=%u, n_layers=%u, pos_offset=%d, captured_origin=%d, hydrated_hit=%d, dequant_ms=%.2f, inject_ms=%.2f\n",
                                         inj_stats.n_tokens, inj_stats.n_layers, slot.task->mkkv_pos_offset,
+                                        slot.task->mkkv_captured_token_origin, inj_stats.hydrated_cache_hit ? 1 : 0,
                                         inj_stats.dequant_ms, inj_stats.inject_ms);
                             }
 
@@ -5999,17 +6093,70 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     };
 
     std::shared_ptr<const mongrelkv_stored_page> req_mkkv_page;
-    int32_t req_mkkv_pos_offset = 0;
+    int32_t     req_mkkv_pos_offset            = 0;
+    int32_t     req_mkkv_captured_token_origin = 0;
+    std::string req_mkkv_isolation_salt;
+    std::string req_mkkv_expected_sha256;
+    bool        req_mkkv_has_expected_crc32    = false;
+    uint32_t    req_mkkv_expected_crc32        = 0;
 
     {
-        const bool has_h1   = data.contains("mongrel_kv_page_handle") && !data.at("mongrel_kv_page_handle").is_null();
-        const bool has_h2   = data.contains("mongrelkv_page_handle")  && !data.at("mongrelkv_page_handle").is_null();
-        const bool has_b1   = data.contains("mongrel_kv_v2_b64")      && !data.at("mongrel_kv_v2_b64").is_null();
-        const bool has_b2   = data.contains("mongrelkv_v2_b64")       && !data.at("mongrelkv_v2_b64").is_null();
-        const bool has_b64  = has_b1 || has_b2;
-        const bool has_off  = data.contains("mongrel_kv_pos_offset")  && !data.at("mongrel_kv_pos_offset").is_null();
+        auto parse_nonneg_i32 = [](const json & v, int32_t & out_val) -> bool {
+            if (!v.is_number_integer()) {
+                return false;
+            }
+            try {
+                const int64_t s = v.get<int64_t>();
+                if (s < 0 || s > INT32_MAX) {
+                    return false;
+                }
+                out_val = static_cast<int32_t>(s);
+                return true;
+            } catch (const std::exception &) {
+                return false;
+            }
+        };
+        auto parse_json_crc32 = [](const json & v, uint32_t & out_crc) -> bool {
+            if (v.is_string()) {
+                return mongrelkv_parse_crc32(v.get<std::string>(), out_crc);
+            }
+            if (!v.is_number_integer()) {
+                return false;
+            }
+            try {
+                const int64_t s = v.get<int64_t>();
+                if (s < 0 || s > 0xFFFFFFFFLL) {
+                    return false;
+                }
+                out_crc = static_cast<uint32_t>(s);
+                return true;
+            } catch (const std::exception &) {
+                return false;
+            }
+        };
 
-        if (has_h1 || has_h2 || has_b64 || has_off) {
+        const bool has_h1   = data.contains("mongrel_kv_page_handle")           && !data.at("mongrel_kv_page_handle").is_null();
+        const bool has_h2   = data.contains("mongrelkv_page_handle")            && !data.at("mongrelkv_page_handle").is_null();
+        const bool has_b1   = data.contains("mongrel_kv_v2_b64")                && !data.at("mongrel_kv_v2_b64").is_null();
+        const bool has_b2   = data.contains("mongrelkv_v2_b64")                 && !data.at("mongrelkv_v2_b64").is_null();
+        const bool has_p1   = data.contains("mongrel_kv_page_path")             && !data.at("mongrel_kv_page_path").is_null();
+        const bool has_p2   = data.contains("mongrelkv_page_path")              && !data.at("mongrelkv_page_path").is_null();
+        const bool has_off  = data.contains("mongrel_kv_pos_offset")            && !data.at("mongrel_kv_pos_offset").is_null();
+        const bool has_o1   = data.contains("captured_token_origin")            && !data.at("captured_token_origin").is_null();
+        const bool has_o2   = data.contains("mongrel_kv_captured_token_origin") && !data.at("mongrel_kv_captured_token_origin").is_null();
+        const bool has_s1   = data.contains("expected_sha256")                  && !data.at("expected_sha256").is_null();
+        const bool has_s2   = data.contains("mongrel_kv_expected_sha256")       && !data.at("mongrel_kv_expected_sha256").is_null();
+        const bool has_c1   = data.contains("expected_crc32")                   && !data.at("expected_crc32").is_null();
+        const bool has_c2   = data.contains("mongrel_kv_expected_crc32")        && !data.at("mongrel_kv_expected_crc32").is_null();
+        const bool has_sl1  = data.contains("isolation_salt")                   && !data.at("isolation_salt").is_null();
+        const bool has_sl2  = data.contains("mongrel_kv_isolation_salt")        && !data.at("mongrel_kv_isolation_salt").is_null();
+
+        const bool has_handle  = has_h1 || has_h2;
+        const bool has_b64     = has_b1 || has_b2;
+        const bool has_path    = has_p1 || has_p2;
+        const bool has_any_opt = has_off || has_o1 || has_o2 || has_s1 || has_s2 || has_c1 || has_c2 || has_sl1 || has_sl2;
+
+        if (has_handle || has_b64 || has_path || has_any_opt) {
             if (!meta || !meta->supports_mongrel_kv) {
                 res->error(format_error_response("server model/memory does not support MongrelKV injection", ERROR_TYPE_INVALID_REQUEST));
                 return res;
@@ -6024,12 +6171,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 res->error(format_error_response("MongrelKV injection is supported only on /completion, /v1/completions, and /v1/chat/completions", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            if (!(has_h1 || has_h2 || has_b64)) {
-                res->error(format_error_response("mongrel_kv_pos_offset requires mongrel_kv_page_handle or mongrel_kv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
+            const int n_sources = (has_handle ? 1 : 0) + (has_b64 ? 1 : 0) + (has_path ? 1 : 0);
+            if (n_sources == 0) {
+                res->error(format_error_response("MongrelKV parameters require mongrel_kv_page_handle, mongrel_kv_v2_b64, or mongrel_kv_page_path", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            if ((has_h1 || has_h2) && has_b64) {
-                res->error(format_error_response("cannot specify both mongrel_kv_page_handle and mongrel_kv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
+            if (n_sources > 1) {
+                res->error(format_error_response("cannot combine mongrel_kv_page_handle, mongrel_kv_v2_b64, and mongrel_kv_page_path", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
             {
@@ -6041,12 +6189,131 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
 
             if (has_off) {
-                const auto & v = data.at("mongrel_kv_pos_offset");
-                if (!v.is_number_integer() || v.get<int64_t>() < 0 || v.get<int64_t>() > INT32_MAX) {
+                if (!parse_nonneg_i32(data.at("mongrel_kv_pos_offset"), req_mkkv_pos_offset)) {
                     res->error(format_error_response("mongrel_kv_pos_offset must be a non-negative 32-bit integer", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                req_mkkv_pos_offset = static_cast<int32_t>(v.get<int64_t>());
+            }
+            if (has_o1) {
+                if (!parse_nonneg_i32(data.at("captured_token_origin"), req_mkkv_captured_token_origin)) {
+                    res->error(format_error_response("captured_token_origin must be a non-negative 32-bit integer", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+            if (has_o2) {
+                int32_t o2 = 0;
+                if (!parse_nonneg_i32(data.at("mongrel_kv_captured_token_origin"), o2)) {
+                    res->error(format_error_response("mongrel_kv_captured_token_origin must be a non-negative 32-bit integer", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                if (has_o1 && req_mkkv_captured_token_origin != o2) {
+                    res->error(format_error_response("conflicting captured_token_origin and mongrel_kv_captured_token_origin", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                req_mkkv_captured_token_origin = o2;
+            }
+            {
+                int64_t delta_pos = 0;
+                std::string derr;
+                if (!mongrelkv_compute_rope_delta_pos(req_mkkv_pos_offset, req_mkkv_captured_token_origin, delta_pos, derr)) {
+                    res->error(format_error_response(derr, ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+
+            // Parse optional fail-closed expected_sha256 and expected_crc32 digest pins.
+            const std::string sha_hdr = get_header_ci("X-MongrelKV-Expected-SHA256");
+            if (!sha_hdr.empty()) {
+                if (!mongrelkv_parse_sha256(sha_hdr, req_mkkv_expected_sha256)) {
+                    res->error(format_error_response("invalid X-MongrelKV-Expected-SHA256 header", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+            auto apply_sha_field = [&](const char * field) -> bool {
+                if (!data.contains(field) || data.at(field).is_null()) {
+                    return true;
+                }
+                if (!data.at(field).is_string()) {
+                    res->error(format_error_response(std::string(field) + " must be a 64-hex SHA-256 string", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                std::string parsed_sha;
+                if (!mongrelkv_parse_sha256(data.at(field).get<std::string>(), parsed_sha)) {
+                    res->error(format_error_response(std::string("invalid ") + field, ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                if (!req_mkkv_expected_sha256.empty() && !mongrelkv_ct_equal(req_mkkv_expected_sha256, parsed_sha)) {
+                    res->error(format_error_response("conflicting expected_sha256 digest pin values", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                req_mkkv_expected_sha256 = std::move(parsed_sha);
+                return true;
+            };
+            if (!apply_sha_field("expected_sha256") || !apply_sha_field("mongrel_kv_expected_sha256")) {
+                return res;
+            }
+
+            const std::string crc_hdr = get_header_ci("X-MongrelKV-Expected-CRC32");
+            if (!crc_hdr.empty()) {
+                if (!mongrelkv_parse_crc32(crc_hdr, req_mkkv_expected_crc32)) {
+                    res->error(format_error_response("invalid X-MongrelKV-Expected-CRC32 header", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                req_mkkv_has_expected_crc32 = true;
+            }
+            auto apply_crc_field = [&](const char * field) -> bool {
+                if (!data.contains(field) || data.at(field).is_null()) {
+                    return true;
+                }
+                uint32_t parsed_crc = 0;
+                if (!parse_json_crc32(data.at(field), parsed_crc)) {
+                    res->error(format_error_response(std::string("invalid ") + field + " (expected 8-hex string or uint32)", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                if (req_mkkv_has_expected_crc32 && req_mkkv_expected_crc32 != parsed_crc) {
+                    res->error(format_error_response("conflicting expected_crc32 digest pin values", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                req_mkkv_expected_crc32     = parsed_crc;
+                req_mkkv_has_expected_crc32 = true;
+                return true;
+            };
+            if (!apply_crc_field("expected_crc32") || !apply_crc_field("mongrel_kv_expected_crc32")) {
+                return res;
+            }
+
+            const std::string salt_hdr = get_header_ci("X-MongrelKV-Isolation-Salt");
+            if (!salt_hdr.empty()) {
+                if (salt_hdr.size() > MONGRELKV_MAX_SALT_LEN) {
+                    res->error(format_error_response("X-MongrelKV-Isolation-Salt exceeds maximum length", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                req_mkkv_isolation_salt = salt_hdr;
+            }
+            auto apply_salt_field = [&](const char * field) -> bool {
+                if (!data.contains(field) || data.at(field).is_null()) {
+                    return true;
+                }
+                if (!data.at(field).is_string()) {
+                    res->error(format_error_response(std::string(field) + " must be a string", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                const std::string s = data.at(field).get<std::string>();
+                if (s.size() > MONGRELKV_MAX_SALT_LEN) {
+                    res->error(format_error_response(std::string(field) + " exceeds maximum length", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                if (!req_mkkv_isolation_salt.empty() && !s.empty() && req_mkkv_isolation_salt != s) {
+                    res->error(format_error_response("conflicting isolation_salt values", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                if (!s.empty()) {
+                    req_mkkv_isolation_salt = s;
+                }
+                return true;
+            };
+            if (!apply_salt_field("isolation_salt") || !apply_salt_field("mongrel_kv_isolation_salt")) {
+                return res;
             }
 
             std::string tenant_hdr = get_header_ci("X-Tenant-Id");
@@ -6068,7 +6335,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 return res;
             }
 
-            if (has_h1 || has_h2) {
+            if (has_handle) {
                 std::string handle;
                 if (has_h1) {
                     if (!data.at("mongrel_kv_page_handle").is_string()) {
@@ -6098,8 +6365,56 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     res->error(format_error_response("resident MongrelKV page handle not found for tenant", ERROR_TYPE_NOT_FOUND));
                     return res;
                 }
-                if (req_mkkv_pos_offset > 0 && (req_mkkv_page->has_local || req_mkkv_page->has_recurrent)) {
-                    res->error(format_error_response("non-zero mongrel_kv_pos_offset is unsupported for local-SWA or hybrid recurrent pages", ERROR_TYPE_INVALID_REQUEST));
+                std::string pin_err;
+                if (!mongrelkv_verify_blob_digests(
+                        req_mkkv_page->sha256,
+                        req_mkkv_page->crc32,
+                        req_mkkv_expected_sha256,
+                        req_mkkv_has_expected_crc32,
+                        req_mkkv_expected_crc32,
+                        pin_err)) {
+                    res->error(format_error_response(pin_err, ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            } else if (has_path) {
+                if (ctx_server.mkkv_page_dir.empty()) {
+                    res->error(format_error_response("mongrel_kv_page_path is disabled (LLAMA_MONGRELKV_PAGE_DIR is not configured)", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                std::string page_path;
+                if (has_p1) {
+                    if (!data.at("mongrel_kv_page_path").is_string()) {
+                        res->error(format_error_response("mongrel_kv_page_path must be a string", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    page_path = data.at("mongrel_kv_page_path").get<std::string>();
+                }
+                if (has_p2) {
+                    if (!data.at("mongrelkv_page_path").is_string()) {
+                        res->error(format_error_response("mongrelkv_page_path must be a string", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    const std::string p2 = data.at("mongrelkv_page_path").get<std::string>();
+                    if (has_p1 && page_path != p2) {
+                        res->error(format_error_response("conflicting mongrel_kv_page_path and mongrelkv_page_path", ERROR_TYPE_INVALID_REQUEST));
+                        return res;
+                    }
+                    page_path = p2;
+                }
+                if (page_path.empty()) {
+                    res->error(format_error_response("mongrel_kv_page_path must be non-empty", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                std::string perr;
+                if (!ctx_server.load_mongrelkv_page_from_path(
+                        eff_tenant,
+                        page_path,
+                        req_mkkv_expected_sha256,
+                        req_mkkv_has_expected_crc32,
+                        req_mkkv_expected_crc32,
+                        req_mkkv_page,
+                        perr)) {
+                    res->error(format_error_response(perr.empty() ? "failed to load MongrelKV page from path" : perr, ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
             } else {
@@ -6142,44 +6457,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     res->error(format_error_response("in-flight inline MongrelKV memory budget exceeded; retry later or pre-stage via /v1/mongrelkv/pages", ERROR_TYPE_UNAVAILABLE));
                     return res;
                 }
-                mongrelkv_page_summary summary;
+                // Single-pass parse, model geometry validation, numeric verification, and digest-pin enforcement (with TOCTOU-safe digest cache).
                 std::string merr;
-                if (!ctx_server.validate_mongrelkv_blob_for_model(blob.data(), blob.size(), summary, merr)) {
+                if (!ctx_server.prepare_verified_mongrelkv_page(
+                        eff_tenant,
+                        std::move(blob),
+                        std::move(inline_lease),
+                        req_mkkv_expected_sha256,
+                        req_mkkv_has_expected_crc32,
+                        req_mkkv_expected_crc32,
+                        req_mkkv_page,
+                        merr)) {
                     res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                bool num_ok = false;
-                if (summary.format == MONGRELKV_FORMAT_MKKV) {
-                    mongrelkv_parsed p;
-                    num_ok = mongrelkv_parse(blob.data(), blob.size(), p, merr) && mongrelkv_validate_numeric(p, merr);
-                } else if (summary.format == MONGRELKV_FORMAT_CHSP) {
-                    mongrelkv_chsp_parsed p;
-                    num_ok = mongrelkv_chsp_parse(blob.data(), blob.size(), p, merr) && mongrelkv_chsp_validate_numeric(p, merr);
-                } else {
-                    mongrelkv_mhsp_parsed p;
-                    num_ok = mongrelkv_mhsp_parse(blob.data(), blob.size(), p, merr) && mongrelkv_mhsp_validate_numeric(p, merr);
-                }
-                if (!num_ok) {
-                    res->error(format_error_response(merr.empty() ? "invalid MongrelKV numeric payload" : merr, ERROR_TYPE_INVALID_REQUEST));
-                    return res;
-                }
-                if (req_mkkv_pos_offset > 0 && (summary.has_local || summary.has_recurrent)) {
-                    res->error(format_error_response("non-zero mongrel_kv_pos_offset is unsupported for local-SWA or hybrid recurrent pages", ERROR_TYPE_INVALID_REQUEST));
-                    return res;
-                }
-                auto page = std::make_shared<mongrelkv_stored_page>();
-                page->tenant_id     = eff_tenant;
-                page->sha256        = mongrelkv_sha256_hex(blob.data(), blob.size());
-                page->format        = summary.format;
-                page->scope_id      = summary.scope_id;
-                page->n_kv_heads    = summary.n_kv_heads;
-                page->n_tokens      = summary.n_tokens;
-                page->n_layers      = summary.n_layers;
-                page->has_local     = summary.has_local;
-                page->has_recurrent = summary.has_recurrent;
-                page->blob          = std::move(blob);
-                page->inline_lease  = std::move(inline_lease);
-                req_mkkv_page       = std::move(page);
+            }
+
+            if ((req_mkkv_pos_offset > 0 || req_mkkv_captured_token_origin > 0) &&
+                (req_mkkv_page->has_local || req_mkkv_page->has_recurrent)) {
+                res->error(format_error_response("non-zero mongrel_kv_pos_offset or captured_token_origin is unsupported for local-SWA or hybrid recurrent pages", ERROR_TYPE_INVALID_REQUEST));
+                return res;
             }
         }
     }
@@ -6282,9 +6579,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             ERROR_TYPE_EXCEED_CONTEXT_SIZE));
                     return res;
                 }
-                task.mkkv_page           = req_mkkv_page;
-                task.mkkv_pos_offset     = req_mkkv_pos_offset;
-                task.params.cache_prompt = false;
+                task.mkkv_page                  = req_mkkv_page;
+                task.mkkv_pos_offset            = req_mkkv_pos_offset;
+                task.mkkv_captured_token_origin = req_mkkv_captured_token_origin;
+                task.mkkv_isolation_salt        = req_mkkv_isolation_salt;
+                task.mkkv_expected_sha256       = req_mkkv_expected_sha256;
+                task.mkkv_has_expected_crc32    = req_mkkv_has_expected_crc32;
+                task.mkkv_expected_crc32        = req_mkkv_expected_crc32;
+                task.params.cache_prompt        = false;
             }
 
             tasks.push_back(std::move(task));
@@ -6663,7 +6965,15 @@ static bool has_disallowed_mongrelkv_fields(const json & raw) {
         if (!obj.is_object()) {
             return false;
         }
-        for (const char * key : { "mongrel_kv_page_handle", "mongrelkv_page_handle", "mongrel_kv_v2_b64", "mongrelkv_v2_b64", "mongrel_kv_pos_offset" }) {
+        for (const char * key : {
+                "mongrel_kv_page_handle", "mongrelkv_page_handle",
+                "mongrel_kv_v2_b64", "mongrelkv_v2_b64",
+                "mongrel_kv_page_path", "mongrelkv_page_path",
+                "mongrel_kv_pos_offset",
+                "captured_token_origin", "mongrel_kv_captured_token_origin",
+                "expected_sha256", "mongrel_kv_expected_sha256",
+                "expected_crc32", "mongrel_kv_expected_crc32",
+                "isolation_salt", "mongrel_kv_isolation_salt" }) {
             if (obj.contains(key) && !obj.at(key).is_null()) {
                 return true;
             }
@@ -6866,7 +7176,28 @@ void server_routes::init_routes() {
         std::string tenant_hdr = get_header_ci("X-Tenant-Id");
         std::string tenant_id  = tenant_hdr.empty() ? std::string("default") : tenant_hdr;
         std::string req_handle;
+        std::string expected_sha256;
+        bool        has_expected_crc32 = false;
+        uint32_t    expected_crc32     = 0;
         std::vector<uint8_t> blob;
+
+        {
+            const std::string sha_hdr = get_header_ci("X-MongrelKV-Expected-SHA256");
+            if (!sha_hdr.empty()) {
+                if (!mongrelkv_parse_sha256(sha_hdr, expected_sha256)) {
+                    res->error(format_error_response("invalid X-MongrelKV-Expected-SHA256 header", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+            }
+            const std::string crc_hdr = get_header_ci("X-MongrelKV-Expected-CRC32");
+            if (!crc_hdr.empty()) {
+                if (!mongrelkv_parse_crc32(crc_hdr, expected_crc32)) {
+                    res->error(format_error_response("invalid X-MongrelKV-Expected-CRC32 header", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                has_expected_crc32 = true;
+            }
+        }
 
         if (is_binary) {
             req_handle = get_header_ci("X-MongrelKV-Handle");
@@ -6911,6 +7242,65 @@ void server_routes::init_routes() {
                 }
                 req_handle = body.at("page_handle").get<std::string>();
             }
+            auto apply_put_sha = [&](const char * field) -> bool {
+                if (!body.contains(field) || body.at(field).is_null()) {
+                    return true;
+                }
+                if (!body.at(field).is_string()) {
+                    res->error(format_error_response(std::string(field) + " must be a 64-hex SHA-256 string", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                std::string parsed_sha;
+                if (!mongrelkv_parse_sha256(body.at(field).get<std::string>(), parsed_sha)) {
+                    res->error(format_error_response(std::string("invalid ") + field, ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                if (!expected_sha256.empty() && !mongrelkv_ct_equal(expected_sha256, parsed_sha)) {
+                    res->error(format_error_response("conflicting expected_sha256 digest pin values", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                expected_sha256 = std::move(parsed_sha);
+                return true;
+            };
+            if (!apply_put_sha("expected_sha256") || !apply_put_sha("mongrel_kv_expected_sha256")) {
+                return res;
+            }
+            auto apply_put_crc = [&](const char * field) -> bool {
+                if (!body.contains(field) || body.at(field).is_null()) {
+                    return true;
+                }
+                const auto & v = body.at(field);
+                uint32_t parsed_crc = 0;
+                bool ok = false;
+                if (v.is_string()) {
+                    ok = mongrelkv_parse_crc32(v.get<std::string>(), parsed_crc);
+                } else if (v.is_number_integer()) {
+                    try {
+                        const int64_t s = v.get<int64_t>();
+                        if (s >= 0 && s <= 0xFFFFFFFFLL) {
+                            parsed_crc = static_cast<uint32_t>(s);
+                            ok = true;
+                        }
+                    } catch (const std::exception &) {
+                        ok = false;
+                    }
+                }
+                if (!ok) {
+                    res->error(format_error_response(std::string("invalid ") + field + " (expected 8-hex string or uint32)", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                if (has_expected_crc32 && expected_crc32 != parsed_crc) {
+                    res->error(format_error_response("conflicting expected_crc32 digest pin values", ERROR_TYPE_INVALID_REQUEST));
+                    return false;
+                }
+                expected_crc32     = parsed_crc;
+                has_expected_crc32 = true;
+                return true;
+            };
+            if (!apply_put_crc("expected_crc32") || !apply_put_crc("mongrel_kv_expected_crc32")) {
+                return res;
+            }
+
             const bool has_b1 = body.contains("mongrel_kv_v2_b64") && !body.at("mongrel_kv_v2_b64").is_null();
             const bool has_b2 = body.contains("mongrelkv_v2_b64")  && !body.at("mongrelkv_v2_b64").is_null();
             if (!has_b1 && !has_b2) {
@@ -6953,17 +7343,26 @@ void server_routes::init_routes() {
             std::string().swap(decoded);
         }
 
-        // Validate wire & model geometry before admitting into store (put() runs numeric validation once)
-        mongrelkv_page_summary summary;
+        // Single-pass parse, model geometry check, numeric validation, digest-pin enforcement, and store admission.
+        std::shared_ptr<const mongrelkv_stored_page> verified_page;
         std::string merr;
-        if (!ctx_server.validate_mongrelkv_blob_for_model(blob.data(), blob.size(), summary, merr)) {
+        if (!ctx_server.prepare_verified_mongrelkv_page(
+                tenant_id,
+                std::move(blob),
+                nullptr,
+                expected_sha256,
+                has_expected_crc32,
+                expected_crc32,
+                verified_page,
+                merr,
+                req_handle)) {
             res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
 
         std::shared_ptr<const mongrelkv_stored_page> stored;
         std::string serr;
-        const int code = ctx_server.mkkv_store.put(tenant_id, req_handle, std::move(blob), stored, serr);
+        const int code = ctx_server.mkkv_store.put_verified(tenant_id, req_handle, verified_page, stored, serr);
         if (code != 200 || !stored) {
             res->status = code;
             res->data = safe_json_to_str({{"error", {
@@ -6974,10 +7373,13 @@ void server_routes::init_routes() {
             return res;
         }
 
+        ctx_server.mkkv_immutable_path_cache.invalidate_tenant(tenant_id);
+
         res->ok({
             {"stored",      true},
             {"page_handle", stored->handle},
             {"sha256",      stored->sha256},
+            {"crc32",       stored->crc32_hex},
             {"format",      mongrelkv_format_name(stored->format)},
             {"n_tokens",    stored->n_tokens},
             {"n_layers",    stored->n_layers},
@@ -7024,6 +7426,9 @@ void server_routes::init_routes() {
             res->error(format_error_response("MongrelKV page handle not found for tenant", ERROR_TYPE_NOT_FOUND));
             return res;
         }
+
+        ctx_server.mkkv_hydrated_cache.invalidate_tenant(tenant_id);
+        ctx_server.mkkv_immutable_path_cache.invalidate_tenant(tenant_id);
 
         res->ok({
             {"deleted",     true},

@@ -199,7 +199,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
     llama_build_and_test(test-mongrelkv.cpp  LABEL behavior)
-    target_include_directories(test-mongrelkv PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_include_directories(test-mongrelkv PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(test-mongrelkv PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 

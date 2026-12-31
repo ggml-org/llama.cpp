@@ -112,6 +112,15 @@ public:
             uint32_t n_tokens,
             const llama_hybrid_state_mut_view * state) const override;
 
+    std::unique_ptr<llama_memory_hydrated_snapshot> capture_hydrated_snapshot(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const override;
+
+    int32_t restore_hydrated_snapshot(
+            llama_seq_id seq_id,
+            const llama_memory_hydrated_snapshot & snap) override;
+
     //
     // llama_memory_hybrid_iswa specific API
     //
@@ -124,6 +133,8 @@ private:
 
     const std::unique_ptr<llama_kv_cache_iswa> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+    mutable llama_pinned_upload_ring uploader;
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {

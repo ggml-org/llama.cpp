@@ -1067,6 +1067,9 @@ struct llama_model {
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
 
+    // internal helper for unit tests creating synthetic models without loading a GGUF file
+    void set_dev_layers_for_test(ggml_backend_dev_t dev, uint32_t n_layer);
+
     ggml_backend_buffer_type_t select_buft(int il) const;
 
     bool has_tensor_overrides() const;

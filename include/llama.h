@@ -1063,6 +1063,31 @@ extern "C" {
             uint32_t                                   n_tokens,
             const struct llama_hybrid_state_mut_view * state);
 
+    // Opaque device/native hydrated memory snapshot for fast warm D2D restoration without re-decoding or PCIe H2D.
+    struct llama_memory_hydrated_snapshot;
+
+    // Capture a read-only hydrated snapshot of seq_id covering [pos_offset, pos_offset + n_tokens) on the memory's native buffers.
+    // Returns NULL if unsupported or on error.
+    LLAMA_API struct llama_memory_hydrated_snapshot * llama_memory_seq_capture_hydrated_snapshot(
+            llama_memory_t mem,
+            llama_seq_id   seq_id,
+            llama_pos      pos_offset,
+            uint32_t       n_tokens);
+
+    // Total backing buffer footprint (bytes) owned by the hydrated snapshot.
+    LLAMA_API size_t llama_memory_hydrated_snapshot_nbytes(
+            const struct llama_memory_hydrated_snapshot * snapshot);
+
+    // Restore a previously captured hydrated snapshot into seq_id (allocating fresh cells for seq_id; zero slot aliasing).
+    // Returns 0 on success, -2 if KV/recurrent cells cannot be allocated, or -1 on error.
+    LLAMA_API int32_t llama_memory_seq_restore_hydrated_snapshot(
+            llama_memory_t                                mem,
+            llama_seq_id                                  seq_id,
+            const struct llama_memory_hydrated_snapshot * snapshot);
+
+    LLAMA_API void llama_memory_hydrated_snapshot_free(
+            struct llama_memory_hydrated_snapshot * snapshot);
+
     //
     // State / sessions
     //

@@ -388,7 +388,8 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
         uint32_t n_tok_hist,
         bool allow_mrope_1d,
         bool allow_ple_tok_hist,
-        bool prevalidated) {
+        bool prevalidated,
+        llama_pinned_upload_ring * ext_uploader) {
     if (!prevalidated) {
         const int32_t vrc = validate_sparse_inject_ex(seq_id, pos_offset, n_tokens, layers, n_layers,
                 tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
@@ -411,21 +412,25 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
         }
     }
 
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (!ext_uploader) {
+        ring.reset_batch_stats();
+    }
+
     // Replacement begins here: any failure or exception clears both sub-caches for seq_id.
     bool committed = false;
     struct iswa_rollback_guard {
-        llama_kv_cache_iswa * self;
-        llama_seq_id          seq_id;
-        bool                & committed;
+        llama_kv_cache_iswa      * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        bool                     & committed;
         ~iswa_rollback_guard() noexcept {
             if (!committed) {
-                try {
-                    self->state_clear(seq_id);
-                } catch (...) {
-                }
+                ring->abort_and_sync();
+                self->state_clear(seq_id);
             }
         }
-    } guard { this, seq_id, committed };
+    } guard { this, &ring, seq_id, committed };
 
     kv_base->seq_rm(seq_id, -1, -1);
     kv_swa ->seq_rm(seq_id, -1, -1);
@@ -433,7 +438,7 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
     {
         const int32_t rc = kv_base->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 base_layers.data(), (uint32_t) base_layers.size(),
-                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true);
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true, &ring);
         if (rc != 0) {
             return rc;
         }
@@ -442,10 +447,14 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
     if (!swa_layers.empty()) {
         const int32_t rc = kv_swa->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 swa_layers.data(), (uint32_t) swa_layers.size(),
-                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true);
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true, &ring);
         if (rc != 0) {
             return rc;
         }
+    }
+
+    if (!ext_uploader) {
+        ring.finish();
     }
 
     committed = true;
@@ -581,9 +590,159 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv_ex(
     return 0;
 }
 
+bool llama_kv_cache_iswa::capture_hydrated_parts(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist,
+        std::unique_ptr<llama_kv_hydrated_part> & out_base,
+        std::unique_ptr<llama_kv_hydrated_part> & out_swa,
+        bool & out_has_swa) const {
+    out_base.reset();
+    out_swa.reset();
+    out_has_swa = false;
+    if (!supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist) ||
+        kv_base->has_pending_ops() || kv_swa->has_pending_ops()) {
+        return false;
+    }
+    auto base = kv_base->capture_hydrated_part(seq_id, pos_offset, n_tokens, allow_mrope_1d, allow_ple_tok_hist);
+    if (!base) {
+        return false;
+    }
+    if (kv_swa->seq_pos_max(seq_id) != -1) {
+        auto swa = kv_swa->capture_hydrated_part(seq_id, pos_offset, n_tokens, allow_mrope_1d, allow_ple_tok_hist);
+        if (!swa) {
+            return false;
+        }
+        out_swa = std::move(swa);
+        out_has_swa = true;
+    }
+    out_base = std::move(base);
+    return true;
+}
+
+int32_t llama_kv_cache_iswa::validate_restore_hydrated_parts(
+        llama_seq_id seq_id,
+        const llama_kv_hydrated_part & base_part,
+        const llama_kv_hydrated_part * swa_part,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist) const {
+    if (!supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist) ||
+        kv_base->has_pending_ops() || kv_swa->has_pending_ops()) {
+        return -1;
+    }
+    const int32_t rc_b = kv_base->validate_restore_hydrated_part(seq_id, base_part, allow_mrope_1d, allow_ple_tok_hist);
+    if (rc_b != 0) {
+        return rc_b;
+    }
+    if (swa_part != nullptr) {
+        const int32_t rc_s = kv_swa->validate_restore_hydrated_part(seq_id, *swa_part, allow_mrope_1d, allow_ple_tok_hist);
+        if (rc_s != 0) {
+            return rc_s;
+        }
+    }
+    return 0;
+}
+
+int32_t llama_kv_cache_iswa::restore_hydrated_parts_ex(
+        llama_seq_id seq_id,
+        const llama_kv_hydrated_part & base_part,
+        const llama_kv_hydrated_part * swa_part,
+        bool allow_mrope_1d,
+        bool allow_ple_tok_hist,
+        bool prevalidated,
+        llama_pinned_upload_ring * ext_uploader) {
+    if (!prevalidated) {
+        const int32_t vrc = validate_restore_hydrated_parts(seq_id, base_part, swa_part, allow_mrope_1d, allow_ple_tok_hist);
+        if (vrc != 0) {
+            return vrc;
+        }
+    }
+
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (!ext_uploader) {
+        ring.reset_batch_stats();
+    }
+
+    bool committed = false;
+    struct iswa_rollback_guard {
+        llama_kv_cache_iswa      * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        bool                     & committed;
+        ~iswa_rollback_guard() noexcept {
+            if (!committed) {
+                ring->abort_and_sync();
+                self->state_clear(seq_id);
+            }
+        }
+    } guard { this, &ring, seq_id, committed };
+
+    kv_base->seq_rm(seq_id, -1, -1);
+    kv_swa ->seq_rm(seq_id, -1, -1);
+
+    {
+        const int32_t rc = kv_base->restore_hydrated_part_ex(seq_id, base_part, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true, &ring);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (swa_part != nullptr) {
+        const int32_t rc = kv_swa->restore_hydrated_part_ex(seq_id, *swa_part, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true, &ring);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    if (!ext_uploader) {
+        ring.finish();
+    }
+    committed = true;
+    return 0;
+}
+
+std::unique_ptr<llama_memory_hydrated_snapshot> llama_kv_cache_iswa::capture_hydrated_snapshot(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens) const {
+    std::unique_ptr<llama_kv_hydrated_part> base_part;
+    std::unique_ptr<llama_kv_hydrated_part> swa_part;
+    bool has_swa = false;
+    if (!capture_hydrated_parts(seq_id, pos_offset, n_tokens, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false,
+                                base_part, swa_part, has_swa)) {
+        return nullptr;
+    }
+    auto snap = std::make_unique<llama_memory_hydrated_snapshot>();
+    snap->kind        = LLAMA_HYDRATED_ISWA;
+    snap->n_tokens    = n_tokens;
+    snap->pos_offset  = pos_offset;
+    snap->has_swa     = has_swa;
+    snap->total_bytes = base_part->nbytes + (swa_part ? swa_part->nbytes : 0u);
+    snap->kv_base     = std::move(base_part);
+    snap->kv_swa      = std::move(swa_part);
+    return snap;
+}
+
+int32_t llama_kv_cache_iswa::restore_hydrated_snapshot(
+        llama_seq_id seq_id,
+        const llama_memory_hydrated_snapshot & snap) {
+    if (snap.kind != LLAMA_HYDRATED_ISWA || !snap.kv_base || (snap.has_swa && !snap.kv_swa)) {
+        return -1;
+    }
+    return restore_hydrated_parts_ex(seq_id, *snap.kv_base, snap.has_swa ? snap.kv_swa.get() : nullptr,
+            /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
+}
+
 void llama_kv_cache_iswa::state_clear(llama_seq_id seq_id) {
-    kv_base->state_clear(seq_id);
-    kv_swa ->state_clear(seq_id);
+    try {
+        kv_base->state_clear(seq_id);
+    } catch (...) {
+    }
+    try {
+        kv_swa->state_clear(seq_id);
+    } catch (...) {
+    }
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {

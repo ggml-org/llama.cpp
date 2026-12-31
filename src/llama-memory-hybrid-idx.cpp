@@ -308,11 +308,20 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
         return;
     }
 
-    get_mem_attn()->state_clear(seq_id);
-    get_mem_recr()->clear_seq_state(seq_id);
+    try {
+        get_mem_attn()->state_clear(seq_id);
+    } catch (...) {
+    }
+    try {
+        get_mem_recr()->clear_seq_state(seq_id);
+    } catch (...) {
+    }
 
     if (mem_idx) {
-        mem_idx->state_clear(seq_id);
+        try {
+            mem_idx->state_clear(seq_id);
+        } catch (...) {
+        }
         mem_idx_stale_set(seq_id, 0);
     }
 }
@@ -411,27 +420,30 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
     }
 
     // Phase 2: atomic commit with RAII rollback dropping seq_id across all 3 sub-caches on error.
+    uploader.reset_batch_stats();
     bool committed = false;
     struct hybrid_idx_rollback_guard {
-        llama_memory_hybrid_idx * self;
-        llama_seq_id              seq_id;
-        bool                    & committed;
+        llama_memory_hybrid_idx  * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        bool                     & committed;
         ~hybrid_idx_rollback_guard() noexcept {
             if (!committed) {
+                ring->abort_and_sync();
                 try {
                     self->state_drop(seq_id);
                 } catch (...) {
                 }
             }
         }
-    } guard { this, seq_id, committed };
+    } guard { this, &uploader, seq_id, committed };
 
     llama_kv_cache::slot_info sinfo_attn;
     {
         const int32_t rc = get_mem_attn()->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, /*prevalidated=*/true);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, /*prevalidated=*/true, &uploader);
         if (rc != 0) {
             return rc;
         }
@@ -440,18 +452,20 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         const int32_t rc = mem_idx->seq_inject_sparse_idx_with_sinfo(seq_id, pos_offset, n_tokens,
                 state->idx_layers, state->n_idx_layers,
                 hp.indexer_head_size, hp.indexer_kpool,
-                hp.n_pos_per_embd(), state->tok_hist, sinfo_attn);
+                hp.n_pos_per_embd(), state->tok_hist, sinfo_attn, &uploader);
         if (rc != 0) {
             return rc;
         }
     }
     {
         const int32_t rc = get_mem_recr()->seq_inject_hybrid(seq_id, pos_offset, n_tokens,
-                state->recr_layers, state->n_recr_layers);
+                state->recr_layers, state->n_recr_layers, &uploader);
         if (rc != 0) {
             return rc;
         }
     }
+
+    uploader.finish();
 
     // Rebuild k-pool layout for seq_id from the newly injected cells, then mark pools clean iff pre-computed pooled keys were supplied (or fewer than kpool tokens exist).
     mem_idx_stale[seq_id] = 0;
@@ -555,6 +569,126 @@ int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
         }
     }
 
+    return 0;
+}
+
+std::unique_ptr<llama_memory_hydrated_snapshot> llama_memory_hybrid_idx::capture_hydrated_snapshot(
+        llama_seq_id seq_id,
+        llama_pos pos_offset,
+        uint32_t n_tokens) const {
+    if (!mem_idx) {
+        return llama_memory_hybrid::capture_hydrated_snapshot(seq_id, pos_offset, n_tokens);
+    }
+    if (!supports_hybrid_state() || pos_offset != 0 || n_tokens == 0 ||
+        seq_id < 0 || (uint32_t) seq_id >= LLAMA_MAX_SEQ) {
+        return nullptr;
+    }
+    auto kv_part = get_mem_attn()->capture_hydrated_part(seq_id, pos_offset, n_tokens, /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+    if (!kv_part) {
+        return nullptr;
+    }
+    auto idx_part = mem_idx->capture_hydrated_idx_part(seq_id, pos_offset, n_tokens);
+    if (!idx_part) {
+        return nullptr;
+    }
+    auto recr_part = get_mem_recr()->capture_hydrated_part(seq_id, pos_offset, n_tokens);
+    if (!recr_part) {
+        return nullptr;
+    }
+    auto snap = std::make_unique<llama_memory_hydrated_snapshot>();
+    snap->kind           = LLAMA_HYDRATED_HYBRID_IDX;
+    snap->n_tokens       = n_tokens;
+    snap->pos_offset     = pos_offset;
+    snap->has_idx        = true;
+    snap->idx_all_pooled = (mem_idx_stale[seq_id] == POS_CLEAN);
+    snap->total_bytes    = kv_part->nbytes + idx_part->nbytes + recr_part->nbytes;
+    snap->kv_base        = std::move(kv_part);
+    snap->kv_idx         = std::move(idx_part);
+    snap->recr           = std::move(recr_part);
+    return snap;
+}
+
+int32_t llama_memory_hybrid_idx::restore_hydrated_snapshot(
+        llama_seq_id seq_id,
+        const llama_memory_hydrated_snapshot & snap) {
+    if (!mem_idx) {
+        return llama_memory_hybrid::restore_hydrated_snapshot(seq_id, snap);
+    }
+    if (!supports_hybrid_state() || snap.kind != LLAMA_HYDRATED_HYBRID_IDX ||
+        !snap.has_idx || !snap.kv_base || !snap.kv_idx || !snap.recr ||
+        seq_id < 0 || (uint32_t) seq_id >= LLAMA_MAX_SEQ) {
+        return -1;
+    }
+    {
+        const int32_t rc = get_mem_attn()->validate_restore_hydrated_part(seq_id, *snap.kv_base, /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    {
+        const int32_t rc = mem_idx->validate_restore_hydrated_idx_part(seq_id, *snap.kv_idx);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    {
+        const int32_t rc = get_mem_recr()->validate_restore_hydrated_part(seq_id, *snap.recr);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    uploader.reset_batch_stats();
+    bool committed = false;
+    struct hybrid_idx_rollback_guard {
+        llama_memory_hybrid_idx  * self;
+        llama_pinned_upload_ring * ring;
+        llama_seq_id               seq_id;
+        bool                     & committed;
+        ~hybrid_idx_rollback_guard() noexcept {
+            if (!committed) {
+                ring->abort_and_sync();
+                try {
+                    self->state_drop(seq_id);
+                } catch (...) {
+                }
+            }
+        }
+    } guard { this, &uploader, seq_id, committed };
+
+    llama_kv_cache::slot_info sinfo_attn;
+    {
+        const int32_t rc = get_mem_attn()->restore_hydrated_part_ex(seq_id, *snap.kv_base, /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, /*prevalidated=*/true, &uploader);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    {
+        const llama_token * tok_ptr = snap.kv_base->has_tok_hist ? snap.kv_base->tok_hist.data() : nullptr;
+        const int32_t rc = mem_idx->restore_hydrated_idx_part_with_sinfo(seq_id, *snap.kv_idx,
+                get_hparams().n_pos_per_embd(), tok_ptr, sinfo_attn);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    {
+        const int32_t rc = get_mem_recr()->restore_hydrated_part(seq_id, *snap.recr, /*prevalidated=*/true, &uploader);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    uploader.finish();
+
+    mem_idx_stale[seq_id] = 0;
+    kpool_layout_update();
+    if (snap.idx_all_pooled || snap.n_tokens < get_kpool()) {
+        mem_idx_stale[seq_id] = POS_CLEAN;
+    } else {
+        mem_idx_stale[seq_id] = 0;
+    }
+
+    committed = true;
     return 0;
 }
 

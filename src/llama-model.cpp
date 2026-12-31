@@ -2963,6 +2963,11 @@ ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
 
+void llama_model::set_dev_layers_for_test(ggml_backend_dev_t dev, uint32_t n_layer) {
+    pimpl->dev_layer.assign(n_layer, { dev, nullptr });
+    pimpl->dev_output = { dev, nullptr };
+}
+
 template<typename F>
 static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev, F & fn) {
     ggml_init_params params = {

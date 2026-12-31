@@ -3,13 +3,22 @@
 #include "vendor/hash/hash.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <new>
 #include <set>
 #include <thread>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
@@ -4510,6 +4519,70 @@ size_t mongrelkv_parse_cache_bytes_env(const char * env, size_t default_bytes) {
     return static_cast<size_t>(val);
 }
 
+size_t mongrelkv_parse_optional_cache_bytes_env(const char * env, size_t default_bytes) {
+    if (!env || env[0] == '\0') {
+        return default_bytes;
+    }
+    uint64_t val = 0;
+    for (const char * p = env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return default_bytes;
+        }
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) {
+            return default_bytes;
+        }
+        val = val * 10ULL + d;
+    }
+    if (val > static_cast<uint64_t>(MONGRELKV_MAX_CACHE_BYTES)) {
+        return MONGRELKV_MAX_CACHE_BYTES;
+    }
+    return static_cast<size_t>(val);
+}
+
+bool mongrelkv_parse_bool_env(const char * env, bool default_value) {
+    if (!env || env[0] == '\0') {
+        return default_value;
+    }
+    std::string s(env);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    if (s == "1" || s == "true" || s == "yes" || s == "on") {
+        return true;
+    }
+    if (s == "0" || s == "false" || s == "no" || s == "off") {
+        return false;
+    }
+    return default_value;
+}
+
+bool mongrelkv_compute_rope_delta_pos(
+        int32_t pos_offset,
+        int32_t captured_token_origin,
+        int64_t & out_delta_pos,
+        std::string & err) {
+    out_delta_pos = 0;
+    if (pos_offset < 0) {
+        err = "mongrel_kv_pos_offset must be >= 0";
+        return false;
+    }
+    if (captured_token_origin < 0) {
+        err = "captured_token_origin must be >= 0";
+        return false;
+    }
+    const int64_t delta = static_cast<int64_t>(pos_offset) - static_cast<int64_t>(captured_token_origin);
+    if (delta < 0) {
+        err = "mongrel_kv_pos_offset (" + std::to_string(pos_offset) +
+              ") must be >= captured_token_origin (" + std::to_string(captured_token_origin) + ")";
+        return false;
+    }
+    if (delta > MONGRELKV_ROPE_MAX_DELTA_POS) {
+        err = "RoPE delta_pos exceeds exact FP64 bound";
+        return false;
+    }
+    out_delta_pos = delta;
+    return true;
+}
+
 bool mongrelkv_inline_budget::try_acquire(size_t bytes, std::shared_ptr<void> & out_lease) {
     out_lease.reset();
     if (bytes == 0) {
@@ -4864,6 +4937,198 @@ bool mongrelkv_model_is_compatible(const struct llama_model * model) {
     return false;
 }
 
+static bool validate_mkkv_for_model(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const mongrelkv_parsed & parsed,
+        mongrelkv_page_summary & out_summary,
+        std::string & err) {
+    out_summary = {};
+    if (mem && llama_memory_supports_hybrid_state(mem)) {
+        err = "MKKV attention-only pages cannot be used with hybrid recurrent models (use CHSP or MHSP)";
+        return false;
+    }
+    uint32_t n_model_global = 0;
+    uint32_t n_model_swa    = 0;
+    const int32_t n_layer   = llama_model_n_layer(model);
+    for (int32_t il = 0; il < n_layer; ++il) {
+        if (llama_model_is_recurrent_layer(model, il)) {
+            err = "MKKV attention-only pages cannot be used with hybrid recurrent models";
+            return false;
+        }
+        if (!llama_model_has_kv_layer(model, il)) {
+            continue;
+        }
+        if (llama_model_is_swa_layer(model, il)) {
+            ++n_model_swa;
+        } else {
+            ++n_model_global;
+        }
+    }
+    uint32_t n_page_global = 0;
+    uint32_t n_page_swa    = 0;
+    for (const auto & lv : parsed.layers) {
+        const int32_t il = static_cast<int32_t>(lv.layer_id);
+        if (!llama_model_has_kv_layer(model, il)) {
+            err = "MongrelKV layer " + std::to_string(il) + " does not own KV cache in loaded model";
+            return false;
+        }
+        const bool model_is_global = !llama_model_is_swa_layer(model, il);
+        if (model_is_global != lv.is_global) {
+            err = "MongrelKV layer " + std::to_string(il) + " global/SWA kind mismatches loaded model";
+            return false;
+        }
+        if (parsed.n_kv_heads != llama_model_n_head_kv_layer(model, il) ||
+            lv.head_dim != llama_model_n_embd_head_k_layer(model, il)) {
+            err = "MongrelKV layer " + std::to_string(il) + " head geometry mismatches loaded model";
+            return false;
+        }
+        if (model_is_global) {
+            ++n_page_global;
+        } else {
+            ++n_page_swa;
+        }
+    }
+    if ((n_page_global != 0 && n_page_global != n_model_global) ||
+        (n_page_swa    != 0 && n_page_swa    != n_model_swa)) {
+        err = "MongrelKV page must cover all layers of each targeted global/SWA KV sub-cache";
+        return false;
+    }
+    if (n_page_global == 0) {
+        err = "MongrelKV SWA-only pages are unsupported; global KV layers are required";
+        return false;
+    }
+    const size_t dec_bytes = mongrelkv_decoded_bytes(parsed);
+    if (dec_bytes > MONGRELKV_MAX_DECODED_BYTES) {
+        err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+        return false;
+    }
+    out_summary.format        = MONGRELKV_FORMAT_MKKV;
+    out_summary.scope_id      = parsed.scope_id;
+    out_summary.n_kv_heads    = parsed.n_kv_heads;
+    out_summary.n_tokens      = parsed.n_tokens;
+    out_summary.n_layers      = parsed.n_layers;
+    out_summary.has_local     = mongrelkv_scope_has_local(parsed.scope_id);
+    out_summary.has_recurrent = false;
+    out_summary.decoded_bytes = dec_bytes;
+    return true;
+}
+
+static bool validate_parsed_bundle_for_model(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const mongrelkv_parsed_bundle & bundle,
+        mongrelkv_page_summary & out_summary,
+        std::string & err) {
+    out_summary = {};
+    if (!model) {
+        err = "model not loaded";
+        return false;
+    }
+    if (!bundle.valid) {
+        err = "invalid parsed MongrelKV bundle";
+        return false;
+    }
+    if (bundle.format == MONGRELKV_FORMAT_MKKV) {
+        return validate_mkkv_for_model(model, mem, bundle.mkkv, out_summary, err);
+    }
+    if (bundle.format == MONGRELKV_FORMAT_CHSP) {
+        std::vector<uint16_t> attn_l, recr_l;
+        if (!validate_chsp_for_model(model, mem, bundle.chsp, attn_l, recr_l, err)) {
+            return false;
+        }
+        out_summary.format        = MONGRELKV_FORMAT_CHSP;
+        out_summary.scope_id      = 0;
+        out_summary.n_kv_heads    = static_cast<uint16_t>(bundle.chsp.header.n_kv_heads);
+        out_summary.n_tokens      = bundle.chsp.envelope.n_pos;
+        out_summary.n_layers      = static_cast<uint16_t>(bundle.chsp.header.n_mamba + bundle.chsp.header.n_attn);
+        out_summary.has_local     = false;
+        out_summary.has_recurrent = true;
+        out_summary.decoded_bytes = bundle.chsp.expanded_bytes;
+        return true;
+    }
+    int32_t ple_layer = -1;
+    if (!validate_mhsp_for_model(model, mem, bundle.mhsp, ple_layer, err)) {
+        return false;
+    }
+    out_summary.format        = MONGRELKV_FORMAT_MHSP;
+    out_summary.scope_id      = 0;
+    out_summary.n_kv_heads    = static_cast<uint16_t>(bundle.mhsp.header.n_kv_heads);
+    out_summary.n_tokens      = bundle.mhsp.envelope.n_pos;
+    out_summary.n_layers      = static_cast<uint16_t>(bundle.mhsp.header.n_layers);
+    out_summary.has_local     = false;
+    out_summary.has_recurrent = true;
+    out_summary.decoded_bytes = bundle.mhsp.expanded_bytes;
+    return true;
+}
+
+static bool parse_blob_into_bundle(
+        const uint8_t * data,
+        size_t len,
+        mongrelkv_parsed_bundle & out_bundle,
+        mongrelkv_page_summary & out_summary,
+        std::string & err) {
+    out_bundle = {};
+    out_summary = {};
+    mongrelkv_page_format fmt = MONGRELKV_FORMAT_MKKV;
+    if (!mongrelkv_detect_format(data, len, fmt)) {
+        err = "unrecognized MongrelKV magic (expected 'MKKV', 'CHSP', or 'MHSP')";
+        return false;
+    }
+    out_bundle.format = fmt;
+    out_summary.format = fmt;
+    if (fmt == MONGRELKV_FORMAT_MKKV) {
+        if (!mongrelkv_parse(data, len, out_bundle.mkkv, err)) {
+            return false;
+        }
+        const size_t dec_bytes = mongrelkv_decoded_bytes(out_bundle.mkkv);
+        if (dec_bytes > MONGRELKV_MAX_DECODED_BYTES) {
+            err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
+            return false;
+        }
+        out_summary.scope_id      = out_bundle.mkkv.scope_id;
+        out_summary.n_kv_heads    = out_bundle.mkkv.n_kv_heads;
+        out_summary.n_tokens      = out_bundle.mkkv.n_tokens;
+        out_summary.n_layers      = out_bundle.mkkv.n_layers;
+        out_summary.has_local     = mongrelkv_scope_has_local(out_bundle.mkkv.scope_id);
+        out_summary.has_recurrent = false;
+        out_summary.decoded_bytes = dec_bytes;
+    } else if (fmt == MONGRELKV_FORMAT_CHSP) {
+        if (!mongrelkv_chsp_parse(data, len, out_bundle.chsp, err)) {
+            return false;
+        }
+        out_summary.scope_id      = 0;
+        out_summary.n_kv_heads    = static_cast<uint16_t>(out_bundle.chsp.header.n_kv_heads);
+        out_summary.n_tokens      = out_bundle.chsp.envelope.n_pos;
+        out_summary.n_layers      = static_cast<uint16_t>(out_bundle.chsp.header.n_mamba + out_bundle.chsp.header.n_attn);
+        out_summary.has_local     = false;
+        out_summary.has_recurrent = true;
+        out_summary.decoded_bytes = out_bundle.chsp.expanded_bytes;
+    } else {
+        if (!mongrelkv_mhsp_parse(data, len, out_bundle.mhsp, err)) {
+            return false;
+        }
+        out_summary.scope_id      = 0;
+        out_summary.n_kv_heads    = static_cast<uint16_t>(out_bundle.mhsp.header.n_kv_heads);
+        out_summary.n_tokens      = out_bundle.mhsp.envelope.n_pos;
+        out_summary.n_layers      = static_cast<uint16_t>(out_bundle.mhsp.header.n_layers);
+        out_summary.has_local     = false;
+        out_summary.has_recurrent = true;
+        out_summary.decoded_bytes = out_bundle.mhsp.expanded_bytes;
+    }
+    out_bundle.valid = true;
+    return true;
+}
+
+bool mongrelkv_inspect_metadata(
+        const uint8_t * data,
+        size_t len,
+        mongrelkv_page_summary & out_summary,
+        std::string & err) {
+    mongrelkv_parsed_bundle bundle;
+    return parse_blob_into_bundle(data, len, bundle, out_summary, err);
+}
+
 bool mongrelkv_validate_blob_for_model(
         const struct llama_model * model,
         llama_memory_t mem,
@@ -4876,125 +5141,12 @@ bool mongrelkv_validate_blob_for_model(
         err = "model not loaded";
         return false;
     }
-    mongrelkv_page_format fmt = MONGRELKV_FORMAT_MKKV;
-    if (!mongrelkv_detect_format(blob, blob_len, fmt)) {
-        err = "unrecognized MongrelKV magic (expected 'MKKV', 'CHSP', or 'MHSP')";
+    mongrelkv_parsed_bundle bundle;
+    mongrelkv_page_summary meta_summary;
+    if (!parse_blob_into_bundle(blob, blob_len, bundle, meta_summary, err)) {
         return false;
     }
-
-    if (fmt == MONGRELKV_FORMAT_MKKV) {
-        if (mem && llama_memory_supports_hybrid_state(mem)) {
-            err = "MKKV attention-only pages cannot be used with hybrid recurrent models (use CHSP or MHSP)";
-            return false;
-        }
-        mongrelkv_parsed parsed;
-        if (!mongrelkv_parse(blob, blob_len, parsed, err)) {
-            return false;
-        }
-        uint32_t n_model_global = 0;
-        uint32_t n_model_swa    = 0;
-        const int32_t n_layer   = llama_model_n_layer(model);
-        for (int32_t il = 0; il < n_layer; ++il) {
-            if (llama_model_is_recurrent_layer(model, il)) {
-                err = "MKKV attention-only pages cannot be used with hybrid recurrent models";
-                return false;
-            }
-            if (!llama_model_has_kv_layer(model, il)) {
-                continue;
-            }
-            if (llama_model_is_swa_layer(model, il)) {
-                ++n_model_swa;
-            } else {
-                ++n_model_global;
-            }
-        }
-        uint32_t n_page_global = 0;
-        uint32_t n_page_swa    = 0;
-        for (const auto & lv : parsed.layers) {
-            const int32_t il = static_cast<int32_t>(lv.layer_id);
-            if (!llama_model_has_kv_layer(model, il)) {
-                err = "MongrelKV layer " + std::to_string(il) + " does not own KV cache in loaded model";
-                return false;
-            }
-            const bool model_is_global = !llama_model_is_swa_layer(model, il);
-            if (model_is_global != lv.is_global) {
-                err = "MongrelKV layer " + std::to_string(il) + " global/SWA kind mismatches loaded model";
-                return false;
-            }
-            if (parsed.n_kv_heads != llama_model_n_head_kv_layer(model, il) ||
-                lv.head_dim != llama_model_n_embd_head_k_layer(model, il)) {
-                err = "MongrelKV layer " + std::to_string(il) + " head geometry mismatches loaded model";
-                return false;
-            }
-            if (model_is_global) {
-                ++n_page_global;
-            } else {
-                ++n_page_swa;
-            }
-        }
-        if ((n_page_global != 0 && n_page_global != n_model_global) ||
-            (n_page_swa    != 0 && n_page_swa    != n_model_swa)) {
-            err = "MongrelKV page must cover all layers of each targeted global/SWA KV sub-cache";
-            return false;
-        }
-        if (n_page_global == 0) {
-            err = "MongrelKV SWA-only pages are unsupported; global KV layers are required";
-            return false;
-        }
-        const size_t dec_bytes = mongrelkv_decoded_bytes(parsed);
-        if (dec_bytes > MONGRELKV_MAX_DECODED_BYTES) {
-            err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
-            return false;
-        }
-        out_summary.format        = MONGRELKV_FORMAT_MKKV;
-        out_summary.scope_id      = parsed.scope_id;
-        out_summary.n_kv_heads    = parsed.n_kv_heads;
-        out_summary.n_tokens      = parsed.n_tokens;
-        out_summary.n_layers      = parsed.n_layers;
-        out_summary.has_local     = mongrelkv_scope_has_local(parsed.scope_id);
-        out_summary.has_recurrent = false;
-        out_summary.decoded_bytes = dec_bytes;
-        return true;
-    }
-
-    if (fmt == MONGRELKV_FORMAT_CHSP) {
-        mongrelkv_chsp_parsed parsed;
-        if (!mongrelkv_chsp_parse(blob, blob_len, parsed, err)) {
-            return false;
-        }
-        std::vector<uint16_t> attn_l, recr_l;
-        if (!validate_chsp_for_model(model, mem, parsed, attn_l, recr_l, err)) {
-            return false;
-        }
-        out_summary.format        = MONGRELKV_FORMAT_CHSP;
-        out_summary.scope_id      = 0;
-        out_summary.n_kv_heads    = static_cast<uint16_t>(parsed.header.n_kv_heads);
-        out_summary.n_tokens      = parsed.envelope.n_pos;
-        out_summary.n_layers      = static_cast<uint16_t>(parsed.header.n_mamba + parsed.header.n_attn);
-        out_summary.has_local     = false;
-        out_summary.has_recurrent = true;
-        out_summary.decoded_bytes = parsed.expanded_bytes;
-        return true;
-    }
-
-    // MONGRELKV_FORMAT_MHSP
-    mongrelkv_mhsp_parsed parsed;
-    if (!mongrelkv_mhsp_parse(blob, blob_len, parsed, err)) {
-        return false;
-    }
-    int32_t ple_layer = -1;
-    if (!validate_mhsp_for_model(model, mem, parsed, ple_layer, err)) {
-        return false;
-    }
-    out_summary.format        = MONGRELKV_FORMAT_MHSP;
-    out_summary.scope_id      = 0;
-    out_summary.n_kv_heads    = static_cast<uint16_t>(parsed.header.n_kv_heads);
-    out_summary.n_tokens      = parsed.envelope.n_pos;
-    out_summary.n_layers      = static_cast<uint16_t>(parsed.header.n_layers);
-    out_summary.has_local     = false;
-    out_summary.has_recurrent = true;
-    out_summary.decoded_bytes = parsed.expanded_bytes;
-    return true;
+    return validate_parsed_bundle_for_model(model, mem, bundle, out_summary, err);
 }
 
 std::array<uint8_t, 32> mongrelkv_sha256(const void * data, size_t len) {
@@ -5022,6 +5174,882 @@ std::string mongrelkv_sha256_hex(const void * data, size_t len) {
         out[i * 2u + 1u] = hex[digest[i] & 0x0Fu];
     }
     return out;
+}
+
+uint32_t mongrelkv_crc32(const void * data, size_t len) {
+    static const std::array<uint32_t, 256> tbl = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    const auto * p = static_cast<const uint8_t *>(data);
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        c = tbl[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+std::string mongrelkv_crc32_hex(uint32_t crc) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(8u);
+    for (int i = 7; i >= 0; --i) {
+        out[static_cast<size_t>(i)] = hex[crc & 0x0Fu];
+        crc >>= 4;
+    }
+    return out;
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool mongrelkv_parse_crc32(const std::string & raw, uint32_t & out_crc) {
+    out_crc = 0u;
+    size_t start = 0u;
+    if (raw.size() == 10u && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X')) {
+        start = 2u;
+    } else if (raw.size() != 8u) {
+        return false;
+    }
+    uint32_t v = 0u;
+    for (size_t i = start; i < raw.size(); ++i) {
+        const int nib = hex_nibble(raw[i]);
+        if (nib < 0) {
+            return false;
+        }
+        v = (v << 4) | static_cast<uint32_t>(nib);
+    }
+    out_crc = v;
+    return true;
+}
+
+bool mongrelkv_parse_sha256(const std::string & raw, std::string & out_lower_hex) {
+    out_lower_hex.clear();
+    if (raw.size() != 64u) {
+        return false;
+    }
+    std::string out;
+    out.resize(64u);
+    for (size_t i = 0; i < 64u; ++i) {
+        const int nib = hex_nibble(raw[i]);
+        if (nib < 0) {
+            return false;
+        }
+        out[i] = (nib < 10) ? static_cast<char>('0' + nib) : static_cast<char>('a' + (nib - 10));
+    }
+    out_lower_hex = std::move(out);
+    return true;
+}
+
+bool mongrelkv_ct_equal(const std::string & a, const std::string & b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    unsigned char diff = 0u;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0u;
+}
+
+bool mongrelkv_verify_blob_digests(
+        const std::string & actual_sha256,
+        uint32_t            actual_crc32,
+        const std::string & expected_sha256,
+        bool                has_expected_crc32,
+        uint32_t            expected_crc32,
+        std::string &       err) {
+    if (!expected_sha256.empty()) {
+        std::string norm_exp;
+        if (!mongrelkv_parse_sha256(expected_sha256, norm_exp)) {
+            err = "expected_sha256 must be a 64-character hex SHA-256 digest";
+            return false;
+        }
+        if (!mongrelkv_ct_equal(actual_sha256, norm_exp)) {
+            err = "MongrelKV page SHA-256 mismatch against expected_sha256 pin";
+            return false;
+        }
+    }
+    if (has_expected_crc32) {
+        const std::string got_hex  = mongrelkv_crc32_hex(actual_crc32);
+        const std::string want_hex = mongrelkv_crc32_hex(expected_crc32);
+        if (!mongrelkv_ct_equal(got_hex, want_hex)) {
+            err = "MongrelKV page CRC32 mismatch against expected_crc32 pin";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string mongrelkv_make_isolation_salt(
+        const std::string & tenant_id,
+        const std::string & caller_salt) {
+    return std::to_string(tenant_id.size()) + ":" + tenant_id + "|" +
+           std::to_string(caller_salt.size()) + ":" + caller_salt;
+}
+
+std::string mongrelkv_model_geometry_fingerprint(
+        const struct llama_model * model,
+        llama_memory_t mem) {
+    std::vector<uint8_t> buf;
+    buf.reserve(512u);
+    auto push_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+    if (!model) {
+        push_u64(0u);
+        return mongrelkv_sha256_hex(buf.data(), buf.size());
+    }
+    const int32_t n_layer = llama_model_n_layer(model);
+    push_u64(static_cast<uint64_t>(n_layer));
+    push_u64(static_cast<uint64_t>(llama_model_n_embd(model)));
+    push_u64(static_cast<uint64_t>(llama_model_n_head(model)));
+    push_u64(static_cast<uint64_t>(llama_model_n_embd_r(model)));
+    push_u64(static_cast<uint64_t>(llama_model_n_embd_s(model)));
+    push_u64(static_cast<uint64_t>(llama_model_has_ple(model) ? 1u : 0u));
+    push_u64(static_cast<uint64_t>(mem && llama_memory_supports_hybrid_state(mem) ? 1u : 0u));
+    push_u64(static_cast<uint64_t>(mem && llama_memory_has_idx_cache(mem) ? 1u : 0u));
+    for (int32_t il = 0; il < n_layer; ++il) {
+        const uint64_t flags =
+                (llama_model_has_kv_layer(model, il) ? 1u : 0u) |
+                (llama_model_is_swa_layer(model, il) ? 2u : 0u) |
+                (llama_model_is_recurrent_layer(model, il) ? 4u : 0u) |
+                (llama_model_is_ple_layer(model, il) ? 8u : 0u);
+        push_u64(flags);
+        if (flags & 1u) {
+            push_u64(llama_model_n_head_kv_layer(model, il));
+            push_u64(llama_model_n_embd_head_k_layer(model, il));
+            push_u64(llama_model_n_rot_layer(model, il));
+        }
+    }
+    return mongrelkv_sha256_hex(buf.data(), buf.size());
+}
+
+std::string mongrelkv_context_geometry_fingerprint(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        int64_t rope_delta_pos) {
+    std::vector<uint8_t> buf;
+    buf.reserve(1024u);
+    auto push_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+    auto push_f32 = [&](float f) {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        push_u64(u);
+    };
+    llama_memory_t mem = ctx ? llama_get_memory(ctx) : nullptr;
+    push_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx)));
+    push_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem)));
+    push_u64(ctx ? static_cast<uint64_t>(llama_n_ctx(ctx)) : 0u);
+    const std::string mfp = mongrelkv_model_geometry_fingerprint(model, mem);
+    buf.insert(buf.end(), mfp.begin(), mfp.end());
+
+    if (model && mem) {
+        const int32_t n_layer = llama_model_n_layer(model);
+        std::vector<float> factors;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            if (!llama_model_has_kv_layer(model, il)) {
+                continue;
+            }
+            ggml_type tk = GGML_TYPE_COUNT;
+            ggml_type tv = GGML_TYPE_COUNT;
+            bool vt = false;
+            const bool has_t = llama_memory_get_kv_layer_types(mem, static_cast<uint32_t>(il), &tk, &tv, &vt);
+            push_u64(has_t ? 1u : 0u);
+            push_u64(static_cast<uint64_t>(tk));
+            push_u64(static_cast<uint64_t>(tv));
+            push_u64(vt ? 1u : 0u);
+            if (rope_delta_pos > 0 && !llama_model_is_swa_layer(model, il)) {
+                const uint32_t hd = llama_model_n_embd_head_k_layer(model, il);
+                factors.assign(hd / 2u, 1.0f);
+                float fb = 0.0f, fs = 0.0f, ef = 0.0f;
+                uint32_t nr = 0u, nf = 0u;
+                int32_t no = 0, rt = 0;
+                bool kn = false;
+                if (llama_context_get_rope_params_layer(
+                        ctx, il, &fb, &fs, &nr, &no, &rt, &ef, &kn,
+                        factors.data(), static_cast<uint32_t>(factors.size()), &nf)) {
+                    push_f32(fb);
+                    push_f32(fs);
+                    push_u64(nr);
+                    push_u64(static_cast<uint64_t>(no));
+                    push_u64(static_cast<uint64_t>(rt));
+                    push_f32(ef);
+                    push_u64(kn ? 1u : 0u);
+                    push_u64(nf);
+                    for (uint32_t k = 0; k < nf; ++k) {
+                        push_f32(factors[k]);
+                    }
+                }
+            }
+        }
+    }
+    return mongrelkv_sha256_hex(buf.data(), buf.size());
+}
+
+// ---------------------------------------------------------------------------
+// TOCTOU-safe digest-keyed verification cache
+// ---------------------------------------------------------------------------
+
+mongrelkv_digest_cache::mongrelkv_digest_cache(size_t max_entries)
+    : max_entries_(max_entries) {}
+
+bool mongrelkv_digest_cache::lookup(
+        const std::string & sha256,
+        uint32_t            crc32,
+        size_t              blob_len,
+        const std::string & model_geom_fp,
+        mongrelkv_page_summary & out_summary) {
+    if (max_entries_ == 0u) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    cache_key key{sha256, crc32, blob_len, model_geom_fp, generation_};
+    auto it = index_.find(key);
+    if (it == index_.end()) {
+        return false;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    out_summary = it->second->summary;
+    return true;
+}
+
+void mongrelkv_digest_cache::insert(
+        const std::string & sha256,
+        uint32_t            crc32,
+        size_t              blob_len,
+        const std::string & model_geom_fp,
+        const mongrelkv_page_summary & summary) {
+    if (max_entries_ == 0u) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    cache_key key{sha256, crc32, blob_len, model_geom_fp, generation_};
+    auto it = index_.find(key);
+    if (it != index_.end()) {
+        it->second->summary = summary;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return;
+    }
+    while (lru_.size() >= max_entries_) {
+        index_.erase(lru_.back().key);
+        lru_.pop_back();
+    }
+    lru_.push_front(lru_entry{key, summary});
+    index_.emplace(std::move(key), lru_.begin());
+}
+
+void mongrelkv_digest_cache::invalidate() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    index_.clear();
+    lru_.clear();
+}
+
+size_t mongrelkv_digest_cache::entry_count() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return index_.size();
+}
+
+uint64_t mongrelkv_digest_cache::generation() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return generation_;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, tenant-isolated hydrated device/native snapshot cache
+// ---------------------------------------------------------------------------
+
+mongrelkv_hydrated_cache::mongrelkv_hydrated_cache(size_t max_bytes, size_t max_entries)
+    : max_bytes_(max_bytes), max_entries_(max_entries) {}
+
+std::shared_ptr<const mongrelkv_hydrated_cache_entry> mongrelkv_hydrated_cache::lookup(
+        const mongrelkv_hydrated_cache_key & key) {
+    if (max_bytes_ == 0u || max_entries_ == 0u) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (key.invalidation_gen != generation_) {
+        return nullptr;
+    }
+    auto it = index_.find(key);
+    if (it == index_.end()) {
+        return nullptr;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->entry;
+}
+
+bool mongrelkv_hydrated_cache::insert(
+        const mongrelkv_hydrated_cache_key & key,
+        std::shared_ptr<const mongrelkv_hydrated_cache_entry> entry) {
+    if (max_bytes_ == 0u || max_entries_ == 0u || !entry || !entry->snapshot) {
+        return false;
+    }
+    if (entry->nbytes > max_bytes_) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (key.invalidation_gen != generation_) {
+        return false;
+    }
+    auto it = index_.find(key);
+    if (it != index_.end()) {
+        cur_bytes_ -= it->second->entry->nbytes;
+        it->second->entry = std::move(entry);
+        cur_bytes_ += it->second->entry->nbytes;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return true;
+    }
+    while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - entry->nbytes)) {
+        cur_bytes_ -= lru_.back().entry->nbytes;
+        index_.erase(lru_.back().key);
+        lru_.pop_back();
+    }
+    if (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - entry->nbytes) {
+        return false;
+    }
+    cur_bytes_ += entry->nbytes;
+    lru_.push_front(lru_item{key, std::move(entry)});
+    index_.emplace(key, lru_.begin());
+    return true;
+}
+
+void mongrelkv_hydrated_cache::invalidate() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    index_.clear();
+    lru_.clear();
+    cur_bytes_ = 0u;
+}
+
+void mongrelkv_hydrated_cache::invalidate_tenant(const std::string & tenant_id) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    for (auto it = lru_.begin(); it != lru_.end(); ) {
+        if (it->entry && it->entry->tenant_id == tenant_id) {
+            cur_bytes_ -= it->entry->nbytes;
+            index_.erase(it->key);
+            it = lru_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void mongrelkv_hydrated_cache::invalidate_digest(const std::string & sha256, uint32_t crc32) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    for (auto it = lru_.begin(); it != lru_.end(); ) {
+        if (it->entry && it->entry->sha256 == sha256 && it->entry->crc32 == crc32) {
+            cur_bytes_ -= it->entry->nbytes;
+            index_.erase(it->key);
+            it = lru_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+size_t mongrelkv_hydrated_cache::total_bytes() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return cur_bytes_;
+}
+
+size_t mongrelkv_hydrated_cache::entry_count() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return index_.size();
+}
+
+uint64_t mongrelkv_hydrated_cache::generation() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return generation_;
+}
+
+// ---------------------------------------------------------------------------
+// Confined file reader + single-pass verification + opt-in immutable path cache
+// ---------------------------------------------------------------------------
+
+static bool resolve_confined_canonical_path(
+        const std::string & base_dir,
+        const std::string & req_path,
+        std::filesystem::path & out_target,
+        std::string & out_canonical,
+        std::string & err) {
+    namespace fs = std::filesystem;
+    if (base_dir.empty() || req_path.empty() || req_path.find('\0') != std::string::npos) {
+        err = "invalid empty or NUL MongrelKV page path";
+        return false;
+    }
+    std::error_code ec;
+    const fs::path base_canon = fs::canonical(fs::path(base_dir), ec);
+    if (ec || !fs::is_directory(base_canon, ec)) {
+        err = "MongrelKV confined base directory does not exist";
+        return false;
+    }
+
+    fs::path p(req_path);
+    for (const auto & part : p) {
+        if (part == "..") {
+            err = "MongrelKV page path traversal ('..') is forbidden";
+            return false;
+        }
+    }
+    fs::path candidate = p.is_absolute() ? p : (base_canon / p);
+
+    // Reject symlinks anywhere along the relative subpath under base_canon.
+    fs::path walk = p.is_absolute() ? fs::path() : base_canon;
+    if (p.is_absolute()) {
+        const fs::path rel = candidate.lexically_relative(base_canon);
+        if (rel.empty() || *rel.begin() == "..") {
+            err = "MongrelKV page path escapes confined base directory";
+            return false;
+        }
+        walk = base_canon;
+        for (const auto & part : rel) {
+            walk /= part;
+            if (fs::is_symlink(walk, ec)) {
+                err = "MongrelKV page path symlink is forbidden";
+                return false;
+            }
+        }
+    } else {
+        for (const auto & part : p) {
+            walk /= part;
+            if (fs::is_symlink(walk, ec)) {
+                err = "MongrelKV page path symlink is forbidden";
+                return false;
+            }
+        }
+    }
+
+    const fs::path target_canon = fs::canonical(candidate, ec);
+    if (ec) {
+        err = "MongrelKV page file not found";
+        return false;
+    }
+    const std::string base_str   = base_canon.string();
+    const std::string target_str = target_canon.string();
+    const char sep = static_cast<char>(fs::path::preferred_separator);
+    const std::string prefix = (!base_str.empty() && base_str.back() == sep) ? base_str : (base_str + sep);
+    if (target_str.size() <= prefix.size() || target_str.compare(0u, prefix.size(), prefix) != 0) {
+        err = "MongrelKV page path escapes confined base directory";
+        return false;
+    }
+
+    out_target    = target_canon;
+    out_canonical = target_str;
+    return true;
+}
+
+bool mongrelkv_read_confined_file(
+        const std::string & base_dir,
+        const std::string & path,
+        std::vector<uint8_t> & out_blob,
+        std::string & out_canonical_path,
+        std::string & err) {
+    out_blob.clear();
+    out_canonical_path.clear();
+
+    std::filesystem::path target;
+    if (!resolve_confined_canonical_path(base_dir, path, target, out_canonical_path, err)) {
+        return false;
+    }
+
+#if !defined(_WIN32)
+    int flags = O_RDONLY | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(out_canonical_path.c_str(), flags);
+    if (fd < 0) {
+        err = "failed to open confined MongrelKV page file";
+        return false;
+    }
+    struct fd_guard {
+        int fd;
+        ~fd_guard() noexcept {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } guard{fd};
+
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        err = "MongrelKV page path must reference a regular file";
+        return false;
+    }
+    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(MONGRELKV_MAX_BLOB_BYTES)) {
+        err = "MongrelKV page file is empty or exceeds 256 MiB limit";
+        return false;
+    }
+
+    const size_t expected_sz = static_cast<size_t>(st.st_size);
+    std::vector<uint8_t> buf;
+    buf.reserve(expected_sz);
+    uint8_t chunk[65536];
+    while (true) {
+        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            err = "I/O error reading confined MongrelKV page file";
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (buf.size() > MONGRELKV_MAX_BLOB_BYTES - static_cast<size_t>(n)) {
+            err = "MongrelKV page file grew beyond 256 MiB limit during read";
+            return false;
+        }
+        buf.insert(buf.end(), chunk, chunk + n);
+    }
+    if (buf.empty()) {
+        err = "MongrelKV page file is empty";
+        return false;
+    }
+    out_blob = std::move(buf);
+    return true;
+#else
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(target, ec) || std::filesystem::is_symlink(target, ec)) {
+        err = "MongrelKV page path must reference a regular non-symlink file";
+        return false;
+    }
+    const auto fsz = std::filesystem::file_size(target, ec);
+    if (ec || fsz == 0u || fsz > MONGRELKV_MAX_BLOB_BYTES) {
+        err = "MongrelKV page file is empty or exceeds 256 MiB limit";
+        return false;
+    }
+    std::ifstream f(target, std::ios::binary);
+    if (!f) {
+        err = "failed to open confined MongrelKV page file";
+        return false;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+    f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    if (!f || static_cast<size_t>(f.gcount()) != buf.size()) {
+        err = "short read on confined MongrelKV page file";
+        return false;
+    }
+    out_blob = std::move(buf);
+    return true;
+#endif
+}
+
+bool mongrelkv_prepare_verified_page(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        std::vector<uint8_t> && blob,
+        std::shared_ptr<void> inline_lease,
+        const std::string & expected_sha256,
+        bool has_expected_crc32,
+        uint32_t expected_crc32,
+        mongrelkv_digest_cache * digest_cache,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err,
+        mongrelkv_prepare_stats * out_stats,
+        const std::string & requested_handle) {
+    out_page.reset();
+    if (out_stats) {
+        *out_stats = {};
+    }
+    if (!mongrelkv_validate_tenant(tenant_id)) {
+        err = "invalid tenant_id";
+        return false;
+    }
+    if (!requested_handle.empty() && !mongrelkv_validate_handle(requested_handle)) {
+        err = "invalid page_handle";
+        return false;
+    }
+    if (blob.empty() || blob.size() > MONGRELKV_MAX_BLOB_BYTES) {
+        err = "MongrelKV blob empty or exceeds 256 MiB limit";
+        return false;
+    }
+
+    auto page = std::make_shared<mongrelkv_stored_page>();
+    page->tenant_id    = tenant_id;
+    page->blob         = std::move(blob);
+    page->inline_lease = std::move(inline_lease);
+
+    page->sha256    = mongrelkv_sha256_hex(page->blob.data(), page->blob.size());
+    page->crc32     = mongrelkv_crc32(page->blob.data(), page->blob.size());
+    page->crc32_hex = mongrelkv_crc32_hex(page->crc32);
+
+    if (!mongrelkv_verify_blob_digests(
+            page->sha256, page->crc32, expected_sha256, has_expected_crc32, expected_crc32, err)) {
+        return false;
+    }
+
+    const std::string model_fp = model ? mongrelkv_model_geometry_fingerprint(model, mem) : std::string("nomodel");
+
+    auto assign_handle = [&](mongrelkv_page_format fmt) {
+        if (!requested_handle.empty()) {
+            page->handle = requested_handle;
+        } else {
+            const std::string prefix = (fmt == MONGRELKV_FORMAT_CHSP) ? "chsp_" :
+                                       (fmt == MONGRELKV_FORMAT_MHSP) ? "mhsp_" : "mkkv_";
+            page->handle = prefix + page->sha256.substr(0, 32);
+        }
+    };
+
+    mongrelkv_page_summary summary;
+    if (digest_cache && digest_cache->lookup(page->sha256, page->crc32, page->blob.size(), model_fp, summary)) {
+        page->format           = summary.format;
+        page->scope_id         = summary.scope_id;
+        page->n_kv_heads       = summary.n_kv_heads;
+        page->n_tokens         = summary.n_tokens;
+        page->n_layers         = summary.n_layers;
+        page->has_local        = summary.has_local;
+        page->has_recurrent    = summary.has_recurrent;
+        page->decoded_bytes    = summary.decoded_bytes;
+        page->numeric_verified = true;
+        page->model_verified   = (model != nullptr);
+        assign_handle(summary.format);
+        if (out_stats) {
+            out_stats->digest_cache_hit = true;
+        }
+        out_page = std::move(page);
+        return true;
+    }
+
+    // Single-pass parse directly over page->blob's final immutable buffer address.
+    if (!parse_blob_into_bundle(page->blob.data(), page->blob.size(), page->parsed, summary, err)) {
+        return false;
+    }
+    if (out_stats) {
+        out_stats->parse_count += 1u;
+    }
+
+    if (model != nullptr) {
+        if (!validate_parsed_bundle_for_model(model, mem, page->parsed, summary, err)) {
+            return false;
+        }
+        page->model_verified = true;
+    }
+
+    bool num_ok = false;
+    if (page->parsed.format == MONGRELKV_FORMAT_MKKV) {
+        num_ok = mongrelkv_validate_numeric(page->parsed.mkkv, err);
+    } else if (page->parsed.format == MONGRELKV_FORMAT_CHSP) {
+        num_ok = mongrelkv_chsp_validate_numeric(page->parsed.chsp, err);
+    } else {
+        num_ok = mongrelkv_mhsp_validate_numeric(page->parsed.mhsp, err);
+    }
+    if (out_stats) {
+        out_stats->numeric_scan_count += 1u;
+    }
+    if (!num_ok) {
+        return false;
+    }
+
+    page->format           = summary.format;
+    page->scope_id         = summary.scope_id;
+    page->n_kv_heads       = summary.n_kv_heads;
+    page->n_tokens         = summary.n_tokens;
+    page->n_layers         = summary.n_layers;
+    page->has_local        = summary.has_local;
+    page->has_recurrent    = summary.has_recurrent;
+    page->decoded_bytes    = summary.decoded_bytes;
+    page->numeric_verified = true;
+    assign_handle(summary.format);
+
+    if (digest_cache) {
+        digest_cache->insert(page->sha256, page->crc32, page->blob.size(), model_fp, summary);
+    }
+    out_page = std::move(page);
+    return true;
+}
+
+mongrelkv_immutable_path_cache::mongrelkv_immutable_path_cache(bool enabled, size_t max_bytes, size_t max_entries)
+    : max_bytes_(max_bytes), max_entries_(max_entries), enabled_(enabled) {}
+
+bool mongrelkv_immutable_path_cache::is_enabled() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return enabled_;
+}
+
+void mongrelkv_immutable_path_cache::set_enabled(bool enabled) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (enabled_ != enabled) {
+        enabled_ = enabled;
+        ++generation_;
+        index_.clear();
+        lru_.clear();
+        cur_bytes_ = 0u;
+    }
+}
+
+bool mongrelkv_immutable_path_cache::load_page(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        const std::string & base_dir,
+        const std::string & page_path,
+        const std::string & expected_sha256,
+        bool has_expected_crc32,
+        uint32_t expected_crc32,
+        mongrelkv_digest_cache * digest_cache,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err,
+        mongrelkv_prepare_stats * out_stats) {
+    out_page.reset();
+    if (out_stats) {
+        *out_stats = {};
+    }
+    if (!mongrelkv_validate_tenant(tenant_id)) {
+        err = "invalid tenant_id";
+        return false;
+    }
+
+    std::filesystem::path target;
+    std::string canonical_path;
+    if (!resolve_confined_canonical_path(base_dir, page_path, target, canonical_path, err)) {
+        return false;
+    }
+
+    const std::string model_fp = model ? mongrelkv_model_geometry_fingerprint(model, mem) : std::string("nomodel");
+
+    uint64_t snapshot_gen = 0u;
+    bool use_cache = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        use_cache    = enabled_ && max_bytes_ > 0u && max_entries_ > 0u;
+        snapshot_gen = generation_;
+        if (use_cache) {
+            path_key key{tenant_id, canonical_path, model_fp, snapshot_gen};
+            auto it = index_.find(key);
+            if (it != index_.end()) {
+                auto cached = it->second->page;
+                // Enforce request-level digest pins fail-closed on every cache hit.
+                if (!mongrelkv_verify_blob_digests(
+                        cached->sha256, cached->crc32, expected_sha256, has_expected_crc32, expected_crc32, err)) {
+                    return false;
+                }
+                lru_.splice(lru_.begin(), lru_, it->second);
+                out_page = std::move(cached);
+                if (out_stats) {
+                    out_stats->immutable_path_cache_hit = true;
+                }
+                return true;
+            }
+        }
+    }
+
+    std::vector<uint8_t> blob;
+    std::string read_canon;
+    if (!mongrelkv_read_confined_file(base_dir, page_path, blob, read_canon, err)) {
+        return false;
+    }
+
+    std::shared_ptr<const mongrelkv_stored_page> prepared;
+    if (!mongrelkv_prepare_verified_page(
+            model, mem, tenant_id, std::move(blob), nullptr,
+            expected_sha256, has_expected_crc32, expected_crc32,
+            digest_cache, prepared, err, out_stats)) {
+        return false;
+    }
+
+    if (use_cache && prepared && prepared->blob.size() <= max_bytes_) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (enabled_ && generation_ == snapshot_gen) {
+            path_key key{tenant_id, read_canon, model_fp, generation_};
+            auto it = index_.find(key);
+            if (it != index_.end()) {
+                cur_bytes_ -= it->second->page->blob.size();
+                it->second->page = prepared;
+                cur_bytes_ += prepared->blob.size();
+                lru_.splice(lru_.begin(), lru_, it->second);
+            } else {
+                const size_t sz = prepared->blob.size();
+                while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - sz)) {
+                    cur_bytes_ -= lru_.back().page->blob.size();
+                    index_.erase(lru_.back().key);
+                    lru_.pop_back();
+                }
+                if (lru_.size() < max_entries_ && cur_bytes_ <= max_bytes_ - sz) {
+                    cur_bytes_ += sz;
+                    lru_.push_front(lru_item{key, prepared});
+                    index_.emplace(std::move(key), lru_.begin());
+                }
+            }
+        }
+    }
+
+    out_page = std::move(prepared);
+    return true;
+}
+
+void mongrelkv_immutable_path_cache::invalidate() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    index_.clear();
+    lru_.clear();
+    cur_bytes_ = 0u;
+}
+
+void mongrelkv_immutable_path_cache::invalidate_tenant(const std::string & tenant_id) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    for (auto it = lru_.begin(); it != lru_.end(); ) {
+        if (it->key.tenant_id == tenant_id) {
+            cur_bytes_ -= it->page->blob.size();
+            index_.erase(it->key);
+            it = lru_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void mongrelkv_immutable_path_cache::invalidate_path(const std::string & tenant_id, const std::string & canonical_path) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    for (auto it = lru_.begin(); it != lru_.end(); ) {
+        if (it->key.tenant_id == tenant_id && it->key.canonical_path == canonical_path) {
+            cur_bytes_ -= it->page->blob.size();
+            index_.erase(it->key);
+            it = lru_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+size_t mongrelkv_immutable_path_cache::total_bytes() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return cur_bytes_;
+}
+
+size_t mongrelkv_immutable_path_cache::entry_count() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return index_.size();
+}
+
+uint64_t mongrelkv_immutable_path_cache::generation() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return generation_;
 }
 
 bool mongrelkv_stage_mkkv_layer_native(
@@ -5167,13 +6195,17 @@ bool mongrelkv_stage_hybrid_kv_native(
     }, err);
 }
 
-bool mongrelkv_inject_into_context(
+static bool mongrelkv_inject_impl(
         const struct llama_model * model,
         struct llama_context * ctx,
         llama_seq_id seq_id,
         const uint8_t * blob,
         size_t blob_len,
-        int32_t pos_offset,
+        const mongrelkv_parsed_bundle * pre_parsed,
+        const std::string * pre_sha256,
+        const uint32_t * pre_crc32,
+        const mongrelkv_inject_options & opts,
+        mongrelkv_hydrated_cache * hydrated_cache,
         mongrelkv_inject_stats * out_stats,
         std::string & err,
         bool * out_kv_full) {
@@ -5187,8 +6219,9 @@ bool mongrelkv_inject_into_context(
         err = "invalid arguments to mongrelkv_inject_into_context";
         return false;
     }
-    if (pos_offset < 0) {
-        err = "mongrel_kv_pos_offset must be >= 0";
+
+    int64_t delta_pos = 0;
+    if (!mongrelkv_compute_rope_delta_pos(opts.pos_offset, opts.captured_token_origin, delta_pos, err)) {
         return false;
     }
 
@@ -5198,11 +6231,105 @@ bool mongrelkv_inject_into_context(
         return false;
     }
 
+    const bool need_digests =
+            !opts.expected_sha256.empty() ||
+            opts.has_expected_crc32 ||
+            (hydrated_cache != nullptr && hydrated_cache->max_bytes() > 0u);
+    std::string actual_sha256;
+    uint32_t    actual_crc32 = 0u;
+    if (need_digests) {
+        actual_sha256 = (pre_sha256 && !pre_sha256->empty()) ? *pre_sha256 : mongrelkv_sha256_hex(blob, blob_len);
+        actual_crc32  = pre_crc32 ? *pre_crc32 : mongrelkv_crc32(blob, blob_len);
+        if (!mongrelkv_verify_blob_digests(
+                actual_sha256, actual_crc32,
+                opts.expected_sha256, opts.has_expected_crc32, opts.expected_crc32, err)) {
+            return false;
+        }
+    }
+
     mongrelkv_page_format fmt = MONGRELKV_FORMAT_MKKV;
-    if (!mongrelkv_detect_format(blob, blob_len, fmt)) {
+    if (pre_parsed && pre_parsed->valid) {
+        fmt = pre_parsed->format;
+    } else if (!mongrelkv_detect_format(blob, blob_len, fmt)) {
         err = "unrecognized MongrelKV magic (expected 'MKKV', 'CHSP', or 'MHSP')";
         return false;
     }
+
+    if (fmt != MONGRELKV_FORMAT_MKKV && (opts.pos_offset != 0 || opts.captured_token_origin != 0)) {
+        err = "non-zero mongrel_kv_pos_offset or captured_token_origin is unsupported for hybrid recurrent state pages (CHSP/MHSP)";
+        return false;
+    }
+
+    // Check bounded, tenant-isolated device/native hydrated cache before parsing/dequanting/H2D.
+    mongrelkv_hydrated_cache_key hyd_key;
+    const bool use_hyd_cache = hydrated_cache != nullptr && hydrated_cache->max_bytes() > 0u;
+    const std::string eff_tenant = opts.tenant_id.empty() ? std::string("default") : opts.tenant_id;
+    if (use_hyd_cache) {
+        hyd_key.isolation_salt        = mongrelkv_make_isolation_salt(eff_tenant, opts.isolation_salt);
+        hyd_key.sha256                = actual_sha256;
+        hyd_key.crc32                 = actual_crc32;
+        hyd_key.pos_offset            = opts.pos_offset;
+        hyd_key.captured_token_origin = opts.captured_token_origin;
+        hyd_key.context_geometry_fp   = mongrelkv_context_geometry_fingerprint(model, ctx, delta_pos);
+        hyd_key.invalidation_gen      = hydrated_cache->generation();
+
+        if (auto cached = hydrated_cache->lookup(hyd_key)) {
+            const auto t_inj0 = std::chrono::steady_clock::now();
+            if (llama_context_memory_update(ctx, false) < 0) {
+                err = "failed to flush pending memory updates before hydrated snapshot restore";
+                return false;
+            }
+            llama_synchronize(ctx);
+            const int32_t rc = llama_memory_seq_restore_hydrated_snapshot(mem, seq_id, cached->snapshot.get());
+            if (rc != 0) {
+                if (rc == -2) {
+                    if (out_kv_full) {
+                        *out_kv_full = true;
+                    }
+                    err = "KV cache temporarily full during hydrated snapshot restore";
+                } else {
+                    err = "failed to restore hydrated MongrelKV snapshot into llama memory";
+                }
+                return false;
+            }
+            const auto t_inj1 = std::chrono::steady_clock::now();
+            if (out_stats) {
+                out_stats->n_tokens           = cached->n_tokens;
+                out_stats->n_layers           = cached->n_layers;
+                out_stats->dequant_ms         = 0.0;
+                out_stats->inject_ms          = std::chrono::duration<double, std::milli>(t_inj1 - t_inj0).count();
+                out_stats->hydrated_cache_hit = true;
+            }
+            return true;
+        }
+    }
+
+    auto try_cache_hydrated = [&](uint32_t n_tokens, uint32_t n_layers) {
+        if (!use_hyd_cache) {
+            return;
+        }
+        llama_memory_hydrated_snapshot * raw_snap =
+                llama_memory_seq_capture_hydrated_snapshot(mem, seq_id, opts.pos_offset, n_tokens);
+        if (!raw_snap) {
+            return;
+        }
+        std::shared_ptr<llama_memory_hydrated_snapshot> snap_ptr(
+                raw_snap,
+                [](llama_memory_hydrated_snapshot * p) { llama_memory_hydrated_snapshot_free(p); });
+        const size_t nb = llama_memory_hydrated_snapshot_nbytes(snap_ptr.get());
+        if (nb > hydrated_cache->max_bytes()) {
+            return;
+        }
+        auto entry = std::make_shared<mongrelkv_hydrated_cache_entry>();
+        entry->tenant_id = eff_tenant;
+        entry->sha256    = actual_sha256;
+        entry->crc32     = actual_crc32;
+        entry->n_tokens  = n_tokens;
+        entry->n_layers  = n_layers;
+        entry->nbytes    = nb;
+        entry->snapshot  = std::move(snap_ptr);
+        hydrated_cache->insert(hyd_key, std::move(entry));
+    };
 
     const bool le_host = host_is_little_endian();
 
@@ -5214,12 +6341,20 @@ bool mongrelkv_inject_into_context(
             err = "MKKV attention-only pages cannot be injected into hybrid recurrent models";
             return false;
         }
-        mongrelkv_parsed parsed;
-        if (!mongrelkv_parse(blob, blob_len, parsed, err)) {
-            return false;
+        mongrelkv_parsed local_parsed;
+        const mongrelkv_parsed * parsed_ptr = nullptr;
+        if (pre_parsed && pre_parsed->valid && pre_parsed->format == MONGRELKV_FORMAT_MKKV) {
+            parsed_ptr = &pre_parsed->mkkv;
+        } else {
+            if (!mongrelkv_parse(blob, blob_len, local_parsed, err)) {
+                return false;
+            }
+            parsed_ptr = &local_parsed;
         }
-        if (pos_offset > 0 && mongrelkv_scope_has_local(parsed.scope_id)) {
-            err = "non-zero mongrel_kv_pos_offset is unsupported for scopes containing local SWA layers";
+        const auto & parsed = *parsed_ptr;
+
+        if ((opts.pos_offset != 0 || opts.captured_token_origin != 0) && mongrelkv_scope_has_local(parsed.scope_id)) {
+            err = "non-zero mongrel_kv_pos_offset or captured_token_origin is unsupported for scopes containing local SWA layers";
             return false;
         }
         const size_t decoded_bytes = mongrelkv_decoded_bytes(parsed);
@@ -5294,7 +6429,7 @@ bool mongrelkv_inject_into_context(
                 return false;
             }
 
-            if (pos_offset > 0) {
+            if (delta_pos > 0) {
                 float    freq_base  = 0.0f;
                 float    freq_scale = 0.0f;
                 uint32_t n_rot      = 0;
@@ -5313,22 +6448,22 @@ bool mongrelkv_inject_into_context(
                     return false;
                 }
                 if (has_k_norm_after_rope) {
-                    err = "non-zero mongrel_kv_pos_offset is unsupported when post-RoPE K-norm is active on layer " + std::to_string(il);
+                    err = "non-zero RoPE delta_pos is unsupported when post-RoPE K-norm is active on layer " + std::to_string(il);
                     return false;
                 }
                 if (n_offs != 0) {
-                    err = "non-zero mongrel_kv_pos_offset is unsupported for non-zero RoPE channel offset";
+                    err = "non-zero RoPE delta_pos is unsupported for non-zero RoPE channel offset";
                     return false;
                 }
                 if (std::fabs(ext_factor) > 1e-6f) {
-                    err = "non-zero mongrel_kv_pos_offset is unsupported when YaRN ext_factor is active";
+                    err = "non-zero RoPE delta_pos is unsupported when YaRN ext_factor is active";
                     return false;
                 }
                 if (n_rot == 0 && rope_type == LLAMA_ROPE_TYPE_NONE) {
                     // Pure-NoPE layer: position-invariant.
                 } else {
                     if (rope_type != LLAMA_ROPE_TYPE_NEOX && rope_type != LLAMA_ROPE_TYPE_NORM) {
-                        err = "non-zero mongrel_kv_pos_offset is unsupported for this RoPE layout type";
+                        err = "non-zero RoPE delta_pos is unsupported for this RoPE layout type";
                         return false;
                     }
                     if (n_rot == 0 || n_rot > lv.head_dim || (n_rot % 2u) != 0) {
@@ -5341,7 +6476,7 @@ bool mongrelkv_inject_into_context(
                     rp.rope_base      = static_cast<double>(freq_base);
                     rp.freq_scale     = static_cast<double>(freq_scale);
                     rp.rope_type      = rope_type;
-                    rp.delta_pos      = static_cast<int64_t>(pos_offset);
+                    rp.delta_pos      = delta_pos;
                     rp.freq_factors   = n_factors > 0 ? rope_factors.data() : nullptr;
                     rp.n_freq_factors = n_factors;
                     if (!prepare_rope_rebase_table(lv.head_dim, rp, pl.rope_tbl, err)) {
@@ -5460,12 +6595,23 @@ bool mongrelkv_inject_into_context(
             const uint32_t chunk_toks = std::max<uint32_t>(
                     1u, static_cast<uint32_t>(std::min<size_t>(
                             parsed.n_tokens, std::max<size_t>(1u, MONGRELKV_PARALLEL_CHUNK_ELEMS / pl.elems_per_tok))));
+            const bool need_k_task = !(pl.k_mode == MKKV_ZEROCOPY_BF16 && opts.prevalidated_numeric);
+            const bool need_v_task = !(pl.v_mode == MKKV_ZEROCOPY_BF16 && opts.prevalidated_numeric);
             for (uint32_t t0 = 0; t0 < parsed.n_tokens; t0 += chunk_toks) {
                 const uint32_t t1 = std::min<uint32_t>(parsed.n_tokens, t0 + chunk_toks);
-                tasks.push_back({i, false, t0, t1});
-                tasks.push_back({i, true,  t0, t1});
+                if (need_k_task) {
+                    tasks.push_back({i, false, t0, t1});
+                }
+                if (need_v_task) {
+                    tasks.push_back({i, true,  t0, t1});
+                }
             }
-            total_work += pl.total_elems * 2u;
+            if (need_k_task) {
+                total_work += pl.total_elems;
+            }
+            if (need_v_task) {
+                total_work += pl.total_elems;
+            }
         }
 
         const size_t n_threads = mongrelkv_worker_threads(tasks.size(), total_work);
@@ -5517,7 +6663,7 @@ bool mongrelkv_inject_into_context(
         }
         llama_synchronize(ctx);
         const int32_t inj_rc = llama_memory_seq_inject_sparse_kv(
-                mem, seq_id, pos_offset, parsed.n_tokens,
+                mem, seq_id, opts.pos_offset, parsed.n_tokens,
                 views.data(), static_cast<uint32_t>(views.size()));
         if (inj_rc != 0) {
             if (inj_rc == -2) {
@@ -5531,6 +6677,8 @@ bool mongrelkv_inject_into_context(
             return false;
         }
 
+        try_cache_hydrated(parsed.n_tokens, parsed.n_layers);
+
         const auto t_inj1 = std::chrono::steady_clock::now();
         if (out_stats) {
             out_stats->n_tokens   = parsed.n_tokens;
@@ -5541,11 +6689,7 @@ bool mongrelkv_inject_into_context(
         return true;
     }
 
-    // Hybrid pages (CHSP / MHSP) strictly require pos_offset == 0 and hybrid memory backend.
-    if (pos_offset != 0) {
-        err = "non-zero mongrel_kv_pos_offset is unsupported for hybrid recurrent state pages (CHSP/MHSP)";
-        return false;
-    }
+    // Hybrid pages (CHSP / MHSP) strictly require pos_offset == 0, captured_token_origin == 0, and hybrid memory backend.
     if (!llama_memory_supports_hybrid_state(mem)) {
         err = "loaded memory backend does not support hybrid recurrent state injection";
         return false;
@@ -5573,10 +6717,17 @@ bool mongrelkv_inject_into_context(
     // 2. Cascade 3 (nemotron_h_moe) CHSP v1/v2 path
     // -----------------------------------------------------------------------
     if (fmt == MONGRELKV_FORMAT_CHSP) {
-        mongrelkv_chsp_parsed parsed;
-        if (!mongrelkv_chsp_parse(blob, blob_len, parsed, err)) {
-            return false;
+        mongrelkv_chsp_parsed local_parsed;
+        const mongrelkv_chsp_parsed * parsed_ptr = nullptr;
+        if (pre_parsed && pre_parsed->valid && pre_parsed->format == MONGRELKV_FORMAT_CHSP) {
+            parsed_ptr = &pre_parsed->chsp;
+        } else {
+            if (!mongrelkv_chsp_parse(blob, blob_len, local_parsed, err)) {
+                return false;
+            }
+            parsed_ptr = &local_parsed;
         }
+        const auto & parsed = *parsed_ptr;
         std::vector<uint16_t> attn_l, recr_l;
         if (!validate_chsp_for_model(model, mem, parsed, attn_l, recr_l, err)) {
             return false;
@@ -5612,7 +6763,7 @@ bool mongrelkv_inject_into_context(
             size_t         n_elems;
         };
         std::vector<chsp_task> tasks;
-        size_t total_work = parsed.last_hidden_elems;
+        size_t total_work = opts.prevalidated_numeric ? 0u : parsed.last_hidden_elems;
 
         const size_t chunk_toks = std::max<size_t>(1u, MONGRELKV_PARALLEL_CHUNK_ELEMS / std::max<size_t>(1u, elems_per_tok));
         for (size_t i = 0; i < attn_l.size(); ++i) {
@@ -5682,21 +6833,30 @@ bool mongrelkv_inject_into_context(
                 kv_views[i].v_f32 = v_f32_bufs[i].get();
             }
 
+            const bool need_k = !(ap.k_mode == HYBRID_ZEROCOPY && opts.prevalidated_numeric);
+            const bool need_v = !(ap.v_mode == HYBRID_ZEROCOPY && opts.prevalidated_numeric);
             for (size_t t0 = 0; t0 < parsed.envelope.n_pos; t0 += chunk_toks) {
                 const size_t t1  = std::min<size_t>(parsed.envelope.n_pos, t0 + chunk_toks);
                 const size_t off = t0 * elems_per_tok;
                 const size_t cnt = (t1 - t0) * elems_per_tok;
-                tasks.push_back({CHSP_TK_K, i, off, cnt});
-                tasks.push_back({CHSP_TK_V, i, off, cnt});
+                if (need_k) {
+                    tasks.push_back({CHSP_TK_K, i, off, cnt});
+                }
+                if (need_v) {
+                    tasks.push_back({CHSP_TK_V, i, off, cnt});
+                }
             }
-            total_work += attn_elems * 2u;
+            if (need_k) total_work += attn_elems;
+            if (need_v) total_work += attn_elems;
         }
 
         for (size_t i = 0; i < recr_l.size(); ++i) {
             tasks.push_back({CHSP_TK_MAMBA, i, 0u, 0u});
             total_work += parsed.mamba_layers[i].conv_elems + parsed.mamba_layers[i].ssm_elems;
         }
-        tasks.push_back({CHSP_TK_LAST_HIDDEN, 0u, 0u, 0u});
+        if (!opts.prevalidated_numeric) {
+            tasks.push_back({CHSP_TK_LAST_HIDDEN, 0u, 0u, 0u});
+        }
 
         const size_t n_threads = mongrelkv_worker_threads(tasks.size(), total_work);
         if (!parallel_for_tasks(tasks.size(), n_threads, [&](size_t ti, std::string & local_err) -> bool {
@@ -5789,6 +6949,8 @@ bool mongrelkv_inject_into_context(
             }
             return false;
         }
+        try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(attn_l.size() + recr_l.size()));
+
         const auto t_inj1 = std::chrono::steady_clock::now();
         if (out_stats) {
             out_stats->n_tokens   = parsed.envelope.n_pos;
@@ -5802,10 +6964,17 @@ bool mongrelkv_inject_into_context(
     // -----------------------------------------------------------------------
     // 3. Qwen4 (qwen4exp) MHSP v1/v2 path (zero-copy/direct KV + parallel GDN decode & permute)
     // -----------------------------------------------------------------------
-    mongrelkv_mhsp_parsed parsed;
-    if (!mongrelkv_mhsp_parse(blob, blob_len, parsed, err)) {
-        return false;
+    mongrelkv_mhsp_parsed local_parsed;
+    const mongrelkv_mhsp_parsed * parsed_ptr = nullptr;
+    if (pre_parsed && pre_parsed->valid && pre_parsed->format == MONGRELKV_FORMAT_MHSP) {
+        parsed_ptr = &pre_parsed->mhsp;
+    } else {
+        if (!mongrelkv_mhsp_parse(blob, blob_len, local_parsed, err)) {
+            return false;
+        }
+        parsed_ptr = &local_parsed;
     }
+    const auto & parsed = *parsed_ptr;
     int32_t ple_layer = -1;
     if (!validate_mhsp_for_model(model, mem, parsed, ple_layer, err)) {
         return false;
@@ -5828,12 +6997,13 @@ bool mongrelkv_inject_into_context(
         for (uint32_t i = 0; i < parsed.envelope.n_pos; ++i) {
             tok_hist_buf[i] = static_cast<llama_token>(read_i32_le(parsed.tok_hist_bytes + static_cast<size_t>(i) * 4u));
         }
-    } else {
+    } else if (!opts.prevalidated_numeric) {
         if (!validate_f32_wire_slice(parsed.ple_conv_bytes, parsed.ple_conv_elems, "MHSP ple_conv", err)) {
             return false;
         }
     }
-    if (!validate_f32_wire_slice(parsed.last_h_nextn_bytes, parsed.last_h_nextn_elems, "MHSP last_h_nextn", err)) {
+    if (!opts.prevalidated_numeric &&
+        !validate_f32_wire_slice(parsed.last_h_nextn_bytes, parsed.last_h_nextn_elems, "MHSP last_h_nextn", err)) {
         return false;
     }
 
@@ -5956,14 +7126,21 @@ bool mongrelkv_inject_into_context(
             kv_views[qi].v_f32 = v_f32_bufs[qi].get();
         }
 
+        const bool need_k = !(qp.k_mode == HYBRID_ZEROCOPY && opts.prevalidated_numeric);
+        const bool need_v = !(qp.v_mode == HYBRID_ZEROCOPY && opts.prevalidated_numeric);
         for (size_t t0 = 0; t0 < parsed.envelope.n_pos; t0 += chunk_toks) {
             const size_t t1  = std::min<size_t>(parsed.envelope.n_pos, t0 + chunk_toks);
             const size_t off = t0 * elems_per_tok;
             const size_t cnt = (t1 - t0) * elems_per_tok;
-            tasks.push_back({MHSP_TK_K, qi, off, cnt});
-            tasks.push_back({MHSP_TK_V, qi, off, cnt});
+            if (need_k) {
+                tasks.push_back({MHSP_TK_K, qi, off, cnt});
+            }
+            if (need_v) {
+                tasks.push_back({MHSP_TK_V, qi, off, cnt});
+            }
         }
-        total_work += kv_elems * 2u;
+        if (need_k) total_work += kv_elems;
+        if (need_v) total_work += kv_elems;
 
         if (has_idx) {
             tasks.push_back({MHSP_TK_IDX, qi, 0u, 0u});
@@ -6110,6 +7287,8 @@ bool mongrelkv_inject_into_context(
         }
         return false;
     }
+    try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(kv_views.size() + recr_views.size()));
+
     const auto t_inj1 = std::chrono::steady_clock::now();
     if (out_stats) {
         out_stats->n_tokens   = parsed.envelope.n_pos;
@@ -6118,6 +7297,63 @@ bool mongrelkv_inject_into_context(
         out_stats->inject_ms  = std::chrono::duration<double, std::milli>(t_inj1 - t_inj0).count();
     }
     return true;
+}
+
+bool mongrelkv_inject_into_context(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const uint8_t * blob,
+        size_t blob_len,
+        int32_t pos_offset,
+        mongrelkv_inject_stats * out_stats,
+        std::string & err,
+        bool * out_kv_full) {
+    mongrelkv_inject_options opts;
+    opts.pos_offset = pos_offset;
+    return mongrelkv_inject_impl(
+            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr,
+            opts, nullptr, out_stats, err, out_kv_full);
+}
+
+bool mongrelkv_inject_into_context_ex(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const uint8_t * blob,
+        size_t blob_len,
+        const mongrelkv_inject_options & opts,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        mongrelkv_inject_stats * out_stats,
+        std::string & err,
+        bool * out_kv_full) {
+    return mongrelkv_inject_impl(
+            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr,
+            opts, hydrated_cache, out_stats, err, out_kv_full);
+}
+
+bool mongrelkv_inject_page_into_context(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const mongrelkv_stored_page & page,
+        const mongrelkv_inject_options & opts,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        mongrelkv_inject_stats * out_stats,
+        std::string & err,
+        bool * out_kv_full) {
+    mongrelkv_inject_options eff_opts = opts;
+    if (eff_opts.tenant_id.empty()) {
+        eff_opts.tenant_id = page.tenant_id;
+    }
+    eff_opts.prevalidated_numeric = eff_opts.prevalidated_numeric || page.numeric_verified;
+    const uint32_t * crc_ptr = page.crc32_hex.empty() ? nullptr : &page.crc32;
+    return mongrelkv_inject_impl(
+            model, ctx, seq_id, page.blob.data(), page.blob.size(),
+            page.parsed.valid ? &page.parsed : nullptr,
+            page.sha256.empty() ? nullptr : &page.sha256,
+            crc_ptr,
+            eff_opts, hydrated_cache, out_stats, err, out_kv_full);
 }
 
 bool mongrelkv_extract_from_context(
@@ -6635,55 +7871,13 @@ int mongrelkv_page_store::put(
         return 400;
     }
 
-    mongrelkv_page_format fmt = MONGRELKV_FORMAT_MKKV;
-    if (!mongrelkv_detect_format(blob.data(), blob.size(), fmt)) {
-        err = "MongrelKV magic mismatch (expected 'MKKV', 'CHSP', or 'MHSP')";
-        return 400;
-    }
+    auto page = std::make_shared<mongrelkv_stored_page>();
+    page->tenant_id = tenant_id;
+    page->blob      = std::move(blob);
 
-    mongrelkv_parsed      mkkv_parsed;
-    mongrelkv_chsp_parsed chsp_parsed;
-    mongrelkv_mhsp_parsed mhsp_parsed;
     mongrelkv_page_summary summary;
-    summary.format = fmt;
-
-    if (fmt == MONGRELKV_FORMAT_MKKV) {
-        if (!mongrelkv_parse(blob.data(), blob.size(), mkkv_parsed, err)) {
-            return 400;
-        }
-        summary.decoded_bytes = mongrelkv_decoded_bytes(mkkv_parsed);
-        if (summary.decoded_bytes > MONGRELKV_MAX_DECODED_BYTES) {
-            err = "MongrelKV decoded F32 working size exceeds maximum decoded memory budget";
-            return 400;
-        }
-        summary.scope_id      = mkkv_parsed.scope_id;
-        summary.n_kv_heads    = mkkv_parsed.n_kv_heads;
-        summary.n_tokens      = mkkv_parsed.n_tokens;
-        summary.n_layers      = mkkv_parsed.n_layers;
-        summary.has_local     = mongrelkv_scope_has_local(mkkv_parsed.scope_id);
-        summary.has_recurrent = false;
-    } else if (fmt == MONGRELKV_FORMAT_CHSP) {
-        if (!mongrelkv_chsp_parse(blob.data(), blob.size(), chsp_parsed, err)) {
-            return 400;
-        }
-        summary.decoded_bytes = chsp_parsed.expanded_bytes;
-        summary.scope_id      = 0;
-        summary.n_kv_heads    = static_cast<uint16_t>(chsp_parsed.header.n_kv_heads);
-        summary.n_tokens      = chsp_parsed.envelope.n_pos;
-        summary.n_layers      = static_cast<uint16_t>(chsp_parsed.header.n_mamba + chsp_parsed.header.n_attn);
-        summary.has_local     = false;
-        summary.has_recurrent = true;
-    } else {
-        if (!mongrelkv_mhsp_parse(blob.data(), blob.size(), mhsp_parsed, err)) {
-            return 400;
-        }
-        summary.decoded_bytes = mhsp_parsed.expanded_bytes;
-        summary.scope_id      = 0;
-        summary.n_kv_heads    = static_cast<uint16_t>(mhsp_parsed.header.n_kv_heads);
-        summary.n_tokens      = mhsp_parsed.envelope.n_pos;
-        summary.n_layers      = static_cast<uint16_t>(mhsp_parsed.header.n_layers);
-        summary.has_local     = false;
-        summary.has_recurrent = true;
+    if (!parse_blob_into_bundle(page->blob.data(), page->blob.size(), page->parsed, summary, err)) {
+        return 400;
     }
 
     // Fast-reject 507 on a full store BEFORE expensive full-blob numeric scan + SHA-256 whenever the request cannot match an existing entry (preserving idempotent 200 & 409).
@@ -6691,15 +7885,15 @@ int mongrelkv_page_store::put(
         std::lock_guard<std::mutex> lock(mutex_);
         const bool store_full =
                 entries_.size() >= max_entries_ ||
-                blob.size() > max_bytes_ ||
-                cur_bytes_ > max_bytes_ - blob.size();
+                page->blob.size() > max_bytes_ ||
+                cur_bytes_ > max_bytes_ - page->blob.size();
         if (store_full) {
             bool could_match_existing = false;
             if (!requested_handle.empty()) {
                 could_match_existing = entries_.find(std::make_pair(tenant_id, requested_handle)) != entries_.end();
             } else {
                 for (const auto & kv : entries_) {
-                    if (kv.first.first == tenant_id && kv.second->blob.size() == blob.size()) {
+                    if (kv.first.first == tenant_id && kv.second->blob.size() == page->blob.size()) {
                         could_match_existing = true;
                         break;
                     }
@@ -6712,33 +7906,44 @@ int mongrelkv_page_store::put(
         }
     }
 
-    if (fmt == MONGRELKV_FORMAT_MKKV) {
-        if (!mongrelkv_validate_numeric(mkkv_parsed, err)) {
-            return 400;
-        }
-    } else if (fmt == MONGRELKV_FORMAT_CHSP) {
-        if (!mongrelkv_chsp_validate_numeric(chsp_parsed, err)) {
-            return 400;
-        }
+    bool num_ok = false;
+    if (summary.format == MONGRELKV_FORMAT_MKKV) {
+        num_ok = mongrelkv_validate_numeric(page->parsed.mkkv, err);
+    } else if (summary.format == MONGRELKV_FORMAT_CHSP) {
+        num_ok = mongrelkv_chsp_validate_numeric(page->parsed.chsp, err);
     } else {
-        if (!mongrelkv_mhsp_validate_numeric(mhsp_parsed, err)) {
-            return 400;
-        }
+        num_ok = mongrelkv_mhsp_validate_numeric(page->parsed.mhsp, err);
+    }
+    if (!num_ok) {
+        return 400;
     }
 
-    const std::string sha256 = mongrelkv_sha256_hex(blob.data(), blob.size());
+    page->sha256           = mongrelkv_sha256_hex(page->blob.data(), page->blob.size());
+    page->crc32            = mongrelkv_crc32(page->blob.data(), page->blob.size());
+    page->crc32_hex        = mongrelkv_crc32_hex(page->crc32);
+    page->format           = summary.format;
+    page->scope_id         = summary.scope_id;
+    page->n_kv_heads       = summary.n_kv_heads;
+    page->n_tokens         = summary.n_tokens;
+    page->n_layers         = summary.n_layers;
+    page->has_local        = summary.has_local;
+    page->has_recurrent    = summary.has_recurrent;
+    page->decoded_bytes    = summary.decoded_bytes;
+    page->numeric_verified = true;
+
     std::string handle = requested_handle;
     if (handle.empty()) {
-        const std::string prefix = (fmt == MONGRELKV_FORMAT_CHSP) ? "chsp_" :
-                                   (fmt == MONGRELKV_FORMAT_MHSP) ? "mhsp_" : "mkkv_";
-        handle = prefix + sha256.substr(0, 32);
+        const std::string prefix = (summary.format == MONGRELKV_FORMAT_CHSP) ? "chsp_" :
+                                   (summary.format == MONGRELKV_FORMAT_MHSP) ? "mhsp_" : "mkkv_";
+        handle = prefix + page->sha256.substr(0, 32);
     }
+    page->handle = handle;
 
     const auto key = std::make_pair(tenant_id, handle);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = entries_.find(key);
     if (it != entries_.end()) {
-        if (it->second->sha256 == sha256) {
+        if (mongrelkv_ct_equal(it->second->sha256, page->sha256) && it->second->crc32 == page->crc32) {
             out_page = it->second;
             return 200;
         }
@@ -6746,27 +7951,100 @@ int mongrelkv_page_store::put(
         return 409;
     }
 
-    if (entries_.size() >= max_entries_ || blob.size() > max_bytes_ || cur_bytes_ > max_bytes_ - blob.size()) {
+    if (entries_.size() >= max_entries_ || page->blob.size() > max_bytes_ || cur_bytes_ > max_bytes_ - page->blob.size()) {
         err = "MongrelKV page cache capacity exceeded";
         return 507;
     }
 
-    auto page = std::make_shared<mongrelkv_stored_page>();
-    page->tenant_id     = tenant_id;
-    page->handle        = handle;
-    page->sha256        = sha256;
-    page->format        = summary.format;
-    page->scope_id      = summary.scope_id;
-    page->n_kv_heads    = summary.n_kv_heads;
-    page->n_tokens      = summary.n_tokens;
-    page->n_layers      = summary.n_layers;
-    page->has_local     = summary.has_local;
-    page->has_recurrent = summary.has_recurrent;
-    page->blob          = std::move(blob);
-
+    ++generation_;
+    page->store_generation = generation_;
     cur_bytes_ += page->blob.size();
     entries_.emplace(key, page);
     out_page = page;
+    return 200;
+}
+
+int mongrelkv_page_store::put_verified(
+        const std::string & tenant_id,
+        const std::string & requested_handle,
+        const std::shared_ptr<const mongrelkv_stored_page> & verified_page,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err) {
+    out_page.reset();
+    if (!mongrelkv_validate_tenant(tenant_id)) {
+        err = "invalid tenant_id";
+        return 400;
+    }
+    if (!requested_handle.empty() && !mongrelkv_validate_handle(requested_handle)) {
+        err = "invalid page_handle";
+        return 400;
+    }
+    if (!verified_page || !verified_page->numeric_verified ||
+        verified_page->sha256.size() != 64u || verified_page->blob.empty() ||
+        verified_page->blob.size() > MONGRELKV_MAX_BLOB_BYTES) {
+        err = "invalid unverified MongrelKV page";
+        return 400;
+    }
+
+    std::string handle = requested_handle;
+    if (handle.empty()) {
+        const std::string prefix = (verified_page->format == MONGRELKV_FORMAT_CHSP) ? "chsp_" :
+                                   (verified_page->format == MONGRELKV_FORMAT_MHSP) ? "mhsp_" : "mkkv_";
+        handle = prefix + verified_page->sha256.substr(0, 32);
+    }
+
+    const auto key = std::make_pair(tenant_id, handle);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        if (mongrelkv_ct_equal(it->second->sha256, verified_page->sha256) && it->second->crc32 == verified_page->crc32) {
+            out_page = it->second;
+            return 200;
+        }
+        err = "page_handle already exists for tenant with different content SHA-256";
+        return 409;
+    }
+
+    const size_t sz = verified_page->blob.size();
+    if (entries_.size() >= max_entries_ || sz > max_bytes_ || cur_bytes_ > max_bytes_ - sz) {
+        err = "MongrelKV page cache capacity exceeded";
+        return 507;
+    }
+
+    ++generation_;
+    std::shared_ptr<const mongrelkv_stored_page> stored_ptr;
+    if (verified_page->tenant_id == tenant_id && verified_page->handle == handle) {
+        stored_ptr = verified_page;
+    } else {
+        auto copy = std::make_shared<mongrelkv_stored_page>();
+        copy->tenant_id        = tenant_id;
+        copy->handle           = handle;
+        copy->sha256           = verified_page->sha256;
+        copy->crc32            = verified_page->crc32;
+        copy->crc32_hex        = verified_page->crc32_hex;
+        copy->blob             = verified_page->blob;
+        copy->format           = verified_page->format;
+        copy->scope_id         = verified_page->scope_id;
+        copy->n_kv_heads       = verified_page->n_kv_heads;
+        copy->n_tokens         = verified_page->n_tokens;
+        copy->n_layers         = verified_page->n_layers;
+        copy->has_local        = verified_page->has_local;
+        copy->has_recurrent    = verified_page->has_recurrent;
+        copy->decoded_bytes    = verified_page->decoded_bytes;
+        copy->numeric_verified = true;
+        copy->model_verified   = verified_page->model_verified;
+        copy->store_generation = generation_;
+        if (verified_page->parsed.valid) {
+            mongrelkv_page_summary tmp_sum;
+            std::string tmp_err;
+            (void) parse_blob_into_bundle(copy->blob.data(), copy->blob.size(), copy->parsed, tmp_sum, tmp_err);
+        }
+        stored_ptr = std::move(copy);
+    }
+
+    cur_bytes_ += stored_ptr->blob.size();
+    entries_.emplace(key, stored_ptr);
+    out_page = stored_ptr;
     return 200;
 }
 
@@ -6794,6 +8072,7 @@ bool mongrelkv_page_store::erase(
     }
     cur_bytes_ -= it->second->blob.size();
     entries_.erase(it);
+    ++generation_;
     return true;
 }
 
@@ -6805,4 +8084,9 @@ size_t mongrelkv_page_store::total_bytes() const {
 size_t mongrelkv_page_store::entry_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return entries_.size();
+}
+
+uint64_t mongrelkv_page_store::generation() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return generation_;
 }

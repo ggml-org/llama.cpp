@@ -188,6 +188,19 @@ public:
             const llama_kv_layer_mut_view * layers,
             uint32_t n_layers) const override;
 
+    std::unique_ptr<llama_memory_hydrated_snapshot> capture_hydrated_snapshot(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const override;
+
+    int32_t restore_hydrated_snapshot(
+            llama_seq_id seq_id,
+            const llama_memory_hydrated_snapshot & snap) override;
+
+    size_t last_sparse_upload_sync_count()           const { return uploader.last_sync_count(); }
+    size_t last_sparse_upload_async_transfer_count() const { return uploader.last_async_transfer_count(); }
+    size_t last_sparse_upload_sync_transfer_count()  const { return uploader.last_sync_transfer_count(); }
+
     // see swa_keep_all
     void set_swa_keep_all(bool value) { swa_keep_all = value; }
 
@@ -356,7 +369,8 @@ private:
             bool allow_mrope_1d,
             bool allow_ple_tok_hist,
             slot_info * out_sinfo = nullptr,
-            bool prevalidated = false);
+            bool prevalidated = false,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
     int32_t validate_sparse_extract(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -403,6 +417,45 @@ private:
             uint32_t n_layers,
             uint32_t exp_idx_dim,
             uint32_t exp_kpool,
+            uint32_t n_pos_per_embd_parent,
+            const llama_token * tok_hist,
+            const slot_info & sinfo_in,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
+
+    std::unique_ptr<llama_kv_hydrated_part> capture_hydrated_part(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+
+    std::unique_ptr<llama_kv_hydrated_part> capture_hydrated_idx_part(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const;
+
+    int32_t validate_restore_hydrated_part(
+            llama_seq_id seq_id,
+            const llama_kv_hydrated_part & part,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+
+    int32_t restore_hydrated_part_ex(
+            llama_seq_id seq_id,
+            const llama_kv_hydrated_part & part,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist,
+            slot_info * out_sinfo = nullptr,
+            bool prevalidated = false,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
+
+    int32_t validate_restore_hydrated_idx_part(
+            llama_seq_id seq_id,
+            const llama_kv_hydrated_part & part) const;
+
+    int32_t restore_hydrated_idx_part_with_sinfo(
+            llama_seq_id seq_id,
+            const llama_kv_hydrated_part & part,
             uint32_t n_pos_per_embd_parent,
             const llama_token * tok_hist,
             const slot_info & sinfo_in);
@@ -550,6 +603,8 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
+
+    mutable llama_pinned_upload_ring uploader;
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {

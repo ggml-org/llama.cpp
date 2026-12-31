@@ -1836,6 +1836,511 @@ int main() {
                     GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
                     GGML_ASSERT(mem.seq_pos_max(0) == (llama_pos) (n_tok - 1));
                 }
+
+                // 5. Contiguous v_trans packing parity (F32/F16/BF16, multi-layer, >32x32 tiles, fragmented runs) + CUDA async pinned ring stall elimination
+                {
+                    static_assert(noexcept(std::declval<llama_pinned_upload_ring &>().abort_and_sync()),
+                            "llama_pinned_upload_ring::abort_and_sync must be noexcept");
+
+                    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                    const ggml_type v_types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+                    const uint32_t n_layers_vt = 4;
+                    const uint32_t n_kv_heads  = 2;
+                    const uint32_t head_dim    = 64; // n_embd_v_gqa = 128 (> 32 tile height!)
+                    const uint32_t n_tok_vt    = 45; // > 32 tile width with tail 13!
+
+                    for (ggml_type vt_type : v_types) {
+                        for (int use_gpu = 0; use_gpu <= (gpu_dev ? 1 : 0); ++use_gpu) {
+                            const bool offload = (use_gpu == 1);
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                            init_model(*m, n_layers_vt);
+                            m->hparams.n_head_arr.fill(4);
+                            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+                            m->hparams.n_embd_head_k_full = head_dim;
+                            m->hparams.n_embd_head_v_full = head_dim;
+                            if (offload) {
+                                m->set_dev_layers_for_test(gpu_dev, n_layers_vt);
+                            }
+
+                            llama_kv_cache kv_ref(*m, false, m->hparams, vt_type, vt_type,
+                                    false /* v_trans */, false /* offload */, true, 128, 4, 0,
+                                    LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                            llama_kv_cache kv_vt(*m, false, m->hparams, vt_type, vt_type,
+                                    true  /* v_trans */, offload, true, 128, 4, 0,
+                                    LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                            const size_t elems = (size_t) n_tok_vt * n_kv_heads * head_dim;
+                            std::vector<std::vector<float>> ks(n_layers_vt, std::vector<float>(elems));
+                            std::vector<std::vector<float>> vs(n_layers_vt, std::vector<float>(elems));
+                            std::vector<llama_kv_layer_view> lvs(n_layers_vt);
+                            for (uint32_t il = 0; il < n_layers_vt; ++il) {
+                                for (size_t i = 0; i < elems; ++i) {
+                                    ks[il][i] = std::sin((float) (il * 1009u + i) * 0.017f) * 2.5f;
+                                    vs[il][i] = std::cos((float) (il * 2027u + i) * 0.019f) * 1.75f;
+                                }
+                                lvs[il] = { il, n_kv_heads, head_dim, ks[il].data(), vs[il].data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            }
+
+                            // 5a. Contiguous run upload
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_ref, 0, 12, n_tok_vt, lvs.data(), n_layers_vt) == 0);
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_vt,  0, 12, n_tok_vt, lvs.data(), n_layers_vt) == 0);
+
+                            if (offload) {
+                                // Exactly ONE single backend synchronize at the end of Phase 2, and O(n_layers) async transfers (1 K + 1 V 2D slab per layer = 8, NOT 4 * 128 = 512 sync stalls!).
+                                GGML_ASSERT(kv_vt.last_sparse_upload_sync_count() == 1u);
+                                GGML_ASSERT(kv_vt.last_sparse_upload_sync_transfer_count() == 0u);
+                                GGML_ASSERT(kv_vt.last_sparse_upload_async_transfer_count() == 2u * n_layers_vt);
+                            }
+
+                            std::vector<std::vector<float>> ek_ref(n_layers_vt, std::vector<float>(elems));
+                            std::vector<std::vector<float>> ev_ref(n_layers_vt, std::vector<float>(elems));
+                            std::vector<std::vector<float>> ek_vt(n_layers_vt, std::vector<float>(elems));
+                            std::vector<std::vector<float>> ev_vt(n_layers_vt, std::vector<float>(elems));
+                            std::vector<llama_kv_layer_mut_view> ex_ref(n_layers_vt), ex_vt(n_layers_vt);
+                            for (uint32_t il = 0; il < n_layers_vt; ++il) {
+                                ex_ref[il] = { il, n_kv_heads, head_dim, ek_ref[il].data(), ev_ref[il].data() };
+                                ex_vt[il]  = { il, n_kv_heads, head_dim, ek_vt[il].data(),  ev_vt[il].data()  };
+                            }
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_ref, 0, 12, n_tok_vt, ex_ref.data(), n_layers_vt) == 0);
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_vt,  0, 12, n_tok_vt, ex_vt.data(),  n_layers_vt) == 0);
+                            for (uint32_t il = 0; il < n_layers_vt; ++il) {
+                                GGML_ASSERT(ek_ref[il] == ek_vt[il]);
+                                GGML_ASSERT(ev_ref[il] == ev_vt[il]);
+                            }
+
+                            // 5b. Fragmented multi-run destination layout: poke two holes in seq 0 and inject seq 1 across disjoint runs
+                            std::vector<float> pad_k(10 * n_kv_heads * head_dim, 0.5f);
+                            std::vector<float> pad_v(10 * n_kv_heads * head_dim, -0.5f);
+                            std::vector<llama_kv_layer_view> lv_pad(n_layers_vt);
+                            for (uint32_t il = 0; il < n_layers_vt; ++il) {
+                                lv_pad[il] = { il, n_kv_heads, head_dim, pad_k.data(), pad_v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            }
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_ref, 2, 0, 10, lv_pad.data(), n_layers_vt) == 0);
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_vt,  2, 0, 10, lv_pad.data(), n_layers_vt) == 0);
+                            GGML_ASSERT(kv_ref.seq_rm(0, 15, 25)); // hole 1 (10 cells)
+                            GGML_ASSERT(kv_ref.seq_rm(0, 35, 50)); // hole 2 (15 cells)
+                            GGML_ASSERT(kv_vt.seq_rm(0, 15, 25));
+                            GGML_ASSERT(kv_vt.seq_rm(0, 35, 50));
+
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_ref, 1, 7, n_tok_vt, lvs.data(), n_layers_vt) == 0);
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_vt,  1, 7, n_tok_vt, lvs.data(), n_layers_vt) == 0);
+                            if (offload) {
+                                GGML_ASSERT(kv_vt.last_sparse_upload_sync_count() == 1u);
+                                GGML_ASSERT(kv_vt.last_sparse_upload_sync_transfer_count() == 0u);
+                                // Multiple disjoint runs still emit O(n_layers * n_runs) async transfers, never O(n_embd_v_gqa)
+                                GGML_ASSERT(kv_vt.last_sparse_upload_async_transfer_count() <= 2u * n_layers_vt * 4u);
+                            }
+
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_ref, 1, 7, n_tok_vt, ex_ref.data(), n_layers_vt) == 0);
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_vt,  1, 7, n_tok_vt, ex_vt.data(),  n_layers_vt) == 0);
+                            for (uint32_t il = 0; il < n_layers_vt; ++il) {
+                                GGML_ASSERT(ek_ref[il] == ek_vt[il]);
+                                GGML_ASSERT(ev_ref[il] == ev_vt[il]);
+                            }
+
+                            // 5c. Hydrated snapshot capture & D2D restore on both contiguous and fragmented seq_ids (including GPU D2D!)
+                            llama_memory_hydrated_snapshot * snap = llama_memory_seq_capture_hydrated_snapshot(&kv_vt, 1, 7, n_tok_vt);
+                            GGML_ASSERT(snap != nullptr);
+                            GGML_ASSERT(llama_memory_hydrated_snapshot_nbytes(snap) > 0u);
+
+                            // Restore into fresh seq 3 (will land across fragmented cells!)
+                            GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&kv_vt, 3, snap) == 0);
+                            GGML_ASSERT(kv_vt.seq_pos_min(3) == 7 && kv_vt.seq_pos_max(3) == (llama_pos) (7 + n_tok_vt - 1));
+                            for (uint32_t il = 0; il < n_layers_vt; ++il) {
+                                std::fill(ek_vt[il].begin(), ek_vt[il].end(), 0.0f);
+                                std::fill(ev_vt[il].begin(), ev_vt[il].end(), 0.0f);
+                            }
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_vt, 3, 7, n_tok_vt, ex_vt.data(), n_layers_vt) == 0);
+                            for (uint32_t il = 0; il < n_layers_vt; ++il) {
+                                GGML_ASSERT(ek_ref[il] == ek_vt[il]);
+                                GGML_ASSERT(ev_ref[il] == ev_vt[il]);
+                            }
+
+                            // Overwrite seq 3 when cache is full -> must fail cleanly without corrupting seq 1 or seq 2
+                            // Fill remaining capacity via seq 0 first
+                            GGML_ASSERT(kv_vt.seq_rm(0, -1, -1));
+                            GGML_ASSERT(kv_vt.seq_rm(3, -1, -1));
+                            // seq 1 holds 45 cells, seq 2 holds 10 cells (55 used / 128 total -> 73 free); restore seq 0 (45 cells -> 28 free); then restoring seq 3 (45 cells) must return -2 (KV full)!
+                            GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&kv_vt, 0, snap) == 0);
+                            GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&kv_vt, 3, snap) == -2);
+                            GGML_ASSERT(kv_vt.seq_pos_max(3) == -1);
+                            GGML_ASSERT(kv_vt.seq_pos_min(1) == 7 && kv_vt.seq_pos_max(1) == (llama_pos) (7 + n_tok_vt - 1));
+
+                            llama_memory_hydrated_snapshot_free(snap);
+                        }
+                    }
+
+                    // 5d. Direct CUDA llama_pinned_upload_ring double-buffer rotation & noexcept abort_and_sync test
+                    if (gpu_dev) {
+                        ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+                        ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4u, nullptr, true }));
+                        ggml_tensor * t1d = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4096);
+                        ggml_tensor * t2d = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 128);
+                        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), gpu_buft));
+                        GGML_ASSERT(buf != nullptr);
+
+                        llama_pinned_upload_ring ring;
+                        ring.reset_batch_stats();
+
+                        std::vector<float> src1d(4096);
+                        for (size_t i = 0; i < src1d.size(); ++i) {
+                            src1d[i] = (float) i * 0.25f - 100.0f;
+                        }
+                        ring.upload_1d(t1d, src1d.data(), 0, src1d.size() * sizeof(float));
+
+                        // 2D partial patch: width 30 F16 (60 B), stride 64 F16 (128 B), height 128 rows starting at col 10
+                        const size_t w_bytes = 30u * sizeof(ggml_fp16_t);
+                        const size_t h_rows  = 128u;
+                        std::vector<uint8_t> slab2d(w_bytes * h_rows);
+                        for (size_t r = 0; r < h_rows; ++r) {
+                            for (size_t c = 0; c < 30u; ++c) {
+                                const ggml_fp16_t hv = ggml_fp32_to_fp16((float) (r * 31u + c) * 0.0625f);
+                                std::memcpy(slab2d.data() + r * w_bytes + c * 2u, &hv, 2u);
+                            }
+                        }
+                        ggml_backend_t stage_be = nullptr;
+                        void * stage_ptr = ring.try_begin_stage(t2d, slab2d.size(), stage_be);
+                        GGML_ASSERT(stage_ptr != nullptr && stage_be != nullptr);
+                        std::memcpy(stage_ptr, slab2d.data(), slab2d.size());
+                        ring.commit_staged_2d(stage_be, t2d, stage_ptr, 10u * sizeof(ggml_fp16_t), w_bytes, h_rows, 64u * sizeof(ggml_fp16_t), w_bytes);
+
+                        ring.finish();
+                        GGML_ASSERT(ring.last_sync_count() == 1u);
+                        GGML_ASSERT(ring.last_async_transfer_count() == 2u);
+                        GGML_ASSERT(ring.last_sync_transfer_count() == 0u);
+
+                        std::vector<float> got1d(4096, 0.0f);
+                        ggml_backend_tensor_get(t1d, got1d.data(), 0, got1d.size() * sizeof(float));
+                        GGML_ASSERT(got1d == src1d);
+
+                        std::vector<uint8_t> got2d(w_bytes * h_rows, 0u);
+                        ggml_backend_tensor_get_2d(t2d, got2d.data(), 10u * sizeof(ggml_fp16_t), w_bytes, h_rows, 64u * sizeof(ggml_fp16_t), w_bytes);
+                        GGML_ASSERT(got2d == slab2d);
+
+                        // Zeroing + abort_and_sync noexcept path
+                        ring.reset_batch_stats();
+                        ring.upload_zeros(t1d, 0, 1024u * sizeof(float));
+                        ring.abort_and_sync();
+                        ggml_backend_tensor_get(t1d, got1d.data(), 0, 1024u * sizeof(float));
+                        for (size_t i = 0; i < 1024u; ++i) {
+                            GGML_ASSERT(got1d[i] == 0.0f);
+                        }
+                    }
+                }
+
+                // 6. Hydrated snapshot parity across llama_kv_cache_iswa, llama_memory_hybrid (+ GPU), llama_memory_hybrid_iswa, and llama_memory_hybrid_idx (QSA + GDN + Indexer + PLE tok_hist)
+                {
+                    // 6a. llama_kv_cache_iswa (global-only + full)
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_GEMMA4, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.n_embd_head_k_swa  = 32;
+                        m->hparams.n_embd_head_v_swa  = 32;
+                        m->hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                        m->hparams.n_swa = 8;
+                        m->hparams.is_swa_impl.fill(0);
+                        m->hparams.is_swa_impl[1] = 1;
+
+                        llama_kv_cache_iswa iswa(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                                true /* v_trans */, false, false, true, 32, 3, 32, nullptr, nullptr, nullptr, nullptr);
+                        const uint32_t n_tok = 5;
+                        std::vector<float> k0(n_tok * 32), v0(n_tok * 32), k1(n_tok * 32), v1(n_tok * 32);
+                        for (size_t i = 0; i < k0.size(); ++i) {
+                            k0[i] = std::sin((float) i * 0.11f);
+                            v0[i] = std::cos((float) i * 0.13f);
+                            k1[i] = std::sin((float) i * 0.17f + 1.0f);
+                            v1[i] = std::cos((float) i * 0.19f + 1.0f);
+                        }
+
+                        // Global-only snapshot
+                        llama_kv_layer_view lv_glob = { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&iswa, 0, 4, n_tok, &lv_glob, 1) == 0);
+                        auto * snap_glob = llama_memory_seq_capture_hydrated_snapshot(&iswa, 0, 4, n_tok);
+                        GGML_ASSERT(snap_glob != nullptr && llama_memory_hydrated_snapshot_nbytes(snap_glob) > 0u);
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&iswa, 1, snap_glob) == 0);
+                        GGML_ASSERT(iswa.seq_pos_min(1) == 4 && iswa.seq_pos_max(1) == 8);
+                        GGML_ASSERT(iswa.get_swa()->seq_pos_max(1) == -1);
+                        std::vector<float> ek0_a(n_tok * 32), ev0_a(n_tok * 32), ek0_b(n_tok * 32), ev0_b(n_tok * 32);
+                        llama_kv_layer_mut_view ex_a = { 0, 1, 32, ek0_a.data(), ev0_a.data() };
+                        llama_kv_layer_mut_view ex_b = { 0, 1, 32, ek0_b.data(), ev0_b.data() };
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&iswa, 0, 4, n_tok, &ex_a, 1) == 0);
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&iswa, 1, 4, n_tok, &ex_b, 1) == 0);
+                        GGML_ASSERT(ek0_a == ek0_b && ev0_a == ev0_b);
+                        llama_memory_hydrated_snapshot_free(snap_glob);
+
+                        // Full base + SWA snapshot
+                        llama_kv_layer_view lv_both[2] = {
+                            { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                            { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                        };
+                        GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&iswa, 0, 0, n_tok, lv_both, 2) == 0);
+                        auto * snap_full = llama_memory_seq_capture_hydrated_snapshot(&iswa, 0, 0, n_tok);
+                        GGML_ASSERT(snap_full != nullptr);
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&iswa, 2, snap_full) == 0);
+                        GGML_ASSERT(iswa.get_swa()->seq_pos_min(2) == 0 && iswa.get_swa()->seq_pos_max(2) == (llama_pos) (n_tok - 1));
+                        std::vector<float> ek1_a(n_tok * 32), ev1_a(n_tok * 32), ek1_b(n_tok * 32), ev1_b(n_tok * 32);
+                        llama_kv_layer_mut_view ex_full_a[2] = { { 0, 1, 32, ek0_a.data(), ev0_a.data() }, { 1, 1, 32, ek1_a.data(), ev1_a.data() } };
+                        llama_kv_layer_mut_view ex_full_b[2] = { { 0, 1, 32, ek0_b.data(), ev0_b.data() }, { 1, 1, 32, ek1_b.data(), ev1_b.data() } };
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&iswa, 0, 0, n_tok, ex_full_a, 2) == 0);
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&iswa, 2, 0, n_tok, ex_full_b, 2) == 0);
+                        GGML_ASSERT(ek0_a == ek0_b && ev0_a == ev0_b && ek1_a == ek1_b && ev1_a == ev1_b);
+                        llama_memory_hydrated_snapshot_free(snap_full);
+                    }
+
+                    // 6b. llama_memory_hybrid (CPU + CUDA GPU when available)
+                    {
+                        ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                        for (int use_gpu = 0; use_gpu <= (gpu_dev ? 1 : 0); ++use_gpu) {
+                            const bool offload = (use_gpu == 1);
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+                            init_model(*m, 2);
+                            m->hparams.n_embd_head_k_full = 32;
+                            m->hparams.n_embd_head_v_full = 32;
+                            m->hparams.ssm_d_conv  = 4;
+                            m->hparams.ssm_d_inner = 16;
+                            m->hparams.ssm_d_state = 8;
+                            m->hparams.ssm_dt_rank = 4;
+                            m->hparams.ssm_n_group = 2;
+                            m->hparams.n_head_arr.fill(0);
+                            m->hparams.n_head_kv_arr.fill(0);
+                            m->hparams.is_recr_impl.fill(0);
+                            m->hparams.is_recr_impl[0]  = 1;
+                            m->hparams.n_head_arr[1]    = 2;
+                            m->hparams.n_head_kv_arr[1] = 1;
+                            if (offload) {
+                                m->set_dev_layers_for_test(gpu_dev, 2);
+                            }
+
+                            llama_memory_hybrid mem(
+                                    *m, false,
+                                    GGML_TYPE_F16, GGML_TYPE_F16, true /* v_trans */, 32, 0, LLAMA_SWA_TYPE_NONE,
+                                    GGML_TYPE_F32, GGML_TYPE_F32, 3,
+                                    3, 0, false, offload, true,
+                                    [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                                    [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+                            const uint32_t n_tok = 6;
+                            std::vector<float> k1(n_tok * 32), v1(n_tok * 32);
+                            for (size_t i = 0; i < k1.size(); ++i) {
+                                k1[i] = std::sin((float) i * 0.09f) * 1.5f;
+                                v1[i] = std::cos((float) i * 0.11f) * 2.0f;
+                            }
+                            std::vector<float> r0(m->hparams.n_embd_r()), s0(m->hparams.n_embd_s());
+                            for (size_t i = 0; i < r0.size(); ++i) r0[i] = (float) i * 0.125f - 1.0f;
+                            for (size_t i = 0; i < s0.size(); ++i) s0[i] = -(float) i * 0.0625f + 0.5f;
+
+                            llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            llama_recurrent_layer_view rv = { 0, m->hparams.n_embd_r(), m->hparams.n_embd_s(), 0, r0.data(), s0.data(), nullptr };
+                            llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, nullptr, 0, nullptr, 0 };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+
+                            auto * snap = llama_memory_seq_capture_hydrated_snapshot(&mem, 0, 0, n_tok);
+                            GGML_ASSERT(snap != nullptr && llama_memory_hydrated_snapshot_nbytes(snap) > 0u);
+                            GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&mem, 1, snap) == 0);
+
+                            std::vector<float> ek0(n_tok * 32), ev0(n_tok * 32), er0(r0.size()), es0(s0.size());
+                            std::vector<float> ek1(n_tok * 32), ev1(n_tok * 32), er1(r0.size()), es1(s0.size());
+                            llama_kv_layer_mut_view kv_out0 = { 1, 1, 32, ek0.data(), ev0.data() };
+                            llama_kv_layer_mut_view kv_out1 = { 1, 1, 32, ek1.data(), ev1.data() };
+                            llama_recurrent_layer_mut_view rv_out0 = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), 0, er0.data(), es0.data(), nullptr };
+                            llama_recurrent_layer_mut_view rv_out1 = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), 0, er1.data(), es1.data(), nullptr };
+                            llama_hybrid_state_mut_view out0 = { &kv_out0, 1, &rv_out0, 1, nullptr, 0, nullptr, 0 };
+                            llama_hybrid_state_mut_view out1 = { &kv_out1, 1, &rv_out1, 1, nullptr, 0, nullptr, 0 };
+                            GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out0) == 0);
+                            GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 1, 0, n_tok, &out1) == 0);
+                            GGML_ASSERT(ek0 == ek1 && ev0 == ev1 && er0 == er1 && es0 == es1);
+                            llama_memory_hydrated_snapshot_free(snap);
+                        }
+                    }
+
+                    // 6c. llama_memory_hybrid_iswa hydrated snapshot parity
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+                        init_model(*m, 3);
+                        m->hparams.n_embd = 32;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.n_embd_head_k_swa  = 32;
+                        m->hparams.n_embd_head_v_swa  = 32;
+                        m->hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                        m->hparams.n_swa = 8;
+                        m->hparams.is_swa_impl.fill(0);
+                        m->hparams.is_swa_impl[1] = 1;
+                        m->hparams.is_recr_impl.fill(0);
+                        m->hparams.is_recr_impl[2] = 1;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_inner = 16;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_n_group = 2;
+
+                        llama_memory_hybrid_iswa mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, false, 16, 16,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, true);
+
+                        const uint32_t n_tok = 4;
+                        std::vector<float> k0(n_tok * 32, 1.5f), v0(n_tok * 32, -2.25f);
+                        std::vector<float> k1(n_tok * 32, 3.25f), v1(n_tok * 32, -4.5f);
+                        std::vector<float> r2(144, 0.75f), s2(128, -1.25f);
+                        llama_kv_layer_view kv_both[2] = {
+                            { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                            { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                        };
+                        llama_recurrent_layer_view rv = { 2, 144, 128, 0, r2.data(), s2.data(), nullptr };
+                        llama_hybrid_state_view st = { kv_both, 2, &rv, 1, nullptr, 0, nullptr, 0 };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+
+                        auto * snap = llama_memory_seq_capture_hydrated_snapshot(&mem, 0, 0, n_tok);
+                        GGML_ASSERT(snap != nullptr);
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&mem, 1, snap) == 0);
+
+                        std::vector<float> ek0(n_tok * 32), ev0(n_tok * 32), ek1(n_tok * 32), ev1(n_tok * 32), er2(144), es2(128);
+                        llama_kv_layer_mut_view kv_out[2] = { { 0, 1, 32, ek0.data(), ev0.data() }, { 1, 1, 32, ek1.data(), ev1.data() } };
+                        llama_recurrent_layer_mut_view rv_out = { 2, 144, 128, 0, er2.data(), es2.data(), nullptr };
+                        llama_hybrid_state_mut_view st_out = { kv_out, 2, &rv_out, 1, nullptr, 0, nullptr, 0 };
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 1, 0, n_tok, &st_out) == 0);
+                        GGML_ASSERT(ek0[0] == 1.5f && ev0[0] == -2.25f && ek1[0] == 3.25f && ev1[0] == -4.5f);
+                        GGML_ASSERT(er2[0] == 0.75f && es2[0] == -1.25f);
+                        llama_memory_hydrated_snapshot_free(snap);
+                    }
+
+                    // 6d. llama_memory_hybrid_idx (QSA + GDN + QSA Indexer + PLE tok_hist) hydrated snapshot parity + mismatch fail-closed
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd = 8;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.is_recr_impl[0] = 1;
+                        m->hparams.is_recr_impl[1] = 0;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_n_group = 2;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_d_inner = 32;
+                        m->hparams.indexer_head_size = 16;
+                        m->hparams.indexer_kpool = 2;
+                        m->hparams.indexer_kpool_row = 2;
+                        m->hparams.indexer_kpool_by_order = true;
+                        m->hparams.dsv4_hc_mult = 2;
+                        m->hparams.ple_ngram_size = 2;
+                        m->hparams.ple_conv_kernel = 3;
+                        m->hparams.ple_n_heads = 4;
+                        m->hparams.is_ple_impl.reset();
+                        m->hparams.is_ple_impl.set(0);
+
+                        llama_memory_hybrid_idx mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return !m->hparams.is_recr(il); },
+                                [&](int32_t il) { return  m->hparams.is_recr(il); },
+                                [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                        const uint32_t n_tok = 6;
+                        const uint32_t n_pool = n_tok / 2;
+                        std::vector<float> k1(n_tok * 32), v1(n_tok * 32);
+                        for (size_t i = 0; i < k1.size(); ++i) {
+                            k1[i] = std::sin((float) i * 0.05f);
+                            v1[i] = std::cos((float) i * 0.07f);
+                        }
+                        std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+                        std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+                        std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+                        std::vector<float> ring_k(64 * 16, 0.0f);
+                        for (size_t i = 0; i < n_tok * 16; ++i) ring_k[i] = (float) (i + 1) * 0.125f;
+                        std::vector<float> pool_k(n_pool * 16, 0.0f);
+                        for (size_t i = 0; i < pool_k.size(); ++i) pool_k[i] = -(float) (i + 1) * 0.25f;
+                        std::vector<llama_token> toks = { 101, 202, 303, 404, 505, 606 };
+
+                        llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view rv = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), r0.data(), s0.data(), p0.data() };
+                        llama_idx_layer_view iv = { 1, 16, 2, n_pool, nullptr, ring_k.data(), pool_k.data() };
+                        llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, &iv, 1, toks.data(), n_tok };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+
+                        auto * snap = llama_memory_seq_capture_hydrated_snapshot(&mem, 0, 0, n_tok);
+                        GGML_ASSERT(snap != nullptr && llama_memory_hydrated_snapshot_nbytes(snap) > 0u);
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&mem, 1, snap) == 0);
+
+                        std::vector<float> ek0(n_tok * 32), ev0(n_tok * 32), er0(r0.size()), es0(s0.size()), ep0(p0.size());
+                        std::vector<float> ek1(n_tok * 32), ev1(n_tok * 32), er1(r0.size()), es1(s0.size()), ep1(p0.size());
+                        std::vector<float> erng0(64 * 16), epl0(n_pool * 16), erng1(64 * 16), epl1(n_pool * 16);
+                        std::vector<llama_token> etok0(n_tok, 0), etok1(n_tok, 0);
+
+                        llama_kv_layer_mut_view kv_o0 = { 1, 1, 32, ek0.data(), ev0.data() };
+                        llama_kv_layer_mut_view kv_o1 = { 1, 1, 32, ek1.data(), ev1.data() };
+                        llama_recurrent_layer_mut_view rv_o0 = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), er0.data(), es0.data(), ep0.data() };
+                        llama_recurrent_layer_mut_view rv_o1 = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), er1.data(), es1.data(), ep1.data() };
+                        llama_idx_layer_mut_view iv_o0 = { 1, 16, 2, n_pool, nullptr, erng0.data(), epl0.data() };
+                        llama_idx_layer_mut_view iv_o1 = { 1, 16, 2, n_pool, nullptr, erng1.data(), epl1.data() };
+                        llama_hybrid_state_mut_view out0 = { &kv_o0, 1, &rv_o0, 1, &iv_o0, 1, etok0.data(), n_tok };
+                        llama_hybrid_state_mut_view out1 = { &kv_o1, 1, &rv_o1, 1, &iv_o1, 1, etok1.data(), n_tok };
+
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out0) == 0);
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 1, 0, n_tok, &out1) == 0);
+                        GGML_ASSERT(ek0 == ek1 && ev0 == ev1 && er0 == er1 && es0 == es1 && ep0 == ep1);
+                        GGML_ASSERT(erng0 == erng1 && epl0 == epl1 && etok0 == toks && etok1 == toks);
+
+                        // Fail-closed: restoring a hybrid_idx snapshot into a plain llama_kv_cache must fail cleanly!
+                        std::unique_ptr<llama_model> m_plain(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                        init_model(*m_plain, 2);
+                        m_plain->hparams.n_embd_head_k_full = 32;
+                        m_plain->hparams.n_embd_head_v_full = 32;
+                        llama_kv_cache kv_plain(*m_plain, false, m_plain->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&kv_plain, 0, snap) == -1);
+                        GGML_ASSERT(kv_plain.seq_pos_max(0) == -1);
+
+                        llama_memory_hydrated_snapshot_free(snap);
+                    }
+                }
+
+                // 7. Rollback safety (F2): noexcept state_clear & mid-injection rollback scrubbing without disturbing sibling sequences
+                {
+                    std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                    init_model(*m, 2);
+                    m->hparams.n_embd_head_k_full = 32;
+                    m->hparams.n_embd_head_v_full = 32;
+                    llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                            true /* v_trans */, false, true, 32, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                    const uint32_t n_tok = 4;
+                    std::vector<float> k_ok(n_tok * 32, 1.25f), v_ok(n_tok * 32, -2.5f);
+                    llama_kv_layer_view ok_layers[2] = {
+                        { 0, 1, 32, k_ok.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                        { 1, 1, 32, k_ok.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                    };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, ok_layers, 2) == 0);
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 1, 0, n_tok, ok_layers, 2) == 0);
+
+                    // Inject NaN on layer 1 into seq 0 -> must reject and keep seq 0 & seq 1 intact
+                    std::vector<float> v_nan = v_ok;
+                    v_nan[17] = std::numeric_limits<float>::quiet_NaN();
+                    llama_kv_layer_view bad_layers[2] = {
+                        { 0, 1, 32, k_ok.data(), v_ok.data(),  nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                        { 1, 1, 32, k_ok.data(), v_nan.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                    };
+                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, bad_layers, 2) == -1);
+                    GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == (llama_pos) (n_tok - 1));
+                    GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == (llama_pos) (n_tok - 1));
+
+                    // state_clear on seq 0 scrubs seq 0 cleanly and preserves seq 1 bit-for-bit
+                    kv.state_clear(0);
+                    GGML_ASSERT(kv.seq_pos_max(0) == -1);
+                    std::vector<float> ek1(n_tok * 32), ev1(n_tok * 32);
+                    llama_kv_layer_mut_view ex1[2] = {
+                        { 0, 1, 32, ek1.data(), ev1.data() },
+                        { 1, 1, 32, ek1.data(), ev1.data() },
+                    };
+                    GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 1, 0, n_tok, ex1, 2) == 0);
+                    GGML_ASSERT(ek1[0] == 1.25f && ev1[0] == -2.5f);
+                }
             }
         }
     }

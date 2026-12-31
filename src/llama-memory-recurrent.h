@@ -150,7 +150,20 @@ private:
             llama_pos pos_offset,
             uint32_t n_tokens,
             const llama_recurrent_layer_view * req_layers,
-            uint32_t n_layers);
+            uint32_t n_layers,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
+    std::unique_ptr<llama_recr_hydrated_part> capture_hydrated_part(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const;
+    int32_t validate_restore_hydrated_part(
+            llama_seq_id seq_id,
+            const llama_recr_hydrated_part & part) const;
+    int32_t restore_hydrated_part(
+            llama_seq_id seq_id,
+            const llama_recr_hydrated_part & part,
+            bool prevalidated = false,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
     int32_t validate_hybrid_extract(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -190,6 +203,8 @@ private:
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
+
+    mutable llama_pinned_upload_ring uploader;
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {

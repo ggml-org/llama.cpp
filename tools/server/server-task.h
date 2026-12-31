@@ -282,7 +282,12 @@ struct server_task {
 
     // optional sparse-layer MongrelKV page injected before prompt tokens mutable so server_slot::reset() can release the blob before moving task into task_prev
     mutable std::shared_ptr<const mongrelkv_stored_page> mkkv_page;
-    int32_t mkkv_pos_offset = 0;
+    int32_t     mkkv_pos_offset            = 0;
+    int32_t     mkkv_captured_token_origin = 0;
+    std::string mkkv_isolation_salt;
+    std::string mkkv_expected_sha256;
+    bool        mkkv_has_expected_crc32    = false;
+    uint32_t    mkkv_expected_crc32        = 0;
 
     bool has_mongrel_kv() const {
         return mkkv_page != nullptr;

@@ -105,6 +105,15 @@ public:
             const llama_kv_layer_mut_view * layers,
             uint32_t n_layers) const override;
 
+    std::unique_ptr<llama_memory_hydrated_snapshot> capture_hydrated_snapshot(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens) const override;
+
+    int32_t restore_hydrated_snapshot(
+            llama_seq_id seq_id,
+            const llama_memory_hydrated_snapshot & snap) override;
+
     //
     // llama_kv_cache_iswa specific API
     //
@@ -138,7 +147,34 @@ private:
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
             bool allow_ple_tok_hist,
-            bool prevalidated = false);
+            bool prevalidated = false,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
+
+    bool capture_hydrated_parts(
+            llama_seq_id seq_id,
+            llama_pos pos_offset,
+            uint32_t n_tokens,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist,
+            std::unique_ptr<llama_kv_hydrated_part> & out_base,
+            std::unique_ptr<llama_kv_hydrated_part> & out_swa,
+            bool & out_has_swa) const;
+
+    int32_t validate_restore_hydrated_parts(
+            llama_seq_id seq_id,
+            const llama_kv_hydrated_part & base_part,
+            const llama_kv_hydrated_part * swa_part,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist) const;
+
+    int32_t restore_hydrated_parts_ex(
+            llama_seq_id seq_id,
+            const llama_kv_hydrated_part & base_part,
+            const llama_kv_hydrated_part * swa_part,
+            bool allow_mrope_1d,
+            bool allow_ple_tok_hist,
+            bool prevalidated = false,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
 
     int32_t validate_sparse_extract_ex(
             llama_seq_id seq_id,
@@ -168,6 +204,8 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+
+    mutable llama_pinned_upload_ring uploader;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {

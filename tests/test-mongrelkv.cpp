@@ -1,5 +1,7 @@
 #include "server-mongrelkv.h"
 #include "server-slot-sched.h"
+#include "llama-kv-cache.h"
+#include "llama-model.h"
 #include "hash/hash.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -13,10 +15,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -2527,6 +2535,561 @@ static void test_generic_global_scope_8_and_negatives() {
     }
 }
 
+static std::vector<uint8_t> make_small_valid_mkkv_v2(float seed_offset) {
+    const uint16_t n_kv_heads = 1u;
+    const uint32_t n_tokens   = 4u;
+    const uint16_t head_dim   = 64u;
+    const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+    const uint16_t lids[4]    = { 5u, 11u, 17u, 23u };
+
+    std::vector<std::vector<float>> ks(4, std::vector<float>(elems));
+    std::vector<std::vector<float>> vs(4, std::vector<float>(elems));
+    std::vector<mongrelkv_layer_encode_input> enc(4);
+    for (int l = 0; l < 4; ++l) {
+        for (size_t i = 0; i < elems; ++i) {
+            ks[l][i] = std::sin(static_cast<float>(l * 37u + i) * 0.05f + seed_offset) * 1.25f;
+            vs[l][i] = std::cos(static_cast<float>(l * 53u + i) * 0.07f + seed_offset) * 0.75f;
+        }
+        enc[l] = { lids[l], head_dim, (l == 3) ? MONGRELKV_QUANT_INT8_G32 : MONGRELKV_QUANT_BF16, ks[l].data(), vs[l].data() };
+    }
+    std::vector<uint8_t> blob;
+    std::string err;
+    if (!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, blob, err)) {
+        return {};
+    }
+    return blob;
+}
+
+static void test_captured_token_origin_rope_delta() {
+    std::string err;
+    int64_t delta = -1;
+
+    // 1. Valid delta_pos = pos_offset - captured_token_origin cases
+    CHECK(mongrelkv_compute_rope_delta_pos(0, 0, delta, err) && delta == 0, "0 - 0 == 0");
+    CHECK(mongrelkv_compute_rope_delta_pos(64, 0, delta, err) && delta == 64, "64 - 0 == 64");
+    CHECK(mongrelkv_compute_rope_delta_pos(64, 64, delta, err) && delta == 0, "64 - 64 == 0 (no RoPE rotation)");
+    CHECK(mongrelkv_compute_rope_delta_pos(120, 45, delta, err) && delta == 75, "120 - 45 == 75");
+
+    // 2. Fail-closed underflow and negative inputs
+    CHECK(!mongrelkv_compute_rope_delta_pos(10, 11, delta, err), "pos_offset < captured_token_origin must fail closed");
+    CHECK(!mongrelkv_compute_rope_delta_pos(0, 1, delta, err), "0 < 1 must fail closed");
+    CHECK(!mongrelkv_compute_rope_delta_pos(-1, 0, delta, err), "negative pos_offset must fail closed");
+    CHECK(!mongrelkv_compute_rope_delta_pos(10, -1, delta, err), "negative captured_token_origin must fail closed");
+    CHECK(!mongrelkv_compute_rope_delta_pos(-5, -10, delta, err), "negative inputs must fail closed even if diff > 0");
+
+    // 3. RoPE rotation parity with delta_pos = pos_offset - captured_token_origin
+    const uint32_t head_dim = 64u;
+    const uint32_t rope_dim = 32u;
+    const size_t   n_vecs   = 6u;
+    std::vector<float> base_k(n_vecs * head_dim);
+    for (size_t i = 0; i < base_k.size(); ++i) {
+        base_k[i] = std::sin(static_cast<float>(i) * 0.13f) * 2.0f;
+    }
+
+    // Simulate keys captured at origin = 45 (i.e. already rotated by +45 from origin 0)
+    std::vector<float> captured_at_45 = base_k;
+    CHECK(mongrelkv_rebase_rope_f32(captured_at_45.data(), n_vecs, head_dim, rope_dim, 1000000.0, nullptr, 0, 45, err), err.c_str());
+
+    // Re-injecting at pos_offset == 45 with origin == 45 -> delta_pos == 0 -> exact bit-identical keys
+    CHECK(mongrelkv_compute_rope_delta_pos(45, 45, delta, err) && delta == 0, "delta should be 0");
+    std::vector<float> reinj_same = captured_at_45;
+    CHECK(mongrelkv_rebase_rope_f32(reinj_same.data(), n_vecs, head_dim, rope_dim, 1000000.0, nullptr, 0, delta, err), err.c_str());
+    CHECK(reinj_same == captured_at_45, "delta_pos == 0 must leave captured keys bit-identical");
+
+    // Re-injecting at pos_offset == 120 with origin == 45 -> delta_pos == 75 -> must match direct rotation of base_k by +120!
+    CHECK(mongrelkv_compute_rope_delta_pos(120, 45, delta, err) && delta == 75, "delta should be 75");
+    std::vector<float> reinj_120 = captured_at_45;
+    CHECK(mongrelkv_rebase_rope_f32(reinj_120.data(), n_vecs, head_dim, rope_dim, 1000000.0, nullptr, 0, delta, err), err.c_str());
+
+    std::vector<float> direct_120 = base_k;
+    CHECK(mongrelkv_rebase_rope_f32(direct_120.data(), n_vecs, head_dim, rope_dim, 1000000.0, nullptr, 0, 120, err), err.c_str());
+
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < base_k.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(reinj_120[i] - direct_120[i]));
+    }
+    CHECK(max_diff < 1e-5f, "origin-adjusted RoPE rotation must match direct target-position rotation");
+}
+
+static void test_digest_pins_crc32_sha256_fail_closed() {
+    std::string err;
+
+    // 1. IEEE 802.3 CRC32 standard test vectors
+    const char * vec = "123456789";
+    const uint32_t c_vec = mongrelkv_crc32(vec, 9u);
+    CHECK(c_vec == 0xCBF43926u, "IEEE CRC32('123456789') must equal 0xCBF43926");
+    CHECK(c_vec == crc32_ieee(reinterpret_cast<const uint8_t *>(vec), 9u), "table CRC32 must match bitwise reference");
+    CHECK(mongrelkv_crc32_hex(c_vec) == "cbf43926", "CRC32 hex formatting mismatch");
+    CHECK(mongrelkv_crc32("", 0u) == 0u && mongrelkv_crc32_hex(0u) == "00000000", "empty CRC32 mismatch");
+
+    // 2. Strict CRC32 parsing
+    uint32_t parsed_crc = 0;
+    CHECK(mongrelkv_parse_crc32("cbf43926", parsed_crc)   && parsed_crc == 0xCBF43926u, "lowercase 8-hex accepted");
+    CHECK(mongrelkv_parse_crc32("CBF43926", parsed_crc)   && parsed_crc == 0xCBF43926u, "uppercase 8-hex accepted");
+    CHECK(mongrelkv_parse_crc32("0xcbf43926", parsed_crc) && parsed_crc == 0xCBF43926u, "0x-prefixed accepted");
+    CHECK(mongrelkv_parse_crc32("0XCBF43926", parsed_crc) && parsed_crc == 0xCBF43926u, "0X-prefixed accepted");
+    CHECK(!mongrelkv_parse_crc32("", parsed_crc), "empty crc32 rejected");
+    CHECK(!mongrelkv_parse_crc32("cbf4392", parsed_crc), "7-char crc32 rejected");
+    CHECK(!mongrelkv_parse_crc32("cbf439260", parsed_crc), "9-char crc32 rejected");
+    CHECK(!mongrelkv_parse_crc32(" cbf43926", parsed_crc), "leading space rejected");
+    CHECK(!mongrelkv_parse_crc32("cbf43926 ", parsed_crc), "trailing space rejected");
+    CHECK(!mongrelkv_parse_crc32("zzzzzzzz", parsed_crc), "non-hex rejected");
+    CHECK(!mongrelkv_parse_crc32("-cbf4392", parsed_crc), "leading sign rejected");
+
+    // 3. Strict SHA-256 parsing & constant-time compare
+    const std::string sha_ok = mongrelkv_sha256_hex(vec, 9u);
+    std::string sha_upper = sha_ok;
+    for (char & ch : sha_upper) {
+        if (ch >= 'a' && ch <= 'f') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    std::string sha_norm;
+    CHECK(mongrelkv_parse_sha256(sha_upper, sha_norm) && sha_norm == sha_ok, "uppercase 64-hex normalized to lowercase");
+    CHECK(!mongrelkv_parse_sha256("0x" + sha_ok, sha_norm), "0x prefix rejected for sha256");
+    CHECK(!mongrelkv_parse_sha256(sha_ok.substr(0, 63), sha_norm), "short sha256 rejected");
+    CHECK(!mongrelkv_parse_sha256(" " + sha_ok, sha_norm), "whitespace sha256 rejected");
+    CHECK(mongrelkv_ct_equal(sha_ok, sha_ok), "ct_equal identical");
+    std::string sha_flipped = sha_ok;
+    sha_flipped[63] = (sha_flipped[63] == '0') ? '1' : '0';
+    CHECK(!mongrelkv_ct_equal(sha_ok, sha_flipped), "ct_equal detects single-char diff");
+
+    // 4. Fail-closed digest pin enforcement
+    CHECK(mongrelkv_verify_blob_digests(sha_ok, c_vec, "", false, 0u, err), "no pins passes");
+    CHECK(mongrelkv_verify_blob_digests(sha_ok, c_vec, sha_upper, true, c_vec, err), "matching sha256+crc32 passes");
+    CHECK(!mongrelkv_verify_blob_digests(sha_ok, c_vec, sha_flipped, true, c_vec, err), "sha256 mismatch fails closed");
+    CHECK(!mongrelkv_verify_blob_digests(sha_ok, c_vec, sha_ok, true, c_vec ^ 1u, err), "crc32 mismatch fails closed");
+    CHECK(!mongrelkv_verify_blob_digests(sha_ok, c_vec, "not_a_sha", false, 0u, err), "malformed expected_sha256 fails closed");
+}
+
+static void test_zero_dequant_inspect_single_pass_and_digest_cache() {
+    std::string err;
+    std::vector<uint8_t> blob = make_small_valid_mkkv_v2(0.1f);
+    CHECK(!blob.empty(), "build small mkkv v2");
+    const std::string sha = mongrelkv_sha256_hex(blob.data(), blob.size());
+    const uint32_t    crc = mongrelkv_crc32(blob.data(), blob.size());
+
+    // 1. Zero-dequant metadata inspection on MKKV succeeds and matches summary
+    mongrelkv_page_summary sum;
+    CHECK(mongrelkv_inspect_metadata(blob.data(), blob.size(), sum, err), err.c_str());
+    CHECK(sum.format == MONGRELKV_FORMAT_MKKV && sum.scope_id == MONGRELKV_SCOPE_FA_5_11_17_23 &&
+          sum.n_kv_heads == 1u && sum.n_tokens == 4u && sum.n_layers == 4u && !sum.has_local && !sum.has_recurrent,
+          "MKKV inspect_metadata summary mismatch");
+
+    // Corrupt a BF16 tensor element in layer 0 to NaN (0x7FC0): zero-dequant metadata inspection MUST STILL SUCCEED,
+    // while single-pass prepare_verified_page MUST REJECT it fail-closed!
+    {
+        auto nan_blob = blob;
+        const size_t l0_k_off = MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES;
+        nan_blob[l0_k_off + 0u] = 0xC0u;
+        nan_blob[l0_k_off + 1u] = 0x7Fu;
+        mongrelkv_page_summary sum_nan;
+        CHECK(mongrelkv_inspect_metadata(nan_blob.data(), nan_blob.size(), sum_nan, err),
+              "zero-dequant inspect_metadata must not decode/scan tensor values");
+        mongrelkv_digest_cache dc(16u);
+        std::shared_ptr<const mongrelkv_stored_page> out_p;
+        mongrelkv_prepare_stats st;
+        CHECK(!mongrelkv_prepare_verified_page(
+                nullptr, nullptr, "t1", std::move(nan_blob), nullptr,
+                "", false, 0u, &dc, out_p, err, &st),
+              "prepare_verified_page must reject NaN during single numeric pass");
+        CHECK(st.parse_count == 1u && st.numeric_scan_count == 1u && !st.digest_cache_hit,
+              "rejected blob must execute exactly 1 parse + 1 numeric scan and not populate digest cache");
+        CHECK(dc.entry_count() == 0u, "invalid blob must not be inserted into digest cache");
+    }
+
+    // 1b. Zero-dequant metadata inspection on CHSP and MHSP (corrupted tensor NaN still passes metadata inspection, fails numeric verification)
+    {
+        mongrelkv_chsp_encode_input cinp;
+        cinp.rec_quant               = MONGRELKV_REC_FP32;
+        cinp.envelope.n_pos          = 2u;
+        cinp.envelope.tmax           = 8u;
+        cinp.header.hidden           = 32u;
+        cinp.header.n_attn           = 1u;
+        cinp.header.n_mamba          = 1u;
+        cinp.header.n_heads          = 1u;
+        cinp.header.n_kv_heads       = 1u;
+        cinp.header.head_dim         = 32u;
+        cinp.header.rope_dim         = 0u;
+        cinp.header.ssm_conv_kernel  = 4u;
+        cinp.header.ssm_inner_size   = 16u;
+        cinp.header.ssm_n_groups     = 2u;
+        cinp.header.ssm_state_size   = 8u;
+        cinp.header.ssm_n_heads      = 4u;
+        cinp.header.ssm_head_dim     = 4u;
+        cinp.header.kv_type          = MONGRELKV_HYBRID_KV_F16;
+        cinp.header.layer_pattern    = "M*";
+        cinp.header.position_contract = "pure_nope";
+        cinp.mamba_conv_f32.assign(1u, std::vector<float>(144u, 0.25f));
+        cinp.mamba_ssm_f32.assign(1u,  std::vector<float>(128u, -0.25f));
+        cinp.attn_k_f32.assign(1u,     std::vector<float>(64u, 0.5f));
+        cinp.attn_v_f32.assign(1u,     std::vector<float>(64u, -0.5f));
+        cinp.last_hidden_f32.assign(32u, 0.125f);
+
+        std::vector<uint8_t> cblob;
+        CHECK(mongrelkv_chsp_encode(cinp, cblob, err), err.c_str());
+        mongrelkv_chsp_parsed cp;
+        CHECK(mongrelkv_chsp_parse(cblob.data(), cblob.size(), cp, err), err.c_str());
+
+        auto cbad = cblob;
+        const size_t k_off = static_cast<size_t>(cp.attn_layers[0].k_bytes - cblob.data());
+        cbad[k_off + 0u] = 0x00u;
+        cbad[k_off + 1u] = 0x7Cu; // +Inf in F16 K payload
+        mongrelkv_page_summary csum;
+        CHECK(mongrelkv_inspect_metadata(cbad.data(), cbad.size(), csum, err),
+              "CHSP zero-dequant inspect_metadata must succeed without scanning tensor payloads");
+        CHECK(csum.format == MONGRELKV_FORMAT_CHSP && csum.n_tokens == 2u && csum.n_layers == 2u && csum.has_recurrent,
+              "CHSP inspect_metadata summary mismatch");
+        std::shared_ptr<const mongrelkv_stored_page> c_out;
+        CHECK(!mongrelkv_prepare_verified_page(nullptr, nullptr, "t1", std::move(cbad), nullptr, "", false, 0u, nullptr, c_out, err),
+              "CHSP Inf tensor must fail single-pass prepare_verified_page");
+    }
+    {
+        mongrelkv_mhsp_encode_input minp;
+        minp.rec_quant              = MONGRELKV_REC_INT8_G32;
+        minp.envelope.n_pos         = 4u;
+        minp.envelope.tmax          = 16u;
+        minp.header.hidden          = 16u;
+        minp.header.n_layers        = 2u;
+        minp.header.n_qsa           = 1u;
+        minp.header.n_gdn           = 1u;
+        minp.header.n_kv_heads      = 1u;
+        minp.header.head_dim        = 32u;
+        minp.header.idx_hd          = 16u;
+        minp.header.idx_kpool       = 2u;
+        minp.header.ple_index       = 0u;
+        minp.header.hc              = 1u;
+        minp.header.gdn_nk          = 1u;
+        minp.header.gdn_nv          = 2u;
+        minp.header.gdn_dk          = 8u;
+        minp.header.gdn_dv          = 8u;
+        minp.header.gdn_dconv       = 4u;
+        minp.header.ple_conv_k      = 3u;
+        minp.header.ple_ngram       = 2u;
+        minp.header.vocab           = 256u;
+        minp.header.kv_type         = MONGRELKV_HYBRID_KV_F16;
+        minp.layers.resize(2);
+        minp.layers[0].row = { 0u, MONGRELKV_MHSP_LAYER_GDN, MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN, 1u, 4u, 0u };
+        minp.layers[0].gdn_conv_f32.assign(3u * (2u * 1u * 8u + 2u * 8u), 0.1f);
+        minp.layers[0].gdn_state_f32.assign(2u * 8u * 8u, -0.1f);
+        minp.layers[1].row = { 1u, MONGRELKV_MHSP_LAYER_QSA, MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER, 2u, 2u, 0u };
+        minp.layers[1].k_f32.assign(4u * 32u, 0.25f);
+        minp.layers[1].v_f32.assign(4u * 32u, -0.25f);
+        minp.layers[1].idx_ring_f32.assign(MONGRELKV_MHSP_INDEXER_RING_ENTRIES * 16u, 0.0f);
+        minp.layers[1].idx_pooled_f32.assign(2u * 16u, 0.0f);
+        minp.ple_conv_f32.assign(2u * 2u * 1u * 16u, 0.0f);
+        minp.tok_hist = { 1, 2, 3, 4 };
+        minp.last_h_nextn_f32.assign(16u, 0.0f);
+
+        std::vector<uint8_t> mblob;
+        CHECK(mongrelkv_mhsp_encode(minp, mblob, err), err.c_str());
+        mongrelkv_mhsp_parsed mp;
+        CHECK(mongrelkv_mhsp_parse(mblob.data(), mblob.size(), mp, err), err.c_str());
+
+        auto mbad = mblob;
+        const size_t k_off = static_cast<size_t>(mp.layers[1].k_bytes - mblob.data());
+        mbad[k_off + 0u] = 0x01u;
+        mbad[k_off + 1u] = 0x7Eu; // NaN in QSA F16 K payload
+        mongrelkv_page_summary msum;
+        CHECK(mongrelkv_inspect_metadata(mbad.data(), mbad.size(), msum, err),
+              "MHSP zero-dequant inspect_metadata must succeed without scanning tensor payloads");
+        CHECK(msum.format == MONGRELKV_FORMAT_MHSP && msum.n_tokens == 4u && msum.n_layers == 2u && msum.has_recurrent,
+              "MHSP inspect_metadata summary mismatch");
+        std::shared_ptr<const mongrelkv_stored_page> m_out;
+        CHECK(!mongrelkv_prepare_verified_page(nullptr, nullptr, "t1", std::move(mbad), nullptr, "", false, 0u, nullptr, m_out, err),
+              "MHSP NaN tensor must fail single-pass prepare_verified_page");
+    }
+
+    // 2. Single-pass cold verify + TOCTOU-safe digest cache hit + fail-closed pin check on cache hit
+    mongrelkv_digest_cache dcache(16u);
+    std::shared_ptr<const mongrelkv_stored_page> p_cold, p_warm, p_bad;
+    mongrelkv_prepare_stats st_cold, st_warm, st_after_inv;
+
+    CHECK(mongrelkv_prepare_verified_page(
+            nullptr, nullptr, "tenant_a", std::vector<uint8_t>(blob), nullptr,
+            sha, true, crc, &dcache, p_cold, err, &st_cold, "custom_h1"), err.c_str());
+    CHECK(st_cold.parse_count == 1u && st_cold.numeric_scan_count == 1u && !st_cold.digest_cache_hit,
+          "cold prepare_verified_page must perform exactly 1 parse and 1 numeric scan");
+    CHECK(p_cold && p_cold->parsed.valid && p_cold->numeric_verified && p_cold->sha256 == sha && p_cold->crc32 == crc && p_cold->handle == "custom_h1",
+          "cold verified page metadata mismatch");
+
+    // Warm call hits digest cache -> 0 parses, 0 numeric scans!
+    CHECK(mongrelkv_prepare_verified_page(
+            nullptr, nullptr, "tenant_a", std::vector<uint8_t>(blob), nullptr,
+            sha, true, crc, &dcache, p_warm, err, &st_warm), err.c_str());
+    CHECK(st_warm.parse_count == 0u && st_warm.numeric_scan_count == 0u && st_warm.digest_cache_hit,
+          "warm prepare_verified_page must hit digest cache with zero re-parse and zero numeric rescan");
+
+    // Mismatched expected_crc32 or expected_sha256 MUST fail closed EVEN ON digest cache hit!
+    CHECK(!mongrelkv_prepare_verified_page(
+            nullptr, nullptr, "tenant_a", std::vector<uint8_t>(blob), nullptr,
+            sha, true, crc ^ 0xFFu, &dcache, p_bad, err),
+          "wrong expected_crc32 must fail closed on digest cache hit");
+    std::string bad_sha = sha;
+    bad_sha[0] = (bad_sha[0] == 'a') ? 'b' : 'a';
+    CHECK(!mongrelkv_prepare_verified_page(
+            nullptr, nullptr, "tenant_a", std::vector<uint8_t>(blob), nullptr,
+            bad_sha, true, crc, &dcache, p_bad, err),
+          "wrong expected_sha256 must fail closed on digest cache hit");
+
+    // Invalidating digest cache forces re-parse on next call
+    dcache.invalidate();
+    CHECK(dcache.entry_count() == 0u, "digest cache cleared on invalidate");
+    CHECK(mongrelkv_prepare_verified_page(
+            nullptr, nullptr, "tenant_a", std::vector<uint8_t>(blob), nullptr,
+            sha, true, crc, &dcache, p_warm, err, &st_after_inv), err.c_str());
+    CHECK(st_after_inv.parse_count == 1u && st_after_inv.numeric_scan_count == 1u && !st_after_inv.digest_cache_hit,
+          "post-invalidate prepare must miss digest cache");
+
+    // 3. put_verified zero-copy admission (matching handle) + 409 conflict + 507 cap
+    {
+        mongrelkv_page_store store(blob.size(), 1u);
+        std::shared_ptr<const mongrelkv_stored_page> stored, dup, conflict, overcap;
+        CHECK(store.put_verified("tenant_a", "custom_h1", p_cold, stored, err) == 200, err.c_str());
+        CHECK(stored.get() == p_cold.get(), "put_verified must admit matching verified_page by shared_ptr with zero blob copy");
+        CHECK(stored->parsed.valid, "stored page must retain pre-parsed zero-copy views");
+        CHECK(store.put_verified("tenant_a", "custom_h1", p_cold, dup, err) == 200 && dup.get() == stored.get(), "idempotent put_verified returns 200");
+
+        std::vector<uint8_t> blob2 = make_small_valid_mkkv_v2(1.7f);
+        std::shared_ptr<const mongrelkv_stored_page> p2;
+        CHECK(mongrelkv_prepare_verified_page(nullptr, nullptr, "tenant_a", std::move(blob2), nullptr, "", false, 0u, &dcache, p2, err), err.c_str());
+        CHECK(store.put_verified("tenant_a", "custom_h1", p2, conflict, err) == 409, "different sha256 on same handle must return 409");
+        CHECK(store.put_verified("tenant_a", "other_h2", p2, overcap, err) == 507, "over capacity put_verified must return 507");
+    }
+}
+
+static void test_opt_in_immutable_path_cache_and_confinement() {
+    namespace fs = std::filesystem;
+    std::string err;
+
+    // 1. Optional cache byte & bool env parsers
+    CHECK(mongrelkv_parse_optional_cache_bytes_env("0", 4096u) == 0u, "optional cache allows 0 to disable");
+    CHECK(mongrelkv_parse_optional_cache_bytes_env("-1", 4096u) == 4096u, "negative falls back to default");
+    CHECK(mongrelkv_parse_bool_env(nullptr, false) == false, "null bool env uses default false");
+    CHECK(mongrelkv_parse_bool_env("1", false) == true && mongrelkv_parse_bool_env("true", false) == true && mongrelkv_parse_bool_env("YES", false) == true, "truthy values");
+    CHECK(mongrelkv_parse_bool_env("0", true) == false && mongrelkv_parse_bool_env("false", true) == false && mongrelkv_parse_bool_env("off", true) == false, "falsy values");
+    CHECK(mongrelkv_parse_bool_env("maybe", false) == false, "invalid bool env falls back fail-closed");
+
+    // 2. Build temp confined directory & outside file
+    const fs::path tmp_root = fs::temp_directory_path() / ("mkkv_path_test_" + std::to_string(std::hash<std::string>{}(mongrelkv_sha256_hex("seed", 4u))));
+    const fs::path base_dir = tmp_root / "pages";
+    fs::remove_all(tmp_root);
+    fs::create_directories(base_dir);
+
+    const std::vector<uint8_t> blob1 = make_small_valid_mkkv_v2(0.25f);
+    const std::vector<uint8_t> blob2 = make_small_valid_mkkv_v2(2.50f);
+    CHECK(!blob1.empty() && !blob2.empty() && blob1 != blob2, "distinct blobs created");
+    const std::string sha1 = mongrelkv_sha256_hex(blob1.data(), blob1.size());
+    const uint32_t    crc1 = mongrelkv_crc32(blob1.data(), blob1.size());
+    const std::string sha2 = mongrelkv_sha256_hex(blob2.data(), blob2.size());
+    const uint32_t    crc2 = mongrelkv_crc32(blob2.data(), blob2.size());
+
+    const fs::path page_file    = base_dir / "doc1.mkkv";
+    const fs::path outside_file = tmp_root / "outside.mkkv";
+    CHECK(write_file_bytes(page_file.string(), blob1), "write doc1.mkkv");
+    CHECK(write_file_bytes(outside_file.string(), blob1), "write outside.mkkv");
+
+    // Default immutable path cache MUST be disabled!
+    mongrelkv_immutable_path_cache pcache;
+    mongrelkv_digest_cache dcache(32u);
+    CHECK(!pcache.is_enabled(), "immutable path cache must be DISABLED by default");
+
+    // Confined path security checks: empty base_dir, traversal '..', absolute outside path, and symlink!
+    std::shared_ptr<const mongrelkv_stored_page> out_p;
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", "", "doc1.mkkv", "", false, 0u, &dcache, out_p, err), "empty base_dir must fail closed");
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "../outside.mkkv", "", false, 0u, &dcache, out_p, err), "dot-dot traversal must fail closed");
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), outside_file.string(), "", false, 0u, &dcache, out_p, err), "outside absolute path must fail closed");
+
+#if !defined(_WIN32)
+    const fs::path link_inside  = base_dir / "sym_in.mkkv";
+    const fs::path link_outside = base_dir / "sym_out.mkkv";
+    CHECK(::symlink(page_file.c_str(), link_inside.c_str()) == 0, "create inside symlink");
+    CHECK(::symlink(outside_file.c_str(), link_outside.c_str()) == 0, "create outside symlink");
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "sym_in.mkkv", "", false, 0u, &dcache, out_p, err), "symlink inside base_dir must fail closed (O_NOFOLLOW)");
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "sym_out.mkkv", "", false, 0u, &dcache, out_p, err), "symlink escape must fail closed");
+#endif
+
+    // When disabled (default): disk overwrite is observed IMMEDIATELY (TOCTOU-safe)
+    mongrelkv_prepare_stats st;
+    CHECK(pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha1, true, crc1, &dcache, out_p, err, &st), err.c_str());
+    CHECK(!st.immutable_path_cache_hit && out_p && out_p->sha256 == sha1 && pcache.entry_count() == 0u, "disabled path cache must not retain entries");
+
+    CHECK(write_file_bytes(page_file.string(), blob2), "overwrite doc1.mkkv with blob2");
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha1, true, crc1, &dcache, out_p, err, &st),
+          "disabled path cache must detect disk change and fail stale pin immediately");
+    CHECK(pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha2, true, crc2, &dcache, out_p, err, &st), err.c_str());
+    CHECK(out_p && out_p->sha256 == sha2, "disabled path cache reads fresh blob2");
+
+    // Opt-in enabled: caches immutable path, enforces pins on cache hit, isolates tenants, and invalidates on write/delete!
+    pcache.set_enabled(true);
+    CHECK(pcache.is_enabled(), "immutable path cache enabled");
+    CHECK(pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha2, true, crc2, &dcache, out_p, err, &st), err.c_str());
+    CHECK(!st.immutable_path_cache_hit && pcache.entry_count() == 1u, "first enabled load populates path cache");
+
+    // Second load for same tenant hits path cache with 0 parse / 0 numeric scan
+    CHECK(pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha2, true, crc2, &dcache, out_p, err, &st), err.c_str());
+    CHECK(st.immutable_path_cache_hit && st.parse_count == 0u && st.numeric_scan_count == 0u, "second load hits immutable path cache");
+
+    // Wrong CRC32 / SHA-256 MUST fail closed even on immutable path cache hit!
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha2, true, crc2 ^ 1u, &dcache, out_p, err, &st),
+          "wrong crc32 must fail closed on immutable path cache hit");
+    CHECK(!pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha1, false, 0u, &dcache, out_p, err, &st),
+          "wrong sha256 must fail closed on immutable path cache hit");
+
+    // Different tenant does NOT reuse tenant t1's path cache entry
+    CHECK(pcache.load_page(nullptr, nullptr, "t2", base_dir.string(), "doc1.mkkv", sha2, true, crc2, &dcache, out_p, err, &st), err.c_str());
+    CHECK(!st.immutable_path_cache_hit && pcache.entry_count() == 2u, "different tenant must miss t1 entry");
+
+    // Overwrite file back to blob1 and invalidate tenant t1 -> t1 sees blob1 while t2 invalidation clears t2!
+    CHECK(write_file_bytes(page_file.string(), blob1), "restore blob1 on disk");
+    pcache.invalidate_tenant("t1");
+    CHECK(pcache.entry_count() == 1u, "invalidate_tenant removes only t1");
+    CHECK(pcache.load_page(nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv", sha1, true, crc1, &dcache, out_p, err, &st), err.c_str());
+    CHECK(!st.immutable_path_cache_hit && out_p && out_p->sha256 == sha1, "t1 observes updated blob1 after invalidation");
+
+    pcache.invalidate();
+    CHECK(pcache.entry_count() == 0u && pcache.total_bytes() == 0u, "full invalidate clears path cache");
+    fs::remove_all(tmp_root);
+}
+
+static void test_tenant_isolated_hydrated_cache() {
+    llama_backend_init();
+    {
+    // Build a synthetic KV cache and capture real hydrated snapshots to test mongrelkv_hydrated_cache end-to-end
+    std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    m->hparams = {};
+    m->hparams.n_layer_all = 2;
+    m->hparams.n_embd_head_k_full = 32;
+    m->hparams.n_embd_head_v_full = 32;
+    m->hparams.n_head_arr.fill(1);
+    m->hparams.n_head_kv_arr.fill(1);
+    std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+    m->layers.resize(2);
+
+    llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+            true /* v_trans */, false, true, 32, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+    const uint32_t n_tok = 4;
+    std::vector<float> k0(n_tok * 32), v0(n_tok * 32), k1(n_tok * 32), v1(n_tok * 32);
+    for (size_t i = 0; i < k0.size(); ++i) {
+        k0[i] = std::sin((float) i * 0.11f);
+        v0[i] = std::cos((float) i * 0.13f);
+        k1[i] = std::sin((float) i * 0.17f + 0.5f);
+        v1[i] = std::cos((float) i * 0.19f + 0.5f);
+    }
+    llama_kv_layer_view lvs[2] = {
+        { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+        { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+    };
+    CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 10, n_tok, lvs, 2) == 0, "inject seed seq 0");
+
+    auto make_entry = [&](const std::string & tenant, const std::string & sha, uint32_t crc) {
+        llama_memory_hydrated_snapshot * raw = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 10, n_tok);
+        std::shared_ptr<llama_memory_hydrated_snapshot> sp(raw, [](llama_memory_hydrated_snapshot * p) {
+            llama_memory_hydrated_snapshot_free(p);
+        });
+        auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+        e->tenant_id = tenant;
+        e->sha256    = sha;
+        e->crc32     = crc;
+        e->n_tokens  = n_tok;
+        e->n_layers  = 2u;
+        e->nbytes    = llama_memory_hydrated_snapshot_nbytes(sp.get());
+        e->snapshot  = std::move(sp);
+        return e;
+    };
+
+    const std::string sha_a = mongrelkv_sha256_hex("page_a", 6u);
+    const uint32_t    crc_a = mongrelkv_crc32("page_a", 6u);
+    auto e1 = make_entry("tenant_a", sha_a, crc_a);
+    CHECK(e1->snapshot != nullptr && e1->nbytes > 0u, "captured real hydrated snapshot");
+
+    // Bounded cache: capacity for exactly 2 entries
+    mongrelkv_hydrated_cache hcache(e1->nbytes * 2u, 2u);
+    mongrelkv_hydrated_cache_key k_a;
+    k_a.isolation_salt        = mongrelkv_make_isolation_salt("tenant_a", "salt_1");
+    k_a.sha256                = sha_a;
+    k_a.crc32                 = crc_a;
+    k_a.pos_offset            = 10;
+    k_a.captured_token_origin = 4;
+    k_a.context_geometry_fp   = "geom_v1";
+    k_a.invalidation_gen      = hcache.generation();
+
+    CHECK(hcache.insert(k_a, e1), "insert e1");
+    CHECK(hcache.entry_count() == 1u && hcache.total_bytes() == e1->nbytes, "cache accounting");
+
+    // Hit restores bit-exact KV contents onto fresh seq 1
+    auto hit = hcache.lookup(k_a);
+    CHECK(hit != nullptr && hit->snapshot != nullptr, "warm hydrated cache hit");
+    CHECK(llama_memory_seq_restore_hydrated_snapshot(&kv, 1, hit->snapshot.get()) == 0, "restore cached snapshot into seq 1");
+    std::vector<float> ek0a(n_tok * 32), ev0a(n_tok * 32), ek1a(n_tok * 32), ev1a(n_tok * 32);
+    std::vector<float> ek0b(n_tok * 32), ev0b(n_tok * 32), ek1b(n_tok * 32), ev1b(n_tok * 32);
+    llama_kv_layer_mut_view ex_a[2] = { { 0, 1, 32, ek0a.data(), ev0a.data() }, { 1, 1, 32, ek1a.data(), ev1a.data() } };
+    llama_kv_layer_mut_view ex_b[2] = { { 0, 1, 32, ek0b.data(), ev0b.data() }, { 1, 1, 32, ek1b.data(), ev1b.data() } };
+    CHECK(llama_memory_seq_extract_sparse_kv(&kv, 0, 10, n_tok, ex_a, 2) == 0, "extract seq 0");
+    CHECK(llama_memory_seq_extract_sparse_kv(&kv, 1, 10, n_tok, ex_b, 2) == 0, "extract seq 1");
+    CHECK(ek0a == ek0b && ev0a == ev0b && ek1a == ek1b && ev1a == ev1b, "hydrated cache restore must be bit-exact");
+
+    // Tenant / isolation salt / pos_offset / captured_token_origin / geometry / generation isolation checks
+    {
+        auto k_diff_tenant = k_a;
+        k_diff_tenant.isolation_salt = mongrelkv_make_isolation_salt("tenant_b", "salt_1");
+        CHECK(hcache.lookup(k_diff_tenant) == nullptr, "different tenant must NOT hit hydrated cache");
+
+        auto k_diff_salt = k_a;
+        k_diff_salt.isolation_salt = mongrelkv_make_isolation_salt("tenant_a", "salt_2");
+        CHECK(hcache.lookup(k_diff_salt) == nullptr, "different caller isolation_salt must NOT hit hydrated cache");
+
+        auto k_diff_pos = k_a;
+        k_diff_pos.pos_offset = 12;
+        CHECK(hcache.lookup(k_diff_pos) == nullptr, "different pos_offset must NOT hit hydrated cache");
+
+        auto k_diff_origin = k_a;
+        k_diff_origin.captured_token_origin = 0;
+        CHECK(hcache.lookup(k_diff_origin) == nullptr, "different captured_token_origin must NOT hit hydrated cache");
+
+        auto k_diff_geom = k_a;
+        k_diff_geom.context_geometry_fp = "geom_v2";
+        CHECK(hcache.lookup(k_diff_geom) == nullptr, "different context_geometry_fp must NOT hit hydrated cache");
+
+        auto k_diff_crc = k_a;
+        k_diff_crc.crc32 = crc_a ^ 1u;
+        CHECK(hcache.lookup(k_diff_crc) == nullptr, "different crc32 must NOT hit hydrated cache");
+    }
+
+    // LRU eviction under max_entries = 2 / max_bytes = 2 * nbytes
+    auto k_b = k_a;
+    k_b.isolation_salt = mongrelkv_make_isolation_salt("tenant_b", "salt_1");
+    auto e2 = make_entry("tenant_b", sha_a, crc_a);
+    CHECK(hcache.insert(k_b, e2) && hcache.entry_count() == 2u, "insert second entry");
+
+    // Touch k_a so k_b becomes LRU, then insert k_c -> k_b must be evicted while k_a stays!
+    CHECK(hcache.lookup(k_a) != nullptr, "touch k_a");
+    auto k_c = k_a;
+    k_c.pos_offset = 20;
+    auto e3 = make_entry("tenant_a", sha_a, crc_a);
+    CHECK(hcache.insert(k_c, e3), "insert third entry evicts LRU");
+    CHECK(hcache.entry_count() == 2u && hcache.total_bytes() <= hcache.max_bytes(), "bounded size enforced");
+    CHECK(hcache.lookup(k_b) == nullptr, "LRU entry k_b evicted");
+    CHECK(hcache.lookup(k_a) != nullptr && hcache.lookup(k_c) != nullptr, "MRU entries retained");
+
+    // invalidate_tenant purges matching tenant and advances generation
+    const uint64_t gen_before = hcache.generation();
+    hcache.invalidate_tenant("tenant_a");
+    CHECK(hcache.entry_count() == 0u && hcache.total_bytes() == 0u && hcache.generation() > gen_before,
+          "invalidate_tenant clears entries and bumps generation");
+    CHECK(hcache.lookup(k_a) == nullptr, "old key misses after invalidation");
+
+    // Release all snapshots BEFORE llama_backend_free()
+    e1.reset();
+    e2.reset();
+    e3.reset();
+    hit.reset();
+    hcache.invalidate();
+    }
+    llama_backend_free();
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -2582,11 +3145,16 @@ int main(int argc, char ** argv) {
     test_fast_sha256_parity();
     test_direct_native_staging_and_parallel_validation();
     test_generic_global_scope_8_and_negatives();
+    test_captured_token_origin_rope_delta();
+    test_digest_pins_crc32_sha256_fail_closed();
+    test_zero_dequant_inspect_single_pass_and_digest_cache();
+    test_opt_in_immutable_path_cache_and_confinement();
+    test_tenant_isolated_hydrated_cache();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (14/14 test suites)\n");
+    std::printf("test-mongrelkv PASSED (19/19 test suites)\n");
     return 0;
 }

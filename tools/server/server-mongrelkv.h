@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,8 +28,14 @@ constexpr size_t   MONGRELKV_MAX_LAYERS        = 64u;
 constexpr uint32_t MONGRELKV_MAX_HEAD_DIM      = 2048u;
 constexpr size_t   MONGRELKV_MAX_HANDLE_LEN    = 128u;
 constexpr size_t   MONGRELKV_MAX_TENANT_LEN    = 128u;
+constexpr size_t   MONGRELKV_MAX_SALT_LEN      = 256u;
 constexpr size_t   MONGRELKV_DEFAULT_CACHE_BYTES   = 512u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_DEFAULT_CACHE_ENTRIES = 128u;
+constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES   = 256u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES = 16u;
+constexpr size_t   MONGRELKV_DEFAULT_DIGEST_CACHE_ENTRIES   = 512u;
+constexpr size_t   MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES   = 256u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_ENTRIES = 64u;
 constexpr size_t   MONGRELKV_MAX_CACHE_BYTES       =
         sizeof(size_t) >= 8 ? (size_t) (16ULL * 1024ULL * 1024ULL * 1024ULL)
                             : (size_t) (1024ULL * 1024ULL * 1024ULL);
@@ -278,26 +285,61 @@ struct mongrelkv_page_summary {
     size_t                decoded_bytes = 0;
 };
 
+struct mongrelkv_parsed_bundle {
+    bool                  valid  = false;
+    mongrelkv_page_format format = MONGRELKV_FORMAT_MKKV;
+    mongrelkv_parsed      mkkv;
+    mongrelkv_chsp_parsed chsp;
+    mongrelkv_mhsp_parsed mhsp;
+};
+
 struct mongrelkv_stored_page {
     std::string           tenant_id;
     std::string           handle;
     std::string           sha256;
+    uint32_t              crc32            = 0;
+    std::string           crc32_hex;
     std::vector<uint8_t>  blob;
     std::shared_ptr<void> inline_lease; // optional RAII in-flight byte lease for inline mongrel_kv_v2_b64 pages
-    mongrelkv_page_format format        = MONGRELKV_FORMAT_MKKV;
-    uint8_t               scope_id      = 0;
-    uint16_t              n_kv_heads    = 0;
-    uint32_t              n_tokens      = 0;
-    uint16_t              n_layers      = 0;
-    bool                  has_local     = false;
-    bool                  has_recurrent = false;
+    mongrelkv_page_format format           = MONGRELKV_FORMAT_MKKV;
+    uint8_t               scope_id         = 0;
+    uint16_t              n_kv_heads       = 0;
+    uint32_t              n_tokens         = 0;
+    uint16_t              n_layers         = 0;
+    bool                  has_local        = false;
+    bool                  has_recurrent    = false;
+    size_t                decoded_bytes    = 0;
+    bool                  numeric_verified = false;
+    bool                  model_verified   = false;
+    uint64_t              store_generation = 0;
+    // Zero-copy views pointing into this->blob; populated only after blob is in its final immutable address.
+    mongrelkv_parsed_bundle parsed;
 };
 
 struct mongrelkv_inject_stats {
-    uint32_t n_tokens   = 0;
-    uint32_t n_layers   = 0;
-    double   dequant_ms = 0.0; // dequantization + RoPE rebasing only (non-overlapping with inject_ms)
-    double   inject_ms  = 0.0; // context synchronization + KV/hybrid memory write only
+    uint32_t n_tokens           = 0;
+    uint32_t n_layers           = 0;
+    double   dequant_ms         = 0.0; // dequantization + RoPE rebasing only (non-overlapping with inject_ms)
+    double   inject_ms          = 0.0; // context synchronization + KV/hybrid memory write only
+    bool     hydrated_cache_hit = false;
+};
+
+struct mongrelkv_inject_options {
+    int32_t     pos_offset            = 0;
+    int32_t     captured_token_origin = 0;
+    std::string tenant_id;
+    std::string isolation_salt;
+    std::string expected_sha256;
+    bool        has_expected_crc32    = false;
+    uint32_t    expected_crc32        = 0;
+    bool        prevalidated_numeric  = false;
+};
+
+struct mongrelkv_prepare_stats {
+    size_t parse_count              = 0;
+    size_t numeric_scan_count       = 0;
+    bool   digest_cache_hit         = false;
+    bool   immutable_path_cache_hit = false;
 };
 
 const char * mongrelkv_format_name(mongrelkv_page_format fmt);
@@ -315,7 +357,14 @@ bool   mongrelkv_model_is_compatible(const struct llama_model * model);
 std::string mongrelkv_model_format_name(const struct llama_model * model, llama_memory_t mem);
 size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed);
 
-// Validate any MKKV / CHSP / MHSP blob against a loaded model and memory backend (fail closed).
+// Zero-dequant metadata-only inspection for MKKV, CHSP, and MHSP blobs (header, framing, layer table, MHSP tok_hist SHA-256, and 256 MiB ceiling; zero tensor decoding or full-payload numeric scan).
+bool mongrelkv_inspect_metadata(
+        const uint8_t * data,
+        size_t len,
+        mongrelkv_page_summary & out_summary,
+        std::string & err);
+
+// Validate any MKKV / CHSP / MHSP blob against a loaded model and memory backend (fail closed, zero tensor dequantization).
 bool mongrelkv_validate_blob_for_model(
         const struct llama_model * model,
         llama_memory_t mem,
@@ -327,6 +376,17 @@ bool mongrelkv_validate_blob_for_model(
 // Strictly parse a non-negative base-10 byte-budget env var (e.g. LLAMA_MONGRELKV_CACHE_BYTES).
 // Rejects leading signs ('-','+'), whitespace, trailing suffixes ("100MB"), zero, or overflow by falling back to default_bytes, and clamps huge values to MONGRELKV_MAX_CACHE_BYTES.
 size_t mongrelkv_parse_cache_bytes_env(const char * env, size_t default_bytes);
+
+// Same strict base-10 parser as mongrelkv_parse_cache_bytes_env, but permits "0" to disable optional caches.
+size_t mongrelkv_parse_optional_cache_bytes_env(const char * env, size_t default_bytes);
+bool   mongrelkv_parse_bool_env(const char * env, bool default_value);
+
+// Compute RoPE position delta = pos_offset - captured_token_origin, rejecting negative inputs or underflow fail-closed.
+bool mongrelkv_compute_rope_delta_pos(
+        int32_t pos_offset,
+        int32_t captured_token_origin,
+        int64_t & out_delta_pos,
+        std::string & err);
 
 // IEEE-754 exact conversions used by the wire format
 float    mongrelkv_bf16_to_f32(uint16_t bits);
@@ -466,6 +526,239 @@ bool mongrelkv_encode_v2(
 std::array<uint8_t, 32> mongrelkv_sha256(const void * data, size_t len);
 std::string             mongrelkv_sha256_hex(const void * data, size_t len);
 
+// IEEE 802.3 CRC32 and strict constant-time digest pin verification helpers.
+uint32_t    mongrelkv_crc32(const void * data, size_t len);
+std::string mongrelkv_crc32_hex(uint32_t crc);
+bool        mongrelkv_parse_crc32(const std::string & raw, uint32_t & out_crc);
+bool        mongrelkv_parse_sha256(const std::string & raw, std::string & out_lower_hex);
+bool        mongrelkv_ct_equal(const std::string & a, const std::string & b);
+bool        mongrelkv_verify_blob_digests(
+        const std::string & actual_sha256,
+        uint32_t            actual_crc32,
+        const std::string & expected_sha256,
+        bool                has_expected_crc32,
+        uint32_t            expected_crc32,
+        std::string &       err);
+
+std::string mongrelkv_make_isolation_salt(
+        const std::string & tenant_id,
+        const std::string & caller_salt);
+std::string mongrelkv_model_geometry_fingerprint(
+        const struct llama_model * model,
+        llama_memory_t mem);
+std::string mongrelkv_context_geometry_fingerprint(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        int64_t rope_delta_pos);
+
+// TOCTOU-safe digest-keyed verification cache (keyed by SHA-256 + CRC32 + blob_len + model geometry fingerprint + generation).
+class mongrelkv_digest_cache {
+public:
+    explicit mongrelkv_digest_cache(size_t max_entries = MONGRELKV_DEFAULT_DIGEST_CACHE_ENTRIES);
+
+    bool lookup(
+            const std::string & sha256,
+            uint32_t            crc32,
+            size_t              blob_len,
+            const std::string & model_geom_fp,
+            mongrelkv_page_summary & out_summary);
+
+    void insert(
+            const std::string & sha256,
+            uint32_t            crc32,
+            size_t              blob_len,
+            const std::string & model_geom_fp,
+            const mongrelkv_page_summary & summary);
+
+    void     invalidate();
+    size_t   entry_count() const;
+    uint64_t generation()  const;
+
+private:
+    struct cache_key {
+        std::string sha256;
+        uint32_t    crc32    = 0;
+        size_t      blob_len = 0;
+        std::string model_geom_fp;
+        uint64_t    gen      = 0;
+
+        bool operator<(const cache_key & o) const {
+            if (gen != o.gen) return gen < o.gen;
+            if (crc32 != o.crc32) return crc32 < o.crc32;
+            if (blob_len != o.blob_len) return blob_len < o.blob_len;
+            if (sha256 != o.sha256) return sha256 < o.sha256;
+            return model_geom_fp < o.model_geom_fp;
+        }
+    };
+
+    struct lru_entry {
+        cache_key              key;
+        mongrelkv_page_summary summary;
+    };
+
+    size_t max_entries_;
+    mutable std::mutex mutex_;
+    uint64_t generation_ = 1;
+    std::list<lru_entry> lru_;
+    std::map<cache_key, std::list<lru_entry>::iterator> index_;
+};
+
+// Bounded, tenant-isolated device/native hydrated snapshot LRU cache.
+struct mongrelkv_hydrated_cache_key {
+    std::string isolation_salt;
+    std::string sha256;
+    uint32_t    crc32                 = 0;
+    int32_t     pos_offset            = 0;
+    int32_t     captured_token_origin = 0;
+    std::string context_geometry_fp;
+    uint64_t    invalidation_gen      = 0;
+
+    bool operator<(const mongrelkv_hydrated_cache_key & o) const {
+        if (invalidation_gen != o.invalidation_gen) return invalidation_gen < o.invalidation_gen;
+        if (pos_offset != o.pos_offset) return pos_offset < o.pos_offset;
+        if (captured_token_origin != o.captured_token_origin) return captured_token_origin < o.captured_token_origin;
+        if (crc32 != o.crc32) return crc32 < o.crc32;
+        if (isolation_salt != o.isolation_salt) return isolation_salt < o.isolation_salt;
+        if (sha256 != o.sha256) return sha256 < o.sha256;
+        return context_geometry_fp < o.context_geometry_fp;
+    }
+};
+
+struct mongrelkv_hydrated_cache_entry {
+    std::string tenant_id;
+    std::string sha256;
+    uint32_t    crc32    = 0;
+    uint32_t    n_tokens = 0;
+    uint32_t    n_layers = 0;
+    size_t      nbytes   = 0;
+    std::shared_ptr<llama_memory_hydrated_snapshot> snapshot;
+};
+
+class mongrelkv_hydrated_cache {
+public:
+    explicit mongrelkv_hydrated_cache(
+            size_t max_bytes   = MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES,
+            size_t max_entries = MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES);
+
+    ~mongrelkv_hydrated_cache() { invalidate(); }
+
+    std::shared_ptr<const mongrelkv_hydrated_cache_entry> lookup(
+            const mongrelkv_hydrated_cache_key & key);
+
+    bool insert(
+            const mongrelkv_hydrated_cache_key & key,
+            std::shared_ptr<const mongrelkv_hydrated_cache_entry> entry);
+
+    void     invalidate();
+    void     invalidate_tenant(const std::string & tenant_id);
+    void     invalidate_digest(const std::string & sha256, uint32_t crc32);
+
+    size_t   total_bytes() const;
+    size_t   entry_count() const;
+    size_t   max_bytes()   const { return max_bytes_; }
+    uint64_t generation()  const;
+
+private:
+    struct lru_item {
+        mongrelkv_hydrated_cache_key key;
+        std::shared_ptr<const mongrelkv_hydrated_cache_entry> entry;
+    };
+
+    size_t max_bytes_;
+    size_t max_entries_;
+    mutable std::mutex mutex_;
+    uint64_t generation_ = 1;
+    size_t   cur_bytes_  = 0;
+    std::list<lru_item> lru_;
+    std::map<mongrelkv_hydrated_cache_key, std::list<lru_item>::iterator> index_;
+};
+
+// Confined single-fd file reader (O_NOFOLLOW, canonical prefix check under base_dir, 256 MiB cap).
+bool mongrelkv_read_confined_file(
+        const std::string & base_dir,
+        const std::string & path,
+        std::vector<uint8_t> & out_blob,
+        std::string & out_canonical_path,
+        std::string & err);
+
+// Single-pass parse + model validation + numeric verification + digest-pin check + digest-cache lookup/insert.
+bool mongrelkv_prepare_verified_page(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        std::vector<uint8_t> && blob,
+        std::shared_ptr<void> inline_lease,
+        const std::string & expected_sha256,
+        bool has_expected_crc32,
+        uint32_t expected_crc32,
+        mongrelkv_digest_cache * digest_cache,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err,
+        mongrelkv_prepare_stats * out_stats = nullptr,
+        const std::string & requested_handle = "");
+
+// Opt-in tenant-scoped immutable path cache (disabled by default; invalidated on write/delete; enforces digest pins on every hit).
+class mongrelkv_immutable_path_cache {
+public:
+    explicit mongrelkv_immutable_path_cache(
+            bool   enabled     = false,
+            size_t max_bytes   = MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES,
+            size_t max_entries = MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_ENTRIES);
+
+    bool is_enabled() const;
+    void set_enabled(bool enabled);
+
+    bool load_page(
+            const struct llama_model * model,
+            llama_memory_t mem,
+            const std::string & tenant_id,
+            const std::string & base_dir,
+            const std::string & page_path,
+            const std::string & expected_sha256,
+            bool has_expected_crc32,
+            uint32_t expected_crc32,
+            mongrelkv_digest_cache * digest_cache,
+            std::shared_ptr<const mongrelkv_stored_page> & out_page,
+            std::string & err,
+            mongrelkv_prepare_stats * out_stats = nullptr);
+
+    void     invalidate();
+    void     invalidate_tenant(const std::string & tenant_id);
+    void     invalidate_path(const std::string & tenant_id, const std::string & canonical_path);
+    size_t   total_bytes() const;
+    size_t   entry_count() const;
+    uint64_t generation()  const;
+
+private:
+    struct path_key {
+        std::string tenant_id;
+        std::string canonical_path;
+        std::string model_geom_fp;
+        uint64_t    gen = 0;
+
+        bool operator<(const path_key & o) const {
+            if (gen != o.gen) return gen < o.gen;
+            if (tenant_id != o.tenant_id) return tenant_id < o.tenant_id;
+            if (canonical_path != o.canonical_path) return canonical_path < o.canonical_path;
+            return model_geom_fp < o.model_geom_fp;
+        }
+    };
+
+    struct lru_item {
+        path_key key;
+        std::shared_ptr<const mongrelkv_stored_page> page;
+    };
+
+    size_t max_bytes_;
+    size_t max_entries_;
+    mutable std::mutex mutex_;
+    bool     enabled_    = false;
+    uint64_t generation_ = 1;
+    size_t   cur_bytes_  = 0;
+    std::list<lru_item> lru_;
+    std::map<path_key, std::list<lru_item>::iterator> index_;
+};
+
 // Optional per-layer RoPE rebase configuration for direct-to-native MKKV staging.
 struct mongrelkv_rope_rebase_params {
     bool          enabled        = false;
@@ -501,7 +794,7 @@ bool mongrelkv_stage_hybrid_kv_native(
         const char * what,
         std::string & err);
 
-// Decode, rebase (when pos_offset > 0 on MKKV global-only), and inject a MongrelKV (MKKV v1/v2, CHSP v1/v2, or MHSP v1/v2) blob into a llama_context's memory for seq_id.
+// Decode, rebase (when delta_pos = pos_offset - captured_token_origin > 0 on MKKV global-only), and inject a MongrelKV (MKKV v1/v2, CHSP v1/v2, or MHSP v1/v2) blob into a llama_context's memory for seq_id.
 // Sets *out_kv_full = true (when provided) if injection failed transiently due to KV/state cache pressure.
 bool mongrelkv_inject_into_context(
         const struct llama_model * model,
@@ -510,6 +803,29 @@ bool mongrelkv_inject_into_context(
         const uint8_t * blob,
         size_t blob_len,
         int32_t pos_offset,
+        mongrelkv_inject_stats * out_stats,
+        std::string & err,
+        bool * out_kv_full = nullptr);
+
+bool mongrelkv_inject_into_context_ex(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const uint8_t * blob,
+        size_t blob_len,
+        const mongrelkv_inject_options & opts,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        mongrelkv_inject_stats * out_stats,
+        std::string & err,
+        bool * out_kv_full = nullptr);
+
+bool mongrelkv_inject_page_into_context(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        const mongrelkv_stored_page & page,
+        const mongrelkv_inject_options & opts,
+        mongrelkv_hydrated_cache * hydrated_cache,
         mongrelkv_inject_stats * out_stats,
         std::string & err,
         bool * out_kv_full = nullptr);
@@ -551,6 +867,14 @@ public:
             std::shared_ptr<const mongrelkv_stored_page> & out_page,
             std::string & err);
 
+    // Admit an already single-pass-verified page into the store (zero redundant parse, numeric scan, or hash).
+    int put_verified(
+            const std::string & tenant_id,
+            const std::string & requested_handle,
+            const std::shared_ptr<const mongrelkv_stored_page> & verified_page,
+            std::shared_ptr<const mongrelkv_stored_page> & out_page,
+            std::string & err);
+
     // Returns nullptr if missing or owned by a different tenant.
     std::shared_ptr<const mongrelkv_stored_page> get(
             const std::string & tenant_id,
@@ -561,16 +885,18 @@ public:
             const std::string & tenant_id,
             const std::string & handle);
 
-    size_t total_bytes() const;
-    size_t entry_count() const;
-    size_t max_bytes() const { return max_bytes_; }
+    size_t   total_bytes() const;
+    size_t   entry_count() const;
+    size_t   max_bytes()   const { return max_bytes_; }
+    uint64_t generation()  const;
 
 private:
     size_t max_bytes_;
     size_t max_entries_;
 
     mutable std::mutex mutex_;
-    size_t cur_bytes_ = 0;
+    uint64_t generation_ = 1;
+    size_t   cur_bytes_  = 0;
     std::map<std::pair<std::string, std::string>, std::shared_ptr<const mongrelkv_stored_page>> entries_;
 };
 
