@@ -28,7 +28,6 @@ inline uint32_t mark_normalize(uint32_t mark) {
 
 bool is_ascii(std::string_view s);
 
-// UTF-8 characters (codepoints) of a string, a byte that is not valid UTF-8 counts as one character
 // size in bytes of the character at pos, pos must be less than s.size()
 inline size_t utf8_char_size(std::string_view s, size_t pos) {
     if (!(s[pos] & 0x80)) {
@@ -37,6 +36,8 @@ inline size_t utf8_char_size(std::string_view s, size_t pos) {
     const auto parsed = common_parse_utf8_codepoint(s, pos);
     return parsed.status == utf8_parse_result::SUCCESS ? parsed.bytes_consumed : 1;
 }
+
+// UTF-8 characters (codepoints) of a string, a byte that is not valid UTF-8 counts as one character
 size_t utf8_length(std::string_view s);
 // index must be less than utf8_length(s)
 std::string_view utf8_char_at(std::string_view s, size_t index);
