@@ -31,11 +31,19 @@
 
 #include <acl/acl.h>
 #include <aclnnop/aclnn_trans_matmul_weight.h>
+#if defined(ASCEND_310P) && !defined(USE_ACL_GRAPH) && defined(__has_include)
+#    if __has_include(<aclnnop/aclnn_convolution.h>) && __has_include(<aclnnop/aclnn_trans_convolution_weight.h>)
+#        include <aclnnop/aclnn_convolution.h>
+#        include <aclnnop/aclnn_trans_convolution_weight.h>
+#        define GGML_CANN_SSM_CONV_WEIGHT_CACHE
+#    endif
+#endif
 #include <stdarg.h>
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -789,6 +797,21 @@ struct TensorSetTracker {
     std::vector<uint8_t> host_buffer; ///< Host staging buffer for quantized tensors
 };
 
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+struct ggml_cann_ssm_conv_cache_entry {
+    const void *        weight_data = nullptr;
+    void *              data = nullptr;
+    acl_tensor_ptr      weight_desc;
+
+    ~ggml_cann_ssm_conv_cache_entry() {
+        weight_desc.reset();
+        if (data != nullptr) {
+            ACL_CHECK(aclrtFree(data));
+        }
+    }
+};
+#endif
+
 /**
  * @brief Context for managing a CANN buffer associated with a specific device.
  *
@@ -802,6 +825,11 @@ struct ggml_backend_cann_buffer_context {
     std::mutex tracker_mutex;   ///< Protects the trackers map
     std::unordered_map<void *, std::unique_ptr<TensorSetTracker>> trackers;
 
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    std::mutex ssm_conv_cache_mutex;
+    std::unordered_map<const ggml_tensor *, std::unique_ptr<ggml_cann_ssm_conv_cache_entry>> ssm_conv_cache;
+#endif
+
     /**
      * @brief Constructor to initialize the CANN buffer context.
      *
@@ -813,7 +841,12 @@ struct ggml_backend_cann_buffer_context {
     /**
      * @brief Destructor to free the device memory allocated for the buffer.
      */
-    ~ggml_backend_cann_buffer_context() { ACL_CHECK(aclrtFree(dev_ptr)); }
+    ~ggml_backend_cann_buffer_context() {
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+        clear_ssm_conv_cache();
+#endif
+        ACL_CHECK(aclrtFree(dev_ptr));
+    }
 
     /**
      * @brief Get or create a tracker for the given tensor.
@@ -839,6 +872,18 @@ struct ggml_backend_cann_buffer_context {
         std::lock_guard<std::mutex> lock(tracker_mutex);
         trackers.erase(tensor->data);
     }
+
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    void clear_ssm_conv_cache() {
+        std::lock_guard<std::mutex> lock(ssm_conv_cache_mutex);
+        if (ssm_conv_cache.empty()) {
+            return;
+        }
+        ggml_cann_set_device(device);
+        ACL_CHECK(aclrtSynchronizeDevice());
+        ssm_conv_cache.clear();
+    }
+#endif
 };
 
 // cann buffer type
@@ -1282,6 +1327,9 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cann_buffer_context * ctx = (ggml_backend_cann_buffer_context *) buffer->context;
 
     ggml_cann_set_device(ctx->device);
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    ctx->clear_ssm_conv_cache();
+#endif
 
     // Only check env once.
     static bool weight_to_nz = parse_bool(get_env_as_lowercase("GGML_CANN_WEIGHT_NZ").value_or("on"));
@@ -1406,6 +1454,10 @@ static bool ggml_backend_cann_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cann_buffer_context * src_ctx = (ggml_backend_cann_buffer_context *) src->buffer->context;
     ggml_backend_cann_buffer_context * dst_ctx = (ggml_backend_cann_buffer_context *) buffer->context;
 
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    dst_ctx->clear_ssm_conv_cache();
+#endif
+
     size_t memcpy_size = ggml_nbytes(src);
     // Same device.
     if (src_ctx->device == dst_ctx->device) {
@@ -1443,6 +1495,9 @@ static void ggml_backend_cann_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cann_buffer_context * ctx = (ggml_backend_cann_buffer_context *) buffer->context;
 
     ggml_cann_set_device(ctx->device);
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    ctx->clear_ssm_conv_cache();
+#endif
     ACL_CHECK(aclrtMemset((char *) tensor->data + offset, size, value, size));
 }
 
@@ -1459,6 +1514,9 @@ static void ggml_backend_cann_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cann_buffer_context * ctx = (ggml_backend_cann_buffer_context *) buffer->context;
 
     ggml_cann_set_device(ctx->device);
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    ctx->clear_ssm_conv_cache();
+#endif
     ACL_CHECK(aclrtMemset(ctx->dev_ptr, buffer->size, value, buffer->size));
 }
 
@@ -1766,6 +1824,154 @@ ggml_backend_buffer_type_t ggml_backend_cann_host_buffer_type() {
     return &ggml_backend_cann_buffer_type_host;
 }
 
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+static bool ggml_cann_ssm_conv_cache_supported(const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * dst) {
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // 310P limits: kernel width <= 255, groups <= 65535, input/output width <= 4096.
+    if (w->ne[0] <= 0 || w->ne[0] > 255 || w->ne[1] <= 0 || w->ne[1] > 65535 ||
+        w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w) || w->view_src != nullptr || w->buffer == nullptr || w->buffer->context == nullptr || w->data == nullptr) {
+        return false;
+    }
+    if (!ggml_backend_buft_is_cann(w->buffer->buft) || w->buffer->iface.free_buffer != ggml_backend_cann_buffer_free_buffer) {
+        return false;
+    }
+    if (ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    if (x->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (x->ne[0] <= 0 || x->ne[0] > 4096 || dst->ne[1] <= 0 || dst->ne[1] > 4096) {
+        return false;
+    }
+    if (x->ne[0] != w->ne[0] - 1 + dst->ne[1] || x->ne[1] != w->ne[1] || dst->ne[0] != w->ne[1] ||
+        x->ne[2] != dst->ne[2] || x->ne[3] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    return x->ne[2] > 0;
+}
+
+static std::unique_ptr<ggml_cann_ssm_conv_cache_entry> ggml_cann_ssm_conv_cache_build(ggml_backend_cann_context & ctx, const ggml_tensor * weight) {
+    const int64_t nc = weight->ne[0];
+    const int64_t nr = weight->ne[1];
+    int64_t shape[4] = { nr, 1, 1, nc };
+    int64_t steps[4] = { nc, nc, nc, 1 };
+
+    auto entry = std::make_unique<ggml_cann_ssm_conv_cache_entry>();
+    acl_int_array_ptr dims = ggml_cann_create_int_array(shape, 4);
+    if (!dims) {
+        return nullptr;
+    }
+    uint64_t count = 0;
+    if (aclnnCalculateConvolutionWeightSize(dims.get(), false, nr, ACL_FLOAT16, &count) != 0) {
+        return nullptr;
+    }
+    if (count == 0 || count > (uint64_t) SIZE_MAX / 2) {
+        return nullptr;
+    }
+    void * data = nullptr;
+    if (aclrtMalloc(&data, (size_t) (count * 2), ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+        return nullptr;
+    }
+    entry->data = data;
+
+    acl_tensor_ptr raw(aclCreateTensor(shape, 4, ACL_FLOAT, steps, 0, ACL_FORMAT_NCHW, shape, 4, weight->data));
+    if (!raw) {
+        return nullptr;
+    }
+    entry->weight_desc.reset(aclCreateTensor(shape, 4, ACL_FLOAT16, steps, 0, ACL_FORMAT_NCHW, shape, 4, data));
+    if (!entry->weight_desc) {
+        return nullptr;
+    }
+
+    uint64_t workspace_size = 0;
+    aclOpExecutor * executor = nullptr;
+    if (aclnnTransConvolutionWeightGetWorkspaceSize(raw.get(), false, nr, entry->weight_desc.get(), &workspace_size, &executor) != 0) {
+        return nullptr;
+    }
+    // GetWorkspaceSize transfers the executor to the caller; only the second call consumes it.
+    // The checked pool allocation keeps a failure here from returning with a live executor.
+    ggml_cann_pool_alloc workspace_allocator(ctx.pool());
+    if (workspace_size > 0) {
+        workspace_allocator.alloc((size_t) workspace_size);
+    }
+    aclnnStatus status = aclnnTransConvolutionWeight(workspace_allocator.get(), workspace_size, executor, ctx.stream());
+    ACL_CHECK(aclrtSynchronizeStream(ctx.stream()));
+    if (status != 0) {
+        return nullptr;
+    }
+
+    entry->weight_data = weight->data;
+    return entry;
+}
+
+static bool ggml_cann_ssm_conv_cached(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    ggml_tensor * x = dst->src[0];
+    ggml_tensor * w = dst->src[1];
+    if (!ggml_cann_ssm_conv_cache_supported(x, w, dst)) {
+        return false;
+    }
+
+    ggml_backend_cann_buffer_context * owner = (ggml_backend_cann_buffer_context *) w->buffer->context;
+    if (owner->device != ctx.device) {
+        return false;
+    }
+    ggml_cann_set_device(owner->device);
+
+    std::lock_guard<std::mutex> lock(owner->ssm_conv_cache_mutex);
+    auto it = owner->ssm_conv_cache.find(w);
+    if (it != owner->ssm_conv_cache.end() && it->second->weight_data != w->data) {
+        ACL_CHECK(aclrtSynchronizeDevice());
+        owner->ssm_conv_cache.erase(it);
+        it = owner->ssm_conv_cache.end();
+    }
+    if (it == owner->ssm_conv_cache.end()) {
+        std::unique_ptr<ggml_cann_ssm_conv_cache_entry> entry = ggml_cann_ssm_conv_cache_build(ctx, w);
+        if (!entry) {
+            return false;
+        }
+        auto inserted = owner->ssm_conv_cache.emplace(w, std::move(entry));
+        it = inserted.first;
+    }
+
+    const int64_t nr  = w->ne[1];
+    const int64_t ncs = x->ne[0];
+    const int64_t n_s = x->ne[2];
+    const int64_t n_t = dst->ne[1];
+    int64_t x_shape[4] = { n_s, nr, 1, ncs };
+    int64_t y_shape[4] = { n_s, nr, 1, n_t };
+    auto stride = [](const ggml_tensor * t, int i) -> int64_t {
+        return (int64_t) (t->nb[i] / sizeof(float));
+    };
+    int64_t x_strides[4] = { stride(x, 2), stride(x, 1), stride(x, 1), stride(x, 0) };
+    int64_t y_strides[4] = { stride(dst, 2), stride(dst, 0), stride(dst, 2), stride(dst, 1) };
+
+    acl_tensor_ptr input(aclCreateTensor(x_shape, 4, ACL_FLOAT, x_strides, 0, ACL_FORMAT_NCHW, x_shape, 4, x->data));
+    acl_tensor_ptr output(aclCreateTensor(y_shape, 4, ACL_FLOAT, y_strides, 0, ACL_FORMAT_NCHW, y_shape, 4, dst->data));
+    if (!input || !output) {
+        return false;
+    }
+
+    int64_t ones[2] = { 1, 1 };
+    int64_t zeros[2] = { 0, 0 };
+    acl_int_array_ptr one = ggml_cann_create_int_array(ones, 2);
+    acl_int_array_ptr zero = ggml_cann_create_int_array(zeros, 2);
+    if (!one || !zero) {
+        return false;
+    }
+
+    GGML_CANN_CALL_ACLNN_OP(ctx, Convolution,
+                            input.get(), it->second->weight_desc.get(), nullptr,
+                            one.get(), zero.get(), one.get(), false, zero.get(), nr, output.get(), 1);
+    return true;
+}
+#endif
+
 /**
  * @brief Computes the forward operation for a given tensor using CANN
  * operations.
@@ -2018,6 +2224,11 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
             break;
 #endif
         case GGML_OP_SSM_CONV:
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+            if (ggml_cann_ssm_conv_cached(ctx, dst)) {
+                break;
+            }
+#endif
             ggml_cann_ssm_conv(ctx, dst);
             break;
         case GGML_OP_CUMSUM:
@@ -2097,6 +2308,11 @@ static void ggml_backend_cann_set_tensor_async(ggml_backend_t backend,
     GGML_ASSERT(buf->buft == ggml_backend_cann_buffer_type(cann_ctx->device) && "unsupported buffer type");
     GGML_ASSERT(!ggml_is_quantized(tensor->type));
 
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    ggml_backend_cann_buffer_context * ssm_buf_ctx = (ggml_backend_cann_buffer_context *) buf->context;
+    ssm_buf_ctx->clear_ssm_conv_cache();
+#endif
+
     ACL_CHECK(aclrtMemcpyAsync((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE,
                                cann_ctx->stream()));
 }
@@ -2162,6 +2378,10 @@ static bool ggml_backend_cann_cpy_tensor_async(ggml_backend_t      backend_src,
     if (copy_size == 0) {
         return true;
     }
+#if defined(GGML_CANN_SSM_CONV_WEIGHT_CACHE)
+    ggml_backend_cann_buffer_context * ssm_dst_ctx = (ggml_backend_cann_buffer_context *) buf_dst->context;
+    ssm_dst_ctx->clear_ssm_conv_cache();
+#endif
     if (backend_src != backend_dst) {
 #ifdef ASCEND_310P
         // TODO: Support 310p P2P copy

@@ -5,11 +5,13 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 static size_t align_up(size_t x, size_t align) {
@@ -918,8 +920,190 @@ static bool test_async_copy(ggml_backend_dev_t dev) {
     return true;
 }
 
+static bool ssm_conv_compute(ggml_backend_t backend, ggml_cgraph * graph, ggml_tensor * out, std::vector<float> & result) {
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    ggml_backend_synchronize(backend);
+    result.resize((size_t) ggml_nelements(out));
+    ggml_backend_tensor_get(out, result.data(), 0, result.size() * sizeof(float));
+    return true;
+}
+
+static bool ssm_conv_result_close(const char * stage, int iter, const std::vector<float> & got, const std::vector<float> & expected, bool report = true) {
+    if (got.size() != expected.size()) {
+        if (report) {
+            fprintf(stderr, "ssm conv weight buffer: iter=%d stage=%s size got=%zu expected=%zu\n",
+                    iter, stage, got.size(), expected.size());
+        }
+        return false;
+    }
+    for (size_t i = 0; i < got.size(); i++) {
+        if (!std::isfinite(got[i]) || !std::isfinite(expected[i])) {
+            if (report) {
+                fprintf(stderr, "ssm conv weight buffer: iter=%d stage=%s index=%zu non-finite got=%g expected=%g\n",
+                        iter, stage, i, got[i], expected[i]);
+            }
+            return false;
+        }
+        if (std::fabs(got[i] - expected[i]) > 1e-4f * (1.0f + std::fabs(expected[i]))) {
+            if (report) {
+                fprintf(stderr, "ssm conv weight buffer: iter=%d stage=%s index=%zu got=%g expected=%g\n",
+                        iter, stage, i, got[i], expected[i]);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ssm_conv_result_close_expect(const char * stage, const std::vector<float> & got, const std::vector<float> & expected, bool wanted) {
+    const bool actual = ssm_conv_result_close(stage, -1, got, expected, false);
+    if (actual != wanted) {
+        fprintf(stderr, "ssm conv result close self-test: stage=%s wanted=%s actual=%s\n",
+                stage, wanted ? "accept" : "reject", actual ? "accept" : "reject");
+        return false;
+    }
+    return true;
+}
+
+static bool test_ssm_conv_result_close() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<float> finite = { 1.0f };
+    const std::vector<float> neg    = { -1.0f };
+    bool ok = true;
+    ok = ssm_conv_result_close_expect("finite equal", finite, finite, true) && ok;
+    ok = ssm_conv_result_close_expect("finite within tolerance", { 1.0001f }, finite, true) && ok;
+    ok = ssm_conv_result_close_expect("finite positive excess", { 1.001f }, finite, false) && ok;
+    ok = ssm_conv_result_close_expect("finite negative excess", { 0.999f }, finite, false) && ok;
+    ok = ssm_conv_result_close_expect("finite negative within tolerance", { -1.0001f }, neg, true) && ok;
+    ok = ssm_conv_result_close_expect("finite negative-direction excess", { -1.001f }, neg, false) && ok;
+    ok = ssm_conv_result_close_expect("got NaN", { nan }, finite, false) && ok;
+    ok = ssm_conv_result_close_expect("expected NaN", finite, { nan }, false) && ok;
+    ok = ssm_conv_result_close_expect("got +Inf", { inf }, finite, false) && ok;
+    ok = ssm_conv_result_close_expect("got -Inf", { -inf }, finite, false) && ok;
+    ok = ssm_conv_result_close_expect("expected +Inf", finite, { inf }, false) && ok;
+    ok = ssm_conv_result_close_expect("expected -Inf", finite, { -inf }, false) && ok;
+    ok = ssm_conv_result_close_expect("both +Inf", { inf }, { inf }, false) && ok;
+    ok = ssm_conv_result_close_expect("both -Inf", { -inf }, { -inf }, false) && ok;
+    ok = ssm_conv_result_close_expect("both NaN", { nan }, { nan }, false) && ok;
+    if (!ok) {
+        fprintf(stderr, "ssm conv result close self-test FAILED\n");
+        return false;
+    }
+    printf("SSM_CONV result_close self-test PASSED\n");
+    return true;
+}
+
+static bool test_ssm_conv_weight_buffer(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return false;
+    }
+
+    const int64_t nc = 4;
+    const int64_t nr = 8192;
+    const int64_t n_t = 1;
+    const size_t w_count = (size_t) nc * nr;
+    const size_t x_count = (size_t) (nc - 1 + n_t) * nr;
+
+    std::vector<float> w0(w_count), w1(w_count), w2(w_count), x_data(x_count);
+    for (size_t i = 0; i < w_count; i++) {
+        w0[i] = 0.05f * (float) ((int) (i % 37) - 18);
+        w1[i] = 0.05f * (float) ((int) ((i * 7 + 5) % 41) - 20);
+        w2[i] = 0.05f * (float) ((int) ((i * 13 + 1) % 43) - 21);
+    }
+    for (size_t i = 0; i < x_count; i++) {
+        x_data[i] = 0.03f * (float) ((int) ((i * 11 + 3) % 31) - 15);
+    }
+
+    for (int iter = 0; iter < 2; iter++) {
+        ggml_init_params params = {
+            ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2 + 1024,
+            nullptr,
+            true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_context_ptr wctx(ggml_init(params));
+        ggml_context_ptr rctx(ggml_init(params));
+        if (!ctx || !wctx || !rctx) {
+            return false;
+        }
+
+        ggml_tensor * w_cache = ggml_new_tensor_2d(wctx.get(), GGML_TYPE_F32, nc, nr);
+        ggml_tensor * w_ref   = ggml_new_tensor_2d(rctx.get(), GGML_TYPE_F32, nc, nr);
+        ggml_tensor * x       = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, nc - 1 + n_t, nr, 1);
+        ggml_tensor * y_cache = ggml_ssm_conv(ctx.get(), x, w_cache);
+        ggml_tensor * y_ref   = ggml_ssm_conv(ctx.get(), x, w_ref);
+        if (!y_cache || !y_ref) {
+            return false;
+        }
+        if (!ggml_backend_supports_op(backend.get(), y_cache) || !ggml_backend_supports_op(backend.get(), y_ref)) {
+            return true;
+        }
+
+        ggml_cgraph * g_cache = ggml_new_graph(ctx.get());
+        ggml_cgraph * g_ref   = ggml_new_graph(ctx.get());
+        if (!g_cache || !g_ref) {
+            return false;
+        }
+        ggml_build_forward_expand(g_cache, y_cache);
+        ggml_build_forward_expand(g_ref, y_ref);
+
+        ggml_backend_buffer_ptr w_cache_buf(ggml_backend_alloc_ctx_tensors(wctx.get(), backend.get()));
+        ggml_backend_buffer_ptr w_ref_buf(ggml_backend_alloc_ctx_tensors(rctx.get(), backend.get()));
+        ggml_backend_buffer_ptr ctx_buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        if (!w_cache_buf || !w_ref_buf || !ctx_buf) {
+            return false;
+        }
+        ggml_backend_buffer_set_usage(w_cache_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_set_usage(w_ref_buf.get(), GGML_BACKEND_BUFFER_USAGE_ANY);
+
+        ggml_backend_tensor_set(w_cache, w0.data(), 0, w0.size() * sizeof(float));
+        ggml_backend_tensor_set(w_ref, w0.data(), 0, w0.size() * sizeof(float));
+        ggml_backend_tensor_set(x, x_data.data(), 0, x_data.size() * sizeof(float));
+
+        std::vector<float> got, expected;
+        if (!ssm_conv_compute(backend.get(), g_cache, y_cache, got) ||
+            !ssm_conv_compute(backend.get(), g_ref, y_ref, expected) ||
+            !ssm_conv_result_close("first compute", iter, got, expected)) {
+            return false;
+        }
+        if (!ssm_conv_compute(backend.get(), g_cache, y_cache, got) ||
+            !ssm_conv_compute(backend.get(), g_ref, y_ref, expected) ||
+            !ssm_conv_result_close("repeat compute", iter, got, expected)) {
+            return false;
+        }
+
+        ggml_backend_tensor_set(w_cache, w1.data(), 0, w1.size() * sizeof(float));
+        ggml_backend_tensor_set(w_ref, w1.data(), 0, w1.size() * sizeof(float));
+        if (!ssm_conv_compute(backend.get(), g_cache, y_cache, got) ||
+            !ssm_conv_compute(backend.get(), g_ref, y_ref, expected) ||
+            !ssm_conv_result_close("set_tensor", iter, got, expected)) {
+            return false;
+        }
+
+        ggml_backend_tensor_set_async(backend.get(), w_cache, w2.data(), 0, w2.size() * sizeof(float));
+        ggml_backend_tensor_set_async(backend.get(), w_ref, w2.data(), 0, w2.size() * sizeof(float));
+        ggml_backend_synchronize(backend.get());
+        if (!ssm_conv_compute(backend.get(), g_cache, y_cache, got) ||
+            !ssm_conv_compute(backend.get(), g_ref, y_ref, expected) ||
+            !ssm_conv_result_close("set_tensor_async", iter, got, expected)) {
+            return false;
+        }
+        if (!ssm_conv_compute(backend.get(), g_cache, y_cache, got) ||
+            !ssm_conv_compute(backend.get(), g_ref, y_ref, expected) ||
+            !ssm_conv_result_close("reuse after async", iter, got, expected)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
+    const bool close_ok = test_ssm_conv_result_close();
 
     // run the unified test set on each backend buffer type
     const size_t n_devs = ggml_backend_dev_count();
@@ -930,7 +1114,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft) && test_async_copy(dev);
+        const bool ok = test_buft(buft) && test_async_copy(dev) && test_ssm_conv_weight_buffer(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;
@@ -944,5 +1128,5 @@ int main() {
     const bool mock_ok = test_buft(mock_buft()) && test_mock();
     printf("MOCK %s\n", mock_ok ? "PASSED" : "FAILED");
 
-    return n_ok == n_devs && mock_ok ? 0 : 1;
+    return n_ok == n_devs && mock_ok && close_ok ? 0 : 1;
 }

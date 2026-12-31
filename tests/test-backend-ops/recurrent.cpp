@@ -13,18 +13,23 @@ struct test_ssm_conv : public test_case {
     const std::array<int64_t, 4> ne_b;
     const bool non_cont;
     const int64_t off; // a and b start off and 2*off elements into their tensors
+    const bool weights;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, ne_a, ne_b, non_cont, off);
+        return VARS_TO_STR6(type, ne_a, ne_b, non_cont, off, weights);
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1},
-            bool non_cont = false, int64_t off = 0)
-        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont), off(off) {}
+            bool non_cont = false, int64_t off = 0, bool weights = false)
+        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont), off(off), weights(weights) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * a;
         if (non_cont) {
             ggml_tensor * a_full = ggml_new_tensor_4d(ctx, type, ne_a[0], ne_a[1], 2 * ne_a[2], ne_a[3]);
@@ -32,15 +37,21 @@ struct test_ssm_conv : public test_case {
         } else {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         }
-        ggml_tensor * b   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        ggml_context * ctx_b = weights ? ctx_weights : ctx;
+        GGML_ASSERT(ctx_b);
+        ggml_tensor * b   = ggml_new_tensor(ctx_b, GGML_TYPE_F32, 4, ne_b.data());
         if (off) {
             ggml_tensor * a_full = ggml_new_tensor_1d(ctx, type, ggml_nelements(a) + off);
-            ggml_tensor * b_full = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(b) + 2 * off);
+            ggml_tensor * b_full = ggml_new_tensor_1d(ctx_b, GGML_TYPE_F32, ggml_nelements(b) + 2 * off);
             a = ggml_view_3d(ctx, a_full, ne_a[0], ne_a[1], ne_a[2], a->nb[1], a->nb[2], off * a->nb[0]);
-            b = ggml_view_2d(ctx, b_full, ne_b[0], ne_b[1], b->nb[1], 2 * off * b->nb[0]);
+            b = ggml_view_2d(ctx_b, b_full, ne_b[0], ne_b[1], b->nb[1], 2 * off * b->nb[0]);
         }
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
+    }
+
+    bool use_weight_context() override {
+        return weights;
     }
 };
 
@@ -564,6 +575,14 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32,  {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, false, 1));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, false, 1));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 3, 1024, 2, 1}, {3, 1024, 1, 1}, false, 1));
+
+    // weight reuse: multi-shape, usage fallback, and view fallback
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 4, 8192, 1, 1}, {4, 8192, 1, 1}, false, 0, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 4, 4096, 1, 1}, {4, 4096, 1, 1}, false, 0, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 4, 1536, 1, 1}, {4, 1536, 1, 1}, false, 0, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 - 1 + 4, 1024, 1, 1}, {3, 1024, 1, 1}, false, 0, true));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 4, 8192, 1, 1}, {4, 8192, 1, 1}, false, 0, false));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 4, 1536, 1, 1}, {4, 1536, 1, 1}, false, 1, true));
 
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
