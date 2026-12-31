@@ -13,7 +13,7 @@
 #include <cstdint>
 
 typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, const char * __restrict__ x_gate, int * x_tile,
-    const int kbx0, const int i_max, const int stride);
+    const int64_t kbx0, const int i_max, const int stride);
 typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
 
 #include "mmq-load-tiles.cuh"
@@ -368,7 +368,7 @@ static __global__ void mul_mat_q_kq_pipe_moe(
     auto begin_tile = [&]() {
         if (!p_done) {
             const int it = p_spec.w, expert = p_spec.x, col_low = p_spec.y, col_high = p_spec.z;
-            const int offset_x = expert*stride_expert_x + it*I_dst*stride_row_x; // in blocks
+            const int64_t offset_x = (int64_t) expert*stride_expert_x + (int64_t) it*I_dst*stride_row_x; // in blocks
 #pragma unroll
             for (int k = 0; k < X_ITERS; ++k) {
                 const int c = min(tid + k*256, X_CHUNKS - 1);
@@ -482,12 +482,12 @@ static __global__ void mul_mat_q_kq_pipe_moe(
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
-        const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
+        const char * __restrict__ x, const char * __restrict__ x_gate, const int64_t offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, void * __restrict__ dst, const int64_t offset_dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
+        const int tile_x_i_max, const int tile_y_j_sup, const int64_t kb0_start, const int64_t kb0_stop, const ggml_type type_dst) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -727,7 +727,7 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I_dst - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
+        const int64_t offset_x = (int64_t) fastdiv(wt, sample_ratio)*stride_sample_x + (int64_t) fastdiv(zt, channel_ratio)*stride_channel_x + (int64_t) it*I_dst*stride_row_x;
 
         // With ids the NVFP4 weight scales are per expert.
         const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
@@ -807,7 +807,7 @@ static __global__ void mul_mat_q(
 
         const int tile_x_i_max = nrows_x - it*I - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int64_t offset_x = (int64_t) fastdiv(wt, sample_ratio)*stride_sample_x + (int64_t) fastdiv(zt, channel_ratio)*stride_channel_x + (int64_t) it*I*stride_row_x;
 
         const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 
@@ -875,7 +875,7 @@ static __global__ void mul_mat_q(
 
     const int tile_x_i_max = nrows_x - it*I - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    const int64_t offset_x = (int64_t) fastdiv(wt, sample_ratio)*stride_sample_x + (int64_t) fastdiv(zt, channel_ratio)*stride_channel_x + (int64_t) it*I*stride_row_x;
 
     const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
 

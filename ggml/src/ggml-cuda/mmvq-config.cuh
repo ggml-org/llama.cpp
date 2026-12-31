@@ -5,7 +5,7 @@
 #include "quantize-types.cuh"
 #include "vecdotq.cuh"
 
-typedef float (*ggml_cuda_mmvq_vec_dot_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
+typedef float (*ggml_cuda_mmvq_vec_dot_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs);
 
 enum ggml_cuda_mmvq_k_mode {
     GGML_CUDA_MMVQ_K_DEFAULT,
