@@ -899,6 +899,36 @@ static void test_expressions(testing & t) {
         "slice indices must be integers or None"
     );
 
+    test_template_error(t, "slice float step",
+        "{{ 'abcdef'[::1.5] }}",
+        "slice indices must be integers or None"
+    );
+
+    if (!g_python_mode) {
+        test_template(t, "slice builtin direct calls",
+            "{{ 'abcdef'.slice(3) }}|{{ 'abcdef'|slice(1, 3) }}|{{ 'abcdef'.slice(none, none, -1) }}|"
+            "{{ [1, 2, 3].slice(2)|string }}|{{ [1, 2, 3]|slice(1, 3)|string }}|"
+            "{{ [1, 2, 3].slice(none, -1, -1)|string }}",
+            json::object(),
+            "abc|bc|fedcba|[1, 2]|[2, 3]|[]"
+        );
+    }
+
+    test_template_error(t, "slice rejects keyword arguments",
+        "{{ 'abcdef'.slice(stop=2) }}",
+        "unexpected keyword argument 'stop'"
+    );
+
+    test_template_error(t, "slice filter rejects keyword step",
+        "{{ 'abcdef'|slice(1, step=2) }}",
+        "unexpected keyword argument 'step'"
+    );
+
+    test_template_error(t, "slice missing arguments",
+        "{{ 'abcdef'.slice() }}",
+        "expected between 2 and 4 arguments"
+    );
+
     test_template(t, "arithmetic",
         "{{ (a + b) * c }}",
         {{"a", 2}, {"b", 3}, {"c", 4}},
