@@ -168,8 +168,10 @@ kernel void kernel_flash_attn_ext_vec(
         }
     }
 
-    // zero out shared memory SH
-    for (short i = tiisg; i < SH/4; i += NW) {
+    // zero out shared memory SH (SH is in halfs; each s4_t spans sizeof(s4_t)/sizeof(half) halfs)
+    constexpr short SH4 = SH / (sizeof(s4_t)/sizeof(half));
+    static_assert(SH % (sizeof(s4_t)/sizeof(half)) == 0, "SH must be divisible by s4_t half count");
+    for (short i = tiisg; i < SH4; i += NW) {
         ss4[i] = (s4_t) 0.0f;
     }
 
@@ -428,6 +430,11 @@ kernel void kernel_flash_attn_ext_vec(
                             mqk[qq][cc] = simd_shuffle(mqk[qq][cc], NL*ty);
                         }
                     }
+                }
+
+                if (NE > 1) {
+                    // ensure cross-lane sm[qq*C + tiisg] writes are visible to sm[qq*C + NE*tx + ty] reads
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
 
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
