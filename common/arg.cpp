@@ -1402,7 +1402,7 @@ bool common_arg_utils::is_autoy(const std::string & value) {
 // example:
 //    input:  value1,"value, with, commas","value with ""escaped"" quotes",value4
 //    output: [value1] [value, with, commas] [value with "escaped" quotes] [value4]
-static std::vector<std::string> parse_csv_row(const std::string& input) {
+std::vector<std::string> common_arg_utils::parse_csv_row(const std::string & input) {
     std::vector<std::string> fields;
     std::string field;
     bool in_quotes = false;

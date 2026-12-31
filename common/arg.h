@@ -109,6 +109,7 @@ struct common_arg {
 };
 
 namespace common_arg_utils {
+    std::vector<std::string> parse_csv_row(const std::string & input);
     bool is_truthy(const std::string & value);
     bool is_falsey(const std::string & value);
     bool is_autoy(const std::string & value);
