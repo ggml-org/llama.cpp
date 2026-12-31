@@ -2979,6 +2979,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     ggml_tensor * embd0 = nullptr;
     ggml_tensor * embd1 = nullptr;
     ggml_tensor * embd2 = nullptr;
+    // row scales of embd0 and embd2, for the types that need them
+    ggml_tensor * embd0_s = nullptr;
+    ggml_tensor * embd2_s = nullptr;
 
     // construct the input tensors
     {
@@ -3005,14 +3008,27 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     {
+        // the scales of the rows of the table
+        ggml_tensor * scale = get_weight_scale(tok_embd);
+        auto get_scales = [&](ggml_tensor * ids) -> ggml_tensor * {
+            if (scale == nullptr || ggml_is_scalar(scale)) {
+                return nullptr;
+            }
+            ggml_tensor * res = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, scale, 1, scale->ne[0]), ids);
+            ggml_build_forward_order(gf, res);
+            return res;
+        };
+
         embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
+        embd0_s = get_scales(inp->tokens);
 
         embd1 = inp->embd;
 
         if (has_mixed) {
             embd2 = ggml_get_rows(ctx0, tok_embd, inp->mixed_tokens);
             ggml_build_forward_order(gf, embd2);
+            embd2_s = get_scales(inp->mixed_tokens);
         }
     }
 
@@ -3022,7 +3038,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // helper for extracting token embeddings with lora and padding
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
-    auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
+    auto build_tok = [&](ggml_tensor * cur, ggml_tensor * cur_s, ggml_tensor * ids) {
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
@@ -3032,6 +3048,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
                     cur = ggml_mul(ctx0, cur, it->second.signs);
                 }
             }
+        }
+        if (cur_s) {
+            cur = ggml_mul(ctx0, cur, cur_s);
         }
 
         // apply lora for embedding tokens if needed
@@ -3066,7 +3085,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     std::array<ggml_tensor *, 3> inps = {};
 
     // token embeddings path (ubatch.token != nullptr)
-    inps[0] = build_tok(embd0, inp->tokens);
+    inps[0] = build_tok(embd0, embd0_s, inp->tokens);
 
     // vector embeddings path
     inps[1] = embd1;
@@ -3083,7 +3102,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         cb(inp->mixed_embd, "inp_mixed_embd", -1);
         ggml_set_input(inp->mixed_embd);
 
-        ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
+        ggml_tensor * embd_mixed = build_tok(embd2, embd2_s, inp->mixed_tokens);
         if (backend_embd) {
             inps[2] = ggml_set_rows(ctx0, inp->mixed_embd, embd_mixed, inp->mixed_slots);
         }

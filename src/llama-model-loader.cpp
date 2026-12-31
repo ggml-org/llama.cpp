@@ -1299,6 +1299,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 tn.str().c_str(), ggml_type_name(t_meta->type)));
         }
 
+        // the scales of an EQ weight are only read once, to make its w_scales tensor
+        if (tn.suffix != nullptr && (strcmp(tn.suffix, "row_scale") == 0 || (strcmp(tn.suffix, "scale") == 0 &&
+                get_tensor_meta(LLM_TN_IMPL(tn.arch, tn.tensor, "row_scale", tn.bid, tn.xid).str().c_str()) != nullptr))) {
+            return ggml_backend_cpu_buffer_type();
+        }
+
         // the scale is a source of the matmul, so it goes where the weight is
         if (is_matmul_scale) {
             const auto it = matmul_weight_bufts.find(LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str());

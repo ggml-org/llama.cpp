@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "vec.h"
 #include "ggml-quants.h"
+#include "ggml-eq.h"
 #include "quants.h"
 
 #include "arch-fallback.h"
@@ -520,6 +521,72 @@ void ggml_vec_dot_q8_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 
     *s = sumf;
 }
+
+// EQ1..EQ8 x Q8_0, one Q8_0 block per word, see ggml-eq.h
+static inline int ggml_eq_dot_i8(const int8_t * GGML_RESTRICT q, const int8_t * GGML_RESTRICT y) {
+#if defined(__AVX2__)
+    const __m256i vq  = _mm256_loadu_si256((const __m256i *) q);
+    const __m256i vy  = _mm256_loadu_si256((const __m256i *) y);
+    // |q| <= 120 and |y| <= 127: a pair of products fits in 16 bits
+    const __m256i p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(vq, vq), _mm256_sign_epi8(vy, vq));
+    const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+    const __m128i s4  = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+    const __m128i s2  = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+    return _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 1)));
+#else
+    int sum = 0;
+    for (int j = 0; j < 32; ++j) {
+        sum += q[j]*y[j];
+    }
+    return sum;
+#endif
+}
+
+static void ggml_vec_dot_eq_q8_0(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int bits) {
+    assert(n % QK_EQ == 0);
+    const uint8_t    * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    const int    planes0    = bits <= 4 ? bits : 4;
+    const int    planes1    = bits - planes0;
+    const size_t block_size = GGML_EQ_BLOCK_SIZE(bits);
+
+    float sumf = 0.0f;
+    for (int i = 0; i < n/QK_EQ; ++i, x += block_size, y += 8) {
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        for (int g = 0; g < 8; ++g) {
+            const float d = GGML_CPU_FP16_TO_FP32(y[g].d);
+            int8_t q[32];
+            ggml_eq_decode_word(x, planes0, g, q);
+            sum0 += d*ggml_eq_dot_i8(q, y[g].qs);
+            if (planes1) {
+                ggml_eq_decode_word(x + GGML_EQ_BANK1, planes1, g, q);
+                sum1 += d*ggml_eq_dot_i8(q, y[g].qs);
+            }
+        }
+        if (planes1) {
+            sum0 += sum1*ggml_eq_scale(x[GGML_EQ_BANK1])/(float) (64 << planes1);
+        }
+        sumf += sum0*ggml_eq_scale(x[0]);
+    }
+    *s = sumf;
+}
+
+#define GGML_VEC_DOT_EQ(bits) \
+void ggml_vec_dot_eq##bits##_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) { \
+    assert(nrc == 1); \
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs); \
+    ggml_vec_dot_eq_q8_0(n, s, vx, vy, bits); \
+}
+GGML_VEC_DOT_EQ(1)
+GGML_VEC_DOT_EQ(2)
+GGML_VEC_DOT_EQ(3)
+GGML_VEC_DOT_EQ(4)
+GGML_VEC_DOT_EQ(5)
+GGML_VEC_DOT_EQ(6)
+GGML_VEC_DOT_EQ(7)
+GGML_VEC_DOT_EQ(8)
 
 // PTQ1_0 x Q8_0. The trits are stored base-3 interleaved rather than in element
 // order, so decode a block into element order first using the same traversal as

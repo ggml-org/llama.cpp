@@ -120,7 +120,21 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
         }
     }
 
-    if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
+    if (ggml_is_eq(tensor->type)) {
+        // there is no quantizer: all bit patterns are valid blocks, except for the scales
+        const size_t type_size = ggml_type_size(tensor->type);
+        std::vector<uint8_t> dataq(ggml_row_size(tensor->type, nels));
+        std::default_random_engine gen(std::random_device{}());
+        std::uniform_int_distribution<int> byte(0, 255);
+        for (size_t i = 0; i < dataq.size(); i++) {
+            dataq[i] = (uint8_t) byte(gen);
+            const size_t j = i % type_size;
+            if (j == 0 || (j == 134 && tensor->type >= GGML_TYPE_EQ5)) {
+                dataq[i] = 0x28 + dataq[i] % 32; // 0.03 to 0.5
+            }
+        }
+        ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
+    } else if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
     } else if (ggml_is_quantized(tensor->type) || ggml_needs_scale(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);

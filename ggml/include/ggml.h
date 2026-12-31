@@ -261,7 +261,16 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        // Magnitude Elastic, GGUF files store these as 10100 + bits
+        GGML_TYPE_EQ1     = 144,
+        GGML_TYPE_EQ2     = 145,
+        GGML_TYPE_EQ3     = 146,
+        GGML_TYPE_EQ4     = 147,
+        GGML_TYPE_EQ5     = 148,
+        GGML_TYPE_EQ6     = 149,
+        GGML_TYPE_EQ7     = 150,
+        GGML_TYPE_EQ8     = 151,
+        GGML_TYPE_COUNT   = 152,
     };
 
     // [TAG_GGML_PREC]
@@ -609,7 +618,10 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
+    // Magnitude Elastic, GGML_TYPE_EQ1..GGML_TYPE_EQ8
+    GGML_API bool    ggml_is_eq      (enum ggml_type type);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+    GGML_API bool    ggml_is_eq(enum ggml_type type); // Magnitude Elastic, EQ1..EQ8
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);

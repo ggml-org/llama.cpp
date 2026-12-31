@@ -1018,6 +1018,25 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
     }
 
+    // Magnitude Elastic weights
+    for (int i = 0; i < 8; ++i) {
+        const ggml_type type = (ggml_type) (GGML_TYPE_EQ1 + i);
+        for (int64_t k : {256, 768, 1024, 2560}) {
+            for (int64_t m : {5, 17, 128, 1000}) {
+                for (int64_t n : {1, 2, 3, 4, 7, 70}) {
+                    test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+            // no m = n = 1: the error is relative to the result, and a single dot product can be close to 0
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1, 70, k, {1, 1}, {1, 1}));
+        }
+        for (int64_t n : {1, 5, 33}) {
+            for (int scale_gran : {1, 2}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 256, n, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
+            }
+        }
+    }
+
     std::default_random_engine rng(0);
     for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type));
@@ -2174,6 +2193,19 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+    }
+
+    // Magnitude Elastic weights: up, down and value projections, and the output, of Muse Glimmer
+    for (int i = 0; i < 5; ++i) {
+        const ggml_type type = (ggml_type) (GGML_TYPE_EQ1 + i);
+        for (int64_t n : {1, 2, 4, 6, 8, 512}) {
+            if (i == 4) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 256, n, 6656, {1, 1}, {1, 1}));
+                continue;
+            }
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 19968, n,  6656, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  6656, n, 19968, {1, 1}, {1, 1}));
         }
     }
 

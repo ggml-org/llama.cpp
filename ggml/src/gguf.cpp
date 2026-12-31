@@ -28,6 +28,9 @@
 #    define gguf_fseek fseeko
 #endif
 
+// EQ1..EQ8 are stored as 10101..10108
+static constexpr int32_t GGUF_TYPE_EQ_BASE = 10100;
+
 template <typename T>
 struct type_to_gguf_type;
 
@@ -719,6 +722,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             ok = ok && gr.read(type);
             if (!ok) {
                 break;
+            }
+
+            // Magnitude Elastic types have their own numbers in files
+            if (type > GGUF_TYPE_EQ_BASE && type <= GGUF_TYPE_EQ_BASE + 8) {
+                type = GGML_TYPE_EQ1 + (type - GGUF_TYPE_EQ_BASE - 1);
+            } else if (type >= GGML_TYPE_EQ1 && type <= GGML_TYPE_EQ8) {
+                type = -1;
             }
 
             // check that tensor type is within defined range
@@ -1489,7 +1499,8 @@ struct gguf_writer_base {
     }
 
     void write(const enum ggml_type & val) {
-        write(int32_t(val));
+        const bool is_eq = val >= GGML_TYPE_EQ1 && val <= GGML_TYPE_EQ8;
+        write(int32_t(is_eq ? GGUF_TYPE_EQ_BASE + 1 + (val - GGML_TYPE_EQ1) : val));
     }
 
     void write(const enum gguf_type & val) {

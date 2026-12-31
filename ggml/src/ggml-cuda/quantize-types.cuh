@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "ggml-eq.h"
 
 template <ggml_type type>
 struct ggml_cuda_type_traits;
@@ -43,6 +44,20 @@ struct ggml_cuda_type_traits<GGML_TYPE_TQ2_0> {
     static constexpr int qi = QI_TQ2_0;
     static constexpr int bs = sizeof(block_tq2_0);
 };
+
+// 32 bit words hold 32 values of one plane, they are decoded to 8 bit values
+template <int bits>
+struct ggml_cuda_type_traits_eq {
+    static constexpr int qk = QK_EQ;
+    static constexpr int qr = 4;
+    static constexpr int qi = 64;
+    static constexpr int bs = GGML_EQ_BLOCK_SIZE(bits);
+};
+
+template<> struct ggml_cuda_type_traits<GGML_TYPE_EQ1> : ggml_cuda_type_traits_eq<1> {};
+template<> struct ggml_cuda_type_traits<GGML_TYPE_EQ2> : ggml_cuda_type_traits_eq<2> {};
+template<> struct ggml_cuda_type_traits<GGML_TYPE_EQ3> : ggml_cuda_type_traits_eq<3> {};
+template<> struct ggml_cuda_type_traits<GGML_TYPE_EQ4> : ggml_cuda_type_traits_eq<4> {};
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {

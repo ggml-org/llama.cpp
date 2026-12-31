@@ -3727,6 +3727,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
 #endif // GGML_USE_MUSA
+                if (ggml_is_eq(a->type)) {
+                    // the EQ kernels need NVIDIA GPUs with 64 KiB of shared memory per block
+                    return op->op == GGML_OP_MUL_MAT && GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev >= GGML_CUDA_CC_VOLTA &&
+                        ggml_cuda_info().devices[dev_ctx->device].smpbo >= 64*1024 &&
+                        a->ne[2] == 1 && a->ne[3] == 1 && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                        (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_BF16);
+                }
                 switch (a->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:

@@ -2233,6 +2233,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    load_tensors_eq_scales();
     load_tensors_hadamard();
 
     return true;
@@ -2240,6 +2241,47 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+    // Magnitude files: all EQ weights are folded with the same block size and signs, and there is no list of names
+    uint32_t basis_version = 0;
+    if (ml.get_key("magnitude.input_basis.version", basis_version, false)) {
+        std::string kind;
+        ml.get_key("magnitude.input_basis.kind", kind);
+        uint32_t seed = 0x52485432;
+        ml.get_key("magnitude.input_basis.seed", seed, false);
+        if (basis_version != 1 || kind != "rht256" || seed != 0x52485432) {
+            throw std::runtime_error(format("unsupported magnitude.input_basis: version %u, kind %s, seed %u", basis_version, kind.c_str(), seed));
+        }
+        if (arch != LLM_ARCH_MUSE_GLIMMER) {
+            throw std::runtime_error(format("magnitude.input_basis: arch '%s' is not verified to apply the activation transform", llm_arch_name(arch)));
+        }
+        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for models with magnitude.input_basis, use -sm layer");
+        }
+
+        // bit i is set: the sign of input i (mod 256) is -1
+        static const uint32_t neg_mask[8] = {
+            0x20bc34d8, 0xf2b42b43, 0x7c172a2e, 0x06f6b8b3, 0x927e0481, 0xa67ba805, 0x2a8a92a0, 0x363bb1db,
+        };
+        for (const auto & [name, w] : ml.weights_map) {
+            if (!ggml_is_eq(w.tensor->type)) {
+                continue;
+            }
+            const uint32_t width = (uint32_t) w.tensor->ne[0];
+            auto & signs = hdmd.sign_data[width];
+            if (signs.empty()) {
+                signs.resize(width);
+                for (uint32_t i = 0; i < width; ++i) {
+                    signs[i] = (neg_mask[(i%256)/32] >> (i%32)) & 1 ? -1 : 1;
+                }
+            }
+            (name == "token_embd.weight" ? hdmd.inverse_blocks : hdmd.weight_blocks).emplace(name, 256);
+        }
+        if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
+            throw std::runtime_error("magnitude.input_basis: a tied output is not supported");
+        }
+        return;
+    }
+
     uint32_t hadamard_version = 0;
     ml.get_key(LLM_KV_PRISM_HADAMARD_TIED_OUTPUT, hdmd.tied_output, false);
     if (ml.get_key(LLM_KV_PRISM_HADAMARD_VERSION, hadamard_version, false)) {
@@ -2408,6 +2450,61 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         hdmd.weight_blocks.emplace("token_embd.weight", it->second);
     } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
+    }
+}
+
+void llama_model_base::load_tensors_eq_scales() {
+    std::map<ggml_backend_buffer_type_t, std::vector<const eq_scales *>> groups;
+    for (const auto & s : w_eq_scales) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(s.weight->buffer);
+        // CPU extra buffer types only accept tensors they can repack
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+        groups[buft].push_back(&s);
+    }
+
+    for (const auto & [buft, scales] : groups) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*scales.size(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create the context of the EQ weight scales");
+        }
+        std::vector<ggml_tensor *> tensors;
+        for (const auto * s : scales) {
+            ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, ggml_nelements(s->row_scale));
+            ggml_format_name(t, "%s (rows)", s->scale->name);
+            tensors.push_back(t);
+        }
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate the %s buffer of the EQ weight scales", ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        for (size_t i = 0; i < scales.size(); ++i) {
+            const size_t n = ggml_nelements(tensors[i]);
+            std::vector<ggml_fp16_t> rows(n);
+            std::vector<float>       data(n);
+            float scale;
+            ggml_backend_tensor_get(scales[i]->scale,     &scale,      0, sizeof(scale));
+            ggml_backend_tensor_get(scales[i]->row_scale, rows.data(), 0, n*sizeof(ggml_fp16_t));
+            ggml_fp16_to_fp32_row(rows.data(), data.data(), n);
+            for (float & x : data) {
+                x *= scale;
+            }
+            ggml_backend_tensor_set(tensors[i], data.data(), 0, n*sizeof(float));
+            w_scales.scale[scales[i]->weight] = tensors[i];
+        }
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
     }
 }
 
@@ -2589,6 +2686,24 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
+        return t;
+    }
+    const LLM_TN_IMPL tn_rows(tn.arch, tn.tensor, "row_scale", tn.bid, tn.xid);
+    if (const ggml_tensor * rows_meta = ml.get_tensor_meta(tn_rows.str().c_str())) {
+        // EQ weights: load_tensors_eq_scales makes the w_scales tensor out of these two
+        const int flags_s = flags & (TENSOR_SKIP | TENSOR_DUPLICATED);
+        ggml_tensor * s[2];
+        const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, "scale", tn.bid, tn.xid);
+        s[0] = ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn_s, {1}, flags_s);
+        s[1] = ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn_rows, {rows_meta->ne[0]}, flags_s);
+        if (t != nullptr) {
+            if (!ggml_is_eq(t->type) || s[0]->type != GGML_TYPE_F32 || s[1]->type != GGML_TYPE_F16 || s[1]->ne[0] != t->ne[1] || !ggml_is_matrix(t)) {
+                throw std::runtime_error(format("unexpected type or shape of the scales of %s", t->name));
+            }
+            w_eq_scales.push_back({ t, s[0], s[1] });
+        }
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;

@@ -10,6 +10,7 @@
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
+#include "ggml-eq.h"
 
 #ifdef GGML_USE_CPU_HBM
 #include <hbwmalloc.h>
@@ -942,6 +943,62 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
     },
+    [GGML_TYPE_EQ1] = {
+        .type_name                = "eq1",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq1,
+    },
+    [GGML_TYPE_EQ2] = {
+        .type_name                = "eq2",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq2,
+    },
+    [GGML_TYPE_EQ3] = {
+        .type_name                = "eq3",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(3),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq3,
+    },
+    [GGML_TYPE_EQ4] = {
+        .type_name                = "eq4",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(4),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq4,
+    },
+    [GGML_TYPE_EQ5] = {
+        .type_name                = "eq5",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(5),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq5,
+    },
+    [GGML_TYPE_EQ6] = {
+        .type_name                = "eq6",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(6),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq6,
+    },
+    [GGML_TYPE_EQ7] = {
+        .type_name                = "eq7",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(7),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq7,
+    },
+    [GGML_TYPE_EQ8] = {
+        .type_name                = "eq8",
+        .blck_size                = QK_EQ,
+        .type_size                = GGML_EQ_BLOCK_SIZE(8),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_eq8,
+    },
     [GGML_TYPE_PTQ1_0] = {
         .type_name                = "ptq1_0",
         .blck_size                = QK_PTQ1_0,
@@ -1384,6 +1441,10 @@ bool ggml_is_quantized(enum ggml_type type) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
     return type_traits[type].is_quantized;
+}
+
+bool ggml_is_eq(enum ggml_type type) {
+    return type >= GGML_TYPE_EQ1 && type <= GGML_TYPE_EQ8;
 }
 
 bool ggml_needs_scale(enum ggml_type type) {

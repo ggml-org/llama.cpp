@@ -3,6 +3,7 @@
 #include "common-float.cuh"
 #include "common-reduce.cuh"
 
+#include "eq.cuh"
 #include "mmq-config.cuh"
 #include "quantize-unpack.cuh"
 
@@ -1830,5 +1831,50 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
+    }
+}
+
+// Decode EQ1..EQ4 weights into Q8_0 SRAM layout (256 weights/block = MMQ_ITER_K).
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_eq(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    // this function is also instantiated for the other types, but not called
+    constexpr int planes      = type >= GGML_TYPE_EQ1 && type <= GGML_TYPE_EQ4 ? type - GGML_TYPE_EQ1 + 1 : 1;
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+    static_assert(MMQ_ITER_K == QK_EQ, "EQ MMQ assumes one block per iteration");
+
+    constexpr int  sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr bool staggered   = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+
+    // a thread decodes 2 of the 64 symbols of a block
+    constexpr int threads_per_row = 32;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const uint8_t * bxi = (const uint8_t *) x + (int64_t) (kbx0 + i*stride)*GGML_EQ_BLOCK_SIZE(planes);
+        const float     d   = ggml_cuda_eq_scale(bxi[0]);
+
+        int   * row   = x_qs + i*sram_stride;
+        float * row_d = x_df + i*sram_stride + (staggered ? (i/8)%4 : 0);
+
+        row[kqsx]                 = ggml_cuda_eq_decode_symbol<planes>(bxi, kqsx/8,                 kqsx % 8);
+        row[kqsx + MMQ_TILE_NE_K] = ggml_cuda_eq_decode_symbol<planes>(bxi, kqsx/8 + QK_EQ/64, kqsx % 8);
+        if (kqsx < 2*MMQ_TILE_NE_K/QI8_0) {
+            row_d[kqsx] = d;
+        }
     }
 }
