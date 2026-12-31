@@ -286,12 +286,13 @@ def get_base_tensor_name(lora_tensor_name: str) -> str:
 def normalize_fused_expert_lora(
     name: str, a: Tensor, b: Tensor, layout: dict[str, Any], hparams: dict[str, Any],
 ) -> tuple[str, Tensor, Tensor]:
-    if layout["lora_A_layout"] != "grouped_by_expert" or a.ndim != 2 or b.ndim != 2:
+    if layout.get("lora_A_layout") != "grouped_by_expert" or a.ndim != 2 or b.ndim != 2:
         raise ValueError(f"Unsupported fused expert LoRA layout for {name}")
 
     hidden = hparams["hidden_size"]
     intermediate = hparams["moe_intermediate_size"]
-    # PEFT saves nested parameter wrappers without the projection in the tensor name.
+    # The LoRA tensor name uses the parent module, not the targeted parameter name.
+    # The two standard fused expert projections have different in/out shapes.
     features = (b.shape[0], a.shape[1])
     if features == (2 * intermediate, hidden):
         projection = "gate_up_proj"
@@ -300,9 +301,19 @@ def normalize_fused_expert_lora(
     else:
         raise ValueError(f"Unexpected fused expert LoRA shapes for {name}: {a.shape}, {b.shape}")
 
-    parameter = layout["parameters"][projection]
-    experts = hparams["num_experts"]
-    if experts <= 0 or parameter["num_experts"] != experts or a.shape[0] != b.shape[1] or a.shape[0] < experts or a.shape[0] % experts:
+    parameters = layout.get("parameters") or {}
+    if projection not in parameters:
+        raise ValueError(f"Fused expert LoRA for {name} has {projection} factors, but the adapter config does not target that parameter")
+    parameter = parameters[projection]
+    experts = hparams.get("num_experts")
+    if (
+        not isinstance(experts, int)
+        or experts <= 0
+        or parameter.get("num_experts") != experts
+        or a.shape[0] != b.shape[1]
+        or a.shape[0] < experts
+        or a.shape[0] % experts
+    ):
         raise ValueError(f"Invalid expert count or rank for {name}: {a.shape}, {b.shape}")
 
     rank = a.shape[0] // experts
@@ -538,11 +549,34 @@ if __name__ == '__main__':
                             tensor_map[base_name] = PartialLoraTensor(B=tensor)
 
                 fused_expert_layout = lparams.get("unsloth_fused_expert_lora")
+                if fused_expert_layout is None:
+                    # PEFT uses the same packed layout for fused 3D expert parameters,
+                    # but adapter_config.json records only their names.
+                    target_parameters = lparams.get("target_parameters") or []
+                    projections = {
+                        path.rsplit(".", 1)[-1]
+                        for path in target_parameters
+                        if path.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
+                    }
+                    if projections:
+                        n_experts = self.hparams.get("num_experts")
+                        if n_experts is not None:
+                            fused_expert_layout = {
+                                "lora_A_layout": "grouped_by_expert",
+                                "lora_B_layout": "rank_major",
+                                "parameters": {
+                                    projection: {"num_experts": n_experts}
+                                    for projection in projections
+                                },
+                            }
+
                 for name, tensor in tensor_map.items():
                     assert tensor.A is not None
                     assert tensor.B is not None
                     a, b = tensor.A, tensor.B
-                    if fused_expert_layout is not None and name.endswith((".mlp.experts.weight", ".mlp.experts.base_layer.weight")):
+                    if fused_expert_layout is not None and name.endswith(
+                        (".mlp.experts.weight", ".mlp.experts.base_layer.weight")
+                    ):
                         name, a, b = normalize_fused_expert_lora(name, a, b, fused_expert_layout, self.hparams)
                     yield (name, cast(torch.Tensor, LoraTorchTensor(a, b)))
 
