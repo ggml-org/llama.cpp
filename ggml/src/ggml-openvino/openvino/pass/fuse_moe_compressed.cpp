@@ -118,16 +118,18 @@ ov::Output<ov::Node> slice_experts_dim1(const ov::Output<ov::Node> & tensor, int
     ov::Shape out_shape = shape;
     out_shape[1] = static_cast<size_t>(end - begin);
 
-    std::vector<uint8_t> out_data(shape[0] * static_cast<size_t>(end - begin) * row_bytes);
+    // The Constant shares the tensor: the pointer constructor would copy the whole buffer again
+    ov::Tensor out(type, out_shape);
+    auto * dst = static_cast<uint8_t *>(out.data());
     const auto * src = static_cast<const uint8_t *>(constant->get_data_ptr());
     const size_t src_row_bytes = shape[1] * row_bytes;
     for (size_t e = 0; e < shape[0]; ++e) {
-        std::memcpy(out_data.data() + e * static_cast<size_t>(end - begin) * row_bytes,
-                   src + e * src_row_bytes + static_cast<size_t>(begin) * row_bytes,
-                   static_cast<size_t>(end - begin) * row_bytes);
+        std::memcpy(dst + e * static_cast<size_t>(end - begin) * row_bytes,
+                    src + e * src_row_bytes + static_cast<size_t>(begin) * row_bytes,
+                    static_cast<size_t>(end - begin) * row_bytes);
     }
 
-    return std::make_shared<ov::op::v0::Constant>(type, out_shape, out_data.data());
+    return std::make_shared<ov::op::v0::Constant>(out);
 }
 
 // Interleave the axis-1 rows of two [n_expert, m, ...] Constants of the same shape and type into a
@@ -202,17 +204,15 @@ FuseMoeCompressed::FuseMoeCompressed() {
     auto gate_w_m = any_input();
     auto up_w_m = any_input();
     auto down_w_m = any_input();
-    auto ids_gate_m = any_input();
-    auto ids_up_m = any_input();
     auto ids_down_m = any_input();
 
-    auto bgm_gate_m = wrap_type<ov::op::internal::GatherMatmul>({ a_gate_m, gate_w_m, ids_gate_m, any_input() });
+    auto bgm_gate_m = wrap_type<ov::op::internal::GatherMatmul>({a_gate_m, gate_w_m, any_input(), any_input()});
     auto gate_u_m = optional<ov::op::v0::Convert>({ wrap_type<ov::op::v0::Unsqueeze>(
         { wrap_type<ov::op::v1::Transpose>({ bgm_gate_m, any_input() }), any_input() }) });
 
     auto silu_m = wrap_type<ov::op::v4::Swish>({ gate_u_m });
 
-    auto bgm_up_m = wrap_type<ov::op::internal::GatherMatmul>({ a_up_m, up_w_m, ids_up_m, any_input() });
+    auto bgm_up_m = wrap_type<ov::op::internal::GatherMatmul>({a_up_m, up_w_m, any_input(), any_input()});
     auto up_u_m = optional<ov::op::v0::Convert>({ wrap_type<ov::op::v0::Unsqueeze>(
         { wrap_type<ov::op::v1::Transpose>({ bgm_up_m, any_input() }), any_input() }) });
     auto swiglu_m = wrap_type<ov::op::v1::Multiply>({ silu_m, up_u_m });
@@ -273,7 +273,7 @@ FuseMoeCompressed::FuseMoeCompressed() {
             return false;
         }
 
-        // all three branches must route the same hidden state through the same experts
+        // Gate and up must take the same hidden state. The ids are not compared: each branch reshapes them itself
         if (pm.at(hidden_gate_m) != pm.at(hidden_up_m)) {
             return false;
         }
@@ -371,8 +371,7 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
     auto a_m = wrap_type<ov::op::v1::Transpose>({ optional<ov::op::v0::Convert>({ a_reshape_m }), any_input() });
 
     auto gate_up_w_m = any_input();
-    auto ids_gate_up_m = any_input();
-    auto bgm_fused_m = wrap_type<ov::op::internal::GatherMatmul>({ a_m, gate_up_w_m, ids_gate_up_m, any_input() });
+    auto bgm_fused_m = wrap_type<ov::op::internal::GatherMatmul>({a_m, gate_up_w_m, any_input(), any_input()});
     // Two graph shapes reach here. The rank-4 (stateless) graph restores the batch dim with an
     // Unsqueeze after the Transpose and may Convert afterwards:
     //     GatherMatmul -> Transpose -> Unsqueeze -> [Convert] -> Slice
@@ -427,8 +426,7 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
         }
 
         // oneDNN's weight-decompression GEMM needs a real zero point, so a symmetric (no zp)
-        // projection cannot be fused here -- e.g. the GPU-only Q4_0 fallback in
-        // ggml_openvino_get_extracted_layout for grouped 8-bit expert weights.
+        // projection cannot be fused here -- e.g. Q5_0 or Q3_K experts.
         if (!gate_up.has_zp || !down.has_zp) {
             return false;
         }
@@ -440,8 +438,8 @@ FuseMoeCompressedFusedGateUp::FuseMoeCompressedFusedGateUp() {
         }
 
         // The op reads the zero point straight off a weight port, so it must already be an
-        // integer Constant. Requantized experts (GGML_OPENVINO_REQUANT_KQUANT=q4_asym64_all)
-        // are; a native Q4_K expert keeps an exact f16 zp and is left to the unfused path
+        // integer Constant. Requantized experts (Q4_1_64, see ggml_openvino_get_requant_type)
+        // are; a native Q4_1 or Q5_1 expert keeps an exact f16 zp and is left to the unfused path
         // rather than rounded here -- rounding would put a live node on that port and the
         // expert GEMM would read the wrong zero point.
         static const std::set<ov::element::Type> int_types = { ov::element::u4, ov::element::i4,

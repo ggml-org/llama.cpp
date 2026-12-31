@@ -10,18 +10,25 @@
 #include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 // unit tests for server internal components, no model required
 // NOTE: end-to-end tests live in tools/server/tests
@@ -268,6 +275,10 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save again", disk.save(state));
         t.assert_equal("one file", (size_t) 1, disk.get_entries().size());
         t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+#if !defined(_WIN32)
+        const auto perms = fs::status(dir / disk.get_entries().front().name).permissions();
+        t.assert_true("file is owner-only", perms == (fs::perms::owner_read | fs::perms::owner_write));
+#endif
     }
 
     {
@@ -490,6 +501,47 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("save after lock recovery", disk.save(make_cache_state(n_tok, 2, 1000)));
     }
 
+#if !defined(_WIN32)
+    {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save before leftover files", disk.save(state));
+        const auto path   = dir / disk.get_entries().front().name;
+        const auto target = dir / "target";
+        fs::remove(path);
+        fs::create_symlink(target, path.string() + ".tmp");
+        std::ofstream(path.string() + ".tmp.Ab12yZ") << "partial";
+        t.assert_true("symlink, saved", disk.save(state));
+        t.assert_true("symlink, not followed", !fs::exists(target));
+        t.assert_true("leftover removed", !fs::exists(path.string() + ".tmp.Ab12yZ"));
+        t.assert_true("symlink, new file is owner-only", fs::status(path).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+
+        // a file that cannot be renamed or written is not left behind
+        const auto n_files = [&]() { return std::distance(fs::directory_iterator(dir), fs::directory_iterator()); };
+        fs::remove(path);
+        fs::create_directory(path);
+        const auto n_before = n_files();
+        t.assert_true("rename failed, not saved", !disk.save(state));
+        t.assert_equal("rename failed, no temporary file", n_before, n_files());
+
+        // the file size limit makes the write fail like a full disk
+        fs::remove(path);
+        rlimit limit;
+        getrlimit(RLIMIT_FSIZE, &limit);
+        const rlimit limit_small = { 512, limit.rlim_max };
+        const auto   handler     = signal(SIGXFSZ, SIG_IGN);
+        setrlimit(RLIMIT_FSIZE, &limit_small);
+        const bool saved_small = disk.save(state);
+        const bool saved_large = disk.save(make_cache_state(n_tok, 1, 100000));
+        setrlimit(RLIMIT_FSIZE, &limit);
+        signal(SIGXFSZ, handler);
+        t.assert_true("write failed, not saved", !saved_small && !saved_large);
+        t.assert_true("write failed, no file", !fs::exists(path));
+        t.assert_equal("write failed, no temporary file", n_before - 1, n_files());
+    }
+#endif
+
     {
         fs::remove_all(dir);
         fs::create_directories(dir);
@@ -705,8 +757,58 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_save(testing & t) {
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = i < n_same ? (llama_token) i : (llama_token) (seed + i);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.n_save_min = 64;
+
+    server_prompt_cache cache(0, 0);
+
+    // system prompt [0, 600), last user message [600, 800), generated [800, 1000)
+    server_prompt prompt;
+    prompt.tokens        = make_tokens(1000, 1000, 0);
+    prompt.n_system      = 600;
+    prompt.last_user_pos = 600;
+    prompt.last_user_end = 800;
+
+    server_slot_info slot;
+    slot.id     = 0;
+    slot.prompt = &prompt;
+
+    auto is_saved = [&](size_t n_same, size_t n) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, n, 5000);
+        return sched.select({ slot }, task, {}, &cache).update_cache;
+    };
+
+    t.assert_true("other conversation, same system prompt", is_saved(600, 900));
+    t.assert_true("other conversation, same start of the user message", is_saved(603, 900));
+    t.assert_true("less than half is kept", is_saved(400, 900));
+    t.assert_true("next turn", !is_saved(1000, 1200));
+    t.assert_true("next turn, the generated tokens are not sent back", !is_saved(800, 1200));
+
+    prompt.tokens = make_tokens(660, 660, 0);
+    t.assert_true("too few tokens are lost", !is_saved(600, 900));
+    prompt.tokens = make_tokens(700, 700, 0);
+    t.assert_true("the user message was partly processed", is_saved(600, 900));
+    t.assert_true("the same user message goes on", !is_saved(700, 900));
+
+    prompt.tokens = make_tokens(1000, 1000, 0);
+    prompt.last_user_end = -1;
+    t.assert_true("no message spans", !is_saved(600, 900));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("save", test_server_slot_sched_save);
 }
 
 //
@@ -1086,6 +1188,229 @@ static void test_server_queue_deferred_order(testing & t) {
     queue.start_loop();
 
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
+}
+
+// metrics tasks posted during yield_to_queue() run on the worker, those posted between two yields wait for a later yield
+// declined (completion) tasks run on the main loop, in order
+static void test_server_queue_yield(testing & t) {
+    server_queue queue;
+
+    std::mutex         mtx;
+    std::vector<int>   handled;            // every task id, in the order the tasks were handled
+    std::vector<int>   declined_order;     // the completion ids, as the main loop handled them
+    std::atomic<bool>  in_yield   { false };
+    std::atomic<int>   n_outside  { 0 };   // tasks the worker handled while no yield was active
+    std::atomic<int>   n_on_worker{ 0 };
+    int                n_metrics  = 0;     // metrics tasks posted so far
+    int                n_late     = 0;     // yields that ended before the worker handled every metrics task posted
+
+    queue.on_new_task([&](server_task && task, bool is_yielding) {
+        if (is_yielding) {
+            if (!in_yield) {
+                n_outside++;
+            }
+            if (task.type != SERVER_TASK_TYPE_METRICS) {
+                return false;
+            }
+            n_on_worker++;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        handled.push_back(task.id);
+        if (task.type == SERVER_TASK_TYPE_COMPLETION) {
+            declined_order.push_back(task.id);
+        }
+        return true;
+    });
+
+    int next_id   = 0;
+    int n_updates = 0;
+    auto post = [&](server_task_type type) {
+        server_task task(type);
+        task.id = next_id++;
+        queue.post(std::move(task));
+    };
+
+    queue.on_update_slots([&]() {
+        // the declined tasks left in the queue make the loop call update_slots() a second time
+        if (n_updates++ > 0) {
+            queue.terminate();
+            return;
+        }
+        for (int r = 0; r < 200; r++) {
+            in_yield = true;
+            queue.yield_to_queue([&]() {
+                if (r % 10 == 9) {
+                    if (r % 20 == 9) {
+                        // a task the worker declines and one it handles
+                        post(SERVER_TASK_TYPE_COMPLETION);
+                        post(SERVER_TASK_TYPE_METRICS);
+                        n_metrics++;
+                    }
+                    // wait for every metrics task posted so far, without a post only the start of the yield wakes the worker
+                    const auto t0 = std::chrono::steady_clock::now();
+                    while (n_on_worker != n_metrics && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                        std::this_thread::yield();
+                    }
+                    n_late += n_on_worker != n_metrics;
+                }
+            });
+            in_yield = false;
+            if (r % 10 == 4) {
+                // posted between two yields: a worker still taking tasks would run it now
+                post(SERVER_TASK_TYPE_METRICS);
+                n_metrics++;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    });
+
+    queue.start_loop();
+
+    std::vector<int> all(next_id);
+    for (int i = 0; i < next_id; i++) {
+        all[i] = i;
+    }
+    std::vector<int> sorted = handled;
+    std::sort(sorted.begin(), sorted.end());
+    t.assert_equal("no task handled by the worker outside a yield", 0, n_outside.load());
+    t.assert_true("every task handled exactly once", sorted == all);
+    t.assert_equal("the worker handled the metrics tasks", 30, n_on_worker.load());
+    t.assert_equal("the yields that waited for the metrics tasks saw them handled", 0, n_late);
+    t.assert_true("the declined tasks in order", std::is_sorted(declined_order.begin(), declined_order.end()) && declined_order.size() == 10);
+}
+
+// the end of a yield waits for the task the worker is running, the other queued tasks wait for the next yield or the main loop
+// note: task 1 holds the worker for hold_ms, a correct queue fails an attempt only if the main thread stalls that long,
+// so a failed attempt is retried with a longer hold; a queue that runs the whole backlog at the end of a yield fails every attempt
+static void test_server_queue_yield_end(testing & t) {
+    struct result {
+        int n_done_first = -1;
+        int n_done_end   = -1;
+        int n_done       = -1;
+    };
+
+    auto run = [](int hold_ms) {
+        server_queue queue;
+
+        std::atomic<int> n_started { 0 };
+        std::atomic<int> n_done    { 0 };
+
+        queue.on_new_task([&](server_task && task, bool is_yielding) {
+            if (is_yielding) {
+                n_started++;
+                if (task.id == 1) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+                }
+            }
+            n_done++;
+            return true;
+        });
+
+        auto post_metrics = [&](int id) {
+            server_task task(SERVER_TASK_TYPE_METRICS);
+            task.id = id;
+            queue.post(std::move(task));
+        };
+        auto wait_until = [](const std::atomic<int> & n, int target) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (n < target && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                std::this_thread::yield();
+            }
+        };
+
+        result res;
+        int n_updates = 0;
+        queue.on_update_slots([&]() {
+            if (n_updates++ > 0) {
+                queue.terminate();
+                return;
+            }
+            // once a yield has waited for a task, the worker sleeps until the next one, so below only post() can wake it
+            queue.yield_to_queue([&]() {
+                post_metrics(0);
+                wait_until(n_done, 1);
+            });
+            res.n_done_first = n_done;
+            queue.yield_to_queue([&]() {
+                for (int id = 1; id < 4; id++) {
+                    post_metrics(id);
+                }
+                wait_until(n_started, 2);
+            });
+            res.n_done_end = n_done;
+            if (res.n_done_end == 4) {
+                queue.terminate(); // no task left for the loop, it would wait for a new one
+            }
+        });
+
+        queue.start_loop();
+        res.n_done = n_done;
+        return res;
+    };
+
+    const std::vector<int> holds_ms = { 100, 500, 1000 };
+    for (const int hold_ms : holds_ms) {
+        const result res = run(hold_ms);
+        t.assert_equal("the worker ran the task posted during the first yield", 1, res.n_done_first);
+        t.assert_equal("every task ran", 4, res.n_done);
+        if (res.n_done_end < 4 || hold_ms == holds_ms.back()) {
+            t.assert_true("the end of the yield waited only for the running task", res.n_done_end >= 2 && res.n_done_end < 4);
+            break;
+        }
+    }
+}
+
+// an exception thrown by a task on the worker is rethrown by yield_to_queue(), and the declined tasks still run in order
+// terminate() inside a yield ends the loop
+static void test_server_queue_yield_exception(testing & t) {
+    server_queue queue;
+
+    std::vector<int> main_order;
+    std::atomic<int> n_thrown { 0 };
+
+    queue.on_new_task([&](server_task && task, bool is_yielding) {
+        if (is_yielding) {
+            if (task.type != SERVER_TASK_TYPE_METRICS) {
+                return false;
+            }
+            n_thrown++;
+            throw std::runtime_error("task failed");
+        }
+        main_order.push_back(task.id);
+        return true;
+    });
+
+    int  n_updates = 0;
+    bool caught    = false;
+    queue.on_update_slots([&]() {
+        if (n_updates++ > 0) {
+            queue.yield_to_queue([&]() {
+                queue.terminate();
+            });
+            return;
+        }
+        try {
+            queue.yield_to_queue([&]() {
+                for (int id = 0; id < 3; id++) {
+                    server_task task(id < 2 ? SERVER_TASK_TYPE_COMPLETION : SERVER_TASK_TYPE_METRICS);
+                    task.id = id;
+                    queue.post(std::move(task));
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                while (n_thrown == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+                    std::this_thread::yield();
+                }
+            });
+        } catch (const std::runtime_error &) {
+            caught = true;
+        }
+    });
+
+    queue.start_loop();
+
+    t.assert_true("the worker exception is rethrown by yield_to_queue()", caught);
+    t.assert_true("the declined tasks run in order", main_order == std::vector<int>({ 0, 1 }));
+    t.assert_equal("terminate() inside a yield ends the loop", 2, n_updates);
 }
 
 //
@@ -1714,6 +2039,189 @@ static void test_anthropic_text_content(testing & t) {
     });
 }
 
+static common_chat_session make_anthropic_test_session(bool with_tools, bool enable_thinking, int fmt) {
+    static const common_chat_templates_ptr qwen_tmpls = common_chat_templates_init(nullptr, "{%- if tools %}Tools: {{ tools | tojson }}\n{%- endif %}{%- for message in messages %}{%- if message.role == 'user' %}<|im_start|>user\n{{ message.content }}<|im_end|>\n{%- elif message.role == 'assistant' %}<|im_start|>assistant\n{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{%- endif %}{{ message.content }}{%- if message.tool_calls %}{%- for tc in message.tool_calls %}<tool_call>{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments }}}</tool_call>{%- endfor %}{%- endif %}<|im_end|>\n{%- endif %}{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant\n{%- endif %}");
+    static const common_chat_templates_ptr ling3_tmpls = common_chat_templates_init(nullptr, "{%- if tools %}{{ tools | tojson }}{%- endif %}{%- for m in messages %}{{ m.content }}{%- if m.tool_calls %}<arg_key>{%- endif %}{%- endfor %}{%- if add_generation_prompt %}<role>ASSISTANT</role>\n<think>\n</think>\n{%- endif %}");
+    static const common_chat_templates_ptr gpt_oss_tmpls = common_chat_templates_init(nullptr, "{% for message in messages %}<|start|>{{ message.role }}<|channel|>final<|message|>{{ message.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistant{% endif %}");
+    common_chat_templates_inputs in;
+    in.messages.push_back({"user", "hi", {}, {}, "", "", "", ""});
+    in.add_generation_prompt = in.use_jinja = in.parallel_tool_calls = true;
+    in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+    in.enable_thinking = enable_thinking;
+    if (with_tools) {
+        in.tools = {
+            {"weather", "Get weather", "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\"}},\"required\":[\"city\"]}"},
+            {"clock",   "Get time",    "{\"type\":\"object\",\"properties\":{\"tz\":{\"type\":\"string\"}},\"required\":[\"tz\"]}"},
+            {"ping",    "Ping",        "{\"type\":\"object\",\"properties\":{}}"},
+        };
+    }
+    return common_chat_session((fmt == 2 ? gpt_oss_tmpls : fmt == 1 ? ling3_tmpls : qwen_tmpls).get(), nullptr, in, {});
+}
+
+struct anthropic_stream_parsed {
+    json                     content = json::array();
+    std::string              stop_reason;
+    std::vector<std::string> block_types, texts;
+    std::vector<size_t>      tool_delta_counts;
+};
+static anthropic_stream_parsed validate_anthropic_stream(testing & t, const json & events) {
+    anthropic_stream_parsed out;
+    t.assert_true("events non-empty array", events.is_array() && events.size() >= 3);
+    struct { bool open = false, signed_blk = false, prev_was_sig = false; size_t idx = 0, deltas = 0; std::string type, accum, sig, id, name; } blk;
+    size_t starts = 0, deltas = 0, stops = 0;
+    std::vector<std::string> seen_ids;
+    for (size_t i = 0; events.is_array() && i < events.size(); ++i) {
+        const json & ev = events.at(i);
+        t.assert_true("event has event/data", ev.contains("event") && ev.contains("data"));
+        const json & data = ev.at("data");
+        const std::string d_type = data.at("type").get<std::string>();
+        t.assert_equal("event matches data.type", ev.at("event").get<std::string>(), d_type);
+        bool cur_is_sig = false;
+        if (d_type == "message_start" || d_type == "message_delta" || d_type == "message_stop") {
+            t.assert_true("framing event order", !blk.open && (d_type == "message_start" ? (i == 0) : (d_type == "message_delta" ? (i + 2 == events.size()) : (i + 1 == events.size()))));
+            ++(d_type == "message_start" ? starts : (d_type == "message_delta" ? deltas : stops));
+            out.stop_reason = d_type == "message_delta" ? data.at("delta").at("stop_reason").get<std::string>() : out.stop_reason;
+        } else if (d_type == "content_block_start") {
+            t.assert_true("block start order/index", starts == 1 && deltas == 0 && !blk.open && data.at("index").get<size_t>() == out.block_types.size());
+            const json & cb = data.at("content_block");
+            blk = {true, false, false, out.block_types.size(), 0, cb.at("type").get<std::string>(), {}, {}, cb.value("id", std::string()), cb.value("name", std::string())};
+            out.block_types.push_back(blk.type);
+            t.assert_true("valid block", blk.type == "thinking" || blk.type == "text" || (blk.type == "tool_use" && !blk.id.empty() && !blk.name.empty() && std::find(seen_ids.begin(), seen_ids.end(), blk.id) == seen_ids.end()));
+            if (blk.type == "tool_use") {
+                seen_ids.push_back(blk.id);
+            }
+        } else if (d_type == "content_block_delta") {
+            t.assert_true("delta active block", blk.open && data.at("index").get<size_t>() == blk.idx);
+            const json & d = data.at("delta");
+            const std::string dt = d.at("type").get<std::string>();
+            if (blk.type == "thinking" && dt == "signature_delta") {
+                t.assert_true("single signature_delta", !blk.signed_blk);
+                blk.signed_blk = cur_is_sig = true;
+                blk.sig += d.at("signature").get<std::string>();
+            } else if (t.assert_true("valid delta type", ((blk.type == "thinking" && dt == "thinking_delta") || (blk.type == "text" && dt == "text_delta") || (blk.type == "tool_use" && dt == "input_json_delta")) && !blk.signed_blk)) {
+                blk.accum += d.at(dt == "input_json_delta" ? "partial_json" : blk.type).get<std::string>();
+                blk.deltas += (dt == "input_json_delta");
+            }
+        } else if (d_type == "content_block_stop") {
+            t.assert_true("stop active block", blk.open && data.at("index").get<size_t>() == blk.idx && (blk.type != "thinking" || (blk.signed_blk && blk.prev_was_sig)));
+            out.content.push_back(blk.type == "thinking" ? json{{"type", "thinking"}, {"thinking", blk.accum}, {"signature", blk.sig}}
+                : blk.type == "text" ? json{{"type", "text"}, {"text", blk.accum}}
+                : json{{"type", "tool_use"}, {"id", blk.id}, {"name", blk.name}, {"input", blk.accum.empty() ? json::object() : json::parse(blk.accum)}});
+            if (blk.type == "text") {
+                out.texts.push_back(blk.accum);
+            } else if (blk.type == "tool_use") {
+                out.tool_delta_counts.push_back(blk.deltas);
+            }
+            blk.open = false;
+        } else {
+            t.assert_true("unexpected event type", false);
+        }
+        blk.prev_was_sig = cur_is_sig;
+    }
+    t.assert_true("single framing and no open block", starts == 1 && deltas == 1 && stops == 1 && !blk.open);
+    return out;
+}
+
+static json canonicalize_anthropic_content(testing & t, const json & content, bool aggregate, bool norm_ids) {
+    json out = json::array(), tools = json::array();
+    std::string thinking, text;
+    std::vector<std::string> seen_ids;
+    for (json b : content) {
+        const std::string type = b.at("type").get<std::string>();
+        if (type == "tool_use") {
+            const std::string id = b.at("id").get<std::string>();
+            t.assert_true("tool_use id valid", !id.empty() && std::find(seen_ids.begin(), seen_ids.end(), id) == seen_ids.end());
+            seen_ids.push_back(id);
+            b["id"] = norm_ids ? ("tool_" + std::to_string(seen_ids.size() - 1)) : id;
+            tools.push_back({{"id", b.at("id")}, {"name", b.at("name")}, {"input", b.at("input")}});
+        } else if (type == "thinking" || type == "text") {
+            (type == "thinking" ? thinking : text) += b.at(type).get<std::string>();
+        }
+        out.push_back(std::move(b));
+    }
+    return aggregate ? json{{"thinking", thinking}, {"text", text}, {"tools", tools}} : out;
+}
+
+static void test_anthropic_stream_lifecycle(testing & t) {
+    struct anthropic_stream_case {
+        const char * name, * expected_stop;
+        bool with_tools, enable_thinking;
+        std::vector<std::string> chunks, expected_blocks;
+        std::string final_chunk = "";
+        int fmt = 0;
+        bool agg_parity = false, prepend_progress = false;
+        std::vector<std::string> expected_texts = {};
+        size_t min_tool0_deltas = 0;
+        int32_t first_n_decoded = 1;
+        stop_type stop = STOP_TYPE_EOS;
+    };
+    const std::string tc_w = "<tool_call>{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}}</tool_call>",
+                      tc_c = "<tool_call>{\"name\": \"clock\", \"arguments\": {\"tz\": \"UTC\"}}</tool_call>",
+                      tc_l = "<tool_call>weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
+    const anthropic_stream_case cases[] = {
+        {"reasoning_and_text",                      "end_turn",   false, true,  {"<thi", "nk>plan ", "step 1.", " step 2.</th", "ink>Final ", "answer."}, {"thinking", "text"}},
+        {"reasoning_and_tool_use",                  "tool_use",   true,  true,  {"<think>need ", "weather</think>", "<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"city\": \"Paris\"}}</tool_call>"}, {"thinking", "tool_use"}},
+        {"multiple_tools_with_reasoning",           "tool_use",   true,  true,  {"<think>check both</think>", tc_w, tc_c}, {"thinking", "tool_use", "tool_use"}},
+        {"multiple_tools_with_text",                "tool_use",   true,  false, {"Checking both.", tc_w, tc_c}, {"text", "tool_use", "tool_use"}},
+        {"multiple_tools_only",                     "tool_use",   true,  false, {tc_w, tc_c}, {"tool_use", "tool_use"}},
+        {"text_after_tool",                         "tool_use",   true,  false, {tc_l, "Done."}, {"tool_use", "text"}, "", 1, true, false, {"Done."}},
+        {"text_tool_text",                          "tool_use",   true,  false, {"Checking now.", tc_l, "Done."}, {"text", "tool_use", "text"}, "", 1, true, false, {"Checking now.", "Done."}},
+        {"same_chunk_tool_close_and_text_open",     "tool_use",   true,  false, {"<tool_call>weather<arg_key>city</arg_key><arg_value>Par", "is</arg_value><arg_key>unit</arg_key><arg_value>C</arg_value></tool_call>After tool."}, {"tool_use", "text"}, "", 1, true, false, {"After tool."}},
+        {"single_chunk_tool_and_text",              "tool_use",   true,  false, {tc_l + "Done."}, {"text", "tool_use"}, "", 1, false, false, {"Done."}},
+        {"fragmented_tool_arguments",               "tool_use",   true,  false, {"<tool_call>{\"name\": \"weather\", ", "\"arguments\": {\"ci", "", "ty\": \"San ", "Francisco\", \"un", "", "it\": \"cel"}, {"tool_use"}, "sius\"}}</tool_call>", 0, false, false, {}, 3},
+        {"empty_tool_arguments",                    "tool_use",   true,  false, {"<tool_call>{\"name\": \"ping\", ", "\"arguments\": {}}</tool_call>"}, {"tool_use"}},
+        {"zero_partial_chunks_empty",               "end_turn",   false, false, {}, {}},
+        {"zero_partial_chunks_with_content",        "end_turn",   false, true,  {}, {"thinking", "text"}, "<think>fast</think>ok"},
+        {"first_chunk_n_decoded_gt_1_and_progress", "end_turn",   false, true,  {"<think>multi", "byte</think>", "hello"}, {"thinking", "text"}, "", 0, false, true, {}, 0, 3},
+        {"text_before_thinking_and_tool",           "tool_use",   true,  true,  {"<|channel|>commentary<|message|>Let me check.<|end|>", "<|start|>assistant<|channel|>analysis<|message|>Need ping.<|end|>", "<|start|>assistant<|channel|>commentary to=functions.ping <|constrain|>json<|message|>{}"}, {"text", "thinking", "tool_use"}, "", 2, true, false, {"Let me check."}},
+        {"text_thinking_text_same_chunk_holdback",  "end_turn",   false, true,  {"<|channel|>commentary<|message|>Wait <", "1.<|end|><|start|>assistant<|channel|>analysis<|message|>Check.<|end|>", "<|start|>assistant<|channel|>final<|message|>Done."}, {"text", "thinking", "text"}, "", 2, true, false, {"Wait <1.", "Done."}},
+        {"final_flushes_held_back_text",            "max_tokens", false, true,  {"<|channel|>final<|message|>1 ", "<"}, {"text"}, "", 2, false, false, {"1 <"}, 0, 1, STOP_TYPE_LIMIT_TOKEN},
+        {"final_flushes_held_back_thinking",        "max_tokens", false, true,  {"<think>plan ", "<"}, {"thinking"}, "", 0, false, false, {}, 0, 1, STOP_TYPE_LIMIT_TOKEN},
+    };
+    for (const auto & tc : cases) {
+        t.test(tc.name, [&](testing & t) {
+            task_result_state st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.fmt));
+            json events = json::array();
+            int32_t n_dec = tc.first_n_decoded;
+            auto emit = [&](auto & r, int32_t dec, const std::string & s, task_result_state & state, bool collect) {
+                r.res_type = TASK_RESPONSE_TYPE_ANTHROPIC;
+                r.oaicompat_cmpl_id = "msg_test"; r.oaicompat_model = "test-model";
+                r.n_prompt_tokens = 12; r.n_prompt_tokens_cache = 2;
+                r.n_decoded = dec; r.content = common_chat_input(s);
+                r.update(state);
+                const json evs = r.to_json();
+                if (collect && t.assert_true("stream array/idempotent", evs.is_array() && evs.dump() == r.to_json().dump())) {
+                    for (const auto & e : evs) { events.push_back(e); }
+                }
+                return evs;
+            };
+            if (tc.prepend_progress) {
+                server_task_result_cmpl_partial prog{};
+                prog.is_progress = true;
+                t.assert_equal("progress emits no events", (size_t) 0, emit(prog, 0, "", st, true).size());
+            }
+            std::string full_text;
+            for (const auto & c : tc.chunks) {
+                server_task_result_cmpl_partial p{};
+                emit(p, n_dec++, c, st, true);
+                full_text += c;
+            }
+            const int32_t final_dec = tc.chunks.empty() ? (tc.final_chunk.empty() ? 0 : tc.first_n_decoded) : n_dec;
+            server_task_result_cmpl_final fs{}, fn{};
+            fs.stream = true; fs.stop = fn.stop = tc.stop;
+            emit(fs, final_dec, tc.final_chunk, st, true);
+            task_result_state fresh_st(make_anthropic_test_session(tc.with_tools, tc.enable_thinking, tc.fmt));
+            const json fresh_msg = emit(fn, final_dec, full_text + tc.final_chunk, fresh_st, false);
+            const auto streamed = validate_anthropic_stream(t, events);
+            const json same_msg = fs.to_json_anthropic();
+            t.assert_true("block types and stop_reason", streamed.block_types == tc.expected_blocks && streamed.stop_reason == tc.expected_stop && same_msg.at("stop_reason") == tc.expected_stop && fresh_msg.at("stop_reason") == tc.expected_stop);
+            t.assert_equal("same-msg parity", canonicalize_anthropic_content(t, same_msg.at("content"), tc.agg_parity, false).dump(), canonicalize_anthropic_content(t, streamed.content, tc.agg_parity, false).dump());
+            t.assert_equal("fresh parity", canonicalize_anthropic_content(t, fresh_msg.at("content"), tc.agg_parity, true).dump(), canonicalize_anthropic_content(t, streamed.content, tc.agg_parity, true).dump());
+            t.assert_true("text blocks and tool deltas", (tc.expected_texts.empty() || streamed.texts == tc.expected_texts) && (tc.min_tool0_deltas == 0 || (!streamed.tool_delta_counts.empty() && streamed.tool_delta_counts[0] >= tc.min_tool0_deltas)));
+        });
+    }
+}
+
 static void test_pcm_f32_to_s16(testing & t) {
     auto sample = [](const std::string & bytes, size_t i) {
         int16_t v;
@@ -1903,6 +2411,9 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_yield",              test_server_queue_yield);
+    t.test("server_queue_yield_end",          test_server_queue_yield_end);
+    t.test("server_queue_yield_exception",    test_server_queue_yield_exception);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
@@ -1917,6 +2428,7 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
+    t.test("anthropic_stream_lifecycle",      test_anthropic_stream_lifecycle);
     t.test("pcm_f32_to_s16",                  test_pcm_f32_to_s16);
     t.test("responses_tool_output_items",     [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_EOS, 2); });
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });

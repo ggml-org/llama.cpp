@@ -145,6 +145,12 @@ struct mtmd_hparams {
     int32_t downsample_query_side;
     int32_t downsample_window_side;
 
+    // Granite Docling V2 tiling budget (crop_to_patches)
+    int32_t preproc_max_patches = 0;
+    int32_t preproc_dense_max_patches = 0;
+    float preproc_dense_max_scale = 0.0f;
+    float preproc_dense_min_aspect = 0.0f;
+    float preproc_dense_max_aspect = 0.0f;
     // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal, video compression)
     // NOTE: these perhaps shouldn't have the architecture prefix
     int32_t muse_glimmer_patch_temporal          = 0;
@@ -500,6 +506,7 @@ struct mtmd_layer {
     bool has_deepstack() const {
         return deepstack_fc1_w != nullptr;
     }
+
 };
 
 // Expanded MobileNetV5 block structure for Gemma3n vision encoder
@@ -1606,6 +1613,7 @@ struct mtmd_model {
 
     // hunyuanvl perceiver
     ggml_tensor * mm_pre_norm_w  = nullptr;
+    ggml_tensor * mm_pre_norm_b  = nullptr; // granite-docling-v2
     ggml_tensor * mm_img_begin   = nullptr;
     ggml_tensor * mm_img_end     = nullptr;
 
@@ -1707,8 +1715,8 @@ struct mtmd_model {
 
     int n_output_tokens(const mtmd_image_f32 * img, bool is_video = false) const;
 
-    // for M-RoPE, this will be the number of token positions in X and Y directions
-    // for other models, X will be the total number of tokens and Y will be 1
+    // for models with a spatial token grid, this is the number of tokens in X and Y directions
+    // for other models, X is the total number of tokens and Y is 1
     int n_output_tokens_x(const mtmd_image_f32 * img, bool is_video = false) const;
     int n_output_tokens_y(const mtmd_image_f32 * img, bool is_video = false) const;
 

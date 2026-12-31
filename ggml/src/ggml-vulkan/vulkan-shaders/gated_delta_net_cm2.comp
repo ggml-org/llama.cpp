@@ -88,7 +88,7 @@ float ApplyExpPrefix(const in uint32_t r, const in uint32_t c, const in float qs
 
 float LoadV(const in uint32_t r, const in uint32_t c, const in float elem,
             const in uint32_t v_base, const in uint32_t sv2, const in uint32_t valid) {
-    return c < valid ? data_v[v_base + c * sv2 + r] : 0.0;
+    return c < valid ? float(data_v[v_base + c * sv2 + r]) : 0.0;
 }
 
 float StoreDeltaV(const in uint32_t r, const in uint32_t c, const in float ks, const in float vv) {
@@ -129,8 +129,8 @@ void prefetch(const uint t0, const uint q_base, const uint k_base, const uint gb
         if (token < valid) {
             const uint q_off = q_base + (t0 + token) * p.sq2 + i % D;
             const uint k_off = k_base + (t0 + token) * p.sk2 + i % D;
-            q[j] = data_q[q_off];
-            k[j] = data_k[k_off];
+            q[j] = float(data_q[q_off]);
+            k[j] = float(data_k[k_off]);
         }
     }
 }
@@ -234,9 +234,9 @@ void main() {
     const uint v0 = gl_WorkGroupID.x * V;
     const uint iq1 = head_id % p.neq1;
     const uint iq3 = seq_id / p.rq3;
-    const uint q_base = iq3 * p.sq3 + iq1 * p.sq1;
-    const uint k_base = iq3 * p.sk3 + iq1 * p.sk1;
-    const uint v_base = seq_id * p.sv3 + head_id * p.sv1 + v0;
+    const uint q_base = get_q_offset() + iq3 * p.sq3 + iq1 * p.sq1;
+    const uint k_base = get_k_offset() + iq3 * p.sk3 + iq1 * p.sk1;
+    const uint v_base = get_v_offset() + seq_id * p.sv3 + head_id * p.sv1 + v0;
     const uint gb_base = seq_id * p.sb3 + head_id * p.sb1;
     const uint state_base = (seq_id * p.H + head_id) * (D * D) + v0 * D;
     const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * D + v0;
@@ -278,9 +278,13 @@ void main() {
         }
         stage_inputs(qreg, kreg);
         coopmat<float, WG, V, C, MACC> vmat;
+        // coopMatLoad does not convert bf16
+#ifndef DATA_A_BF16
         if (valid == C && (v_base % 4u) == 0 && (p.sv2 % 4u) == 0) {
             coopMatLoad(vmat, data_v, v_base + t0 * p.sv2, p.sv2, COL);
-        } else {
+        } else
+#endif
+        {
             vmat = coopmat<float, WG, V, C, MACC>(0.0);
             coopMatPerElementNV(vmat, vmat, LoadV, v_base + t0 * p.sv2, p.sv2, valid);
         }

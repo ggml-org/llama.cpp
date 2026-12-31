@@ -1,4 +1,4 @@
-#if defined(DATA_D_BF16)
+#if defined(DATA_D_BF16) && !defined(DATA_B_F8_E4M3)
 // Folds the weight scale into the bf16 store, before the single rounding.
 // Requires the data_scale buffer and the scale_* push constants of the
 // bf16-dst matmul variants (see mul_mm.comp for the layout).

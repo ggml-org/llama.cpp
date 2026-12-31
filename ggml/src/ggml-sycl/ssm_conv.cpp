@@ -306,7 +306,7 @@ inline void ggml_sycl_op_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor *
     GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
 
     const int src_stride_inner = ncs;
-    const int src_stride_seq   = ncs * d_inner;
+    const int src_stride_seq   = src0->nb[2] / sizeof(float);
     const int dst_stride_token = d_inner;
     const int dst_stride_seq   = d_inner * n_t;
 
@@ -479,8 +479,16 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
     // the window reads state and x, the kernel writes the cache: they must not overlap
     const ggml_tensor * state_base = conv_window_base(state);
     const ggml_tensor * x_base     = conv_window_base(xt);
-    if (state_base == cache || x_base == cache) {
+    if (x_base == cache) {
         return false;
+    }
+    if (state_base == cache) {
+        // exception: with one token, each work-item reads the 3 state values of its channel before it writes the same 3 values
+        const ggml_tensor * dst = r.cpy[0]->src[1];
+        if (xt->ne[0] != 1 || r.n_slots != 1 || state->view_offs != dst->view_offs || state->nb[2] != dst->nb[1] ||
+            state->nb[0] != sizeof(float) || state->nb[1] != state_cols * sizeof(float)) {
+            return false;
+        }
     }
 
     // Delayed cache copies must not cross a reader or an input write.

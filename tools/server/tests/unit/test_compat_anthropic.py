@@ -48,6 +48,50 @@ def tool_server():
     return server
 
 
+def assert_anthropic_stream_valid(events: list[dict]) -> dict:
+    assert len(events) >= 3 and [events[0].get("type"), events[-2].get("type"), events[-1].get("type")] == ["message_start", "message_delta", "message_stop"], events
+    counts = {"message_start": 0, "message_delta": 0, "message_stop": 0}
+    blk, prev_sig, stop_reason, content, block_types, seen_ids = None, False, None, [], [], set()
+    for ev in events:
+        t, cur_sig = ev.get("type"), False
+        if t in counts:
+            assert blk is None, f"Block still open at {t}: {blk}"
+            counts[t] += 1
+            stop_reason = ev["delta"]["stop_reason"] if t == "message_delta" else stop_reason
+        elif t == "content_block_start":
+            cb = ev["content_block"]
+            assert counts["message_start"] == 1 and counts["message_delta"] == 0 and blk is None and ev["index"] == len(block_types) and cb["type"] in ("thinking", "text", "tool_use"), ev
+            blk = {"type": cb["type"], "index": len(block_types), "text": "", "sig": "", "signed": False, "id": cb.get("id", ""), "name": cb.get("name", "")}
+            block_types.append(cb["type"])
+            assert cb["type"] != "tool_use" or (blk["id"] and blk["id"] not in seen_ids and blk["name"]), ev
+            seen_ids.update([blk["id"]] if cb["type"] == "tool_use" else [])
+        elif t == "content_block_delta":
+            assert blk is not None and ev["index"] == blk["index"], ev
+            d, dt = ev["delta"], ev["delta"]["type"]
+            if blk["type"] == "thinking" and dt == "signature_delta":
+                assert not blk["signed"], ev
+                blk["signed"], cur_sig, blk["sig"] = True, True, blk["sig"] + d["signature"]
+            else:
+                assert (blk["type"], dt) in (("thinking", "thinking_delta"), ("text", "text_delta"), ("tool_use", "input_json_delta")) and not blk["signed"], ev
+                blk["text"] += d["partial_json" if dt == "input_json_delta" else blk["type"]]
+        elif t == "content_block_stop":
+            assert blk is not None and ev["index"] == blk["index"] and (blk["type"] != "thinking" or (blk["signed"] and prev_sig)), ev
+            content.append({"type": "thinking", "thinking": blk["text"], "signature": blk["sig"]} if blk["type"] == "thinking" else {"type": "text", "text": blk["text"]} if blk["type"] == "text" else {"type": "tool_use", "id": blk["id"], "name": blk["name"], "input": json.loads(blk["text"]) if blk["text"] else {}})
+            blk = None
+        else:
+            raise AssertionError(f"Unexpected Anthropic SSE event: {ev}")
+        prev_sig = cur_sig
+    assert counts == {"message_start": 1, "message_delta": 1, "message_stop": 1} and blk is None, counts
+    return {"content": content, "stop_reason": stop_reason, "block_types": block_types}
+
+
+def assert_anthropic_stream_matches_response(streamed: dict, body: dict) -> None:
+    def norm(content: list[dict]) -> list[dict]:
+        ids = [b.get("id") for b in content if b.get("type") == "tool_use"]
+        assert all(ids) and len(set(ids)) == len(ids), content
+        return [{**b, "id": f"tool_{ids.index(b['id'])}"} if b.get("type") == "tool_use" else b for b in content]
+    assert streamed["stop_reason"] == body["stop_reason"] and norm(streamed["content"]) == norm(body["content"])
+
 # Basic message tests
 
 def test_anthropic_messages_basic():
@@ -216,6 +260,7 @@ def test_anthropic_messages_streaming():
     message_stop = next(e for e in events if e["type"] == "message_stop")
     # message_stop should NOT have timings for Anthropic API
     assert "timings" not in message_stop, "Anthropic streaming should not include timings"
+    assert assert_anthropic_stream_valid(events)["block_types"] == ["text"]
 
 
 # Token counting tests
@@ -559,10 +604,10 @@ def test_anthropic_tool_streaming(tool_server):
     server = tool_server
     server.start()
 
-    res = server.make_stream_request("POST", "/v1/messages", data={
+    req = {
         "model": "test",
         "max_tokens": 200,
-        "stream": True,
+        "temperature": 0.0, "top_k": 1, "top_p": 1.0,
         "tools": [{
             "name": "calculator",
             "description": "Calculate math",
@@ -577,34 +622,16 @@ def test_anthropic_tool_streaming(tool_server):
         "messages": [
             {"role": "user", "content": "Calculate 2+2"}
         ]
-    })
+    }
 
-    events = []
-    for data in res:
-        events.append(data)
+    non_stream = server.make_request("POST", "/v1/messages", data=req)
+    assert non_stream.status_code == 200
 
-    event_types = [e["type"] for e in events]
+    streamed = assert_anthropic_stream_valid(list(server.make_stream_request("POST", "/v1/messages", data={**req, "stream": True})))
 
-    assert event_types[0] == "message_start"
-    assert event_types[-1] == "message_stop"
-
-    tool_starts = [e for e in events if e["type"] == "content_block_start" and e["content_block"]["type"] == "tool_use"]
-    assert len(tool_starts) == 1, f"Expected one tool_use content_block_start, got {events}"
-    tool_start = tool_starts[0]
-    assert tool_start["content_block"]["name"] == "calculator"
-    assert tool_start["content_block"]["id"]
-
-    # The arguments stream as input_json_delta events on the index of the tool_use block
-    index = tool_start["index"]
-    partial_json = "".join(
-        e["delta"]["partial_json"] for e in events
-        if e["type"] == "content_block_delta" and e["index"] == index and e["delta"]["type"] == "input_json_delta"
-    )
-    assert match_regex("2 *\\+ *2", json.loads(partial_json)["expression"])
-
-    message_deltas = [e for e in events if e["type"] == "message_delta"]
-    assert len(message_deltas) == 1
-    assert message_deltas[0]["delta"]["stop_reason"] == "tool_use"
+    tool_blocks = [b for b in streamed["content"] if b["type"] == "tool_use"]
+    assert len(tool_blocks) == 1 and tool_blocks[0]["name"] == "calculator" and match_regex("2 *\\+ *2", tool_blocks[0]["input"]["expression"]) and streamed["stop_reason"] == "tool_use", streamed
+    assert_anthropic_stream_matches_response(streamed, non_stream.body)
 
 
 # Vision/multimodal tests
@@ -834,6 +861,19 @@ def test_anthropic_streaming_content_block_indices():
     start_indices = set(e["index"] for e in block_starts)
     stop_indices = set(e["index"] for e in block_stops)
     assert start_indices == stop_indices, "content_block_stop indices should match content_block_start indices"
+    assert_anthropic_stream_valid(events)
+
+
+def test_anthropic_reasoning_and_text_streaming_parity():
+    global server
+    server.jinja, server.reasoning_format, server.chat_template_file = True, "deepseek", "../../../models/templates/Qwen-Qwen3-0.6B.jinja"
+    server.start()
+    req = {"model": "test", "max_tokens": 64, "temperature": 0.0, "top_k": 1, "top_p": 1.0, "messages": [{"role": "user", "content": "Say hi"}], "extra_params": {"grammar": 'root ::= "<think>plan</think>answer"'}}
+    non_stream = server.make_request("POST", "/v1/messages", data=req)
+    assert non_stream.status_code == 200 and non_stream.body["stop_reason"] == "end_turn" and non_stream.body["content"] == [{"type": "thinking", "thinking": "plan", "signature": ""}, {"type": "text", "text": "answer"}]
+    streamed = assert_anthropic_stream_valid(list(server.make_stream_request("POST", "/v1/messages", data={**req, "stream": True})))
+    assert streamed["block_types"] == ["thinking", "text"]
+    assert_anthropic_stream_matches_response(streamed, non_stream.body)
 
 
 # Extended features tests

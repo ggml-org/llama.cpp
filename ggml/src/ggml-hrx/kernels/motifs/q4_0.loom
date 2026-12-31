@@ -74,9 +74,9 @@ template.def<@ggml.weight.superblock> device @ggml_q4_0_superblock(%wtype: index
   template.return %unit, %sb, %units : offset, offset, index
 }
 
-template.decl @ggml.weight.part16(%wtype: index, %weight: buffer, %sb_byte: offset, %part: index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, index)
+template.decl @ggml.weight.part16(%wtype: index, %weight: buffer, %lut: buffer, %sb_byte: offset, %part: index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, index)
 
-template.def<@ggml.weight.part16> device @ggml_q4_0_part16(%wtype: index, %weight: buffer, %sb_byte: offset, %part: index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, index) where [eq(%wtype, 2)] {
+template.def<@ggml.weight.part16> device @ggml_q4_0_part16(%wtype: index, %weight: buffer, %lut: buffer, %sb_byte: offset, %part: index) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, index, index, index, index) where [eq(%wtype, 2)] {
   %c0 = index.constant 0 : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
@@ -139,19 +139,10 @@ func.def inline @ggml_q4_0_block8(%weight: buffer, %w_span: index, %block_base0:
   %q_local = index.add %part_halves, %c1 : index
   %q_index = index.add %block_base, %q_local : index
   %block_last = index.add %block_base, %c8 : index
-  %q, %d_bits = scf.if %valid -> (vector<4xi16>, i16) {
-    %in_span = index.cmp ult, %block_last, %w_span : index
-    %l_q, %l_d = scf.if %in_span -> (vector<4xi16>, i16) {
-      %v_d = view.load %halves[%block_base] : view<[%w_span]xi16> -> i16
-      %v_q = vector.load %halves[%q_index] : view<[%w_span]xi16> -> vector<4xi16>
-      scf.yield %v_q, %v_d : vector<4xi16>, i16
-    } else {
-      scf.yield %zero4, %c0_i16 : vector<4xi16>, i16
-    }
-    scf.yield %l_q, %l_d : vector<4xi16>, i16
-  } else {
-    scf.yield %zero4, %c0_i16 : vector<4xi16>, i16
-  }
+  %in_span = index.cmp ult, %block_last, %w_span : index
+  %ok = scalar.andi %valid, %in_span : i1
+  %d_bits = func.call @ggml_hrx_ld_half(%weight, %w_span, %block_base, %ok) : (buffer, index, index, i1) -> (i16)
+  %q = func.call @ggml_hrx_ld_halves4(%weight, %w_span, %q_index, %ok) : (buffer, index, index, i1) -> (vector<4xi16>)
   %words = vector.bitcast %q : vector<4xi16> to vector<2xi32>
   %shift_index = index.mul %high, %c4 : index
   %shift_i32 = index.cast %shift_index : index to i32
@@ -169,10 +160,14 @@ func.def inline @ggml_q4_0_block8(%weight: buffer, %w_span: index, %block_base0:
   func.return %values_f16 : vector<8xf16>
 }
 
-template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
+func.decl @ggml_hrx_ld_halves4(%weight: buffer, %span: index, %index: index, %ok: i1) -> (vector<4xi16>)
+
+func.decl @ggml_hrx_ld_half(%weight: buffer, %span: index, %index: index, %ok: i1) -> (i16)
+
+template.decl @ggml.weight.wmma16(%wtype: index, %weight: buffer, %lut: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>)
 
 // The second block can be past K.
-template.def<@ggml.weight.wmma16> device @ggml_q4_0_wmma16(%wtype: index, %weight: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 2)] {
+template.def<@ggml.weight.wmma16> device @ggml_q4_0_wmma16(%wtype: index, %weight: buffer, %lut: buffer, %w_span: index, %row_base: index, %row_valid: i1, %k: index, %k_size: index, %part: index) -> (vector<8xf16>, vector<8xf16>) where [eq(%wtype, 2)] {
   %c9 = index.constant 9 : index
   %c32 = index.constant 32 : index
   %k_bounded = index.assume %k [range(%k, 0, 2147483646)] : index
