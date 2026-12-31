@@ -2267,14 +2267,20 @@ llama_tokens format_prompt_infill(
         extra_tokens.insert(extra_tokens.end(), k_fim_file.begin(), k_fim_file.end());
     }
 
+    // tokens needed for the FIM markers, prompt, BOS and the requested output
+    const int n_reserve = 3 + (int) tokens_prompt.size() + (llama_vocab_get_add_bos(vocab) ? 1 : 0) + std::max(0, n_predict);
+
+    // the prompt part must fit in a batch and leave room for the reserved tokens
+    const int n_batch_ctx = std::min(n_batch, std::max(0, n_ctx - n_reserve));
+
     // for now pick FIM context to fit in a batch (ratio prefix:suffix = 3:1, TODO: configurable?)
-    const int n_prefix_take = std::min<int>(tokens_prefix.size(),                3*(n_batch/4));
-    const int n_suffix_take = std::min<int>(tokens_suffix.size(), std::max<int>(0, (n_batch/4) - (2 + tokens_prompt.size())));
+    const int n_prefix_take = std::min<int>(tokens_prefix.size(),                3*(n_batch_ctx/4));
+    const int n_suffix_take = std::min<int>(tokens_suffix.size(), std::max<int>(0, (n_batch_ctx/4) - (2 + tokens_prompt.size())));
 
     SRV_DBG("n_prefix_take = %d, n_suffix_take = %d, total = %d\n", n_prefix_take, n_suffix_take, (n_prefix_take + n_suffix_take));
 
     // fill the rest of the context with extra chunks
-    const int n_extra_take = std::min<int>(std::max<int>(0, n_ctx - (n_batch) - 2*n_predict), extra_tokens.size());
+    const int n_extra_take = std::min<int>(std::max<int>(0, (n_ctx - n_reserve) - n_prefix_take - n_suffix_take), extra_tokens.size());
 
     tokens_prefix.erase(tokens_prefix.begin(), tokens_prefix.begin() + tokens_prefix.size() - n_prefix_take);
     tokens_suffix.resize(n_suffix_take);

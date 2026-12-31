@@ -59,6 +59,28 @@ def test_invalid_input_extra_req(input_extra):
     assert "error" in res.body
 
 
+@pytest.mark.parametrize("n_batch,n_predict", [
+    (64, 32),
+    (64, -1),
+    (1024, 32),
+])
+def test_infill_prompt_fits_context(n_batch, n_predict):
+    global server
+    server.n_ctx = 128
+    server.n_batch = n_batch
+    server.start()
+    text = "one day a little girl " * 100
+    res = server.make_request("POST", "/infill", data={
+        "input_prefix": text,
+        "input_suffix": text,
+        "input_extra": [{"filename": "a.txt", "text": text}],
+        "prompt": "once",
+        "n_predict": n_predict,
+    })
+    assert res.status_code == 200
+    assert "content" in res.body
+
+
 @pytest.mark.skipif(not is_slow_test_allowed(), reason="skipping slow test")
 def test_with_qwen_model():
     global server
