@@ -500,6 +500,15 @@ void llama_model_saver::add_kv_from_model() {
 
     add_kv(LLM_KV_CLASSIFIER_OUTPUT_LABELS,          model->classifier_labels);
 
+    if (hparams.ngram_rank > 0) {
+        add_kv(LLM_KV_NGRAM_INSERT_AFTER,      hparams.ngram_insert_after);
+        add_kv(LLM_KV_NGRAM_OOV_ROW,           hparams.ngram_oov_row);
+        add_kv(LLM_KV_NGRAM_RANK,              hparams.ngram_rank);
+        add_kv(LLM_KV_NGRAM_ROWS,              hparams.ngram_rows);
+        add_kv(LLM_KV_NGRAM_BIGRAM_ENTRIES,    hparams.ngram_bigram_entries);
+        add_kv(LLM_KV_NGRAM_TRIGRAM_ENTRIES,   hparams.ngram_trigram_entries);
+        add_kv(LLM_KV_EOS_RESETS_CONTEXT,      hparams.eos_resets_context);
+    }
     add_kv(LLM_KV_SHORTCONV_L_CACHE,                 hparams.n_shortconv_l_cache);
 
     const bool xielu_per_layer = model->arch == LLM_ARCH_APERTUS;
@@ -581,6 +590,12 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->per_layer_model_proj);
     add_tensor(model->per_layer_proj_norm);
     add_tensor(model->value_embd);
+    add_tensor(model->ngram_table);
+    add_tensor(model->ngram_proj);
+    add_tensor(model->bigram.keys);
+    add_tensor(model->bigram.rows);
+    add_tensor(model->trigram.keys);
+    add_tensor(model->trigram.rows);
     add_tensor(model->hc_head_norm);
     add_tensor(model->hc_head_down);
     add_tensor(model->hc_head_up);

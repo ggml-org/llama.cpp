@@ -402,6 +402,9 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // First visible position per query when EOS separates documents.
+    std::vector<llama_pos> doc_start;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {

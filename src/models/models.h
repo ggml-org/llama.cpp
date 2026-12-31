@@ -2910,6 +2910,23 @@ struct llama_model_lfm2moe : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_boris2 : public llama_model_base {
+    llama_model_boris2(const llama_model_params & params) : llama_model_base(params) {}
+
+    uint32_t graph_nodes_per_tensor() const override { return 16; }
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
+    memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_quark : public llama_model_base {
     llama_model_quark(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

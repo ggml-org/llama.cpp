@@ -165,6 +165,15 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
         }
     }
 
+    if (tensor->type == GGML_TYPE_I64) {
+        std::vector<int64_t> indices(ggml_nelements(tensor));
+        for (size_t i = 0; i < indices.size(); ++i) {
+            indices[i] = i;
+        }
+        ggml_backend_tensor_set(tensor, indices.data(), 0, ggml_nbytes(tensor));
+        return;
+    }
+
     std::vector<float> tmp(ggml_nelements(tensor));
     fill(tmp, tensor->name, params);
 
@@ -1080,6 +1089,24 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,               n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
+    if (arch == LLM_ARCH_BORIS2) {
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,  n_embd_head/2);
+        ms.add_kv(LLM_KV_TOKENIZER_EOS_ID,      uint32_t(0));
+        ms.add_kv(LLM_KV_EOS_RESETS_CONTEXT,    true);
+        ms.add_kv(LLM_KV_NGRAM_INSERT_AFTER,    uint32_t(1));
+        ms.add_kv(LLM_KV_NGRAM_OOV_ROW,         uint32_t(0));
+        ms.add_kv(LLM_KV_NGRAM_RANK,            uint32_t(32));
+        ms.add_kv(LLM_KV_NGRAM_ROWS,            n_vocab);
+        ms.add_kv(LLM_KV_NGRAM_BIGRAM_ENTRIES,  n_vocab);
+        ms.add_kv(LLM_KV_NGRAM_TRIGRAM_ENTRIES, n_vocab);
+
+        ggml_tensor t = {};
+        t.type = GGML_TYPE_I64;
+        for (const char * name : {"bigram_keys", "bigram_rows", "trigram_keys", "trigram_rows"}) {
+            ggml_format_name(&t, "ngram_%s.weight", name);
+            gguf_add_tensor(ms.gguf_ctx, &t);
+        }
+    }
     ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
     // the inkling2_loop core boundaries must be multiples of the block size
     ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));

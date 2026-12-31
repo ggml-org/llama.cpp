@@ -397,6 +397,15 @@ class Keys:
         POOLING_TYPE  = "{arch}.classifier.pooling_type"
         ACTIVATION    = "{arch}.classifier.activation"
 
+    class Boris2:
+        NGRAM_INSERT_AFTER    = "{arch}.ngram.insert_after"
+        NGRAM_OOV_ROW         = "{arch}.ngram.oov_row"
+        NGRAM_RANK            = "{arch}.ngram.rank"
+        NGRAM_ROWS            = "{arch}.ngram.rows"
+        NGRAM_BIGRAM_ENTRIES  = "{arch}.ngram.bigram_entries"
+        NGRAM_TRIGRAM_ENTRIES = "{arch}.ngram.trigram_entries"
+        EOS_RESETS_CONTEXT    = "{arch}.eos_resets_context"
+
     class ShortConv:
         L_CACHE = "{arch}.shortconv.l_cache"
 
@@ -776,6 +785,7 @@ class MODEL_ARCH(IntEnum):
     LFM2             = auto()
     LFM2MOE          = auto()
     LFM3             = auto()
+    BORIS2           = auto()
     QUARK            = auto()
     ZAYA1            = auto()
     DREAM            = auto()
@@ -1182,6 +1192,15 @@ class MODEL_TENSOR(IntEnum):
     POSNET_ATTN_K        = auto()
     POSNET_ATTN_V        = auto()
     POSNET_ATTN_OUT      = auto()
+    NGRAM_TABLE          = auto()
+    NGRAM_PROJ           = auto()
+    NGRAM_BIGRAM_KEYS    = auto()
+    NGRAM_BIGRAM_ROWS    = auto()
+    NGRAM_TRIGRAM_KEYS   = auto()
+    NGRAM_TRIGRAM_ROWS   = auto()
+    ATTN_VALUE_MIX       = auto()
+    ATTN_QKV_CONV        = auto()
+
     SHORTCONV_CONV       = auto()
     SHORTCONV_INPROJ     = auto()
     SHORTCONV_OUTPROJ    = auto()
@@ -1842,6 +1861,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.LFM2:             "lfm2",
     MODEL_ARCH.LFM2MOE:          "lfm2moe",
     MODEL_ARCH.LFM3:             "lfm3",
+    MODEL_ARCH.BORIS2:           "boris2",
     MODEL_ARCH.QUARK:            "quark",
     MODEL_ARCH.ZAYA1:            "zaya1",
     MODEL_ARCH.DREAM:            "dream",
@@ -2246,6 +2266,15 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.POSNET_ATTN_K:             "posnet.{bid}.attn_k",
     MODEL_TENSOR.POSNET_ATTN_V:             "posnet.{bid}.attn_v",
     MODEL_TENSOR.POSNET_ATTN_OUT:           "posnet.{bid}.attn_output",
+    MODEL_TENSOR.NGRAM_TABLE:               "ngram_table",
+    MODEL_TENSOR.NGRAM_PROJ:                "ngram_proj",
+    MODEL_TENSOR.NGRAM_BIGRAM_KEYS:         "ngram_bigram_keys",
+    MODEL_TENSOR.NGRAM_BIGRAM_ROWS:         "ngram_bigram_rows",
+    MODEL_TENSOR.NGRAM_TRIGRAM_KEYS:        "ngram_trigram_keys",
+    MODEL_TENSOR.NGRAM_TRIGRAM_ROWS:        "ngram_trigram_rows",
+    MODEL_TENSOR.ATTN_VALUE_MIX:            "blk.{bid}.attn_value_mix",
+    MODEL_TENSOR.ATTN_QKV_CONV:             "blk.{bid}.attn_qkv_conv",
+
     MODEL_TENSOR.SHORTCONV_CONV:            "blk.{bid}.shortconv.conv",
     MODEL_TENSOR.SHORTCONV_INPROJ:          "blk.{bid}.shortconv.in_proj",
     MODEL_TENSOR.SHORTCONV_OUTPROJ:         "blk.{bid}.shortconv.out_proj",
@@ -6593,6 +6622,28 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.CLS,
         MODEL_TENSOR.CLS_NORM,
         MODEL_TENSOR.CLS_OUT,
+    ],
+    MODEL_ARCH.BORIS2: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.NGRAM_TABLE,
+        MODEL_TENSOR.NGRAM_PROJ,
+        MODEL_TENSOR.NGRAM_BIGRAM_KEYS,
+        MODEL_TENSOR.NGRAM_BIGRAM_ROWS,
+        MODEL_TENSOR.NGRAM_TRIGRAM_KEYS,
+        MODEL_TENSOR.NGRAM_TRIGRAM_ROWS,
+        MODEL_TENSOR.ATTN_VALUE_MIX,
+        MODEL_TENSOR.ATTN_QKV_CONV,
     ],
     MODEL_ARCH.QUARK: [
         MODEL_TENSOR.TOKEN_EMBD,

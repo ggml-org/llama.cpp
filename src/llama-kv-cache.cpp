@@ -1846,6 +1846,8 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    const llama_pos * doc_start;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1920,8 +1922,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             auto & idxs = seq_idxs[seq_id];
 
             if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
-                    const uint32_t srct = seq_srct[seq_id];
+                const auto it = seq_srct.find(seq_id);
+                if (it != seq_srct.end() && (!args.doc_start || args.doc_start[it->second] == args.doc_start[i])) {
+                    const uint32_t srct = it->second;
 
                     const uint64_t idst_prev = n_kv*srct;
 
@@ -1964,11 +1967,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
 
                 p0 = cells.pos_get(j);
+                if (args.doc_start && p0 < args.doc_start[i]) {
+                    goto skip;
+                }
 
                 if (!alibi) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        if (int64_t(p0) + n_swa + 32 >= seq_pos_min[seq_id]) {
                             idxs.push_back(c);
                         }
                     }
@@ -2046,40 +2052,55 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 template<typename T>
-static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data, bool causal_attn) {
+static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, ggml_tensor * dst, bool causal_attn) {
+    std::vector<T> buf;
+    T * data = (T *) dst->data;
+    if (!ggml_backend_buffer_is_host(dst->buffer)) {
+        buf.resize(ggml_nelements(dst));
+        data = buf.data();
+    }
+
     if (causal_attn) {
         set_input_attn_mask_impl<T, true> (args, data);
     } else {
         set_input_attn_mask_impl<T, false>(args, data);
     }
+
+    if (!buf.empty()) {
+        ggml_backend_tensor_set(dst, data, 0, ggml_nbytes(dst));
+    }
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    // fill the cell rows of each slice
+    std::vector<int32_t> rows_buf;
+    int32_t * rows = nullptr;
     if (attn_mask.rows && attn_mask.rows->buffer) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
         GGML_ASSERT(n_stream == 1);
 
         const int64_t n_rows   = attn_mask.rows->ne[0];
         const int64_t n_slices = attn_mask.rows->ne[1];
 
         const auto & cells = v_cells[0];
-        int32_t * data = (int32_t *) attn_mask.rows->data;
-
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        if (ggml_backend_buffer_is_host(attn_mask.rows->buffer)) {
+            rows = (int32_t *) attn_mask.rows->data;
+        } else {
+            rows_buf.resize(ggml_nelements(attn_mask.rows));
+            rows = rows_buf.data();
+        }
+        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), rows, n_rows);
+        if (!rows_buf.empty()) {
+            ggml_backend_tensor_set(attn_mask.rows, rows, 0, ggml_nbytes(attn_mask.rows));
+        }
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
         ggml_tensor * dst = attn_mask.raw;
-        const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
         const int64_t n_kv     = dst->ne[0];
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
-
-        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
         if (rows) {
             GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
@@ -2113,12 +2134,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.doc_start        =*/ attn_mask.doc_start.empty() ? nullptr : attn_mask.doc_start.data(),
         };
 
         if (dst->type == GGML_TYPE_F16) {
-            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+            set_input_attn_mask_impl<ggml_fp16_t>(args, dst, causal_attn);
         } else {
-            set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+            set_input_attn_mask_impl<float>(args, dst, causal_attn);
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -2273,8 +2295,8 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
 }
 
 bool llama_kv_cache::has_cell_ext() const {
-    // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
-    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+    // M-RoPE needs the 2D position, n-gram lookups need the token id
+    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0 || hparams.ngram_rank > 0;
 }
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
@@ -2291,11 +2313,45 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::get_doc_start(const llama_ubatch & ubatch, std::vector<llama_pos> & res) const {
+    res.clear();
+    if (!hparams.eos_resets_context || model.vocab.token_eos() == LLAMA_TOKEN_NULL) {
+        return;
+    }
+
+    const llama_token eos = model.vocab.token_eos();
+    res.resize(ubatch.n_tokens);
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id seq = ubatch.seq_id[i][0];
+        const llama_pos pos = ubatch.pos[i];
+
+        // Only search the cache at the start of a contiguous run.
+        if (i > 0 && ubatch.token && !ubatch.is_mixed() && seq == ubatch.seq_id[i - 1][0] &&
+            pos > 0 && ubatch.pos[i - 1] == pos - 1) {
+            res[i] = ubatch.token[i - 1] == eos ? pos : res[i - 1];
+            continue;
+        }
+
+        const auto & cells = get_cells(seq);
+        const auto & sp = cells.seq_pos_get(seq);
+        auto it = sp.lower_bound({pos, 0});
+        while (it != sp.begin()) {
+            if (cells.ext_get((--it)->second).tok == eos) {
+                res[i] = it->first + 1;
+                break;
+            }
+        }
+    }
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
     res.clear();
-    res.resize(n_tokens*n, LLAMA_TOKEN_NULL);
+    if (n > 0 && n_tokens > res.max_size()/n) {
+        throw std::runtime_error("token history too large");
+    }
+    res.resize(size_t(n_tokens)*n, LLAMA_TOKEN_NULL);
 
     if (n == 0) {
         return;
@@ -2345,7 +2401,7 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
                 continue;
             }
 
-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            res[size_t(i)*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
         }
     }
 }
@@ -3418,7 +3474,8 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
 }
 
-void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache_context::set_input_attn_mask(llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    kv->get_doc_start(*ubatch, attn_mask.doc_start);
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
 }
 

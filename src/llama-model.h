@@ -33,6 +33,8 @@ enum llm_type {
     LLM_TYPE_109M,
     LLM_TYPE_137M,
     LLM_TYPE_140M,
+    LLM_TYPE_144M,
+    LLM_TYPE_146M,
     LLM_TYPE_149M,
     LLM_TYPE_160M,
     LLM_TYPE_190M,
@@ -529,6 +531,8 @@ struct llama_layer {
     // openai-moe
     struct ggml_tensor * attn_sinks = nullptr;
 
+    ggml_tensor * attn_value_mix = nullptr;
+
     // quark
     struct ggml_tensor * attn_value_res_z      = nullptr;
     struct ggml_tensor * attn_value_res_lambda = nullptr;
@@ -928,6 +932,14 @@ struct llama_model {
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;
+
+    ggml_tensor * ngram_table = nullptr;
+    ggml_tensor * ngram_proj  = nullptr;
+
+    struct ngram_lookup {
+        ggml_tensor * keys = nullptr;
+        ggml_tensor * rows = nullptr;
+    } bigram, trigram;
 
     struct ggml_tensor * hc_head_norm = nullptr;
     struct ggml_tensor * hc_head_down = nullptr;

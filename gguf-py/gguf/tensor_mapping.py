@@ -26,6 +26,13 @@ class TensorNameMap:
         MODEL_TENSOR.DFLY_CORRECTION_OUT:   ("model.dfly_layers.logit_correction.out_proj",),
         MODEL_TENSOR.DFLY_CONFIDENCE:       ("model.dfly_layers.confidence_head.proj",),
 
+        MODEL_TENSOR.NGRAM_TABLE:         ("model.ngram.table",),
+        MODEL_TENSOR.NGRAM_PROJ:          ("model.ngram.proj",),
+        MODEL_TENSOR.NGRAM_BIGRAM_KEYS:   ("model.ngram.bigram_keys",),
+        MODEL_TENSOR.NGRAM_BIGRAM_ROWS:   ("model.ngram.bigram_rows",),
+        MODEL_TENSOR.NGRAM_TRIGRAM_KEYS:  ("model.ngram.trigram_keys",),
+        MODEL_TENSOR.NGRAM_TRIGRAM_ROWS:  ("model.ngram.trigram_rows",),
+
         # Token embeddings
         MODEL_TENSOR.TOKEN_EMBD: (
             "gpt_neox.embed_in",                         # gptneox
@@ -489,7 +496,11 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.learnable_sink_param", # hy-v4
         ),
 
+        MODEL_TENSOR.ATTN_VALUE_MIX: ("model.layers.{bid}.self_attn.value_mix",),
+        MODEL_TENSOR.ATTN_QKV_CONV:  ("model.layers.{bid}.self_attn.canon",),
+
         MODEL_TENSOR.ATTN_GATE: (
+            "model.layers.{bid}.self_attn.w_gate", # haidass
             "model.layers.{bid}.self_attn.gate_proj", # afmoe muse-glimmer
             "model.layers.{bid}.linear_attn.in_proj_z",  # qwen3.5
             "layers.{bid}.linear_attn.in_proj_z",        # qwen3.5 text
