@@ -1697,13 +1697,21 @@ json oaicompat_chat_params_parse(
     }
 
     // parse the "enable_thinking" kwarg to override the default value
-    auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
-    if (enable_thinking_kwarg == "true") {
-        inputs.enable_thinking = true;
-    } else if (enable_thinking_kwarg == "false") {
-        inputs.enable_thinking = false;
-    } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
-        throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+    auto it = inputs.chat_template_kwargs.find("enable_thinking");
+    if (it != inputs.chat_template_kwargs.end()) {
+        const auto val = json::parse_no_throw(it->second);
+        if (val.is_boolean()) {
+            inputs.enable_thinking = val.get<bool>();
+        } else {
+            const char * type_name =
+                val.is_string() ? "string" :
+                val.is_number() ? "number" :
+                val.is_null()   ? "null"   :
+                val.is_array()  ? "array"  :
+                val.is_object() ? "object" : "invalid value";
+            throw std::invalid_argument(std::string("invalid type for \"enable_thinking\" (expected boolean, got ") + type_name + ")");
+        }
+        inputs.chat_template_kwargs.erase(it);
     }
 
     // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
@@ -1778,6 +1786,18 @@ json oaicompat_chat_params_parse(
     // the session owns these, the server applies them with server_task::apply_chat_session()
     for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {
         llama_params.erase(key);
+    }
+    if (out_session.thinking_end_tags().empty()) {
+        for (const char * key : {
+            "reasoning_budget_tokens",
+            "reasoning_budget_start_tag",
+            "reasoning_budget_end_tags",
+            "reasoning_budget_end_tag",
+            "reasoning_budget_message",
+            "reasoning_control",
+        }) {
+            llama_params.erase(key);
+        }
     }
     if (!out_session.grammar().empty()) {
         llama_params.erase("grammar");
