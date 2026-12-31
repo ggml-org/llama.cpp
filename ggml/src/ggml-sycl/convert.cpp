@@ -841,7 +841,7 @@ to_fp32_sycl_t ggml_get_to_fp32_sycl(ggml_type type, ggml_tensor *dst) {
 
 
 #ifdef GGML_SYCL_HAS_BF16
-to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * /*dst*/) {
+to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * dst) {
     switch (type) {
         case GGML_TYPE_F32:
             return convert_unary_sycl<float>;
@@ -850,7 +850,8 @@ to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * /*dst*/) {
         case GGML_TYPE_BF16:
             return convert_unary_sycl<sycl::ext::oneapi::bfloat16>;
         default:
-            GGML_ABORT("fatal error: unsupport data type=%s\n", ggml_type_name(type));
+            return g_ggml_sycl_fp16 ? ggml_get_dequant_sycl<true, sycl::ext::oneapi::bfloat16>(type, dst) :
+                                      ggml_get_dequant_sycl<false, sycl::ext::oneapi::bfloat16>(type, dst);
     }
 }
 #endif
