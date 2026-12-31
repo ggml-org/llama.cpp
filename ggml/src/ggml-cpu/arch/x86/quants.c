@@ -3279,7 +3279,55 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     const int nb = n / QK_K;
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+
+    const __m128i m4 = _mm_set1_epi8(0xf);
+    const __m128i m1 = _mm_set1_epi8(1);
+    const __m256i m300 = _mm256_set1_epi32(0x300);
+
+    // Indices for VPROLVD instruction for selecting bit pairs
+    const __m256i rotat = _mm256_set_epi32(-6, -4, -2, 0, 2, 4, 6, 8);
+
+    uint64_t aux64;
+
+    __m512 accum512 = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint8_t * GGML_RESTRICT qs = x[i].qs;
+        const uint16_t * GGML_RESTRICT qh = (const uint16_t *)x[i].qh;
+        const uint64_t * GGML_RESTRICT signs = (const uint64_t *)(x[i].qs + QK_K/8);
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        memcpy(&aux64, x[i].scales, 8);
+        const __m128i scales8 = _mm_add_epi8(_mm_slli_epi16(_mm_and_si128(_mm_set_epi64x(aux64 >> 4, aux64), m4), 1), m1);
+        const __m256i scales16 = _mm256_cvtepi8_epi16(scales8); // 0 2 4 6 8 10 12 14 1 3 5 7 9 11 13 15
+        const __m512i scales512 = _mm512_broadcast_i32x8(scales16);
+
+        __m512i sumi1 = _mm512_setzero_si512();
+        #pragma GCC unroll 4
+        for (int ib64 = 0; ib64 < QK_K/64; ib64 += 1, q8 += 64, qs += 8, signs += 1) {
+            const __m512i q8_1 = _mm512_loadu_si512((const __m512i *)q8);
+            const __m256i qh_1 = _mm256_and_si256(_mm256_rolv_epi32(_mm256_set1_epi32(qh[ib64]), rotat), m300);
+            const __m256i qi_1 = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadu_epi64(qs)), qh_1);
+            const __m512i q2_1 = _mm512_i32gather_epi64(qi_1, iq2s_grid, 8);
+
+            // Conditional negate
+            const __mmask64 smask = *signs;
+            const __m512i q8s_1 = _mm512_mask_sub_epi8(q8_1, smask, _mm512_setzero_si512(), q8_1);
+
+            const __m512i dot1  = _mm512_maddubs_epi16(q2_1, q8s_1);
+            const __m512i p1 = _mm512_madd_epi16(dot1, _mm512_shuffle_epi8(scales512, get_scale_shuffle_k4_512(ib64)));
+            sumi1 = _mm512_add_epi32(sumi1, p1);
+        }
+
+        accum512 = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi1), accum512);
+    }
+
+    const __m256 accum256 = _mm256_add_ps(_mm512_extractf32x8_ps(accum512, 1), _mm512_extractf32x8_ps(accum512, 0));
+
+    *s = 0.125f * hsum_float_8(accum256);
+
+#elif defined(__AVX2__)
 
    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                                        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
