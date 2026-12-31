@@ -56,21 +56,22 @@ struct soft_max_params {
 #endif // __clang__
 template <bool use_shared, int ncols_template, int block_size_template, typename T>
 static __global__ void soft_max_f32(
-        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p) {
+        const float * x, const T * mask, const float * sinks, float * dst, const soft_max_params p,
+        const uint3 ne01_fdv, const uint3 ne02_fdv, const uint3 ne12_fdv, const uint3 ne13_fdv) {
     const int ncols = ncols_template == 0 ? p.ncols : ncols_template;
 
     const int tid  = threadIdx.x;
 
-    const int64_t i03 = blockIdx.z;
-    const int64_t i02 = blockIdx.y;
-    const int64_t i01 = blockIdx.x;
-
     //TODO: noncontigous inputs/outputs
-    const int rowx = blockIdx.x + blockIdx.y * gridDim.x + blockIdx.z * gridDim.x * gridDim.y;
+    const uint32_t rowx = blockIdx.x;
+    const uint32_t i012 = fastdiv(rowx, ne01_fdv);
+    const uint32_t i01  = rowx - i012*ne01_fdv.z;
+    const uint32_t i03  = fastdiv(i012, ne02_fdv);
+    const uint32_t i02  = i012 - i03*ne02_fdv.z;
 
-    const int64_t i11 = i01;
-    const int64_t i12 = i02 % p.ne12;
-    const int64_t i13 = i03 % p.ne13;
+    const uint32_t i11 = i01;
+    const uint32_t i12 = fastmodulo(i02, ne12_fdv);
+    const uint32_t i13 = fastmodulo(i03, ne13_fdv);
 
     x    += int64_t(rowx)*ncols;
     mask += (i11*p.nb11 + i12*p.nb12 + i13*p.nb13) / sizeof(T) * (mask != nullptr);
@@ -394,7 +395,8 @@ static __global__ void soft_max_back_f32(
 
 template<int... Ns, typename T>
 static void launch_soft_max_kernels(const float * x, const T * mask, const float * sinks, float * dst,
-                             const soft_max_params & p, cudaStream_t stream, dim3 block_dims, dim3 block_nums, size_t nbytes_shared)
+                             const soft_max_params & p, cudaStream_t stream, dim3 block_dims, dim3 block_nums, size_t nbytes_shared,
+                             uint3 ne01_fdv, uint3 ne02_fdv, uint3 ne12_fdv, uint3 ne13_fdv)
 {
     const int id       = ggml_cuda_get_device();
     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
@@ -406,7 +408,7 @@ static void launch_soft_max_kernels(const float * x, const T * mask, const float
         if (p.ncols == ncols) {
             CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, ncols, block, T>), smpbo);
             soft_max_f32<true, ncols, block><<<block_nums, block_dims, nbytes_shared, stream>>>
-                (x, mask, sinks, dst, p);
+                (x, mask, sinks, dst, p, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
             return true;
         }
         return false;
@@ -419,7 +421,7 @@ static void launch_soft_max_kernels(const float * x, const T * mask, const float
 
     //default case
     CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, 0, 0, T>), smpbo);
-    soft_max_f32<true, 0, 0><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, sinks, dst, p);
+    soft_max_f32<true, 0, 0><<<block_nums, block_dims, nbytes_shared, stream>>>(x, mask, sinks, dst, p, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
 }
 
 template <int n_elem_per_thread = 0>
@@ -453,18 +455,19 @@ static void soft_max_f32_cuda(const float *                                x,
     int nth = WARP_SIZE;
     const int64_t ncols_x = params.ncols;
 
+    const uint3 ne01_fdv = init_fastdiv_values(params.ne01);
+    const uint3 ne02_fdv = init_fastdiv_values(params.ne02);
+    const uint3 ne12_fdv = init_fastdiv_values(params.ne12);
+    const uint3 ne13_fdv = init_fastdiv_values(params.ne13);
+
     if (ncols_x <= CUDA_SOFT_MAX_SHORT_NCOLS && params.nrows_x <= INT_MAX) {
-        const uint3 ne01_fdv = init_fastdiv_values(params.ne01);
-        const uint3 ne02_fdv = init_fastdiv_values(params.ne02);
-        const uint3 ne12_fdv = init_fastdiv_values(params.ne12);
-        const uint3 ne13_fdv = init_fastdiv_values(params.ne13);
         soft_max_f32_short<<<(params.nrows_x + 255) / 256, 256, 0, stream>>>(x, mask, sinks, dst, params, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
         return;
     }
 
     while (nth < ncols_x && nth < CUDA_SOFT_MAX_BLOCK_SIZE) nth *= 2;
     const dim3 block_dims(nth,     1, 1);
-    const dim3 block_nums(params.ne01, params.ne02, params.ne03);
+    const dim3 block_nums(params.nrows_x, 1, 1); // one block per row, gridDim.y and gridDim.z are capped at 65535
     const size_t nbytes_shared = (GGML_PAD(ncols_x, WARP_SIZE) + WARP_SIZE)*sizeof(float);
     static_assert(CUDA_SOFT_MAX_BLOCK_SIZE == 1024, "These values need to be adjusted.");
 
@@ -474,7 +477,8 @@ static void soft_max_f32_cuda(const float *                                x,
 
 
     if (nbytes_shared <= smpbo) {
-        launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(x, mask, sinks, dst, params, stream, block_dims, block_nums, nbytes_shared);
+        launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(x, mask, sinks, dst, params, stream, block_dims, block_nums, nbytes_shared,
+                                                                      ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
     } else {
         // Parallelize across SMs for top-p/dist-sampling
         // The heuristic for parallelizing rows across SMs vs parallelizing single row & looping over all rows was done on the basis of a B6000 GPU and
@@ -514,7 +518,7 @@ static void soft_max_f32_cuda(const float *                                x,
         } else {
             const size_t nbytes_shared_low = WARP_SIZE * sizeof(float);
             soft_max_f32<false, 0, 0>
-                <<<block_nums, block_dims, nbytes_shared_low, stream>>>(x, mask, sinks, dst, params);
+                <<<block_nums, block_dims, nbytes_shared_low, stream>>>(x, mask, sinks, dst, params, ne01_fdv, ne02_fdv, ne12_fdv, ne13_fdv);
         }
     }
 }
