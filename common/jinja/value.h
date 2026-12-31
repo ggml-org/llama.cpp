@@ -269,9 +269,6 @@ struct value_int_t : public value_t {
         val_uint = v;
         is_unsigned = v > static_cast<uint64_t>(INT64_MAX);
         val_flt = static_cast<double>(v);
-        if (float_to_int(val_flt) != val_int) {
-            val_flt = INFINITY;
-        }
     }
     virtual std::string type() const override { return "Integer"; }
     virtual int64_t as_int() const override { return val_int; }
@@ -311,6 +308,16 @@ protected:
     }
 };
 using value_int = std::shared_ptr<value_int_t>;
+
+inline int compare_int_values(const value_int_t & a, const value_int_t & b) {
+    if (a.is_unsigned != b.is_unsigned) {
+        return a.is_unsigned ? 1 : -1;
+    }
+    if (a.is_unsigned) {
+        return a.val_uint < b.val_uint ? -1 : a.val_uint > b.val_uint ? 1 : 0;
+    }
+    return a.val_int < b.val_int ? -1 : a.val_int > b.val_int ? 1 : 0;
+}
 
 
 struct value_float_t : public value_t {

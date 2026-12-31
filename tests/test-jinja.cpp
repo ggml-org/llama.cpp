@@ -24,6 +24,7 @@ using json = common_json;
 
 static void test_template(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm = false);
 static void test_template_error(testing & t, const std::string & name, const std::string & tmpl, const std::string & expect, bool tts_norm = false);
+static void test_template_error_json(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect);
 
 static void test_whitespace_control(testing & t);
 static void test_conditionals(testing & t);
@@ -1710,6 +1711,41 @@ static void test_literals(testing & t) {
         json::parse(R"({"u": 18446744073709551615, "p": 9223372036854775808, "n": -9223372036854775808, "nf": -9223372036854775808.0})"),
         "False|True|False|False|False|False|False|True"
     );
+
+    test_template(t, "uint64 integer ordering",
+        "{{ p < q }}|{{ p <= q }}|{{ p > q }}|{{ p >= q }}|{{ q <= p }}|{{ q >= p }}|{{ p == q }}|{{ p != q }}|"
+        "{{ a < b }}|{{ a <= b }}|{{ a > b }}|{{ a >= b }}|{{ a == b }}|{{ a != b }}",
+        json::parse(R"({"p": 9223372036854775808, "q": 18446744073709551615, "a": 18446744073709551614, "b": 18446744073709551615})"),
+        "True|True|False|False|False|True|False|True|True|True|False|False|False|True"
+    );
+
+    test_template(t, "uint64 integer ordering mixed",
+        "{{ neg < p }}|{{ p > neg }}|{{ neg <= p }}|{{ p >= neg }}|{{ p > max_int }}|{{ max_int < p }}|"
+        "{{ neg == p }}|{{ neg != p }}|{{ p == max_int }}|{{ p != max_int }}|"
+        "{{ max_int < max_uint }}|{{ max_uint > max_int }}|{{ max_int == max_uint }}|{{ max_uint != max_int }}",
+        json::parse(R"({"neg": -9223372036854775808, "max_int": 9223372036854775807, "p": 9223372036854775808, "max_uint": 18446744073709551615})"),
+        "True|True|True|True|True|True|False|True|False|True|True|True|False|True"
+    );
+
+    test_template(t, "uint64 integer sort and unique",
+        "{{ items|sort|join(',') }}|{{ items|sort(reverse=true)|join(',') }}|{{ items|unique|join(',') }}",
+        json::parse(R"({"items": [-1, 18446744073709551615, 18446744073709551614, 0, 9223372036854775808, 9223372036854775807]})"),
+        "-1,0,9223372036854775807,9223372036854775808,18446744073709551614,18446744073709551615|"
+        "18446744073709551615,18446744073709551614,9223372036854775808,9223372036854775807,0,-1|"
+        "-1,18446744073709551615,18446744073709551614,0,9223372036854775808,9223372036854775807"
+    );
+
+    {
+        const json arith_vars = json::parse(R"({"p": 9223372036854775808, "max_uint": 18446744073709551615})");
+        const std::string err = "Arithmetic on integers above INT64_MAX is not supported";
+        test_template_error_json(t, "uint64 integer arithmetic add", "{{ max_uint + 1 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic sub", "{{ p - 1 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic mul", "{{ p * 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic div", "{{ p / 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic floordiv", "{{ max_uint // 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic mod", "{{ max_uint % 2 }}", arith_vars, err);
+        test_template_error_json(t, "uint64 integer arithmetic neg", "{{ -max_uint }}", arith_vars, "Unary - operator is not supported for integers above INT64_MAX");
+    }
 
     test_template(t, "float|abs",
         "{{ -3.14 | abs }}",
@@ -4046,6 +4082,23 @@ static void test_template_error(testing & t, const std::string & name, const std
             if (tts_norm) {
                 common_chat_tts_norm_add_builtins(ctx, test_tts_dicts());
             }
+            jinja::runtime runtime(ctx);
+            runtime.gather_string_parts(runtime.execute(ast));
+        } catch (const std::exception & e) {
+            error = e.what();
+        }
+        t.assert_true("expected error: " + expect + ", got: " + error, error.find(expect) != std::string::npos);
+    });
+}
+
+static void test_template_error_json(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect) {
+    t.test(name, [&tmpl, &vars, &expect](testing & t) {
+        std::string error;
+        try {
+            jinja::lexer lexer;
+            jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+            jinja::context ctx(tmpl);
+            jinja::global_from_json(ctx, vars, true);
             jinja::runtime runtime(ctx);
             runtime.gather_string_parts(runtime.execute(ast));
         } catch (const std::exception & e) {

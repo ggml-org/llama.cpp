@@ -179,9 +179,26 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
         throw std::runtime_error("Cannot perform operation on null values");
     }
 
-    // Float operations
+    // Numeric operations
     if ((is_val<value_int>(left_val) || is_val<value_float>(left_val)) &&
         (is_val<value_int>(right_val) || is_val<value_float>(right_val))) {
+        const bool left_is_unsigned = is_val<value_int>(left_val) && static_cast<const value_int_t *>(left_val.get())->is_unsigned;
+        const bool right_is_unsigned = is_val<value_int>(right_val) && static_cast<const value_int_t *>(right_val.get())->is_unsigned;
+        if (is_val<value_int>(left_val) && is_val<value_int>(right_val)) {
+            const auto * left_int  = static_cast<const value_int_t *>(left_val.get());
+            const auto * right_int = static_cast<const value_int_t *>(right_val.get());
+            if (op.value == "<" || op.value == ">" || op.value == "<=" || op.value == ">=") {
+                const int cmp = compare_int_values(*left_int, *right_int);
+                if (op.value == "<")  return mk_val<value_bool>(cmp < 0);
+                if (op.value == ">")  return mk_val<value_bool>(cmp > 0);
+                if (op.value == "<=") return mk_val<value_bool>(cmp <= 0);
+                return mk_val<value_bool>(cmp >= 0);
+            }
+        }
+        if ((left_is_unsigned || right_is_unsigned) &&
+            (op.value == "+" || op.value == "-" || op.value == "*" || op.value == "/" || op.value == "//" || op.value == "%")) {
+            throw std::runtime_error("Arithmetic on integers above INT64_MAX is not supported");
+        }
         double a = left_val->as_float();
         double b = right_val->as_float();
         if (op.value == "+" || op.value == "-" || op.value == "*") {
@@ -496,7 +513,11 @@ value unary_expression::execute_impl(context & ctx) const {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
-            return mk_val<value_int>(-operand_val->as_int());
+            const auto * operand_int = static_cast<const value_int_t *>(operand_val.get());
+            if (operand_int->is_unsigned) {
+                throw std::runtime_error("Unary - operator is not supported for integers above INT64_MAX");
+            }
+            return mk_val<value_int>(-operand_int->val_int);
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());
         } else {

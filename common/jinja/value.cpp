@@ -1750,6 +1750,25 @@ static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
 // compare operator for value_t
 bool value_compare(const value & a, const value & b, value_compare_op op) {
     auto cmp = [&]() {
+        // compare integer types exactly
+        if (is_val<value_int>(a) && is_val<value_int>(b)) {
+            const int cmp_int = compare_int_values(
+                *static_cast<const value_int_t *>(a.get()),
+                *static_cast<const value_int_t *>(b.get()));
+            if (op == value_compare_op::eq) {
+                return cmp_int == 0;
+            } else if (op == value_compare_op::ge) {
+                return cmp_int >= 0;
+            } else if (op == value_compare_op::gt) {
+                return cmp_int > 0;
+            } else if (op == value_compare_op::lt) {
+                return cmp_int < 0;
+            } else if (op == value_compare_op::ne) {
+                return cmp_int != 0;
+            } else {
+                throw std::runtime_error("Unsupported comparison operator for numeric types");
+            }
+        }
         // compare numeric types
         if ((is_val<value_int>(a) || is_val<value_float>(a)) &&
             (is_val<value_int>(b) || is_val<value_float>(b))){
