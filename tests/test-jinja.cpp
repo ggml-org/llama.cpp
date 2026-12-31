@@ -2838,6 +2838,22 @@ static void test_array_methods(testing & t) {
         "z y "
     );
 
+    test_template(t, "array|selectattr with integer index",
+        "{{ items|selectattr(0, 'equalto', 'user')|map(attribute=1)|join(',') }}",
+        {{"items", json::array({
+            json::array({"user", "a"}),
+            json::array({"assistant", "b"}),
+            json::array({"user", "c"}),
+        })}},
+        "a,c"
+    );
+
+    test_template(t, "array|rejectattr with negative integer index",
+        "{{ flags|dictsort|rejectattr(-1)|map(attribute=0)|join(',') }}",
+        {{"flags", {{"a", false}, {"b", true}, {"c", false}}}},
+        "a,c"
+    );
+
     test_template(t, "array|selectattr ne keeps items without the attribute",
         "{{ items|selectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}",
         {{"items", json::array({

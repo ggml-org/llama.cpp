@@ -470,7 +470,9 @@ static value select_or_reject(const func_args & args) {
     value attr;
     if constexpr (lookup_attr) {
         attr = args.get_pos(1);
-        args.ensure_val<value_string>(attr);
+        if (!is_val<value_string>(attr) && !is_val<value_int>(attr)) {
+            throw raised_exception(args.func_name + ": attribute must be a string or integer");
+        }
     }
 
     auto & builtins = global_builtins();
