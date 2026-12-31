@@ -28,7 +28,9 @@ on:
       '**/.cmake',
       'ggml/src/*',
       'ggml/src/ggml-cpu/**',
-      'ggml/src/ggml-metal/**'
+      'ggml/src/ggml-metal/**',
+      'tests/test-backend-ops-metal.cpp',
+      'tests/test-backend-ops/**'
     ]
 
 cache-mode: none

@@ -23,7 +23,9 @@ on:
     paths: [
       '.github/workflows/build-apple.yml',
       'ggml/src/ggml-metal/**',
-      'ggml/src/ggml-rpc/**'
+      'ggml/src/ggml-rpc/**',
+      'tests/test-backend-ops-metal.cpp',
+      'tests/test-backend-ops/**'
     ]
 
 cache-mode: none
