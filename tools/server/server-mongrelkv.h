@@ -24,6 +24,14 @@ constexpr size_t   MONGRELKV_MHSP_LAYER_ROW_BYTES    = 16u;
 constexpr size_t   MONGRELKV_MHSP_INDEXER_RING_ENTRIES = 64u;
 constexpr size_t   MONGRELKV_MAX_BLOB_BYTES    = 256u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_MAX_DECODED_BYTES = 256u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES =
+        sizeof(size_t) >= 8 ? static_cast<size_t>(3072ULL * 1024ULL * 1024ULL)
+                            : MONGRELKV_MAX_BLOB_BYTES;
+constexpr size_t   MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES =
+        sizeof(size_t) >= 8 ? static_cast<size_t>(8192ULL * 1024ULL * 1024ULL)
+                            : MONGRELKV_MAX_DECODED_BYTES;
+constexpr size_t   MONGRELKV_HARD_MAX_BLOB_BYTES    = MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES;
+constexpr size_t   MONGRELKV_HARD_MAX_DECODED_BYTES = MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES;
 constexpr size_t   MONGRELKV_MAX_LAYERS        = 64u;
 constexpr uint32_t MONGRELKV_MAX_HEAD_DIM      = 2048u;
 constexpr size_t   MONGRELKV_MAX_HANDLE_LEN    = 128u;
@@ -56,6 +64,7 @@ enum mongrelkv_scope : uint8_t {
     MONGRELKV_SCOPE_FA_PLUS_TOP17  = 6,
     MONGRELKV_SCOPE_TOP_11_23      = 7,
     MONGRELKV_SCOPE_GENERIC_GLOBAL = 8,
+    MONGRELKV_SCOPE_GENERIC_MLA    = 9, // Generic K-only compressed MLA latent (e.g., DeepSeek-V2-Lite 27L)
 };
 
 enum mongrelkv_quant : uint8_t {
@@ -380,6 +389,34 @@ size_t mongrelkv_parse_cache_bytes_env(const char * env, size_t default_bytes);
 // Same strict base-10 parser as mongrelkv_parse_cache_bytes_env, but permits "0" to disable optional caches.
 size_t mongrelkv_parse_optional_cache_bytes_env(const char * env, size_t default_bytes);
 bool   mongrelkv_parse_bool_env(const char * env, bool default_value);
+
+// Runtime-configurable bounded capacity profiles (overflow-safe, fail-closed):
+//   - Normative default profile: 256 MiB wire / 256 MiB decoded.
+//   - Long-context profile (LLAMA_MONGRELKV_LONG_CONTEXT=1): 3 GiB wire / 8 GiB decoded.
+//   - Explicit env overrides: LLAMA_MONGRELKV_MAX_BLOB_BYTES, LLAMA_MONGRELKV_MAX_DECODED_BYTES,
+//     LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES (clamped to hard ceilings).
+size_t mongrelkv_max_blob_bytes();
+size_t mongrelkv_max_decoded_bytes();
+size_t mongrelkv_max_base64_len();
+size_t mongrelkv_http_payload_max_bytes();
+
+// MLA production precision policy: defaults to false (MLA defaults to int8, permits explicit bf16,
+// rejects 4-bit/mixed-4-bit extraction and registration unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1 is set).
+bool   mongrelkv_allow_mla_int4();
+
+// Programmatic overrides for unit tests and CLI tools (0 reverts limits to env/default; mode < 0 reverts MLA int4 policy to env/default).
+void   mongrelkv_set_limits_override(size_t max_blob_bytes, size_t max_decoded_bytes);
+void   mongrelkv_set_allow_mla_int4_override(int mode);
+
+// Resolve per-layer MKKV extraction quantization plan enforcing MLA production policy
+// (MLA defaults to int8, permits explicit bf16, rejects 4-bit/mixed-4-bit unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1).
+bool   mongrelkv_resolve_mkkv_extract_quants(
+        bool is_mla,
+        bool is_bolt_fa4,
+        size_t n_layers,
+        const std::string & quant_preset,
+        std::vector<mongrelkv_quant> & out_quants,
+        std::string & err);
 
 // Compute RoPE position delta = pos_offset - captured_token_origin, rejecting negative inputs or underflow fail-closed.
 bool mongrelkv_compute_rope_delta_pos(
@@ -831,8 +868,10 @@ bool mongrelkv_inject_page_into_context(
         bool * out_kv_full = nullptr);
 
 // Extract a live sequence's state from ctx and encode into the model's canonical page format:
-//   - Bolt / pure-attention -> MKKV v2 (scope_id=4 for Bolt {5,11,17,23}, scope_id=8 generic_global otherwise;
-//                              presets: "lastq8_restq4", "l23q8_restq4" [Bolt], "bf16", "int8", "int4")
+//   - Bolt / pure-attention -> MKKV v2 (scope_id=4 for Bolt {5,11,17,23}, scope_id=8 generic_global for pure-GQA,
+//                              scope_id=9 generic_mla for K-only MLA;
+//                              GQA presets: "lastq8_restq4", "l23q8_restq4" [Bolt], "bf16", "int8", "int4";
+//                              MLA presets: default "int8", explicit "bf16"; 4-bit rejected unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1)
 //   - Cascade 3 hybrid      -> CHSP v1/v2 (presets: "chsp_k8v4_l5k4v8", "chsp_k8v4_l5k4v8_rec8", "chsp_v1", "chsp_v2_int8", "chsp_v2_bf16")
 //   - Qwen4 hybrid          -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16") prefix_tokens must be supplied (len == n_tokens) for MHSP (PLE + prefix_token_sha256).
 bool mongrelkv_extract_from_context(

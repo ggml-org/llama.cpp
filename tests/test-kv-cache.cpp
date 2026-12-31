@@ -313,15 +313,20 @@ int main() {
             size_t n_bytes() override { return pos; }
         };
 
-        // P0-1: MLA cache without separate V tensor must safely report supports_sparse_kv() == false
+        // P0-1: MLA cache without separate V tensor supports K-only sparse KV (rejecting non-null V)
         {
             std::unique_ptr<llama_model> mla(llama_model_create(LLM_ARCH_DEEPSEEK2, llama_model_default_params()));
             init_model(*mla, 1);
             mla->hparams.n_embd_head_k_mla_impl = 4;
             mla->hparams.n_embd_head_v_mla_impl = 4;
+            GGML_ASSERT(llama_model_is_mla(mla.get()));
             llama_kv_cache kv_mla(*mla, false, mla->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                     false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
-            GGML_ASSERT(!kv_mla.supports_sparse_kv());
+            GGML_ASSERT(kv_mla.supports_sparse_kv());
+            ggml_type tk = GGML_TYPE_COUNT, tv = GGML_TYPE_F16;
+            bool vt = true;
+            GGML_ASSERT(kv_mla.get_kv_layer_types(0, &tk, &tv, &vt));
+            GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_COUNT && !vt);
         }
 
         // P1-7: no_alloc cache must report supports_sparse_kv() == false, and unallocated rope_freqs returns -1
@@ -2340,6 +2345,128 @@ int main() {
                     };
                     GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 1, 0, n_tok, ex1, 2) == 0);
                     GGML_ASSERT(ek1[0] == 1.25f && ev1[0] == -2.5f);
+                }
+
+                // 8. K-only MLA (DeepSeek-V2-Lite style) sparse KV inject/extract, pinned async upload ring, hydrated snapshot D2D parity, and fail-closed checks (CPU + CUDA GPU)
+                {
+                    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                    const uint32_t n_layers_mla = 4;
+                    const uint32_t n_kv_heads   = 1;
+                    const uint32_t head_dim_k   = 576; // 512 c_KV + 64 k_pe
+                    const uint32_t n_tok_mla    = 36;
+
+                    std::vector<std::vector<float>> src_k(n_layers_mla, std::vector<float>(n_tok_mla * n_kv_heads * head_dim_k));
+                    for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                        for (size_t i = 0; i < src_k[il].size(); ++i) {
+                            src_k[il][i] = std::sin((float) (i + il * 29u) * 0.03125f) * 2.0f;
+                        }
+                    }
+
+                    for (int use_gpu = 0; use_gpu <= (gpu_dev ? 1 : 0); ++use_gpu) {
+                        const bool offload = (use_gpu == 1);
+                        std::unique_ptr<llama_model> m_mla(llama_model_create(LLM_ARCH_DEEPSEEK2, llama_model_default_params()));
+                        init_model(*m_mla, n_layers_mla);
+                        m_mla->hparams.n_embd_head_k_full      = head_dim_k;
+                        m_mla->hparams.n_embd_head_v_full      = 512; // distinct from k_full on MLA!
+                        m_mla->hparams.n_embd_head_k_mla_impl  = head_dim_k;
+                        m_mla->hparams.n_embd_head_v_mla_impl  = 512;
+                        m_mla->hparams.n_head_arr.fill(16);
+                        m_mla->hparams.n_head_kv_arr.fill(n_kv_heads);
+                        if (offload) {
+                            m_mla->set_dev_layers_for_test(gpu_dev, n_layers_mla);
+                        }
+                        GGML_ASSERT(m_mla->hparams.is_mla());
+                        GGML_ASSERT(llama_model_is_mla(m_mla.get()));
+
+                        llama_kv_cache kv_mla(*m_mla, false, m_mla->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                                true /* v_trans ignored for MLA */, offload, true, 128, 4, 0,
+                                LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                        GGML_ASSERT(kv_mla.supports_sparse_kv());
+                        ggml_type tk = GGML_TYPE_F32, tv = GGML_TYPE_F32;
+                        bool vt = true;
+                        GGML_ASSERT(llama_memory_get_kv_layer_types(&kv_mla, 0, &tk, &tv, &vt));
+                        GGML_ASSERT(tk == GGML_TYPE_F16 && tv == GGML_TYPE_COUNT && vt == false);
+
+                        // Fail closed: passing non-null V buffer to MLA inject must be rejected
+                        std::vector<float> dummy_v(n_tok_mla * n_kv_heads * head_dim_k, 1.0f);
+                        std::vector<llama_kv_layer_view> bad_lvs(n_layers_mla);
+                        std::vector<llama_kv_layer_view> ok_lvs(n_layers_mla);
+                        for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                            ok_lvs[il]  = { il, n_kv_heads, head_dim_k, src_k[il].data(), nullptr, nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            bad_lvs[il] = { il, n_kv_heads, head_dim_k, src_k[il].data(), dummy_v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        }
+                        GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_mla, 0, 0, n_tok_mla, bad_lvs.data(), n_layers_mla) == -1);
+                        GGML_ASSERT(kv_mla.seq_pos_max(0) == -1);
+
+                        // Inject K-only MLA sequence via async pinned upload ring
+                        GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv_mla, 0, 0, n_tok_mla, ok_lvs.data(), n_layers_mla) == 0);
+                        if (offload) {
+                            GGML_ASSERT(kv_mla.last_sparse_upload_sync_count() == 1u);
+                            GGML_ASSERT(kv_mla.last_sparse_upload_sync_transfer_count() == 0u);
+                        }
+
+                        // Fail closed: passing non-null V output to MLA extract must be rejected
+                        std::vector<std::vector<float>> ext_k0(n_layers_mla, std::vector<float>(n_tok_mla * n_kv_heads * head_dim_k));
+                        std::vector<llama_kv_layer_mut_view> ex_bad(n_layers_mla), ex_ok(n_layers_mla);
+                        for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                            ex_ok[il]  = { il, n_kv_heads, head_dim_k, ext_k0[il].data(), nullptr };
+                            ex_bad[il] = { il, n_kv_heads, head_dim_k, ext_k0[il].data(), dummy_v.data() };
+                        }
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_mla, 0, 0, n_tok_mla, ex_bad.data(), n_layers_mla) == -1);
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_mla, 0, 0, n_tok_mla, ex_ok.data(),  n_layers_mla) == 0);
+                        for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                            for (size_t i = 0; i < src_k[il].size(); ++i) {
+                                GGML_ASSERT(std::fabs(ext_k0[il][i] - src_k[il][i]) < 5e-3f);
+                            }
+                        }
+
+                        // Hydrated snapshot capture & D2D restore on K-only MLA (including fragmented seq 2!)
+                        llama_memory_hydrated_snapshot * mla_snap = llama_memory_seq_capture_hydrated_snapshot(&kv_mla, 0, 0, n_tok_mla);
+                        GGML_ASSERT(mla_snap != nullptr);
+                        GGML_ASSERT(llama_memory_hydrated_snapshot_nbytes(mla_snap) > 0u);
+
+                        // Poke a hole in seq 0 and place seq 1 to force fragmented allocation on seq 2
+                        GGML_ASSERT(kv_mla.seq_rm(0, 8, 20));
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&kv_mla, 2, mla_snap) == 0);
+                        GGML_ASSERT(kv_mla.seq_pos_min(2) == 0 && kv_mla.seq_pos_max(2) == (llama_pos) (n_tok_mla - 1));
+
+                        std::vector<std::vector<float>> ext_k2(n_layers_mla, std::vector<float>(n_tok_mla * n_kv_heads * head_dim_k));
+                        std::vector<llama_kv_layer_mut_view> ex2(n_layers_mla);
+                        for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                            ex2[il] = { il, n_kv_heads, head_dim_k, ext_k2[il].data(), nullptr };
+                        }
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_mla, 2, 0, n_tok_mla, ex2.data(), n_layers_mla) == 0);
+                        for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                            GGML_ASSERT(ext_k2[il] == ext_k0[il]);
+                        }
+
+                        // Fail-closed: MLA snapshot must NOT restore into non-MLA KV cache (and vice versa)
+                        std::unique_ptr<llama_model> m_gqa(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                        init_model(*m_gqa, n_layers_mla);
+                        m_gqa->hparams.n_embd_head_k_full = head_dim_k;
+                        m_gqa->hparams.n_embd_head_v_full = head_dim_k;
+                        m_gqa->hparams.n_head_kv_arr.fill(n_kv_heads);
+                        llama_kv_cache kv_gqa(*m_gqa, false, m_gqa->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                                false, false, true, 128, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&kv_gqa, 0, mla_snap) == -1);
+                        GGML_ASSERT(kv_gqa.seq_pos_max(0) == -1);
+
+                        // Rollback/state_clear on MLA cache must leave sibling seq 2 intact
+                        kv_mla.state_clear(0);
+                        GGML_ASSERT(kv_mla.seq_pos_max(0) == -1);
+                        std::vector<std::vector<float>> ext_k2_after(n_layers_mla, std::vector<float>(n_tok_mla * n_kv_heads * head_dim_k));
+                        std::vector<llama_kv_layer_mut_view> ex2_after(n_layers_mla);
+                        for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                            ex2_after[il] = { il, n_kv_heads, head_dim_k, ext_k2_after[il].data(), nullptr };
+                        }
+                        GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv_mla, 2, 0, n_tok_mla, ex2_after.data(), n_layers_mla) == 0);
+                        for (uint32_t il = 0; il < n_layers_mla; ++il) {
+                            GGML_ASSERT(ext_k2_after[il] == ext_k0[il]);
+                        }
+
+                        llama_memory_hydrated_snapshot_free(mla_snap);
+                    }
                 }
             }
         }

@@ -2290,11 +2290,13 @@ static void test_direct_native_staging_and_parallel_validation() {
 static void test_generic_global_scope_8_and_negatives() {
     std::string err;
 
-    // Scope property checks: scope_id = 8 is global-only; unknown scope 9 fails closed as local.
+    // Scope property checks: scope_id = 8 & 9 are global-only; unknown scope 10 fails closed as local.
     CHECK(!mongrelkv_scope_has_local(MONGRELKV_SCOPE_GENERIC_GLOBAL),
           "MONGRELKV_SCOPE_GENERIC_GLOBAL must have has_local == false");
-    CHECK(mongrelkv_scope_has_local(9u),
-          "unknown scope_id 9 must fail closed with has_local == true");
+    CHECK(!mongrelkv_scope_has_local(MONGRELKV_SCOPE_GENERIC_MLA),
+          "MONGRELKV_SCOPE_GENERIC_MLA must have has_local == false");
+    CHECK(mongrelkv_scope_has_local(10u),
+          "unknown scope_id 10 must fail closed with has_local == true");
     CHECK(MONGRELKV_MAX_BLOB_BYTES == 256u * 1024u * 1024u,
           "MONGRELKV_MAX_BLOB_BYTES must remain normative 256 MiB");
     CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
@@ -3090,6 +3092,360 @@ static void test_tenant_isolated_hydrated_cache() {
     llama_backend_free();
 }
 
+static void test_generic_mla_scope_9_policy_and_hydrated_parity() {
+    struct policy_reset_guard {
+        ~policy_reset_guard() {
+            mongrelkv_set_limits_override(0u, 0u);
+            mongrelkv_set_allow_mla_int4_override(-1);
+        }
+    } reset_guard;
+
+    mongrelkv_set_limits_override(0u, 0u);
+    mongrelkv_set_allow_mla_int4_override(0);
+
+    CHECK(!mongrelkv_scope_has_local(MONGRELKV_SCOPE_GENERIC_MLA), "scope_id=9 generic_mla has no local layers");
+
+    // 1. DeepSeek-V2-Lite geometry: 27 layers, n_kv_heads=1, head_dim=576 (512 c_KV + 64 k_pe), K-only
+    constexpr uint16_t N_LAYERS = 27u;
+    constexpr uint16_t N_KV_HEADS = 1u;
+    constexpr uint16_t HEAD_DIM = 576u;
+    constexpr uint32_t N_TOKENS = 8u;
+    const size_t elems = static_cast<size_t>(N_TOKENS) * N_KV_HEADS * HEAD_DIM;
+
+    std::vector<std::vector<float>> k_src(N_LAYERS, std::vector<float>(elems));
+    for (uint16_t il = 0; il < N_LAYERS; ++il) {
+        for (size_t i = 0; i < elems; ++i) {
+            k_src[il][i] = std::sin(static_cast<float>(i + il * 17u) * 0.0625f) * 1.75f;
+        }
+    }
+
+    auto build_mla_blob = [&](mongrelkv_quant q, std::vector<uint8_t> & out_blob) -> bool {
+        std::vector<mongrelkv_layer_encode_input> enc(N_LAYERS);
+        for (uint16_t il = 0; il < N_LAYERS; ++il) {
+            enc[il] = { il, HEAD_DIM, q, k_src[il].data(), nullptr };
+        }
+        std::string err;
+        return mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_MLA, N_KV_HEADS, N_TOKENS, enc, out_blob, err);
+    };
+
+    std::vector<uint8_t> blob_int8, blob_bf16, blob_int4;
+    CHECK(build_mla_blob(MONGRELKV_QUANT_INT8_G32, blob_int8), "encode scope=9 INT8_G32");
+    CHECK(build_mla_blob(MONGRELKV_QUANT_BF16,     blob_bf16), "encode scope=9 BF16");
+    CHECK(build_mla_blob(MONGRELKV_QUANT_INT4_G32, blob_int4), "encode historical scope=9 INT4_G32");
+
+    // Verify exact 1-plane K-only wire sizes and decoded bytes (half of 2-plane GQA!)
+    const size_t exp_dec_bytes = static_cast<size_t>(N_LAYERS) * elems * sizeof(float);
+    for (const auto & item : std::vector<std::pair<const std::vector<uint8_t> *, mongrelkv_quant>>{
+            {&blob_int8, MONGRELKV_QUANT_INT8_G32},
+            {&blob_bf16, MONGRELKV_QUANT_BF16},
+            {&blob_int4, MONGRELKV_QUANT_INT4_G32}}) {
+        mongrelkv_parsed parsed;
+        mongrelkv_page_summary sum;
+        std::string err;
+        CHECK(mongrelkv_parse(item.first->data(), item.first->size(), parsed, err), err.c_str());
+        CHECK(parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "parsed scope_id == 9");
+        CHECK(parsed.n_layers == N_LAYERS && parsed.n_kv_heads == N_KV_HEADS && parsed.n_tokens == N_TOKENS, "parsed header");
+        CHECK(mongrelkv_decoded_bytes(parsed) == exp_dec_bytes, "1-plane decoded bytes");
+        CHECK(mongrelkv_validate_numeric(parsed, err), err.c_str());
+        CHECK(mongrelkv_inspect_metadata(item.first->data(), item.first->size(), sum, err), err.c_str());
+        CHECK(sum.scope_id == MONGRELKV_SCOPE_GENERIC_MLA && sum.decoded_bytes == exp_dec_bytes && !sum.has_local, "inspect metadata");
+
+        for (size_t i = 0; i < N_LAYERS; ++i) {
+            const auto & lv = parsed.layers[i];
+            CHECK(lv.layer_id == i && lv.head_dim == HEAD_DIM && lv.quant == item.second, "layer descriptor match");
+            CHECK(lv.v_len == 0u && lv.v_data == nullptr && lv.v_scales_len == 0u && lv.v_scales_f16 == nullptr,
+                  "K-only MLA must have empty V pointers/lengths");
+        }
+
+        // Dequantize layer 0 and verify accuracy + empty V output
+        std::vector<float> dq_k, dq_v;
+        CHECK(mongrelkv_dequant_layer(parsed.layers[0], N_TOKENS, N_KV_HEADS, dq_k, dq_v, err), err.c_str());
+        CHECK(dq_k.size() == elems && dq_v.empty(), "dequant layer K-only");
+        const float tol = (item.second == MONGRELKV_QUANT_BF16) ? 0.02f :
+                          (item.second == MONGRELKV_QUANT_INT8_G32) ? 0.03f : 0.35f;
+        for (size_t j = 0; j < elems; ++j) {
+            CHECK(std::fabs(dq_k[j] - k_src[0][j]) < tol, "MLA dequant parity");
+        }
+
+        // Native F16 staging for K-only MLA (dst_type_v = GGML_TYPE_COUNT)
+        std::vector<uint8_t> k_f16, v_f16;
+        CHECK(mongrelkv_stage_mkkv_layer_native(
+                parsed.layers[0], N_TOKENS, N_KV_HEADS, GGML_TYPE_F16, GGML_TYPE_COUNT, nullptr, k_f16, v_f16, err), err.c_str());
+        CHECK(k_f16.size() == elems * 2u && v_f16.empty(), "native stage K-only MLA");
+    }
+
+    // 2. Fail-closed wire rejections on scope=9
+    {
+        std::string err;
+        std::vector<uint8_t> out;
+        // Reject non-null v_f32 when encoding scope=9
+        std::vector<mongrelkv_layer_encode_input> bad_enc = {
+            { 0, HEAD_DIM, MONGRELKV_QUANT_INT8_G32, k_src[0].data(), k_src[0].data() },
+        };
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_MLA, N_KV_HEADS, N_TOKENS, bad_enc, out, err),
+              "scope=9 encode must reject non-null v_f32");
+
+        // Reject null v_f32 when encoding scope=8 (non-MLA)
+        std::vector<mongrelkv_layer_encode_input> bad_gqa = {
+            { 0, HEAD_DIM, MONGRELKV_QUANT_INT8_G32, k_src[0].data(), nullptr },
+        };
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, N_KV_HEADS, N_TOKENS, bad_gqa, out, err),
+              "scope=8 encode must reject null v_f32");
+
+        // Reject non-zero v_len in descriptor on scope=9
+        std::vector<uint8_t> bad_vlen = blob_int8;
+        // First v2 descriptor starts at offset 20; v_len is at desc+12 = offset 32
+        bad_vlen[32] = 1u;
+        mongrelkv_parsed parsed;
+        CHECK(!mongrelkv_parse(bad_vlen.data(), bad_vlen.size(), parsed, err),
+              "scope=9 parse must reject non-zero v_len");
+    }
+
+    // 3. Extraction preset policy unit checks (default int8, explicit bf16, 4-bit/mixed-4-bit rejected unless override)
+    {
+        std::vector<mongrelkv_quant> qplan;
+        std::string err;
+        CHECK(mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "", qplan, err), err.c_str());
+        CHECK(qplan.size() == N_LAYERS && std::all_of(qplan.begin(), qplan.end(),
+              [](mongrelkv_quant q) { return q == MONGRELKV_QUANT_INT8_G32; }),
+              "MLA default extraction preset must be uniform int8_g32");
+
+        CHECK(mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "int8", qplan, err), err.c_str());
+        CHECK(qplan[0] == MONGRELKV_QUANT_INT8_G32 && qplan.back() == MONGRELKV_QUANT_INT8_G32, "MLA int8 preset");
+
+        CHECK(mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "bf16", qplan, err), err.c_str());
+        CHECK(qplan[0] == MONGRELKV_QUANT_BF16 && qplan.back() == MONGRELKV_QUANT_BF16, "MLA bf16 preset");
+
+        CHECK(!mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "int4", qplan, err),
+              "MLA production policy must reject int4 extraction");
+        CHECK(!mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "lastq8_restq4", qplan, err),
+              "MLA production policy must reject lastq8_restq4 extraction");
+        CHECK(!mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "l23q8_restq4", qplan, err),
+              "MLA production policy must reject l23q8_restq4 extraction");
+
+        // Legacy override permits 4-bit/mixed-4-bit extraction for reproducibility
+        mongrelkv_set_allow_mla_int4_override(1);
+        CHECK(mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "int4", qplan, err), err.c_str());
+        CHECK(qplan[0] == MONGRELKV_QUANT_INT4_G32 && qplan.back() == MONGRELKV_QUANT_INT4_G32, "override allows int4");
+        CHECK(mongrelkv_resolve_mkkv_extract_quants(true, false, N_LAYERS, "lastq8_restq4", qplan, err), err.c_str());
+        CHECK(qplan[0] == MONGRELKV_QUANT_INT4_G32 && qplan.back() == MONGRELKV_QUANT_INT8_G32, "override allows lastq8_restq4");
+        mongrelkv_set_allow_mla_int4_override(0);
+    }
+
+    // 4. Model validation, registration policy (including reused 4-bit MLA pages), digest cache isolation, and hydrated cache parity on MLA model
+    llama_backend_init();
+    {
+        std::unique_ptr<llama_model> m_mla(llama_model_create(LLM_ARCH_DEEPSEEK2, llama_model_default_params()));
+        m_mla->hparams = {};
+        m_mla->hparams.n_layer_all            = N_LAYERS;
+        m_mla->hparams.n_embd_head_k_full     = HEAD_DIM;
+        m_mla->hparams.n_embd_head_v_full     = 512;
+        m_mla->hparams.n_embd_head_k_mla_impl = HEAD_DIM;
+        m_mla->hparams.n_embd_head_v_mla_impl = 512;
+        m_mla->hparams.n_head_arr.fill(16);
+        m_mla->hparams.n_head_kv_arr.fill(N_KV_HEADS);
+        std::iota(m_mla->hparams.kv_source_impl.begin(), m_mla->hparams.kv_source_impl.end(), 0);
+        m_mla->layers.resize(N_LAYERS);
+
+        std::unique_ptr<llama_model> m_gqa(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        m_gqa->hparams = {};
+        m_gqa->hparams.n_layer_all        = N_LAYERS;
+        m_gqa->hparams.n_embd_head_k_full = HEAD_DIM;
+        m_gqa->hparams.n_embd_head_v_full = HEAD_DIM;
+        m_gqa->hparams.n_head_arr.fill(16);
+        m_gqa->hparams.n_head_kv_arr.fill(N_KV_HEADS);
+        std::iota(m_gqa->hparams.kv_source_impl.begin(), m_gqa->hparams.kv_source_impl.end(), 0);
+        m_gqa->layers.resize(N_LAYERS);
+
+        ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (gpu_dev) {
+            m_mla->set_dev_layers_for_test(gpu_dev, N_LAYERS);
+        }
+
+        CHECK(mongrelkv_model_is_compatible(m_mla.get()), "DeepSeek-V2-Lite MLA model must be compatible");
+
+        llama_kv_cache kv_mla(*m_mla, false, m_mla->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, gpu_dev != nullptr, true, 64, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        llama_kv_cache kv_gqa(*m_gqa, false, m_gqa->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 64, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        mongrelkv_page_summary sum;
+        std::string err;
+        CHECK(mongrelkv_validate_blob_for_model(m_mla.get(), &kv_mla, blob_int8.data(), blob_int8.size(), sum, err), err.c_str());
+        CHECK(sum.scope_id == MONGRELKV_SCOPE_GENERIC_MLA && sum.n_layers == N_LAYERS, "validated MLA int8 summary");
+        CHECK(mongrelkv_validate_blob_for_model(m_mla.get(), &kv_mla, blob_bf16.data(), blob_bf16.size(), sum, err), err.c_str());
+
+        // Reject 4-bit MLA page on registration/validation by default (guards against reused historical pages!)
+        CHECK(!mongrelkv_validate_blob_for_model(m_mla.get(), &kv_mla, blob_int4.data(), blob_int4.size(), sum, err),
+              "registration must reject 4-bit MLA page under production policy");
+        CHECK(!mongrelkv_validate_blob_for_model(m_mla.get(), nullptr, blob_int4.data(), blob_int4.size(), sum, err),
+              "model-only validation without mem must also reject 4-bit MLA page");
+
+        // Reject scope=9 on non-MLA GQA model, and scope=8 on MLA model
+        CHECK(!mongrelkv_validate_blob_for_model(m_gqa.get(), &kv_gqa, blob_int8.data(), blob_int8.size(), sum, err),
+              "GQA model must reject scope=9 MLA page");
+        std::vector<uint8_t> gqa_blob;
+        {
+            std::vector<mongrelkv_layer_encode_input> genc(N_LAYERS);
+            for (uint16_t il = 0; il < N_LAYERS; ++il) {
+                genc[il] = { il, HEAD_DIM, MONGRELKV_QUANT_INT8_G32, k_src[il].data(), k_src[il].data() };
+            }
+            CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, N_KV_HEADS, N_TOKENS, genc, gqa_blob, err), err.c_str());
+        }
+        CHECK(!mongrelkv_validate_blob_for_model(m_mla.get(), &kv_mla, gqa_blob.data(), gqa_blob.size(), sum, err),
+              "MLA model must reject scope=8 GQA page");
+
+        // Digest cache isolation across allow_mla_int4 toggle
+        mongrelkv_digest_cache dcache(16u);
+        std::shared_ptr<const mongrelkv_stored_page> sp;
+        mongrelkv_set_allow_mla_int4_override(1);
+        CHECK(mongrelkv_prepare_verified_page(m_mla.get(), &kv_mla, "t1", std::vector<uint8_t>(blob_int4), nullptr, "", false, 0u, &dcache, sp, err), err.c_str());
+        mongrelkv_set_allow_mla_int4_override(0);
+        CHECK(!mongrelkv_prepare_verified_page(m_mla.get(), &kv_mla, "t1", std::vector<uint8_t>(blob_int4), nullptr, "", false, 0u, &dcache, sp, err),
+              "digest cache must NOT serve stale acceptance of 4-bit MLA page after disabling override");
+
+        // End-to-end K-only MLA dequant -> inject -> hydrated cache capture -> warm restore parity (GPU when available!)
+        mongrelkv_parsed p_int8;
+        CHECK(mongrelkv_parse(blob_int8.data(), blob_int8.size(), p_int8, err), err.c_str());
+        std::vector<std::vector<float>> dq_k_all(N_LAYERS);
+        std::vector<llama_kv_layer_view> lvs(N_LAYERS);
+        for (size_t i = 0; i < N_LAYERS; ++i) {
+            std::vector<float> dq_v_unused;
+            CHECK(mongrelkv_dequant_layer(p_int8.layers[i], N_TOKENS, N_KV_HEADS, dq_k_all[i], dq_v_unused, err), err.c_str());
+            CHECK(dq_v_unused.empty(), "MLA v_unused empty");
+            lvs[i] = { static_cast<uint32_t>(i), N_KV_HEADS, HEAD_DIM, dq_k_all[i].data(), nullptr, nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+        }
+        CHECK(llama_memory_seq_inject_sparse_kv(&kv_mla, 0, 0, N_TOKENS, lvs.data(), N_LAYERS) == 0, "inject MLA into kv_mla");
+
+        llama_memory_hydrated_snapshot * raw_snap = llama_memory_seq_capture_hydrated_snapshot(&kv_mla, 0, 0, N_TOKENS);
+        CHECK(raw_snap != nullptr && llama_memory_hydrated_snapshot_nbytes(raw_snap) > 0u, "capture MLA hydrated snapshot");
+        std::shared_ptr<llama_memory_hydrated_snapshot> snap_sp(raw_snap, [](llama_memory_hydrated_snapshot * p) {
+            llama_memory_hydrated_snapshot_free(p);
+        });
+
+        mongrelkv_hydrated_cache hcache(llama_memory_hydrated_snapshot_nbytes(snap_sp.get()) * 2u, 4u);
+        auto entry = std::make_shared<mongrelkv_hydrated_cache_entry>();
+        entry->tenant_id = "t1";
+        entry->sha256    = mongrelkv_sha256_hex(blob_int8.data(), blob_int8.size());
+        entry->crc32     = mongrelkv_crc32(blob_int8.data(), blob_int8.size());
+        entry->n_tokens  = N_TOKENS;
+        entry->n_layers  = N_LAYERS;
+        entry->nbytes    = llama_memory_hydrated_snapshot_nbytes(snap_sp.get());
+        entry->snapshot  = snap_sp;
+
+        mongrelkv_hydrated_cache_key hkey;
+        hkey.isolation_salt      = mongrelkv_make_isolation_salt("t1", "");
+        hkey.sha256              = entry->sha256;
+        hkey.crc32               = entry->crc32;
+        hkey.context_geometry_fp = mongrelkv_model_geometry_fingerprint(m_mla.get(), &kv_mla);
+        hkey.invalidation_gen    = hcache.generation();
+
+        CHECK(hcache.insert(hkey, entry), "insert MLA hydrated entry");
+        auto hit = hcache.lookup(hkey);
+        CHECK(hit && hit->snapshot, "lookup MLA hydrated entry");
+        CHECK(llama_memory_seq_restore_hydrated_snapshot(&kv_mla, 1, hit->snapshot.get()) == 0, "restore MLA hydrated entry to seq 1");
+
+        std::vector<std::vector<float>> ex0(N_LAYERS, std::vector<float>(elems));
+        std::vector<std::vector<float>> ex1(N_LAYERS, std::vector<float>(elems));
+        std::vector<llama_kv_layer_mut_view> mv0(N_LAYERS), mv1(N_LAYERS);
+        for (size_t i = 0; i < N_LAYERS; ++i) {
+            mv0[i] = { static_cast<uint32_t>(i), N_KV_HEADS, HEAD_DIM, ex0[i].data(), nullptr };
+            mv1[i] = { static_cast<uint32_t>(i), N_KV_HEADS, HEAD_DIM, ex1[i].data(), nullptr };
+        }
+        CHECK(llama_memory_seq_extract_sparse_kv(&kv_mla, 0, 0, N_TOKENS, mv0.data(), N_LAYERS) == 0, "extract MLA seq 0");
+        CHECK(llama_memory_seq_extract_sparse_kv(&kv_mla, 1, 0, N_TOKENS, mv1.data(), N_LAYERS) == 0, "extract MLA seq 1");
+        CHECK(ex0 == ex1, "MLA hydrated cache restore must match cold injection bit-for-bit");
+
+        hit.reset();
+        entry.reset();
+        snap_sp.reset();
+        hcache.invalidate();
+    }
+    llama_backend_free();
+}
+
+static void test_configurable_long_context_limits() {
+    struct limit_reset_guard {
+        ~limit_reset_guard() {
+            mongrelkv_set_limits_override(0u, 0u);
+        }
+    } guard;
+
+    mongrelkv_set_limits_override(0u, 0u);
+    CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_MAX_BLOB_BYTES, "default wire cap is 256 MiB");
+    CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES, "default decoded cap is 256 MiB");
+    CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_MAX_BLOB_BYTES, "HTTP payload cap covers default blob cap");
+
+    // Build a synthetic INT4_G32 scope=9 MLA header+payload with decoded FP32 > 256 MiB (~326 MiB) but small wire (~44 MiB):
+    // 27 layers * 1 head * 576 dim * 5248 tokens * 1 plane * 4 B = 326,475,776 B (~311.35 MiB) > 256 MiB;
+    // wire = 20 + 27 * (24 + 5248*288 + 5248*36) = ~45.9 MiB < 256 MiB!
+    constexpr uint32_t T_LONG = 5248u;
+    constexpr uint16_t L_LONG = 27u;
+    constexpr uint16_t H_LONG = 1u;
+    constexpr uint16_t D_LONG = 576u;
+    const size_t k_len  = static_cast<size_t>(T_LONG) * H_LONG * (D_LONG / 2u);
+    const size_t ks_len = static_cast<size_t>(T_LONG) * H_LONG * (D_LONG / 32u) * 2u;
+    const size_t total_len = MONGRELKV_HEADER_BYTES + static_cast<size_t>(L_LONG) * (MONGRELKV_V2_DESC_BYTES + k_len + ks_len);
+
+    std::vector<uint8_t> long_blob(total_len, 0u);
+    std::memcpy(long_blob.data(), "MKKV", 4u);
+    auto put_u16 = [&](size_t off, uint16_t v) {
+        long_blob[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        long_blob[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    };
+    auto put_u32 = [&](size_t off, uint32_t v) {
+        long_blob[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        long_blob[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        long_blob[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        long_blob[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    put_u16(4, 2u); // version 2
+    long_blob[6] = MONGRELKV_SCOPE_GENERIC_MLA;
+    long_blob[7] = 0xFFu;
+    put_u16(8, 0u);
+    put_u16(10, H_LONG);
+    put_u32(12, T_LONG);
+    put_u16(16, L_LONG);
+    put_u16(18, 0u);
+    size_t pos = MONGRELKV_HEADER_BYTES;
+    for (uint16_t il = 0; il < L_LONG; ++il) {
+        put_u16(pos + 0, il);
+        put_u16(pos + 2, D_LONG);
+        long_blob[pos + 4] = static_cast<uint8_t>(MONGRELKV_QUANT_INT4_G32);
+        long_blob[pos + 5] = 32u;
+        long_blob[pos + 6] = 0u;
+        long_blob[pos + 7] = 0u;
+        put_u32(pos + 8,  static_cast<uint32_t>(k_len));
+        put_u32(pos + 12, 0u);
+        put_u32(pos + 16, static_cast<uint32_t>(ks_len));
+        put_u32(pos + 20, 0u);
+        pos += MONGRELKV_V2_DESC_BYTES + k_len + ks_len;
+    }
+
+    mongrelkv_parsed parsed;
+    std::string err;
+    // Under normative 256 MiB profile -> MUST fail closed
+    CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
+          "311 MiB decoded MLA page must be rejected under default 256 MiB decoded cap");
+
+    // Under long-context profile (3 GiB wire / 8 GiB decoded) -> MUST parse & validate cleanly!
+    mongrelkv_set_limits_override(MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES);
+    CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "long-context wire cap active");
+    CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES, "long-context decoded cap active");
+    CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "HTTP payload cap scales for long context");
+    CHECK(mongrelkv_max_base64_len() >= MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "base64 len overflow-safe");
+
+    CHECK(mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err), err.c_str());
+    CHECK(parsed.n_tokens == T_LONG && parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "long-context MLA parsed");
+    CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
+          "long-context 1-plane decoded bytes exact");
+
+    // Clamping to hard ceiling on huge overrides
+    mongrelkv_set_limits_override(std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max());
+    CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_HARD_MAX_BLOB_BYTES, "wire override clamped to hard cap");
+    CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_HARD_MAX_DECODED_BYTES, "decoded override clamped to hard cap");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -3150,11 +3506,13 @@ int main(int argc, char ** argv) {
     test_zero_dequant_inspect_single_pass_and_digest_cache();
     test_opt_in_immutable_path_cache_and_confinement();
     test_tenant_isolated_hydrated_cache();
+    test_generic_mla_scope_9_policy_and_hydrated_parity();
+    test_configurable_long_context_limits();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (19/19 test suites)\n");
+    std::printf("test-mongrelkv PASSED (21/21 test suites)\n");
     return 0;
 }

@@ -1262,9 +1262,10 @@ public:
     }
 
     static size_t resolve_mkkv_cache_bytes() {
+        const size_t min_default = std::max(MONGRELKV_DEFAULT_CACHE_BYTES, mongrelkv_max_blob_bytes());
         return mongrelkv_parse_cache_bytes_env(
                 std::getenv("LLAMA_MONGRELKV_CACHE_BYTES"),
-                MONGRELKV_DEFAULT_CACHE_BYTES);
+                min_default);
     }
 
     static size_t resolve_mkkv_hydrated_cache_bytes() {
@@ -1286,7 +1287,7 @@ public:
 
     server_context_impl()
         : mkkv_store(resolve_mkkv_cache_bytes(), MONGRELKV_DEFAULT_CACHE_ENTRIES),
-          mkkv_inline_budget(std::max(mkkv_store.max_bytes(), MONGRELKV_MAX_BLOB_BYTES)),
+          mkkv_inline_budget(std::max(mkkv_store.max_bytes(), mongrelkv_max_blob_bytes())),
           mkkv_digest_cache(MONGRELKV_DEFAULT_DIGEST_CACHE_ENTRIES),
           mkkv_immutable_path_cache(
                   resolve_mkkv_immutable_path_cache_enabled(),
@@ -6438,7 +6439,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     }
                     b64 = b64_2;
                 }
-                const size_t max_b64_len = ((MONGRELKV_MAX_BLOB_BYTES + 2u) / 3u) * 4u;
+                const size_t max_b64_len = mongrelkv_max_base64_len();
                 if (b64.empty() || b64.size() > max_b64_len) {
                     res->error(format_error_response("mongrel_kv_v2_b64 empty or exceeds maximum encoded size", ERROR_TYPE_INVALID_REQUEST));
                     return res;
@@ -7204,7 +7205,7 @@ void server_routes::init_routes() {
             if (req_handle.empty()) {
                 req_handle = get_header_ci("X-MongrelKV-Page-Id");
             }
-            if (req.body.empty() || req.body.size() > MONGRELKV_MAX_BLOB_BYTES) {
+            if (req.body.empty() || req.body.size() > mongrelkv_max_blob_bytes()) {
                 res->error(format_error_response("binary MongrelKV body empty or exceeds 256 MiB limit", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
@@ -7327,7 +7328,7 @@ void server_routes::init_routes() {
                 }
                 b64 = b64_2;
             }
-            const size_t max_b64_len = ((MONGRELKV_MAX_BLOB_BYTES + 2u) / 3u) * 4u;
+            const size_t max_b64_len = mongrelkv_max_base64_len();
             if (b64.empty() || b64.size() > max_b64_len) {
                 res->error(format_error_response("mongrel_kv_v2_b64 empty or exceeds maximum encoded size", ERROR_TYPE_INVALID_REQUEST));
                 return res;

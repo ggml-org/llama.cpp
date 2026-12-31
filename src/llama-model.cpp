@@ -3498,6 +3498,13 @@ bool llama_model_is_recurrent_layer(const struct llama_model * model, int32_t il
     return model->hparams.is_recr((uint32_t) il);
 }
 
+bool llama_model_is_mla(const struct llama_model * model) {
+    if (!model) {
+        return false;
+    }
+    return model->hparams.is_mla();
+}
+
 bool llama_model_is_ple_layer(const struct llama_model * model, int32_t il) {
     if (!model || il < 0 || (uint32_t) il >= model->hparams.n_layer_all) {
         return false;

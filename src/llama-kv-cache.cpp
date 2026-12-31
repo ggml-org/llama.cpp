@@ -2876,26 +2876,31 @@ bool llama_kv_cache::get_kv_layer_types(
         return false;
     }
     const auto & kv_l = layers[map_layer_ids.at((int32_t) layer_idx)];
-    if (kv_l.k_stream.empty() || kv_l.v_stream.empty() || !kv_l.k_stream[0] || !kv_l.v_stream[0]) {
+    const bool is_mla = hparams.is_mla();
+    if (kv_l.k_stream.empty() || !kv_l.k_stream[0]) {
+        return false;
+    }
+    if (!is_mla && (kv_l.v_stream.empty() || !kv_l.v_stream[0])) {
         return false;
     }
     if (out_type_k) {
         *out_type_k = kv_l.k_stream[0]->type;
     }
     if (out_type_v) {
-        *out_type_v = kv_l.v_stream[0]->type;
+        *out_type_v = is_mla ? GGML_TYPE_COUNT : kv_l.v_stream[0]->type;
     }
     if (out_v_trans) {
-        *out_v_trans = v_trans;
+        *out_v_trans = is_mla ? false : v_trans;
     }
     return true;
 }
 
 bool llama_kv_cache::supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_tok_hist) const {
-    if (other != nullptr || layers.empty() || kv_file != nullptr || ctxs_bufs.no_alloc || hparams.is_mla()) {
+    if (other != nullptr || layers.empty() || kv_file != nullptr || ctxs_bufs.no_alloc) {
         return false;
     }
-    if (!layers[0].k || !layers[0].v) {
+    const bool is_mla = hparams.is_mla();
+    if (!layers[0].k || (!is_mla && !layers[0].v)) {
         return false;
     }
     if (n_rot_k != 0 || n_rot_v != 0) {
@@ -2912,10 +2917,10 @@ bool llama_kv_cache::supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_t
             return false;
         }
     }
-    if (v_trans && ggml_is_quantized(type_v())) {
+    if (!is_mla && v_trans && ggml_is_quantized(type_v())) {
         return false;
     }
-    if (ggml_needs_scale(type_k()) || ggml_needs_scale(type_v())) {
+    if (ggml_needs_scale(type_k()) || (!is_mla && ggml_needs_scale(type_v()))) {
         return false;
     }
     for (const auto & kv_l : layers) {
@@ -2923,18 +2928,18 @@ bool llama_kv_cache::supports_sparse_kv_ex(bool allow_mrope_1d, bool allow_ple_t
         const uint32_t n_head_kv = hparams.n_head_kv(il);
         const uint32_t head_dim_k = hparams.n_embd_head_k(il);
         const uint32_t head_dim_v = hparams.n_embd_head_v(il);
-        if (n_head_kv == 0 || head_dim_k == 0 || head_dim_k != head_dim_v) {
+        if (n_head_kv == 0 || head_dim_k == 0 || (!is_mla && head_dim_k != head_dim_v)) {
             return false;
         }
         const uint32_t n_embd_gqa = n_head_kv * head_dim_k;
-        if (!kv_l.k || !kv_l.v ||
-            kv_l.k_stream.empty() || kv_l.v_stream.empty() ||
-            !kv_l.k_stream[0] || !kv_l.v_stream[0] ||
-            !kv_l.k_stream[0]->data || !kv_l.v_stream[0]->data) {
+        if (!kv_l.k || kv_l.k_stream.empty() || !kv_l.k_stream[0] || !kv_l.k_stream[0]->data) {
+            return false;
+        }
+        if (!is_mla && (!kv_l.v || kv_l.v_stream.empty() || !kv_l.v_stream[0] || !kv_l.v_stream[0]->data)) {
             return false;
         }
         if (!kv_type_supports_sparse_f32_roundtrip(kv_l.k_stream[0]->type, n_embd_gqa) ||
-            !kv_type_supports_sparse_f32_roundtrip(kv_l.v_stream[0]->type, n_embd_gqa)) {
+            (!is_mla && !kv_type_supports_sparse_f32_roundtrip(kv_l.v_stream[0]->type, n_embd_gqa))) {
             return false;
         }
     }
@@ -3025,12 +3030,14 @@ int32_t llama_kv_cache::validate_sparse_inject_ex(
         return -2;
     }
 
+    const bool is_mla = hparams.is_mla();
     std::unordered_set<uint32_t> seen_layers;
     seen_layers.reserve(n_layers);
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
-        if ((!lv.k_f32 && !lv.k_raw) || (!lv.v_f32 && !lv.v_raw)) {
-            LLAMA_LOG_ERROR("%s: null K/V buffer for layer %u\n", __func__, lv.layer_idx);
+        if ((!lv.k_f32 && !lv.k_raw) ||
+            (is_mla ? (lv.v_f32 != nullptr || lv.v_raw != nullptr) : (!lv.v_f32 && !lv.v_raw))) {
+            LLAMA_LOG_ERROR("%s: invalid K/V buffer for layer %u\n", __func__, lv.layer_idx);
             return -1;
         }
         auto it = map_layer_ids.find((int32_t) lv.layer_idx);
@@ -3046,30 +3053,30 @@ int32_t llama_kv_cache::validate_sparse_inject_ex(
         const uint32_t exp_n_head_kv = hparams.n_head_kv(il);
         const uint32_t exp_head_dim_k = hparams.n_embd_head_k(il);
         const uint32_t exp_head_dim_v = hparams.n_embd_head_v(il);
-        if (lv.n_kv_heads != exp_n_head_kv || lv.head_dim != exp_head_dim_k || exp_head_dim_k != exp_head_dim_v) {
+        if (lv.n_kv_heads != exp_n_head_kv || lv.head_dim != exp_head_dim_k || (!is_mla && exp_head_dim_k != exp_head_dim_v)) {
             LLAMA_LOG_ERROR("%s: layer %u geometry mismatch (got heads=%u dim=%u, expected heads=%u dim=%u/%u)\n",
                     __func__, il, lv.n_kv_heads, lv.head_dim, exp_n_head_kv, exp_head_dim_k, exp_head_dim_v);
             return -1;
         }
         const auto & kv_l = layers[it->second];
-        if (!kv_l.k_stream[strm] || !kv_l.v_stream[strm] ||
-            !kv_l.k_stream[strm]->data || !kv_l.v_stream[strm]->data) {
+        if (!kv_l.k_stream[strm] || !kv_l.k_stream[strm]->data ||
+            (!is_mla && (!kv_l.v_stream[strm] || !kv_l.v_stream[strm]->data))) {
             LLAMA_LOG_ERROR("%s: layer %u missing allocated K/V stream tensor\n", __func__, il);
             return -1;
         }
         const ggml_type k_type = kv_l.k_stream[strm]->type;
-        const ggml_type v_type = kv_l.v_stream[strm]->type;
-        if (v_trans && ggml_is_quantized(v_type)) {
+        const ggml_type v_type = is_mla ? GGML_TYPE_F32 : kv_l.v_stream[strm]->type;
+        if (!is_mla && v_trans && ggml_is_quantized(v_type)) {
             LLAMA_LOG_ERROR("%s: transposed quantized V cache unsupported\n", __func__);
             return -1;
         }
         const bool use_raw_k = kv_use_raw_k(lv, k_type);
-        const bool use_raw_v = kv_use_raw_v(lv, v_type, v_trans);
+        const bool use_raw_v = !is_mla && kv_use_raw_v(lv, v_type, v_trans);
         if (!use_raw_k && !lv.k_f32) {
             LLAMA_LOG_ERROR("%s: layer %u raw K type mismatch or unsupported without k_f32 fallback\n", __func__, il);
             return -1;
         }
-        if (!use_raw_v && !lv.v_f32) {
+        if (!is_mla && !use_raw_v && !lv.v_f32) {
             LLAMA_LOG_ERROR("%s: layer %u raw V type mismatch/v_trans without v_f32 fallback\n", __func__, il);
             return -1;
         }
@@ -3082,9 +3089,9 @@ int32_t llama_kv_cache::validate_sparse_inject_ex(
         size_t k_stage_bytes = 0;
         size_t v_stage_bytes = 0;
         if (!checked_mul_size(n_tokens, ggml_row_size(k_type, n_embd_gqa), k_stage_bytes) ||
-            !checked_mul_size(n_tokens, v_trans ? ggml_type_size(v_type)
-                                                : ggml_row_size(v_type, n_embd_gqa),
-                              v_stage_bytes)) {
+            (!is_mla && !checked_mul_size(n_tokens, v_trans ? ggml_type_size(v_type)
+                                                            : ggml_row_size(v_type, n_embd_gqa),
+                                          v_stage_bytes))) {
             LLAMA_LOG_ERROR("%s: layer %u staging byte size overflow\n", __func__, il);
             return -1;
         }
@@ -3098,14 +3105,16 @@ int32_t llama_kv_cache::validate_sparse_inject_ex(
             LLAMA_LOG_ERROR("%s: non-finite or out-of-range K values for layer %u\n", __func__, il);
             return -1;
         }
-        if (use_raw_v) {
-            if (!kv_validate_raw_buffer(v_type, lv.v_raw, v_stage_bytes)) {
-                LLAMA_LOG_ERROR("%s: non-finite raw V values for layer %u\n", __func__, il);
+        if (!is_mla) {
+            if (use_raw_v) {
+                if (!kv_validate_raw_buffer(v_type, lv.v_raw, v_stage_bytes)) {
+                    LLAMA_LOG_ERROR("%s: non-finite raw V values for layer %u\n", __func__, il);
+                    return -1;
+                }
+            } else if (!kv_validate_f32_for_type(v_type, lv.v_f32, n_embd_gqa, n_tokens)) {
+                LLAMA_LOG_ERROR("%s: non-finite or out-of-range V values for layer %u\n", __func__, il);
                 return -1;
             }
-        } else if (!kv_validate_f32_for_type(v_type, lv.v_f32, n_embd_gqa, n_tokens)) {
-            LLAMA_LOG_ERROR("%s: non-finite or out-of-range V values for layer %u\n", __func__, il);
-            return -1;
         }
     }
     return 0;
@@ -3182,6 +3191,7 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
     const auto & cells = v_cells[strm];
 
     // Preallocate fallback staging buffer before mutating sequence state so ordinary OOM fails before replacement begins.
+    const bool is_mla = hparams.is_mla();
     constexpr size_t HOST_STAGING_CHUNK_CAP = 4u * 1024u * 1024u;
     size_t max_staging_bytes = 0;
     for (uint32_t i = 0; i < n_layers; ++i) {
@@ -3189,14 +3199,14 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
         const auto & kv_l = layers[map_layer_ids.at((int32_t) lv.layer_idx)];
         const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
         const bool use_raw_k = kv_use_raw_k(lv, kv_l.k_stream[strm]->type);
-        const bool use_raw_v = kv_use_raw_v(lv, kv_l.v_stream[strm]->type, v_trans);
+        const bool use_raw_v = is_mla || kv_use_raw_v(lv, kv_l.v_stream[strm]->type, v_trans);
         size_t k_bytes = 0;
         size_t v_bytes = 0;
         if (!use_raw_k && !checked_mul_size(n_tokens, ggml_row_size(kv_l.k_stream[strm]->type, n_embd_gqa), k_bytes)) {
             LLAMA_LOG_ERROR("%s: staging allocation size overflow\n", __func__);
             return -1;
         }
-        if (!use_raw_v) {
+        if (!is_mla && !use_raw_v) {
             if (!v_trans) {
                 if (!checked_mul_size(n_tokens, ggml_row_size(kv_l.v_stream[strm]->type, n_embd_gqa), v_bytes)) {
                     LLAMA_LOG_ERROR("%s: staging allocation size overflow\n", __func__);
@@ -3345,60 +3355,62 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
             }
         }
 
-        if (!v_trans) {
-            const size_t v_row_bytes = ggml_row_size(v_tensor->type, n_embd_gqa);
-            if (kv_use_raw_v(lv, v_tensor->type, v_trans)) {
-                const auto * v_src = static_cast<const uint8_t *>(lv.v_raw);
-                for (const auto & r : runs) {
-                    const uint32_t rlen = r.cell_to - r.cell_from;
-                    ring.upload_1d(v_tensor, v_src + (size_t) r.tok_off * v_row_bytes,
-                            (size_t) r.cell_from * v_row_bytes, (size_t) rlen * v_row_bytes);
+        if (!is_mla) {
+            if (!v_trans) {
+                const size_t v_row_bytes = ggml_row_size(v_tensor->type, n_embd_gqa);
+                if (kv_use_raw_v(lv, v_tensor->type, v_trans)) {
+                    const auto * v_src = static_cast<const uint8_t *>(lv.v_raw);
+                    for (const auto & r : runs) {
+                        const uint32_t rlen = r.cell_to - r.cell_from;
+                        ring.upload_1d(v_tensor, v_src + (size_t) r.tok_off * v_row_bytes,
+                                (size_t) r.cell_from * v_row_bytes, (size_t) rlen * v_row_bytes);
+                    }
+                } else {
+                    for (const auto & r : runs) {
+                        if (!upload_f32_rows(v_tensor, lv.v_f32, n_embd_gqa, r, "V", il)) {
+                            return -1;
+                        }
+                    }
                 }
             } else {
+                const size_t v_el_bytes    = ggml_type_size(v_tensor->type);
+                const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
                 for (const auto & r : runs) {
-                    if (!upload_f32_rows(v_tensor, lv.v_f32, n_embd_gqa, r, "V", il)) {
-                        return -1;
-                    }
-                }
-            }
-        } else {
-            const size_t v_el_bytes    = ggml_type_size(v_tensor->type);
-            const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
-            for (const auto & r : runs) {
-                const uint32_t rlen      = r.cell_to - r.cell_from;
-                const size_t   row_bytes = (size_t) rlen * v_el_bytes;
-                const size_t   slab_bytes = (size_t) n_embd_gqa * row_bytes;
-                const float *  v_run_src = lv.v_f32 + (size_t) r.tok_off * n_embd_gqa;
+                    const uint32_t rlen      = r.cell_to - r.cell_from;
+                    const size_t   row_bytes = (size_t) rlen * v_el_bytes;
+                    const size_t   slab_bytes = (size_t) n_embd_gqa * row_bytes;
+                    const float *  v_run_src = lv.v_f32 + (size_t) r.tok_off * n_embd_gqa;
 
-                // Fast path: transpose & convert directly into one contiguous pinned staging slab and upload in 1 async 2D DMA per run.
-                ggml_backend_t async_backend = nullptr;
-                if (void * pinned = ring.try_begin_stage(v_tensor, slab_bytes, async_backend)) {
-                    if (!kv_pack_v_trans_slab(v_tensor->type, v_run_src, n_embd_gqa, rlen, 0u, n_embd_gqa,
-                                              static_cast<uint8_t *>(pinned))) {
-                        LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
-                        return -1;
-                    }
-                    ring.commit_staged_2d(
-                            async_backend,
-                            v_tensor,
-                            pinned,
-                            (size_t) r.cell_from * v_el_bytes,
-                            row_bytes,
-                            n_embd_gqa,
-                            stride_tensor,
-                            row_bytes);
-                } else {
-                    const uint32_t j_chunk = std::max<uint32_t>(
-                            1u, (uint32_t) std::min<size_t>(n_embd_gqa, std::max<size_t>(1u, HOST_STAGING_CHUNK_CAP / std::max<size_t>(1u, row_bytes))));
-                    for (uint32_t j0 = 0; j0 < n_embd_gqa; j0 += j_chunk) {
-                        const uint32_t j_cnt = std::min(j_chunk, n_embd_gqa - j0);
-                        staging.resize((size_t) j_cnt * row_bytes);
-                        if (!kv_pack_v_trans_slab(v_tensor->type, v_run_src, n_embd_gqa, rlen, j0, j_cnt, staging.data())) {
+                    // Fast path: transpose & convert directly into one contiguous pinned staging slab and upload in 1 async 2D DMA per run.
+                    ggml_backend_t async_backend = nullptr;
+                    if (void * pinned = ring.try_begin_stage(v_tensor, slab_bytes, async_backend)) {
+                        if (!kv_pack_v_trans_slab(v_tensor->type, v_run_src, n_embd_gqa, rlen, 0u, n_embd_gqa,
+                                                  static_cast<uint8_t *>(pinned))) {
                             LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
                             return -1;
                         }
-                        const size_t dst_off = ((size_t) r.cell_from + (size_t) j0 * kv_size) * v_el_bytes;
-                        ring.upload_2d(v_tensor, staging.data(), dst_off, row_bytes, j_cnt, stride_tensor, row_bytes);
+                        ring.commit_staged_2d(
+                                async_backend,
+                                v_tensor,
+                                pinned,
+                                (size_t) r.cell_from * v_el_bytes,
+                                row_bytes,
+                                n_embd_gqa,
+                                stride_tensor,
+                                row_bytes);
+                    } else {
+                        const uint32_t j_chunk = std::max<uint32_t>(
+                                1u, (uint32_t) std::min<size_t>(n_embd_gqa, std::max<size_t>(1u, HOST_STAGING_CHUNK_CAP / std::max<size_t>(1u, row_bytes))));
+                        for (uint32_t j0 = 0; j0 < n_embd_gqa; j0 += j_chunk) {
+                            const uint32_t j_cnt = std::min(j_chunk, n_embd_gqa - j0);
+                            staging.resize((size_t) j_cnt * row_bytes);
+                            if (!kv_pack_v_trans_slab(v_tensor->type, v_run_src, n_embd_gqa, rlen, j0, j_cnt, staging.data())) {
+                                LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
+                                return -1;
+                            }
+                            const size_t dst_off = ((size_t) r.cell_from + (size_t) j0 * kv_size) * v_el_bytes;
+                            ring.upload_2d(v_tensor, staging.data(), dst_off, row_bytes, j_cnt, stride_tensor, row_bytes);
+                        }
                     }
                 }
             }
@@ -3481,11 +3493,12 @@ int32_t llama_kv_cache::validate_sparse_extract_ex(
     }
 
     // Validate all requested layers before allocating pos_cells or mutating any caller output buffers.
+    const bool is_mla = hparams.is_mla();
     std::unordered_set<uint32_t> seen_layers;
     seen_layers.reserve(n_layers);
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
-        if (!lv.k_f32 || !lv.v_f32) {
+        if (!lv.k_f32 || (is_mla ? (lv.v_f32 != nullptr) : (!lv.v_f32))) {
             return -1;
         }
         auto it = map_layer_ids.find((int32_t) lv.layer_idx);
@@ -3498,24 +3511,24 @@ int32_t llama_kv_cache::validate_sparse_extract_ex(
         const uint32_t il = lv.layer_idx;
         if (lv.n_kv_heads != hparams.n_head_kv(il) ||
             lv.head_dim != hparams.n_embd_head_k(il) ||
-            lv.head_dim != hparams.n_embd_head_v(il)) {
+            (!is_mla && lv.head_dim != hparams.n_embd_head_v(il))) {
             return -1;
         }
         const auto & kv_l = layers[it->second];
         ggml_tensor * k_tensor = kv_l.k_stream[strm];
         ggml_tensor * v_tensor = kv_l.v_stream[strm];
-        if (!k_tensor || !v_tensor || !k_tensor->data || !v_tensor->data) {
+        if (!k_tensor || !k_tensor->data || (!is_mla && (!v_tensor || !v_tensor->data))) {
             return -1;
         }
-        if (v_trans && ggml_is_quantized(v_tensor->type)) {
+        if (!is_mla && v_trans && ggml_is_quantized(v_tensor->type)) {
             return -1;
         }
         const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
         size_t tmp_bytes = 0;
         if (!checked_mul_size(n_tokens, ggml_row_size(k_tensor->type, n_embd_gqa), tmp_bytes) ||
-            !checked_mul_size(n_tokens, v_trans ? ggml_type_size(v_tensor->type)
-                                                : ggml_row_size(v_tensor->type, n_embd_gqa),
-                              tmp_bytes)) {
+            (!is_mla && !checked_mul_size(n_tokens, v_trans ? ggml_type_size(v_tensor->type)
+                                                            : ggml_row_size(v_tensor->type, n_embd_gqa),
+                                          tmp_bytes))) {
             return -1;
         }
     }
@@ -3621,40 +3634,42 @@ int32_t llama_kv_cache::seq_extract_sparse_kv_ex(
             }
         }
 
-        if (!v_trans) {
-            const size_t v_row_bytes = ggml_row_size(v_tensor->type, n_embd_gqa);
-            for (const auto & r : runs) {
-                const uint32_t rlen = r.cell_to - r.cell_from;
-                staging.resize((size_t) rlen * v_row_bytes);
-                ggml_backend_tensor_get(v_tensor, staging.data(), (size_t) r.cell_from * v_row_bytes, staging.size());
-                if (!kv_convert_to_f32(v_tensor->type, staging.data(),
-                                       lv.v_f32 + (size_t) r.tok_off * n_embd_gqa, n_embd_gqa, rlen)) {
-                    return -1;
-                }
-            }
-        } else {
-            const size_t v_el_bytes    = ggml_type_size(v_tensor->type);
-            const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
-            for (const auto & r : runs) {
-                const uint32_t rlen      = r.cell_to - r.cell_from;
-                const size_t   row_bytes = (size_t) rlen * v_el_bytes;
-                staging.resize((size_t) n_embd_gqa * row_bytes);
-                ggml_backend_tensor_get_2d(
-                        v_tensor,
-                        staging.data(),
-                        (size_t) r.cell_from * v_el_bytes,
-                        row_bytes,
-                        n_embd_gqa,
-                        stride_tensor,
-                        row_bytes);
-                v_trans_f32.resize(rlen);
-                for (uint32_t j = 0; j < n_embd_gqa; ++j) {
-                    if (!kv_convert_to_f32(v_tensor->type, staging.data() + (size_t) j * row_bytes,
-                                           v_trans_f32.data(), rlen, 1)) {
+        if (!hparams.is_mla()) {
+            if (!v_trans) {
+                const size_t v_row_bytes = ggml_row_size(v_tensor->type, n_embd_gqa);
+                for (const auto & r : runs) {
+                    const uint32_t rlen = r.cell_to - r.cell_from;
+                    staging.resize((size_t) rlen * v_row_bytes);
+                    ggml_backend_tensor_get(v_tensor, staging.data(), (size_t) r.cell_from * v_row_bytes, staging.size());
+                    if (!kv_convert_to_f32(v_tensor->type, staging.data(),
+                                           lv.v_f32 + (size_t) r.tok_off * n_embd_gqa, n_embd_gqa, rlen)) {
                         return -1;
                     }
-                    for (uint32_t t = 0; t < rlen; ++t) {
-                        lv.v_f32[(size_t) (r.tok_off + t) * n_embd_gqa + j] = v_trans_f32[t];
+                }
+            } else {
+                const size_t v_el_bytes    = ggml_type_size(v_tensor->type);
+                const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
+                for (const auto & r : runs) {
+                    const uint32_t rlen      = r.cell_to - r.cell_from;
+                    const size_t   row_bytes = (size_t) rlen * v_el_bytes;
+                    staging.resize((size_t) n_embd_gqa * row_bytes);
+                    ggml_backend_tensor_get_2d(
+                            v_tensor,
+                            staging.data(),
+                            (size_t) r.cell_from * v_el_bytes,
+                            row_bytes,
+                            n_embd_gqa,
+                            stride_tensor,
+                            row_bytes);
+                    v_trans_f32.resize(rlen);
+                    for (uint32_t j = 0; j < n_embd_gqa; ++j) {
+                        if (!kv_convert_to_f32(v_tensor->type, staging.data() + (size_t) j * row_bytes,
+                                               v_trans_f32.data(), rlen, 1)) {
+                            return -1;
+                        }
+                        for (uint32_t t = 0; t < rlen; ++t) {
+                            lv.v_f32[(size_t) (r.tok_off + t) * n_embd_gqa + j] = v_trans_f32[t];
+                        }
                     }
                 }
             }
@@ -4312,17 +4327,21 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_part(
         }
     }
 
+    const bool is_mla = hparams.is_mla();
     constexpr size_t MAX_V_TRANS_D2D_VIEWS = 4096u;
     size_t total_v_rows = 0;
-    for (const auto & kv_l : layers) {
-        total_v_rows += (size_t) hparams.n_embd_v_gqa(kv_l.il);
+    if (!is_mla) {
+        for (const auto & kv_l : layers) {
+            total_v_rows += (size_t) hparams.n_embd_v_gqa(kv_l.il);
+        }
     }
-    const bool v_on_host = v_trans && (total_v_rows * runs.size() > MAX_V_TRANS_D2D_VIEWS);
+    const bool v_on_host = !is_mla && v_trans && (total_v_rows * runs.size() > MAX_V_TRANS_D2D_VIEWS);
 
     auto part = std::make_unique<llama_kv_hydrated_part>();
     part->n_tokens   = n_tokens;
     part->pos_offset = pos_offset;
-    part->v_trans    = v_trans;
+    part->v_trans    = is_mla ? false : v_trans;
+    part->is_mla     = is_mla;
     part->is_indexer = false;
     part->layers.resize(layers.size());
 
@@ -4340,25 +4359,25 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_part(
         const auto & kv_l = layers[i];
         const uint32_t il = kv_l.il;
         auto * k_t = kv_l.k_stream[strm];
-        auto * v_t = kv_l.v_stream[strm];
+        auto * v_t = is_mla ? nullptr : kv_l.v_stream[strm];
         auto * buft_k = kv_tensor_buft(k_t);
-        auto * buft_v = kv_tensor_buft(v_t);
-        if (!buft_k || !buft_v) {
+        auto * buft_v = is_mla ? nullptr : kv_tensor_buft(v_t);
+        if (!buft_k || (!is_mla && !buft_v)) {
             return nullptr;
         }
         auto & hl = part->layers[i];
         hl.layer_idx = il;
         hl.n_embd_k  = hparams.n_embd_k_gqa(il);
-        hl.n_embd_v  = hparams.n_embd_v_gqa(il);
+        hl.n_embd_v  = is_mla ? 0u : hparams.n_embd_v_gqa(il);
         hl.type_k    = k_t->type;
-        hl.type_v    = v_t->type;
-        hl.v_trans   = v_trans;
-        hl.v_on_host = v_on_host;
+        hl.type_v    = is_mla ? GGML_TYPE_COUNT : v_t->type;
+        hl.v_trans   = is_mla ? false : v_trans;
+        hl.v_on_host = is_mla ? false : v_on_host;
         hl.buft_k    = buft_k;
         hl.buft_v    = buft_v;
 
         buft_tensor_counts[buft_k] += 1u;
-        if (!v_on_host) {
+        if (!is_mla && !v_on_host) {
             buft_tensor_counts[buft_v] += 1u;
         }
     }
@@ -4383,7 +4402,7 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_part(
         if (!hl.k_tensor) {
             return nullptr;
         }
-        if (!hl.v_on_host) {
+        if (!is_mla && !hl.v_on_host) {
             hl.v_tensor = ggml_new_tensor_1d(ctx_map.at(hl.buft_v).get(), hl.type_v, (int64_t) n_tokens * hl.n_embd_v);
             if (!hl.v_tensor) {
                 return nullptr;
@@ -4403,7 +4422,7 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_part(
     size_t n_copy_pairs = 0;
     for (const auto & hl : part->layers) {
         n_copy_pairs += runs.size(); // K
-        if (!hl.v_on_host) {
+        if (!is_mla && !hl.v_on_host) {
             n_copy_pairs += hl.v_trans ? (runs.size() * (size_t) hl.n_embd_v) : runs.size();
         }
     }
@@ -4429,7 +4448,7 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_part(
         const auto & kv_l = layers[i];
         auto & hl = part->layers[i];
         ggml_tensor * live_k = kv_l.k_stream[strm];
-        ggml_tensor * live_v = kv_l.v_stream[strm];
+        ggml_tensor * live_v = is_mla ? nullptr : kv_l.v_stream[strm];
 
         const size_t k_row_bytes = ggml_row_size(hl.type_k, hl.n_embd_k);
         for (const auto & r : runs) {
@@ -4444,56 +4463,58 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_part(
             dsts.push_back(dv);
         }
 
-        if (!hl.v_trans) {
-            const size_t v_row_bytes = ggml_row_size(hl.type_v, hl.n_embd_v);
-            for (const auto & r : runs) {
-                const uint32_t rlen = r.cell_to - r.cell_from;
-                const int64_t ne = (int64_t) rlen * hl.n_embd_v;
-                ggml_tensor * sv = ggml_view_1d(view_ctx.get(), live_v, ne, (size_t) r.cell_from * v_row_bytes);
-                ggml_tensor * dv = ggml_view_1d(view_ctx.get(), hl.v_tensor, ne, (size_t) r.tok_off * v_row_bytes);
-                if (!sv || !dv || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
-                    return nullptr;
-                }
-                srcs.push_back(sv);
-                dsts.push_back(dv);
-            }
-        } else if (!hl.v_on_host) {
-            const size_t v_el_bytes = ggml_type_size(hl.type_v);
-            for (const auto & r : runs) {
-                const uint32_t rlen = r.cell_to - r.cell_from;
-                for (uint32_t j = 0; j < hl.n_embd_v; ++j) {
-                    const size_t live_off = ((size_t) r.cell_from + (size_t) j * kv_size) * v_el_bytes;
-                    const size_t snap_off = ((size_t) r.tok_off + (size_t) j * n_tokens) * v_el_bytes;
-                    ggml_tensor * sv = ggml_view_1d(view_ctx.get(), live_v, (int64_t) rlen, live_off);
-                    ggml_tensor * dv = ggml_view_1d(view_ctx.get(), hl.v_tensor, (int64_t) rlen, snap_off);
+        if (!is_mla) {
+            if (!hl.v_trans) {
+                const size_t v_row_bytes = ggml_row_size(hl.type_v, hl.n_embd_v);
+                for (const auto & r : runs) {
+                    const uint32_t rlen = r.cell_to - r.cell_from;
+                    const int64_t ne = (int64_t) rlen * hl.n_embd_v;
+                    ggml_tensor * sv = ggml_view_1d(view_ctx.get(), live_v, ne, (size_t) r.cell_from * v_row_bytes);
+                    ggml_tensor * dv = ggml_view_1d(view_ctx.get(), hl.v_tensor, ne, (size_t) r.tok_off * v_row_bytes);
                     if (!sv || !dv || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
                         return nullptr;
                     }
                     srcs.push_back(sv);
                     dsts.push_back(dv);
                 }
+            } else if (!hl.v_on_host) {
+                const size_t v_el_bytes = ggml_type_size(hl.type_v);
+                for (const auto & r : runs) {
+                    const uint32_t rlen = r.cell_to - r.cell_from;
+                    for (uint32_t j = 0; j < hl.n_embd_v; ++j) {
+                        const size_t live_off = ((size_t) r.cell_from + (size_t) j * kv_size) * v_el_bytes;
+                        const size_t snap_off = ((size_t) r.tok_off + (size_t) j * n_tokens) * v_el_bytes;
+                        ggml_tensor * sv = ggml_view_1d(view_ctx.get(), live_v, (int64_t) rlen, live_off);
+                        ggml_tensor * dv = ggml_view_1d(view_ctx.get(), hl.v_tensor, (int64_t) rlen, snap_off);
+                        if (!sv || !dv || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
+                            return nullptr;
+                        }
+                        srcs.push_back(sv);
+                        dsts.push_back(dv);
+                    }
+                }
+            } else {
+                const size_t v_el_bytes    = ggml_type_size(hl.type_v);
+                const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
+                const size_t stride_host   = (size_t) n_tokens * v_el_bytes;
+                size_t host_bytes = 0;
+                if (!checked_mul_size(hl.n_embd_v, stride_host, host_bytes)) {
+                    return nullptr;
+                }
+                hl.v_host.resize(host_bytes);
+                for (const auto & r : runs) {
+                    const uint32_t rlen = r.cell_to - r.cell_from;
+                    ggml_backend_tensor_get_2d(
+                            live_v,
+                            hl.v_host.data() + (size_t) r.tok_off * v_el_bytes,
+                            (size_t) r.cell_from * v_el_bytes,
+                            (size_t) rlen * v_el_bytes,
+                            hl.n_embd_v,
+                            stride_tensor,
+                            stride_host);
+                }
+                part->nbytes += hl.v_host.size();
             }
-        } else {
-            const size_t v_el_bytes    = ggml_type_size(hl.type_v);
-            const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
-            const size_t stride_host   = (size_t) n_tokens * v_el_bytes;
-            size_t host_bytes = 0;
-            if (!checked_mul_size(hl.n_embd_v, stride_host, host_bytes)) {
-                return nullptr;
-            }
-            hl.v_host.resize(host_bytes);
-            for (const auto & r : runs) {
-                const uint32_t rlen = r.cell_to - r.cell_from;
-                ggml_backend_tensor_get_2d(
-                        live_v,
-                        hl.v_host.data() + (size_t) r.tok_off * v_el_bytes,
-                        (size_t) r.cell_from * v_el_bytes,
-                        (size_t) rlen * v_el_bytes,
-                        hl.n_embd_v,
-                        stride_tensor,
-                        stride_host);
-            }
-            part->nbytes += hl.v_host.size();
         }
     }
 
@@ -4663,7 +4684,10 @@ int32_t llama_kv_cache::validate_restore_hydrated_part(
         !is_valid_sparse_seq_id(seq_id)) {
         return -1;
     }
-    if (part.is_indexer || part.v_trans != v_trans || part.pos_offset < 0 || part.n_tokens == 0 ||
+    const bool is_mla = hparams.is_mla();
+    if (part.is_indexer || part.is_mla != is_mla ||
+        part.v_trans != (is_mla ? false : v_trans) ||
+        part.pos_offset < 0 || part.n_tokens == 0 ||
         part.layers.size() != layers.size()) {
         return -1;
     }
@@ -4698,24 +4722,36 @@ int32_t llama_kv_cache::validate_restore_hydrated_part(
         const auto & kv_l = layers[i];
         const auto & hl   = part.layers[i];
         auto * live_k = kv_l.k_stream[strm];
-        auto * live_v = kv_l.v_stream[strm];
-        if (!live_k || !live_v || !hl.k_tensor || (!hl.v_on_host && !hl.v_tensor)) {
+        auto * live_v = is_mla ? nullptr : kv_l.v_stream[strm];
+        if (!live_k || !hl.k_tensor) {
             return -1;
         }
         if (hl.layer_idx != kv_l.il ||
             hl.n_embd_k != hparams.n_embd_k_gqa(kv_l.il) ||
-            hl.n_embd_v != hparams.n_embd_v_gqa(kv_l.il) ||
             hl.type_k != live_k->type ||
-            hl.type_v != live_v->type ||
-            hl.buft_k != kv_tensor_buft(live_k) ||
-            hl.buft_v != kv_tensor_buft(live_v)) {
+            hl.buft_k != kv_tensor_buft(live_k)) {
             return -1;
         }
-        if (hl.v_on_host) {
-            size_t exp_bytes = 0;
-            if (!checked_mul_size((uint64_t) hl.n_embd_v * part.n_tokens, ggml_type_size(hl.type_v), exp_bytes) ||
-                hl.v_host.size() != exp_bytes) {
+        if (is_mla) {
+            if (hl.v_tensor != nullptr || hl.v_on_host || !hl.v_host.empty() ||
+                hl.n_embd_v != 0u || hl.type_v != GGML_TYPE_COUNT || hl.buft_v != nullptr) {
                 return -1;
+            }
+        } else {
+            if (!live_v || (!hl.v_on_host && !hl.v_tensor)) {
+                return -1;
+            }
+            if (hl.n_embd_v != hparams.n_embd_v_gqa(kv_l.il) ||
+                hl.type_v != live_v->type ||
+                hl.buft_v != kv_tensor_buft(live_v)) {
+                return -1;
+            }
+            if (hl.v_on_host) {
+                size_t exp_bytes = 0;
+                if (!checked_mul_size((uint64_t) hl.n_embd_v * part.n_tokens, ggml_type_size(hl.type_v), exp_bytes) ||
+                    hl.v_host.size() != exp_bytes) {
+                    return -1;
+                }
             }
         }
     }
@@ -4811,14 +4847,17 @@ int32_t llama_kv_cache::restore_hydrated_part_ex(
         }
     }
 
+    const bool is_mla = hparams.is_mla();
     size_t n_copy_pairs = 0;
     bool any_v_on_host = false;
     for (const auto & hl : part.layers) {
         n_copy_pairs += runs.size();
-        if (!hl.v_on_host) {
-            n_copy_pairs += hl.v_trans ? (runs.size() * (size_t) hl.n_embd_v) : runs.size();
-        } else {
-            any_v_on_host = true;
+        if (!is_mla) {
+            if (!hl.v_on_host) {
+                n_copy_pairs += hl.v_trans ? (runs.size() * (size_t) hl.n_embd_v) : runs.size();
+            } else {
+                any_v_on_host = true;
+            }
         }
     }
 
@@ -4843,7 +4882,7 @@ int32_t llama_kv_cache::restore_hydrated_part_ex(
         const auto & kv_l = layers[i];
         const auto & hl   = part.layers[i];
         ggml_tensor * live_k = kv_l.k_stream[strm];
-        ggml_tensor * live_v = kv_l.v_stream[strm];
+        ggml_tensor * live_v = is_mla ? nullptr : kv_l.v_stream[strm];
 
         const size_t k_row_bytes = ggml_row_size(hl.type_k, hl.n_embd_k);
         for (const auto & r : runs) {
@@ -4858,49 +4897,51 @@ int32_t llama_kv_cache::restore_hydrated_part_ex(
             dsts.push_back(dv);
         }
 
-        if (!hl.v_trans) {
-            const size_t v_row_bytes = ggml_row_size(hl.type_v, hl.n_embd_v);
-            for (const auto & r : runs) {
-                const uint32_t rlen = r.cell_to - r.cell_from;
-                const int64_t ne = (int64_t) rlen * hl.n_embd_v;
-                ggml_tensor * sv = ggml_view_1d(view_ctx.get(), hl.v_tensor, ne, (size_t) r.tok_off * v_row_bytes);
-                ggml_tensor * dv = ggml_view_1d(view_ctx.get(), live_v, ne, (size_t) r.cell_from * v_row_bytes);
-                if (!sv || !dv || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
-                    return -1;
-                }
-                srcs.push_back(sv);
-                dsts.push_back(dv);
-            }
-        } else if (!hl.v_on_host) {
-            const size_t v_el_bytes = ggml_type_size(hl.type_v);
-            for (const auto & r : runs) {
-                const uint32_t rlen = r.cell_to - r.cell_from;
-                for (uint32_t j = 0; j < hl.n_embd_v; ++j) {
-                    const size_t snap_off = ((size_t) r.tok_off + (size_t) j * n_tokens) * v_el_bytes;
-                    const size_t live_off = ((size_t) r.cell_from + (size_t) j * kv_size) * v_el_bytes;
-                    ggml_tensor * sv = ggml_view_1d(view_ctx.get(), hl.v_tensor, (int64_t) rlen, snap_off);
-                    ggml_tensor * dv = ggml_view_1d(view_ctx.get(), live_v, (int64_t) rlen, live_off);
+        if (!is_mla) {
+            if (!hl.v_trans) {
+                const size_t v_row_bytes = ggml_row_size(hl.type_v, hl.n_embd_v);
+                for (const auto & r : runs) {
+                    const uint32_t rlen = r.cell_to - r.cell_from;
+                    const int64_t ne = (int64_t) rlen * hl.n_embd_v;
+                    ggml_tensor * sv = ggml_view_1d(view_ctx.get(), hl.v_tensor, ne, (size_t) r.tok_off * v_row_bytes);
+                    ggml_tensor * dv = ggml_view_1d(view_ctx.get(), live_v, ne, (size_t) r.cell_from * v_row_bytes);
                     if (!sv || !dv || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
                         return -1;
                     }
                     srcs.push_back(sv);
                     dsts.push_back(dv);
                 }
-            }
-        } else {
-            const size_t v_el_bytes    = ggml_type_size(hl.type_v);
-            const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
-            const size_t stride_host   = (size_t) n_tokens * v_el_bytes;
-            for (const auto & r : runs) {
-                const uint32_t rlen = r.cell_to - r.cell_from;
-                ring.upload_2d(
-                        live_v,
-                        hl.v_host.data() + (size_t) r.tok_off * v_el_bytes,
-                        (size_t) r.cell_from * v_el_bytes,
-                        (size_t) rlen * v_el_bytes,
-                        hl.n_embd_v,
-                        stride_tensor,
-                        stride_host);
+            } else if (!hl.v_on_host) {
+                const size_t v_el_bytes = ggml_type_size(hl.type_v);
+                for (const auto & r : runs) {
+                    const uint32_t rlen = r.cell_to - r.cell_from;
+                    for (uint32_t j = 0; j < hl.n_embd_v; ++j) {
+                        const size_t snap_off = ((size_t) r.tok_off + (size_t) j * n_tokens) * v_el_bytes;
+                        const size_t live_off = ((size_t) r.cell_from + (size_t) j * kv_size) * v_el_bytes;
+                        ggml_tensor * sv = ggml_view_1d(view_ctx.get(), hl.v_tensor, (int64_t) rlen, snap_off);
+                        ggml_tensor * dv = ggml_view_1d(view_ctx.get(), live_v, (int64_t) rlen, live_off);
+                        if (!sv || !dv || ggml_backend_view_init(sv) != GGML_STATUS_SUCCESS || ggml_backend_view_init(dv) != GGML_STATUS_SUCCESS) {
+                            return -1;
+                        }
+                        srcs.push_back(sv);
+                        dsts.push_back(dv);
+                    }
+                }
+            } else {
+                const size_t v_el_bytes    = ggml_type_size(hl.type_v);
+                const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
+                const size_t stride_host   = (size_t) n_tokens * v_el_bytes;
+                for (const auto & r : runs) {
+                    const uint32_t rlen = r.cell_to - r.cell_from;
+                    ring.upload_2d(
+                            live_v,
+                            hl.v_host.data() + (size_t) r.tok_off * v_el_bytes,
+                            (size_t) r.cell_from * v_el_bytes,
+                            (size_t) rlen * v_el_bytes,
+                            hl.n_embd_v,
+                            stride_tensor,
+                            stride_host);
+                }
             }
         }
     }

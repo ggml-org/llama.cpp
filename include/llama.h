@@ -639,6 +639,7 @@ extern "C" {
     LLAMA_API bool     llama_model_has_kv_layer       (const struct llama_model * model, int32_t il);
     LLAMA_API bool     llama_model_is_recurrent_layer (const struct llama_model * model, int32_t il);
     LLAMA_API bool     llama_model_is_ple_layer       (const struct llama_model * model, int32_t il);
+    LLAMA_API bool     llama_model_is_mla             (const struct llama_model * model);
 
     // Hybrid / recurrent / QSA indexer / PLE metadata helpers (returns 0 / false when absent or null)
     LLAMA_API uint32_t llama_model_n_embd_r           (const struct llama_model * model);

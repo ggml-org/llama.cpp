@@ -365,6 +365,7 @@ struct llama_kv_hydrated_part {
     uint32_t                                                          n_tokens     = 0;
     llama_pos                                                         pos_offset   = 0;
     bool                                                              v_trans      = false;
+    bool                                                              is_mla       = false;
     bool                                                              is_indexer   = false;
     bool                                                              has_tok_hist = false;
     std::vector<llama_token>                                          tok_hist;
