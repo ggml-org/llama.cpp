@@ -1407,7 +1407,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (auto [m, n, k] : std::vector<std::array<int64_t, 3>>{{32, 1, 2048}, {4, 2, 2048}, {32, 12, 2048}, {512, 12, 256}}) {
                 test_cases.emplace_back(new test_mul_mat_odd_offset(type_a, type_b, m, n, k, offset_a, offset_b));
             }
-            test_cases.emplace_back(new test_mul_mat_odd_offset(type_a, type_b, 64, 12, 256, offset_a, offset_b, /*mul_mat_id =*/ true));
+            for (int64_t n : {1, 12}) {
+                test_cases.emplace_back(new test_mul_mat_odd_offset(type_a, type_b, 64, n, 256, offset_a, offset_b, /*mul_mat_id =*/ true));
+            }
         }
     }
 

@@ -50,6 +50,12 @@ bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * ten
 //       if it proves to work well, we can start using it for other backends in the future
 void ggml_graph_optimize(struct ggml_cgraph * gf);
 
+// The vector and MMA kernels load pairs of half values at 4-byte boundaries.
+static inline bool ggml_metal_mul_mat_f16_aligned(const struct ggml_tensor * src0) {
+    return src0->type != GGML_TYPE_F16 ||
+        ((uintptr_t) src0->data % 4 == 0 && src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 && src0->nb[3] % 4 == 0);
+}
+
 // mat-mat vs mat-vec dispatch; used by both supports_op and ggml_metal_op_mul_mat*
 bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_tg_mem);
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);

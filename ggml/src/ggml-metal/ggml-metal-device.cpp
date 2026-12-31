@@ -1145,7 +1145,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 2;
                     nr1 = 1;
                     smem = 32*sizeof(float)*nr0;
-                    suffix = ne00 % 4 == 0 ? "_4" : "";
+                    suffix = ne00 % 4 == 0 && ggml_metal_mul_mat_f16_aligned(op->src[0]) ? "_4" : "";
                 }
             } break;
         case GGML_TYPE_Q1_0:
@@ -1471,7 +1471,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = 2;
                 nr1 = 1;
                 smem = 32*sizeof(float)*nr0;
-                suffix = ne00 % 4 == 0 ? "_4" : "";
+                suffix = ne00 % 4 == 0 && ggml_metal_mul_mat_f16_aligned(op->src[0]) ? "_4" : "";
             } break;
         case GGML_TYPE_Q1_0:
             {

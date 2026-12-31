@@ -60,6 +60,10 @@ struct Params {
     n_seqs: u32,
     s_off: u32,
 
+    offset_q: u32,
+    offset_k: u32,
+    offset_v: u32,
+
     sq1: u32,
     sq2: u32,
     sq3: u32,
@@ -200,13 +204,12 @@ fn main(
     var attn_off = (seq_id * params.n_tokens * params.h + head_id) * S_V;
 
     for (var t = 0u; t < params.n_tokens; t++) {
-        let q_off = iq3 * params.sq3 + t * params.sq2 + iq1 * params.sq1;
-        let k_off = q_off;
+        let qk_off = iq3 * params.sq3 + t * params.sq2 + iq1 * params.sq1;
         let v_off = seq_id * params.sv3 + t * params.sv2 + head_id * params.sv1;
         let gb_off = seq_id * params.sb3 + t * params.sb2 + head_id * params.sb1;
 
-        sh_q[col] = src_q[q_off + col];
-        sh_k[col] = src_k[k_off + col];
+        sh_q[col] = src_q[params.offset_q + qk_off + col];
+        sh_k[col] = src_k[params.offset_k + qk_off + col];
 
 #ifdef KDA
         let g_base = gb_off * S_V;
@@ -215,7 +218,7 @@ fn main(
 
         workgroupBarrier();
 
-        let v_val = src_v[v_off + col];
+        let v_val = src_v[params.offset_v + v_off + col];
         let beta_val = src_beta[gb_off];
 
         var kv_col = 0.0;
