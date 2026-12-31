@@ -545,9 +545,13 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     const uint vui = data_a_packed32[a_offset + ib].qs[(sub * 8u + j) / 4u];
     return vec4(bitcastExtractfe2m1EXT(unpack8(vui), shift)) * d;
 #else
-    const vec2 v0 = dequantize(ib, iqs, a_offset);
-    const vec2 v1 = dequantize(ib, iqs + 2u, a_offset);
-    return vec4(v0.x, v0.y, v1.x, v1.y);
+    const uint sub = iqs >> 4;
+    const float d = ue4m3_to_fp32(data_a[a_offset + ib].d[sub]);
+    const uint j = iqs & 7;
+    const uint shift = (iqs & 8) >> 1; // 0 or 4
+    const uint q = (data_a_packed32[a_offset + ib].qs[(sub * 8u + j) / 4u] >> shift) & 0x0F0F0F0F;
+    return vec4(float(kvalues_mxfp4[q & 0xF]), float(kvalues_mxfp4[(q >> 8) & 0xF]),
+                float(kvalues_mxfp4[(q >> 16) & 0xF]), float(kvalues_mxfp4[q >> 24])) * d * 0.5;
 #endif
 }
 #endif

@@ -139,6 +139,10 @@ def parse_args() -> argparse.Namespace:
         help="Export only the DeepSeek-V4, Mistral Large 4 or Inkling 2 DSpark draft tensors as a separate GGUF.",
     )
     parser.add_argument(
+        "--dfly", action="store_true",
+        help="Export only the HY4 Flash DFly2 or DFly2.1 draft tensors as a separate GGUF.",
+    )
+    parser.add_argument(
         "--mistral-format", action="store_true",
         help="Whether the model is stored following the Mistral format.",
     )
@@ -182,8 +186,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not args.print_supported_models and args.model is None:
         parser.error("the following arguments are required: model")
-    if (args.ple_only or args.no_ple) and (args.vocab_only or args.mmproj or args.mtp or args.dspark):
-        parser.error("--ple-only / --no-ple cannot be combined with --vocab-only, --mmproj, --mtp, or --dspark")
+    if (args.ple_only or args.no_ple) and (args.vocab_only or args.mmproj or args.mtp or args.dspark or args.dfly):
+        parser.error("--ple-only / --no-ple cannot be combined with --vocab-only, --mmproj, --mtp, --dspark, or --dfly")
     if args.ple_only and args.no_tensor_first_split:
         parser.error("--ple-only cannot be combined with --no-tensor-first-split")
     return args
@@ -281,9 +285,16 @@ def main() -> None:
             from conversion.mistral import MistralModel
             model_class = MistralModel
 
-        if sum((args.mtp, args.no_mtp, args.dspark)) > 1:
-            logger.error("--mtp, --no-nextn, and --dspark are mutually exclusive")
+        if sum((args.mtp, args.no_mtp, args.dspark, args.dfly)) > 1:
+            logger.error("--mtp, --no-nextn, --dspark, and --dfly are mutually exclusive")
             sys.exit(1)
+
+        if args.dfly:
+            if is_mistral_format or model_architecture not in ("HYV4FlashForCausalLM", "HYV4FlashForConditionalGeneration"):
+                logger.error("--dfly is only supported for HY4 Flash")
+                sys.exit(1)
+            from conversion.hy_v4_flash import HYV4FlashDFlyModel
+            model_class = HYV4FlashDFlyModel
 
         if args.dspark:
             if is_mistral_format or model_architecture == "MistralLarge4ForConditionalGeneration":

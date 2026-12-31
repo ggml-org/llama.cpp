@@ -1382,6 +1382,33 @@ class GGUFWriter:
     def add_kda_gate_lower_bound(self, value: float) -> None:
         self.add_float32(Keys.KDA.GATE_LOWER_BOUND.format(arch=self.arch), value)
 
+    def add_dfly_schema_version(self, value: int) -> None:
+        self.add_uint32(Keys.DFly.SCHEMA_VERSION.format(arch=self.arch), value)
+
+    def add_dfly_target_kv_layers(self, value: Sequence[int]) -> None:
+        self.add_array(Keys.DFly.TARGET_KV_LAYERS.format(arch=self.arch), value)
+
+    def add_dfly_target_index_layers(self, value: Sequence[int]) -> None:
+        self.add_array(Keys.DFly.TARGET_INDEX_LAYERS.format(arch=self.arch), value)
+
+    def add_dfly_target_index_top_k(self, value: int) -> None:
+        self.add_uint32(Keys.DFly.TARGET_INDEX_TOP_K.format(arch=self.arch), value)
+
+    def add_dfly_hidden_correction_length(self, value: int) -> None:
+        self.add_uint32(Keys.DFly.HIDDEN_CORRECTION_LENGTH.format(arch=self.arch), value)
+
+    def add_dfly_logit_correction_rank(self, value: int) -> None:
+        self.add_uint32(Keys.DFly.LOGIT_CORRECTION_RANK.format(arch=self.arch), value)
+
+    def add_dfly_mtp_fusion(self, value: str) -> None:
+        self.add_string(Keys.DFly.MTP_FUSION.format(arch=self.arch), value)
+
+    def add_dfly_rope_layout(self, value: str) -> None:
+        self.add_string(Keys.DFly.ROPE_LAYOUT.format(arch=self.arch), value)
+
+    def add_dfly_source_mrope_sections(self, value: Sequence[int]) -> None:
+        self.add_array(Keys.DFly.SOURCE_MROPE_SECTIONS.format(arch=self.arch), value)
+
     def add_lilicorr_hidden_size(self, value: int) -> None:
         self.add_uint32(Keys.LiliCorr.HIDDEN_SIZE, value)
 
