@@ -486,6 +486,8 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    std::vector<ggml_tensor *> self_k_rot;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
@@ -520,6 +522,7 @@ public:
     llm_attn_mask self_attn_mask_mla;
     llm_attn_mask self_attn_mask_lid;
 
+    std::vector<ggml_tensor *> self_k_rot_mla;
     std::vector<ggml_tensor *> self_k_rot_lid;
 
     const llama_hparams hparams;
