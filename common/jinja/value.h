@@ -267,9 +267,9 @@ struct value_int_t : public value_t {
     value_int_t(uint64_t v, from_unsigned) : value_t(kind_id) {
         val_int = static_cast<int64_t>(v);
         val_uint = v;
-        is_unsigned = true;
+        is_unsigned = v > static_cast<uint64_t>(INT64_MAX);
         val_flt = static_cast<double>(v);
-        if (val_flt >= 9223372036854775808.0 || float_to_int(val_flt) != val_int) {
+        if (float_to_int(val_flt) != val_int) {
             val_flt = INFINITY;
         }
     }
@@ -297,6 +297,9 @@ protected:
         if (kind == other.kind) {
             const auto & o = static_cast<const value_int_t &>(other);
             return is_unsigned == o.is_unsigned && val_uint == o.val_uint;
+        }
+        if (is_unsigned) {
+            return false;
         }
         return val_int == other.as_int();
     }

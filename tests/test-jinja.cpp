@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <future>
 #include <array>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 
@@ -40,6 +41,7 @@ static void test_string_methods(testing & t);
 static void test_array_methods(testing & t);
 static void test_object_methods(testing & t);
 static void test_hasher(testing & t);
+static void test_uint64_int_consistency(testing & t);
 static void test_stats(testing & t);
 static void test_caps(testing & t);
 static void test_string_parts(testing & t);
@@ -109,6 +111,7 @@ int main(int argc, char *argv[]) {
     if (!g_python_mode) {
         t.test("shared render", test_shared_render);
         t.test("hasher", test_hasher);
+        t.test("uint64 int consistency", test_uint64_int_consistency);
         t.test("stats", test_stats);
         t.test("caps", test_caps);
         t.test("string parts", test_string_parts);
@@ -1694,6 +1697,18 @@ static void test_literals(testing & t) {
         "{{ x }}|{{ x|tojson }}|{{ data|tojson }}",
         json::parse(R"({"x": 18446744073709551615, "data": {"maximum": 18446744073709551615}})"),
         "18446744073709551615|18446744073709551615|{\"maximum\": 18446744073709551615}"
+    );
+
+    test_template(t, "uint64 integer boundaries",
+        "{{ neg }}|{{ zero }}|{{ max_int }}|{{ max_int_p1 }}|{{ max_uint }}|{{ data|tojson }}",
+        json::parse(R"({"neg": -1, "zero": 0, "max_int": 9223372036854775807, "max_int_p1": 9223372036854775808, "max_uint": 18446744073709551615, "data": [-1, 0, 9223372036854775807, 9223372036854775808, 18446744073709551615]})"),
+        "-1|0|9223372036854775807|9223372036854775808|18446744073709551615|[-1, 0, 9223372036854775807, 9223372036854775808, 18446744073709551615]"
+    );
+
+    test_template(t, "uint64 integer comparisons",
+        "{{ u == -1 }}|{{ u != -1 }}|{{ u == -1.0 }}|{{ u == true }}|{{ u == false }}|{{ p == n }}|{{ p == nf }}|{{ p != n }}",
+        json::parse(R"({"u": 18446744073709551615, "p": 9223372036854775808, "n": -9223372036854775808, "nf": -9223372036854775808.0})"),
+        "False|True|False|False|False|False|False|True"
     );
 
     test_template(t, "float|abs",
@@ -3316,6 +3331,23 @@ static void test_hasher(testing & t) {
 
             hash1 = hash2;
         }
+    });
+}
+
+static void test_uint64_int_consistency(testing & t) {
+    t.test("canonical unsigned values", [](testing & t) {
+        auto check = [&](uint64_t v, const std::string & label) {
+            jinja::value a = jinja::mk_val<jinja::value_int_t>(static_cast<int64_t>(v));
+            jinja::value b = jinja::mk_val<jinja::value_int_t>(v, jinja::value_int_t::from_unsigned{});
+            auto ai = std::static_pointer_cast<jinja::value_int_t>(a);
+            auto bi = std::static_pointer_cast<jinja::value_int_t>(b);
+            t.assert_true(label + ": is_unsigned is canonical", !ai->is_unsigned && !bi->is_unsigned);
+            t.assert_true(label + ": unique_hash matches", ai->unique_hash().digest() == bi->unique_hash().digest());
+            t.assert_true(label + ": values are equivalent", *a == *b && *b == *a);
+            t.assert_true(label + ": values are not nonequal", !(*a != *b));
+        };
+        check(42, "42");
+        check(static_cast<uint64_t>(INT64_MAX), "INT64_MAX");
     });
 }
 

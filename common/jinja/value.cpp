@@ -1714,11 +1714,14 @@ static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
     } else if (j.is_boolean()) {
         return mk_val<value_bool>(j.get<bool>());
     } else if (j.is_number_integer()) {
-        const int64_t val = j.get<int64_t>();
-        if (val < 0 && j.dump()[0] != '-') {
-            return mk_val<value_int>(j.get<uint64_t>(), value_int_t::from_unsigned{});
+        if (j.is_number_unsigned()) {
+            const uint64_t val = j.get<uint64_t>();
+            if (val > static_cast<uint64_t>(INT64_MAX)) {
+                return mk_val<value_int>(val, value_int_t::from_unsigned{});
+            }
+            return mk_val<value_int>(static_cast<int64_t>(val));
         }
-        return mk_val<value_int>(val);
+        return mk_val<value_int>(j.get<int64_t>());
     } else if (j.is_number_float()) {
         return mk_val<value_float>(j.get<double>());
     } else if (j.is_string()) {
