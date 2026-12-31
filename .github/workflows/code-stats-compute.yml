@@ -1,0 +1,147 @@
+name: code-stats-compute
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: code-stats-compute-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compute:
+    runs-on: hf-jobs-cpu-performance
+    steps:
+      - name: Install compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libomp-dev
+
+      - name: Checkout trusted analyzer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: trusted
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout PR snapshot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+
+      - name: Fetch base commit and ancestry
+        working-directory: pr
+        env:
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git remote add upstream "https://github.com/${BASE_REPO}.git"
+          git fetch upstream "$BASE_REF"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_ENV"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_ENV"
+
+      - id: compile_run
+        name: Resolve CMake compile run
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+            const { data: workflow } = await github.rest.actions.getWorkflow({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'code-stats-compile.yml',
+            });
+            const deadline = Date.now() + 15 * 60 * 1000;
+            while (Date.now() < deadline) {
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: workflow.id,
+                event: 'pull_request',
+                head_sha: context.payload.pull_request.head.sha,
+                per_page: 10,
+              });
+              const run = data.workflow_runs[0];
+              if (run && run.conclusion === 'success') {
+                core.setOutput('run_id', String(run.id));
+                return;
+              }
+              if (run && ['failure', 'cancelled', 'timed_out'].includes(run.conclusion)) {
+                core.setFailed(`CMake compile run ${run.id} ${run.conclusion}: ${run.html_url}`);
+                return;
+              }
+              await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+            core.setFailed('Timed out waiting for code-stats-compile');
+
+      - name: Download CMake inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: code-stats-cmake-input
+          run-id: ${{ steps.compile_run.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/code-stats-cmake-input
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Install Tree-sitter
+        run: python3 -m pip install --disable-pip-version-check tree-sitter==0.27.0 tree-sitter-cpp==0.23.4 tree-sitter-c==0.24.2
+
+      - name: Install libclang (optional)
+        if: ${{ vars.CODE_STATS_USE_LIBCLANG == '1' }}
+        run: python3 -m pip install --disable-pip-version-check libclang==18.1.1
+
+      - name: Locate libclang (optional)
+        if: ${{ vars.CODE_STATS_USE_LIBCLANG == '1' }}
+        run: |
+          LIBCLANG=$(python3 -c 'from pathlib import Path; import clang.cindex; print(Path(clang.cindex.__file__).parent / "native" / "libclang.so")')
+          test -f "$LIBCLANG"
+          echo "libclang=$LIBCLANG" >> "$GITHUB_ENV"
+
+      - name: Compute trusted metrics
+        working-directory: pr
+        env:
+          USE_LIBCLANG: ${{ vars.CODE_STATS_USE_LIBCLANG || 0 }}
+        run: |
+          command=(
+            python3 ../trusted/scripts/code-stats/report.py .
+            --base "$base_sha"
+            --head "$head_sha"
+            --output-dir "${RUNNER_TEMP}/code-stats"
+            --calls
+            --cmake-artifact-dir "${RUNNER_TEMP}/code-stats-cmake-input"
+            --jobs "${{ vars.CODE_STATS_JOBS || 1 }}"
+            --call-jobs "${{ vars.CODE_STATS_CALL_JOBS || 16 }}"
+            --targets ../trusted/scripts/code-stats/targets.json
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --commit-url "${{ github.server_url }}/${{ github.repository }}/commit/{commit}"
+          )
+          if [[ "$USE_LIBCLANG" == "1" ]]; then
+            command+=(--libclang "$libclang")
+          fi
+          "${command[@]}"
+          test -s "${RUNNER_TEMP}/code-stats/metrics.json"
+          test -s "${RUNNER_TEMP}/code-stats/metrics.csv"
+          test -s "${RUNNER_TEMP}/code-stats/report.md"
+
+      - name: Upload metrics JSON
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: code-stats-output
+          path: ${{ runner.temp }}/code-stats/metrics.json
+          retention-days: 3
+          if-no-files-found: error

@@ -1,0 +1,37 @@
+name: code-stats-test
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [gg/code-stats-hf, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-stats-test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Install Tree-sitter
+        run: python3 -m pip install --disable-pip-version-check tree-sitter==0.27.0 tree-sitter-cpp==0.23.4 tree-sitter-c==0.24.2
+
+      - name: Test analyzers and reporting
+        run: python3 -m unittest discover -s scripts/code-stats -v

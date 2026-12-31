@@ -1,0 +1,98 @@
+name: code-stats-compile
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-stats-compile-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: hf-jobs-cpu-performance
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build
+
+      - name: Checkout trusted helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: trusted
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare base snapshot
+        env:
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git -C head remote add upstream "https://github.com/${BASE_REPO}.git"
+          git -C head fetch upstream "$BASE_REF"
+          git -C head cat-file -e "${BASE_SHA}^{commit}"
+          merge_base=$(git -C head merge-base "$BASE_SHA" HEAD)
+          git -C head worktree add --detach "$RUNNER_TEMP/base-src" "$merge_base"
+          echo "merge_base=$merge_base" >> "$GITHUB_ENV"
+
+      - name: Configure base and head
+        env:
+          BASE_SRC: ${{ runner.temp }}/base-src
+          HEAD_SRC: ${{ github.workspace }}/head
+          BASE_BUILD: ${{ runner.temp }}/base-build
+          HEAD_BUILD: ${{ runner.temp }}/head-build
+        run: |
+          configure() {
+            cmake -S "$1" -B "$2" -G Ninja \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DGGML_CCACHE=OFF \
+              -DGGML_METAL=OFF \
+              -DGGML_NATIVE=OFF \
+              -DGGML_BUILD_TESTS=OFF \
+              -DLLAMA_BUILD_TESTS=OFF \
+              -DLLAMA_BUILD_TOOLS=ON \
+              -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_COMMON=ON \
+              -DLLAMA_BUILD_SERVER=ON \
+              -DLLAMA_BUILD_APP=OFF \
+              -DLLAMA_BUILD_UI=OFF
+          }
+          configure "$BASE_SRC" "$BASE_BUILD"
+          configure "$HEAD_SRC" "$HEAD_BUILD"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Package CMake outputs
+        run: |
+          python3 trusted/scripts/code-stats/prepare_cmake_artifact.py \
+            "$RUNNER_TEMP/base-src" "$RUNNER_TEMP/base-build" \
+            "$RUNNER_TEMP/code-stats-cmake-input/code-stats-cmake-base.tar.gz"
+          python3 trusted/scripts/code-stats/prepare_cmake_artifact.py \
+            "$GITHUB_WORKSPACE/head" "$RUNNER_TEMP/head-build" \
+            "$RUNNER_TEMP/code-stats-cmake-input/code-stats-cmake-head.tar.gz"
+
+      - name: Upload CMake inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: code-stats-cmake-input
+          path: ${{ runner.temp }}/code-stats-cmake-input/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error

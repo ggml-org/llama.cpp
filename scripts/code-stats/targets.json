@@ -1,0 +1,51 @@
+[
+  {
+    "name": "libggml-base",
+    "include_dirs": ["include", "ggml/include", "ggml/src"],
+    "scope_dirs": [],
+    "scope_files": [
+      "ggml/include/ggml.h",
+      "ggml/include/ggml-alloc.h",
+      "ggml/include/ggml-backend.h",
+      "ggml/include/ggml-cpp.h",
+      "ggml/include/ggml-opt.h",
+      "ggml/include/gguf.h",
+      "ggml/src/ggml.c",
+      "ggml/src/ggml.cpp",
+      "ggml/src/ggml-alloc.c",
+      "ggml/src/ggml-backend.cpp",
+      "ggml/src/ggml-backend-meta.cpp",
+      "ggml/src/ggml-opt.cpp",
+      "ggml/src/ggml-threading.cpp",
+      "ggml/src/ggml-threading.h",
+      "ggml/src/ggml-quants.c",
+      "ggml/src/ggml-quants.h",
+      "ggml/src/gguf.cpp",
+      "ggml/src/ggml-common.h",
+      "ggml/src/ggml-backend-impl.h",
+      "ggml/src/ggml-backend-dl.h"
+    ],
+    "call_source_dirs": ["ggml/src"]
+  },
+  {
+    "name": "libllama",
+    "include_dirs": ["include", "src", "ggml/include", "ggml/src"],
+    "scope_dirs": ["src"],
+    "scope_files": ["include/llama.h"],
+    "call_source_dirs": ["src"]
+  },
+  {
+    "name": "libcommon",
+    "include_dirs": ["include", "common", "src", "ggml/include", "ggml/src"],
+    "scope_dirs": ["common"],
+    "scope_files": [],
+    "call_source_dirs": ["common"]
+  },
+  {
+    "name": "tools/server",
+    "include_dirs": ["include", "common", "tools", "tools/server", "tools/mtmd", "src", "ggml/include", "ggml/src"],
+    "scope_dirs": ["tools/server"],
+    "scope_files": [],
+    "call_source_dirs": ["tools/server"]
+  }
+]

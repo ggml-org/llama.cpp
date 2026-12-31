@@ -1,0 +1,224 @@
+name: code-stats-publish
+
+on:
+  workflow_run:
+    workflows: [code-stats-compute]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: code-stats-publish-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - id: resolve
+        name: Resolve current PR
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const prs = run.pull_requests || [];
+            if (prs.length !== 1) {
+              core.info('No unique pull request for this run');
+              return;
+            }
+            const number = prs[0].number;
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: number,
+            });
+            if (pr.head.sha !== run.head_sha || pr.head.repo.full_name !== run.head_repository.full_name) {
+              core.info('Stale PR head');
+              return;
+            }
+            core.setOutput('pr_number', String(number));
+            core.setOutput('head_sha', run.head_sha);
+            core.setOutput('base_sha', pr.base.sha);
+            core.setOutput('base_ref', pr.base.ref);
+
+      - name: Checkout trusted publisher
+        if: ${{ steps.resolve.outputs.pr_number != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.resolve.outputs.base_ref }}
+          path: publisher
+          fetch-depth: 0
+
+      - name: Download metrics JSON
+        if: ${{ steps.resolve.outputs.pr_number != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: code-stats-output
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/code-stats-input
+
+      - id: freshness
+        name: Check run freshness
+        if: ${{ steps.resolve.outputs.pr_number != '' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          INPUT_DIR: ${{ runner.temp }}/code-stats-input
+        with:
+          script: |
+            const fs = require('fs');
+            const metrics = JSON.parse(fs.readFileSync(process.env.INPUT_DIR + '/metrics.json', 'utf8'));
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            const stale = pr.head.sha !== process.env.HEAD_SHA ||
+              pr.base.sha !== process.env.BASE_SHA ||
+              metrics.head !== process.env.HEAD_SHA ||
+              metrics.base !== process.env.BASE_SHA;
+            core.setOutput('stale', stale ? 'true' : 'false');
+            if (stale) {
+              core.info('Stale head or base; a newer compute run is required');
+            }
+
+      - name: Set up Python
+        if: ${{ steps.resolve.outputs.pr_number != '' && steps.freshness.outputs.stale != 'true' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+
+      - name: Validate and regenerate outputs
+        if: ${{ steps.resolve.outputs.pr_number != '' && steps.freshness.outputs.stale != 'true' }}
+        working-directory: publisher
+        env:
+          INPUT_DIR: ${{ runner.temp }}/code-stats-input
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+        run: |
+          python3 scripts/code-stats/publish_report.py validate \
+            "$INPUT_DIR" \
+            "${RUNNER_TEMP}/code-stats-valid" \
+            --head-sha "$HEAD_SHA" \
+            --base-sha "$BASE_SHA"
+
+      - name: Publish artifact branch
+        if: ${{ steps.resolve.outputs.pr_number != '' && steps.freshness.outputs.stale != 'true' }}
+        working-directory: publisher
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          branch="gg/code-stats-pr-${PR_NUMBER}"
+          git fetch origin "$BASE_REF"
+          git fetch origin "$branch" || true
+          if git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+            git checkout -b "$branch" --track "origin/${branch}"
+          else
+            git checkout -b "$branch" "origin/$BASE_REF"
+          fi
+          destination="code-stats/pr-${PR_NUMBER}/${HEAD_SHA}"
+          mkdir -p "$destination"
+          rm -f "$destination/plot.png"
+          cp "${RUNNER_TEMP}/code-stats-valid/metrics.json" \
+             "${RUNNER_TEMP}/code-stats-valid/metrics.csv" \
+             "$destination/"
+          git add -A -- "$destination"
+          if git diff --cached --quiet; then
+            echo "artifact_sha=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit \
+            -m "code-stats : update PR #${PR_NUMBER} metrics" \
+            -m "Assisted-by: dsh:llama.cpp/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF (Mac Studio, M5 Ultra, 256GB)"
+          git push origin "HEAD:${branch}"
+          echo "artifact_sha=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Render PR stats block
+        if: ${{ steps.resolve.outputs.pr_number != '' && steps.freshness.outputs.stale != 'true' }}
+        working-directory: publisher
+        env:
+          ARTIFACT_BASE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ env.artifact_sha }}/code-stats/pr-${{ steps.resolve.outputs.pr_number }}/${{ steps.resolve.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/{commit}
+          BASE_REF: ${{ steps.resolve.outputs.base_ref }}
+        run: |
+          git fetch origin "$BASE_REF"
+          git checkout --detach "origin/$BASE_REF"
+          python3 scripts/code-stats/publish_report.py body \
+            "${RUNNER_TEMP}/code-stats-valid/metrics.json" \
+            "${RUNNER_TEMP}/code-stats-body.md" \
+            --artifact-base-url "$ARTIFACT_BASE_URL" \
+            --run-url "$RUN_URL" \
+            --commit-url "$COMMIT_URL"
+
+      - id: get_body
+        name: Get current PR body
+        if: ${{ steps.resolve.outputs.pr_number != '' && steps.freshness.outputs.stale != 'true' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BODY_PATH: ${{ runner.temp }}/code-stats-current-body.md
+        with:
+          script: |
+            const fs = require('fs');
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (pr.head.sha !== process.env.HEAD_SHA) {
+              core.setOutput('stale', 'true');
+              return;
+            }
+            fs.writeFileSync(process.env.BODY_PATH, pr.body || '');
+            core.setOutput('stale', 'false');
+
+      - name: Replace marked stats block
+        if: ${{ steps.resolve.outputs.pr_number != '' && steps.freshness.outputs.stale != 'true' && steps.get_body.outputs.stale != 'true' }}
+        working-directory: publisher
+        run: |
+          python3 scripts/code-stats/pr_body.py \
+            "${RUNNER_TEMP}/code-stats-current-body.md" \
+            "${RUNNER_TEMP}/code-stats-body.md" \
+            "${RUNNER_TEMP}/code-stats-updated-body.md"
+
+      - name: Update PR description
+        if: ${{ steps.resolve.outputs.pr_number != '' && steps.freshness.outputs.stale != 'true' && steps.get_body.outputs.stale != 'true' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BODY_PATH: ${{ runner.temp }}/code-stats-updated-body.md
+        with:
+          script: |
+            const fs = require('fs');
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (pr.head.sha !== process.env.HEAD_SHA) {
+              core.info('Stale PR head; not updating the description');
+              return;
+            }
+            const body = fs.readFileSync(process.env.BODY_PATH, 'utf8');
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+              body,
+            });
+            core.info('Updated code stats in the PR description');
