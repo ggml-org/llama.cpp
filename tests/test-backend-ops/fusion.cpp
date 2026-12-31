@@ -5258,6 +5258,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
+    // Vector-width n_embd with unaligned pointer fallback, and large n_tokens (>= 256) vector path
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 64,  true,  true,  false, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 64,  true,  true,  false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 256, false, true,  false, GGML_TYPE_BF16));
 
     using variant = test_mul_mat_fusion::gate_up_variant;
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU,     1, 64, 512, {16, 4, false, 0, variant::GATE_OUTPUT}));
