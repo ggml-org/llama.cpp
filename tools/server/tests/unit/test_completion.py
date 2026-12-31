@@ -824,6 +824,33 @@ def test_completion_checkpoint_kept_after_restore():
         assert cache_n(prefix + suffix) == len(prefix) - 1
 
 
+@pytest.mark.fresh_server
+def test_completion_checkpoint_long_branch(monkeypatch):
+    global server
+    monkeypatch.setenv("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT", "128")
+    server = ServerPreset.tinygemma3()
+    server.n_slots = 1
+    server.n_batch = 16
+    server.n_ubatch = 16
+    server.cache_ram = 0
+    server.start()
+
+    def cache_n(prompt):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        return res.body["timings"]["cache_n"]
+
+    for length in range(32, 385, 32):
+        cache_n([42] * length)
+
+    # Rewind beyond the last 128 tokens. A checkpoint in the middle must survive.
+    assert cache_n([42] * 192 + [43]) >= 128
+
+
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away
 @pytest.mark.fresh_server
 def test_completion_checkpoint_hybrid_swa():
