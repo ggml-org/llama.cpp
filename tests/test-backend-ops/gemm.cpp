@@ -1266,7 +1266,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         // many columns, the last block is not full
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 100003, 3, {1, 1}, {1, 1}));
     }
-    // One full output tile, then four Q8_0 rows and a tail.
+    // Q8_0 matrix-vector products with zero to three trailing rows.
     for (int m : { 20, 21, 22, 23 }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, 224, {1, 1}, {1, 1}));
     }

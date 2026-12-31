@@ -1280,22 +1280,15 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                 char * dst_col = (char *) dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3);
 
-                const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
-                int64_t ir0 = iir0;
-#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVXVNNIINT8__)
-                if (type == GGML_TYPE_Q8_0 && ne11 == 1 && params->nth == 1 && !params->use_ref &&
-                        num_rows_per_vec_dot == 1 && nb01 == row_size && dst->type == GGML_TYPE_F32) {
-                    for (; ir0 + 4 <= iir0 + n; ir0 += 4) {
-                        if (!ggml_vec_dot_q8_0_q8_0_4x1(ne00, tmp + (ir0 - iir0), src0_row + ir0*nb01, src1_col)) {
-                            break;
-                        }
-                    }
-                }
-#endif
-                for (; ir0 < iir0 + n; ++ir0) {
+                //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
+                //}
+
+                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0_split && ir0 < ir0_end_split; ++ir0) {
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
+                const int64_t n = MIN(iir0 + blck_0_split, ir0_end_split) - iir0;
                 if (dst->type == GGML_TYPE_F32) {
                     float * dst0 = (float *) dst_col + iir0;
                     ggml_deinterleave_f32(dst0, dst0 + nr0_split, tmp, n, nb1 / nb0, num_rows_per_vec_dot);
@@ -1531,6 +1524,26 @@ UseGgmlGemm2:;
 
     // This is the size of the rest of the dimensions of the result
     const int64_t nr1 = ne1 * ne2 * ne3;
+
+#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVXVNNIINT8__)
+    if (nth == 1 && nr1 == 1 && nr0 >= 4 && !params->use_ref && src0->type == GGML_TYPE_Q8_0 &&
+            dst->type == GGML_TYPE_F32 && nb01 == ggml_row_size(GGML_TYPE_Q8_0, ne00)) {
+        const char * x = src0->data;
+        const void * y = src1->type == vec_dot_type ? src1->data : params->wdata;
+        float * s = dst->data;
+        int64_t r = 0;
+        for (; r + 4 <= nr0; r += 4) {
+            if (!ggml_vec_dot_q8_0_q8_0_4x1(ne00, s + r, x + r*nb01, y)) {
+                break;
+            }
+        }
+        for (; r < nr0; ++r) {
+            ggml_vec_dot_q8_0_q8_0(ne00, s + r, 0, x + r*nb01, 0, y, 0, 1);
+        }
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+#endif
 
     // Now select a reasonable chunk size.
     int chunk_size = 16;
