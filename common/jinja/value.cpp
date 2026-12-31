@@ -884,6 +884,46 @@ static bool string_endswith(const std::string & str, const std::string & suffix)
     return str.compare(str.length() - suffix.length(), suffix.length(), suffix) == 0;
 }
 
+static bool is_utf8_boundary(std::string_view str, size_t pos) {
+    if (pos >= str.size()) {
+        return pos == str.size();
+    }
+    if ((str[pos] & 0xc0) != 0x80) {
+        return true;
+    }
+
+    // A stray continuation byte is a boundary unless a preceding sequence consumes it.
+    for (size_t back = 1; back <= 3 && back <= pos; ++back) {
+        if ((str[pos - back] & 0xc0) != 0x80) {
+            return common_parse_utf8_codepoint(str, pos - back).bytes_consumed <= back;
+        }
+    }
+    return true;
+}
+
+static size_t find_utf8_match(std::string_view str, std::string_view needle, size_t pos) {
+    if (needle.size() == 1 && (needle.front() & 0x80) == 0) {
+        return str.find(needle.front(), pos);
+    }
+    const auto aligned = [&](size_t i) {
+        return is_utf8_boundary(str, i) && is_utf8_boundary(str, i + needle.size());
+    };
+
+    pos = str.find(needle, pos);
+    if (pos == std::string_view::npos || aligned(pos)) {
+        return pos;
+    }
+
+    // A raw byte sequence can match repeatedly inside code points.
+    // Check boundaries before comparing it again, keeping overlapping candidates.
+    while ((pos = str.find(needle.front(), pos + 1)) != std::string_view::npos && pos <= str.size() - needle.size()) {
+        if (aligned(pos) && str.compare(pos, needle.size(), needle) == 0) {
+            return pos;
+        }
+    }
+    return std::string_view::npos;
+}
+
 [[noreturn]] static value string_join_not_implemented(const func_args &) {
     throw not_implemented_exception("String join builtin not implemented");
 }
@@ -1030,42 +1070,70 @@ const func_builtins & value_string_t::get_builtins() const {
         }},
         {"replace", [](const func_args & args) -> value {
             args.ensure_vals<value_string, value_string, value_string, value_int>(true, true, true, false);
-            std::string str = args.get_pos(0)->as_string().str();
-            std::string old_str = args.get_pos(1)->as_string().str();
-            std::string new_str = args.get_pos(2)->as_string().str();
+            const auto & input = cast_val<value_string>(args.get_pos(0))->val_str;
+            std::string str = input.str();
+            const std::string old_str = cast_val<value_string>(args.get_pos(1))->val_str.str();
+            const std::string new_str = cast_val<value_string>(args.get_pos(2))->val_str.str();
             int64_t count = args.count() > 3 ? args.get_pos(3)->as_int() : -1;
             // a negative count replaces all
             if (count != 0 && old_str != new_str) {
                 size_t pos = 0;
                 if (old_str.empty()) {
                     std::string new_res;
-                    size_t n_insert = str.length() + 1; // before each char and at the end
-                    if (count > 0) {
-                        n_insert = (size_t) std::min<uint64_t>(n_insert, count);
-                    }
-                    new_res.reserve(str.length() + new_str.length() * n_insert);
-                    for (size_t i = 0; i < str.length(); ++i) {
-                        if (i < n_insert) {
-                            new_res += new_str;
-                        }
-                        new_res.push_back(str[i]);
-                    }
-                    if (n_insert > str.length()) {
+                    new_res.reserve(str.size());
+                    while (count != 0) {
                         new_res += new_str;
-                    }
-                    str = new_res;
-                } else {
-                    while (count != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
-                        str.replace(pos, old_str.length(), new_str);
-                        pos += new_str.length();
+                        if (pos == str.size()) {
+                            break;
+                        }
+                        const auto cp = common_parse_utf8_codepoint(str, pos);
+                        new_res.append(str, pos, cp.bytes_consumed);
+                        pos += cp.bytes_consumed;
                         if (count > 0) {
                             --count;
                         }
                     }
+                    new_res.append(str, pos);
+                    str.swap(new_res);
+                } else if (old_str.size() == new_str.size() &&
+                           (old_str.front() & 0xc0) != 0x80 && common_utf8_is_complete(old_str)) {
+                    // The needle cannot start or end inside a code point. Overwriting a match
+                    // leaves the unsearched suffix intact, even if the replacement is raw bytes.
+                    if (old_str.size() == 1 && count < 0) {
+                        std::replace(str.begin(), str.end(), old_str.front(), new_str.front());
+                    } else {
+                        while (count != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
+                            std::memcpy(str.data() + pos, new_str.data(), new_str.size());
+                            pos += old_str.size();
+                            if (count > 0) {
+                                --count;
+                            }
+                        }
+                    }
+                } else {
+                    // Check boundaries in the original string, independent of the replacement text.
+                    std::string new_res;
+                    size_t last = 0;
+                    while (count != 0 && (pos = find_utf8_match(str, old_str, pos)) != std::string::npos) {
+                        const size_t end = pos + old_str.size();
+                        if (pos > last) {
+                            new_res.append(str, last, pos - last);
+                        }
+                        new_res += new_str;
+                        last = end;
+                        pos = end;
+                        if (count > 0) {
+                            --count;
+                        }
+                    }
+                    if (last != 0) {
+                        new_res.append(str, last);
+                        str.swap(new_res);
+                    }
                 }
             }
             auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(cast_val<value_string>(args.get_pos(0))->val_str);
+            res->val_str.mark_input_based_on(input);
             return res;
         }},
         {"format", [](const func_args & args) -> value {

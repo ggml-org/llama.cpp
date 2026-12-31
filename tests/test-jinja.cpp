@@ -1279,6 +1279,69 @@ static void test_filters(testing & t) {
         "-a-b-c-"
     );
 
+    test_template(t, "replace empty string between UTF-8 codepoints",
+        "{{ s|replace('', '-') }}|{{ s.replace('', '-', 2) }}",
+        {{"s", "\u4e2d\u00e9\U0001F642a"}},
+        "-\u4e2d-\u00e9-\U0001F642-a-|-\u4e2d-\u00e9\U0001F642a"
+    );
+
+    test_template(t, "replace complete UTF-8 matches with and without count",
+        "{{ s|replace(face, '') }}|{{ s.replace(face, 'x', 1) }}",
+        {{"s", "\U0001F642\u4e2d\U0001F642"}, {"face", "\U0001F642"}},
+        "\u4e2d|x\u4e2d\U0001F642"
+    );
+
+    test_template(t, "replace equal byte lengths with different codepoint counts",
+        "{{ s|replace(face, pair) }}|{{ s.replace(face, pair, 1) }}",
+        {{"s", "\U0001F642\U0001F642"}, {"face", "\U0001F642"}, {"pair", "\u00e9\u00e9"}},
+        "\u00e9\u00e9\u00e9\u00e9|\u00e9\u00e9\U0001F642"
+    );
+
+    if (!g_python_mode) {
+        // Raw UTF-8 fragments cannot be passed through JSON to Python.
+        test_template(t, "replace skips matches starting or ending inside a codepoint",
+            "{{ s|replace(lead, 'a') }}|{{ s.replace(tail, 'a') }}",
+            {{"s", "\u4e2d"}, {"lead", "\xe4"}, {"tail", "\xb8\xad"}},
+            "\u4e2d|\u4e2d"
+        );
+
+        test_template(t, "replace skips the last byte of a four-byte codepoint",
+            "{{ s.replace(tail, 'a') }}",
+            {{"s", "\U0001F642"}, {"tail", "\x82"}},
+            "\U0001F642"
+        );
+
+        test_template(t, "replace skips the first three bytes of a four-byte codepoint",
+            "{{ s|replace(prefix, 'a') }}",
+            {{"s", "\U0001F642"}, {"prefix", "\xf0\x9f\x99"}},
+            "\U0001F642"
+        );
+
+        test_template(t, "replace finds an overlapping match after skipping a partial codepoint",
+            "{{ s|replace(pair, 'x') }}|{{ s.replace(pair, 'x', 1) }}",
+            {{"s", "\u4e2d\xad\xad"}, {"pair", "\xad\xad"}},
+            "\u4e2dx|\u4e2dx"
+        );
+
+        test_template(t, "replace counts only matches at UTF-8 boundaries",
+            "{{ s.replace(lead, 'x', 1) }}",
+            {{"s", "\u4e2d\xe4"}, {"lead", "\xe4"}},
+            "\u4e2dx"
+        );
+
+        test_template(t, "replace equal-length raw bytes keeps the original boundaries",
+            "{{ s|replace(tail, lead) }}|{{ s.replace(tail, lead, 2) }}",
+            {{"s", "\x80\x80\x80"}, {"tail", "\x80"}, {"lead", "\xe4"}},
+            "\xe4\xe4\xe4|\xe4\xe4\x80"
+        );
+
+        test_template(t, "replace empty string keeps a truncated UTF-8 sequence together",
+            "{{ s|replace('', '-') }}",
+            {{"s", "\xf0\x9f\x99"}},
+            "-\xf0\x9f\x99-"
+        );
+    }
+
     test_template(t, "length (count alias) list",
         "{{ items|count }}",
         {{"items", json::array({1, 2, 3})}},
@@ -4477,6 +4540,22 @@ static void test_template_error(testing & t, const std::string & name, const std
     });
 }
 
+static std::string dump_test_string(const std::string & str) {
+    try {
+        return json(str).dump();
+    } catch (const common_json_error &) {
+        // Preserve the exact bytes when a test expects or produces invalid UTF-8.
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string bytes;
+        for (unsigned char c : str) {
+            bytes += "\\x";
+            bytes += hex[c >> 4];
+            bytes += hex[c & 0x0f];
+        }
+        return bytes;
+    }
+}
+
 static void test_template_cpp(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm) {
     t.test(name, [&tmpl, &vars, &expect, tts_norm](testing & t) {
         jinja::lexer lexer;
@@ -4502,9 +4581,9 @@ static void test_template_cpp(testing & t, const std::string & name, const std::
             }
 
             if (!t.assert_true("Template render mismatch", expect == rendered)) {
-                t.log("Template: " + json(tmpl).dump());
-                t.log("Expected: " + json(expect).dump());
-                t.log("Actual  : " + json(rendered).dump());
+                t.log("Template: " + dump_test_string(tmpl));
+                t.log("Expected: " + dump_test_string(expect));
+                t.log("Actual  : " + dump_test_string(rendered));
             }
         } catch (const jinja::not_implemented_exception & e) {
             t.skip(e.what());
