@@ -1480,6 +1480,140 @@ static test_result test_mul_mat_shared_src1(ggml_backend_t backend, ggml_backend
     return TEST_OK;
 }
 
+static test_result test_rms_norm_quantized_readers(ggml_backend_t backend, ggml_backend_t cpu,
+        bool use_device_host_buft, ggml_type type, bool split, bool padded) {
+    const int64_t width = padded ? 896 : (type == GGML_TYPE_Q8_0 ? 5120 : 4096);
+    constexpr int64_t nout = 32;
+    constexpr int64_t max_rows = 129;
+    constexpr size_t graph_size = 64;
+    ggml_backend_sched_ptr sched = create_test_scheduler({ backend, cpu }, graph_size, use_device_host_buft);
+    const auto finish = [&](test_result result) { ggml_backend_sched_reset(sched.get()); return result; };
+    ggml_context_ptr weights_ctx(ggml_init({ 8*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * x = ggml_new_tensor_2d(weights_ctx.get(), GGML_TYPE_F32, width, max_rows);
+    ggml_tensor * scale = ggml_new_tensor_1d(weights_ctx.get(), GGML_TYPE_F32, width);
+    ggml_tensor * weights[3];
+    for (int i = 0; i < 3; ++i) {
+        weights[i] = ggml_new_tensor_2d(weights_ctx.get(), i == 1 && !padded ? (type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0) : type, width, nout);
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(weights_ctx.get(), backend));
+    if (!buffer) {
+        return finish(skip("cannot allocate quantized reader weights"));
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::mt19937 rng(35006);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> values(width*nout);
+    for (ggml_tensor * w : weights) {
+        for (float & v : values) {
+            v = dist(rng);
+        }
+        std::vector<uint8_t> packed(ggml_nbytes(w));
+        ggml_quantize_chunk(w->type, values.data(), packed.data(), 0, nout, width, nullptr);
+        ggml_backend_tensor_set(w, packed.data(), 0, packed.size());
+    }
+    values.resize(width);
+    for (float & v : values) {
+        v = dist(rng);
+    }
+    ggml_backend_tensor_set(scale, values.data(), 0, ggml_nbytes(scale));
+
+    // Reserve with prefill, then cross the MMVQ, few-row MMQ and MMQ dispatch boundaries on the same scheduler.
+    bool reserved = false;
+    for (int rows : {129, 1, 2, 3, 4, 5, 8, 9, 16, 24, 25, 32, 16, 1, 129}) {
+        ggml_backend_sched_reset(sched.get());
+        ggml_context_ptr ctx(ggml_init({ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }));
+        ggml_tensor * input = ggml_view_2d(ctx.get(), x, width, rows, x->nb[1], 0);
+        ggml_tensor * norm = ggml_mul(ctx.get(), ggml_rms_norm(ctx.get(), input, 1e-5f), scale);
+        ggml_set_name(norm, "norm_output");
+        ggml_set_output(norm);
+        ggml_tensor * out[3];
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        ggml_tensor * f32_reader = nullptr;
+        for (int i = 0; i < 3; ++i) {
+            out[i] = ggml_mul_mat(ctx.get(), weights[i], norm);
+            ggml_format_name(out[i], "projection_%d", i);
+            ggml_set_output(out[i]);
+            ggml_build_forward_expand(graph, out[i]);
+            if (i == 0 && split) {
+                f32_reader = ggml_add(ctx.get(), norm, norm);
+                ggml_set_name(f32_reader, "f32_reader");
+                ggml_set_output(f32_reader);
+                ggml_build_forward_expand(graph, f32_reader);
+            }
+        }
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            ggml_tensor * node = ggml_graph_node(graph, i);
+            ggml_backend_t target = node == f32_reader ? cpu : backend;
+            if (!backend_supports_op(target, node)) {
+                return finish(skip("%s does not support %s", ggml_backend_name(target), ggml_op_name(node->op)));
+            }
+            ggml_backend_sched_set_tensor_backend(sched.get(), node, target);
+        }
+        if (!reserved) {
+            if (!ggml_backend_sched_reserve(sched.get(), graph)) {
+                return finish(fail("failed to reserve RMSNorm graph"));
+            }
+            ggml_backend_sched_reset(sched.get());
+            reserved = true;
+            continue;
+        }
+        if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+            return finish(fail("failed to allocate RMSNorm graph, rows=%d", rows));
+        }
+        // This padded width cannot feed either MMQ layout, so only the small MMVQ scratch is useful.
+        if (padded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "CUDA") == 0 && norm->extra) {
+            const ggml_tensor * scratch = static_cast<const ggml_tensor *>(norm->extra);
+            if (ggml_nbytes(scratch) > 8*ggml_row_size(GGML_TYPE_F32, width)) {
+                return finish(fail("padded RMSNorm reserved unused prefill scratch"));
+            }
+        }
+        // Changed inputs and zero rows also exercise graph replay and stale scratch validity.
+        for (int rep = 0; rep < 3; ++rep) {
+            values.resize(width*max_rows);
+            for (float & v : values) {
+                v = rep == 1 ? 0.0f : dist(rng);
+            }
+            ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+            if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+                return finish(fail("failed RMSNorm graph, rows=%d", rows));
+            }
+            auto copy = ggml_backend_graph_copy(cpu, graph);
+            if (!copy.graph) {
+                return finish(fail("failed to copy CPU reference graph"));
+            }
+            bool ok = ggml_backend_graph_compute(cpu, copy.graph) == GGML_STATUS_SUCCESS;
+            for (ggml_tensor * actual : { norm, out[0], out[1], out[2], f32_reader }) {
+                if (!actual || !ok) {
+                    continue;
+                }
+                ggml_tensor * expected = ggml_graph_get_tensor(copy.graph, ggml_get_name(actual));
+                std::vector<float> a(ggml_nelements(actual)), b(a.size());
+                ggml_backend_tensor_get(actual, a.data(), 0, ggml_nbytes(actual));
+                ggml_backend_tensor_get(expected, b.data(), 0, ggml_nbytes(expected));
+                double error = 0.0, reference = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double d = double(a[i]) - b[i];
+                    error += d*d;
+                    reference += double(b[i])*b[i];
+                }
+                // CPU K-quants quantize src1 per 256 values, CUDA per 32; compare their normalized error.
+                const double tolerance = actual == norm || actual == f32_reader ? 1e-10 : 1e-3;
+                ok = error <= tolerance*reference + 1e-10;
+                if (!ok) {
+                    note("%s differs, rows=%d rep=%d error=%g reference=%g", ggml_get_name(actual), rows, rep, error, reference);
+                }
+            }
+            ggml_backend_graph_copy_free(copy);
+            if (!ok) {
+                return finish(fail("RMSNorm quantized readers differ from CPU"));
+            }
+        }
+        ggml_backend_sched_reset(sched.get());
+    }
+    return TEST_OK;
+}
+
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1586,6 +1720,18 @@ int main(int argc, char ** argv) {
 
             case_begin("test_mul_mat_shared_src1              %-8s", name_backend);
             case_end(test_mul_mat_shared_src1(backend, cpu, use_device_host_buft));
+
+            for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+                for (bool split : { false, true }) {
+                    for (bool padded : { false, true }) {
+                        if (padded && type != GGML_TYPE_Q8_0) {
+                            continue;
+                        }
+                        case_begin("test_rms_norm_quantized_readers %-8s type=%s split=%d padded=%d", name_backend, ggml_type_name(type), split, padded);
+                        case_end(test_rms_norm_quantized_readers(backend, cpu, use_device_host_buft, type, split, padded));
+                    }
+                }
+            }
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {

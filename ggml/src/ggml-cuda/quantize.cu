@@ -525,10 +525,9 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
     }
 
-    const int s = iu / QK8_1; // sub-block
-    const int k = iu % QK8_1; // first value in sub-block
-
     if constexpr (hip) {
+        const int s = iu / QK8_1; // sub-block
+        const int k = iu % QK8_1; // first value in sub-block
         constexpr bool q6_K = order & MMQ_FEW_HIP_ORDER_Q6_K;
 #if defined(AMD_MFMA_AVAILABLE)
         constexpr bool narrow = order & MMQ_FEW_HIP_ORDER_NARROW;
@@ -563,15 +562,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         return;
     }
 
-    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
-    if (k == 0) {
-        int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
-        if constexpr (ds_layout == MMQ_SRC1_FORMAT_Q8_1_D4) {
-            ((float *) ds)[2*(s % 2) + g % 2] = d;
-        } else {
-            ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
-        }
-    }
+    quantize_mmq_q8_1_store_few_x4<ds_layout>(yg, iu, g, q, d, sum);
 }
 
 // Each thread quantizes 4 values of one column, see quantize.cuh for the layouts.

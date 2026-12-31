@@ -218,7 +218,13 @@ enum mmq_src1_format {
     MMQ_SRC1_FORMAT_Q8_1_DS4,  // q8_1, 4 scales + partial sums per block
     MMQ_SRC1_FORMAT_MXFP4,     // block_fp4_mmq, E8M0 scales
     MMQ_SRC1_FORMAT_NVFP4,     // block_fp4_mmq, UE4M3 sub-block scales + a scale per column
+    MMQ_SRC1_FORMAT_Q8_1_D4_FEW,  // q8_1 D4 in the few-row MMA fragment layout
+    MMQ_SRC1_FORMAT_Q8_1_DS4_FEW, // q8_1 DS4 in the few-row MMA fragment layout
 };
+
+static constexpr __host__ __device__ bool mmq_src1_format_is_q8_1_few(const mmq_src1_format format) {
+    return format == MMQ_SRC1_FORMAT_Q8_1_D4_FEW || format == MMQ_SRC1_FORMAT_Q8_1_DS4_FEW;
+}
 
 static constexpr __host__ __device__ bool mmq_src1_format_is_q8_1(const mmq_src1_format format) {
     return format == MMQ_SRC1_FORMAT_Q8_1_D4 || format == MMQ_SRC1_FORMAT_Q8_1_DS4;
