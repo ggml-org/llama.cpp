@@ -12,29 +12,7 @@ struct Params {
     offset_dst: u32,
 };
 
-@group(0) @binding(0) var<storage, read_write> storage_0: array<f32>;
-#if BINDING_COUNT > 1
-@group(0) @binding(1) var<storage, read_write> storage_1: array<f32>;
-#endif
-#if BINDING_COUNT > 2
-@group(0) @binding(2) var<storage, read_write> storage_2: array<f32>;
-#endif
-#if BINDING_COUNT > 3
-@group(0) @binding(3) var<storage, read_write> storage_3: array<f32>;
-#endif
-#if BINDING_COUNT > 4
-@group(0) @binding(4) var<storage, read_write> storage_4: array<f32>;
-#endif
-#if BINDING_COUNT > 5
-@group(0) @binding(5) var<storage, read_write> storage_5: array<f32>;
-#endif
-#if BINDING_COUNT > 6
-@group(0) @binding(6) var<storage, read_write> storage_6: array<f32>;
-#endif
-#if BINDING_COUNT > 7
-@group(0) @binding(7) var<storage, read_write> storage_7: array<f32>;
-#endif
-@group(0) @binding(BINDING_COUNT) var<uniform> params: Params;
+#include "rwkv_bindings.tmpl"
 
 const HEAD_VECS = u32(HEAD_SIZE) / 4u;
 var<workgroup> shared_r: array<vec4<f32>, HEAD_VECS>;

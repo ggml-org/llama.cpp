@@ -32,6 +32,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1582,19 +1583,21 @@ static webgpu_encoded_op ggml_webgpu_ssm_scan(webgpu_context & ctx,
     return ggml_backend_webgpu_build(ctx, pipeline, params, entries, wg_x, wg_y);
 }
 
-static webgpu_encoded_op ggml_webgpu_rwkv_wkv7(webgpu_context & ctx, ggml_tensor * dst) {
-    ggml_webgpu_shader_lib_context shader_lib_ctx = {};
-    shader_lib_ctx.src2                           = dst->src[2];
+template <size_t N>
+static webgpu_encoded_op ggml_webgpu_rwkv_wkv(webgpu_context & ctx, ggml_tensor * dst, const char * const (&names)[N]) {
+    // Both variants end with the input state and the combined output.
+    const uint32_t head_size = dst->src[2]->ne[0];
+    const uint32_t n_heads   = dst->src[2]->ne[1];
+    const uint32_t n_tokens  = dst->src[2]->ne[2];
+    const uint32_t n_seqs    = dst->src[N - 2]->ne[1];
 
-    const uint32_t n_heads  = dst->src[2]->ne[1];
-    const uint32_t n_tokens = dst->src[2]->ne[2];
-    const uint32_t n_seqs   = dst->src[6]->ne[1];
-
-    ggml_tensor *        tensors[] = { dst->src[0], dst->src[1], dst->src[2], dst->src[3],
-                                       dst->src[4], dst->src[5], dst->src[6], dst };
-    wgpu::BindGroupEntry ranges[8];
-    uint32_t             order[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-    uint32_t             groups[8];
+    ggml_tensor *        tensors[N];
+    wgpu::BindGroupEntry ranges[N];
+    uint32_t             order[N];
+    uint32_t             groups[N];
+    std::copy_n(dst->src, N - 1, tensors);
+    tensors[N - 1] = dst;
+    std::iota(std::begin(order), std::end(order), 0u);
     for (uint32_t idx : order) {
         ranges[idx] = ggml_webgpu_make_tensor_bind_group_entry(ctx, 0, tensors[idx]);
     }
@@ -1620,11 +1623,11 @@ static webgpu_encoded_op ggml_webgpu_rwkv_wkv7(webgpu_context & ctx, ggml_tensor
 
     std::vector<uint32_t>             params = { n_heads, n_tokens, n_tokens / n_seqs };
     std::vector<wgpu::BindGroupEntry> entries;
-    entries.reserve(8);
-    uint32_t slots[8];
-    uint32_t group_slots[8];
+    entries.reserve(N);
+    uint32_t slots[N];
+    uint32_t group_slots[N];
     std::fill(std::begin(group_slots), std::end(group_slots), UINT32_MAX);
-    for (uint32_t idx = 0; idx < 8; ++idx) {
+    for (uint32_t idx = 0; idx < N; ++idx) {
         const uint32_t group = groups[idx];
         auto &         range = ranges[group];
         if (group_slots[group] == UINT32_MAX) {
@@ -1636,7 +1639,7 @@ static webgpu_encoded_op ggml_webgpu_rwkv_wkv7(webgpu_context & ctx, ggml_tensor
         params.push_back((ggml_webgpu_tensor_offset(tensors[idx]) - range.offset) / sizeof(float));
     }
 
-    webgpu_pipeline pipeline = ctx->shader_lib->get_rwkv_wkv7_pipeline(shader_lib_ctx, slots, entries.size());
+    webgpu_pipeline pipeline = ctx->shader_lib->get_rwkv_wkv_pipeline(dst->op, head_size, names, slots, entries.size());
     return ggml_backend_webgpu_build(ctx, pipeline, std::move(params), std::move(entries), n_heads, n_seqs);
 }
 
@@ -4105,8 +4108,12 @@ static std::optional<webgpu_encoded_op> ggml_webgpu_encode(webgpu_context ctx,
         case GGML_OP_SSM_SCAN:
             return ggml_webgpu_ssm_scan(ctx, src0, src1, src2, node->src[3], node->src[4], node->src[5], node->src[6],
                                         node);
+        case GGML_OP_RWKV_WKV6:
+            return ggml_webgpu_rwkv_wkv(ctx, node,
+                                        { "K_BUF", "V_BUF", "R_BUF", "TF_BUF", "TD_BUF", "STATE_BUF", "DST_BUF" });
         case GGML_OP_RWKV_WKV7:
-            return ggml_webgpu_rwkv_wkv7(ctx, node);
+            return ggml_webgpu_rwkv_wkv(
+                ctx, node, { "R_BUF", "W_BUF", "K_BUF", "V_BUF", "A_BUF", "B_BUF", "STATE_BUF", "DST_BUF" });
         case GGML_OP_GATED_DELTA_NET:
             if (ggml_webgpu_can_fuse_gdn_cache(ctx->global_ctx, cgraph, node_idx, num_encoded_ops)) {
                 ggml_tensor * dst_fuse = cgraph->nodes[node_idx + num_encoded_ops - 1]->src[1];
@@ -5704,15 +5711,21 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
             supports_op = op->type == GGML_TYPE_F32 &&
                           src0->ne[0] <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
             break;
+        case GGML_OP_RWKV_WKV6:
         case GGML_OP_RWKV_WKV7:
             {
+                const auto &  limits    = ctx->webgpu_global_ctx->capabilities.limits;
                 const int64_t head_size = src2->ne[0];
-                supports_op =
-                    op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
-                    src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
-                    op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
-                    op->src[6]->type == GGML_TYPE_F32 && (head_size == 64 || head_size == 128) &&
-                    head_size <= ctx->webgpu_global_ctx->capabilities.limits.maxComputeInvocationsPerWorkgroup;
+                const int64_t n_heads   = src2->ne[1];
+                const int64_t n_seqs    = op->src[op->op == GGML_OP_RWKV_WKV6 ? 5 : 6]->ne[1];
+                supports_op = op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                              src2->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+                              op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_F32 &&
+                              (op->op == GGML_OP_RWKV_WKV6 || op->src[6]->type == GGML_TYPE_F32) &&
+                              (head_size == 64 || head_size == 128) &&
+                              head_size <= limits.maxComputeInvocationsPerWorkgroup &&
+                              n_heads <= limits.maxComputeWorkgroupsPerDimension &&
+                              n_seqs <= limits.maxComputeWorkgroupsPerDimension;
             }
             break;
         case GGML_OP_GATED_DELTA_NET:
