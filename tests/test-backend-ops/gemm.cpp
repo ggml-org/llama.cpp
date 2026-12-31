@@ -1266,6 +1266,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         // many columns, the last block is not full
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 100003, 3, {1, 1}, {1, 1}));
     }
+    // One full output tile, then four Q8_0 rows and a tail.
+    for (int m : { 20, 21, 22, 23 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, 224, {1, 1}, {1, 1}));
+    }
     // just outside the small-K limits, a strided src0 view and a broadcast
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 17, 4096, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 9, {1, 1}, {1, 1}));

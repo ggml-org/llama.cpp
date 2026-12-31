@@ -1434,6 +1434,42 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVXVNNIINT8__)
+bool ggml_vec_dot_q8_0_q8_0_4x1(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
+    const block_q8_0 * x = vx;
+    const block_q8_0 * y = vy;
+    const int nb = n / QK8_0;
+    __m256 acc[4] = { 0 };
+    __m256i lowest = _mm256_setzero_si256();
+
+    for (int i = 0; i < nb; ++i) {
+        const __m256i qy = _mm256_loadu_si256((const __m256i *) y[i].qs);
+        const __m256i ay = _mm256_abs_epi8(qy);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[i].d);
+        lowest = _mm256_min_epi8(lowest, qy);
+
+        // Share the activation magnitudes across four weight rows.
+        for (int j = 0; j < 4; ++j) {
+            const block_q8_0 * w = x + j*nb + i;
+            const __m256i qx = _mm256_loadu_si256((const __m256i *) w->qs);
+            const __m256 q = mul_sum_us8_pairs_float(ay, _mm256_sign_epi8(qx, qy));
+            const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(w->d) * dy);
+            acc[j] = _mm256_fmadd_ps(d, q, acc[j]);
+            lowest = _mm256_min_epi8(lowest, qx);
+        }
+    }
+
+    // Negating -128 in a signed byte can change the result when swapping operands.
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(lowest, _mm256_set1_epi8(-128)))) {
+        return false;
+    }
+    for (int j = 0; j < 4; ++j) {
+        s[j] = hsum_float_8(acc[j]);
+    }
+    return true;
+}
+#endif
+
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
