@@ -517,6 +517,22 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         }
     }
 
+    if (cc == GGML_CUDA_CC_AMPERE_GA10X && n_experts == 0) {
+        switch (type) {
+            case GGML_TYPE_TQ1_0:
+                return ne11 < 512;
+            case GGML_TYPE_NVFP4:
+                return ne11 < 1024;
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ1_S:
+                return ne11 < 1536;
+            default:
+                break;
+        }
+    }
+
     if (turing_mma_available(cc)) {
         return true;
     }
