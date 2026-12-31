@@ -485,6 +485,8 @@ enum vk_device_architecture {
     QUALCOMM_ADRENO,
 };
 
+static_assert(AMD_RDNA4 == 5 && INTEL_XE2 == 10, "update VK_ARCH_* in mul_mmq_cm1.comp");
+
 enum vk_conv_shapes {
     CONV_SHAPE_128x128,
     CONV_SHAPE_64x32,
