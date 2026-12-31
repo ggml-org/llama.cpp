@@ -60,3 +60,44 @@ size_t common_ngram_mod::size() const {
 size_t common_ngram_mod::size_bytes() const {
     return entries.size() * sizeof(entries[0]);
 }
+
+bool common_ngram_mod::reset_if_full() {
+    if (used <= entries.size() * f_thold) {
+        return false;
+    }
+    reset();
+    return true;
+}
+
+void common_ngram_mod_json::feed(const std::string & piece) {
+    for (char c : piece) {
+        if (in_string) {
+            if (escape) {
+                escape = false;
+                escaped_value = after_colon;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"' || c == '\n' || c == '\r') {
+                in_string = false;
+                after_colon = false;
+                escaped_value = false;
+            }
+        } else if (c == '{') {
+            ++depth;
+            after_colon = false;
+        } else if (depth > 0) {
+            if (c == '"') {
+                in_string = true;
+            } else if (c == '}') {
+                --depth;
+                after_colon = false;
+            } else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                after_colon = c == ':';
+            }
+        }
+    }
+}
+
+bool common_ngram_mod_json::active() const {
+    return escaped_value;
+}
