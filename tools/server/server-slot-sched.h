@@ -192,7 +192,7 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    // keep: a cached state that is not removed to make room, can be nullptr
+    // keep: a cached state that is not removed to make room, unless it is saved to the disk, can be nullptr
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, const server_prompt_cache_state * keep = nullptr);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
@@ -213,7 +213,8 @@ struct server_prompt_cache {
     void flush_to_disk();
 
 private:
-    void save_to_disk(const server_prompt_cache_state & state);
+    // true if the state can be read back from the disk
+    bool save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
 };

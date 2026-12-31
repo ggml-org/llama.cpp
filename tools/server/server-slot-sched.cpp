@@ -739,11 +739,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
             auto it = states.begin();
-            if (&*it == keep) {
+            if (&*it == keep && states.size() > 1) {
                 ++it;
             }
 
-            if (it == states.end()) {
+            // the prompt to restore can only make room if it can be read back from the disk
+            if (!save_to_disk(*it) && &*it == keep) {
                 SRV_WRN("%s", " - not enough room without removing the prompt to restore, skipping\n");
                 return nullptr;
             }
@@ -751,7 +752,6 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));
 
-            save_to_disk(*it);
             states.erase(it);
         }
     }
@@ -786,10 +786,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
-    if (disk) {
-        disk->save(state);
-    }
+bool server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+    return disk && disk->save(state);
 }
 
 void server_prompt_cache::flush_to_disk() {

@@ -181,6 +181,31 @@ def test_cache_disk_ram_eviction():
     assert get_metric("loads_total") == 0
 
 
+def test_cache_disk_ram_holds_one_state():
+    # two prompts take turns: the one to restore makes room for the other one and is read back
+    server.cache_ram = 2
+    server.n_ctx = 2048
+    server.start()
+    process_prompt(PROMPT_A * 9)
+    process_prompt(PROMPT_B * 9)
+    for prompt in [PROMPT_A * 9, PROMPT_B * 9] * 2:
+        timings = process_prompt(prompt + [7])
+        assert timings["cache_n"] == len(prompt)
+
+
+def test_cache_disk_ram_keeps_the_state_that_is_not_saved():
+    # the disk takes no prompt this short, so the one to restore must stay in RAM
+    server.cache_ram = 2
+    server.n_ctx = 2048
+    server.cache_disk_min_tokens = 2048
+    server.start()
+    process_prompt(PROMPT_A * 9)
+    process_prompt(PROMPT_B * 9)
+    timings = process_prompt(PROMPT_A * 9 + [7])
+    assert timings["cache_n"] == len(PROMPT_A * 9)
+    assert len(cache_files()) == 0
+
+
 def test_cache_disk_skip_metrics():
     server.cache_ram = 2
     server.n_ctx = 2048
