@@ -1956,12 +1956,16 @@ struct test_ssm_scan_replay : public test_ssm_scan_rollback {
     const bool mixed;
     const bool keep;
     const bool reference;
+    const bool indexed;
     ggml_tensor * n_rep;
 
-    test_ssm_scan_replay(bool keep, bool reference, int64_t K = 1, bool mixed = false)
-        : test_ssm_scan_rollback(GGML_TYPE_F32, 128, 32, 4, 2, keep ? 4 : 1, 2, K), mixed(mixed), keep(keep), reference(reference) {}
+    test_ssm_scan_replay(bool keep, bool reference, int64_t K = 1, bool mixed = false, bool indexed = false)
+        : test_ssm_scan_rollback(GGML_TYPE_F32, 128, 32, 4, 2, keep ? 4 : 1, indexed ? 1 : 2, K), mixed(mixed), keep(keep), reference(reference), indexed(indexed) {}
 
     std::string vars() override {
+        if (indexed) {
+            return VARS_TO_STR3(n_seq_tokens, n_seqs, indexed);
+        }
         if (mixed || K == 0) {
             return VARS_TO_STR4(n_seq_tokens, n_seqs, K, mixed);
         }
@@ -1978,7 +1982,9 @@ struct test_ssm_scan_replay : public test_ssm_scan_rollback {
 
     void initialize_tensors(ggml_context * ctx) override {
         test_ssm_scan_rollback::initialize_tensors(ctx);
-        ggml_backend_tensor_set(n_rep, counts, 0, ggml_nbytes(n_rep));
+        // Two siblings share the anchor. The last row follows the second sibling.
+        const int32_t branch[] = { 2, 1, -1, 0, 0, 2 };
+        ggml_backend_tensor_set(n_rep, indexed ? branch : counts, 0, ggml_nbytes(n_rep));
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -1991,7 +1997,7 @@ struct test_ssm_scan_replay : public test_ssm_scan_rollback {
         auto * dt  = ggml_new_tensor_3d(ctx, type, n_head, n_seq_tokens, n_seqs);
         auto * B   = ggml_new_tensor_4d(ctx, type, d_state, n_group, n_seq_tokens, n_seqs);
         auto * C   = ggml_dup_tensor(ctx, B);
-        n_rep = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_seqs, mixed ? 2 : 1);
+        n_rep = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_seqs, indexed ? 2 + n_seq_tokens : (mixed ? 2 : 1));
 
         auto * replay = ggml_ssm_scan_ext(ctx, s, x, dt, A, B, C, nullptr, K, px, pdt, pB, n_rep, keep);
         if (!reference) {
@@ -2004,6 +2010,20 @@ struct test_ssm_scan_replay : public test_ssm_scan_rollback {
             const int64_t row = (n_pend - counts[i])*n_seqs + i;
             return ggml_view_1d(ctx, prev, d_state*head_dim*n_head, ggml_nbytes(px) + row*s->nb[3]);
         };
+        if (indexed) {
+            // Compare the accepted path [0, 2, 3] against a scan with row 1 removed.
+            auto path = [&](ggml_tensor * t, int dim) {
+                const int64_t width = ggml_nelements(t)/n_seq_tokens;
+                auto * a = ggml_view_1d(ctx, t, width, 0);
+                auto * b = ggml_view_1d(ctx, t, 2*width, 2*t->nb[dim]);
+                auto * rows = ggml_concat(ctx, a, b, 0);
+                return dim == 1 ? ggml_reshape_2d(ctx, rows, width, 3) : ggml_reshape_3d(ctx, rows, t->ne[0], t->ne[1], 3);
+            };
+            auto * start = ggml_reshape_3d(ctx, snapshot(0), d_state, head_dim, n_head);
+            auto * scan = ggml_ssm_scan_ext(ctx, start, path(x, 2), path(dt, 1), A, path(B, 2), path(C, 2), ids, 1, nullptr, nullptr, nullptr, nullptr, false);
+            const int64_t width = n_head*head_dim;
+            return ggml_sub(ctx, ggml_view_1d(ctx, replay, 2*width, 2*x->nb[2]), ggml_view_1d(ctx, scan, 2*width, x->nb[2]));
+        }
         auto * state = ggml_concat(ctx, snapshot(0), snapshot(1), 0);
         auto * start = ggml_reshape_4d(ctx, state, d_state, head_dim, n_head, n_seqs);
         auto * scan = ggml_ssm_scan_ext(ctx, start, x, dt, A, B, C, ids, 1, nullptr, nullptr, nullptr, nullptr, false);
@@ -4827,6 +4847,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_ssm_scan_replay(true, true, /*K=*/0));
     test_cases.emplace_back(new test_ssm_scan_replay(true, true, /*K=*/1, /*mixed=*/true));
+    test_cases.emplace_back(new test_ssm_scan_replay(true, true, /*K=*/1, /*mixed=*/false, /*indexed=*/true));
 
     // ssm_scan + cache cpy fusion
     test_cases.emplace_back(new test_ssm_scan_cache_fusion(GGML_TYPE_F32, 128, 64, 16, 2, 4, 1, 4));

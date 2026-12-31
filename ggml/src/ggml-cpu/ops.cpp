@@ -10413,7 +10413,11 @@ static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * par
     const bool keep = ggml_get_op_params_i32(dst, 1) == 2;
     float * y = (float *) dst->data;
     float * states = ggml_get_op_params_i32(dst, 0) ? y + ns*nt*inner : nullptr;
-    float * scratch = (float *) params->wdata + params->ith*width*state;
+    const int32_t * parents = dst->src[9]->ne[1] > 2 ? n_rep + 2 : nullptr;
+    if (parents) {
+        GGML_ASSERT(keep && ns == 1 && nt > 0 && nt <= 8 && dst->src[9]->ne[1] == 2 + nt);
+    }
+    float * scratch = (float *) params->wdata + params->ith*width*state*(parents ? nt : 1);
 
     for (int64_t i = params->ith; i < ns*heads; i += params->nth) {
         const int64_t seq = i/heads, head = i%heads, group = head/(heads/groups);
@@ -10448,6 +10452,11 @@ static void ggml_compute_forward_ssm_scan_replay(const ggml_compute_params * par
             const float * keys   = (const float *) ((const char *) B->data + seq*B->nb[3] + t*B->nb[2]);
             const float * query  = (const float *) ((const char *) C->data + seq*C->nb[3] + t*C->nb[2]);
             float * next = saved && update && !keep && t + 1 == nt ? saved : scratch;
+            if (parents && t > 0) {
+                GGML_ASSERT(parents[t] >= 0 && parents[t] < t);
+                current = scratch + parents[t]*width*state;
+                next = scratch + t*width*state;
+            }
             for (int64_t m = 0; m < width; ++m) {
                 const int64_t channel = head*width + m;
                 y[row*inner + channel] = ggml_ssm_scan_row<true>(params, state, current + m*state, next + m*state,

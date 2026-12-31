@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -218,6 +219,9 @@ struct test_generic_op : public test_case {
                     std::vector<int32_t> data(ggml_nelements(t), 1);
                     for (int64_t s = 0; s < t->ne[0]; ++s) {
                         data[s] = (int32_t) ((s + 1) % (capacity + 1));
+                    }
+                    if (t->ne[1] > 2) {
+                        std::iota(data.begin() + 2, data.end(), -1);
                     }
                     ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
                 } else if (op == GGML_OP_SSM_SCAN) {

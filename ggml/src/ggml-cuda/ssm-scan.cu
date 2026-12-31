@@ -152,7 +152,7 @@ struct ssm_replay_args {
 };
 
 // assumes as many threads as d_state
-template <int c_factor, int d_state, bool replay>
+template <int c_factor, int d_state, bool replay, bool indexed>
 __global__ void __launch_bounds__(d_state, 1)
     ssm_scan_f32_group(
         const float * src0_ptr, const float * src1_ptr, const float * src2_ptr,
@@ -252,6 +252,25 @@ __global__ void __launch_bounds__(d_state, 1)
     }
 
     for (int64_t i = 0; i < n_tok; i++) {
+        if constexpr (indexed) {
+            // Only the first six of eight nodes can be revisited. Each lane reads its own state elements.
+            __shared__ float saved[8 - 2][c_factor][d_state];
+            if (i > 0) {
+                const int parent = src6[2 + i];
+                if (parent < 0 || parent >= i) {
+                    __trap();
+                }
+#pragma unroll
+                for (int j = 0; j < c_factor; ++j) {
+                    if (i + 1 < n_tok) {
+                        saved[i - 1][j][threadIdx.x] = state[j];
+                    }
+                    if (parent != i - 1) {
+                        state[j] = saved[parent][j][threadIdx.x];
+                    }
+                }
+            }
+        }
         // NOTE: dt_soft_plus, dA and x_dt have the same value for a warp here.
         // Recalculation is intentional; sharing via shuffles/smem proved slower due to sync overhead.
         const float dt_soft_plus = (dt_warp[i * stride_dt] <= 20.0f ? log1pf(expf(dt_warp[i * stride_dt])) : dt_warp[i * stride_dt]);
@@ -296,7 +315,7 @@ __global__ void __launch_bounds__(d_state, 1)
     }
 }
 
-template <bool replay>
+template <bool replay, bool indexed = false>
 static void ssm_scan_f32_cuda(const float * src0, const float * src1, const float * src2, const float * src3,
                               const float * src4, const float * src5, const int32_t * src6, float * dst,
                               const int src0_nb2, const int src0_nb3, const int src1_nb2, const int src1_nb3, const int src2_nb1,
@@ -317,7 +336,7 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
 
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<64/WARP_SIZE, 64, replay>, launch_params,
+            ggml_cuda_kernel_launch(ssm_scan_f32_group<64/WARP_SIZE, 64, replay, indexed>, launch_params,
                     src0, src1, src2, src3, src4, src5, src6, dst,
                     src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
                     src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
@@ -327,7 +346,7 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
 
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<96/WARP_SIZE, 96, replay>, launch_params,
+            ggml_cuda_kernel_launch(ssm_scan_f32_group<96/WARP_SIZE, 96, replay, indexed>, launch_params,
                     src0, src1, src2, src3, src4, src5, src6, dst,
                     src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
                     src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
@@ -337,7 +356,7 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
 
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<128/WARP_SIZE, 128, replay>, launch_params,
+            ggml_cuda_kernel_launch(ssm_scan_f32_group<128/WARP_SIZE, 128, replay, indexed>, launch_params,
                     src0, src1, src2, src3, src4, src5, src6, dst,
                     src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
                     src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
@@ -347,7 +366,7 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
 
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<256/WARP_SIZE, 256, replay>, launch_params,
+            ggml_cuda_kernel_launch(ssm_scan_f32_group<256/WARP_SIZE, 256, replay, indexed>, launch_params,
                     src0, src1, src2, src3, src4, src5, src6, dst,
                     src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
                     src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K, rep);
@@ -911,15 +930,19 @@ static void ggml_cuda_op_ssm_scan_impl(ggml_backend_cuda_context & ctx, ggml_ten
 
     ssm_replay_args rep = {};
     if (replay) {
+        if (src6->ne[1] > 2) {
+            GGML_ASSERT(n_s == 1 && n_t > 0 && n_t <= 8 && src6->ne[1] == 2 + n_t && ggml_get_op_params_i32(dst, 1) == 2);
+        }
         rep.x      = (const float *) dst->src[6]->data;
         rep.dt     = (const float *) dst->src[7]->data;
         rep.B      = (const float *) dst->src[8]->data;
-        rep.update = src6->ne[1] == 2 ? src6_d + n_s : nullptr;
+        rep.update = src6->ne[1] >= 2 ? src6_d + n_s : nullptr;
         rep.n_pend = dst->src[6]->ne[2];
         rep.keep   = ggml_get_op_params_i32(dst, 1) == 2;
     }
     const auto scan = [&](int64_t n_tokens) {
-        const auto launch = replay ? ssm_scan_f32_cuda<true> : ssm_scan_f32_cuda<false>;
+        const auto launch = !replay ? ssm_scan_f32_cuda<false> :
+            src6->ne[1] > 2 ? ssm_scan_f32_cuda<true, true> : ssm_scan_f32_cuda<true>;
         launch(src0_d, src1_d, src2_d, src3_d, src4_d, src5_d, src6_d, dst_d,
                src0->nb[2], src0->nb[3], src1->nb[2], src1->nb[3], src2->nb[1], src2->nb[2],
                src3->nb[1], src4->nb[2], src4->nb[3], src5->nb[2], src5->nb[3],
