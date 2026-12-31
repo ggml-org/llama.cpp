@@ -2252,6 +2252,9 @@ static int32_t ggml_cuda_convert_norm_plan(ggml_backend_cuda_context * ctx, cons
                 !ggml_is_matrix(src1) || !ggml_is_matrix(src0) || mul->ne[0] % QK8_1_MMQ != 0) {
             continue;
         }
+        if (!few && mul->ne[0] % MATRIX_ROW_PADDING != 0) {
+            continue;
+        }
         const int32_t format = few ? ggml_cuda_mmq_few_convert_format(mm, cc) :
             (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], 0) ? ggml_cuda_mmq_convert_format(mm, cc) : -1);
         if (format >= 0 && (mmq_src1_format_is_q8_1((mmq_src1_format) format) || mmq_src1_format_is_q8_1_few((mmq_src1_format) format))) {
@@ -3193,8 +3196,8 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
                     ggml_nrows(it->first) <= INT32_MAX) {
                 const int cc = ggml_cuda_info().devices[device].cc;
                 const int32_t format = ggml_cuda_mmq_convert_format(node, cc);
-                it->second.mmq |= (format >= 0 && mmq_src1_format_is_q8_1((mmq_src1_format) format)) ||
-                    ggml_cuda_mmq_few_convert_format(node, cc) >= 0;
+                it->second.mmq |= (it->first->ne[0] % MATRIX_ROW_PADDING == 0 && format >= 0 && mmq_src1_format_is_q8_1((mmq_src1_format) format)) ||
+                    (it->first->ne[0] % QK_K == 0 && ggml_cuda_mmq_few_convert_format(node, cc) >= 0);
             }
         }
     }

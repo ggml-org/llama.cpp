@@ -1481,8 +1481,8 @@ static test_result test_mul_mat_shared_src1(ggml_backend_t backend, ggml_backend
 }
 
 static test_result test_rms_norm_quantized_readers(ggml_backend_t backend, ggml_backend_t cpu,
-        bool use_device_host_buft, ggml_type type, bool split) {
-    const int64_t width = type == GGML_TYPE_Q8_0 ? 5120 : 4096;
+        bool use_device_host_buft, ggml_type type, bool split, bool padded) {
+    const int64_t width = padded ? 896 : (type == GGML_TYPE_Q8_0 ? 5120 : 4096);
     constexpr int64_t nout = 32;
     constexpr int64_t max_rows = 129;
     constexpr size_t graph_size = 64;
@@ -1493,7 +1493,7 @@ static test_result test_rms_norm_quantized_readers(ggml_backend_t backend, ggml_
     ggml_tensor * scale = ggml_new_tensor_1d(weights_ctx.get(), GGML_TYPE_F32, width);
     ggml_tensor * weights[3];
     for (int i = 0; i < 3; ++i) {
-        weights[i] = ggml_new_tensor_2d(weights_ctx.get(), i == 1 ? (type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0) : type, width, nout);
+        weights[i] = ggml_new_tensor_2d(weights_ctx.get(), i == 1 && !padded ? (type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0) : type, width, nout);
     }
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(weights_ctx.get(), backend));
     if (!buffer) {
@@ -1559,6 +1559,13 @@ static test_result test_rms_norm_quantized_readers(ggml_backend_t backend, ggml_
         }
         if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
             return finish(fail("failed to allocate RMSNorm graph, rows=%d", rows));
+        }
+        // This padded width cannot feed either MMQ layout, so only the small MMVQ scratch is useful.
+        if (padded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "CUDA") == 0 && norm->extra) {
+            const ggml_tensor * scratch = static_cast<const ggml_tensor *>(norm->extra);
+            if (ggml_nbytes(scratch) > 8*ggml_row_size(GGML_TYPE_F32, width)) {
+                return finish(fail("padded RMSNorm reserved unused prefill scratch"));
+            }
         }
         // Changed inputs and zero rows also exercise graph replay and stale scratch validity.
         for (int rep = 0; rep < 3; ++rep) {
@@ -1716,8 +1723,13 @@ int main(int argc, char ** argv) {
 
             for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
                 for (bool split : { false, true }) {
-                    case_begin("test_rms_norm_quantized_readers %-8s type=%s split=%d", name_backend, ggml_type_name(type), split);
-                    case_end(test_rms_norm_quantized_readers(backend, cpu, use_device_host_buft, type, split));
+                    for (bool padded : { false, true }) {
+                        if (padded && type != GGML_TYPE_Q8_0) {
+                            continue;
+                        }
+                        case_begin("test_rms_norm_quantized_readers %-8s type=%s split=%d padded=%d", name_backend, ggml_type_name(type), split, padded);
+                        case_end(test_rms_norm_quantized_readers(backend, cpu, use_device_host_buft, type, split, padded));
+                    }
                 }
             }
 
