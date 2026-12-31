@@ -1512,9 +1512,9 @@ static void test_filters(testing & t) {
     );
 
     test_template(t, "default with undefined fallback",
-        "{{ x|default(y) is undefined }}",
+        "{{ x|default(y) is undefined }}{{ x|default is undefined }}",
         json::object(),
-        "True"
+        "TrueFalse"
     );
 
     test_template(t, "default with keyword argument",
