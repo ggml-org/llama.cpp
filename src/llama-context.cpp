@@ -4070,6 +4070,31 @@ llm_graph_params llama_context::graph_params(
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
                     ggml_backend_sched_t   sched) const {
+    auto cb = [this, sched](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+        if (il >= 0) {
+            ggml_format_name(cur, "%s-%d", name, il);
+        } else {
+            ggml_set_name(cur, name);
+        }
+
+        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
+        // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
+        // FIXME: fix in ggml_backend_sched
+        const bool full_offload = model.n_gpu_layers() > llama_model_n_layer_offload(&model);
+        if (ubatch.n_tokens < 32 || full_offload) {
+            if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
+                const auto & dev_layer = model.dev_layer(il);
+                for (const auto & backend : backends) {
+                    if (ggml_backend_get_device(backend.get()) == dev_layer) {
+                        if (ggml_backend_supports_op(backend.get(), cur)) {
+                            ggml_backend_sched_set_tensor_backend(sched, cur, backend.get());
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
@@ -4089,7 +4114,7 @@ llm_graph_params llama_context::graph_params(
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(sched),
+        /*.cb          =*/ std::move(cb),
         /*.res         =*/ res,
         /*.is_reserve  =*/ false,
     };
@@ -4249,33 +4274,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     return true;
-}
-
-llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t sched) const {
-    return [this, sched](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
-        if (il >= 0) {
-            ggml_format_name(cur, "%s-%d", name, il);
-        } else {
-            ggml_set_name(cur, name);
-        }
-
-        // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
-        // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
-        // FIXME: fix in ggml_backend_sched
-        const bool full_offload = model.n_gpu_layers() > llama_model_n_layer_offload(&model);
-        if (ubatch.n_tokens < 32 || full_offload) {
-            if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
-                const auto & dev_layer = model.dev_layer(il);
-                for (const auto & backend : backends) {
-                    if (ggml_backend_get_device(backend.get()) == dev_layer) {
-                        if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched, cur, backend.get());
-                        }
-                    }
-                }
-            }
-        }
-    };
 }
 
 //

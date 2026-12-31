@@ -317,8 +317,6 @@ private:
                           llm_graph_type   gtype,
                     ggml_backend_sched_t   sched) const;
 
-    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched) const;
-
     // parameters defining the backend scheduler instance
     struct sched_params {
         size_t max_nodes  = 0;
