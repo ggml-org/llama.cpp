@@ -70,6 +70,24 @@ static __device__ __forceinline__ void quantize_mmq_q8_1_store_x4(
     }
 }
 
+// Stores q8_1 in the NVIDIA few-row MMA fragments, for a column g in its group of 8 and 4 values at iu in a unit of 256.
+template <mmq_src1_format format>
+static __device__ __forceinline__ void quantize_mmq_q8_1_store_few_x4(
+        int4 * yg, const int iu, const int g, const mmq_i8x4 q, const float d, const float sum) {
+    static_assert(mmq_src1_format_is_q8_1(format), "not a q8_1 format");
+    const int s = iu / QK8_1;
+    const int k = iu % QK8_1;
+    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+    if (k == 0) {
+        int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
+        if constexpr (format == MMQ_SRC1_FORMAT_Q8_1_D4) {
+            ((float *) ds)[2*(s % 2) + g % 2] = d;
+        } else {
+            ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
+        }
+    }
+}
+
 // Writes the sub-block sub of a block_fp4_mmq in the NVFP4 layout: the codes of quantize_nvfp4_subblock and its UE4M3 scale.
 static __device__ __forceinline__ void quantize_mmq_nvfp4_store_subblock(
         block_fp4_mmq * yb, const int sub, const uint32_t q0, const uint32_t q1, const uint8_t fp8_code) {

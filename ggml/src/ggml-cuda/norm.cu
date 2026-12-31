@@ -5,6 +5,8 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "quantize.cuh"
+#include "quantize-mmq.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -120,10 +122,11 @@ struct rms_norm_convert_dst {
     int64_t     stride_row     = 0;
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
+    mmq_src1_format format = MMQ_SRC1_FORMAT_Q8_1_D4;
 };
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
-// T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
+// T_convert: block_q8_1 for MMVQ, block_q8_1_mmq for MMQ, int4 for NVIDIA few-row MMQ.
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
@@ -153,6 +156,8 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                                     const float   scale_out            = 1.0f,
                                     const rms_norm_convert_dst<T_convert> convert = {}) {
     constexpr bool do_convert = !std::is_void_v<T_convert>;
+    constexpr bool do_few = std::is_same_v<T_convert, int4>;
+    constexpr bool do_mmq = std::is_same_v<T_convert, block_q8_1_mmq> || do_few;
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
@@ -160,7 +165,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
-    static_assert(!do_convert || std::is_same_v<T_convert, block_q8_1>, "only q8_1 conversion is supported");
+    static_assert(!do_convert || std::is_same_v<T_convert, block_q8_1> || do_mmq, "only q8_1 conversion is supported");
     static_assert(!do_convert || (do_vec && block_size % 8 == 0), "q8_1 output needs the vec path, 8 lanes per block");
 
     extern __shared__ float s_sum[];
@@ -240,7 +245,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 }
 
                 if constexpr (do_convert) {
-                    block_q8_1 * q8c = convert.data + sample*convert.stride_sample + channel*convert.stride_channel + row*convert.stride_row;
+                    block_q8_1 * q8c = (block_q8_1 *) convert.data + sample*convert.stride_sample + channel*convert.stride_channel + row*convert.stride_row;
 
                     // one q8_1 block = 8 float4 on 8 consecutive lanes; ncols4 % 8 == 0, so a group agrees on i < ncols4
 #pragma unroll
@@ -253,6 +258,45 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                             // quantize the value after the cast to T
                             v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
                                             ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
+                        }
+
+                        if constexpr (do_mmq) {
+                            mmq_i8x4 q;
+                            float d, sum;
+                            const bool ds4 = convert.format == (do_few ? MMQ_SRC1_FORMAT_Q8_1_DS4_FEW : MMQ_SRC1_FORMAT_Q8_1_DS4);
+                            if (ds4) {
+                                quantize_mmq_q8_1_x4<MMQ_SRC1_FORMAT_Q8_1_DS4>(v, q, d, sum);
+                            } else {
+                                quantize_mmq_q8_1_x4<MMQ_SRC1_FORMAT_Q8_1_D4>(v, q, d, sum);
+                            }
+                            if (valid) {
+                                if constexpr (do_few) {
+                                    const int64_t ncg = (int64_t(nrows) + MMQ_FEW_NCOLS - 1)/MMQ_FEW_NCOLS;
+                                    int4 * yg = convert.data + (int64_t(4*i/QK_K)*ncg + row/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
+                                    auto store = [&](const int g, const mmq_i8x4 codes, const float scale, const float partial_sum) {
+                                        if (ds4) {
+                                            quantize_mmq_q8_1_store_few_x4<MMQ_SRC1_FORMAT_Q8_1_DS4>(yg, 4*i % QK_K, g, codes, scale, partial_sum);
+                                        } else {
+                                            quantize_mmq_q8_1_store_few_x4<MMQ_SRC1_FORMAT_Q8_1_D4>(yg, 4*i % QK_K, g, codes, scale, partial_sum);
+                                        }
+                                    };
+                                    store(row % MMQ_FEW_NCOLS, q, d, sum);
+                                    if (row == nrows - 1) {
+                                        for (int64_t col = nrows; col < ncg*MMQ_FEW_NCOLS; ++col) {
+                                            store(col % MMQ_FEW_NCOLS, {}, 0.0f, 0.0f);
+                                        }
+                                    }
+                                } else {
+                                    block_q8_1_mmq * b = convert.data + int64_t(4*i/QK8_1_MMQ)*nrows + row;
+                                    const int iqs = 4*i % QK8_1_MMQ;
+                                    if (ds4) {
+                                        quantize_mmq_q8_1_store_x4<MMQ_SRC1_FORMAT_Q8_1_DS4>(b, iqs, q, d, sum);
+                                    } else {
+                                        quantize_mmq_q8_1_store_x4<MMQ_SRC1_FORMAT_Q8_1_D4>(b, iqs, q, d, sum);
+                                    }
+                                }
+                            }
+                            continue;
                         }
 
                         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -277,14 +321,23 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                         }
                     }
 
-                    // zero padding blocks, as quantize_q8_1 writes them
-                    for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
-                        block_q8_1 * b = q8c + ib;
-#pragma unroll
-                        for (int j = 0; j < QK8_1/4; ++j) {
-                            ((int *) b->qs)[j] = 0;
+                    if constexpr (do_mmq && !do_few) {
+                        for (int ib = ncols/QK8_1_MMQ; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1_MMQ; ++ib) {
+                            int * b = (int *) (convert.data + int64_t(ib)*nrows + row);
+                            for (int j = tid; j < sizeof(block_q8_1_mmq)/sizeof(int); j += block_size) {
+                                b[j] = 0;
+                            }
                         }
-                        b->ds = make_half2(0.0f, 0.0f);
+                    } else if constexpr (!do_few) {
+                        // zero padding blocks, as quantize_q8_1 writes them
+                        for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
+                            block_q8_1 * b = q8c + ib;
+#pragma unroll
+                            for (int j = 0; j < QK8_1/4; ++j) {
+                                ((int *) b->qs)[j] = 0;
+                            }
+                            b->ds = make_half2(0.0f, 0.0f);
+                        }
                     }
                 }
             } else {
@@ -602,6 +655,8 @@ static bool rms_norm_f32_dispatch(
             RMS_NORM_LAUNCH(512,  1, true);
         } else if (n4 <= 1024) {
             RMS_NORM_LAUNCH(1024, 1, true);
+        } else if (std::is_same_v<T_convert, int4> && n4 <= 2048) {
+            RMS_NORM_LAUNCH(1024, 2, true);
         } else {
             RMS_NORM_LAUNCH(1024, 4, true);
         }
@@ -650,7 +705,7 @@ static void rms_norm_f32_cuda(
 }
 
 // with convert.data set: launches only if the q8_1 rows can be written too, returns whether it launched
-template <typename T>
+template <typename T_convert = block_q8_1, typename T>
 static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                   const ggml_tensor * mul_t,
                                   const ggml_tensor * add_t,
@@ -678,7 +733,7 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                   const uint32_t add_nsamples,
                                   const float    eps,
                                   cudaStream_t   stream,
-                                  const rms_norm_convert_dst<block_q8_1> & convert = {}) {
+                                  const rms_norm_convert_dst<T_convert> & convert = {}) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     if (mul_t == nullptr) {
         GGML_ASSERT(convert.data == nullptr);
@@ -693,7 +748,7 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
 
     if (convert.data != nullptr) {
         GGML_ASSERT(add_t == nullptr);
-        return rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, block_q8_1>(
+        return rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, T_convert>(
             blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
             mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
@@ -936,7 +991,7 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor, const int32_t format) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
 
@@ -984,7 +1039,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
     ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
-    if (scratch != nullptr && ctx.curr_stream_no == 0) {
+    if (scratch != nullptr && ctx.curr_stream_no == 0 && format >= 0) {
         const int64_t nrows = ne01*ne02*ne03;
 
         rms_norm_convert_dst<block_q8_1> convert;
@@ -996,7 +1051,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
                 ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
             bool written = false;
-            rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
+            auto launch = [&](auto * dst_d, const auto & convert_dst) {
                 written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
                                       ne00, ne01, ne02, ne03,
                                       /*s00*/ s01, s02, s03,
@@ -1004,10 +1059,27 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                                       mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
                                       /*add_s00*/ 0, 0, 0,
                                       0, 0, 0, 0,
-                                      eps, stream, convert);
-            });
+                                      eps, stream, convert_dst);
+            };
+            if (format >= GGML_CUDA_CONVERT_FORMAT_MMQ) {
+                const auto mmq_format = (mmq_src1_format) (format - GGML_CUDA_CONVERT_FORMAT_MMQ);
+                auto launch_mmq = [&](auto * data) {
+                    rms_norm_convert_dst<std::remove_pointer_t<decltype(data)>> mmq_convert;
+                    mmq_convert.data = data;
+                    mmq_convert.format = mmq_format;
+                    launch((float *) mul_tensor->data, mmq_convert);
+                };
+                GGML_ASSERT(mul_tensor->type == GGML_TYPE_F32);
+                if (mmq_src1_format_is_q8_1_few(mmq_format)) {
+                    launch_mmq((int4 *) scratch->data);
+                } else {
+                    launch_mmq((block_q8_1_mmq *) scratch->data);
+                }
+            } else {
+                rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) { launch(dst_d, convert); });
+            }
             if (written) {
-                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+                ctx.convert_scratch_set(scratch, nrows, format);
                 return;
             }
         }
