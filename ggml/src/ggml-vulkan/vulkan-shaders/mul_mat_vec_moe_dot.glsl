@@ -59,7 +59,7 @@ void rows_dot(const uint ib_first, const uint b_base, const uint lane, inout flo
         const uint y = b_base + (bk * QUANT_K + sub * 16) / 4;
         vec2 b[8];
         [[unroll]] for (uint k = 0; k < 2; ++k) {
-            nvfp4_set_b(b, k, data_b4[y + k], data_b4[y + k + 2]);
+            nvfp4_set_b(b, k, load_b4(y + k), load_b4(y + k + 2));
         }
         [[unroll]] for (uint i = 0; i < ROWS; ++i) {
             const uint ib = ib_first + i * nb + bk;
