@@ -100,7 +100,7 @@ cmake --build build --config Release -j $(nproc)
 
 No manual ZenDNN installation required. CMake will handle everything automatically.
 
-The source is selected by `GGML_ZENDNN_GIT_REPOSITORY` and `GGML_ZENDNN_GIT_TAG`, defaulting to `https://github.com/amd/ZenDNN.git` @ `446726984d243e6c5b1055e811d446245e2388a1` (zendnn-2026-WW46).
+The source is selected by `GGML_ZENDNN_GIT_REPOSITORY` and `GGML_ZENDNN_GIT_TAG`, defaulting to `https://github.com/amd/ZenDNN.git` @ `62f6f54928b58ffea2bcda7a798b764a1f237cae` (zendnn-2026-WW51).
 
 #### Option 2: Use Custom ZenDNN Installation
 
@@ -112,11 +112,12 @@ If you want to build ZenDNN yourself or use a specific version:
 # Clone ZenDNN repository
 git clone https://github.com/amd/ZenDNN.git
 cd ZenDNN
-git checkout 446726984d243e6c5b1055e811d446245e2388a1
+git checkout 62f6f54928b58ffea2bcda7a798b764a1f237cae
 
 # Build and install (requires CMake >= 3.25)
+# llama.cpp links the shared library by default and does not use oneDNN
 mkdir build && cd build
-cmake ..
+cmake .. -DZENDNNL_LIB_BUILD_SHARED=ON -DZENDNNL_DEPENDS_ONEDNN=OFF
 cmake --build . --target all
 ```
 
@@ -205,7 +206,7 @@ For detailed profiling and logging options, refer to the [ZenDNN Logging Documen
 
 - **Limited operation support**: Currently matrix multiplication (MUL_MAT) and expert-based matrix multiplication (MUL_MAT_ID) are accelerated via ZenDNN. Other operations fall back to the standard CPU backend. Future updates may expand supported operations.
 - **BF16 support**: BF16 operations require AMD Zen 4 or Zen 5 architecture (EPYC 9004/9005 series). On older CPUs, operations will use FP32.
-- **Q8_0 / Q4_0 support scope**: Q8_0 and Q4_0 acceleration is available for supported matrix multiplication paths. The ZenDNN backend requires the ZenDNN commit listed in [Setup Environment](#i-setup-environment) or newer. Other quantization formats still fall back to the standard CPU backend.
+- **Q8_0 / Q4_0 support scope**: Q8_0 and Q4_0 acceleration is available for supported matrix multiplication paths. The ZenDNN backend requires the ZenDNN commit listed in [Setup Environment](#i-setup-environment) or newer. Q8_0 and Q4_0 acceleration needs AVX512-VNNI (Zen 4 or newer); without it these weights run on the standard CPU backend. Other quantization formats still fall back to the standard CPU backend.
 - **NUMA awareness**: For multi-socket systems, manual NUMA binding may be required for optimal performance.
 
 ## Q&A
