@@ -700,6 +700,19 @@ uint32_t llama_batch_allocr::get_n_used() const {
     return n_used;
 }
 
+bool llama_batch_allocr::is_ordered_decode() const {
+    if (!batch.token || batch.embd || embd_tensor || !state_vec.empty() || !state_row_vec.empty()) {
+        return false;
+    }
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] != 1 || (i > 0 && batch.seq_id[i][0] <= batch.seq_id[i - 1][0])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llama_batch_allocr::has_spans() const {
     return !span.empty();
 }

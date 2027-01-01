@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -870,6 +871,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     return ret;
 }
 
+bool llama_kv_cache::can_use_stream_rows() const {
+    // Avoid full K/V gathers on Metal for head sizes that cannot use vector attention.
+    return n_stream > 1 && !v_trans && !other && !hparams.is_mla() && hparams.indexer_top_k == 0 && hparams.n_rel_attn_bkts == 0 &&
+           n_embd_head_k_all > 0 && n_embd_head_k_all % 32 == 0 && (int64_t) get_size()*n_stream <= INT32_MAX;
+}
+
 llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
@@ -877,9 +884,11 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
     do {
         balloc.split_reset();
 
+        const bool sequential = !stream_rows || balloc.get_n_tokens() > n_ubatch || !balloc.is_ordered_decode();
+
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, sequential, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -972,7 +981,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & head  = v_heads[sinfo.strm[s]];
 
             cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+            head = it->v_heads_old[sinfo.strm[s]];
         }
     }
 
@@ -2055,24 +2064,32 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    const int32_t * rows = nullptr;
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
-        GGML_ASSERT(n_stream == 1);
-
         const int64_t n_rows   = attn_mask.rows->ne[0];
         const int64_t n_slices = attn_mask.rows->ne[1];
 
-        const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        if (n_stream == 1) {
+            v_cells[0].get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+            rows = data;
+        } else {
+            // The row indices address the flat cache. Mask columns still address cells within each stream.
+            GGML_ASSERT(n_slices == ubatch->n_tokens && n_slices == ubatch->n_seqs_unq && n_rows <= get_size());
+            for (int64_t s = 0; s < n_slices; ++s) {
+                const int64_t offset = (int64_t) get_stream(ubatch->seq_id_unq[s])*get_size();
+                std::iota(data + s*n_rows, data + (s + 1)*n_rows, offset);
+            }
+        }
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
         ggml_tensor * dst = attn_mask.raw;
-        const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
@@ -3358,6 +3375,12 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+bool llama_kv_cache_context::use_stream_rows() const {
+    const auto & sinfo = sinfos[i_cur];
+    // Include rows in the full-cache graph for probing and reservation.
+    return kv->get_n_stream() > 1 && (ubatches.empty() || sinfo.s1 - sinfo.s0 + 1 != sinfo.n_stream());
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
@@ -3366,11 +3389,18 @@ ggml_type llama_kv_cache_context::type_v() const {
     return kv->type_v();
 }
 
-ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
+// A flat view starts at stream zero and spans all cells in a single slice (s0 = s1 = 0).
+ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il, bool flat) const {
+    if (flat) {
+        return kv->get_k(ctx, il, kv->get_size()*kv->get_n_stream(), {});
+    }
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
 }
 
-ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
+ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il, bool flat) const {
+    if (flat) {
+        return kv->get_v(ctx, il, kv->get_size()*kv->get_n_stream(), {});
+    }
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 

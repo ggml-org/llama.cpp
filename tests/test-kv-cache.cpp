@@ -1,7 +1,10 @@
+#include "llama-ext.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cmath>
+#include <initializer_list>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -51,6 +54,93 @@ int main() {
     }
 
     llama_backend_init();
+
+    // Decode across a gap. The mask uses local cells, but the row lists address the full cache.
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_embd_head_k_full = 64;
+        model->hparams.n_embd_head_v_full = 64;
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, 512, 5, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        llama_batch_allocr balloc(1);
+        llama_batch_ext batch(3, 64, 64, 5, &kv, 1, 1);
+        auto init = [&](std::initializer_list<llama_seq_id> ids) {
+            batch.clear();
+            for (llama_seq_id id : ids) {
+                const int32_t i = batch.add_token(id);
+                const llama_pos pos = kv.seq_pos_max(id) + 1;
+                GGML_ASSERT(i >= 0);
+                GGML_ASSERT(batch.set_token_id(i, 0));
+                GGML_ASSERT(batch.set_token_pos(i, &pos));
+                GGML_ASSERT(batch.set_output(i, true));
+            }
+            GGML_ASSERT(balloc.init(batch, model->vocab, false));
+        };
+
+        // Give stream 0 a different head. Preparing the next batch must not copy it into stream 1.
+        init({ 0 });
+        GGML_ASSERT(kv.init_batch(balloc, 3, false)->apply());
+        init({ 2 });
+        GGML_ASSERT(kv.init_batch(balloc, 3, false)->apply());
+        init({ 1, 2, 4 });
+        GGML_ASSERT(kv.init_batch(balloc, 3, false)->get_ubatch().n_tokens == 2);
+        GGML_ASSERT(kv.can_use_stream_rows());
+        kv.set_stream_rows(true);
+        GGML_ASSERT(kv.init_batch(balloc, 2, false)->get_ubatch().n_tokens == 2);
+
+        auto mctx = kv.init_batch(balloc, 3, false);
+        GGML_ASSERT(mctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS);
+        const auto & ubatch = mctx->get_ubatch();
+        GGML_ASSERT(ubatch.n_tokens == 3 && ubatch.n_seqs_unq == 3);
+        GGML_ASSERT(mctx->apply());
+
+        auto * kctx = static_cast<llama_kv_cache_context *>(mctx.get());
+        GGML_ASSERT(kctx->use_stream_rows());
+        const uint32_t n_kv = kctx->get_n_kv();
+        GGML_ASSERT(n_kv < kv.get_size());
+        ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+        llm_attn_mask mask;
+        mask.rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_kv, 3);
+        mask.raw  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, n_kv, 1, 1, 3);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        GGML_ASSERT(buf);
+        kctx->set_input_attn_mask(mask, &ubatch, true);
+
+        const auto * rows = (const int32_t *) mask.rows->data;
+        const auto * data = (const ggml_fp16_t *) mask.raw->data;
+        for (uint32_t s = 0; s < 3; ++s) {
+            const uint32_t used = ubatch.seq_id_unq[s] == 2 ? 2 : 1;
+            for (uint32_t j = 0; j < n_kv; ++j) {
+                GGML_ASSERT(rows[s*n_kv + j] == ubatch.seq_id_unq[s]*512 + (int32_t) j);
+                GGML_ASSERT(ggml_fp16_to_fp32(data[s*n_kv + j]) == (j < used ? 0.0f : -INFINITY));
+            }
+        }
+        for (auto * view : { kctx->get_k(ctx.get(), 0, true), kctx->get_v(ctx.get(), 0, true) }) {
+            GGML_ASSERT(view->ne[2] == 5*512 && view->ne[3] == 1 && view->view_offs == 0);
+        }
+        GGML_ASSERT(!mctx->next());
+
+        init({ 1, 2, 3 });
+        mctx = kv.init_batch(balloc, 3, false);
+        GGML_ASSERT(mctx->get_ubatch().n_tokens == 3);
+        GGML_ASSERT(!static_cast<llama_kv_cache_context *>(mctx.get())->use_stream_rows());
+        init({ 4, 1, 2 });
+        GGML_ASSERT(kv.init_batch(balloc, 3, false)->get_ubatch().n_tokens == 1);
+
+        // Tensor-backed embeddings do not populate llama_batch::embd.
+        init({ 1 });
+        ggml_context_ptr embd_ctx(ggml_init({ 4096, nullptr, false }));
+        auto * src = ggml_new_tensor_2d(embd_ctx.get(), GGML_TYPE_F32, 64, 1);
+        ggml_set_zero(src);
+        const llama_pos pos = kv.seq_pos_max(4) + 1;
+        GGML_ASSERT(llama_batch_ext_add_embd_tensor(&batch, 4, src, 0, 1) == 1);
+        GGML_ASSERT(batch.set_token_pos(1, &pos));
+        llama_batch_allocr mixed(1, true);
+        GGML_ASSERT(mixed.init(batch, model->vocab, false));
+        GGML_ASSERT(kv.init_batch(mixed, 3, false)->get_ubatch().n_tokens == 1);
+    }
 
     {
         std::string errors;

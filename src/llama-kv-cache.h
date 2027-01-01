@@ -37,7 +37,7 @@ public:
         // data for ggml_set_rows
         using idx_vec_t = std::vector<uint32_t>;
 
-        // number of streams: ns = s1 - s0 + 1
+        // first and last physical stream
         uint32_t s0;
         uint32_t s1;
 
@@ -178,6 +178,9 @@ public:
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
+
+    bool can_use_stream_rows() const;
+    void set_stream_rows(bool value) { stream_rows = value; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -320,6 +323,9 @@ private:
     // full-size SWA cache (--swa-full): do not recycle or skip cells outside the window, the attention mask still uses n_swa
     bool swa_keep_all = false;
 
+    // set after probing flash attention with row lists
+    bool stream_rows = false;
+
     // SWA
     const uint32_t n_swa = 0;
 
@@ -460,13 +466,14 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool use_stream_rows() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
 
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, bool flat = false) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, bool flat = false) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
