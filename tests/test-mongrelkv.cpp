@@ -11,6 +11,7 @@
 
 #include <cassert>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,9 +21,12 @@
 #include <iostream>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -2302,8 +2306,7 @@ static void test_generic_global_scope_8_and_negatives() {
     CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
           "MONGRELKV_MAX_DECODED_BYTES must remain normative 256 MiB");
 
-    // 1. Positive v2 roundtrips for Gemma 4 30L (26B-A4B), Gemma 4 60L (31B),
-    //    Gemma 4 E2B, and pure-GQA 48L (Hy-MT3).
+    // 1. Positive v2 roundtrips for Gemma 4 30L (26B-A4B), Gemma 4 60L (31B), Gemma 4 E2B, and pure-GQA 48L (Hy-MT3).
     struct generic_case {
         const char *          name;
         std::vector<uint16_t> lids;
@@ -2378,8 +2381,7 @@ static void test_generic_global_scope_8_and_negatives() {
               "stored generic_global page metadata mismatch");
     }
 
-    // 2. Hand-built MKKV v1 generic_global for Gemma 4 E2B ([4, 9, 14]) — verifies is_global == 1 accepted,
-    //    and is_global == 0 or 2 rejected fail-closed!
+    // 2. Hand-built MKKV v1 generic_global for Gemma 4 E2B ([4, 9, 14]): verify is_global == 1 accepted and is_global == 0 or 2 rejected fail-closed.
     {
         const uint16_t n_kv_heads = 2u;
         const uint32_t n_tokens   = 1u;
@@ -2678,8 +2680,7 @@ static void test_zero_dequant_inspect_single_pass_and_digest_cache() {
           sum.n_kv_heads == 1u && sum.n_tokens == 4u && sum.n_layers == 4u && !sum.has_local && !sum.has_recurrent,
           "MKKV inspect_metadata summary mismatch");
 
-    // Corrupt a BF16 tensor element in layer 0 to NaN (0x7FC0): zero-dequant metadata inspection MUST STILL SUCCEED,
-    // while single-pass prepare_verified_page MUST REJECT it fail-closed!
+    // Corrupt a BF16 tensor element in layer 0 to NaN (0x7FC0): zero-dequant metadata inspection must succeed while single-pass prepare_verified_page must reject it fail-closed.
     {
         auto nan_blob = blob;
         const size_t l0_k_off = MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES;
@@ -3389,9 +3390,7 @@ static void test_configurable_long_context_limits() {
     CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES, "default decoded cap is 256 MiB");
     CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_MAX_BLOB_BYTES, "HTTP payload cap covers default blob cap");
 
-    // Build a synthetic INT4_G32 scope=9 MLA header+payload with decoded FP32 > 256 MiB (~326 MiB) but small wire (~44 MiB):
-    // 27 layers * 1 head * 576 dim * 5248 tokens * 1 plane * 4 B = 326,475,776 B (~311.35 MiB) > 256 MiB;
-    // wire = 20 + 27 * (24 + 5248*288 + 5248*36) = ~45.9 MiB < 256 MiB!
+    // Synthetic INT4_G32 scope=9 MLA blob: 27L x 1H x 576D x 5248T gives ~311.35 MiB decoded (> 256 MiB) and ~45.9 MiB wire (< 256 MiB).
     constexpr uint32_t T_LONG = 5248u;
     constexpr uint16_t L_LONG = 27u;
     constexpr uint16_t H_LONG = 1u;
@@ -3459,6 +3458,388 @@ static void test_configurable_long_context_limits() {
     CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_HARD_MAX_DECODED_BYTES, "decoded override clamped to hard cap");
 }
 
+static void test_stat_verified_hydrated_first_and_default_sizing() {
+    namespace fs = std::filesystem;
+    std::string err;
+
+    // 1. Verify shipped default sizing constants & strict env parsers
+    if (sizeof(size_t) >= 8) {
+        CHECK(MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES == static_cast<size_t>(2048ULL * 1024ULL * 1024ULL),
+              "default hydrated cache budget must be 2 GiB on 64-bit");
+        CHECK(MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES == static_cast<size_t>(1024ULL * 1024ULL * 1024ULL),
+              "default immutable path cache budget must be 1 GiB on 64-bit");
+    }
+    CHECK(MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES == 16u, "default hydrated cache entries must remain 16");
+    CHECK(MONGRELKV_DEFAULT_PATH_META_CACHE_ENTRIES == 1024u, "default path meta cache entries must be 1024");
+
+    // LLAMA_MONGRELKV_HYDRATED_CACHE_ENTRIES strict base-10 parser
+    CHECK(mongrelkv_parse_optional_cache_entries_env(nullptr, 16u) == 16u, "null entries env fallback");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("", 16u) == 16u, "empty entries env fallback");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("0", 16u) == 0u, "entries=0 disables cache");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("-1", 16u) == 16u, "negative entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("+32", 16u) == 16u, "leading plus entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env(" 32", 16u) == 16u, "leading whitespace entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("32x", 16u) == 16u, "trailing suffix entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("64", 16u) == 64u, "valid entries accepted");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("999999999999999", 16u) == MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES,
+          "huge entries clamped to MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES");
+
+    // LLAMA_MONGRELKV_IMMUTABLE_PATH_CACHE_BYTES strict base-10 parser
+    CHECK(mongrelkv_parse_optional_cache_bytes_env(nullptr, MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES) ==
+          MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES, "null immutable path cache bytes fallback");
+    CHECK(mongrelkv_parse_optional_cache_bytes_env("0", MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES) == 0u,
+          "immutable path cache bytes 0 disables storage");
+    CHECK(mongrelkv_parse_optional_cache_bytes_env("536870912", MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES) == 536870912u,
+          "immutable path cache bytes valid value accepted");
+    CHECK(mongrelkv_parse_optional_cache_bytes_env("-512", MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES) ==
+          MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES, "immutable path cache negative rejected");
+
+    // Hydrated cache with max_entries=0 must report disabled
+    {
+        mongrelkv_hydrated_cache zero_entries(MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES, 0u);
+        CHECK(!zero_entries.is_enabled(), "max_entries=0 disables hydrated cache");
+        CHECK(zero_entries.max_entries() == 0u, "max_entries accessor reports 0");
+    }
+
+    // 2. End-to-end stat-verified hydrated-first fast path & tamper detection
+    llama_backend_init();
+    {
+        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        m->hparams = {};
+        m->hparams.n_layer_all = 2;
+        m->hparams.n_embd_head_k_full = 32;
+        m->hparams.n_embd_head_v_full = 32;
+        m->hparams.n_head_arr.fill(1);
+        m->hparams.n_head_kv_arr.fill(1);
+        std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+        m->layers.resize(2);
+
+        llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                true, false, true, 32, 4, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        const uint32_t n_tok = 4;
+        std::vector<float> k0(n_tok * 32, 0.25f), v0(n_tok * 32, -0.25f);
+        llama_kv_layer_view lvs[2] = {
+            { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            { 1, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+        };
+        CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, lvs, 2) == 0, "seed kv for snapshot");
+
+        const fs::path tmp_root = fs::temp_directory_path() / ("mkkv_stat_hyd_test_" + std::to_string(std::hash<std::string>{}(mongrelkv_sha256_hex("stat_seed", 9u))));
+        const fs::path base_dir = tmp_root / "pages";
+        fs::remove_all(tmp_root);
+        fs::create_directories(base_dir);
+
+        const std::vector<uint8_t> blob1 = make_small_valid_mkkv_v2(0.50f);
+        const std::vector<uint8_t> blob2 = make_small_valid_mkkv_v2(1.75f);
+        CHECK(!blob1.empty() && blob1.size() == blob2.size() && blob1 != blob2,
+              "equal-size distinct blobs required for same-size tamper test");
+        const std::string sha1 = mongrelkv_sha256_hex(blob1.data(), blob1.size());
+        const uint32_t    crc1 = mongrelkv_crc32(blob1.data(), blob1.size());
+        const std::string sha2 = mongrelkv_sha256_hex(blob2.data(), blob2.size());
+        const uint32_t    crc2 = mongrelkv_crc32(blob2.data(), blob2.size());
+
+        const fs::path page_file    = base_dir / "doc1.mkkv";
+        const fs::path outside_file = tmp_root / "outside.mkkv";
+        CHECK(write_file_bytes(page_file.string(), blob1), "write doc1.mkkv");
+        CHECK(write_file_bytes(outside_file.string(), blob1), "write outside.mkkv");
+
+        mongrelkv_path_meta_cache      meta_cache(16u);
+        mongrelkv_immutable_path_cache imm_cache(false, MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES, 16u);
+        mongrelkv_digest_cache         dig_cache(32u);
+        mongrelkv_hydrated_cache       hyd_cache(MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES, 16u);
+
+        const std::string geom_fp = "test_geom_fp_v1";
+        mongrelkv_inject_options opts;
+        opts.tenant_id          = "t1";
+        opts.expected_sha256    = sha1;
+        opts.has_expected_crc32 = true;
+        opts.expected_crc32     = crc1;
+
+        // 2a. Cold load misses hydrated cache -> reads file from disk & populates path_meta_cache
+        std::shared_ptr<const mongrelkv_stored_page> page;
+        mongrelkv_path_load_stats lst;
+        CHECK(mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                page, err, &lst, &geom_fp), err.c_str());
+        CHECK(page && !page->metadata_only && !page->blob.empty() && page->sha256 == sha1,
+              "cold load returns full verified blob");
+        CHECK(lst.file_read_count == 1u && !lst.hydrated_fast_path_hit && meta_cache.entry_count() == 1u,
+              "cold load reads file once and populates path_meta_cache");
+
+        // 2b. Populate hydrated cache with snapshot for (t1, sha1, crc1, geom_fp)
+        auto make_hyd_entry = [&](const std::string & tenant, const std::string & sha, uint32_t crc) {
+            llama_memory_hydrated_snapshot * raw = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 0, n_tok);
+            std::shared_ptr<llama_memory_hydrated_snapshot> sp(raw, [](llama_memory_hydrated_snapshot * p) {
+                llama_memory_hydrated_snapshot_free(p);
+            });
+            auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+            e->tenant_id = tenant;
+            e->sha256    = sha;
+            e->crc32     = crc;
+            e->n_tokens  = n_tok;
+            e->n_layers  = 2u;
+            e->nbytes    = llama_memory_hydrated_snapshot_nbytes(sp.get());
+            e->snapshot  = std::move(sp);
+            return e;
+        };
+
+        mongrelkv_hydrated_cache_key hkey;
+        hkey.isolation_salt        = mongrelkv_make_isolation_salt("t1", "");
+        hkey.sha256                = sha1;
+        hkey.crc32                 = crc1;
+        hkey.pos_offset            = 0;
+        hkey.captured_token_origin = 0;
+        hkey.context_geometry_fp   = geom_fp;
+        hkey.invalidation_gen      = hyd_cache.generation();
+        CHECK(hyd_cache.insert(hkey, make_hyd_entry("t1", sha1, crc1)), "insert hydrated snapshot");
+
+        // Verify contains() does NOT mutate hits/misses, while lookup_hit_only() increments hits only on hit
+        {
+            const auto st0 = hyd_cache.stats();
+            CHECK(hyd_cache.contains(hkey), "contains returns true for resident key");
+            auto hmiss = hkey;
+            hmiss.pos_offset = 99;
+            CHECK(!hyd_cache.contains(hmiss), "contains returns false for missing key");
+            CHECK(hyd_cache.lookup_hit_only(hmiss) == nullptr, "lookup_hit_only returns nullptr on miss");
+            const auto st1 = hyd_cache.stats();
+            CHECK(st1.hits == st0.hits && st1.misses == st0.misses,
+                  "contains and lookup_hit_only miss must NOT increment hits/misses");
+            CHECK(hyd_cache.lookup_hit_only(hkey) != nullptr, "lookup_hit_only hits resident key");
+            const auto st2 = hyd_cache.stats();
+            CHECK(st2.hits == st0.hits + 1u && st2.misses == st0.misses,
+                  "lookup_hit_only increments hits by exactly 1 on hit");
+        }
+
+        // 2c. Warm stat-verified hydrated-first HIT: ZERO file read, ZERO parse, ZERO blob allocation!
+        CHECK(mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                page, err, &lst, &geom_fp), err.c_str());
+        CHECK(page && page->metadata_only && page->blob.empty() && page->sha256 == sha1 && page->crc32 == crc1,
+              "warm hit returns lightweight metadata-only page with empty blob");
+        CHECK(lst.path_meta_hit && lst.hydrated_fast_path_hit &&
+              lst.file_read_count == 0u && lst.parse_count == 0u && lst.numeric_scan_count == 0u,
+              "warm hydrated-first hit MUST avoid disk read, parse, and numeric scan");
+
+        // 2d. Digest-pin mismatch MUST fail closed immediately on warm cached hit!
+        {
+            mongrelkv_inject_options bad_sha = opts;
+            bad_sha.expected_sha256 = sha2;
+            CHECK(!mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                    bad_sha, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp),
+                  "wrong expected_sha256 must fail closed on cached meta hit");
+            CHECK(lst.file_read_count == 0u, "digest pin mismatch fails closed without reading disk");
+
+            mongrelkv_inject_options bad_crc = opts;
+            bad_crc.expected_crc32 = crc1 ^ 1u;
+            CHECK(!mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                    bad_crc, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp),
+                  "wrong expected_crc32 must fail closed on cached meta hit");
+        }
+
+        // 2e. Strict disk re-verify escape hatch forces full disk read even when hydrated cache is warm!
+        CHECK(mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                opts, true /* strict_disk_reverify */, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                page, err, &lst, &geom_fp), err.c_str());
+        CHECK(page && !page->metadata_only && !page->blob.empty() && lst.file_read_count == 1u && !lst.hydrated_fast_path_hit,
+              "strict_disk_reverify=true must bypass meta shortcut and read full file");
+
+        // 2f. Tenant isolation & invalidate_tenant()
+        {
+            mongrelkv_inject_options t2_opts = opts;
+            t2_opts.tenant_id = "t2";
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t2", base_dir.string(), "doc1.mkkv",
+                    t2_opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp), err.c_str());
+            CHECK(!lst.path_meta_hit && lst.file_read_count == 1u && meta_cache.entry_count() == 2u,
+                  "tenant t2 must NOT reuse tenant t1 path_meta_cache entry");
+
+            // Insert hydrated entry for t2 and verify invalidate_tenant("t1") keeps t2 intact!
+            auto hkey_t2 = hkey;
+            hkey_t2.isolation_salt = mongrelkv_make_isolation_salt("t2", "");
+            CHECK(hyd_cache.insert(hkey_t2, make_hyd_entry("t2", sha1, crc1)), "insert t2 hydrated snapshot");
+
+            meta_cache.invalidate_tenant("t1");
+            CHECK(meta_cache.entry_count() == 1u, "invalidate_tenant(t1) removes only t1 from path_meta_cache");
+
+            // t2 still hits path_meta_cache + hydrated fast path!
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t2", base_dir.string(), "doc1.mkkv",
+                    t2_opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp), err.c_str());
+            CHECK(lst.path_meta_hit && lst.hydrated_fast_path_hit && lst.file_read_count == 0u,
+                  "t2 must remain warm after invalidate_tenant(t1)");
+
+            // Re-warm t1 meta entry for tamper test below
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                    opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp), err.c_str());
+            CHECK(!lst.path_meta_hit && lst.file_read_count == 1u, "t1 re-reads after invalidate_tenant(t1)");
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                    opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp), err.c_str());
+            CHECK(lst.path_meta_hit && lst.hydrated_fast_path_hit && lst.file_read_count == 0u,
+                  "t1 warm again before tamper test");
+        }
+
+#if !defined(_WIN32)
+        // 2g. O_NOFOLLOW symlink rejection in stat helper and path loader
+        {
+            const fs::path sym_in  = base_dir / "sym_stat_in.mkkv";
+            const fs::path sym_out = base_dir / "sym_stat_out.mkkv";
+            CHECK(::symlink(page_file.c_str(), sym_in.c_str()) == 0, "create inside symlink");
+            CHECK(::symlink(outside_file.c_str(), sym_out.c_str()) == 0, "create outside symlink");
+            std::string sc;
+            mongrelkv_file_identity sid;
+            CHECK(!mongrelkv_stat_confined_file(base_dir.string(), "sym_stat_in.mkkv", sc, sid, err),
+                  "stat helper must reject inside symlink (O_NOFOLLOW)");
+            CHECK(!mongrelkv_stat_confined_file(base_dir.string(), "sym_stat_out.mkkv", sc, sid, err),
+                  "stat helper must reject outside symlink");
+            CHECK(!mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "sym_stat_in.mkkv",
+                    opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp),
+                  "path loader must reject symlink fail-closed");
+        }
+
+        // 2h. Same-size in-place overwrite + utimensat() mtime-restore -> ctime changes -> MUST detect tamper fail-closed!
+        {
+            struct stat st_orig = {};
+            CHECK(::stat(page_file.c_str(), &st_orig) == 0, "stat original doc1.mkkv");
+            // Ensure kernel coarse filesystem clock advances so st_ctime is guaranteed distinct.
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+            // Overwrite in-place on the EXACT same inode with identical byte length (blob2.size() == blob1.size()).
+            const int wfd = ::open(page_file.c_str(), O_WRONLY);
+            CHECK(wfd >= 0, "open doc1.mkkv for in-place overwrite");
+            size_t written = 0;
+            while (written < blob2.size()) {
+                const ssize_t nw = ::write(wfd, blob2.data() + written, blob2.size() - written);
+                CHECK(nw > 0, "in-place write succeeded");
+                written += static_cast<size_t>(nw);
+            }
+            ::close(wfd);
+
+            // Restore exact original atime and mtime via utimensat() to spoof mtime!
+            struct timespec orig_ts[2];
+#if defined(__APPLE__)
+            orig_ts[0] = st_orig.st_atimespec;
+            orig_ts[1] = st_orig.st_mtimespec;
+#else
+            orig_ts[0] = st_orig.st_atim;
+            orig_ts[1] = st_orig.st_mtim;
+#endif
+            CHECK(::utimensat(AT_FDCWD, page_file.c_str(), orig_ts, 0) == 0, "utimensat restored mtime");
+
+            struct stat st_after = {};
+            CHECK(::stat(page_file.c_str(), &st_after) == 0, "stat tampered doc1.mkkv");
+            CHECK(st_after.st_ino == st_orig.st_ino && st_after.st_size == st_orig.st_size,
+                  "tamper test preserved inode and exact file size");
+
+            // Request with original pin (sha1/crc1) MUST detect ctime change, evict stale meta entry, read disk, and FAIL CLOSED!
+            CHECK(!mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                    opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp),
+                  "in-place same-size overwrite + utimensat mtime restore MUST invalidate meta cache and reject stale pin!");
+
+            // Request with new pin (sha2/crc2) reads fresh blob2 from disk cleanly!
+            mongrelkv_inject_options opts2 = opts;
+            opts2.expected_sha256 = sha2;
+            opts2.expected_crc32  = crc2;
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                    opts2, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp), err.c_str());
+            CHECK(page && !page->metadata_only && page->sha256 == sha2 && lst.file_read_count == 1u,
+                  "fresh pin reads updated blob2 after tamper invalidation");
+
+            // Also verify unpinned tamper: overwrite with same-size corrupted bytes + restore mtime -> MUST fail closed!
+            {
+                struct stat st_b2 = {};
+                CHECK(::stat(page_file.c_str(), &st_b2) == 0, "stat blob2 doc1.mkkv");
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                std::vector<uint8_t> corrupt(blob2.size(), 0xAAu);
+                const int cfd = ::open(page_file.c_str(), O_WRONLY);
+                CHECK(cfd >= 0, "open doc1.mkkv for corrupt overwrite");
+                size_t cw = 0;
+                while (cw < corrupt.size()) {
+                    const ssize_t nw = ::write(cfd, corrupt.data() + cw, corrupt.size() - cw);
+                    CHECK(nw > 0, "corrupt write succeeded");
+                    cw += static_cast<size_t>(nw);
+                }
+                ::close(cfd);
+                struct timespec b2_ts[2];
+#if defined(__APPLE__)
+                b2_ts[0] = st_b2.st_atimespec;
+                b2_ts[1] = st_b2.st_mtimespec;
+#else
+                b2_ts[0] = st_b2.st_atim;
+                b2_ts[1] = st_b2.st_mtim;
+#endif
+                CHECK(::utimensat(AT_FDCWD, page_file.c_str(), b2_ts, 0) == 0, "utimensat restored blob2 mtime");
+
+                // Insert blob2 into hydrated cache so an unpinned stale meta hit WOULD have succeeded if tamper went undetected!
+                auto hkey_b2 = hkey;
+                hkey_b2.sha256 = sha2;
+                hkey_b2.crc32  = crc2;
+                hkey_b2.invalidation_gen = hyd_cache.generation();
+                CHECK(hyd_cache.insert(hkey_b2, make_hyd_entry("t1", sha2, crc2)), "insert blob2 hydrated snapshot before corrupt test");
+
+                mongrelkv_inject_options unpinned_opts;
+                unpinned_opts.tenant_id = "t1";
+                CHECK(!mongrelkv_load_page_from_path_ex(
+                        nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                        unpinned_opts, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                        page, err, &lst, &geom_fp),
+                      "unpinned request MUST detect same-size corrupt overwrite + utimensat mtime restore via ctime and fail closed!");
+
+                // Restore valid blob2 on disk for immutable test below
+                CHECK(write_file_bytes(page_file.string(), blob2), "restore valid blob2 on disk");
+                CHECK(mongrelkv_load_page_from_path_ex(
+                        nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                        opts2, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                        page, err, &lst, &geom_fp), err.c_str());
+            }
+        }
+#endif
+
+        // 2i. Opt-in immutable_path_cache=true skips stat on hydrated fast path while still enforcing pins & symlinks
+        {
+            imm_cache.set_enabled(true);
+            auto hkey2 = hkey;
+            hkey2.sha256 = sha2;
+            hkey2.crc32  = crc2;
+            hkey2.invalidation_gen = hyd_cache.generation();
+            CHECK(hyd_cache.insert(hkey2, make_hyd_entry("t1", sha2, crc2)), "insert blob2 hydrated snapshot");
+
+            mongrelkv_inject_options opts2 = opts;
+            opts2.expected_sha256 = sha2;
+            opts2.expected_crc32  = crc2;
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t1", base_dir.string(), "doc1.mkkv",
+                    opts2, false, &meta_cache, &imm_cache, &dig_cache, &hyd_cache,
+                    page, err, &lst, &geom_fp), err.c_str());
+            CHECK(page && page->metadata_only && lst.path_meta_hit && lst.hydrated_fast_path_hit && lst.file_read_count == 0u,
+                  "immutable mode hits hydrated fast path with zero file read");
+        }
+
+        hyd_cache.invalidate();
+        fs::remove_all(tmp_root);
+    }
+    llama_backend_free();
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -3521,11 +3902,12 @@ int main(int argc, char ** argv) {
     test_tenant_isolated_hydrated_cache();
     test_generic_mla_scope_9_policy_and_hydrated_parity();
     test_configurable_long_context_limits();
+    test_stat_verified_hydrated_first_and_default_sizing();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (21/21 test suites)\n");
+    std::printf("test-mongrelkv PASSED (22/22 test suites)\n");
     return 0;
 }

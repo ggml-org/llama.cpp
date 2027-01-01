@@ -1193,9 +1193,11 @@ public:
     mongrelkv_page_store           mkkv_store;
     mongrelkv_inline_budget        mkkv_inline_budget;
     mongrelkv_digest_cache         mkkv_digest_cache;
+    mongrelkv_path_meta_cache      mkkv_path_meta_cache;
     mongrelkv_immutable_path_cache mkkv_immutable_path_cache;
     mongrelkv_hydrated_cache       mkkv_hydrated_cache;
     std::string                    mkkv_page_dir;
+    bool                           mkkv_strict_disk_reverify = false;
 
     bool validate_mongrelkv_blob_for_model(
             const uint8_t * blob,
@@ -1240,21 +1242,45 @@ public:
     bool load_mongrelkv_page_from_path(
             const std::string & tenant_id,
             const std::string & page_path,
-            const std::string & expected_sha256,
-            bool has_expected_crc32,
-            uint32_t expected_crc32,
+            const mongrelkv_inject_options & opts,
             std::shared_ptr<const mongrelkv_stored_page> & out_page,
             std::string & err) {
-        return mkkv_immutable_path_cache.load_page(
+        return mongrelkv_load_page_from_path_ex(
                 model_tgt,
+                ctx_tgt,
                 ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr,
                 tenant_id,
                 mkkv_page_dir,
                 page_path,
-                expected_sha256,
-                has_expected_crc32,
-                expected_crc32,
+                opts,
+                mkkv_strict_disk_reverify,
+                &mkkv_path_meta_cache,
+                &mkkv_immutable_path_cache,
                 &mkkv_digest_cache,
+                &mkkv_hydrated_cache,
+                out_page,
+                err);
+    }
+
+    bool load_mongrelkv_page_from_path_full(
+            const std::string & tenant_id,
+            const std::string & page_path,
+            const mongrelkv_inject_options & opts,
+            std::shared_ptr<const mongrelkv_stored_page> & out_page,
+            std::string & err) {
+        return mongrelkv_load_page_from_path_ex(
+                model_tgt,
+                ctx_tgt,
+                ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr,
+                tenant_id,
+                mkkv_page_dir,
+                page_path,
+                opts,
+                mkkv_strict_disk_reverify,
+                &mkkv_path_meta_cache,
+                &mkkv_immutable_path_cache,
+                &mkkv_digest_cache,
+                nullptr, // force full blob load
                 out_page,
                 err);
     }
@@ -1286,9 +1312,28 @@ public:
                 MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES);
     }
 
+    static size_t resolve_mkkv_hydrated_cache_entries() {
+        return mongrelkv_parse_optional_cache_entries_env(
+                std::getenv("LLAMA_MONGRELKV_HYDRATED_CACHE_ENTRIES"),
+                MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES,
+                MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES);
+    }
+
     static bool resolve_mkkv_immutable_path_cache_enabled() {
         return mongrelkv_parse_bool_env(
                 std::getenv("LLAMA_MONGRELKV_IMMUTABLE_PAGE_CACHE"),
+                false);
+    }
+
+    static size_t resolve_mkkv_immutable_path_cache_bytes() {
+        return mongrelkv_parse_optional_cache_bytes_env(
+                std::getenv("LLAMA_MONGRELKV_IMMUTABLE_PATH_CACHE_BYTES"),
+                MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES);
+    }
+
+    static bool resolve_mkkv_strict_disk_reverify() {
+        return mongrelkv_parse_bool_env(
+                std::getenv("LLAMA_MONGRELKV_STRICT_DISK_REVERIFY"),
                 false);
     }
 
@@ -1301,14 +1346,16 @@ public:
         : mkkv_store(resolve_mkkv_cache_bytes(), MONGRELKV_DEFAULT_CACHE_ENTRIES),
           mkkv_inline_budget(std::max(mkkv_store.max_bytes(), mongrelkv_max_blob_bytes())),
           mkkv_digest_cache(MONGRELKV_DEFAULT_DIGEST_CACHE_ENTRIES),
+          mkkv_path_meta_cache(MONGRELKV_DEFAULT_PATH_META_CACHE_ENTRIES),
           mkkv_immutable_path_cache(
                   resolve_mkkv_immutable_path_cache_enabled(),
-                  MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES,
+                  resolve_mkkv_immutable_path_cache_bytes(),
                   MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_ENTRIES),
           mkkv_hydrated_cache(
                   resolve_mkkv_hydrated_cache_bytes(),
-                  MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES),
-          mkkv_page_dir(resolve_mkkv_page_dir()) {
+                  resolve_mkkv_hydrated_cache_entries()),
+          mkkv_page_dir(resolve_mkkv_page_dir()),
+          mkkv_strict_disk_reverify(resolve_mkkv_strict_disk_reverify()) {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
 
@@ -1422,8 +1469,14 @@ private:
         flush_prompt_cache();
 
         // Release device-resident hydrated snapshots before tearing down llama_context / backends.
+        for (auto & slot : slots) {
+            if (slot.task && slot.task->mkkv_page) {
+                slot.task->mkkv_page.reset();
+            }
+        }
         mkkv_hydrated_cache.invalidate();
         mkkv_digest_cache.invalidate();
+        mkkv_path_meta_cache.invalidate();
         mkkv_immutable_path_cache.invalidate();
 
         spec.reset();
@@ -4674,12 +4727,12 @@ private:
                                     slot.release();
                                     return;
                                 }
-                                const auto & page = *slot.task->mkkv_page;
-                                const int64_t total_req_pos = (int64_t) slot.task->mkkv_pos_offset + (int64_t) page.n_tokens + (int64_t) slot.task->n_tokens();
+                                const mongrelkv_stored_page * page_ptr = slot.task->mkkv_page.get();
+                                const int64_t total_req_pos = (int64_t) slot.task->mkkv_pos_offset + (int64_t) page_ptr->n_tokens + (int64_t) slot.task->n_tokens();
                                 if (total_req_pos >= (int64_t) slot.n_ctx) {
                                     send_error(slot,
                                                string_format("MongrelKV request (%d offset + %u injected + %d prompt tokens) exceeds available context size (%d tokens)",
-                                                             slot.task->mkkv_pos_offset, page.n_tokens, slot.task->n_tokens(), slot.n_ctx),
+                                                             slot.task->mkkv_pos_offset, page_ptr->n_tokens, slot.task->n_tokens(), slot.n_ctx),
                                                ERROR_TYPE_EXCEED_CONTEXT_SIZE);
                                     slot.release();
                                     return;
@@ -4690,39 +4743,83 @@ private:
                                 mongrelkv_inject_options inj_opts;
                                 inj_opts.pos_offset            = slot.task->mkkv_pos_offset;
                                 inj_opts.captured_token_origin = slot.task->mkkv_captured_token_origin;
-                                inj_opts.tenant_id             = page.tenant_id;
+                                inj_opts.tenant_id             = page_ptr->tenant_id;
                                 inj_opts.isolation_salt        = slot.task->mkkv_isolation_salt;
                                 inj_opts.expected_sha256       = slot.task->mkkv_expected_sha256;
                                 inj_opts.has_expected_crc32    = slot.task->mkkv_has_expected_crc32;
                                 inj_opts.expected_crc32        = slot.task->mkkv_expected_crc32;
-                                inj_opts.prevalidated_numeric  = page.numeric_verified;
+                                inj_opts.prevalidated_numeric  = page_ptr->numeric_verified;
 
                                 mongrelkv_inject_stats inj_stats;
                                 std::string inj_err;
                                 bool kv_full = false;
+                                bool need_blob_reload = false;
                                 bool injected = mongrelkv_inject_page_into_context(
                                         model_tgt,
                                         ctx_tgt,
                                         slot.id,
-                                        page,
+                                        *page_ptr,
                                         inj_opts,
                                         &mkkv_hydrated_cache,
                                         &inj_stats,
                                         inj_err,
-                                        &kv_full);
+                                        &kv_full,
+                                        &need_blob_reload);
+                                if (!injected && need_blob_reload && !slot.task->mkkv_page_path.empty()) {
+                                    // Reload verified bytes from disk and retry if the hydrated entry was evicted or invalidated while queued.
+                                    std::shared_ptr<const mongrelkv_stored_page> reloaded_page;
+                                    std::string reload_err;
+                                    if (!load_mongrelkv_page_from_path_full(
+                                            page_ptr->tenant_id,
+                                            slot.task->mkkv_page_path,
+                                            inj_opts,
+                                            reloaded_page,
+                                            reload_err)) {
+                                        inj_err = reload_err.empty() ? "failed to reload MongrelKV page from disk after cache eviction" : reload_err;
+                                    } else {
+                                        const int64_t reload_req_pos = (int64_t) slot.task->mkkv_pos_offset + (int64_t) reloaded_page->n_tokens + (int64_t) slot.task->n_tokens();
+                                        if (reload_req_pos >= (int64_t) slot.n_ctx) {
+                                            send_error(slot,
+                                                       string_format("MongrelKV request (%d offset + %u injected + %d prompt tokens) exceeds available context size (%d tokens)",
+                                                                     slot.task->mkkv_pos_offset, reloaded_page->n_tokens, slot.task->n_tokens(), slot.n_ctx),
+                                                       ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                            slot.release();
+                                            return;
+                                        }
+                                        slot.task->mkkv_page          = reloaded_page;
+                                        page_ptr                      = reloaded_page.get();
+                                        inj_opts.prevalidated_numeric = page_ptr->numeric_verified;
+                                        inj_err.clear();
+                                        kv_full          = false;
+                                        need_blob_reload = false;
+                                        injected = mongrelkv_inject_page_into_context(
+                                                model_tgt,
+                                                ctx_tgt,
+                                                slot.id,
+                                                *page_ptr,
+                                                inj_opts,
+                                                &mkkv_hydrated_cache,
+                                                &inj_stats,
+                                                inj_err,
+                                                &kv_full,
+                                                &need_blob_reload);
+                                    }
+                                }
                                 while (!injected && kv_full && try_clear_idle_slots()) {
                                     inj_err.clear();
-                                    kv_full = false;
+                                    kv_full          = false;
+                                    need_blob_reload = false;
                                     injected = mongrelkv_inject_page_into_context(
                                             model_tgt,
                                             ctx_tgt,
                                             slot.id,
-                                            page,
+                                            *page_ptr,
                                             inj_opts,
                                             &mkkv_hydrated_cache,
                                             &inj_stats,
                                             inj_err,
-                                            &kv_full);
+                                            &kv_full,
+                                            &need_blob_reload);
                                 }
                                 if (!injected) {
                                     SLT_ERR(slot, "MongrelKV injection failed: %s\n", inj_err.c_str());
@@ -6120,6 +6217,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     };
 
     std::shared_ptr<const mongrelkv_stored_page> req_mkkv_page;
+    std::string req_mkkv_page_path;
     int32_t     req_mkkv_pos_offset            = 0;
     int32_t     req_mkkv_captured_token_origin = 0;
     std::string req_mkkv_isolation_salt;
@@ -6432,13 +6530,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     res->error(format_error_response("mongrel_kv_page_path must be non-empty", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
+                req_mkkv_page_path = page_path;
+                mongrelkv_inject_options path_opts;
+                path_opts.pos_offset            = req_mkkv_pos_offset;
+                path_opts.captured_token_origin = req_mkkv_captured_token_origin;
+                path_opts.tenant_id             = eff_tenant;
+                path_opts.isolation_salt        = req_mkkv_isolation_salt;
+                path_opts.expected_sha256       = req_mkkv_expected_sha256;
+                path_opts.has_expected_crc32    = req_mkkv_has_expected_crc32;
+                path_opts.expected_crc32        = req_mkkv_expected_crc32;
                 std::string perr;
                 if (!ctx_server.load_mongrelkv_page_from_path(
                         eff_tenant,
                         page_path,
-                        req_mkkv_expected_sha256,
-                        req_mkkv_has_expected_crc32,
-                        req_mkkv_expected_crc32,
+                        path_opts,
                         req_mkkv_page,
                         perr)) {
                     res->error(format_error_response(perr.empty() ? "failed to load MongrelKV page from path" : perr, ERROR_TYPE_INVALID_REQUEST));
@@ -6607,6 +6712,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     return res;
                 }
                 task.mkkv_page                  = req_mkkv_page;
+                task.mkkv_page_path             = req_mkkv_page_path;
                 task.mkkv_pos_offset            = req_mkkv_pos_offset;
                 task.mkkv_captured_token_origin = req_mkkv_captured_token_origin;
                 task.mkkv_isolation_salt        = req_mkkv_isolation_salt;
@@ -7401,6 +7507,7 @@ void server_routes::init_routes() {
         }
 
         ctx_server.mkkv_immutable_path_cache.invalidate_tenant(tenant_id);
+        ctx_server.mkkv_path_meta_cache.invalidate_tenant(tenant_id);
 
         res->ok({
             {"stored",      true},
@@ -7456,6 +7563,7 @@ void server_routes::init_routes() {
 
         ctx_server.mkkv_hydrated_cache.invalidate_tenant(tenant_id);
         ctx_server.mkkv_immutable_path_cache.invalidate_tenant(tenant_id);
+        ctx_server.mkkv_path_meta_cache.invalidate_tenant(tenant_id);
 
         res->ok({
             {"deleted",     true},

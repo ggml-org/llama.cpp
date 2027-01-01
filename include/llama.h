@@ -1385,10 +1385,7 @@ extern "C" {
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
     // Apply pending memory updates (for example, deferred KV stream copies or RoPE shifts) and optionally optimize the memory layout.
-    // Returns:
-    //   1 if an update was performed,
-    //   0 if no update was needed,
-    //  <0 on error (invalid ctx, prepare/apply/graph-reserve failure, or exception).
+    // Returns 1 if an update was performed, 0 if no update was needed, or < 0 on error.
     LLAMA_API int32_t llama_context_memory_update(struct llama_context * ctx, bool optimize);
 
     // Token logits obtained from the last call to llama_decode()

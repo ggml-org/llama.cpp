@@ -39,10 +39,16 @@ constexpr size_t   MONGRELKV_MAX_TENANT_LEN    = 128u;
 constexpr size_t   MONGRELKV_MAX_SALT_LEN      = 256u;
 constexpr size_t   MONGRELKV_DEFAULT_CACHE_BYTES   = 512u * 1024u * 1024u;
 constexpr size_t   MONGRELKV_DEFAULT_CACHE_ENTRIES = 128u;
-constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES   = 256u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES =
+        sizeof(size_t) >= 8 ? static_cast<size_t>(2048ULL * 1024ULL * 1024ULL)
+                            : (256u * 1024u * 1024u);
 constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES = 16u;
+constexpr size_t   MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES     = 1024u;
 constexpr size_t   MONGRELKV_DEFAULT_DIGEST_CACHE_ENTRIES   = 512u;
-constexpr size_t   MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES   = 256u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_DEFAULT_PATH_META_CACHE_ENTRIES = 1024u;
+constexpr size_t   MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES =
+        sizeof(size_t) >= 8 ? static_cast<size_t>(1024ULL * 1024ULL * 1024ULL)
+                            : (256u * 1024u * 1024u);
 constexpr size_t   MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_ENTRIES = 64u;
 constexpr size_t   MONGRELKV_MAX_CACHE_BYTES       =
         sizeof(size_t) >= 8 ? (size_t) (16ULL * 1024ULL * 1024ULL * 1024ULL)
@@ -320,6 +326,7 @@ struct mongrelkv_stored_page {
     size_t                decoded_bytes    = 0;
     bool                  numeric_verified = false;
     bool                  model_verified   = false;
+    bool                  metadata_only    = false; // true on stat-verified hydrated-first hits (empty blob; zero 35 MiB disk read)
     uint64_t              store_generation = 0;
     // Zero-copy views pointing into this->blob; populated only after blob is in its final immutable address.
     mongrelkv_parsed_bundle parsed;
@@ -393,28 +400,30 @@ size_t mongrelkv_parse_cache_bytes_env(const char * env, size_t default_bytes);
 
 // Same strict base-10 parser as mongrelkv_parse_cache_bytes_env, but permits "0" to disable optional caches.
 size_t mongrelkv_parse_optional_cache_bytes_env(const char * env, size_t default_bytes);
+// Same strict base-10 parser for optional entry-count caps (permits "0" to disable, clamps to max_entries).
+size_t mongrelkv_parse_optional_cache_entries_env(
+        const char * env,
+        size_t default_entries,
+        size_t max_entries = MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES);
 bool   mongrelkv_parse_bool_env(const char * env, bool default_value);
 
 // Runtime-configurable bounded capacity profiles (overflow-safe, fail-closed):
-//   - Normative default profile: 256 MiB wire / 256 MiB decoded.
-//   - Long-context profile (LLAMA_MONGRELKV_LONG_CONTEXT=1): 3 GiB wire / 8 GiB decoded.
-//   - Explicit env overrides: LLAMA_MONGRELKV_MAX_BLOB_BYTES, LLAMA_MONGRELKV_MAX_DECODED_BYTES,
-//     LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES (clamped to hard ceilings).
+// - Normative default profile: 256 MiB wire / 256 MiB decoded.
+// - Long-context profile (LLAMA_MONGRELKV_LONG_CONTEXT=1): 3 GiB wire / 8 GiB decoded.
+// - Explicit env overrides: LLAMA_MONGRELKV_MAX_BLOB_BYTES, LLAMA_MONGRELKV_MAX_DECODED_BYTES, LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES (clamped to hard ceilings).
 size_t mongrelkv_max_blob_bytes();
 size_t mongrelkv_max_decoded_bytes();
 size_t mongrelkv_max_base64_len();
 size_t mongrelkv_http_payload_max_bytes();
 
-// MLA production precision policy: defaults to false (MLA defaults to int8, permits explicit bf16,
-// rejects 4-bit/mixed-4-bit extraction and registration unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1 is set).
+// MLA production precision policy: defaults to false (MLA defaults to int8, permits explicit bf16, and rejects 4-bit/mixed-4-bit extraction and registration unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1 is set).
 bool   mongrelkv_allow_mla_int4();
 
 // Programmatic overrides for unit tests and CLI tools (0 reverts limits to env/default; mode < 0 reverts MLA int4 policy to env/default).
 void   mongrelkv_set_limits_override(size_t max_blob_bytes, size_t max_decoded_bytes);
 void   mongrelkv_set_allow_mla_int4_override(int mode);
 
-// Resolve per-layer MKKV extraction quantization plan enforcing MLA production policy
-// (MLA defaults to int8, permits explicit bf16, rejects 4-bit/mixed-4-bit unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1).
+// Resolve per-layer MKKV extraction quantization plan enforcing MLA production policy (MLA defaults to int8, permits explicit bf16, and rejects 4-bit/mixed-4-bit unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1).
 bool   mongrelkv_resolve_mkkv_extract_quants(
         bool is_mla,
         bool is_bolt_fa4,
@@ -536,10 +545,8 @@ bool mongrelkv_mhsp_encode(
         std::vector<uint8_t> & out_blob,
         std::string & err);
 
-// Apply RoPE position shift by delta_pos in FP64 -> FP32 matching ggml_rope_ext:
-//   theta_j = delta_pos * freq_scale * rope_base^(-2*j / rope_dim) / factor_j skipping pairs where freq_factors[j] >= 1e20 (unrotated proportional tail).
-// Supports LLAMA_ROPE_TYPE_NEOX (pairs j, j + rope_dim/2) and
-// LLAMA_ROPE_TYPE_NORM (adjacent pairs 2*j, 2*j + 1).
+// Apply RoPE position shift by delta_pos in FP64 -> FP32 matching ggml_rope_ext (theta_j = delta_pos * freq_scale * rope_base^(-2*j / rope_dim) / factor_j, skipping pairs with freq_factors[j] >= 1e20).
+// Supports LLAMA_ROPE_TYPE_NEOX (pairs j, j + rope_dim/2) and LLAMA_ROPE_TYPE_NORM (adjacent pairs 2*j, 2*j + 1).
 bool mongrelkv_rebase_rope_f32(
         float * keys,
         size_t n_vecs,
@@ -554,8 +561,7 @@ bool mongrelkv_rebase_rope_f32(
         double freq_scale = 1.0);
 
 // Encode f32 K/V layers into a canonical MongrelKV v2 binary blob.
-// Wire-format invariant (pos_base == 0): encoded keys MUST be position-0-normalized (RoPE'd at positions [0, n_tokens)). Any extractor sourcing tokens from pos_start > 0 must rebase keys by
-// -pos_start prior to encoding so downstream injection with mongrel_kv_pos_offset rotates cleanly by delta_pos = pos_offset.
+// Wire-format invariant (pos_base == 0): encoded keys must be position-0-normalized (RoPE'd at [0, n_tokens)); extractors sourcing tokens from pos_start > 0 must rebase keys by -pos_start prior to encoding.
 bool mongrelkv_encode_v2(
         uint8_t scope_id,
         uint16_t n_kv_heads,
@@ -687,6 +693,13 @@ public:
     std::shared_ptr<const mongrelkv_hydrated_cache_entry> lookup(
             const mongrelkv_hydrated_cache_key & key);
 
+    // Returns true iff key is currently resident (does not modify hits/misses or LRU order).
+    bool contains(const mongrelkv_hydrated_cache_key & key) const;
+
+    // Returns cached entry and records a hit (+ updates LRU) ONLY on hit; does NOT increment misses on miss.
+    std::shared_ptr<const mongrelkv_hydrated_cache_entry> lookup_hit_only(
+            const mongrelkv_hydrated_cache_key & key);
+
     bool insert(
             const mongrelkv_hydrated_cache_key & key,
             std::shared_ptr<const mongrelkv_hydrated_cache_entry> entry);
@@ -698,6 +711,8 @@ public:
     size_t   total_bytes() const;
     size_t   entry_count() const;
     size_t   max_bytes()   const { return max_bytes_; }
+    size_t   max_entries() const { return max_entries_; }
+    bool     is_enabled()  const { return max_bytes_ > 0u && max_entries_ > 0u; }
     uint64_t generation()  const;
 
     struct cache_stats {
@@ -731,13 +746,109 @@ private:
     std::map<mongrelkv_hydrated_cache_key, std::list<lru_item>::iterator> index_;
 };
 
-// Confined single-fd file reader (O_NOFOLLOW, canonical prefix check under base_dir, 256 MiB cap).
+// POSIX stat file identity used to detect any in-place overwrite, truncation, rename-over, or timestamp spoofing (ctime changes on write and utimensat).
+struct mongrelkv_file_identity {
+    bool     valid      = false;
+    uint64_t dev        = 0;
+    uint64_t ino        = 0;
+    uint64_t size       = 0;
+    int64_t  mtime_sec  = 0;
+    int64_t  mtime_nsec = 0;
+    int64_t  ctime_sec  = 0;
+    int64_t  ctime_nsec = 0;
+
+    bool operator==(const mongrelkv_file_identity & o) const {
+        return valid && o.valid &&
+               dev == o.dev &&
+               ino == o.ino &&
+               size == o.size &&
+               mtime_sec == o.mtime_sec &&
+               mtime_nsec == o.mtime_nsec &&
+               ctime_sec == o.ctime_sec &&
+               ctime_nsec == o.ctime_nsec;
+    }
+
+    bool operator!=(const mongrelkv_file_identity & o) const {
+        return !(*this == o);
+    }
+};
+
+// Confined O_NOFOLLOW stat helper (enforces canonical prefix under base_dir, S_ISREG, and size <= mongrelkv_max_blob_bytes()).
+bool mongrelkv_stat_confined_file(
+        const std::string & base_dir,
+        const std::string & path,
+        std::string & out_canonical_path,
+        mongrelkv_file_identity & out_id,
+        std::string & err);
+
+// Confined single-fd file reader (O_NOFOLLOW, canonical prefix check under base_dir, max blob cap, optional pre/post fstat identity).
 bool mongrelkv_read_confined_file(
         const std::string & base_dir,
         const std::string & path,
         std::vector<uint8_t> & out_blob,
         std::string & out_canonical_path,
-        std::string & err);
+        std::string & err,
+        mongrelkv_file_identity * out_identity = nullptr);
+
+struct mongrelkv_path_meta_entry {
+    mongrelkv_file_identity file_id;
+    std::string             sha256;
+    uint32_t                crc32 = 0;
+    std::string             crc32_hex;
+    mongrelkv_page_summary  summary;
+};
+
+// Lightweight bounded LRU metadata index mapping (tenant_id, canonical_path, model_geom_fp) -> {file_id, sha256, crc32, summary}.
+// Never retains page blobs (~256 B/entry); evicts stale entries fail-closed on any stat identity mismatch.
+class mongrelkv_path_meta_cache {
+public:
+    explicit mongrelkv_path_meta_cache(size_t max_entries = MONGRELKV_DEFAULT_PATH_META_CACHE_ENTRIES);
+
+    bool lookup(
+            const std::string & tenant_id,
+            const std::string & canonical_path,
+            const std::string & model_geom_fp,
+            const mongrelkv_file_identity * current_file_id,
+            bool allow_skip_stat,
+            mongrelkv_path_meta_entry & out_entry);
+
+    void insert(
+            const std::string & tenant_id,
+            const std::string & canonical_path,
+            const std::string & model_geom_fp,
+            const mongrelkv_path_meta_entry & entry,
+            uint64_t expected_gen = 0u);
+
+    void     invalidate();
+    void     invalidate_tenant(const std::string & tenant_id);
+    void     invalidate_path(const std::string & tenant_id, const std::string & canonical_path);
+    size_t   entry_count() const;
+    uint64_t generation()  const;
+
+private:
+    struct meta_key {
+        std::string tenant_id;
+        std::string canonical_path;
+        std::string model_geom_fp;
+
+        bool operator<(const meta_key & o) const {
+            if (tenant_id != o.tenant_id) return tenant_id < o.tenant_id;
+            if (canonical_path != o.canonical_path) return canonical_path < o.canonical_path;
+            return model_geom_fp < o.model_geom_fp;
+        }
+    };
+
+    struct lru_entry {
+        meta_key                  key;
+        mongrelkv_path_meta_entry entry;
+    };
+
+    size_t max_entries_;
+    mutable std::mutex mutex_;
+    uint64_t generation_ = 1;
+    std::list<lru_entry> lru_;
+    std::map<meta_key, std::list<lru_entry>::iterator> index_;
+};
 
 // Single-pass parse + model validation + numeric verification + digest-pin check + digest-cache lookup/insert.
 bool mongrelkv_prepare_verified_page(
@@ -778,13 +889,16 @@ public:
             mongrelkv_digest_cache * digest_cache,
             std::shared_ptr<const mongrelkv_stored_page> & out_page,
             std::string & err,
-            mongrelkv_prepare_stats * out_stats = nullptr);
+            mongrelkv_prepare_stats * out_stats = nullptr,
+            std::string * out_canonical_path = nullptr,
+            mongrelkv_file_identity * out_file_id = nullptr);
 
     void     invalidate();
     void     invalidate_tenant(const std::string & tenant_id);
     void     invalidate_path(const std::string & tenant_id, const std::string & canonical_path);
     size_t   total_bytes() const;
     size_t   entry_count() const;
+    size_t   max_bytes()   const { return max_bytes_; }
     uint64_t generation()  const;
 
 private:
@@ -805,6 +919,7 @@ private:
     struct lru_item {
         path_key key;
         std::shared_ptr<const mongrelkv_stored_page> page;
+        mongrelkv_file_identity file_id;
     };
 
     size_t max_bytes_;
@@ -877,6 +992,36 @@ bool mongrelkv_inject_into_context_ex(
         std::string & err,
         bool * out_kv_full = nullptr);
 
+struct mongrelkv_path_load_stats {
+    bool   path_meta_hit            = false;
+    bool   hydrated_fast_path_hit   = false;
+    bool   immutable_path_cache_hit = false;
+    bool   digest_cache_hit         = false;
+    size_t file_read_count          = 0;
+    size_t parse_count              = 0;
+    size_t numeric_scan_count       = 0;
+};
+
+// Stat-verified hydrated-first loader for confined mongrel_kv_page_path requests.
+// On warm hydrated hits (when !strict_disk_reverify), skips reading/hashing the blob after verifying confined O_NOFOLLOW stat identity, constant-time digest pins, and hydrated residency.
+bool mongrelkv_load_page_from_path_ex(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        const std::string & base_dir,
+        const std::string & page_path,
+        const mongrelkv_inject_options & opts,
+        bool strict_disk_reverify,
+        mongrelkv_path_meta_cache * path_meta_cache,
+        mongrelkv_immutable_path_cache * immutable_path_cache,
+        mongrelkv_digest_cache * digest_cache,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err,
+        mongrelkv_path_load_stats * out_stats = nullptr,
+        const std::string * context_geom_fp_override = nullptr);
+
 bool mongrelkv_inject_page_into_context(
         const struct llama_model * model,
         struct llama_context * ctx,
@@ -886,15 +1031,13 @@ bool mongrelkv_inject_page_into_context(
         mongrelkv_hydrated_cache * hydrated_cache,
         mongrelkv_inject_stats * out_stats,
         std::string & err,
-        bool * out_kv_full = nullptr);
+        bool * out_kv_full = nullptr,
+        bool * out_need_blob_reload = nullptr);
 
 // Extract a live sequence's state from ctx and encode into the model's canonical page format:
-//   - Bolt / pure-attention -> MKKV v2 (scope_id=4 for Bolt {5,11,17,23}, scope_id=8 generic_global for pure-GQA,
-//                              scope_id=9 generic_mla for K-only MLA;
-//                              GQA presets: "lastq8_restq4", "l23q8_restq4" [Bolt], "bf16", "int8", "int4";
-//                              MLA presets: default "int8", explicit "bf16"; 4-bit rejected unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1)
-//   - Cascade 3 hybrid      -> CHSP v1/v2 (presets: "chsp_k8v4_l5k4v8", "chsp_k8v4_l5k4v8_rec8", "chsp_v1", "chsp_v2_int8", "chsp_v2_bf16")
-//   - Qwen4 hybrid          -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16") prefix_tokens must be supplied (len == n_tokens) for MHSP (PLE + prefix_token_sha256).
+// - Bolt / pure-attention -> MKKV v2 (scope_id=4 Bolt {5,11,17,23}, scope_id=8 generic_global pure-GQA, scope_id=9 generic_mla K-only MLA; GQA presets: "lastq8_restq4", "l23q8_restq4", "bf16", "int8", "int4"; MLA presets: "int8", "bf16", 4-bit rejected unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1).
+// - Cascade 3 hybrid -> CHSP v1/v2 (presets: "chsp_k8v4_l5k4v8", "chsp_k8v4_l5k4v8_rec8", "chsp_v1", "chsp_v2_int8", "chsp_v2_bf16").
+// - Qwen4 hybrid -> MHSP v1/v2 (presets: "mhsp_v2_k4v8_l35q8_rec8", "mhsp_v1", "mhsp_v2_int8", "mhsp_v2_bf16"; prefix_tokens with len == n_tokens required for PLE and prefix_token_sha256).
 bool mongrelkv_extract_from_context(
         const struct llama_model * model,
         struct llama_context * ctx,

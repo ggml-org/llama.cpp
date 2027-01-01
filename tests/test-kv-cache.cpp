@@ -1107,8 +1107,7 @@ int main() {
                 GGML_ASSERT(mem.seq_pos_max(0) == (llama_pos) (n_tok - 1));
                 GGML_ASSERT(mem.seq_pos_max(1) == (llama_pos) (n_tok - 1));
 
-                // Non-replay rollback snapshot plane (n_rs_seq > 0, rs_replay == false):
-                // verify extract reads from rs_idx[seq_id] plane and fresh inject resets rs_idx to 0!
+                // Non-replay rollback snapshot plane (n_rs_seq > 0, rs_replay == false): verify extract reads rs_idx[seq_id] and fresh inject resets rs_idx to 0.
                 if (!rs_replay) {
                     llama_memory_hybrid mem_snap(
                             *m, false,

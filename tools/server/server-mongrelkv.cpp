@@ -4571,6 +4571,30 @@ size_t mongrelkv_parse_optional_cache_bytes_env(const char * env, size_t default
     return static_cast<size_t>(val);
 }
 
+size_t mongrelkv_parse_optional_cache_entries_env(
+        const char * env,
+        size_t default_entries,
+        size_t max_entries) {
+    if (!env || env[0] == '\0') {
+        return default_entries;
+    }
+    uint64_t val = 0;
+    for (const char * p = env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return default_entries;
+        }
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (val > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) {
+            return default_entries;
+        }
+        val = val * 10ULL + d;
+    }
+    if (val > static_cast<uint64_t>(max_entries)) {
+        return max_entries;
+    }
+    return static_cast<size_t>(val);
+}
+
 bool mongrelkv_parse_bool_env(const char * env, bool default_value) {
     if (!env || env[0] == '\0') {
         return default_value;
@@ -5125,11 +5149,8 @@ bool mongrelkv_model_is_compatible(const struct llama_model * model) {
         }
     }
 
-    // Generic global-only MKKV (scope_id = 8): accept any pure-attention model
-    // (mixed SWA+global like Gemma 4 E2B / 26B-A4B / 31B, or all-global pure-GQA
-    // like Hy-MT3 48L) whose global KV-owning layers fit in MONGRELKV_MAX_LAYERS
-    // and share uniform n_kv_heads with valid head_dim % 32 == 0.
-    // Check geometry across GLOBAL layers only (SWA layers may differ).
+    // Generic global-only MKKV (scope_id = 8): accept any pure-attention model whose global KV-owning layers fit in MONGRELKV_MAX_LAYERS and share uniform n_kv_heads with head_dim % 32 == 0.
+    // Check geometry across global layers only (SWA layers may differ).
     if (n_model_global > 0u && n_model_global <= MONGRELKV_MAX_LAYERS) {
         bool     generic_ok      = true;
         uint32_t common_n_kv     = 0u;
@@ -5754,6 +5775,35 @@ std::shared_ptr<const mongrelkv_hydrated_cache_entry> mongrelkv_hydrated_cache::
     return it->second->entry;
 }
 
+bool mongrelkv_hydrated_cache::contains(const mongrelkv_hydrated_cache_key & key) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (max_bytes_ == 0u || max_entries_ == 0u) {
+        return false;
+    }
+    if (key.invalidation_gen != generation_) {
+        return false;
+    }
+    return index_.find(key) != index_.end();
+}
+
+std::shared_ptr<const mongrelkv_hydrated_cache_entry> mongrelkv_hydrated_cache::lookup_hit_only(
+        const mongrelkv_hydrated_cache_key & key) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (max_bytes_ == 0u || max_entries_ == 0u) {
+        return nullptr;
+    }
+    if (key.invalidation_gen != generation_) {
+        return nullptr;
+    }
+    auto it = index_.find(key);
+    if (it == index_.end()) {
+        return nullptr;
+    }
+    ++hits_;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->entry;
+}
+
 bool mongrelkv_hydrated_cache::insert(
         const mongrelkv_hydrated_cache_key & key,
         std::shared_ptr<const mongrelkv_hydrated_cache_entry> entry) {
@@ -5935,14 +5985,36 @@ static bool resolve_confined_canonical_path(
     return true;
 }
 
-bool mongrelkv_read_confined_file(
+#if !defined(_WIN32)
+static mongrelkv_file_identity make_file_identity_from_stat(const struct stat & st) {
+    mongrelkv_file_identity id;
+    id.valid = true;
+    id.dev   = static_cast<uint64_t>(st.st_dev);
+    id.ino   = static_cast<uint64_t>(st.st_ino);
+    id.size  = static_cast<uint64_t>(st.st_size);
+#if defined(__APPLE__)
+    id.mtime_sec  = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+    id.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+    id.ctime_sec  = static_cast<int64_t>(st.st_ctimespec.tv_sec);
+    id.ctime_nsec = static_cast<int64_t>(st.st_ctimespec.tv_nsec);
+#else
+    id.mtime_sec  = static_cast<int64_t>(st.st_mtim.tv_sec);
+    id.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+    id.ctime_sec  = static_cast<int64_t>(st.st_ctim.tv_sec);
+    id.ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec);
+#endif
+    return id;
+}
+#endif
+
+bool mongrelkv_stat_confined_file(
         const std::string & base_dir,
         const std::string & path,
-        std::vector<uint8_t> & out_blob,
         std::string & out_canonical_path,
+        mongrelkv_file_identity & out_id,
         std::string & err) {
-    out_blob.clear();
     out_canonical_path.clear();
+    out_id = {};
 
     std::filesystem::path target;
     if (!resolve_confined_canonical_path(base_dir, path, target, out_canonical_path, err)) {
@@ -5978,8 +6050,64 @@ bool mongrelkv_read_confined_file(
         err = "MongrelKV page file is empty or exceeds maximum blob size limit";
         return false;
     }
+    out_id = make_file_identity_from_stat(st);
+    return true;
+#else
+    err = "stat-verified file identity is unsupported on Windows";
+    return false;
+#endif
+}
 
-    const size_t expected_sz = static_cast<size_t>(st.st_size);
+bool mongrelkv_read_confined_file(
+        const std::string & base_dir,
+        const std::string & path,
+        std::vector<uint8_t> & out_blob,
+        std::string & out_canonical_path,
+        std::string & err,
+        mongrelkv_file_identity * out_identity) {
+    out_blob.clear();
+    out_canonical_path.clear();
+    if (out_identity) {
+        *out_identity = {};
+    }
+
+    std::filesystem::path target;
+    if (!resolve_confined_canonical_path(base_dir, path, target, out_canonical_path, err)) {
+        return false;
+    }
+
+#if !defined(_WIN32)
+    int flags = O_RDONLY | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(out_canonical_path.c_str(), flags);
+    if (fd < 0) {
+        err = "failed to open confined MongrelKV page file";
+        return false;
+    }
+    struct fd_guard {
+        int fd;
+        ~fd_guard() noexcept {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } guard{fd};
+
+    struct stat st_pre = {};
+    if (::fstat(fd, &st_pre) != 0 || !S_ISREG(st_pre.st_mode)) {
+        err = "MongrelKV page path must reference a regular file";
+        return false;
+    }
+    const size_t max_blob = mongrelkv_max_blob_bytes();
+    if (st_pre.st_size <= 0 || static_cast<uint64_t>(st_pre.st_size) > static_cast<uint64_t>(max_blob)) {
+        err = "MongrelKV page file is empty or exceeds maximum blob size limit";
+        return false;
+    }
+    const mongrelkv_file_identity id_pre = make_file_identity_from_stat(st_pre);
+
+    const size_t expected_sz = static_cast<size_t>(st_pre.st_size);
     std::vector<uint8_t> buf;
     buf.reserve(expected_sz);
     uint8_t chunk[65536];
@@ -6004,6 +6132,15 @@ bool mongrelkv_read_confined_file(
     if (buf.empty()) {
         err = "MongrelKV page file is empty";
         return false;
+    }
+    if (out_identity) {
+        struct stat st_post = {};
+        if (::fstat(fd, &st_post) == 0 && S_ISREG(st_post.st_mode)) {
+            const mongrelkv_file_identity id_post = make_file_identity_from_stat(st_post);
+            if (id_pre == id_post && static_cast<uint64_t>(buf.size()) == id_post.size) {
+                *out_identity = id_post;
+            }
+        }
     }
     out_blob = std::move(buf);
     return true;
@@ -6033,6 +6170,113 @@ bool mongrelkv_read_confined_file(
     out_blob = std::move(buf);
     return true;
 #endif
+}
+
+mongrelkv_path_meta_cache::mongrelkv_path_meta_cache(size_t max_entries)
+    : max_entries_(max_entries) {}
+
+bool mongrelkv_path_meta_cache::lookup(
+        const std::string & tenant_id,
+        const std::string & canonical_path,
+        const std::string & model_geom_fp,
+        const mongrelkv_file_identity * current_file_id,
+        bool allow_skip_stat,
+        mongrelkv_path_meta_entry & out_entry) {
+    out_entry = {};
+    if (max_entries_ == 0u) {
+        return false;
+    }
+    if (!allow_skip_stat && (!current_file_id || !current_file_id->valid)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    meta_key key{tenant_id, canonical_path, model_geom_fp};
+    auto it = index_.find(key);
+    if (it == index_.end()) {
+        return false;
+    }
+    if (!allow_skip_stat) {
+        if (it->second->entry.file_id != *current_file_id) {
+            // Fail-closed eviction of stale metadata on any stat identity mismatch.
+            lru_.erase(it->second);
+            index_.erase(it);
+            return false;
+        }
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    out_entry = it->second->entry;
+    return true;
+}
+
+void mongrelkv_path_meta_cache::insert(
+        const std::string & tenant_id,
+        const std::string & canonical_path,
+        const std::string & model_geom_fp,
+        const mongrelkv_path_meta_entry & entry,
+        uint64_t expected_gen) {
+    if (max_entries_ == 0u || entry.sha256.empty() || canonical_path.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (expected_gen != 0u && expected_gen != generation_) {
+        return;
+    }
+    meta_key key{tenant_id, canonical_path, model_geom_fp};
+    auto it = index_.find(key);
+    if (it != index_.end()) {
+        it->second->entry = entry;
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return;
+    }
+    while (lru_.size() >= max_entries_) {
+        index_.erase(lru_.back().key);
+        lru_.pop_back();
+    }
+    lru_.push_front(lru_entry{key, entry});
+    index_.emplace(std::move(key), lru_.begin());
+}
+
+void mongrelkv_path_meta_cache::invalidate() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    index_.clear();
+    lru_.clear();
+}
+
+void mongrelkv_path_meta_cache::invalidate_tenant(const std::string & tenant_id) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    for (auto it = lru_.begin(); it != lru_.end(); ) {
+        if (it->key.tenant_id == tenant_id) {
+            index_.erase(it->key);
+            it = lru_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void mongrelkv_path_meta_cache::invalidate_path(const std::string & tenant_id, const std::string & canonical_path) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++generation_;
+    for (auto it = lru_.begin(); it != lru_.end(); ) {
+        if (it->key.tenant_id == tenant_id && it->key.canonical_path == canonical_path) {
+            index_.erase(it->key);
+            it = lru_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+size_t mongrelkv_path_meta_cache::entry_count() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return index_.size();
+}
+
+uint64_t mongrelkv_path_meta_cache::generation() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return generation_;
 }
 
 bool mongrelkv_prepare_verified_page(
@@ -6191,10 +6435,18 @@ bool mongrelkv_immutable_path_cache::load_page(
         mongrelkv_digest_cache * digest_cache,
         std::shared_ptr<const mongrelkv_stored_page> & out_page,
         std::string & err,
-        mongrelkv_prepare_stats * out_stats) {
+        mongrelkv_prepare_stats * out_stats,
+        std::string * out_canonical_path,
+        mongrelkv_file_identity * out_file_id) {
     out_page.reset();
     if (out_stats) {
         *out_stats = {};
+    }
+    if (out_canonical_path) {
+        out_canonical_path->clear();
+    }
+    if (out_file_id) {
+        *out_file_id = {};
     }
     if (!mongrelkv_validate_tenant(tenant_id)) {
         err = "invalid tenant_id";
@@ -6220,6 +6472,7 @@ bool mongrelkv_immutable_path_cache::load_page(
             auto it = index_.find(key);
             if (it != index_.end()) {
                 auto cached = it->second->page;
+                const mongrelkv_file_identity cached_fid = it->second->file_id;
                 // Enforce request-level digest pins fail-closed on every cache hit.
                 if (!mongrelkv_verify_blob_digests(
                         cached->sha256, cached->crc32, expected_sha256, has_expected_crc32, expected_crc32, err)) {
@@ -6230,6 +6483,12 @@ bool mongrelkv_immutable_path_cache::load_page(
                 if (out_stats) {
                     out_stats->immutable_path_cache_hit = true;
                 }
+                if (out_canonical_path) {
+                    *out_canonical_path = canonical_path;
+                }
+                if (out_file_id) {
+                    *out_file_id = cached_fid;
+                }
                 return true;
             }
         }
@@ -6237,7 +6496,8 @@ bool mongrelkv_immutable_path_cache::load_page(
 
     std::vector<uint8_t> blob;
     std::string read_canon;
-    if (!mongrelkv_read_confined_file(base_dir, page_path, blob, read_canon, err)) {
+    mongrelkv_file_identity read_fid;
+    if (!mongrelkv_read_confined_file(base_dir, page_path, blob, read_canon, err, &read_fid)) {
         return false;
     }
 
@@ -6256,7 +6516,8 @@ bool mongrelkv_immutable_path_cache::load_page(
             auto it = index_.find(key);
             if (it != index_.end()) {
                 cur_bytes_ -= it->second->page->blob.size();
-                it->second->page = prepared;
+                it->second->page    = prepared;
+                it->second->file_id = read_fid;
                 cur_bytes_ += prepared->blob.size();
                 lru_.splice(lru_.begin(), lru_, it->second);
             } else {
@@ -6268,13 +6529,19 @@ bool mongrelkv_immutable_path_cache::load_page(
                 }
                 if (lru_.size() < max_entries_ && cur_bytes_ <= max_bytes_ - sz) {
                     cur_bytes_ += sz;
-                    lru_.push_front(lru_item{key, prepared});
+                    lru_.push_front(lru_item{key, prepared, read_fid});
                     index_.emplace(std::move(key), lru_.begin());
                 }
             }
         }
     }
 
+    if (out_canonical_path) {
+        *out_canonical_path = std::move(read_canon);
+    }
+    if (out_file_id) {
+        *out_file_id = read_fid;
+    }
     out_page = std::move(prepared);
     return true;
 }
@@ -6328,6 +6595,216 @@ size_t mongrelkv_immutable_path_cache::entry_count() const {
 uint64_t mongrelkv_immutable_path_cache::generation() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return generation_;
+}
+
+bool mongrelkv_load_page_from_path_ex(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        const std::string & base_dir,
+        const std::string & page_path,
+        const mongrelkv_inject_options & opts,
+        bool strict_disk_reverify,
+        mongrelkv_path_meta_cache * path_meta_cache,
+        mongrelkv_immutable_path_cache * immutable_path_cache,
+        mongrelkv_digest_cache * digest_cache,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err,
+        mongrelkv_path_load_stats * out_stats,
+        const std::string * context_geom_fp_override) {
+    out_page.reset();
+    if (out_stats) {
+        *out_stats = {};
+    }
+    if (!mongrelkv_validate_tenant(tenant_id)) {
+        err = "invalid tenant_id";
+        return false;
+    }
+
+    int64_t delta_pos = 0;
+    if (!mongrelkv_compute_rope_delta_pos(opts.pos_offset, opts.captured_token_origin, delta_pos, err)) {
+        return false;
+    }
+
+    llama_memory_t eff_mem = mem ? mem : (ctx ? llama_get_memory(ctx) : nullptr);
+    const std::string model_fp = model ? mongrelkv_model_geometry_fingerprint(model, eff_mem) : std::string("nomodel");
+
+    const bool imm_enabled = !strict_disk_reverify &&
+                             immutable_path_cache != nullptr &&
+                             immutable_path_cache->is_enabled();
+    const bool can_try_hydrated_fast = !strict_disk_reverify &&
+                                       path_meta_cache != nullptr &&
+                                       hydrated_cache != nullptr &&
+                                       hydrated_cache->is_enabled();
+
+    if (can_try_hydrated_fast) {
+        std::string canon_path;
+        mongrelkv_file_identity cur_id;
+        bool have_meta_probe = false;
+        if (imm_enabled) {
+            std::filesystem::path target;
+            if (!resolve_confined_canonical_path(base_dir, page_path, target, canon_path, err)) {
+                return false;
+            }
+            have_meta_probe = true;
+        } else {
+#if !defined(_WIN32)
+            if (!mongrelkv_stat_confined_file(base_dir, page_path, canon_path, cur_id, err)) {
+                return false;
+            }
+            have_meta_probe = true;
+#else
+            have_meta_probe = false;
+#endif
+        }
+
+        if (have_meta_probe) {
+            mongrelkv_path_meta_entry meta_entry;
+            if (path_meta_cache->lookup(
+                    tenant_id,
+                    canon_path,
+                    model_fp,
+                    imm_enabled ? nullptr : &cur_id,
+                    imm_enabled,
+                    meta_entry)) {
+                if (out_stats) {
+                    out_stats->path_meta_hit = true;
+                }
+                if (!mongrelkv_verify_blob_digests(
+                        meta_entry.sha256,
+                        meta_entry.crc32,
+                        opts.expected_sha256,
+                        opts.has_expected_crc32,
+                        opts.expected_crc32,
+                        err)) {
+                    return false;
+                }
+                if ((opts.pos_offset != 0 || opts.captured_token_origin != 0) &&
+                    (meta_entry.summary.has_local || meta_entry.summary.has_recurrent)) {
+                    err = "non-zero mongrel_kv_pos_offset or captured_token_origin is unsupported for local-SWA or hybrid recurrent pages";
+                    return false;
+                }
+
+                const std::string eff_tenant = tenant_id.empty() ? std::string("default") : tenant_id;
+                mongrelkv_hydrated_cache_key hyd_key;
+                hyd_key.isolation_salt        = mongrelkv_make_isolation_salt(eff_tenant, opts.isolation_salt);
+                hyd_key.sha256                = meta_entry.sha256;
+                hyd_key.crc32                 = meta_entry.crc32;
+                hyd_key.pos_offset            = opts.pos_offset;
+                hyd_key.captured_token_origin = opts.captured_token_origin;
+                hyd_key.context_geometry_fp   = context_geom_fp_override
+                        ? *context_geom_fp_override
+                        : mongrelkv_context_geometry_fingerprint(model, ctx, delta_pos);
+                hyd_key.invalidation_gen      = hydrated_cache->generation();
+
+                if (hydrated_cache->contains(hyd_key)) {
+                    auto page = std::make_shared<mongrelkv_stored_page>();
+                    page->tenant_id        = tenant_id;
+                    const std::string prefix =
+                            (meta_entry.summary.format == MONGRELKV_FORMAT_CHSP) ? "chsp_" :
+                            (meta_entry.summary.format == MONGRELKV_FORMAT_MHSP) ? "mhsp_" : "mkkv_";
+                    page->handle           = prefix + meta_entry.sha256.substr(0, 32);
+                    page->sha256           = meta_entry.sha256;
+                    page->crc32            = meta_entry.crc32;
+                    page->crc32_hex        = meta_entry.crc32_hex;
+                    page->format           = meta_entry.summary.format;
+                    page->scope_id         = meta_entry.summary.scope_id;
+                    page->n_kv_heads       = meta_entry.summary.n_kv_heads;
+                    page->n_tokens         = meta_entry.summary.n_tokens;
+                    page->n_layers         = meta_entry.summary.n_layers;
+                    page->has_local        = meta_entry.summary.has_local;
+                    page->has_recurrent    = meta_entry.summary.has_recurrent;
+                    page->decoded_bytes    = meta_entry.summary.decoded_bytes;
+                    page->numeric_verified = true;
+                    page->model_verified   = (model != nullptr);
+                    page->metadata_only    = true;
+                    if (out_stats) {
+                        out_stats->hydrated_fast_path_hit = true;
+                    }
+                    out_page = std::move(page);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Fallback: full confined read (or opt-in immutable path cache when !strict_disk_reverify).
+    const uint64_t meta_gen = path_meta_cache ? path_meta_cache->generation() : 0u;
+    std::string loaded_canon;
+    mongrelkv_file_identity loaded_fid;
+    mongrelkv_prepare_stats prep_stats;
+    std::shared_ptr<const mongrelkv_stored_page> loaded_page;
+
+    if (!strict_disk_reverify && immutable_path_cache != nullptr) {
+        if (!immutable_path_cache->load_page(
+                model,
+                eff_mem,
+                tenant_id,
+                base_dir,
+                page_path,
+                opts.expected_sha256,
+                opts.has_expected_crc32,
+                opts.expected_crc32,
+                digest_cache,
+                loaded_page,
+                err,
+                &prep_stats,
+                &loaded_canon,
+                &loaded_fid)) {
+            return false;
+        }
+    } else {
+        std::vector<uint8_t> blob;
+        if (!mongrelkv_read_confined_file(base_dir, page_path, blob, loaded_canon, err, &loaded_fid)) {
+            return false;
+        }
+        if (!mongrelkv_prepare_verified_page(
+                model,
+                eff_mem,
+                tenant_id,
+                std::move(blob),
+                nullptr,
+                opts.expected_sha256,
+                opts.has_expected_crc32,
+                opts.expected_crc32,
+                digest_cache,
+                loaded_page,
+                err,
+                &prep_stats)) {
+            return false;
+        }
+    }
+
+    if (out_stats) {
+        out_stats->immutable_path_cache_hit = prep_stats.immutable_path_cache_hit;
+        out_stats->digest_cache_hit         = prep_stats.digest_cache_hit;
+        out_stats->parse_count              = prep_stats.parse_count;
+        out_stats->numeric_scan_count       = prep_stats.numeric_scan_count;
+        out_stats->file_read_count          = prep_stats.immutable_path_cache_hit ? 0u : 1u;
+    }
+
+    if (path_meta_cache != nullptr && !strict_disk_reverify && loaded_page && !loaded_canon.empty() &&
+        (loaded_fid.valid || imm_enabled)) {
+        mongrelkv_path_meta_entry entry;
+        entry.file_id               = loaded_fid;
+        entry.sha256                = loaded_page->sha256;
+        entry.crc32                 = loaded_page->crc32;
+        entry.crc32_hex             = loaded_page->crc32_hex;
+        entry.summary.format        = loaded_page->format;
+        entry.summary.scope_id      = loaded_page->scope_id;
+        entry.summary.n_kv_heads    = loaded_page->n_kv_heads;
+        entry.summary.n_tokens      = loaded_page->n_tokens;
+        entry.summary.n_layers      = loaded_page->n_layers;
+        entry.summary.has_local     = loaded_page->has_local;
+        entry.summary.has_recurrent = loaded_page->has_recurrent;
+        entry.summary.decoded_bytes = loaded_page->decoded_bytes;
+        path_meta_cache->insert(tenant_id, loaded_canon, model_fp, entry, meta_gen);
+    }
+
+    out_page = std::move(loaded_page);
+    return true;
 }
 
 bool mongrelkv_stage_mkkv_layer_native(
@@ -6488,18 +6965,28 @@ static bool mongrelkv_inject_impl(
         const mongrelkv_parsed_bundle * pre_parsed,
         const std::string * pre_sha256,
         const uint32_t * pre_crc32,
+        const mongrelkv_page_format * pre_format,
         const mongrelkv_inject_options & opts,
         mongrelkv_hydrated_cache * hydrated_cache,
         mongrelkv_inject_stats * out_stats,
         std::string & err,
-        bool * out_kv_full) {
+        bool * out_kv_full,
+        bool * out_need_blob_reload) {
     if (out_kv_full) {
         *out_kv_full = false;
+    }
+    if (out_need_blob_reload) {
+        *out_need_blob_reload = false;
     }
     if (out_stats) {
         *out_stats = {};
     }
-    if (!model || !ctx || !blob || blob_len == 0) {
+    const bool metadata_only = (blob == nullptr || blob_len == 0u);
+    if (!model || !ctx) {
+        err = "invalid arguments to mongrelkv_inject_into_context";
+        return false;
+    }
+    if (metadata_only && (!pre_sha256 || pre_sha256->empty() || !pre_crc32 || !pre_format)) {
         err = "invalid arguments to mongrelkv_inject_into_context";
         return false;
     }
@@ -6515,10 +7002,12 @@ static bool mongrelkv_inject_impl(
         return false;
     }
 
+    const bool use_hyd_cache = hydrated_cache != nullptr && hydrated_cache->is_enabled();
     const bool need_digests =
+            metadata_only ||
             !opts.expected_sha256.empty() ||
             opts.has_expected_crc32 ||
-            (hydrated_cache != nullptr && hydrated_cache->max_bytes() > 0u);
+            use_hyd_cache;
     std::string actual_sha256;
     uint32_t    actual_crc32 = 0u;
     if (need_digests) {
@@ -6534,6 +7023,8 @@ static bool mongrelkv_inject_impl(
     mongrelkv_page_format fmt = MONGRELKV_FORMAT_MKKV;
     if (pre_parsed && pre_parsed->valid) {
         fmt = pre_parsed->format;
+    } else if (pre_format) {
+        fmt = *pre_format;
     } else if (!mongrelkv_detect_format(blob, blob_len, fmt)) {
         err = "unrecognized MongrelKV magic (expected 'MKKV', 'CHSP', or 'MHSP')";
         return false;
@@ -6558,7 +7049,6 @@ static bool mongrelkv_inject_impl(
 
     // Check bounded, tenant-isolated device/native hydrated cache before parsing/dequanting/H2D.
     mongrelkv_hydrated_cache_key hyd_key;
-    const bool use_hyd_cache = hydrated_cache != nullptr && hydrated_cache->max_bytes() > 0u;
     const std::string eff_tenant = opts.tenant_id.empty() ? std::string("default") : opts.tenant_id;
     if (use_hyd_cache) {
         hyd_key.isolation_salt        = mongrelkv_make_isolation_salt(eff_tenant, opts.isolation_salt);
@@ -6569,7 +7059,9 @@ static bool mongrelkv_inject_impl(
         hyd_key.context_geometry_fp   = mongrelkv_context_geometry_fingerprint(model, ctx, delta_pos);
         hyd_key.invalidation_gen      = hydrated_cache->generation();
 
-        if (auto cached = hydrated_cache->lookup(hyd_key)) {
+        auto cached = metadata_only ? hydrated_cache->lookup_hit_only(hyd_key)
+                                    : hydrated_cache->lookup(hyd_key);
+        if (cached) {
             const auto t_inj0 = std::chrono::steady_clock::now();
             if (llama_context_memory_update(ctx, false) < 0) {
                 err = "failed to flush pending memory updates before hydrated snapshot restore";
@@ -6599,6 +7091,19 @@ static bool mongrelkv_inject_impl(
             }
             return true;
         }
+        if (metadata_only) {
+            if (out_need_blob_reload) {
+                *out_need_blob_reload = true;
+            }
+            err = "hydrated MongrelKV snapshot evicted or invalidated before injection";
+            return false;
+        }
+    } else if (metadata_only) {
+        if (out_need_blob_reload) {
+            *out_need_blob_reload = true;
+        }
+        err = "hydrated MongrelKV cache is disabled for metadata-only page";
+        return false;
     } else if (hydrated_cache != nullptr) {
         hydrated_cache->record_disabled_miss();
     }
@@ -7643,8 +8148,8 @@ bool mongrelkv_inject_into_context(
     mongrelkv_inject_options opts;
     opts.pos_offset = pos_offset;
     return mongrelkv_inject_impl(
-            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr,
-            opts, nullptr, out_stats, err, out_kv_full);
+            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr, nullptr,
+            opts, nullptr, out_stats, err, out_kv_full, nullptr);
 }
 
 bool mongrelkv_inject_into_context_ex(
@@ -7659,8 +8164,8 @@ bool mongrelkv_inject_into_context_ex(
         std::string & err,
         bool * out_kv_full) {
     return mongrelkv_inject_impl(
-            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr,
-            opts, hydrated_cache, out_stats, err, out_kv_full);
+            model, ctx, seq_id, blob, blob_len, nullptr, nullptr, nullptr, nullptr,
+            opts, hydrated_cache, out_stats, err, out_kv_full, nullptr);
 }
 
 bool mongrelkv_inject_page_into_context(
@@ -7672,19 +8177,24 @@ bool mongrelkv_inject_page_into_context(
         mongrelkv_hydrated_cache * hydrated_cache,
         mongrelkv_inject_stats * out_stats,
         std::string & err,
-        bool * out_kv_full) {
+        bool * out_kv_full,
+        bool * out_need_blob_reload) {
     mongrelkv_inject_options eff_opts = opts;
     if (eff_opts.tenant_id.empty()) {
         eff_opts.tenant_id = page.tenant_id;
     }
     eff_opts.prevalidated_numeric = eff_opts.prevalidated_numeric || page.numeric_verified;
     const uint32_t * crc_ptr = page.crc32_hex.empty() ? nullptr : &page.crc32;
+    const uint8_t * blob_ptr = page.blob.empty() ? nullptr : page.blob.data();
+    const size_t    blob_len = page.blob.size();
+    const mongrelkv_page_format * fmt_ptr = page.metadata_only ? &page.format : nullptr;
     return mongrelkv_inject_impl(
-            model, ctx, seq_id, page.blob.data(), page.blob.size(),
+            model, ctx, seq_id, blob_ptr, blob_len,
             page.parsed.valid ? &page.parsed : nullptr,
             page.sha256.empty() ? nullptr : &page.sha256,
             crc_ptr,
-            eff_opts, hydrated_cache, out_stats, err, out_kv_full);
+            fmt_ptr,
+            eff_opts, hydrated_cache, out_stats, err, out_kv_full, out_need_blob_reload);
 }
 
 bool mongrelkv_extract_from_context(
