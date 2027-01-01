@@ -18,6 +18,7 @@ Contents:
   - [MXFP4 expert weights](#mxfp4-expert-weights)
 - [Compiled model cache](#compiled-model-cache)
 - [KV cache binding](#kv-cache-binding)
+- [Split graphs (CPU layers)](#split-graphs-cpu-layers)
 - [Static (NPU) path](#static-npu-path)
   - [Cacheless graphs on the NPU](#cacheless-graphs-on-the-npu)
   - [KV-only prefill](#kv-only-prefill)
@@ -55,7 +56,7 @@ ov::InferRequest <----------------------------------------------------------+
 infer() -> recurrent cache rows on the host (CPU) -> ggml tensors
 ```
 
-- `ggml_backend_openvino_device_supports_op()` decides which ops the scheduler gives to the backend. See [Where to change what](#where-to-change-what).
+- `ggml_backend_openvino_device_supports_op()` decides which ops the scheduler gives to the backend. See [Where to change what](#where-to-change-what). On the CPU and the GPU, it rejects the ops of weights that llama.cpp keeps on the CPU: [Split graphs](#split-graphs-cpu-layers).
 - `get_compute_graph()` drops the nodes without the COMPUTE flag. On the dynamic stateless path, it keeps the pure top-k sampling branches. See [Stable multi-slot draft sampling](QWEN-MTP.md#stable-multi-slot-draft-sampling).
 - `ggml_openvino_is_static()` selects the static path: the NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`.
 - `is_naive()` is true for graphs without weights, for example `test-backend-ops` graphs and the `-sm tensor` reductions, and for graphs with fewer than 20 ops. On the dynamic path, a small graph with a weight matmul (a `-sm tensor` part of a layer) uses the model path. `naive_compute()` translates them op by op and compiles them on every call.
@@ -102,7 +103,7 @@ Notes:
 - A device workaround names the plugin defect that it covers. Keep its opt-out variable next to its registration in `pass_registry/<device>.cpp`. `openvino/pass_registry/pipeline.h` states this rule and the pass order.
 - NPU compile properties are not passes. `device/npu_config.cpp` builds them.
 - The backend checks the value of each variable in `env_vars[]` at start. Another `GGML_OPENVINO_*` name gives a warning. Document a user variable in [OPENVINO.md](../../../../docs/backend/OPENVINO.md#configuration) and a developer variable in [OpenVINO-ENV-VARS.md](OpenVINO-ENV-VARS.md).
-- A setting that changes the converted or compiled graph must be part of the cache key, and a translation change can need a new fingerprint version. See [Cache key](#cache-key).
+- A setting that changes the converted or compiled graph must be part of the cache key. See [Cache key](#cache-key).
 - A GPU plugin with the replay fusion pass matches the replay graph. After a change of that graph, check with such a plugin that the fusion still works: [Testing and profiling](QWEN-MTP.md#testing-and-profiling).
 
 ## Source layout
@@ -214,22 +215,27 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 ### In-process caches
 
 - Each backend context keeps its decoders and infer requests by `graph_key` (`utils.h`).
-- `graph_key` holds the node and leaf counts, the names of the first and last nodes, a hash of all node and leaf names, and markers: F32 MatMul precision guards, sampler rows, output flags, weight allocation IDs, the shapes of inputs that another graph of a split model computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
-- On the dynamic path, the key omits the token dimension of external embedding inputs that the decoder marks dynamic.
+- `graph_key` holds the node and leaf counts, the canonical names of the first and last nodes, a hash of all canonical node and leaf names, a hash of the operator parameters that do not change with the batch (`ggml_openvino_n_constant_op_params()`) and of the shapes and allocation IDs of LoRA adapters, and markers: sampler rows, output flags, weight allocation IDs, flat Whisper KV buffers outside the OpenVINO buffer type or in device memory, `flat_kv_cross:<n_kv>` for static flat-KV cross-attention graphs, the shapes of inputs that another graph computes or that the scheduler copies (`split_input_<name>`), and the input shapes of static or unqualified image graphs.
+- On the dynamic path, the key omits the token dimension of external embedding inputs that the decoder marks dynamic and of the inputs that come from another part of a split model. A one-token graph of a split model takes the key of the prompt graph. See [Split graphs](#split-graphs-cpu-layers).
+- A new value of a constant operator parameter, for example another scale of a LoRA adapter, or another adapter, compiles the model again. The cache keeps at most four models that differ only in these parameters (`max_graphs_other_params`).
+- The cache keeps at most 8 static graphs (`max_static_graphs`) and 256 dynamic graphs (`max_dynamic_graphs`), and drops the one that has gone longest unused. An NPU image encoder takes one static graph for each patch grid.
 - `graph_key` does not hold the other external inputs. `GGML_OPENVINO_FULL_GRAPH_KEY=1` adds them, for two graphs that could share a key ([In-process graph cache](OpenVINO-ENV-VARS.md#in-process-graph-cache)).
 - On a miss, the dynamic path looks up the shared compiled-model cache of the process. Its key is the fingerprint when a cache directory is set, otherwise `compiled_graph_key()`: topology, layouts, op parameters, constant extra inputs and weight allocation IDs.
 
 ### Cache entries
 
 ```text
-<dir>/<fingerprint>.blob           compiled model: CPU and GPU blobs hold their weights, NPU blobs are weightless
-<dir>/<fingerprint>.manifest       fingerprint, OpenVINO build, one line per weight, input and output port names
-<dir>/<a>-<b>.weights.bin          NPU: weights file shared by the weightless blobs (<a>, <b>: fingerprints)
-<dir>/<a>-<b>.weights.bin.meta     NPU: size record with a content hash, written after the weights file
+<dir>/<version>/<fingerprint>.blob           compiled model: CPU and GPU blobs hold their weights, NPU blobs are weightless
+<dir>/<version>/<fingerprint>.manifest       fingerprint, OpenVINO build, one line per weight, input and output port names
+<dir>/<version>/<a>-<b>.weights.bin          NPU: weights file shared by the weightless blobs (<a>, <b>: fingerprints)
+<dir>/<version>/<a>-<b>.weights.bin.meta     NPU: size record with a content hash, written after the weights file
 ```
 
+- `<version>` is a hash of the backend's source files and the OpenVINO version. When this subdirectory has no blob yet and `<dir>` holds cached models of other versions, the backend logs a message with their size before it compiles. It does not delete them. This message and the one for a missing cached model use the error level, because `llama-cli` hides warnings by default.
+
 - CPU and GPU: each blob holds its weights, so it can approach the model size for each compiled graph. Import still reads the blob and initializes the device.
-- NPU: weightless blobs plus one shared weights file. Graphs without a KV cache (cacheless graphs) compile without NPUW, so the NPU does not cache them.
+- NPU: weightless blobs plus one shared weights file for graphs with a KV cache and for Whisper encoders with 20 or more attention layers, which compile with NPUW. The other Whisper graphs (conv, cross-attention, smaller encoders) compile without NPUW, and each blob holds its weights.
+- NPU: embedding models and vision encoders are not cached (`has_index_input()`). They have a graph for each token count, so the cache would grow without a limit.
 - NPU: a weightless blob that fails to import is removed with its manifest, and the next run builds it again. An import that runs out of host or device memory keeps the entry, and the error names the blob.
 - Compatible prefill and decode graphs share one blob and manifest. A graph with different ports or incompatible shapes gets an exact entry instead (`compiled_graph_key()` with the disk-cache form).
 - The backend writes the blob and the manifest to temporary files, then renames the blob first and the manifest last. So an interrupted export is not a cache hit.
@@ -240,15 +246,18 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 
 ### Cache key
 
-- `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes a version number, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
+- `ggml_openvino_model_fingerprint()` (`model-cache.cpp`) hashes the backend's source files, the graph signature, the raw values of `cache_settings[]`, a few more variables, the topology and output flags, the weights (source identity), the device, the model parameters, `extra_cfg` and the OpenVINO version.
 - `cache_settings[]` (`model-cache.cpp`) lists the variables whose raw value is part of the key, including set versus unset.
 - `ggml_openvino_model_cache_extra_cfg()` (`utils.cpp`) adds effective values, for example of `GGML_OPENVINO_ENABLE_KV_4D` and of `GGML_OPENVINO_ROPE_SINCOS` (its default depends on the device). On the NPU it also adds the weight layout of `GGML_OPENVINO_NPU_REQUANT_POLICY` and whether `Q8_0` weights stay 8-bit.
 - The fingerprint also holds whether `GGML_OPENVINO_PROFILING` is `2` or more, the value of `GGML_OPENVINO_DEBUG_NODE` and, on GPU, `GGML_OPENVINO_MOE_OP=0` and `GGML_OPENVINO_ENABLE_MXFP4_GATHER_MATMUL=1`.
 - It also holds the effective GDN decompose chunk (`0` when the decomposition is off).
 - For NPU graphs with `GATED_DELTA_NET`, it also holds the GDN q pre-scale factor (`GGML_OPENVINO_GDN_Q_SCALE`, `0` when off). It also holds whether the backend selects the `PLUGIN` compiler for the graph, which it does when neither `GGML_OPENVINO_NPU_COMPILER_TYPE` nor `NPU_COMPILER_TYPE` in `GGML_OPENVINO_NPU_CONFIG` sets the compiler type.
-- NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG` and the other NPU property variables, and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
+- For NPU graphs with a MoE block, it also holds the effective token chunk (`GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK`) and whether the prefill compiles with `NPUW_FUNCALL_ASYNC=NO`.
+- For NPU static graphs, it also holds the output count, the slot count of the recurrent cache and the KV cache types.
+- NPU static graphs also mix `static_cache_base_extra()` (`utils.cpp`) into the key: `GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT`, the `GGML_OPENVINO_KV_SLICE` window base, head-major KV (`GGML_OPENVINO_NPU_KV_ON_DEMAND`), KV-only prefill, the weightless weights bank, `GGML_OPENVINO_NPU_CONFIG`, the other NPU property variables, `GGML_OPENVINO_NPU_ENCODER_CONFIG` (for cacheless graphs only), and `GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED` when set. Decode graphs also hold whether `NPUW_UNFOLD_IREQS` is set (`GGML_OPENVINO_NPU_DECODE_UNFOLD`).
 - Rule: a setting that changes the converted or compiled graph goes into `cache_settings[]` (raw value) or `extra_cfg` (effective value). Otherwise a run with another value imports a wrong blob.
-- Rule: a translation change that makes old blobs wrong for the same key increases the version in `ggml_openvino_model_fingerprint()`. Add a comment line that names the change, as the existing lines do.
+- CMake computes the hash of the source files (`CMakeLists.txt`), and the build runs CMake again when one of them changes. A change in any `.cpp`, `.h` or `.hpp` file of the backend, also in a comment, gives new keys. So the backend does not use a blob that an older version of these files converted, and there is no cache version to increase. The hash does not cover code outside the backend directory, for example ggml or the graph code of llama.cpp.
+- The key holds the operator parameters that do not change with the batch, for example a scale (LoRA adapter), a norm epsilon or the RoPE settings. `ggml_openvino_n_constant_op_params()` (`model-cache.cpp`) lists the exceptions, for example the offset of a `VIEW`. A new operator whose parameters change with the batch needs an entry there, or each batch compiles the model again.
 
 ### Cache-only mode
 
@@ -261,9 +270,10 @@ On the CPU and the NPU, the backend keeps the raw 17-byte blocks, and `MUL_MAT_I
 
 ### Source file identity
 
-- Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings and OpenVINO version. The backend does not read the weight bytes to identify them.
+- Cache entries are identified by file identity, size, modification and change timestamps, tensor offsets, graph structure, settings, backend sources and OpenVINO version. The backend does not read the weight bytes to identify them.
 - Linux uses device and inode; Windows uses volume serial and file index.
 - A weight outside a file mapping (for example with non-mmap loading) has no file identity. A hash of its first and last 4 KiB identifies it.
+- The backend identifies a weight when it is uploaded, also when its buffer is marked as weights only after the upload (whisper.cpp). A weight that was uploaded in parts before that is identified at its first use.
 - In cache-only mode, only small weights (up to 64 MiB) may be outside a file mapping, for example the Bonsai 2 Hadamard matrix that the loader builds in memory. A larger one stops the backend with a hint to use `--load-mode mmap`.
 
 ### Import limits
@@ -291,6 +301,7 @@ Five variables control how the backend binds the attention KV cache. Their value
 - It is on by default. `GGML_OPENVINO_ENABLE_KV_4D=0` turns it off. The GPU plugin updates the 4-D cache in place ([openvino#37569](https://github.com/openvinotoolkit/openvino/pull/37569)).
 - The current eligibility covers one physical stream, including unified KV. It also needs a dynamic, stateless graph that is not split (`GgmlOvDecoder::is_kvcache_4d()`).
 - `-fa off` (transposed V cache) and soft-capped attention (Gemma 2) keep the full-cache layout.
+- An f32 or bf16 cache keeps the sliced layout: the GPU plugin updates only an f16 or 8-bit cache in place. Attention reads a bf16 cache as f16, so values above 65504 become inf.
 - A KV cache read by several layers (Gemma 4 KV sharing) keeps the full-cache layout. The GPU plugin does not read it in place in the 4-D layout, and runs the attention of those layers on its reference SDPA, which is much slower.
 - Explicit split multi-slot KV keeps the full-cache path and can be much slower, even with only one active slot. Unified KV (`--kv-unified`) enables the in-place attention update for multi-slot GPU serving.
 - It does not change recurrent cache handling.
@@ -320,6 +331,32 @@ Five variables control how the backend binds the attention KV cache. Their value
 - Example: at 33,024 GGML rows, the added rounding can expand attention to 40,960 rows for decode or 65,536 for a larger prefill input, subject to the context cap.
 - Added mask columns contain negative infinity.
 
+### Whisper KV cache
+
+- whisper.cpp keeps the K of all layers in one flat 1-D buffer, and the V in another one. A layer writes its new rows with a `CPY` and reads its rows as the K or V of a `FLASH_ATTN_EXT` or unfused `-nfa` `MUL_MAT` attention (which the backend fuses into `ScaledDotProductAttention`).
+- On the stateless dynamic and static paths, `GgmlOvDecoder::detect_flat_kv_patterns()` replaces whole-buffer 1-D scatter/slice with per-layer virtual slices:
+  - Per-layer encoder scratch (`kv_pad`): eliminated from model inputs and outputs completely.
+  - Decoder self-attention (`kv_self`), dynamic GPU: binds the whole slice of each layer (`[1, n_ctx, n_head, head_size]`) as input and output, and one shared `kv_write_indices` input. `StatelessKVFusion` then updates it in place.
+  - Decoder self-attention, dynamic CPU: binds the rows in use as input and only the new rows as output (`_new`). The CPU plugin would copy the whole slice, which holds the rows of all beams.
+  - Decoder self-attention, static NPU: outputs the new rows (`_new`), and the host writes them back. It uses an append mask, KV windows with a base of 256, and prefill sizes of 8, 16, 64 or 256 tokens.
+  - Decoder cross-attention (`kv_cross`): precomputation writes each layer's slice directly (storing `-nfa` transposed-V in token-major layout when OpenVINO owns the buffer). For read-only decoder reads over host-readable OpenVINO buffers (CPU, NPU, and GPU USM host), the backend keeps a pre-transposed copy in attention layout (`[1, n_head, rows, head_size]`, `ggml_openvino_kv_heads_tensor()`) refreshed only after a buffer write.
+- The encoder and the cross-attention graph are compiled for one audio context length (`audio_ctx`). Each backend context keeps their models for the last four lengths (`max_graphs_reading_other` in `utils.h`), and `is_bound_to()` checks flat-KV view geometry so same-arena `audio_ctx` switches rebind cleanly.
+- On the dynamic GPU path, unnamed flat KV buffers are allocated in USM host memory so the plugin binds their slices without a copy. Stateful graphs do not use per-layer flat-KV slices and run the attention on another backend. With `GGML_OPENVINO_ENABLE_FALLBACK=1`, `-nfa` is not supported.
+
+## Split graphs (CPU layers)
+
+`-ngl`, `--n-cpu-moe`, `--cpu-moe`, `-ot` and `--fit` can leave weights in a CPU buffer. The scheduler then cuts the model graph into parts for OpenVINO and for the CPU backend. Commands: [Part of a model on the CPU](COOKBOOK.md#part-of-a-model-on-the-cpu).
+
+- `uses_host_persistent_data()` (`ggml-openvino.cpp`): on the dynamic path, `supports_op` rejects an op that reads a weight outside an OpenVINO buffer. The CPU backend runs this op. Exceptions: the lookup of an embedding table (`GET_ROWS`), `rope_freqs` and `token_types.weight`.
+- An op that reads a KV cache in host memory stays on OpenVINO when its layer has a weight in an OpenVINO buffer. So the attention still runs on the device with `-nkvo`.
+- The static path (NPU) does not use this check. It needs the whole graph, so it also runs the ops that read weights in host memory.
+- `is_host_get_rows_graph()` (`utils.cpp`): when the first layers run on the CPU, the first OpenVINO part can hold only the lookup of the token embeddings (`GET_ROWS`). The backend reads these rows on the host and compiles no model for this part.
+- Each OpenVINO part has its own compiled model. `graph_key` leaves the token count out of the input shapes (`split_input_<name>`), so prompts of different lengths share a model. The token count comes from the ROPE positions. A part without a ROPE op (only recurrent layers, or a model without ROPE such as Nemotron 3) keeps it in the shapes, so each token count has its own compiled model.
+- One-token graphs: the dims of size 1 do not show which one is the token dim. `use_prompt_key_locked()` (`utils.h`) gives such a graph the key of the prompt graph. Prompt and decode then share one compiled model, and the device holds the weights once.
+- `GgmlOvDecoder::has_fixed_split_input()`: an input whose token dim is not known keeps a fixed shape. The model then runs only one token count (`decoder_runtime_ctx::fixed_tokens`), and another count compiles it again.
+- Weight release: the backend keeps the host weights until all parts are compiled (`ggml_openvino_evict_defer_scope`, `hits_since_compile`).
+- `GGML_OPENVINO_LOG_UNSUPPORTED_OPS=1` logs the rejected ops with the reason `host weights or KV cache`.
+
 ## Static (NPU) path
 
 These topics apply to the static path: the NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`. The KV windows of the static path are in [KV windows on the NPU](#kv-windows-on-the-npu).
@@ -328,7 +365,7 @@ These topics apply to the static path: the NPU, or any device with `GGML_OPENVIN
 
 Models without a KV cache (BERT-style embedding and reranking models, embeddinggemma) build attention without one (`is_cacheless_attn` in the model parameters). Qwen3-Embedding and Qwen3-Reranker have a KV cache and take the normal static path. On the NPU the cacheless graphs run on the static path:
 
-- Each graph is a prefill of its whole input. The chunk size is the token count, so each new token count compiles another model. Cacheless graphs compile without NPUW, so the compiled model cache does not store them.
+- Each graph is a prefill of its whole input. The chunk size is the token count, so an input with another token count than the last one compiles again, and the compiled model cache does not store these models. The backend keeps one model, not one for each length: each model holds a copy of the weights. With 20 or more attention layers (`FLASH_ATTN_EXT`, or `SOFT_MAX` fed by `MUL_MAT`), they compile with NPUW unless `GGML_OPENVINO_NPU_ENCODER_CONFIG` sets `NPU_USE_NPUW=NO`.
 - An encoder with learned position embeddings (BERT-style) has no RoPE position input. `find_inp_pos_tensor()` (`utils.cpp`) returns `nullptr`, and the token count comes from the compute parameters (`input_len`).
 - K and V are padded on the token axis up to the mask width (`TAG_NO_CACHE_PAD`, `translate_pad()`). A static graph keeps the padding of the op parameters, because the NPU compiler needs an upper bound for every dimension. The dynamic path takes the padding from the mask at run time.
 - The softmax mask keeps the mask width, and the mask has no KV window (`GgmlOvDecoder::get_graph_input_shape()`).
@@ -357,12 +394,16 @@ On the static path (NPU, or any device with `GGML_OPENVINO_FORCE_STATIC=1`), mod
 
 ## Multimodal
 
-Image input is experimental. Supported models and limits: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations). Commands: [Image input](COOKBOOK.md#image-input).
+Image and audio input is experimental. Supported models and limits: [Known Limitations](../../../../docs/backend/OPENVINO.md#known-limitations). Commands: [Image input](COOKBOOK.md#image-input).
 
 - Qwen3.5 reuses its vision graph across image resolutions. `GgmlOvDecoder::is_dynamic_vision_graph()` accepts the graph: image patches (`IM2COL`), vision RoPE and attention, with only inputs and weights at the graph boundary.
-- Gemma 4 uses resolution-specific encoder graphs. For such graphs, `graph_key` holds the image input shape.
+- Qwen3-VL on the NPU uses the `inp_raw` dimensions in `graph_key` to distinguish patch grids. The encoder has no KV cache and takes all four position planes unchanged. For language model prefill, read each plane at a stride of `inp_pos->ne[0] / 4` and pad it separately.
+- Qwen3-VL 4B emits one row of 10240 floats per image token: the main embedding and three DeepStack features of 2560 floats each. Chunk and pad the full `inp_embd` rows before the `VIEW` operations select the features.
+- With M-RoPE, a 22 x 18 image grid advances the text position by 22 but occupies 396 KV rows. The NPU window must cover the physical K write indices, including on the text steps after the image. The first position plane alone does not give the KV length.
+- Gemma 4 uses resolution-specific encoder graphs. `graph_key` holds the image input shape. On the static path, `GET_ROWS` can read either full plane of the dense 3-D position table, so X and Y use separate indices without a CPU split.
+- In the Gemma 4 language model, an image batch supplies one padding ID to `inp_per_layer_multimodal`. Keep that ID (or its single host-gathered row) fixed across prefill chunks and broadcast its embedding over the image tokens. Ordinary text IDs still advance with the chunk.
 - The small preprocessing graph has no weights. It takes the naive path, which compiles it on every call (`naive_compute()` in `utils.cpp`).
-- Gemma 4 audio input is not enabled. Its preprocessing and Conformer graphs still need dynamic length and block handling, runtime padding, view and state offsets, and compiled-model reuse across input lengths.
+- Audio encoders (for example Gemma 4) read overlapping 1D windows. `is_sliding_window_view()` accepts such a view, and `process_view_input_new()` translates it.
 
 ## Reading graph dumps
 

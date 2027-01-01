@@ -28,6 +28,8 @@ export interface DictationResult {
 export interface BeginDictationOptions {
 	/** Where the text goes, the caret by default */
 	at?: number;
+	/** End of the selection to replace. */
+	to?: number;
 	/** Edits inside the dictated text stay in it, see DictationSpan.keepsEdits */
 	keepsEdits?: boolean;
 }
@@ -68,7 +70,7 @@ export function createDictation(options: DictationOptions) {
 		begin(begin: BeginDictationOptions = {}) {
 			generation++;
 			last = options.getValue();
-			span = new DictationSpan(last, begin.at ?? options.getCaretOffset());
+			span = new DictationSpan(last, begin.at ?? options.getCaretOffset(), begin.to);
 			span.keepsEdits = begin.keepsEdits ?? false;
 			changed();
 		},
@@ -119,7 +121,7 @@ export function createDictation(options: DictationOptions) {
 
 						if (run !== generation) return;
 
-						if (text.trim() || !liveText) write(text);
+						if (text.trim()) write(text);
 					} catch (error) {
 						if (run === generation) options.onError?.(error);
 					}

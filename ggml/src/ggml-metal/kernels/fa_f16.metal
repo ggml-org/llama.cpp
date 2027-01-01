@@ -19,7 +19,7 @@
     bfloat, \
     float,  \
     float,  \
-    bfloat
+    float
 
 typedef decltype(kernel_flash_attn_ext<FA_TYPES, half4x4, 1, dequantize_f16, half4x4, 1, dequantize_f16, 64, 64>) flash_attn_ext_t;
 

@@ -1,6 +1,7 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "gguf.h"
 #include "llama.h"
 #include "speculative.h"
 
@@ -193,12 +194,16 @@ static void test(void) {
         base.n_parallel = 4;
         base.n_outputs_max_per_seq = 8;
         base.n_ubatch = 512;
+        base.moe_cache_size = 1024;
+        base.moe_cache_host_size = 2048;
 
         {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_outputs_max == 4);
             assert(draft.n_outputs_max_per_seq == 1);
             assert(draft.n_ubatch == 512); // inherits the target by default
+            assert(draft.moe_cache_size == 0);
+            assert(draft.moe_cache_host_size == 0);
         }
 
         base.speculative.draft.n_ubatch = 8;
@@ -399,6 +404,37 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        // A metadata-only sidecar exercises auto-detection without downloading weights.
+        const std::string path = "test-arg-parser-dfly.gguf";
+        auto * gguf = gguf_init_empty();
+        gguf_set_val_str(gguf, "general.architecture", "hy_v4_next_dfly");
+        assert(gguf_write_to_file(gguf, path.c_str(), true));
+        gguf_free(gguf);
+
+        auto parse_dfly = [&](std::vector<std::string> args, int32_t n_parallel = -1) {
+            common_params dfly;
+            args.insert(args.begin(), {"binary_name", "-md", path});
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), dfly, LLAMA_EXAMPLE_SERVER));
+            common_models_handler handler{};
+            common_models_handler_apply(handler, dfly);
+            assert(dfly.n_parallel == n_parallel);
+            assert(dfly.speculative.types.back() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY);
+            assert(common_speculative_type_to_str(dfly.speculative.types.back()) == "draft-dfly");
+            return common_speculative_n_max(&dfly.speculative);
+        };
+
+        assert(parse_dfly({}) == 5);
+        assert(parse_dfly({"--spec-type", "draft-dfly", "--spec-draft-n-max", "3"}) == 3);
+        assert_output_limits(512, 4, parse_dfly({"-np", "4", "--spec-draft-n-max", "7"}, 4), 32, 8);
+        try {
+            parse_dfly({"--spec-draft-n-max", "6", "--spec-draft-n-min", "7"});
+            assert(false);
+        } catch (const std::invalid_argument &) {
+        }
+        std::filesystem::remove(path);
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));
@@ -437,6 +473,28 @@ static void test(void) {
     argv = {"binary_name", "-lm", "dio"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+
+    {
+        common_params moe_cache_params;
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "123"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+        assert(moe_cache_params.moe_cache_host_size == 123*1024*1024);
+
+        moe_cache_params = {};
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-host-mib", "123"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-host-mib", "-1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+#if SIZE_MAX == UINT32_MAX
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "4096"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "4096"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
+#endif
+    }
 
     // --moe-cache-fit keeps the arguments that are given
     {

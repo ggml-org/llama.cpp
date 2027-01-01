@@ -132,6 +132,42 @@ static __global__ void k_get_rows_float_vec(
     }
 }
 
+template<typename src0_t, typename dst_t, bool is_1d>
+static __global__ void k_get_rows_float_tiny(
+        const src0_t * src0, const int32_t * src1, dst_t * dst,
+        const int64_t n, const size_t s1, const size_t nb01, const size_t s10,
+        const int64_t ne00, const int64_t ne10, const int64_t ne11,
+        const uint3 ne00_fdv, const uint3 ne10_fdv, const uint3 ne11_fdv,
+        const size_t s2, const size_t s3, const size_t nb02, const size_t nb03, const size_t s11, const size_t s12) {
+    ggml_cuda_pdl_sync();
+    const auto copy_value = [&](int64_t i00, int64_t i10, int64_t i11, int64_t i12) {
+        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+        const src0_t * src0_row = (const src0_t *) ((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03);
+        dst[i10*s1 + i11*s2 + i12*s3 + i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+    };
+
+    if (is_1d || n <= INT_MAX) {
+        const uint32_t i = blockIdx.x*blockDim.x + threadIdx.x;
+        if (i >= (uint32_t) n) {
+            return;
+        }
+        if constexpr (is_1d) {
+            copy_value(0, i, 0, 0);
+        } else {
+            const uint2 dm00 = fast_div_modulo(i, ne00_fdv);
+            const uint2 dm10 = fast_div_modulo(dm00.x, ne10_fdv);
+            const uint2 dm11 = fast_div_modulo(dm10.x, ne11_fdv);
+            copy_value(dm00.y, dm10.y, dm11.y, dm11.x);
+        }
+    } else {
+        for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+            const int64_t row = i / ne00;
+            const int64_t batch = row / ne10;
+            copy_value(i % ne00, row % ne10, batch % ne11, batch / ne11);
+        }
+    }
+}
+
 template<typename grad_t, typename dst_t>
 static __global__ void k_get_rows_back_float(
         const grad_t * __restrict__ grad, const int32_t * __restrict__ rows, dst_t * __restrict__ dst,
@@ -255,6 +291,28 @@ static void get_rows_cuda_float(
 
     GGML_ASSERT(ne12 > 0);
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
+
+    if (ne00 <= 32) {
+        const int64_t n = ne00*ne10*ne11*ne12;
+        if (n == 0) {
+            return;
+        }
+
+        const dim3 block_nums((unsigned int) std::min<int64_t>((n + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE, INT_MAX), 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
+        const bool is_1d = ne00 == 1 && ne11 == 1 && ne12 == 1 && n <= UINT32_MAX;
+        // The intermediate sum in fastdiv() must fit in 32 bits.
+        const bool use_fastdiv = !is_1d && n <= INT_MAX;
+        const auto kernel = is_1d ? k_get_rows_float_tiny<src0_t, dst_t, true> : k_get_rows_float_tiny<src0_t, dst_t, false>;
+        ggml_cuda_kernel_launch(kernel, launch_params,
+            src0_d, src1_d, dst_d, n, s1, nb01, s10, ne00, ne10, ne11,
+            use_fastdiv ? init_fastdiv_values(ne00) : uint3{},
+            use_fastdiv ? init_fastdiv_values(ne10) : uint3{},
+            use_fastdiv ? init_fastdiv_values(ne11) : uint3{},
+            s2, s3, nb02, nb03, s11, s12);
+        return;
+    }
+
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
 
     if constexpr (std::is_same<src0_t, dst_t>::value) {
