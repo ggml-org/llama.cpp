@@ -3799,6 +3799,7 @@ int main() {
                                 constexpr size_t ROW_FLOATS = 1024u;
                                 constexpr size_t N_ROWS     = 9216u; // 9216 * 4096 = 36 MiB
                                 constexpr size_t ROW_BYTES  = ROW_FLOATS * sizeof(float);
+                                constexpr float  COL_STEP   = 1.0f / 2048.0f; // exact binary32 (2^-11): immune to ARM64 -O3 FMA contraction divergence
                                 ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4u, nullptr, true }));
                                 ggml_tensor * t1d = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) ROW_FLOATS, (int64_t) N_ROWS);
                                 ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
@@ -3822,7 +3823,7 @@ int main() {
                                             for (size_t r = 0u; r < row_count; ++r) {
                                                 const float base = (float) (row_start + r) * 0.5f;
                                                 for (size_t c = 0u; c < ROW_FLOATS; ++c) {
-                                                    fdst[r * ROW_FLOATS + c] = base + (float) c * 0.001f;
+                                                    fdst[r * ROW_FLOATS + c] = base + (float) c * COL_STEP;
                                                 }
                                             }
                                             return true;
@@ -3844,8 +3845,8 @@ int main() {
                                 for (size_t r = 0u; r < N_ROWS; ++r) {
                                     const float base = (float) r * 0.5f;
                                     GGML_ASSERT(got[r * ROW_FLOATS + 0u] == base);
-                                    GGML_ASSERT(got[r * ROW_FLOATS + 511u] == base + 511.0f * 0.001f);
-                                    GGML_ASSERT(got[r * ROW_FLOATS + ROW_FLOATS - 1u] == base + (float) (ROW_FLOATS - 1u) * 0.001f);
+                                    GGML_ASSERT(got[r * ROW_FLOATS + 511u] == base + 511.0f * COL_STEP);
+                                    GGML_ASSERT(got[r * ROW_FLOATS + ROW_FLOATS - 1u] == base + (float) (ROW_FLOATS - 1u) * COL_STEP);
                                 }
 
                                 // 11c-4a: fill_tile returning false on tile #2 followed by abort_and_sync() and clean reuse of SAME ring

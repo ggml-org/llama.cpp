@@ -35,6 +35,17 @@
 #define MONGRELKV_HAVE_X86_INTRINSICS 0
 #endif
 
+#if !defined(MONGRELKV_DISABLE_HW_SIMD) && \
+    defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && \
+    (defined(__LITTLE_ENDIAN__) || \
+     (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+      __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#include <arm_acle.h>
+#define MONGRELKV_HAVE_ARM64_CRC32 1
+#else
+#define MONGRELKV_HAVE_ARM64_CRC32 0
+#endif
+
 #if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__)) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #if defined(__linux__)
@@ -6682,6 +6693,7 @@ std::string mongrelkv_sha256_hex(const void * data, size_t len) {
 
 namespace {
 
+#if !MONGRELKV_HAVE_ARM64_CRC32
 struct crc32_slicing8_tables {
     uint32_t t[8][256];
 };
@@ -6705,11 +6717,44 @@ constexpr crc32_slicing8_tables make_crc32_slicing8_tables() {
 }
 
 static constexpr crc32_slicing8_tables k_crc32_tables = make_crc32_slicing8_tables();
+#endif
 
 uint32_t crc32_update_slicing8(uint32_t c, const uint8_t * p, size_t len) noexcept {
     if (!p || len == 0u) {
         return c;
     }
+#if MONGRELKV_HAVE_ARM64_CRC32
+    while (len > 0u && (reinterpret_cast<uintptr_t>(p) & 7u) != 0u) {
+        c = __crc32b(c, *p);
+        ++p;
+        --len;
+    }
+    while (len >= 8u) {
+        uint64_t w = 0u;
+        std::memcpy(&w, p, sizeof(w));
+        c = __crc32d(c, w);
+        p   += 8u;
+        len -= 8u;
+    }
+    if (len >= 4u) {
+        uint32_t w = 0u;
+        std::memcpy(&w, p, sizeof(w));
+        c = __crc32w(c, w);
+        p   += 4u;
+        len -= 4u;
+    }
+    if (len >= 2u) {
+        uint16_t w = 0u;
+        std::memcpy(&w, p, sizeof(w));
+        c = __crc32h(c, w);
+        p   += 2u;
+        len -= 2u;
+    }
+    if (len > 0u) {
+        c = __crc32b(c, *p);
+    }
+    return c;
+#else
     const bool le = host_is_little_endian();
 
     while (len >= 8u) {
@@ -6740,6 +6785,7 @@ uint32_t crc32_update_slicing8(uint32_t c, const uint8_t * p, size_t len) noexce
         --len;
     }
     return c;
+#endif
 }
 
 void compute_blob_digests(
