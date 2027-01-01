@@ -974,7 +974,7 @@ std::vector<uint32_t> llama_kv_cache_dsv4::state_rows(llama_seq_id seq_id) const
             if (cells.is_empty(i) || (seq_id != -1 && !cells.seq_has(i, seq_id))) {
                 continue;
             }
-            if (seq_id != -1 && llama_hparams::is_masked_swa(hparams_raw.n_swa, hparams_raw.swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id))) {
+            if (seq_id != -1 && !swa->get_swa_keep_all() && llama_hparams::is_masked_swa(hparams_raw.n_swa, hparams_raw.swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id))) {
                 continue;
             }
             res.push_back(s*swa->get_size() + i);
