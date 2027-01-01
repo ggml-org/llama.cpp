@@ -1126,7 +1126,7 @@ static int execute_op(struct htp_ops_context * octx) {
     return HTP_STATUS_NO_SUPPORT;
 }
 
-static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct htp_buf_desc *b) {
+static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct htp_buf_desc *b) {
     if (b->fd == ctx->shm.fd) {
         b->base = ctx->shm.base;
         return true;
@@ -1138,7 +1138,7 @@ static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct 
         struct htp_mmap *m = ctx->mmap + i;
         if (m->size && m->fd == b->fd && m->flags == b->flags) {
             b->base   = m->base;
-            *m_reuse |= (1 << i);
+            *m_reuse |= UINT64_C(1) << i;
             return true;
         }
     }
@@ -1185,7 +1185,8 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
 }
 
 static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
-    uint32_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
+    static_assert(HTP_MAX_MMAPS <= 64, "m_reuse needs one bit per mapping");
+    uint64_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
     uint32_t b_reuse = 0; // buf reuse count
 
     uint64_t m_vmem  = 0; // mapped vmem
@@ -1204,8 +1205,10 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
 
     if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
 
-    // See how much vmem we have mmaped right now
+    // Extended mappings use slots but do not count against the vmem limit.
+    uint32_t occupied = 0;
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+        occupied += ctx->mmap[i].size != 0;
         if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
             m_vmem += ctx->mmap[i].size;
         }
@@ -1214,10 +1217,10 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
     FARF(HIGH, "prep-bufs : pass1 mmap-vmem %zu extra-vmem %zu max-vmem %zu : n-bufs %u b-reuse %u",
             (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
 
-    if ((m_vmem + e_vmem) > ctx->max_vmem) {
+    if (m_vmem + e_vmem > ctx->max_vmem || n_bufs - b_reuse > HTP_MAX_MMAPS - occupied) {
         // Drop unused mappings
         for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
-            bool used = m_reuse & (1<<i);
+            bool used = (m_reuse & (UINT64_C(1) << i)) != 0;
             if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
                 drop_mmap(ctx, ctx->mmap + i);
             }
