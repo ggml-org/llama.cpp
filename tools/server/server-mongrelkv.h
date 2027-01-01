@@ -356,6 +356,25 @@ private:
 // Release any cached buffers retained in the bounded direct-I/O read buffer pool.
 void mongrelkv_release_io_blob_pool() noexcept;
 
+struct mongrelkv_capture_workspace_stats {
+    size_t   pooled_entries = 0;
+    size_t   pooled_bytes   = 0;
+    uint64_t acquisitions   = 0;
+    uint64_t reuses         = 0;
+    uint64_t fresh_allocs   = 0;
+};
+
+// Bounded reusable uninitialized FP32 capture workspace pool controls & diagnostics.
+// Conservative default pool budget is min(mongrelkv_max_decoded_bytes(), 4 GiB on 64-bit / 256 MiB on 32-bit).
+// Overridable via LLAMA_MONGRELKV_CAPTURE_WORKSPACE_BYTES (strict base-10 bytes; 0 disables pooling while still
+// using uninitialized direct allocations without upfront zero-fill; oversized valid decimal values saturate to
+// MONGRELKV_HARD_MAX_DECODED_BYTES = 8 GiB on 64-bit / 256 MiB on 32-bit).
+void   mongrelkv_release_capture_workspace_pool() noexcept;
+void   mongrelkv_set_capture_workspace_pool_bytes_override(int64_t max_bytes) noexcept;
+size_t mongrelkv_capture_workspace_pool_budget_bytes() noexcept;
+size_t mongrelkv_parse_capture_workspace_bytes_env(const char * raw, size_t default_bytes, size_t hard_cap) noexcept;
+mongrelkv_capture_workspace_stats mongrelkv_get_capture_workspace_stats() noexcept;
+
 struct mongrelkv_stored_page {
     std::string           tenant_id;
     std::string           handle;
@@ -594,6 +613,11 @@ bool mongrelkv_chsp_encode(
         std::vector<uint8_t> & out_blob,
         std::string & err);
 
+bool mongrelkv_chsp_encode(
+        const mongrelkv_chsp_encode_input & inp,
+        mongrelkv_byte_buf & out_blob,
+        std::string & err);
+
 // Strict fail-closed MHSP v1/v2 (Qwen4) parser, validator, and encoder.
 bool mongrelkv_mhsp_parse(
         const uint8_t * data,
@@ -608,6 +632,11 @@ bool mongrelkv_mhsp_validate_numeric(
 bool mongrelkv_mhsp_encode(
         const mongrelkv_mhsp_encode_input & inp,
         std::vector<uint8_t> & out_blob,
+        std::string & err);
+
+bool mongrelkv_mhsp_encode(
+        const mongrelkv_mhsp_encode_input & inp,
+        mongrelkv_byte_buf & out_blob,
         std::string & err);
 
 // Apply RoPE position shift by delta_pos in FP64 -> FP32 matching ggml_rope_ext (theta_j = delta_pos * freq_scale * rope_base^(-2*j / rope_dim) / factor_j, skipping pairs with freq_factors[j] >= 1e20).
@@ -633,6 +662,14 @@ bool mongrelkv_encode_v2(
         uint32_t n_tokens,
         const std::vector<mongrelkv_layer_encode_input> & layers,
         std::vector<uint8_t> & out_blob,
+        std::string & err);
+
+bool mongrelkv_encode_v2(
+        uint8_t scope_id,
+        uint16_t n_kv_heads,
+        uint32_t n_tokens,
+        const std::vector<mongrelkv_layer_encode_input> & layers,
+        mongrelkv_byte_buf & out_blob,
         std::string & err);
 
 // Runtime-dispatched hardware-accelerated SHA-256 (x86_64 SHA-NI / ARM64 SHA2) with vendor/hash fallback.
@@ -1157,6 +1194,46 @@ bool mongrelkv_extract_from_context(
         std::vector<uint8_t> & out_blob,
         mongrelkv_page_summary * out_summary,
         std::string & err);
+
+bool mongrelkv_extract_from_context(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        mongrelkv_byte_buf & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err);
+
+// Extract a live sequence's state directly from an already-synchronized llama_memory_t handle
+// (used internally by mongrelkv_extract_from_context() and focused unit tests; optional
+// vocab_size_override is only consulted when model has no loaded vocabulary, e.g. synthetic test models).
+bool mongrelkv_extract_from_memory(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        uint32_t n_ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        std::vector<uint8_t> & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err,
+        uint32_t vocab_size_override = 0u);
+
+bool mongrelkv_extract_from_memory(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        uint32_t n_ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        mongrelkv_byte_buf & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err,
+        uint32_t vocab_size_override = 0u);
 
 // Thread-safe, bounded, namespace-partitioned in-memory store for resident MongrelKV pages (supports MKKV v1/v2, CHSP v1/v2, and MHSP v1/v2).
 // Note: tenant_id partitions handles into logical namespaces within a trusted single-service deployment; llama-server's API key authorizes access to the service rather than binding independent per-tenant authentication principals.

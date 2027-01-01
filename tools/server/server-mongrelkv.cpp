@@ -1888,17 +1888,68 @@ bool decode_f32_wire_slice(const uint8_t * data, size_t n_elems, std::vector<flo
     return true;
 }
 
-bool encode_f32_wire_slice_to_buf(const std::vector<float> & src, uint8_t * dst, const char * what, std::string & err) {
-    const size_t n = src.size();
-    const float * p = src.data();
+struct f32_span {
+    const float * data = nullptr;
+    size_t        size = 0u;
+};
+
+struct encode_out_target {
+    uint8_t * (*allocate)(void * ctx, size_t total_bytes, size_t max_blob, std::string & err);
+    void      (*commit)(void * ctx, size_t total_bytes) noexcept;
+    void      (*abort)(void * ctx) noexcept;
+    void *    ctx = nullptr;
+};
+
+struct encode_out_guard {
+    encode_out_target target;
+    bool              committed = false;
+    ~encode_out_guard() noexcept {
+        if (!committed && target.abort) {
+            target.abort(target.ctx);
+        }
+    }
+};
+
+static uint8_t * vec_encode_target_allocate(void * ctx, size_t total_bytes, size_t /*max_blob*/, std::string & err) {
+    auto * vec = static_cast<std::vector<uint8_t> *>(ctx);
+    try {
+        vec->resize(total_bytes);
+    } catch (const std::bad_alloc &) {
+        vec->clear();
+        err = "out of memory allocating encoded MongrelKV blob";
+        return nullptr;
+    }
+    return total_bytes > 0u ? vec->data() : nullptr;
+}
+
+static void vec_encode_target_commit(void * /*ctx*/, size_t /*total_bytes*/) noexcept {}
+
+static void vec_encode_target_abort(void * ctx) noexcept {
+    static_cast<std::vector<uint8_t> *>(ctx)->clear();
+}
+
+static encode_out_target make_vec_encode_target(std::vector<uint8_t> & out_blob) noexcept {
+    return encode_out_target{
+        &vec_encode_target_allocate,
+        &vec_encode_target_commit,
+        &vec_encode_target_abort,
+        &out_blob
+    };
+}
+
+bool encode_f32_wire_slice_to_buf(const float * p, size_t n, uint8_t * dst, const char * what, std::string & err) {
+    if (n == 0u) {
+        return true;
+    }
+    if (!p || !dst) {
+        err = std::string(what) + " null FP32 pointer";
+        return false;
+    }
     for (size_t i = 0; i < n; ++i) {
         if (!std::isfinite(p[i])) {
             err = std::string(what) + " contains non-finite FP32 value";
             return false;
         }
-    }
-    if (n == 0u) {
-        return true;
     }
     if (host_is_little_endian()) {
         std::memcpy(dst, p, n * sizeof(float));
@@ -4138,53 +4189,76 @@ bool mongrelkv_chsp_validate_numeric(const mongrelkv_chsp_parsed & parsed, std::
     }, err);
 }
 
-bool mongrelkv_chsp_encode(
-        const mongrelkv_chsp_encode_input & inp,
-        std::vector<uint8_t> & out_blob,
+namespace {
+
+struct chsp_encode_views {
+    const mongrelkv_hybrid_envelope * envelope        = nullptr;
+    const mongrelkv_chsp_header *     header          = nullptr;
+    mongrelkv_hybrid_rec_quant        rec_quant       = MONGRELKV_REC_FP32;
+    std::vector<f32_span>             mamba_conv;
+    std::vector<f32_span>             mamba_ssm;
+    std::vector<f32_span>             attn_k;
+    std::vector<f32_span>             attn_v;
+    f32_span                          last_hidden;
+    const std::vector<uint8_t> *      attn_k_sim_bits = nullptr;
+    const std::vector<uint8_t> *      attn_v_sim_bits = nullptr;
+};
+
+static bool chsp_encode_views_impl(
+        const chsp_encode_views & inp,
+        encode_out_target out_target,
         std::string & err) {
-    out_blob.clear();
+    encode_out_guard guard{out_target, false};
+    if (!inp.envelope || !inp.header) {
+        err = "CHSP encode null envelope or header";
+        return false;
+    }
+    const auto & env_in = *inp.envelope;
+    const auto & h      = *inp.header;
     uint16_t ver = 0, flags = 0;
     if (!hybrid_rec_wire_version_flags(inp.rec_quant, ver, flags)) {
         err = "CHSP invalid recurrent quantization kind";
         return false;
     }
-    if (inp.envelope.n_pos == 0u || inp.envelope.tmax == 0u || inp.envelope.n_pos > inp.envelope.tmax) {
+    if (env_in.n_pos == 0u || env_in.tmax == 0u || env_in.n_pos > env_in.tmax) {
         err = "CHSP invalid n_pos / tmax";
         return false;
     }
-    if (inp.header.position_contract.size() > std::numeric_limits<uint16_t>::max() ||
-        inp.header.layer_pattern.size() > std::numeric_limits<uint16_t>::max()) {
+    if (h.position_contract.size() > std::numeric_limits<uint16_t>::max() ||
+        h.layer_pattern.size() > std::numeric_limits<uint16_t>::max()) {
         err = "CHSP metadata string exceeds u16 length";
         return false;
     }
-    if (!validate_chsp_metadata(inp.header.position_contract, inp.header.layer_pattern, inp.header.n_mamba, inp.header.n_attn, err)) {
+    if (!validate_chsp_metadata(h.position_contract, h.layer_pattern, h.n_mamba, h.n_attn, err)) {
         return false;
     }
     size_t conv_el = 0, ssm_el = 0, attn_bytes = 0, attn_f32_pair = 0;
-    if (!chsp_header_geometry(inp.header, inp.envelope.n_pos, conv_el, ssm_el, attn_bytes, attn_f32_pair, err)) {
+    if (!chsp_header_geometry(h, env_in.n_pos, conv_el, ssm_el, attn_bytes, attn_f32_pair, err)) {
         return false;
     }
-    if (inp.mamba_conv_f32.size() != inp.header.n_mamba ||
-        inp.mamba_ssm_f32.size()  != inp.header.n_mamba ||
-        inp.attn_k_f32.size()     != inp.header.n_attn  ||
-        inp.attn_v_f32.size()     != inp.header.n_attn  ||
-        inp.last_hidden_f32.size() != inp.header.hidden) {
+    if (inp.mamba_conv.size()  != h.n_mamba ||
+        inp.mamba_ssm.size()   != h.n_mamba ||
+        inp.attn_k.size()      != h.n_attn  ||
+        inp.attn_v.size()      != h.n_attn  ||
+        inp.last_hidden.size   != h.hidden) {
         err = "CHSP encode input vector counts mismatch header";
         return false;
     }
-    if ((!inp.attn_k_sim_bits.empty() && inp.attn_k_sim_bits.size() != inp.header.n_attn) ||
-        (!inp.attn_v_sim_bits.empty() && inp.attn_v_sim_bits.size() != inp.header.n_attn)) {
+    const bool has_k_sim = inp.attn_k_sim_bits != nullptr && !inp.attn_k_sim_bits->empty();
+    const bool has_v_sim = inp.attn_v_sim_bits != nullptr && !inp.attn_v_sim_bits->empty();
+    if ((has_k_sim && inp.attn_k_sim_bits->size() != h.n_attn) ||
+        (has_v_sim && inp.attn_v_sim_bits->size() != h.n_attn)) {
         err = "CHSP encode sim_bits vector counts mismatch n_attn";
         return false;
     }
-    for (uint32_t i = 0; i < inp.header.n_attn; ++i) {
-        const uint8_t kb = inp.attn_k_sim_bits.empty() ? 0u : inp.attn_k_sim_bits[i];
-        const uint8_t vb = inp.attn_v_sim_bits.empty() ? 0u : inp.attn_v_sim_bits[i];
+    for (uint32_t i = 0; i < h.n_attn; ++i) {
+        const uint8_t kb = has_k_sim ? (*inp.attn_k_sim_bits)[i] : 0u;
+        const uint8_t vb = has_v_sim ? (*inp.attn_v_sim_bits)[i] : 0u;
         if ((kb != 0u && kb != 4u && kb != 8u) || (vb != 0u && vb != 4u && vb != 8u)) {
             err = "CHSP encode unsupported group32 sim_bits";
             return false;
         }
-        if ((kb != 0u || vb != 0u) && (inp.header.head_dim == 0u || (inp.header.head_dim % 32u) != 0u)) {
+        if ((kb != 0u || vb != 0u) && (h.head_dim == 0u || (h.head_dim % 32u) != 0u)) {
             err = "CHSP encode unaligned head_dim for group32 simulation";
             return false;
         }
@@ -4194,15 +4268,15 @@ bool mongrelkv_chsp_encode(
     const size_t max_blob    = mongrelkv_max_blob_bytes();
     const size_t max_decoded = mongrelkv_max_decoded_bytes();
     const size_t fh_len = MONGRELKV_CHSP_FIXED_HEADER_BYTES +
-                          inp.header.position_contract.size() +
-                          inp.header.layer_pattern.size();
+                          h.position_contract.size() +
+                          h.layer_pattern.size();
     size_t hdr_bytes_est = 0, last_hidden_b = 0;
     size_t exp_mamba_layer = 0, exp_total_mamba = 0, exp_total_attn = 0, exp_total = 0;
     if (add_overflow(MONGRELKV_HYBRID_ENVELOPE_BYTES, fh_len, hdr_bytes_est) ||
-        !checked_byte_len({inp.header.hidden, 4u}, max_decoded, last_hidden_b) ||
+        !checked_byte_len({h.hidden, 4u}, max_decoded, last_hidden_b) ||
         !checked_byte_len({conv_el + ssm_el, 4u}, max_decoded, exp_mamba_layer) ||
-        !checked_byte_len({inp.header.n_mamba, exp_mamba_layer}, max_decoded, exp_total_mamba) ||
-        !checked_byte_len({inp.header.n_attn, attn_f32_pair}, max_decoded, exp_total_attn) ||
+        !checked_byte_len({h.n_mamba, exp_mamba_layer}, max_decoded, exp_total_mamba) ||
+        !checked_byte_len({h.n_attn, attn_f32_pair}, max_decoded, exp_total_attn) ||
         add_overflow(hdr_bytes_est, exp_total_mamba, exp_total) ||
         add_overflow(exp_total, exp_total_attn, exp_total) ||
         add_overflow(exp_total, last_hidden_b, exp_total) ||
@@ -4212,7 +4286,6 @@ bool mongrelkv_chsp_encode(
     }
 
     std::vector<uint8_t> fh;
-    const auto & h = inp.header;
     write_u32_le(fh, h.hidden);
     write_u32_le(fh, h.n_mamba);
     write_u32_le(fh, h.n_attn);
@@ -4270,7 +4343,7 @@ bool mongrelkv_chsp_encode(
     };
 
     for (uint32_t i = 0; i < h.n_mamba; ++i) {
-        if (inp.mamba_conv_f32[i].size() != conv_el || inp.mamba_ssm_f32[i].size() != ssm_el) {
+        if (inp.mamba_conv[i].size != conv_el || inp.mamba_ssm[i].size != ssm_el) {
             err = "CHSP encode mamba layer element count mismatch";
             return false;
         }
@@ -4280,11 +4353,11 @@ bool mongrelkv_chsp_encode(
         }
     }
     const size_t attn_elems =
-            static_cast<size_t>(inp.envelope.n_pos) *
+            static_cast<size_t>(env_in.n_pos) *
             static_cast<size_t>(h.n_kv_heads) *
             static_cast<size_t>(h.head_dim);
     for (uint32_t i = 0; i < h.n_attn; ++i) {
-        if (inp.attn_k_f32[i].size() != attn_elems || inp.attn_v_f32[i].size() != attn_elems) {
+        if (inp.attn_k[i].size != attn_elems || inp.attn_v[i].size != attn_elems) {
             err = "CHSP encode attention KV element count mismatch";
             return false;
         }
@@ -4294,6 +4367,10 @@ bool mongrelkv_chsp_encode(
             size_t bytes_accum = 0;
             while (off < attn_elems) {
                 const size_t cnt = std::min(MONGRELKV_PARALLEL_CHUNK_ELEMS, attn_elems - off);
+                if (h.kv_type == MONGRELKV_HYBRID_KV_Q8_0 && (cnt % 32u) != 0u) {
+                    err = "CHSP encode attention KV unaligned for Q8_0";
+                    return false;
+                }
                 const size_t chunk_bytes = (h.kv_type == MONGRELKV_HYBRID_KV_Q8_0) ? ((cnt / 32u) * 34u) : (cnt * 2u);
                 if (!push_task_and_adv(kind, i, off, cnt, chunk_bytes)) {
                     return false;
@@ -4323,8 +4400,10 @@ bool mongrelkv_chsp_encode(
         return false;
     }
 
-    out_blob.resize(total);
-    uint8_t * base = out_blob.data();
+    uint8_t * base = out_target.allocate(out_target.ctx, total, max_blob, err);
+    if (!base) {
+        return false;
+    }
     std::memcpy(base + MONGRELKV_HYBRID_ENVELOPE_BYTES, fh.data(), fh.size());
 
     const size_t total_work =
@@ -4336,33 +4415,32 @@ bool mongrelkv_chsp_encode(
         uint8_t * dst  = base + t.out_off;
         switch (t.kind) {
             case chsp_enc_task::MAMBA_CONV:
-                return encode_f32_wire_slice_to_buf(inp.mamba_conv_f32[t.idx], dst, "CHSP conv_state", lerr);
+                return encode_f32_wire_slice_to_buf(
+                        inp.mamba_conv[t.idx].data, inp.mamba_conv[t.idx].size, dst, "CHSP conv_state", lerr);
             case chsp_enc_task::MAMBA_SSM:
-                return encode_recurrent_state_to_buf(inp.mamba_ssm_f32[t.idx].data(), ssm_el, inp.rec_quant, dst, lerr);
+                return encode_recurrent_state_to_buf(inp.mamba_ssm[t.idx].data, ssm_el, inp.rec_quant, dst, lerr);
             case chsp_enc_task::ATTN_K: {
-                const uint8_t sb = inp.attn_k_sim_bits.empty() ? 0u : inp.attn_k_sim_bits[t.idx];
+                const uint8_t sb = has_k_sim ? (*inp.attn_k_sim_bits)[t.idx] : 0u;
                 return mongrelkv_encode_hybrid_kv_fused(
-                        inp.attn_k_f32[t.idx].data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, sb, dst, "CHSP attn K", lerr);
+                        inp.attn_k[t.idx].data + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, sb, dst, "CHSP attn K", lerr);
             }
             case chsp_enc_task::ATTN_V: {
-                const uint8_t sb = inp.attn_v_sim_bits.empty() ? 0u : inp.attn_v_sim_bits[t.idx];
+                const uint8_t sb = has_v_sim ? (*inp.attn_v_sim_bits)[t.idx] : 0u;
                 return mongrelkv_encode_hybrid_kv_fused(
-                        inp.attn_v_f32[t.idx].data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, sb, dst, "CHSP attn V", lerr);
+                        inp.attn_v[t.idx].data + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, sb, dst, "CHSP attn V", lerr);
             }
         }
         return false;
     }, err);
     if (!enc_ok) {
-        out_blob.clear();
         return false;
     }
 
-    if (!encode_f32_wire_slice_to_buf(inp.last_hidden_f32, base + last_hidden_off, "CHSP last_hidden", err)) {
-        out_blob.clear();
+    if (!encode_f32_wire_slice_to_buf(inp.last_hidden.data, inp.last_hidden.size, base + last_hidden_off, "CHSP last_hidden", err)) {
         return false;
     }
 
-    mongrelkv_hybrid_envelope env = inp.envelope;
+    mongrelkv_hybrid_envelope env = env_in;
     std::memcpy(env.magic, MONGRELKV_CHSP_MAGIC, 4);
     env.version       = ver;
     env.flags         = flags;
@@ -4374,7 +4452,43 @@ bool mongrelkv_chsp_encode(
     env_bytes.reserve(MONGRELKV_HYBRID_ENVELOPE_BYTES);
     write_hybrid_envelope(env_bytes, env);
     std::memcpy(base, env_bytes.data(), env_bytes.size());
+
+    out_target.commit(out_target.ctx, total);
+    guard.committed = true;
     return true;
+}
+
+static chsp_encode_views make_chsp_encode_views(const mongrelkv_chsp_encode_input & inp) {
+    chsp_encode_views v;
+    v.envelope        = &inp.envelope;
+    v.header          = &inp.header;
+    v.rec_quant       = inp.rec_quant;
+    v.attn_k_sim_bits = &inp.attn_k_sim_bits;
+    v.attn_v_sim_bits = &inp.attn_v_sim_bits;
+    v.mamba_conv.reserve(inp.mamba_conv_f32.size());
+    for (const auto & s : inp.mamba_conv_f32) { v.mamba_conv.push_back({s.data(), s.size()}); }
+    v.mamba_ssm.reserve(inp.mamba_ssm_f32.size());
+    for (const auto & s : inp.mamba_ssm_f32)  { v.mamba_ssm.push_back({s.data(), s.size()}); }
+    v.attn_k.reserve(inp.attn_k_f32.size());
+    for (const auto & s : inp.attn_k_f32)     { v.attn_k.push_back({s.data(), s.size()}); }
+    v.attn_v.reserve(inp.attn_v_f32.size());
+    for (const auto & s : inp.attn_v_f32)     { v.attn_v.push_back({s.data(), s.size()}); }
+    v.last_hidden = {inp.last_hidden_f32.data(), inp.last_hidden_f32.size()};
+    return v;
+}
+
+} // namespace
+
+bool mongrelkv_chsp_encode(
+        const mongrelkv_chsp_encode_input & inp,
+        std::vector<uint8_t> & out_blob,
+        std::string & err) {
+    encode_out_target target = make_vec_encode_target(out_blob);
+    encode_out_guard  guard{target, false};
+    const chsp_encode_views v = make_chsp_encode_views(inp);
+    const bool ok = chsp_encode_views_impl(v, target, err);
+    guard.committed = ok;
+    return ok;
 }
 
 // --------------------------------------------------------------------------- MHSP v1 / v2 (Qwen4) parse / validate / encode
@@ -4721,29 +4835,60 @@ bool mongrelkv_mhsp_validate_numeric(const mongrelkv_mhsp_parsed & parsed, std::
     }, err);
 }
 
-bool mongrelkv_mhsp_encode(
-        const mongrelkv_mhsp_encode_input & inp,
-        std::vector<uint8_t> & out_blob,
+namespace {
+
+struct mhsp_layer_encode_view {
+    mongrelkv_mhsp_layer_row row;
+    f32_span                 k;
+    f32_span                 v;
+    f32_span                 idx_ring;
+    f32_span                 idx_pooled;
+    f32_span                 gdn_conv;
+    f32_span                 gdn_state;
+    uint8_t                  k_sim_bits = 0u;
+    uint8_t                  v_sim_bits = 0u;
+};
+
+struct mhsp_encode_views {
+    const mongrelkv_hybrid_envelope * envelope  = nullptr;
+    const mongrelkv_mhsp_header *     header    = nullptr;
+    mongrelkv_hybrid_rec_quant        rec_quant = MONGRELKV_REC_INT8_G32;
+    std::vector<mhsp_layer_encode_view> layers;
+    f32_span                          ple_conv;
+    const int32_t *                   tok_hist   = nullptr;
+    size_t                            n_tok_hist = 0u;
+    f32_span                          last_h_nextn;
+};
+
+static bool mhsp_encode_views_impl(
+        const mhsp_encode_views & inp,
+        encode_out_target out_target,
         std::string & err) {
-    out_blob.clear();
+    encode_out_guard guard{out_target, false};
+    if (!inp.envelope || !inp.header) {
+        err = "MHSP encode null envelope or header";
+        return false;
+    }
+    const auto & env_in = *inp.envelope;
+    const auto & h      = *inp.header;
     uint16_t ver = 0, flags = 0;
     if (!hybrid_rec_wire_version_flags(inp.rec_quant, ver, flags)) {
         err = "MHSP invalid recurrent quantization kind";
         return false;
     }
-    if (inp.envelope.n_pos == 0u || inp.envelope.tmax == 0u || inp.envelope.n_pos > inp.envelope.tmax) {
+    if (env_in.n_pos == 0u || env_in.tmax == 0u || env_in.n_pos > env_in.tmax) {
         err = "MHSP invalid n_pos / tmax";
         return false;
     }
     size_t kv_bytes = 0, kv_f32_pair = 0, ring_el = 0, conv_el = 0, state_el = 0, ple_el = 0, nextn_el = 0;
-    if (!mhsp_header_geometry(inp.header, inp.envelope.n_pos, kv_bytes, kv_f32_pair, ring_el, conv_el, state_el, ple_el, nextn_el, err)) {
+    if (!mhsp_header_geometry(h, env_in.n_pos, kv_bytes, kv_f32_pair, ring_el, conv_el, state_el, ple_el, nextn_el, err)) {
         return false;
     }
-    const auto & h = inp.header;
     if (inp.layers.size() != static_cast<size_t>(h.n_layers) + static_cast<size_t>(h.has_mtp) ||
-        inp.ple_conv_f32.size() != ple_el ||
-        inp.tok_hist.size() != inp.envelope.n_pos ||
-        inp.last_h_nextn_f32.size() != nextn_el) {
+        inp.ple_conv.size != ple_el ||
+        inp.n_tok_hist != env_in.n_pos ||
+        (!inp.tok_hist && inp.n_tok_hist > 0u) ||
+        inp.last_h_nextn.size != nextn_el) {
         err = "MHSP encode input sizes mismatch header";
         return false;
     }
@@ -4762,7 +4907,7 @@ bool mongrelkv_mhsp_encode(
             err = "MHSP encode layer row unknown presence bits";
             return false;
         }
-        if (r.pool_stride == 0u || r.n_pool != inp.envelope.n_pos / r.pool_stride) {
+        if (r.pool_stride == 0u || r.n_pool != env_in.n_pos / r.pool_stride) {
             err = "MHSP encode layer row invalid pool_stride or n_pool";
             return false;
         }
@@ -4870,7 +5015,7 @@ bool mongrelkv_mhsp_encode(
     fh.push_back(h.reserved);
 
     const size_t kv_elems =
-            static_cast<size_t>(inp.envelope.n_pos) *
+            static_cast<size_t>(env_in.n_pos) *
             static_cast<size_t>(h.n_kv_heads) *
             static_cast<size_t>(h.head_dim);
 
@@ -4906,7 +5051,7 @@ bool mongrelkv_mhsp_encode(
     for (size_t li = 0; li < inp.layers.size(); ++li) {
         const auto & l = inp.layers[li];
         if ((l.row.presence & MONGRELKV_MHSP_PRESENCE_KV) != 0u) {
-            if (l.k_f32.size() != kv_elems || l.v_f32.size() != kv_elems) {
+            if (l.k.size != kv_elems || l.v.size != kv_elems) {
                 err = "MHSP encode KV element count mismatch";
                 return false;
             }
@@ -4916,6 +5061,10 @@ bool mongrelkv_mhsp_encode(
                 size_t bytes_accum = 0;
                 while (off < kv_elems) {
                     const size_t cnt = std::min(MONGRELKV_PARALLEL_CHUNK_ELEMS, kv_elems - off);
+                    if (h.kv_type == MONGRELKV_HYBRID_KV_Q8_0 && (cnt % 32u) != 0u) {
+                        err = "MHSP encode KV unaligned for Q8_0";
+                        return false;
+                    }
                     const size_t chunk_bytes = (h.kv_type == MONGRELKV_HYBRID_KV_Q8_0) ? ((cnt / 32u) * 34u) : (cnt * 2u);
                     if (!push_task_and_adv(kind, li, off, cnt, chunk_bytes)) {
                         return false;
@@ -4934,7 +5083,7 @@ bool mongrelkv_mhsp_encode(
         const auto & l = inp.layers[li];
         if ((l.row.presence & MONGRELKV_MHSP_PRESENCE_INDEXER) != 0u) {
             const size_t pooled_el = static_cast<size_t>(l.row.n_pool) * static_cast<size_t>(h.idx_hd);
-            if (l.idx_ring_f32.size() != ring_el || l.idx_pooled_f32.size() != pooled_el) {
+            if (l.idx_ring.size != ring_el || l.idx_pooled.size != pooled_el) {
                 err = "MHSP encode indexer element count mismatch";
                 return false;
             }
@@ -4953,7 +5102,7 @@ bool mongrelkv_mhsp_encode(
     for (size_t li = 0; li < inp.layers.size(); ++li) {
         const auto & l = inp.layers[li];
         if ((l.row.presence & MONGRELKV_MHSP_PRESENCE_CONV) != 0u) {
-            if (l.gdn_conv_f32.size() != conv_el) {
+            if (l.gdn_conv.size != conv_el) {
                 err = "MHSP encode GDN conv element count mismatch";
                 return false;
             }
@@ -4967,7 +5116,7 @@ bool mongrelkv_mhsp_encode(
             }
         }
         if ((l.row.presence & MONGRELKV_MHSP_PRESENCE_GDN) != 0u) {
-            if (l.gdn_state_f32.size() != state_el) {
+            if (l.gdn_state.size != state_el) {
                 err = "MHSP encode GDN state element count mismatch";
                 return false;
             }
@@ -4979,21 +5128,16 @@ bool mongrelkv_mhsp_encode(
 
     size_t ple_bytes = 0, tok_bytes = 0, nextn_bytes = 0;
     if (!checked_byte_len({ple_el, 4u}, max_blob, ple_bytes) ||
-        !checked_byte_len({inp.tok_hist.size(), 4u}, max_blob, tok_bytes) ||
+        !checked_byte_len({inp.n_tok_hist, 4u}, max_blob, tok_bytes) ||
         !checked_byte_len({nextn_el, 4u}, max_blob, nextn_bytes)) {
         err = "MHSP encode tail size overflow";
         return false;
     }
-    const size_t ple_off = header_bytes + pay_off;
-    if (!adv_pay(ple_bytes)) {
-        return false;
-    }
-    const size_t tok_off = header_bytes + pay_off;
-    if (!adv_pay(tok_bytes)) {
-        return false;
-    }
-    const size_t nextn_off = header_bytes + pay_off;
-    if (!adv_pay(nextn_bytes)) {
+    size_t ple_off = 0, tok_off = 0, nextn_off = 0;
+    if (add_overflow(header_bytes, pay_off, ple_off) || !adv_pay(ple_bytes) ||
+        add_overflow(header_bytes, pay_off, tok_off) || !adv_pay(tok_bytes) ||
+        add_overflow(header_bytes, pay_off, nextn_off) || !adv_pay(nextn_bytes)) {
+        err = "MHSP encoded payload size overflow";
         return false;
     }
 
@@ -5026,8 +5170,10 @@ bool mongrelkv_mhsp_encode(
         return false;
     }
 
-    out_blob.resize(total);
-    uint8_t * base = out_blob.data();
+    uint8_t * base = out_target.allocate(out_target.ctx, total, max_blob, err);
+    if (!base) {
+        return false;
+    }
     std::memcpy(base + MONGRELKV_HYBRID_ENVELOPE_BYTES, fh.data(), fh.size());
 
     uint8_t * row_p = base + header_bytes;
@@ -5060,35 +5206,32 @@ bool mongrelkv_mhsp_encode(
         switch (t.kind) {
             case mhsp_enc_task::KV_K:
                 return mongrelkv_encode_hybrid_kv_fused(
-                        l.k_f32.data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, l.k_sim_bits, dst, "MHSP QSA K", lerr);
+                        l.k.data + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, l.k_sim_bits, dst, "MHSP QSA K", lerr);
             case mhsp_enc_task::KV_V:
                 return mongrelkv_encode_hybrid_kv_fused(
-                        l.v_f32.data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, l.v_sim_bits, dst, "MHSP QSA V", lerr);
+                        l.v.data + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, l.v_sim_bits, dst, "MHSP QSA V", lerr);
             case mhsp_enc_task::IDX_RING:
-                return encode_f32_wire_slice_to_buf(l.idx_ring_f32, dst, "MHSP indexer ring", lerr);
+                return encode_f32_wire_slice_to_buf(l.idx_ring.data, l.idx_ring.size, dst, "MHSP indexer ring", lerr);
             case mhsp_enc_task::IDX_POOL:
-                return encode_f32_wire_slice_to_buf(l.idx_pooled_f32, dst, "MHSP indexer pooled", lerr);
+                return encode_f32_wire_slice_to_buf(l.idx_pooled.data, l.idx_pooled.size, dst, "MHSP indexer pooled", lerr);
             case mhsp_enc_task::GDN_CONV:
-                return encode_f32_wire_slice_to_buf(l.gdn_conv_f32, dst, "MHSP GDN conv", lerr);
+                return encode_f32_wire_slice_to_buf(l.gdn_conv.data, l.gdn_conv.size, dst, "MHSP GDN conv", lerr);
             case mhsp_enc_task::GDN_STATE:
-                return encode_recurrent_state_to_buf(l.gdn_state_f32.data(), state_el, inp.rec_quant, dst, lerr);
+                return encode_recurrent_state_to_buf(l.gdn_state.data, state_el, inp.rec_quant, dst, lerr);
         }
         return false;
     }, err);
     if (!enc_ok) {
-        out_blob.clear();
         return false;
     }
 
-    if (!encode_f32_wire_slice_to_buf(inp.ple_conv_f32, base + ple_off, "MHSP ple_conv", err)) {
-        out_blob.clear();
+    if (!encode_f32_wire_slice_to_buf(inp.ple_conv.data, inp.ple_conv.size, base + ple_off, "MHSP ple_conv", err)) {
         return false;
     }
     uint8_t * tok_dst = base + tok_off;
-    for (size_t i = 0; i < inp.tok_hist.size(); ++i) {
+    for (size_t i = 0; i < inp.n_tok_hist; ++i) {
         const int32_t tok = inp.tok_hist[i];
         if (tok < 0 || static_cast<uint64_t>(tok) >= static_cast<uint64_t>(h.vocab)) {
-            out_blob.clear();
             err = "MHSP encode tok_hist token out of vocab range";
             return false;
         }
@@ -5099,12 +5242,11 @@ bool mongrelkv_mhsp_encode(
         tok_dst[i * 4u + 3u] = static_cast<uint8_t>((u >> 24) & 0xFFu);
     }
     const auto tok_sha = mongrelkv_sha256(base + tok_off, tok_bytes);
-    if (!encode_f32_wire_slice_to_buf(inp.last_h_nextn_f32, base + nextn_off, "MHSP last_h_nextn", err)) {
-        out_blob.clear();
+    if (!encode_f32_wire_slice_to_buf(inp.last_h_nextn.data, inp.last_h_nextn.size, base + nextn_off, "MHSP last_h_nextn", err)) {
         return false;
     }
 
-    mongrelkv_hybrid_envelope env = inp.envelope;
+    mongrelkv_hybrid_envelope env = env_in;
     std::memcpy(env.magic, MONGRELKV_MHSP_MAGIC, 4);
     env.version             = ver;
     env.flags               = flags;
@@ -5117,7 +5259,50 @@ bool mongrelkv_mhsp_encode(
     env_bytes.reserve(MONGRELKV_HYBRID_ENVELOPE_BYTES);
     write_hybrid_envelope(env_bytes, env);
     std::memcpy(base, env_bytes.data(), env_bytes.size());
+
+    out_target.commit(out_target.ctx, total);
+    guard.committed = true;
     return true;
+}
+
+static mhsp_encode_views make_mhsp_encode_views(const mongrelkv_mhsp_encode_input & inp) {
+    mhsp_encode_views v;
+    v.envelope     = &inp.envelope;
+    v.header       = &inp.header;
+    v.rec_quant    = inp.rec_quant;
+    v.ple_conv     = {inp.ple_conv_f32.data(), inp.ple_conv_f32.size()};
+    v.tok_hist     = inp.tok_hist.data();
+    v.n_tok_hist   = inp.tok_hist.size();
+    v.last_h_nextn = {inp.last_h_nextn_f32.data(), inp.last_h_nextn_f32.size()};
+    v.layers.reserve(inp.layers.size());
+    for (const auto & l : inp.layers) {
+        mhsp_layer_encode_view lv;
+        lv.row        = l.row;
+        lv.k          = {l.k_f32.data(),          l.k_f32.size()};
+        lv.v          = {l.v_f32.data(),          l.v_f32.size()};
+        lv.idx_ring   = {l.idx_ring_f32.data(),   l.idx_ring_f32.size()};
+        lv.idx_pooled = {l.idx_pooled_f32.data(), l.idx_pooled_f32.size()};
+        lv.gdn_conv   = {l.gdn_conv_f32.data(),   l.gdn_conv_f32.size()};
+        lv.gdn_state  = {l.gdn_state_f32.data(),  l.gdn_state_f32.size()};
+        lv.k_sim_bits = l.k_sim_bits;
+        lv.v_sim_bits = l.v_sim_bits;
+        v.layers.push_back(lv);
+    }
+    return v;
+}
+
+} // namespace
+
+bool mongrelkv_mhsp_encode(
+        const mongrelkv_mhsp_encode_input & inp,
+        std::vector<uint8_t> & out_blob,
+        std::string & err) {
+    encode_out_target target = make_vec_encode_target(out_blob);
+    encode_out_guard  guard{target, false};
+    const mhsp_encode_views v = make_mhsp_encode_views(inp);
+    const bool ok = mhsp_encode_views_impl(v, target, err);
+    guard.committed = ok;
+    return ok;
 }
 
 bool mongrelkv_rebase_rope_f32(
@@ -5428,6 +5613,7 @@ void mongrelkv_set_limits_override(size_t max_blob_bytes, size_t max_decoded_byt
     g_mkkv_max_blob_override.store(clamped_blob, std::memory_order_release);
     g_mkkv_max_decoded_override.store(clamped_dec, std::memory_order_release);
     mongrelkv_release_io_blob_pool();
+    mongrelkv_release_capture_workspace_pool();
 }
 
 void mongrelkv_set_allow_mla_int4_override(int mode) {
@@ -5647,24 +5833,16 @@ size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed) {
     return total;
 }
 
-bool mongrelkv_encode_v2(
+namespace {
+
+static bool encode_v2_impl(
         uint8_t scope_id,
         uint16_t n_kv_heads,
         uint32_t n_tokens,
         const std::vector<mongrelkv_layer_encode_input> & layers,
-        std::vector<uint8_t> & out_blob,
+        encode_out_target out_target,
         std::string & err) {
-    out_blob.clear();
-    bool ok = false;
-    struct clear_on_error_guard {
-        std::vector<uint8_t> & buf;
-        bool & ok;
-        ~clear_on_error_guard() {
-            if (!ok) {
-                buf.clear();
-            }
-        }
-    } guard { out_blob, ok };
+    encode_out_guard guard{out_target, false};
 
     const size_t max_blob        = mongrelkv_max_blob_bytes();
     const size_t max_decoded     = mongrelkv_max_decoded_bytes();
@@ -5788,8 +5966,10 @@ bool mongrelkv_encode_v2(
         }
     }
 
-    out_blob.resize(total_wire_bytes);
-    uint8_t * base = out_blob.data();
+    uint8_t * base = out_target.allocate(out_target.ctx, total_wire_bytes, max_blob, err);
+    if (!base) {
+        return false;
+    }
 
     // Canonical 20-byte MKKV v2 header.
     std::memcpy(base, MONGRELKV_MAGIC, 4u);
@@ -5872,8 +6052,21 @@ bool mongrelkv_encode_v2(
         return false;
     }
 
-    ok = true;
+    out_target.commit(out_target.ctx, total_wire_bytes);
+    guard.committed = true;
     return true;
+}
+
+} // namespace
+
+bool mongrelkv_encode_v2(
+        uint8_t scope_id,
+        uint16_t n_kv_heads,
+        uint32_t n_tokens,
+        const std::vector<mongrelkv_layer_encode_input> & layers,
+        std::vector<uint8_t> & out_blob,
+        std::string & err) {
+    return encode_v2_impl(scope_id, n_kv_heads, n_tokens, layers, make_vec_encode_target(out_blob), err);
 }
 
 bool mongrelkv_model_is_compatible(const struct llama_model * model) {
@@ -7901,6 +8094,413 @@ void mongrelkv_byte_buf::clear() noexcept {
 
 void mongrelkv_release_io_blob_pool() noexcept {
     get_io_blob_pool_registry().retire();
+}
+
+namespace {
+
+static uint8_t * byte_buf_encode_target_allocate(void * ctx, size_t total_bytes, size_t max_blob, std::string & err) {
+    auto * buf = static_cast<mongrelkv_byte_buf *>(ctx);
+    if (!mongrelkv_byte_buf_io_access::allocate_for_io(*buf, total_bytes, /*exact_only=*/false, max_blob)) {
+        err = "out of memory allocating encoded MongrelKV blob";
+        return nullptr;
+    }
+    return total_bytes > 0u ? mongrelkv_byte_buf_io_access::mutable_data(*buf) : nullptr;
+}
+
+static void byte_buf_encode_target_commit(void * ctx, size_t total_bytes) noexcept {
+    mongrelkv_byte_buf_io_access::commit_io(*static_cast<mongrelkv_byte_buf *>(ctx), total_bytes);
+}
+
+static void byte_buf_encode_target_abort(void * ctx) noexcept {
+    static_cast<mongrelkv_byte_buf *>(ctx)->clear();
+}
+
+static encode_out_target make_byte_buf_encode_target(mongrelkv_byte_buf & out_blob) noexcept {
+    return encode_out_target{
+        &byte_buf_encode_target_allocate,
+        &byte_buf_encode_target_commit,
+        &byte_buf_encode_target_abort,
+        &out_blob
+    };
+}
+
+static std::atomic<int64_t> g_capture_workspace_pool_bytes_override{-1};
+
+struct capture_f32_pool_entry {
+    std::unique_ptr<float[]> ptr;
+    size_t                   cap_elems = 0u;
+};
+
+struct capture_f32_pool_state {
+    static constexpr size_t k_min_entry_bytes = 1u * 1024u * 1024u;
+    static constexpr size_t k_max_entries     = 2u;
+
+    std::mutex                                        mu;
+    std::array<capture_f32_pool_entry, k_max_entries> entries{};
+    size_t                                            count       = 0u;
+    size_t                                            total_bytes = 0u;
+    bool                                              retired     = false;
+
+    static size_t budget_bytes() noexcept {
+        // Conservative default cap (4 GiB on 64-bit, 256 MiB on 32-bit) keeps idle retention bounded
+        // by active decoded limits while covering 2.26 GiB Qwen3 8K workspaces; explicit env/override
+        // can raise up to MONGRELKV_HARD_MAX_DECODED_BYTES (8 GiB on 64-bit / 256 MiB on 32-bit).
+        const size_t default_cap = (sizeof(size_t) >= 8)
+                ? static_cast<size_t>(4096ULL * 1024ULL * 1024ULL)
+                : static_cast<size_t>(256u * 1024u * 1024u);
+        const size_t hard_cap = MONGRELKV_HARD_MAX_DECODED_BYTES;
+        const int64_t ov = g_capture_workspace_pool_bytes_override.load(std::memory_order_acquire);
+        if (ov >= 0) {
+            const uint64_t uov = static_cast<uint64_t>(ov);
+            return uov >= static_cast<uint64_t>(hard_cap) ? hard_cap : static_cast<size_t>(uov);
+        }
+        const size_t def_budget = std::min(mongrelkv_max_decoded_bytes(), default_cap);
+        return mongrelkv_parse_capture_workspace_bytes_env(
+                std::getenv("LLAMA_MONGRELKV_CAPTURE_WORKSPACE_BYTES"), def_budget, hard_cap);
+    }
+
+    bool try_acquire(
+            size_t needed_elems,
+            size_t budget,
+            std::unique_ptr<float[]> & out_ptr,
+            size_t & out_cap_elems) noexcept {
+        if (needed_elems == 0u || needed_elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return false;
+        }
+        const size_t needed_bytes = needed_elems * sizeof(float);
+        if (needed_bytes < k_min_entry_bytes || budget == 0u || needed_bytes > budget) {
+            return false;
+        }
+        const size_t slack_elems = std::min<size_t>(
+                needed_elems / 4u, (64u * 1024u * 1024u) / sizeof(float));
+        const size_t budget_elems = budget / sizeof(float);
+        size_t max_accept_elems = (needed_elems <= std::numeric_limits<size_t>::max() - slack_elems)
+                ? (needed_elems + slack_elems)
+                : std::numeric_limits<size_t>::max();
+        if (max_accept_elems > budget_elems) {
+            max_accept_elems = budget_elems;
+        }
+        if (max_accept_elems < needed_elems) {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lk(mu);
+        if (retired) {
+            return false;
+        }
+        size_t best_idx = count;
+        for (size_t i = 0u; i < count; ++i) {
+            const size_t c = entries[i].cap_elems;
+            if (c >= needed_elems && c <= max_accept_elems) {
+                if (best_idx == count || c < entries[best_idx].cap_elems) {
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_idx == count) {
+            return false;
+        }
+        out_ptr       = std::move(entries[best_idx].ptr);
+        out_cap_elems = entries[best_idx].cap_elems;
+        total_bytes  -= out_cap_elems * sizeof(float);
+        for (size_t i = best_idx + 1u; i < count; ++i) {
+            entries[i - 1u] = std::move(entries[i]);
+        }
+        entries[count - 1u] = {};
+        --count;
+        return true;
+    }
+
+    void recycle(std::unique_ptr<float[]> && ptr, size_t cap_elems) noexcept {
+        if (!ptr || cap_elems == 0u || cap_elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return;
+        }
+        const size_t cap_bytes = cap_elems * sizeof(float);
+        if (cap_bytes < k_min_entry_bytes) {
+            return;
+        }
+        std::array<std::unique_ptr<float[]>, k_max_entries> to_drop{};
+        size_t n_drop = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!retired) {
+                const size_t budget = budget_bytes();
+                if (cap_bytes <= budget) {
+                    while (count > 0u && (count >= k_max_entries || total_bytes > budget - cap_bytes)) {
+                        total_bytes -= entries[0].cap_elems * sizeof(float);
+                        to_drop[n_drop++] = std::move(entries[0].ptr);
+                        for (size_t i = 1u; i < count; ++i) {
+                            entries[i - 1u] = std::move(entries[i]);
+                        }
+                        entries[count - 1u] = {};
+                        --count;
+                    }
+                    if (count < k_max_entries && total_bytes <= budget - cap_bytes) {
+                        entries[count] = capture_f32_pool_entry{std::move(ptr), cap_elems};
+                        ++count;
+                        total_bytes += cap_bytes;
+                    }
+                }
+            }
+        }
+        // Evicted buffers (`to_drop`) and any unaccepted/post-retirement `ptr` are destroyed outside `mu`.
+    }
+
+    void retire() noexcept {
+        std::array<capture_f32_pool_entry, k_max_entries> dropped{};
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            retired = true;
+            dropped.swap(entries);
+            count       = 0u;
+            total_bytes = 0u;
+        }
+        // `dropped` is destroyed outside `mu`.
+    }
+};
+
+struct capture_f32_pool_registry {
+    std::mutex                             mu;
+    std::shared_ptr<capture_f32_pool_state> current;
+    std::atomic<uint64_t>                  acquisitions{0u};
+    std::atomic<uint64_t>                  reuses{0u};
+    std::atomic<uint64_t>                  fresh_allocs{0u};
+
+    std::shared_ptr<capture_f32_pool_state> acquire() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!current) {
+            try {
+                current = std::make_shared<capture_f32_pool_state>();
+            } catch (...) {
+                return nullptr;
+            }
+        }
+        return current;
+    }
+
+    std::shared_ptr<capture_f32_pool_state> peek() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        return current;
+    }
+
+    void retire() noexcept {
+        std::shared_ptr<capture_f32_pool_state> old_pool;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            old_pool = std::move(current);
+        }
+        if (old_pool) {
+            old_pool->retire();
+        }
+    }
+};
+
+static capture_f32_pool_registry & get_capture_f32_pool_registry() noexcept {
+    static capture_f32_pool_registry reg;
+    return reg;
+}
+
+// Move-only uninitialized FP32 workspace slab with bounded thread-safe pooling.
+// Eliminates upfront zero-fill of multi-hundred-MiB/multi-GiB staging vectors during extraction.
+class capture_f32_buf {
+public:
+    capture_f32_buf() = default;
+    ~capture_f32_buf() noexcept { clear(); }
+
+    capture_f32_buf(const capture_f32_buf &) = delete;
+    capture_f32_buf & operator=(const capture_f32_buf &) = delete;
+
+    capture_f32_buf(capture_f32_buf && other) noexcept
+        : ptr_(std::move(other.ptr_)),
+          size_elems_(other.size_elems_),
+          cap_elems_(other.cap_elems_),
+          pool_eligible_(other.pool_eligible_),
+          pool_ref_(std::move(other.pool_ref_)) {
+        other.size_elems_    = 0u;
+        other.cap_elems_     = 0u;
+        other.pool_eligible_ = false;
+    }
+
+    capture_f32_buf & operator=(capture_f32_buf && other) noexcept {
+        if (this != &other) {
+            clear();
+            ptr_                 = std::move(other.ptr_);
+            size_elems_          = other.size_elems_;
+            cap_elems_           = other.cap_elems_;
+            pool_eligible_       = other.pool_eligible_;
+            pool_ref_            = std::move(other.pool_ref_);
+            other.size_elems_    = 0u;
+            other.cap_elems_     = 0u;
+            other.pool_eligible_ = false;
+        }
+        return *this;
+    }
+
+    bool allocate(size_t n_elems) noexcept {
+        clear();
+        if (n_elems == 0u) {
+            return true;
+        }
+        if (n_elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+            return false;
+        }
+        const size_t n_bytes = n_elems * sizeof(float);
+        auto & reg = get_capture_f32_pool_registry();
+        reg.acquisitions.fetch_add(1u, std::memory_order_relaxed);
+
+        const size_t budget = capture_f32_pool_state::budget_bytes();
+        if (n_bytes >= capture_f32_pool_state::k_min_entry_bytes && budget > 0u && n_bytes <= budget) {
+            auto pool = reg.acquire();
+            std::unique_ptr<float[]> recycled;
+            size_t cap = 0u;
+            if (pool && pool->try_acquire(n_elems, budget, recycled, cap)) {
+                ptr_           = std::move(recycled);
+                size_elems_    = n_elems;
+                cap_elems_     = cap;
+                pool_eligible_ = true;
+                pool_ref_      = pool;
+                reg.reuses.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            std::unique_ptr<float[]> fresh(new (std::nothrow) float[n_elems]);
+            if (!fresh) {
+                return false;
+            }
+            ptr_           = std::move(fresh);
+            size_elems_    = n_elems;
+            cap_elems_     = n_elems;
+            pool_eligible_ = (pool != nullptr);
+            if (pool) {
+                pool_ref_ = pool;
+            }
+            reg.fresh_allocs.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+
+        std::unique_ptr<float[]> fresh(new (std::nothrow) float[n_elems]);
+        if (!fresh) {
+            return false;
+        }
+        ptr_           = std::move(fresh);
+        size_elems_    = n_elems;
+        cap_elems_     = n_elems;
+        pool_eligible_ = false;
+        pool_ref_.reset();
+        reg.fresh_allocs.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    void clear() noexcept {
+        if (ptr_ && pool_eligible_) {
+            if (auto pool = pool_ref_.lock()) {
+                pool->recycle(std::move(ptr_), cap_elems_);
+            }
+        }
+        ptr_.reset();
+        size_elems_    = 0u;
+        cap_elems_     = 0u;
+        pool_eligible_ = false;
+        pool_ref_.reset();
+    }
+
+    float * data() noexcept { return ptr_.get(); }
+    const float * data() const noexcept { return ptr_.get(); }
+    size_t size() const noexcept { return size_elems_; }
+
+private:
+    std::unique_ptr<float[]>               ptr_;
+    size_t                                 size_elems_    = 0u;
+    size_t                                 cap_elems_     = 0u;
+    bool                                   pool_eligible_ = false;
+    std::weak_ptr<capture_f32_pool_state>  pool_ref_;
+};
+
+} // namespace
+
+size_t mongrelkv_parse_capture_workspace_bytes_env(const char * raw, size_t default_bytes, size_t hard_cap) noexcept {
+    if (!raw || *raw == '\0') {
+        return default_bytes;
+    }
+    size_t val = 0u;
+    bool saturated = false;
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(raw); *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return default_bytes;
+        }
+        if (!saturated) {
+            const size_t d = static_cast<size_t>(*p - '0');
+            if (val > (hard_cap - d) / 10u) {
+                val       = hard_cap;
+                saturated = true;
+            } else {
+                val = val * 10u + d;
+            }
+        }
+    }
+    return val;
+}
+
+size_t mongrelkv_capture_workspace_pool_budget_bytes() noexcept {
+    return capture_f32_pool_state::budget_bytes();
+}
+
+void mongrelkv_release_capture_workspace_pool() noexcept {
+    get_capture_f32_pool_registry().retire();
+}
+
+void mongrelkv_set_capture_workspace_pool_bytes_override(int64_t max_bytes) noexcept {
+    g_capture_workspace_pool_bytes_override.store(max_bytes < 0 ? -1 : max_bytes, std::memory_order_release);
+    mongrelkv_release_capture_workspace_pool();
+}
+
+mongrelkv_capture_workspace_stats mongrelkv_get_capture_workspace_stats() noexcept {
+    mongrelkv_capture_workspace_stats st;
+    auto & reg = get_capture_f32_pool_registry();
+    st.acquisitions = reg.acquisitions.load(std::memory_order_relaxed);
+    st.reuses       = reg.reuses.load(std::memory_order_relaxed);
+    st.fresh_allocs = reg.fresh_allocs.load(std::memory_order_relaxed);
+    if (auto pool = reg.peek()) {
+        std::lock_guard<std::mutex> lk(pool->mu);
+        if (!pool->retired) {
+            st.pooled_entries = pool->count;
+            st.pooled_bytes   = pool->total_bytes;
+        }
+    }
+    return st;
+}
+
+bool mongrelkv_chsp_encode(
+        const mongrelkv_chsp_encode_input & inp,
+        mongrelkv_byte_buf & out_blob,
+        std::string & err) {
+    encode_out_target target = make_byte_buf_encode_target(out_blob);
+    encode_out_guard  guard{target, false};
+    const chsp_encode_views v = make_chsp_encode_views(inp);
+    const bool ok = chsp_encode_views_impl(v, target, err);
+    guard.committed = ok;
+    return ok;
+}
+
+bool mongrelkv_mhsp_encode(
+        const mongrelkv_mhsp_encode_input & inp,
+        mongrelkv_byte_buf & out_blob,
+        std::string & err) {
+    encode_out_target target = make_byte_buf_encode_target(out_blob);
+    encode_out_guard  guard{target, false};
+    const mhsp_encode_views v = make_mhsp_encode_views(inp);
+    const bool ok = mhsp_encode_views_impl(v, target, err);
+    guard.committed = ok;
+    return ok;
+}
+
+bool mongrelkv_encode_v2(
+        uint8_t scope_id,
+        uint16_t n_kv_heads,
+        uint32_t n_tokens,
+        const std::vector<mongrelkv_layer_encode_input> & layers,
+        mongrelkv_byte_buf & out_blob,
+        std::string & err) {
+    return encode_v2_impl(scope_id, n_kv_heads, n_tokens, layers, make_byte_buf_encode_target(out_blob), err);
 }
 
 namespace {
@@ -10282,35 +10882,32 @@ bool mongrelkv_inject_page_into_context(
             eff_opts, hydrated_cache, out_stats, err, out_kv_full, out_need_blob_reload);
 }
 
-bool mongrelkv_extract_from_context(
+namespace {
+
+static bool mongrelkv_extract_from_memory_impl(
         const struct llama_model * model,
-        struct llama_context * ctx,
+        llama_memory_t mem,
+        uint32_t n_ctx,
         llama_seq_id seq_id,
         uint32_t n_tokens,
         const std::string & quant_preset,
         const std::vector<llama_token> & prefix_tokens,
-        std::vector<uint8_t> & out_blob,
+        encode_out_target out_target,
         mongrelkv_page_summary * out_summary,
-        std::string & err) {
-    out_blob.clear();
+        std::string & err,
+        uint32_t vocab_size_override = 0u) {
+    encode_out_guard out_guard{out_target, false};
     if (out_summary) {
         *out_summary = {};
     }
-    if (!model || !ctx || n_tokens == 0u) {
+    if (!model || !mem || n_tokens == 0u) {
         err = "invalid arguments to mongrelkv_extract_from_context";
         return false;
     }
-    llama_memory_t mem = llama_get_memory(ctx);
     if (!llama_memory_supports_sparse_kv(mem)) {
         err = "model memory backend does not support sparse KV extraction";
         return false;
     }
-
-    if (llama_context_memory_update(ctx, false) < 0) {
-        err = "failed to flush pending memory updates before extraction";
-        return false;
-    }
-    llama_synchronize(ctx);
 
     // -----------------------------------------------------------------------
     // 1. Pure-attention MKKV v2 extraction (Bolt fa_5_11_17_23 or generic_global)
@@ -10373,33 +10970,42 @@ bool mongrelkv_extract_from_context(
         }
         const uint16_t n_kv_heads = static_cast<uint16_t>(n_kv_heads_u32);
         const uint16_t head_dim   = static_cast<uint16_t>(head_dim_u32);
-        size_t th = 0, elems = 0;
-        if (mul_overflow(n_tokens, n_kv_heads, th) || mul_overflow(th, head_dim, elems)) {
+        const size_t   n_extract  = global_lids.size();
+        const size_t   planes     = is_mla ? 1u : 2u;
+        size_t th = 0, elems = 0, n_plane_layers = 0, total_slab_elems = 0;
+        if (mul_overflow(n_tokens, n_kv_heads, th) ||
+            mul_overflow(th, head_dim, elems) ||
+            mul_overflow(n_extract, planes, n_plane_layers) ||
+            mul_overflow(n_plane_layers, elems, total_slab_elems)) {
             err = "MKKV extraction element count overflow";
             return false;
         }
         const size_t max_decoded = mongrelkv_max_decoded_bytes();
         size_t total_decoded_bytes = 0;
-        if (!checked_byte_len({global_lids.size(), n_tokens, n_kv_heads, head_dim, (is_mla ? 1u : 2u) * sizeof(float)},
+        if (!checked_byte_len({n_extract, n_tokens, n_kv_heads, head_dim, planes * sizeof(float)},
                               max_decoded, total_decoded_bytes)) {
             err = "MKKV extraction expanded FP32 KV size exceeds decoded memory budget";
             return false;
         }
 
-        const size_t n_extract = global_lids.size();
         std::vector<mongrelkv_quant> layer_quants;
         if (!mongrelkv_resolve_mkkv_extract_quants(is_mla, is_bolt_fa4, n_extract, quant_preset, layer_quants, err)) {
             return false;
         }
 
-        std::vector<std::vector<float>> k_bufs(n_extract, std::vector<float>(elems));
-        std::vector<std::vector<float>> v_bufs;
-        if (!is_mla) {
-            v_bufs.assign(n_extract, std::vector<float>(elems));
+        // Single contiguous uninitialized FP32 workspace slab (zero upfront zero-fill, pooled across captures).
+        capture_f32_buf workspace;
+        if (!workspace.allocate(total_slab_elems)) {
+            err = "out of memory allocating MKKV capture workspace";
+            return false;
         }
+        float * slab = workspace.data();
+
         std::vector<llama_kv_layer_mut_view> mviews(n_extract);
         for (size_t i = 0; i < n_extract; ++i) {
-            mviews[i] = {global_lids[i], n_kv_heads, head_dim, k_bufs[i].data(), is_mla ? nullptr : v_bufs[i].data()};
+            float * kp = slab + (i * planes) * elems;
+            float * vp = is_mla ? nullptr : (kp + elems);
+            mviews[i] = {global_lids[i], n_kv_heads, head_dim, kp, vp};
         }
         if (llama_memory_seq_extract_sparse_kv(
                 mem, seq_id, 0, n_tokens, mviews.data(), static_cast<uint32_t>(n_extract)) != 0) {
@@ -10408,11 +11014,12 @@ bool mongrelkv_extract_from_context(
         }
         std::vector<mongrelkv_layer_encode_input> enc(n_extract);
         for (size_t i = 0; i < n_extract; ++i) {
-            enc[i] = {global_lids[i], head_dim, layer_quants[i], k_bufs[i].data(), is_mla ? nullptr : v_bufs[i].data()};
+            enc[i] = {global_lids[i], head_dim, layer_quants[i], mviews[i].k_f32, mviews[i].v_f32};
         }
-        if (!mongrelkv_encode_v2(scope_id, n_kv_heads, n_tokens, enc, out_blob, err)) {
+        if (!encode_v2_impl(scope_id, n_kv_heads, n_tokens, enc, out_target, err)) {
             return false;
         }
+        out_guard.committed = true;
         if (out_summary) {
             out_summary->format        = MONGRELKV_FORMAT_MKKV;
             out_summary->scope_id      = scope_id;
@@ -10449,8 +11056,8 @@ bool mongrelkv_extract_from_context(
     }
     const uint32_t r_elems     = llama_model_n_embd_r(model);
     const uint32_t s_elems     = llama_model_n_embd_s(model);
-    const uint32_t n_ctx       = llama_n_ctx(ctx);
     const uint32_t tmax        = std::max(n_tokens, n_ctx);
+    const size_t   max_decoded = mongrelkv_max_decoded_bytes();
 
     // -----------------------------------------------------------------------
     // 2. Cascade 3 (nemotron_h_moe) CHSP v1/v2 extraction
@@ -10481,62 +11088,107 @@ bool mongrelkv_extract_from_context(
             return false;
         }
 
-        mongrelkv_chsp_encode_input enc;
-        enc.rec_quant             = rec_quant;
-        enc.envelope.n_pos        = n_tokens;
-        enc.envelope.tmax         = tmax;
+        mongrelkv_hybrid_envelope env;
+        env.n_pos = n_tokens;
+        env.tmax  = tmax;
         if (!prefix_tokens.empty()) {
             std::vector<uint8_t> tok_le;
             tok_le.reserve(prefix_tokens.size() * 4u);
             for (llama_token t : prefix_tokens) {
                 write_i32_le(tok_le, static_cast<int32_t>(t));
             }
-            enc.envelope.prefix_token_sha256 = mongrelkv_sha256(tok_le.data(), tok_le.size());
+            env.prefix_token_sha256 = mongrelkv_sha256(tok_le.data(), tok_le.size());
         }
 
         const uint32_t ssm_inner  = llama_model_ssm_d_inner(model);
         const uint32_t ssm_n_head = llama_model_ssm_dt_rank(model);
-        enc.header.hidden            = static_cast<uint32_t>(llama_model_n_embd(model));
-        enc.header.n_mamba           = static_cast<uint32_t>(recr_l.size());
-        enc.header.n_attn            = static_cast<uint32_t>(attn_l.size());
-        enc.header.n_heads           = static_cast<uint32_t>(llama_model_n_head(model));
-        enc.header.n_kv_heads        = n_kv_heads;
-        enc.header.head_dim          = head_dim;
-        enc.header.rope_dim          = llama_model_n_rot_layer(model, attn_l[0]);
-        enc.header.ssm_conv_kernel   = llama_model_ssm_d_conv(model);
-        enc.header.ssm_inner_size    = ssm_inner;
-        enc.header.ssm_n_groups      = llama_model_ssm_n_group(model);
-        enc.header.ssm_state_size    = llama_model_ssm_d_state(model);
-        enc.header.ssm_n_heads       = ssm_n_head;
-        enc.header.ssm_head_dim      = ssm_n_head > 0u ? (ssm_inner / ssm_n_head) : 0u;
-        enc.header.kv_type           = kv_type;
-        enc.header.last_hidden_valid = 1u;
-        enc.header.position_contract = enc.header.rope_dim == 0u ? "pure_nope" : "rope";
+        mongrelkv_chsp_header hdr;
+        hdr.hidden            = static_cast<uint32_t>(llama_model_n_embd(model));
+        hdr.n_mamba           = static_cast<uint32_t>(recr_l.size());
+        hdr.n_attn            = static_cast<uint32_t>(attn_l.size());
+        hdr.n_heads           = static_cast<uint32_t>(llama_model_n_head(model));
+        hdr.n_kv_heads        = n_kv_heads;
+        hdr.head_dim          = head_dim;
+        hdr.rope_dim          = llama_model_n_rot_layer(model, attn_l[0]);
+        hdr.ssm_conv_kernel   = llama_model_ssm_d_conv(model);
+        hdr.ssm_inner_size    = ssm_inner;
+        hdr.ssm_n_groups      = llama_model_ssm_n_group(model);
+        hdr.ssm_state_size    = llama_model_ssm_d_state(model);
+        hdr.ssm_n_heads       = ssm_n_head;
+        hdr.ssm_head_dim      = ssm_n_head > 0u ? (ssm_inner / ssm_n_head) : 0u;
+        hdr.kv_type           = kv_type;
+        hdr.last_hidden_valid = 1u;
+        hdr.position_contract = hdr.rope_dim == 0u ? "pure_nope" : "rope";
         const int32_t n_layer = llama_model_n_layer(model);
-        enc.header.layer_pattern.reserve(static_cast<size_t>(n_layer));
+        hdr.layer_pattern.reserve(static_cast<size_t>(n_layer));
         for (int32_t il = 0; il < n_layer; ++il) {
             if (llama_model_is_recurrent_layer(model, il)) {
-                enc.header.layer_pattern.push_back('M');
+                hdr.layer_pattern.push_back('M');
             } else if (llama_model_has_kv_layer(model, il)) {
-                enc.header.layer_pattern.push_back('A');
+                hdr.layer_pattern.push_back('A');
             } else {
-                enc.header.layer_pattern.push_back('E');
+                hdr.layer_pattern.push_back('E');
             }
         }
 
-        enc.mamba_conv_f32.assign(recr_l.size(), std::vector<float>(r_elems, 0.0f));
-        enc.mamba_ssm_f32.assign(recr_l.size(),  std::vector<float>(s_elems, 0.0f));
-        enc.attn_k_f32.assign(attn_l.size(),     std::vector<float>(kv_elems, 0.0f));
-        enc.attn_v_f32.assign(attn_l.size(),     std::vector<float>(kv_elems, 0.0f));
-        enc.last_hidden_f32.assign(enc.header.hidden, 0.0f);
-
-        std::vector<llama_kv_layer_mut_view> kv_views(attn_l.size());
-        for (size_t i = 0; i < attn_l.size(); ++i) {
-            kv_views[i] = {attn_l[i], n_kv_heads, head_dim, enc.attn_k_f32[i].data(), enc.attn_v_f32[i].data()};
+        // Compute contiguous uninitialized workspace slab size and enforce decoded budget before allocating.
+        size_t recr_pair = 0, recr_slab = 0, attn_pair = 0, attn_slab = 0, slab_elems = 0;
+        size_t slab_bytes = 0, last_hidden_bytes = 0, total_f32_bytes = 0;
+        if (add_overflow(static_cast<size_t>(r_elems), static_cast<size_t>(s_elems), recr_pair) ||
+            mul_overflow(recr_l.size(), recr_pair, recr_slab) ||
+            mul_overflow(kv_elems, static_cast<size_t>(2u), attn_pair) ||
+            mul_overflow(attn_l.size(), attn_pair, attn_slab) ||
+            add_overflow(recr_slab, attn_slab, slab_elems) ||
+            !checked_byte_len({slab_elems, sizeof(float)}, max_decoded, slab_bytes) ||
+            !checked_byte_len({hdr.hidden, sizeof(float)}, max_decoded, last_hidden_bytes) ||
+            add_overflow(slab_bytes, last_hidden_bytes, total_f32_bytes) ||
+            total_f32_bytes > max_decoded) {
+            err = "CHSP extraction expanded FP32 size exceeds decoded memory budget";
+            return false;
         }
+
+        capture_f32_buf workspace;
+        if (!workspace.allocate(slab_elems)) {
+            err = "out of memory allocating CHSP capture workspace";
+            return false;
+        }
+        float * cursor = workspace.data();
+
+        std::vector<float> last_hidden_f32(hdr.hidden, 0.0f);
+        std::vector<uint8_t> attn_k_sim_bits;
+        std::vector<uint8_t> attn_v_sim_bits;
+
+        chsp_encode_views views;
+        views.envelope        = &env;
+        views.header          = &hdr;
+        views.rec_quant       = rec_quant;
+        views.last_hidden     = {last_hidden_f32.data(), last_hidden_f32.size()};
+        views.attn_k_sim_bits = &attn_k_sim_bits;
+        views.attn_v_sim_bits = &attn_v_sim_bits;
+        views.mamba_conv.reserve(recr_l.size());
+        views.mamba_ssm.reserve(recr_l.size());
+        views.attn_k.reserve(attn_l.size());
+        views.attn_v.reserve(attn_l.size());
+
         std::vector<llama_recurrent_layer_mut_view> recr_views(recr_l.size());
         for (size_t i = 0; i < recr_l.size(); ++i) {
-            recr_views[i] = {recr_l[i], r_elems, s_elems, 0u, enc.mamba_conv_f32[i].data(), enc.mamba_ssm_f32[i].data(), nullptr};
+            float * rp = cursor;
+            cursor += r_elems;
+            float * sp = cursor;
+            cursor += s_elems;
+            views.mamba_conv.push_back({rp, r_elems});
+            views.mamba_ssm.push_back({sp, s_elems});
+            recr_views[i] = {recr_l[i], r_elems, s_elems, 0u, rp, sp, nullptr};
+        }
+        std::vector<llama_kv_layer_mut_view> kv_views(attn_l.size());
+        for (size_t i = 0; i < attn_l.size(); ++i) {
+            float * kp = cursor;
+            cursor += kv_elems;
+            float * vp = cursor;
+            cursor += kv_elems;
+            views.attn_k.push_back({kp, kv_elems});
+            views.attn_v.push_back({vp, kv_elems});
+            kv_views[i] = {attn_l[i], n_kv_heads, head_dim, kp, vp};
         }
 
         llama_hybrid_state_mut_view mstate = {};
@@ -10550,16 +11202,17 @@ bool mongrelkv_extract_from_context(
             return false;
         }
         if (apply_k8v4_l5k4v8) {
-            enc.attn_k_sim_bits.resize(attn_l.size());
-            enc.attn_v_sim_bits.resize(attn_l.size());
+            attn_k_sim_bits.resize(attn_l.size());
+            attn_v_sim_bits.resize(attn_l.size());
             for (size_t i = 0; i < attn_l.size(); ++i) {
-                enc.attn_k_sim_bits[i] = (attn_l[i] == 5u) ? 4u : 8u;
-                enc.attn_v_sim_bits[i] = (attn_l[i] == 5u) ? 8u : 4u;
+                attn_k_sim_bits[i] = (attn_l[i] == 5u) ? 4u : 8u;
+                attn_v_sim_bits[i] = (attn_l[i] == 5u) ? 8u : 4u;
             }
         }
-        if (!mongrelkv_chsp_encode(enc, out_blob, err)) {
+        if (!chsp_encode_views_impl(views, out_target, err)) {
             return false;
         }
+        out_guard.committed = true;
         if (out_summary) {
             out_summary->format        = MONGRELKV_FORMAT_CHSP;
             out_summary->n_kv_heads    = static_cast<uint16_t>(n_kv_heads);
@@ -10597,6 +11250,11 @@ bool mongrelkv_extract_from_context(
 
     const bool     has_idx   = llama_memory_has_idx_cache(mem);
     const bool     has_ple   = llama_model_has_ple(model);
+    if (!has_ple && prefix_tokens.size() != n_tokens) {
+        err = "MHSP extraction requires prefix_tokens (len == n_tokens) when model has no PLE token history";
+        return false;
+    }
+
     const uint32_t idx_hd    = llama_model_indexer_head_size(model);
     const uint32_t idx_kpool = std::max<uint32_t>(1u, llama_model_indexer_kpool(model));
     const uint32_t n_pool    = n_tokens / idx_kpool;
@@ -10612,7 +11270,12 @@ bool mongrelkv_extract_from_context(
     const uint32_t hidden    = static_cast<uint32_t>(llama_model_n_embd(model));
     const uint32_t n_layer   = static_cast<uint32_t>(llama_model_n_layer(model));
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    const uint32_t vocab_sz  = vocab ? static_cast<uint32_t>(llama_vocab_n_tokens(vocab)) : 0u;
+    const uint32_t model_vocab_sz = vocab ? static_cast<uint32_t>(llama_vocab_n_tokens(vocab)) : 0u;
+    const uint32_t vocab_sz = (model_vocab_sz > 0u) ? model_vocab_sz : vocab_size_override;
+    if (vocab_sz == 0u) {
+        err = "MHSP extraction requires non-empty model vocabulary";
+        return false;
+    }
 
     int32_t ple_layer = -1;
     if (has_ple) {
@@ -10628,39 +11291,142 @@ bool mongrelkv_extract_from_context(
         }
     }
 
-    mongrelkv_mhsp_encode_input enc;
-    enc.rec_quant              = rec_quant;
-    enc.envelope.n_pos         = n_tokens;
-    enc.envelope.tmax          = tmax;
-    enc.header.hidden          = hidden;
-    enc.header.n_layers        = n_layer;
-    enc.header.n_qsa           = static_cast<uint32_t>(attn_l.size());
-    enc.header.n_gdn           = static_cast<uint32_t>(recr_l.size());
-    enc.header.n_kv_heads      = n_kv_heads;
-    enc.header.head_dim        = head_dim;
-    enc.header.idx_hd          = idx_hd;
-    enc.header.idx_kpool       = idx_kpool;
-    enc.header.ple_index       = ple_layer >= 0 ? static_cast<uint32_t>(ple_layer) : 0u;
-    enc.header.hc              = hc;
-    enc.header.gdn_nk          = gdn_nk;
-    enc.header.gdn_nv          = gdn_nv;
-    enc.header.gdn_dk          = gdn_dk;
-    enc.header.gdn_dv          = gdn_dv;
-    enc.header.gdn_dconv       = gdn_dconv;
-    enc.header.ple_conv_k      = ple_k;
-    enc.header.ple_ngram       = ple_ngram;
-    enc.header.vocab           = vocab_sz;
-    enc.header.kv_type         = kv_type;
-    enc.header.has_mtp         = 0u;
-    enc.header.enable_thinking = 0u;
-    enc.header.reserved        = 0u;
+    size_t ring_el = 0, pool_el = 0, ple_elems = 0, nextn_elems = 0;
+    if (has_idx) {
+        if (idx_hd == 0u) {
+            err = "MHSP extraction requires non-zero indexer_head_size";
+            return false;
+        }
+        if (mul_overflow(static_cast<size_t>(MONGRELKV_MHSP_INDEXER_RING_ENTRIES), static_cast<size_t>(idx_hd), ring_el) ||
+            mul_overflow(static_cast<size_t>(n_pool), static_cast<size_t>(idx_hd), pool_el)) {
+            err = "MHSP extraction indexer element count overflow";
+            return false;
+        }
+    }
+    if (mul_overflow(static_cast<size_t>(hc), static_cast<size_t>(hidden), nextn_elems)) {
+        err = "MHSP extraction nextn element count overflow";
+        return false;
+    }
+    if (has_ple) {
+        ple_elems = static_cast<size_t>(llama_model_ple_conv_state_size(model));
+        if (ple_elems == 0u) {
+            err = "MHSP extraction requires non-zero PLE conv state size";
+            return false;
+        }
+    } else {
+        size_t p_taps = 0;
+        if (mul_overflow(static_cast<size_t>(ple_k - 1u), static_cast<size_t>(ple_ngram), p_taps) ||
+            mul_overflow(p_taps, nextn_elems, ple_elems)) {
+            err = "MHSP extraction PLE element count overflow";
+            return false;
+        }
+    }
 
-    const size_t ple_elems = has_ple
-            ? static_cast<size_t>(llama_model_ple_conv_state_size(model))
-            : static_cast<size_t>(ple_k - 1u) * ple_ngram * hc * hidden;
-    enc.ple_conv_f32.assign(ple_elems, 0.0f);
-    enc.last_h_nextn_f32.assign(static_cast<size_t>(hc) * hidden, 0.0f);
-    enc.layers.resize(n_layer);
+    mongrelkv_hybrid_envelope env;
+    env.n_pos = n_tokens;
+    env.tmax  = tmax;
+
+    mongrelkv_mhsp_header hdr;
+    hdr.hidden          = hidden;
+    hdr.n_layers        = n_layer;
+    hdr.n_qsa           = static_cast<uint32_t>(attn_l.size());
+    hdr.n_gdn           = static_cast<uint32_t>(recr_l.size());
+    hdr.n_kv_heads      = n_kv_heads;
+    hdr.head_dim        = head_dim;
+    hdr.idx_hd          = idx_hd;
+    hdr.idx_kpool       = idx_kpool;
+    hdr.ple_index       = ple_layer >= 0 ? static_cast<uint32_t>(ple_layer) : 0u;
+    hdr.hc              = hc;
+    hdr.gdn_nk          = gdn_nk;
+    hdr.gdn_nv          = gdn_nv;
+    hdr.gdn_dk          = gdn_dk;
+    hdr.gdn_dv          = gdn_dv;
+    hdr.gdn_dconv       = gdn_dconv;
+    hdr.ple_conv_k      = ple_k;
+    hdr.ple_ngram       = ple_ngram;
+    hdr.vocab           = vocab_sz;
+    hdr.kv_type         = kv_type;
+    hdr.has_mtp         = 0u;
+    hdr.enable_thinking = 0u;
+    hdr.reserved        = 0u;
+
+    mhsp_encode_views views;
+    views.envelope  = &env;
+    views.header    = &hdr;
+    views.rec_quant = rec_quant;
+    views.layers.resize(n_layer);
+
+    size_t slab_elems = 0;
+    auto add_slab = [&](size_t n) -> bool {
+        if (add_overflow(slab_elems, n, slab_elems)) {
+            err = "MHSP extraction capture workspace element count overflow";
+            return false;
+        }
+        return true;
+    };
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        auto & le = views.layers[il];
+        le.row.layer_id = static_cast<uint16_t>(il);
+        le.row.reserved = 0u;
+        if (llama_model_has_kv_layer(model, static_cast<int32_t>(il))) {
+            le.row.layer_type  = MONGRELKV_MHSP_LAYER_QSA;
+            le.row.presence    = MONGRELKV_MHSP_PRESENCE_KV | (has_idx ? MONGRELKV_MHSP_PRESENCE_INDEXER : 0u);
+            le.row.pool_stride = has_idx ? idx_kpool : 1u;
+            le.row.n_pool      = n_tokens / le.row.pool_stride;
+            if (!add_slab(kv_elems) || !add_slab(kv_elems)) {
+                return false;
+            }
+            if (has_idx && (!add_slab(ring_el) || !add_slab(pool_el))) {
+                return false;
+            }
+        } else if (llama_model_is_recurrent_layer(model, static_cast<int32_t>(il))) {
+            le.row.layer_type  = MONGRELKV_MHSP_LAYER_GDN;
+            le.row.presence    = MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN;
+            le.row.pool_stride = 1u;
+            le.row.n_pool      = n_tokens;
+            if (!add_slab(r_elems) || !add_slab(s_elems)) {
+                return false;
+            }
+        } else {
+            err = "MHSP extraction encountered layer " + std::to_string(il) + " that is neither QSA nor GDN";
+            return false;
+        }
+    }
+    if (has_ple && !add_slab(ple_elems)) {
+        return false;
+    }
+
+    size_t slab_bytes = 0, extra_ple_bytes = 0, nextn_bytes = 0, total_f32_bytes = 0;
+    if (!checked_byte_len({slab_elems, sizeof(float)}, max_decoded, slab_bytes) ||
+        (!has_ple && !checked_byte_len({ple_elems, sizeof(float)}, max_decoded, extra_ple_bytes)) ||
+        !checked_byte_len({nextn_elems, sizeof(float)}, max_decoded, nextn_bytes) ||
+        add_overflow(slab_bytes, extra_ple_bytes, total_f32_bytes) ||
+        add_overflow(total_f32_bytes, nextn_bytes, total_f32_bytes) ||
+        total_f32_bytes > max_decoded) {
+        err = "MHSP extraction expanded FP32 size exceeds decoded memory budget";
+        return false;
+    }
+
+    capture_f32_buf workspace;
+    if (!workspace.allocate(slab_elems)) {
+        err = "out of memory allocating MHSP capture workspace";
+        return false;
+    }
+    float * cursor = workspace.data();
+
+    std::vector<float> ple_zero_f32;
+    float * ple_ptr = nullptr;
+    if (has_ple) {
+        ple_ptr = cursor;
+        cursor += ple_elems;
+        views.ple_conv = {ple_ptr, ple_elems};
+    } else {
+        ple_zero_f32.assign(ple_elems, 0.0f);
+        views.ple_conv = {ple_zero_f32.data(), ple_zero_f32.size()};
+    }
+    std::vector<float> last_h_nextn_f32(nextn_elems, 0.0f);
+    views.last_h_nextn = {last_h_nextn_f32.data(), last_h_nextn_f32.size()};
 
     std::vector<llama_kv_layer_mut_view> kv_views;
     std::vector<llama_idx_layer_mut_view> idx_views;
@@ -10669,71 +11435,59 @@ bool mongrelkv_extract_from_context(
     idx_views.reserve(has_idx ? attn_l.size() : 0u);
     recr_views.reserve(recr_l.size());
 
-    for (uint32_t il = 0; il < n_layer; ++il) {
-        auto & le = enc.layers[il];
-        le.row.layer_id = static_cast<uint16_t>(il);
-        le.row.reserved = 0u;
-        if (llama_model_has_kv_layer(model, static_cast<int32_t>(il))) {
-            le.row.layer_type  = MONGRELKV_MHSP_LAYER_QSA;
-            le.row.presence    = MONGRELKV_MHSP_PRESENCE_KV | (has_idx ? MONGRELKV_MHSP_PRESENCE_INDEXER : 0u);
-            le.row.pool_stride = has_idx ? idx_kpool : 1u;
-            le.row.n_pool      = n_tokens / le.row.pool_stride;
-        } else if (llama_model_is_recurrent_layer(model, static_cast<int32_t>(il))) {
-            le.row.layer_type  = MONGRELKV_MHSP_LAYER_GDN;
-            le.row.presence    = MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN;
-            le.row.pool_stride = 1u;
-            le.row.n_pool      = n_tokens;
-        } else {
-            err = "MHSP extraction encountered layer " + std::to_string(il) + " that is neither QSA nor GDN";
-            return false;
-        }
-    }
-
-    const size_t total_layer_work = attn_l.size() * 2u * kv_elems + recr_l.size() * s_elems;
-    const size_t n_alloc_threads  = mongrelkv_worker_threads(n_layer, total_layer_work);
-    if (!parallel_for_tasks(n_layer, n_alloc_threads, [&](size_t il, std::string &) -> bool {
-        auto & le = enc.layers[il];
-        if (le.row.layer_type == MONGRELKV_MHSP_LAYER_QSA) {
-            le.k_f32.resize(kv_elems);
-            le.v_f32.resize(kv_elems);
-            if (has_idx) {
-                le.idx_ring_f32.resize(MONGRELKV_MHSP_INDEXER_RING_ENTRIES * idx_hd);
-                le.idx_pooled_f32.resize(static_cast<size_t>(n_pool) * idx_hd);
-            }
-        } else {
-            le.gdn_conv_f32.resize(r_elems);
-            le.gdn_state_f32.resize(s_elems);
-        }
-        return true;
-    }, err)) {
-        return false;
-    }
+    struct gdn_mut_ptrs {
+        float * conv  = nullptr;
+        float * state = nullptr;
+    };
+    std::vector<gdn_mut_ptrs> gdn_perm_ptrs;
+    gdn_perm_ptrs.reserve(recr_l.size());
 
     for (uint32_t il = 0; il < n_layer; ++il) {
-        auto & le = enc.layers[il];
+        auto & le = views.layers[il];
         if (le.row.layer_type == MONGRELKV_MHSP_LAYER_QSA) {
-            kv_views.push_back({il, n_kv_heads, head_dim, le.k_f32.data(), le.v_f32.data()});
+            float * kp = cursor;
+            cursor += kv_elems;
+            float * vp = cursor;
+            cursor += kv_elems;
+            le.k = {kp, kv_elems};
+            le.v = {vp, kv_elems};
+            if (apply_k4v8_l35q8) {
+                le.k_sim_bits = (il == 35u) ? 8u : 4u;
+                le.v_sim_bits = 8u;
+            }
+            kv_views.push_back({il, n_kv_heads, head_dim, kp, vp});
             if (has_idx) {
-                idx_views.push_back({
-                    il, idx_hd, idx_kpool, n_pool,
-                    nullptr,
-                    le.idx_ring_f32.data(),
-                    n_pool > 0u ? le.idx_pooled_f32.data() : nullptr
-                });
+                float * rp = cursor;
+                cursor += ring_el;
+                // Note: llama_kv_cache::seq_extract_sparse_idx unconditionally zeroes the full 64-entry ring buffer.
+                float * pp = pool_el > 0u ? cursor : nullptr;
+                cursor += pool_el;
+                le.idx_ring   = {rp, ring_el};
+                le.idx_pooled = {pp, pool_el};
+                idx_views.push_back({il, idx_hd, idx_kpool, n_pool, nullptr, rp, pp});
             }
         } else {
+            float * cp = cursor;
+            cursor += r_elems;
+            float * sp = cursor;
+            cursor += s_elems;
+            le.gdn_conv  = {cp, r_elems};
+            le.gdn_state = {sp, s_elems};
+            gdn_perm_ptrs.push_back({cp, sp});
             const bool is_ple = has_ple && (static_cast<int32_t>(il) == ple_layer);
             recr_views.push_back({
                 il, r_elems, s_elems,
                 is_ple ? static_cast<uint32_t>(ple_elems) : 0u,
-                le.gdn_conv_f32.data(),
-                le.gdn_state_f32.data(),
-                is_ple ? enc.ple_conv_f32.data() : nullptr
+                cp, sp,
+                is_ple ? ple_ptr : nullptr
             });
         }
     }
 
-    std::vector<llama_token> ext_toks(n_tokens, 0);
+    std::vector<llama_token> ext_toks;
+    if (has_ple) {
+        ext_toks.resize(n_tokens, 0);
+    }
     llama_hybrid_state_mut_view mstate = {};
     mstate.kv_layers     = kv_views.data();
     mstate.n_kv_layers   = static_cast<uint32_t>(kv_views.size());
@@ -10750,48 +11504,33 @@ bool mongrelkv_extract_from_context(
     }
 
     // Permute GGUF-tiled GDN states in-place to canonical HF order in parallel;
-    // QSA group-32 K4/V8 simulation is fused directly into mongrelkv_mhsp_encode() Q8_0 wire encoding.
-    std::vector<uint32_t> gdn_perm_layers;
-    gdn_perm_layers.reserve(recr_l.size());
-    for (uint32_t il = 0; il < n_layer; ++il) {
-        auto & le = enc.layers[il];
-        if (le.row.layer_type == MONGRELKV_MHSP_LAYER_GDN) {
-            gdn_perm_layers.push_back(il);
-        } else if (le.row.layer_type == MONGRELKV_MHSP_LAYER_QSA && apply_k4v8_l35q8) {
-            le.k_sim_bits = (il == 35u) ? 8u : 4u;
-            le.v_sim_bits = 8u;
-        }
-    }
-    const size_t n_perm_threads = mongrelkv_worker_threads(gdn_perm_layers.size(), recr_l.size() * s_elems);
-    if (!parallel_for_tasks(gdn_perm_layers.size(), n_perm_threads, [&](size_t ti, std::string & lerr) -> bool {
-        auto & le = enc.layers[gdn_perm_layers[ti]];
+    // QSA group-32 K4/V8 simulation is fused directly into mhsp_encode_views_impl() Q8_0 wire encoding.
+    const size_t n_perm_threads = mongrelkv_worker_threads(gdn_perm_ptrs.size(), recr_l.size() * s_elems);
+    if (!parallel_for_tasks(gdn_perm_ptrs.size(), n_perm_threads, [&](size_t ti, std::string & lerr) -> bool {
+        auto & gp = gdn_perm_ptrs[ti];
         return mongrelkv_gdn_permute_conv_v_channels(
-                       le.gdn_conv_f32.data(), le.gdn_conv_f32.data(),
+                       gp.conv, gp.conv,
                        gdn_dconv, gdn_nk, gdn_nv, gdn_dk, gdn_dv, /*hf_to_gguf=*/false, lerr) &&
                mongrelkv_gdn_permute_v_heads(
-                       le.gdn_state_f32.data(), le.gdn_state_f32.data(),
+                       gp.state, gp.state,
                        gdn_nk, gdn_nv, gdn_dk, gdn_dv, /*hf_to_gguf=*/false, lerr);
     }, err)) {
         return false;
     }
 
-    enc.tok_hist.resize(n_tokens);
+    static_assert(std::is_same<llama_token, int32_t>::value, "llama_token must be int32_t");
     if (prefix_tokens.size() == n_tokens) {
-        for (uint32_t i = 0; i < n_tokens; ++i) {
-            enc.tok_hist[i] = static_cast<int32_t>(prefix_tokens[i]);
-        }
-    } else if (has_ple) {
-        for (uint32_t i = 0; i < n_tokens; ++i) {
-            enc.tok_hist[i] = static_cast<int32_t>(ext_toks[i]);
-        }
+        views.tok_hist   = prefix_tokens.data();
+        views.n_tok_hist = n_tokens;
     } else {
-        err = "MHSP extraction requires prefix_tokens (len == n_tokens) when model has no PLE token history";
-        return false;
+        views.tok_hist   = ext_toks.data();
+        views.n_tok_hist = n_tokens;
     }
 
-    if (!mongrelkv_mhsp_encode(enc, out_blob, err)) {
+    if (!mhsp_encode_views_impl(views, out_target, err)) {
         return false;
     }
+    out_guard.committed = true;
     if (out_summary) {
         out_summary->format        = MONGRELKV_FORMAT_MHSP;
         out_summary->n_kv_heads    = static_cast<uint16_t>(n_kv_heads);
@@ -10801,6 +11540,109 @@ bool mongrelkv_extract_from_context(
         out_summary->has_recurrent = true;
     }
     return true;
+}
+
+static bool mongrelkv_extract_from_context_impl(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        encode_out_target out_target,
+        mongrelkv_page_summary * out_summary,
+        std::string & err) {
+    encode_out_guard out_guard{out_target, false};
+    if (out_summary) {
+        *out_summary = {};
+    }
+    if (!model || !ctx || n_tokens == 0u) {
+        err = "invalid arguments to mongrelkv_extract_from_context";
+        return false;
+    }
+    llama_memory_t mem = llama_get_memory(ctx);
+    if (!llama_memory_supports_sparse_kv(mem)) {
+        err = "model memory backend does not support sparse KV extraction";
+        return false;
+    }
+    if (llama_context_memory_update(ctx, false) < 0) {
+        err = "failed to flush pending memory updates before extraction";
+        return false;
+    }
+    llama_synchronize(ctx);
+
+    const bool ok = mongrelkv_extract_from_memory_impl(
+            model, mem, llama_n_ctx(ctx), seq_id, n_tokens, quant_preset, prefix_tokens, out_target, out_summary, err);
+    if (ok) {
+        out_guard.committed = true;
+    }
+    return ok;
+}
+
+} // namespace
+
+bool mongrelkv_extract_from_memory(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        uint32_t n_ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        std::vector<uint8_t> & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err,
+        uint32_t vocab_size_override) {
+    return mongrelkv_extract_from_memory_impl(
+            model, mem, n_ctx, seq_id, n_tokens, quant_preset, prefix_tokens,
+            make_vec_encode_target(out_blob), out_summary, err, vocab_size_override);
+}
+
+bool mongrelkv_extract_from_memory(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        uint32_t n_ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        mongrelkv_byte_buf & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err,
+        uint32_t vocab_size_override) {
+    return mongrelkv_extract_from_memory_impl(
+            model, mem, n_ctx, seq_id, n_tokens, quant_preset, prefix_tokens,
+            make_byte_buf_encode_target(out_blob), out_summary, err, vocab_size_override);
+}
+
+bool mongrelkv_extract_from_context(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        std::vector<uint8_t> & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err) {
+    return mongrelkv_extract_from_context_impl(
+            model, ctx, seq_id, n_tokens, quant_preset, prefix_tokens,
+            make_vec_encode_target(out_blob), out_summary, err);
+}
+
+bool mongrelkv_extract_from_context(
+        const struct llama_model * model,
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const std::string & quant_preset,
+        const std::vector<llama_token> & prefix_tokens,
+        mongrelkv_byte_buf & out_blob,
+        mongrelkv_page_summary * out_summary,
+        std::string & err) {
+    return mongrelkv_extract_from_context_impl(
+            model, ctx, seq_id, n_tokens, quant_preset, prefix_tokens,
+            make_byte_buf_encode_target(out_blob), out_summary, err);
 }
 
 mongrelkv_page_store::mongrelkv_page_store(size_t max_bytes, size_t max_entries)
