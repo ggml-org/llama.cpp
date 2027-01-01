@@ -95,12 +95,15 @@ def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
     writer.close()
     subprocess.run([binary, "--pure", str(source), str(target), "PTQ1_0", "1"], check=True, capture_output=True)
     subprocess.run([binary, str(target), str(copied), "COPY", "1"], check=True, capture_output=True)
-    expected = quantize(data, qtype)
+    # The C++ GGUF writer stores all four dimensions, including trailing ones.
+    expected_data = data[None, None, :, :]
+    expected = quantize(expected_data, qtype)
     for path in (target, copied):
         reader = GGUFReader(path)
         assert reader.fields["general.file_type"].contents() == 143
         assert reader.tensors[0].tensor_type == qtype
+        np.testing.assert_array_equal(reader.tensors[0].shape, [width, 128, 1, 1])
         np.testing.assert_array_equal(reader.tensors[0].data, expected)
         np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), dequantize(expected, qtype))
         if qtype == GGMLQuantizationType.PTQ1_0:
-            np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), data)
+            np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), expected_data)
