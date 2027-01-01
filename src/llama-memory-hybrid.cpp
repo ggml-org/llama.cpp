@@ -390,24 +390,46 @@ int32_t llama_memory_hybrid::seq_extract_hybrid_state(
         }
     }
 
-    // Phase 2: extract requested buffers.
+    // Phase 2: extract requested buffers through a shared pinned download ring with a single synchronize.
+    downloader.reset_batch_stats();
+    if (state->n_kv_layers > 0 && mem_attn->get_n_layers() > 0) {
+        const auto & kv_l0 = mem_attn->layers[0];
+        if (!kv_l0.k_stream.empty() && kv_l0.k_stream[0]) {
+            downloader.reserve_for_tensor(kv_l0.k_stream[0], llama_pinned_download_ring::MAX_BUF_BYTES);
+        }
+    }
+    bool committed = false;
+    struct dl_guard {
+        llama_pinned_download_ring * dl;
+        bool & committed;
+        ~dl_guard() noexcept {
+            if (!committed) {
+                dl->abort_and_sync();
+            }
+        }
+    } guard { &downloader, committed };
+
     if (state->n_kv_layers > 0 || state->tok_hist != nullptr) {
         const int32_t rc = mem_attn->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &downloader);
         if (rc != 0) {
             return rc;
         }
     }
     if (state->n_recr_layers > 0) {
         const int32_t rc = mem_recr->seq_extract_hybrid(seq_id, pos_start, n_tokens,
-                state->recr_layers, state->n_recr_layers);
+                state->recr_layers, state->n_recr_layers, &downloader);
         if (rc != 0) {
             return rc;
         }
     }
+    if (!downloader.finish()) {
+        return -1;
+    }
 
+    committed = true;
     return 0;
 }
 

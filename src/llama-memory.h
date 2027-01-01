@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-graph.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <functional>
@@ -344,6 +345,74 @@ private:
     size_t batch_sync_count      = 0;
     size_t batch_async_transfers = 0;
     size_t batch_sync_transfers  = 0;
+};
+
+// Reusable pinned host staging buffer for batched async D2H tensor downloads with a single synchronize per flush.
+class llama_pinned_download_ring {
+public:
+    static constexpr size_t DEFAULT_BUF_BYTES =  16u * 1024u * 1024u;
+    static constexpr size_t MAX_BUF_BYTES     = 128u * 1024u * 1024u;
+    static constexpr size_t ALIGN_BYTES       =  64u;
+
+    llama_pinned_download_ring() = default;
+    ~llama_pinned_download_ring() noexcept;
+
+    llama_pinned_download_ring(const llama_pinned_download_ring &) = delete;
+    llama_pinned_download_ring & operator=(const llama_pinned_download_ring &) = delete;
+
+    void reset_batch_stats();
+
+    bool reserve_for_tensor(const ggml_tensor * tensor, size_t total_hint_bytes);
+
+    bool enqueue_1d(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t nbytes,
+            std::function<bool(const uint8_t *)> on_complete,
+            bool * out_callback_error = nullptr);
+
+    bool enqueue_2d(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            std::function<bool(const uint8_t *)> on_complete,
+            bool * out_callback_error = nullptr);
+
+    bool finish();
+    void abort_and_sync() noexcept;
+
+    size_t last_sync_count()           const { return batch_sync_count; }
+    size_t last_async_transfer_count() const { return batch_async_transfers; }
+
+private:
+    struct pending_op {
+        const uint8_t *                      ptr = nullptr;
+        std::function<bool(const uint8_t *)> fn;
+    };
+
+    struct device_buf {
+        ggml_backend_dev_t      dev     = nullptr;
+        ggml_backend_ptr        backend; // destroyed after buf
+        ggml_backend_buffer_ptr buf;
+        uint8_t *               ptr     = nullptr;
+        size_t                  cap     = 0;
+        size_t                  used    = 0;
+        bool                    probed  = false;
+        bool                    usable  = false;
+        bool                    touched = false;
+        std::vector<pending_op> ops;
+    };
+
+    device_buf * resolve_buf(const ggml_tensor * tensor);
+    bool         ensure_capacity(device_buf & db, size_t needed);
+    bool         flush_device(device_buf & db);
+
+    std::map<ggml_backend_dev_t, std::unique_ptr<device_buf>> bufs;
+
+    size_t batch_sync_count      = 0;
+    size_t batch_async_transfers = 0;
 };
 
 struct llama_kv_hydrated_layer {

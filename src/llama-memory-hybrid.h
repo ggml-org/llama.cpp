@@ -138,6 +138,7 @@ protected:
     const llama_hparams & get_hparams() const { return hparams; }
 
     mutable llama_pinned_upload_ring uploader;
+    mutable llama_pinned_download_ring downloader;
 
 private:
     const llama_hparams & hparams;

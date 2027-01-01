@@ -375,23 +375,39 @@ int32_t llama_memory_hybrid_iswa::seq_extract_hybrid_state(
         }
     }
 
+    downloader.reset_batch_stats();
+    bool committed = false;
+    struct dl_guard {
+        llama_pinned_download_ring * dl;
+        bool & committed;
+        ~dl_guard() noexcept {
+            if (!committed) {
+                dl->abort_and_sync();
+            }
+        }
+    } guard { &downloader, committed };
+
     if (state->n_kv_layers > 0 || state->tok_hist != nullptr) {
         const int32_t rc = mem_attn->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &downloader);
         if (rc != 0) {
             return rc;
         }
     }
     if (state->n_recr_layers > 0) {
         const int32_t rc = mem_recr->seq_extract_hybrid(seq_id, pos_start, n_tokens,
-                state->recr_layers, state->n_recr_layers);
+                state->recr_layers, state->n_recr_layers, &downloader);
         if (rc != 0) {
             return rc;
         }
     }
+    if (!downloader.finish()) {
+        return -1;
+    }
 
+    committed = true;
     return 0;
 }
 

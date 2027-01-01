@@ -176,7 +176,8 @@ private:
             llama_pos pos_start,
             uint32_t n_tokens,
             const llama_recurrent_layer_mut_view * req_layers,
-            uint32_t n_layers) const;
+            uint32_t n_layers,
+            llama_pinned_download_ring * ext_downloader = nullptr) const;
     void clear_seq_state(llama_seq_id seq_id);
 
     //const llama_model & model;

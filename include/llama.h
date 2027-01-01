@@ -657,12 +657,7 @@ extern "C" {
     LLAMA_API uint32_t llama_model_ple_conv_kernel    (const struct llama_model * model);
     LLAMA_API bool     llama_model_has_ple            (const struct llama_model * model);
 
-    // Query effective runtime RoPE parameters for layer `il` on `ctx` (incorporating context overrides).
-    // If out_factors is non-null and the layer uses per-pair frequency factors, writes them into out_factors (up to max_factors) and sets *out_n_factors (0 when uniform 1.0 factors apply).
-    // *out_has_k_norm_after_rope (when non-null) is set to true if the model applies K-norm after RoPE on layer `il` (in which case raw post-norm cached K cannot be rotated directly by delta_pos).
-    // Valid pure-NoPE layers succeed with *out_n_rot == 0 and *out_rope_type == LLAMA_ROPE_TYPE_NONE.
-    // On failure, caller outputs are left unmodified (except *out_n_factors on a buffer-too-small query).
-    // Returns true on success, false on invalid ctx/il, unavailable factor storage, or buffer overflow.
+    // Query effective runtime RoPE parameters for layer `il` on `ctx` (including overrides, per-pair factors, and post-RoPE K-norm flag). Returns true on success; leaves outputs unchanged on failure except *out_n_factors on overflow.
     LLAMA_API bool llama_context_get_rope_params_layer(
             const struct llama_context * ctx,
             int32_t                      il,
@@ -948,12 +943,7 @@ extern "C" {
             enum ggml_type * out_type_v,
             bool           * out_v_trans);
 
-    // Replace seq_id's KV state at positions [pos_offset, pos_offset + n_tokens) with post-RoPE K/V tensors for canonical physical KV-owning layers.
-    // - Ordinary KV caches require complete coverage of all physical layers.
-    // - Hybrid iSWA memories require complete coverage of base (global) layers and either all or none of the SWA layers (SWA-only injection is rejected). When SWA layers are omitted, kv_swa remains empty for seq_id while seq_pos_min()/seq_pos_max() fall back to kv_base until ordinary decoding populates SWA positions.
-    // - Fails closed if any deferred stream copy or RoPE shift is pending; callers must flush pending memory updates (llama_context_memory_update(ctx, false)) and synchronize outstanding context compute (llama_synchronize) before calling.
-    // - Preflight validation (bad seq_id, coverage, geometry, pending ops, reclaimable cell capacity, and input K/V finiteness/representability) runs before clearing seq_id, so validation and capacity failures preserve existing state; unexpected post-allocation failures leave seq_id cleared.
-    // Returns 0 on success, -2 if KV cells cannot be allocated, or -1 on other errors.
+    // Replace seq_id KV state at [pos_offset, pos_offset + n_tokens) with post-RoPE K/V tensors for canonical KV-owning layers; fails closed on pending ops or invalid inputs. Returns 0 on success, -2 if KV is full, or -1 on error.
     LLAMA_API int32_t llama_memory_seq_inject_sparse_kv(
             llama_memory_t                     mem,
             llama_seq_id                       seq_id,
@@ -962,9 +952,7 @@ extern "C" {
             const struct llama_kv_layer_view * layers,
             uint32_t                           n_layers);
 
-    // Extract stored K/V tensors for selected canonical KV-owning layers of seq_id at positions [pos_start, pos_start + n_tokens) into caller-owned f32 buffers.
-    // Fails closed if any deferred stream copy or RoPE shift is pending; callers must flush pending memory updates (llama_context_memory_update(ctx, false)) and synchronize outstanding context compute (llama_synchronize) before calling.
-    // Returns 0 on success, negative on error.
+    // Extract stored K/V tensors for selected canonical KV-owning layers of seq_id at [pos_start, pos_start + n_tokens) into caller-owned f32 buffers; fails closed on pending ops. Returns 0 on success, negative on error.
     LLAMA_API int32_t llama_memory_seq_extract_sparse_kv(
             llama_memory_t                         mem,
             llama_seq_id                           seq_id,
@@ -1042,10 +1030,7 @@ extern "C" {
     // Check if the memory carries an allocated QSA indexer cache (e.g. qwen4exp)
     LLAMA_API bool llama_memory_has_idx_cache(llama_memory_t mem);
 
-    // Atomically replace seq_id's hybrid memory state (attention KV + recurrent SSM/GDN + optional QSA indexer + optional PLE token history) at positions [pos_offset, pos_offset + n_tokens).
-    // - Strictly requires pos_offset == 0 whenever recurrent layers are present.
-    // - Runs full preflight validation across all sub-caches before mutating any state; validation and capacity failures preserve existing state, and unexpected post-allocation errors roll back seq_id across all sub-caches.
-    // Returns 0 on success, -2 if KV or recurrent cells cannot be allocated, or -1 on other errors.
+    // Atomically replace seq_id hybrid memory state (attention KV, recurrent SSM/GDN, optional QSA indexer, optional PLE token history) at [pos_offset, pos_offset + n_tokens); requires pos_offset == 0 with recurrent layers. Returns 0 on success, -2 if full, or -1 on error.
     LLAMA_API int32_t llama_memory_seq_inject_hybrid_state(
             llama_memory_t                         mem,
             llama_seq_id                           seq_id,
@@ -1053,10 +1038,7 @@ extern "C" {
             uint32_t                               n_tokens,
             const struct llama_hybrid_state_view * state);
 
-    // Extract stored hybrid memory state for seq_id at positions [pos_start, pos_start + n_tokens) into caller-owned f32 / token buffers.
-    // - Strictly requires pos_start == 0 whenever recurrent layers are requested, and requires exact tail position match (pos_start + n_tokens - 1) with no uncommitted rs_replay pending tokens.
-    // - Runs full preflight validation before mutating any caller output buffer.
-    // Returns 0 on success, negative on error.
+    // Extract stored hybrid memory state for seq_id at [pos_start, pos_start + n_tokens) into caller-owned f32 and token buffers; requires pos_start == 0 and exact tail match with recurrent layers. Returns 0 on success, negative on error.
     LLAMA_API int32_t llama_memory_seq_extract_hybrid_state(
             llama_memory_t                             mem,
             llama_seq_id                               seq_id,

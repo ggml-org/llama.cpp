@@ -548,7 +548,8 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv_ex(
         llama_token * out_tok_hist,
         uint32_t n_tok_hist,
         bool allow_mrope_1d,
-        bool allow_ple_tok_hist) const {
+        bool allow_ple_tok_hist,
+        llama_pinned_download_ring * ext_downloader) const {
     const int32_t vrc = validate_sparse_extract_ex(seq_id, pos_start, n_tokens, layers, n_layers,
             out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
     if (vrc != 0) {
@@ -569,10 +570,27 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv_ex(
         }
     }
 
+    llama_pinned_download_ring & dl = ext_downloader ? *ext_downloader : downloader;
+    if (!ext_downloader) {
+        dl.reset_batch_stats();
+    }
+
+    bool committed = false;
+    struct dl_guard {
+        llama_pinned_download_ring * dl;
+        bool own;
+        bool & committed;
+        ~dl_guard() noexcept {
+            if (own && !committed) {
+                dl->abort_and_sync();
+            }
+        }
+    } guard { &dl, !ext_downloader, committed };
+
     if (!base_layers.empty() || out_tok_hist != nullptr) {
         const int32_t rc = kv_base->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens,
                 base_layers.empty() ? nullptr : base_layers.data(), (uint32_t) base_layers.size(),
-                out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
+                out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, &dl);
         if (rc != 0) {
             return rc;
         }
@@ -581,12 +599,19 @@ int32_t llama_kv_cache_iswa::seq_extract_sparse_kv_ex(
     if (!swa_layers.empty()) {
         const int32_t rc = kv_swa->seq_extract_sparse_kv_ex(seq_id, pos_start, n_tokens,
                 swa_layers.data(), (uint32_t) swa_layers.size(),
-                nullptr, 0, allow_mrope_1d, allow_ple_tok_hist);
+                nullptr, 0, allow_mrope_1d, allow_ple_tok_hist, &dl);
         if (rc != 0) {
             return rc;
         }
     }
 
+    if (!ext_downloader) {
+        if (!dl.finish()) {
+            return -1;
+        }
+    }
+
+    committed = true;
     return 0;
 }
 

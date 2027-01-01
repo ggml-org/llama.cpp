@@ -135,6 +135,7 @@ private:
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
 
     mutable llama_pinned_upload_ring uploader;
+    mutable llama_pinned_download_ring downloader;
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {

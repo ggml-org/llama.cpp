@@ -3840,6 +3840,137 @@ static void test_stat_verified_hydrated_first_and_default_sizing() {
     llama_backend_free();
 }
 
+void test_mhsp_inplace_gdn_permute_and_parallel_encode_parity() {
+    std::string err;
+
+    // 1. In-place (src == dst) mongrelkv_gdn_permute_v_heads matches out-of-place bit-for-bit across ratios and both directions.
+    const uint32_t cases[][4] = {
+        { 4,  4, 8, 8 },
+        { 4,  8, 8, 8 },
+        { 3, 12, 4, 6 },
+        { 16, 32, 16, 16 },
+    };
+    for (const auto & c : cases) {
+        const uint32_t nk = c[0], nv = c[1], dk = c[2], dv = c[3];
+        const size_t n_elems = (size_t) nv * dk * dv;
+        std::vector<float> orig(n_elems);
+        for (size_t i = 0; i < n_elems; ++i) {
+            orig[i] = std::sin((float) (i + 1) * 0.017f) * 3.5f;
+        }
+        for (bool hf_to_gguf : { false, true }) {
+            std::vector<float> ref(n_elems, 0.0f);
+            std::vector<float> inpl = orig;
+            CHECK(mongrelkv_gdn_permute_v_heads(orig.data(), ref.data(), nk, nv, dk, dv, hf_to_gguf, err),
+                    "out-of-place gdn permute");
+            CHECK(mongrelkv_gdn_permute_v_heads(inpl.data(), inpl.data(), nk, nv, dk, dv, hf_to_gguf, err),
+                    "in-place gdn permute");
+            CHECK(inpl == ref, "in-place gdn permute matches out-of-place bit-for-bit");
+            CHECK(mongrelkv_gdn_permute_v_heads(inpl.data(), inpl.data(), nk, nv, dk, dv, !hf_to_gguf, err),
+                    "inverse in-place gdn permute");
+            CHECK(inpl == orig, "in-place gdn permute round-trips exactly");
+        }
+    }
+
+    // 2. Direct-buffer parallel mongrelkv_mhsp_encode round-trip above parallel work threshold + fail-closed NaN rejection.
+    mongrelkv_mhsp_encode_input inp;
+    inp.rec_quant              = MONGRELKV_REC_INT8_G32;
+    inp.envelope.n_pos         = 256;
+    inp.envelope.tmax          = 1024;
+    inp.header.hidden          = 64;
+    inp.header.n_layers        = 8;
+    inp.header.n_qsa           = 4;
+    inp.header.n_gdn           = 4;
+    inp.header.n_kv_heads      = 2;
+    inp.header.head_dim        = 64;
+    inp.header.idx_hd          = 32;
+    inp.header.idx_kpool       = 4;
+    inp.header.ple_index       = 0;
+    inp.header.hc              = 2;
+    inp.header.gdn_nk          = 4;
+    inp.header.gdn_nv          = 8;
+    inp.header.gdn_dk          = 32;
+    inp.header.gdn_dv          = 32;
+    inp.header.gdn_dconv       = 4;
+    inp.header.ple_conv_k      = 4;
+    inp.header.ple_ngram       = 3;
+    inp.header.vocab           = 10000;
+    inp.header.kv_type         = MONGRELKV_HYBRID_KV_Q8_0;
+    inp.header.has_mtp         = 0;
+    inp.header.enable_thinking = 0;
+    inp.header.reserved        = 0;
+
+    const size_t kv_el    = (size_t) inp.envelope.n_pos * inp.header.n_kv_heads * inp.header.head_dim;
+    const size_t ring_el  = MONGRELKV_MHSP_INDEXER_RING_ENTRIES * inp.header.idx_hd;
+    const size_t n_pool   = inp.envelope.n_pos / inp.header.idx_kpool;
+    const size_t pool_el  = n_pool * inp.header.idx_hd;
+    const size_t conv_el  = (size_t) (inp.header.gdn_dconv - 1) * (2u * inp.header.gdn_nk * inp.header.gdn_dk + inp.header.gdn_nv * inp.header.gdn_dv);
+    const size_t state_el = (size_t) inp.header.gdn_nv * inp.header.gdn_dv * inp.header.gdn_dk;
+    const size_t ple_el   = (size_t) (inp.header.ple_conv_k - 1) * inp.header.ple_ngram * inp.header.hc * inp.header.hidden;
+    const size_t nextn_el = (size_t) inp.header.hc * inp.header.hidden;
+
+    inp.ple_conv_f32.assign(ple_el, 0.25f);
+    inp.last_h_nextn_f32.assign(nextn_el, -0.125f);
+    inp.tok_hist.resize(inp.envelope.n_pos);
+    for (uint32_t i = 0; i < inp.envelope.n_pos; ++i) {
+        inp.tok_hist[i] = (int32_t) (i * 7 + 3);
+    }
+
+    inp.layers.resize(inp.header.n_layers);
+    for (uint32_t il = 0; il < inp.header.n_layers; ++il) {
+        auto & le = inp.layers[il];
+        le.row.layer_id = (uint16_t) il;
+        le.row.reserved = 0;
+        if ((il % 2u) == 1u) {
+            le.row.layer_type  = MONGRELKV_MHSP_LAYER_QSA;
+            le.row.presence    = MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER;
+            le.row.pool_stride = inp.header.idx_kpool;
+            le.row.n_pool      = (uint32_t) n_pool;
+            le.k_f32.resize(kv_el);
+            le.v_f32.resize(kv_el);
+            for (size_t j = 0; j < kv_el; ++j) {
+                le.k_f32[j] = std::sin((float) (j + il * 13) * 0.01f);
+                le.v_f32[j] = std::cos((float) (j + il * 17) * 0.01f);
+            }
+            le.idx_ring_f32.assign(ring_el, (float) il * 0.125f);
+            le.idx_pooled_f32.assign(pool_el, -(float) il * 0.25f);
+        } else {
+            le.row.layer_type  = MONGRELKV_MHSP_LAYER_GDN;
+            le.row.presence    = MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN;
+            le.row.pool_stride = 1;
+            le.row.n_pool      = inp.envelope.n_pos;
+            le.gdn_conv_f32.assign(conv_el, (float) (il + 1) * 0.0625f);
+            le.gdn_state_f32.resize(state_el);
+            for (size_t j = 0; j < state_el; ++j) {
+                le.gdn_state_f32[j] = std::sin((float) (j + il * 29) * 0.02f) * 2.0f;
+            }
+        }
+    }
+
+    std::vector<uint8_t> blob1, blob2;
+    CHECK(mongrelkv_mhsp_encode(inp, blob1, err), "parallel direct-buffer MHSP encode #1");
+    CHECK(mongrelkv_mhsp_encode(inp, blob2, err), "parallel direct-buffer MHSP encode #2");
+    CHECK(blob1 == blob2, "parallel MHSP encode is deterministic bit-for-bit");
+
+    mongrelkv_mhsp_parsed parsed;
+    CHECK(mongrelkv_mhsp_parse(blob1.data(), blob1.size(), parsed, err), "parse parallel-encoded MHSP");
+    CHECK(mongrelkv_mhsp_validate_numeric(parsed, err), "numeric validate parallel-encoded MHSP");
+    CHECK(parsed.header.n_layers == inp.header.n_layers && parsed.envelope.n_pos == inp.envelope.n_pos,
+            "parsed MHSP header geometry matches");
+
+    // Fail-closed: NaN in any layer must fail and leave out_blob empty
+    inp.layers[2].gdn_state_f32[17] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<uint8_t> bad_blob;
+    CHECK(!mongrelkv_mhsp_encode(inp, bad_blob, err) && bad_blob.empty(), "NaN in GDN state rejected fail-closed");
+    inp.layers[2].gdn_state_f32[17] = 0.0f;
+
+    inp.layers[1].k_f32[5] = std::numeric_limits<float>::infinity();
+    CHECK(!mongrelkv_mhsp_encode(inp, bad_blob, err) && bad_blob.empty(), "Inf in QSA K rejected fail-closed");
+    inp.layers[1].k_f32[5] = 0.0f;
+
+    inp.tok_hist[10] = (int32_t) inp.header.vocab;
+    CHECK(!mongrelkv_mhsp_encode(inp, bad_blob, err) && bad_blob.empty(), "out-of-vocab tok_hist rejected fail-closed");
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -3903,11 +4034,12 @@ int main(int argc, char ** argv) {
     test_generic_mla_scope_9_policy_and_hydrated_parity();
     test_configurable_long_context_limits();
     test_stat_verified_hydrated_first_and_default_sizing();
+    test_mhsp_inplace_gdn_permute_and_parallel_encode_parity();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (22/22 test suites)\n");
+    std::printf("test-mongrelkv PASSED (23/23 test suites)\n");
     return 0;
 }

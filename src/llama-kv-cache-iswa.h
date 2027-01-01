@@ -196,7 +196,8 @@ private:
             llama_token * out_tok_hist,
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
-            bool allow_ple_tok_hist) const;
+            bool allow_ple_tok_hist,
+            llama_pinned_download_ring * ext_downloader = nullptr) const;
 
     void state_clear(llama_seq_id seq_id);
 
@@ -206,6 +207,7 @@ private:
     std::unique_ptr<llama_kv_cache> kv_swa;
 
     mutable llama_pinned_upload_ring uploader;
+    mutable llama_pinned_download_ring downloader;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {

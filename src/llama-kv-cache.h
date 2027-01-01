@@ -398,7 +398,8 @@ private:
             llama_token * out_tok_hist,
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
-            bool allow_ple_tok_hist) const;
+            bool allow_ple_tok_hist,
+            llama_pinned_download_ring * ext_downloader = nullptr) const;
     bool supports_sparse_idx(uint32_t idx_dim, uint32_t kpool) const;
     int32_t validate_sparse_idx_inject(
             llama_seq_id seq_id,
@@ -477,7 +478,8 @@ private:
             uint32_t n_layers,
             uint32_t exp_idx_dim,
             uint32_t exp_kpool,
-            llama_pos seq_stale_pos) const;
+            llama_pos seq_stale_pos,
+            llama_pinned_download_ring * ext_downloader = nullptr) const;
     uint32_t get_n_layers() const { return (uint32_t) layers.size(); }
 
     const llama_model & model;
@@ -605,6 +607,7 @@ private:
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 
     mutable llama_pinned_upload_ring uploader;
+    mutable llama_pinned_download_ring downloader;
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {

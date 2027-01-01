@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 llama_memory_status llama_memory_status_combine(llama_memory_status s0, llama_memory_status s1) {
@@ -462,6 +464,290 @@ void llama_pinned_upload_ring::abort_and_sync() noexcept {
             ring->slots[1].used = 0u;
             ring->slots[1].in_flight = false;
             ring->cur = 0u;
+        }
+    }
+}
+
+//
+// llama_pinned_download_ring
+//
+
+llama_pinned_download_ring::~llama_pinned_download_ring() noexcept {
+    abort_and_sync();
+}
+
+void llama_pinned_download_ring::reset_batch_stats() {
+    batch_sync_count      = 0;
+    batch_async_transfers = 0;
+}
+
+llama_pinned_download_ring::device_buf * llama_pinned_download_ring::resolve_buf(const ggml_tensor * tensor) {
+    if (!tensor) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (!buf || ggml_backend_buffer_is_host(buf)) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!dev || buft != ggml_backend_dev_buffer_type(dev)) {
+        return nullptr;
+    }
+
+    auto & entry = bufs[dev];
+    if (!entry) {
+        entry = std::make_unique<device_buf>();
+        entry->dev = dev;
+    }
+    if (entry->probed) {
+        return entry->usable ? entry.get() : nullptr;
+    }
+    entry->probed = true;
+
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.async || !props.caps.host_buffer) {
+        return nullptr;
+    }
+
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    if (!host_buft) {
+        return nullptr;
+    }
+
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return nullptr;
+    }
+
+    ggml_backend_buffer_ptr hbuf(ggml_backend_buft_alloc_buffer(host_buft, DEFAULT_BUF_BYTES));
+    if (!hbuf) {
+        return nullptr;
+    }
+    auto * hptr = static_cast<uint8_t *>(ggml_backend_buffer_get_base(hbuf.get()));
+    if (!hptr) {
+        return nullptr;
+    }
+
+    entry->backend = std::move(backend);
+    entry->buf     = std::move(hbuf);
+    entry->ptr     = hptr;
+    entry->cap     = DEFAULT_BUF_BYTES;
+    entry->usable  = true;
+    return entry.get();
+}
+
+bool llama_pinned_download_ring::ensure_capacity(device_buf & db, size_t needed) {
+    if (needed <= db.cap) {
+        return true;
+    }
+    if (needed > MAX_BUF_BYTES) {
+        return false;
+    }
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(db.dev);
+    if (!host_buft) {
+        return false;
+    }
+    const size_t new_cap = std::min(MAX_BUF_BYTES, ((needed + (1024u * 1024u - 1u)) / (1024u * 1024u)) * (1024u * 1024u));
+    if (db.touched) {
+        if (!flush_device(db)) {
+            return false;
+        }
+    }
+    ggml_backend_buffer_ptr hbuf(ggml_backend_buft_alloc_buffer(host_buft, new_cap));
+    if (!hbuf || !ggml_backend_buffer_get_base(hbuf.get())) {
+        return false;
+    }
+    db.buf  = std::move(hbuf);
+    db.ptr  = static_cast<uint8_t *>(ggml_backend_buffer_get_base(db.buf.get()));
+    db.cap  = new_cap;
+    db.used = 0u;
+    return true;
+}
+
+bool llama_pinned_download_ring::reserve_for_tensor(const ggml_tensor * tensor, size_t total_hint_bytes) {
+    device_buf * db = resolve_buf(tensor);
+    if (!db) {
+        return false;
+    }
+    return ensure_capacity(*db, std::min(MAX_BUF_BYTES, total_hint_bytes));
+}
+
+bool llama_pinned_download_ring::flush_device(device_buf & db) {
+    if (!db.touched) {
+        return true;
+    }
+    ggml_backend_synchronize(db.backend.get());
+    ++batch_sync_count;
+
+    auto ops = std::move(db.ops);
+    db.ops.clear();
+    const size_t staged_bytes = db.used;
+
+    bool ok = true;
+    const size_t hw = std::max<size_t>(1u, (size_t) std::thread::hardware_concurrency());
+    const size_t n_threads = (ops.size() >= 8u && staged_bytes >= 4u * 1024u * 1024u)
+            ? std::min({hw, ops.size(), (size_t) 16u})
+            : 1u;
+
+    if (n_threads <= 1u) {
+        for (auto & op : ops) {
+            if (op.fn && !op.fn(op.ptr)) {
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        std::atomic<size_t> next_op{0};
+        std::atomic<bool>   failed{false};
+        auto worker = [&]() noexcept {
+            try {
+                while (!failed.load(std::memory_order_acquire)) {
+                    const size_t idx = next_op.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= ops.size()) {
+                        break;
+                    }
+                    if (ops[idx].fn && !ops[idx].fn(ops[idx].ptr)) {
+                        failed.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_release);
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(n_threads - 1u);
+        for (size_t t = 1u; t < n_threads; ++t) {
+            try {
+                threads.emplace_back(worker);
+            } catch (...) {
+                break;
+            }
+        }
+        worker();
+        for (auto & th : threads) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+        ok = !failed.load(std::memory_order_acquire);
+    }
+
+    db.used    = 0u;
+    db.touched = false;
+    return ok;
+}
+
+bool llama_pinned_download_ring::enqueue_1d(
+        const ggml_tensor * tensor,
+        size_t src_offset,
+        size_t nbytes,
+        std::function<bool(const uint8_t *)> on_complete,
+        bool * out_callback_error) {
+    if (out_callback_error) {
+        *out_callback_error = false;
+    }
+    if (nbytes == 0u) {
+        return true;
+    }
+    device_buf * db = resolve_buf(tensor);
+    if (!db || nbytes > MAX_BUF_BYTES) {
+        return false;
+    }
+    size_t aligned = (db->used + (ALIGN_BYTES - 1u)) & ~(ALIGN_BYTES - 1u);
+    if (aligned + nbytes > db->cap) {
+        if (db->touched) {
+            if (!flush_device(*db)) {
+                if (out_callback_error) {
+                    *out_callback_error = true;
+                }
+                return false;
+            }
+        }
+        aligned = 0u;
+        if (nbytes > db->cap && !ensure_capacity(*db, nbytes)) {
+            return false;
+        }
+    }
+    uint8_t * dst = db->ptr + aligned;
+    db->used    = aligned + nbytes;
+    db->touched = true;
+    ggml_backend_tensor_get_async(db->backend.get(), tensor, dst, src_offset, nbytes);
+    ++batch_async_transfers;
+    db->ops.push_back({ dst, std::move(on_complete) });
+    return true;
+}
+
+bool llama_pinned_download_ring::enqueue_2d(
+        const ggml_tensor * tensor,
+        size_t src_offset,
+        size_t row_bytes,
+        size_t n_copies,
+        size_t stride_tensor,
+        std::function<bool(const uint8_t *)> on_complete,
+        bool * out_callback_error) {
+    if (out_callback_error) {
+        *out_callback_error = false;
+    }
+    if (row_bytes == 0u || n_copies == 0u) {
+        return true;
+    }
+    if (n_copies > std::numeric_limits<size_t>::max() / row_bytes) {
+        return false;
+    }
+    const size_t nbytes = row_bytes * n_copies;
+    device_buf * db = resolve_buf(tensor);
+    if (!db || nbytes > MAX_BUF_BYTES) {
+        return false;
+    }
+    size_t aligned = (db->used + (ALIGN_BYTES - 1u)) & ~(ALIGN_BYTES - 1u);
+    if (aligned + nbytes > db->cap) {
+        if (db->touched) {
+            if (!flush_device(*db)) {
+                if (out_callback_error) {
+                    *out_callback_error = true;
+                }
+                return false;
+            }
+        }
+        aligned = 0u;
+        if (nbytes > db->cap && !ensure_capacity(*db, nbytes)) {
+            return false;
+        }
+    }
+    uint8_t * dst = db->ptr + aligned;
+    db->used    = aligned + nbytes;
+    db->touched = true;
+    ggml_backend_tensor_get_2d_async(db->backend.get(), tensor, dst, src_offset, row_bytes, n_copies, stride_tensor, row_bytes);
+    ++batch_async_transfers;
+    db->ops.push_back({ dst, std::move(on_complete) });
+    return true;
+}
+
+bool llama_pinned_download_ring::finish() {
+    bool ok = true;
+    for (auto & [dev, db] : bufs) {
+        if (db && db->usable && db->touched) {
+            if (!flush_device(*db)) {
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+void llama_pinned_download_ring::abort_and_sync() noexcept {
+    for (auto & [dev, db] : bufs) {
+        if (db && db->usable && db->touched) {
+            try {
+                ggml_backend_synchronize(db->backend.get());
+            } catch (...) {
+            }
+            db->ops.clear();
+            db->used    = 0u;
+            db->touched = false;
         }
     }
 }
