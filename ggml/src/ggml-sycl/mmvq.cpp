@@ -929,9 +929,15 @@ static void mul_mat_vec_q4_1_q8_1_sycl(const void *vx, const void *vy,
                                        float *dst, const int ncols,
                                        const int nrows,
                                        dpct::queue_ptr stream) {
-    launch_mul_mat_vec_q<QK4_0, QI4_1, block_q4_1,
-                                      VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1, QK4_1>(
-        vx, vy, dst, ncols, nrows, 1, 0, 0, stream);
+    if (g_ggml_sycl_fp16) {
+        launch_mul_mat_vec_q<QK4_0, QI4_1, block_q4_1,
+                                      VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1<true>, QK4_1>(
+            vx, vy, dst, ncols, nrows, 1, 0, 0, stream);
+    } else {
+        launch_mul_mat_vec_q<QK4_0, QI4_1, block_q4_1,
+                                      VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1<false>, QK4_1>(
+            vx, vy, dst, ncols, nrows, 1, 0, 0, stream);
+    }
 }
 
 
@@ -943,9 +949,15 @@ static void mul_mat_vec_q4_1_q8_1_sycl_switch_ncols(
     if (ncols_dst < 1 || ncols_dst > 8) {
         GGML_ABORT("unsupported ncols_dst=%d for Q4_1 multi-col MMVQ", ncols_dst);
     }
-    launch_mul_mat_vec_q<QK4_0, QI4_1, block_q4_1,
-                                      VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1, QK4_1>(
-        vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+    if (g_ggml_sycl_fp16) {
+        launch_mul_mat_vec_q<QK4_0, QI4_1, block_q4_1,
+                                      VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1<true>, QK4_1>(
+            vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+    } else {
+        launch_mul_mat_vec_q<QK4_0, QI4_1, block_q4_1,
+                                      VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1<false>, QK4_1>(
+            vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+    }
 }
 
 
@@ -1017,9 +1029,15 @@ static void mul_mat_vec_q5_1_q8_1_sycl(const void *vx, const void *vy,
                                        float *dst, const int ncols,
                                        const int nrows,
                                        dpct::queue_ptr stream) {
-    launch_mul_mat_vec_q<QK5_1, QI5_1, block_q5_1,
-                                      VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1, QK5_1>(
-        vx, vy, dst, ncols, nrows, 1, 0, 0, stream);
+    if (g_ggml_sycl_fp16) {
+        launch_mul_mat_vec_q<QK5_1, QI5_1, block_q5_1,
+                                      VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1<true>, QK5_1>(
+            vx, vy, dst, ncols, nrows, 1, 0, 0, stream);
+    } else {
+        launch_mul_mat_vec_q<QK5_1, QI5_1, block_q5_1,
+                                      VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1<false>, QK5_1>(
+            vx, vy, dst, ncols, nrows, 1, 0, 0, stream);
+    }
 }
 
 
@@ -1031,9 +1049,15 @@ static void mul_mat_vec_q5_1_q8_1_sycl_switch_ncols(
     if (ncols_dst < 1 || ncols_dst > 8) {
         GGML_ABORT("unsupported ncols_dst=%d for Q5_1 multi-col MMVQ", ncols_dst);
     }
-    launch_mul_mat_vec_q<QK5_1, QI5_1, block_q5_1,
-                                      VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1, QK5_1>(
-        vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+    if (g_ggml_sycl_fp16) {
+        launch_mul_mat_vec_q<QK5_1, QI5_1, block_q5_1,
+                                      VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1<true>, QK5_1>(
+            vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+    } else {
+        launch_mul_mat_vec_q<QK5_1, QI5_1, block_q5_1,
+                                      VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1<false>, QK5_1>(
+            vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y, stride_col_dst, stream);
+    }
 }
 
 
@@ -2857,9 +2881,15 @@ bool ggml_sycl_mul_mat_vec_q_id(
                 expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
             return true;
         case GGML_TYPE_Q4_1:
-            launch_mul_mat_vec_q_moe<QK4_1, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1>(
+            if (g_ggml_sycl_fp16) {
+                launch_mul_mat_vec_q_moe<QK4_1, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1<true>>(
                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used, n_tokens,
-                expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
+                    expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
+            } else {
+                launch_mul_mat_vec_q_moe<QK4_1, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1<false>>(
+                    vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used, n_tokens,
+                    expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
+            }
             return true;
         case GGML_TYPE_Q5_0:
             launch_mul_mat_vec_q_moe<QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1>(
@@ -2867,9 +2897,15 @@ bool ggml_sycl_mul_mat_vec_q_id(
                 expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
             return true;
         case GGML_TYPE_Q5_1:
-            launch_mul_mat_vec_q_moe<QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1>(
+            if (g_ggml_sycl_fp16) {
+                launch_mul_mat_vec_q_moe<QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1<true>>(
                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used, n_tokens,
-                expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
+                    expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
+            } else {
+                launch_mul_mat_vec_q_moe<QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1<false>>(
+                    vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used, n_tokens,
+                    expert_weight_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, ids_token_stride, stream);
+            }
             return true;
         case GGML_TYPE_Q8_0:
             launch_mul_mat_vec_q_moe<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>(

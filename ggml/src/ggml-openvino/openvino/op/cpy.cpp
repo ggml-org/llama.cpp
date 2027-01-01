@@ -17,14 +17,13 @@
 #include <openvino/op/gather.hpp>
 #include <openvino/op/mod.hpp>
 #include <openvino/op/multiply.hpp>
-#include <openvino/op/negative.hpp>
 #include <openvino/op/range.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/scatter_update.hpp>
 #include <openvino/op/shape_of.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/squeeze.hpp>
-#include <openvino/op/subtract.hpp>
+#include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
 #include <vector>
 
@@ -61,8 +60,85 @@ static OutputVector cpy_buffer_outputs(const NodeContext & context, const Output
     return rename_outputs_with_suffix({block, updated}, context.get_name());
 }
 
+// GGML_OPENVINO_NPU_DECODE_LEAN_STATE: a state write that covers the whole cache (one slot) is the source itself
+static bool lean_state_write_is_whole(const NodeContext & context,
+                                      const ov::Output<ov::Node> & src,
+                                      const ov::Output<ov::Node> & base) {
+    return is_lean_state_decode(context) && src.get_partial_shape().is_static() &&
+           base.get_partial_shape().is_static() && src.get_shape() == base.get_shape();
+}
+
 OutputVector translate_cpy(const NodeContext & context) {
     auto op_case = context.get_op_case();
+
+    if (op_case == 5) {
+        // Per-layer scratch flat KV buffer write (e.g. Whisper encoder kv_pad): keep [1, 1, n_ctx, n_state] directly.
+        auto src = process_view_input_new(context, 0);
+        if (src.get_element_type() != context.get_output_type()) {
+            src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
+        }
+        return rename_outputs_with_suffix({src}, context.get_name());
+    }
+
+    auto prepare_flat_kv_src = [&](const ov::Output<ov::Node> & raw_input,
+                                   const FlatKvNodeInfo & info) -> ov::Output<ov::Node> {
+        auto src = raw_input;
+        if (info.is_transposed_v) {
+            auto tr = ov::as_type_ptr<ov::op::v1::Transpose>(src.get_node_shared_ptr());
+            auto order = tr ? ov::as_type_ptr<ov::op::v0::Constant>(tr->get_input_node_shared_ptr(1)) : nullptr;
+            if (order && order->cast_vector<int64_t>() == std::vector<int64_t>{0, 1, 3, 2}) {
+                src = tr->input_value(0);
+                if (auto rs = ov::as_type_ptr<ov::op::v1::Reshape>(src.get_node_shared_ptr());
+                    rs && rs->get_input_partial_shape(0) == rs->get_output_partial_shape(0)) {
+                    src = rs->input_value(0);
+                }
+            } else {
+                src = std::make_shared<ov::op::v1::Transpose>(
+                    src, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
+            }
+        }
+        if (src.get_element_type() != context.get_output_type()) {
+            src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
+        }
+        return src;
+    };
+
+    if (op_case == 6) {
+        // Per-layer 4-D virtual slice write into a flat multi-layer self-attention KV buffer (e.g. Whisper kv_self).
+        // The NPU (static) and the CPU output only the new rows; readers join them with the rows of the input.
+        // Dynamic GPU mode emits ScatterUpdate(past, kv_write_indices, [1, -1, n_heads, head_size], {1}) for StatelessKVFusion.
+        auto info = context.get_flat_kv_node_info(-1);
+        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 6");
+        auto src = prepare_flat_kv_src(process_view_input_new(context, 0), *info);
+        auto data_4d = std::make_shared<ov::op::v1::Reshape>(
+            src,
+            ov::op::v0::Constant::create(ov::element::i64, {4},
+                                         std::vector<int64_t>{1, -1, info->n_heads, info->head_size}),
+            false);
+        if (!info->write_port_name.empty()) {
+            data_4d->set_friendly_name(info->write_port_name);
+            return {data_4d};
+        }
+        auto past = context.get_input(info->port_name);
+        auto indices = context.get_input("kv_write_indices");
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto updated = std::make_shared<ov::op::v3::ScatterUpdate>(past, indices, data_4d, axis);
+        updated->set_friendly_name(info->port_name);
+        return {updated->output(0)};
+    }
+
+    if (op_case == 7) {
+        // Write-only per-layer slice of a flat multi-layer KV buffer (e.g. Whisper cross precomputation).
+        auto info = context.get_flat_kv_node_info(-1);
+        FRONT_END_OP_CONVERSION_CHECK(info.has_value(), "Missing flat KV slice metadata for CPY op_case 7");
+        auto input = process_view_input_new(context, 0);
+        auto src = prepare_flat_kv_src(input, *info);
+        if (src.get_node_shared_ptr() != input.get_node_shared_ptr()) {
+            src.get_node_shared_ptr()->set_friendly_name(info->port_name);
+        }
+        return {src};
+    }
+
     auto input_shape = context.get_input_shape(0);
     auto output_shape = context.get_input_shape(1);
 
@@ -285,20 +361,25 @@ OutputVector translate_cpy(const NodeContext & context) {
                 src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
             }
 
-            auto src_len =
-                std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
-                                                     ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
-            auto slot_end = std::make_shared<ov::op::v1::Add>(begin, src_len);
-            auto active_slots = std::make_shared<ov::op::v8::Slice>(base, begin, slot_end, one, axis);
+            // GGML_OPENVINO_NPU_DECODE_LEAN_STATE: an update of the whole feature has no head and no tail
+            const bool lean_whole_feature =
+                is_lean_state_decode(context) && feature_begin == 0 && feature_end == full_feature_size;
+            if (!lean_whole_feature) {
+                auto src_len = std::make_shared<ov::op::v8::Gather>(
+                    std::make_shared<ov::op::v3::ShapeOf>(src, ov::element::i64), axis,
+                    ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+                auto slot_end = std::make_shared<ov::op::v1::Add>(begin, src_len);
+                auto active_slots = std::make_shared<ov::op::v8::Slice>(base, begin, slot_end, one, axis);
 
-            auto feature_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
-            auto feature_begin_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_begin});
-            auto feature_end_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_end});
-            auto feature_head = std::make_shared<ov::op::v8::Slice>(active_slots, zero, feature_begin_node, one,
-                                                                    feature_axis);
-            auto feature_tail = std::make_shared<ov::op::v8::Slice>(active_slots, feature_end_node, int_max, one,
-                                                                    feature_axis);
-            src = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{feature_head, src, feature_tail}, 3);
+                auto feature_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
+                auto feature_begin_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_begin});
+                auto feature_end_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {feature_end});
+                auto feature_head = std::make_shared<ov::op::v8::Slice>(active_slots, zero, feature_begin_node, one,
+                                                                        feature_axis);
+                auto feature_tail = std::make_shared<ov::op::v8::Slice>(active_slots, feature_end_node, int_max, one,
+                                                                        feature_axis);
+                src = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{feature_head, src, feature_tail}, 3);
+            }
         } else {
             // op_case 3: gathered remainder rows already have the cache slot layout [1, 1, extra, feature]
             src = context.get_input(0);
@@ -320,6 +401,10 @@ OutputVector translate_cpy(const NodeContext & context) {
 
         if (src.get_element_type() != context.get_output_type()) {
             src = std::make_shared<ov::op::v0::Convert>(src, context.get_output_type());
+        }
+
+        if (lean_state_write_is_whole(context, src, base)) {
+            return rename_outputs_with_suffix({src}, context.get_name());
         }
 
         auto src_len =
@@ -351,58 +436,6 @@ OutputVector translate_cpy(const NodeContext & context) {
         auto rows = std::make_shared<ov::op::v1::Reshape>(
             input, ov::op::v0::Constant::create(ov::element::i64, {rows_shape.size()}, rows_shape), false);
         return rename_outputs_with_suffix({quantize_kv_rows(rows, dst_type)}, context.get_name());
-    }
-
-    if (op_case == 5 || op_case == 6) {
-        auto dst_stride = context.get_view_input_stride(1, 0);
-        size_t offset_bytes = context.get_view_input_offset(1, 0);
-        auto n_state = (int64_t) context.get_input_shape(0)[3].get_length();
-        auto n_state_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {n_state});
-        auto kv_buf = cpy_buffer(context);  // shape {1,1,1,N}
-
-        Output<Node> token_len_per_seq;
-        Output<Node> n_write_dyn;
-        if (context.has_input("token_len_per_seq")) {
-            token_len_per_seq = context.get_input("token_len_per_seq");
-            n_write_dyn = std::make_shared<ov::op::v1::Multiply>(token_len_per_seq, n_state_c);
-        } else {
-            // A flat buffer can have a multi-dimensional destination view.
-            const auto count = static_cast<int64_t>(ov::shape_size(context.get_output_shape().to_shape()));
-            n_write_dyn = ov::op::v0::Constant::create(ov::element::i64, {1}, {count});
-        }
-        size_t elem_size = dst_stride[3];
-        FRONT_END_OP_CONVERSION_CHECK(elem_size > 0, "CPY KV cache view update has invalid element size");
-        int64_t start_elem = (int64_t) (offset_bytes / elem_size);
-        // op_case 5: decoder self-attention - write offset advances each step.
-        // op_case 6: encoder self-attn or cross-attn - offset fixed at compile time.
-        const bool is_decoder_self_attn = (op_case == 5);
-        auto ones_c = ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{1, 1, 1});
-        auto new_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{ones_c, n_write_dyn}, 0);
-
-        auto reshaped = std::make_shared<ov::op::v1::Reshape>(input, new_shape, false);
-        auto data = std::make_shared<ov::op::v0::Convert>(reshaped, context.get_output_type());
-        // Indices [start_elem .. start_elem + n_write) on axis 3 of {1,1,1,N}
-        // For decoder self-attention the write offset advances each step, so compute it
-        // dynamically from the model inputs: start = (attention_size - token_len_per_seq) * n_state.
-        // For encoder self-attn and cross-attn the offset is fixed at graph-compile time.
-        ov::Output<ov::Node> start;
-        const std::string write_start_name = "kv_write_start_n" + std::to_string(context.get_node_idx());
-        if (is_decoder_self_attn && context.has_input(write_start_name)) {
-            // the element where the batch's KV slot starts, given at run time (see add_extra_inputs)
-            start = context.get_input(write_start_name);
-        } else if (is_decoder_self_attn && context.has_input("attention_size") &&
-                   context.has_input("token_len_per_seq")) {
-            auto attention_size_in = context.get_input("attention_size");
-            auto token_len_in = context.get_input("token_len_per_seq");
-            auto past_tokens = std::make_shared<ov::op::v1::Subtract>(attention_size_in, token_len_in);
-            auto new_start = std::make_shared<ov::op::v1::Multiply>(past_tokens, n_state_c);
-            start = std::make_shared<ov::op::v1::Add>(
-                new_start, ov::op::v0::Constant::create(ov::element::i64, {1}, {start_elem}));
-        } else {
-            start = ov::op::v0::Constant::create(ov::element::i64, {1}, {start_elem});
-        }
-        auto end = std::make_shared<ov::op::v1::Add>(start, n_write_dyn);
-        return cpy_buffer_outputs(context, data, scatter_cpy(kv_buf, data, start, end));
     }
 
     if (input_shape != output_shape) {

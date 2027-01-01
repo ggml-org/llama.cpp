@@ -449,8 +449,8 @@ kernel void kernel_mul_mat_f16_f32_l4_x8(
     global float4 * y4 = (global float4 *)(src1 + offset_src1);
 
     __local float4 q_loc[64];   // ne00/4 max for sub_group_size 64
-    if (sgs_lid < ne00 / 4) {
-        q_loc[sgs_lid] = y4[sgs_lid];
+    for (int i = sgs_lid; i < ne00 / 4; i += sgs_sz) {
+        q_loc[i] = y4[i];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 

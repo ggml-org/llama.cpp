@@ -1,0 +1,899 @@
+/*
+ * Copyright (c) 2023-2026 The ggml authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+// Each block keeps its state rows in UB across tokens.
+
+#include "../../cann_arch.h"
+
+#include "kernel_operator.h"
+#include "gdn_kernel.h"
+#include "gdn_args.h"
+
+using namespace AscendC;
+
+#if CANN_ARCH_910B
+#include "pad/broadcast.h"
+#include "reduce/reduce.h"
+
+namespace {
+
+// Template bound of the load queues; the host passes the depth that fits into the UB (1 or 2).
+constexpr uint32_t QUEUE_DEPTH = 2;
+
+// The repeat stride fits 255 blocks of eight floats. Process wider rows individually.
+constexpr uint32_t ROW_STRIDE_MAX = 255 * 8;
+
+} // namespace
+
+class KernelGdn {
+public:
+    __aicore__ inline KernelGdn() = default;
+
+    __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
+            GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
+            const gdn_kernel_params & p) {
+        params = p;
+
+        q_gm.SetGlobalBuffer((__gm__ float *) q);
+        q_bf16.SetGlobalBuffer((__gm__ bfloat16_t *) q);
+        k_gm.SetGlobalBuffer((__gm__ float *) k);
+        k_bf16.SetGlobalBuffer((__gm__ bfloat16_t *) k);
+        v_gm.SetGlobalBuffer((__gm__ float *) v);
+        v_bf16.SetGlobalBuffer((__gm__ bfloat16_t *) v);
+        g_gm.SetGlobalBuffer((__gm__ float *) g);
+        beta_gm.SetGlobalBuffer((__gm__ float *) beta);
+        state_gm.SetGlobalBuffer((__gm__ float *) state);
+        pk_gm.SetGlobalBuffer((__gm__ float *) pend_k);
+        pv_gm.SetGlobalBuffer((__gm__ float *) pend_v);
+        gb_gm.SetGlobalBuffer((__gm__ float *) pend_gb);
+        n_rep_gm.SetGlobalBuffer((__gm__ int32_t *) n_rep);
+        dst_gm.SetGlobalBuffer((__gm__ float *) dst);
+        const uint32_t s = params.s;
+        // every split, tile size and buffer byte count arrives from the host, which fits them into the UB
+        sp          = params.s_pad > 0 ? params.s_pad : s;
+        row_split   = params.row_split > 0 ? params.row_split : 1;
+        rows_per    = params.rows_per > 0 ? params.rows_per : s;
+        chunk_rows  = params.chunk_rows > 0 ? params.chunk_rows : rows_per;
+        if (chunk_rows > rows_per) {
+            chunk_rows = rows_per;
+        }
+        queue_depth = params.queue_depth == 1 ? 1 : QUEUE_DEPTH;
+        n_pairs     = params.h * params.n_seqs;
+        n_blocks    = n_pairs * row_split;
+
+        pipe.InitBuffer(state_buf, params.ub_state);
+        pipe.InitBuffer(prod_buf, params.ub_prod);
+        pipe.InitBuffer(expg_buf, params.ub_expg);
+        pipe.InitBuffer(sums_buf, params.ub_sums);
+        pipe.InitBuffer(part_buf, params.ub_part);
+        // one 32B block per delta value for the strided outer product below
+        pipe.InitBuffer(delta8_buf, params.ub_delta8);
+        pipe.InitBuffer(reduce_tmp_buf, params.ub_reduce);
+
+        pipe.InitBuffer(que_k, (uint8_t) queue_depth, params.ub_qk);
+        pipe.InitBuffer(que_v, (uint8_t) queue_depth, params.ub_qv);
+        pipe.InitBuffer(que_g, (uint8_t) queue_depth, params.ub_qg);
+        pipe.InitBuffer(que_q, (uint8_t) queue_depth, params.ub_qq);
+        pipe.InitBuffer(que_out, (uint8_t) queue_depth, params.ub_qout);
+    }
+
+    __aicore__ inline void Process() {
+        if (n_blocks == 0) {
+            return;
+        }
+        for (uint32_t blk = (uint32_t) GetBlockIdx(); blk < n_blocks; blk += (uint32_t) GetBlockNum()) {
+            const uint32_t pair  = blk % n_pairs;
+            const uint32_t split = blk / n_pairs;
+            ProcessPair(pair, split * rows_per);
+        }
+    }
+
+private:
+    __aicore__ inline uintptr_t GmAddr(const GlobalTensor<float> & t, uint64_t offset) const {
+        return (uintptr_t) t.GetPhyAddr() + (uintptr_t) offset * sizeof(float);
+    }
+
+    // Zero the padding so it does not affect the recurrence.
+    __aicore__ inline void CopyInRow(const LocalTensor<float> & dst, const GlobalTensor<float> & src,
+            uint64_t offset) {
+        const uint32_t s = params.s;
+        if (sp == s && (GmAddr(src, offset) & 31) == 0) {
+            DataCopy(dst, src[offset], s);
+        } else {
+            DataCopyExtParams copy_params(1, s * (uint32_t) sizeof(float), 0, 0, 0);
+            DataCopyPadExtParams<float> pad_params(true, 0, (uint8_t) (sp - s), 0.0f);
+            DataCopyPad(dst, src[offset], copy_params, pad_params);
+        }
+    }
+
+    // count contiguous floats (a value slice of the state rows, no padding) into one queue buffer
+    __aicore__ inline void CopyContiguous(const LocalTensor<float> & dst, const GlobalTensor<float> & src,
+            uint64_t offset, uint32_t count) {
+        if ((GmAddr(src, offset) & 31) == 0 && (count & 7) == 0) {
+            DataCopy(dst, src[offset], count);
+        } else {
+            DataCopyExtParams copy_params(1, count * (uint32_t) sizeof(float), 0, 0, 0);
+            DataCopyPadExtParams<float> pad_params(false, 0, 0, 0.0f);
+            DataCopyPad(dst, src[offset], copy_params, pad_params);
+        }
+    }
+
+    __aicore__ inline LocalTensor<float> LoadRow(TQue<TPosition::VECIN, QUEUE_DEPTH> & que,
+            const GlobalTensor<float> & src, uint64_t offset) {
+        LocalTensor<float> dst = que.AllocTensor<float>();
+        CopyInRow(dst, src, offset);
+        que.EnQue(dst);
+        return dst;
+    }
+
+    __aicore__ inline void CopyBf16(const LocalTensor<float> & dst, const GlobalTensor<bfloat16_t> & src,
+            uint64_t offset, uint32_t count, uint32_t padded) {
+        auto raw = dst[padded].template ReinterpretCast<bfloat16_t>();
+        DataCopyExtParams copy(1, count * (uint32_t) sizeof(bfloat16_t), 0, 0, 0);
+        DataCopyPadExtParams<bfloat16_t> pad(true, 0, (uint8_t) (padded - count), 0);
+        DataCopyPad(raw, src[offset], copy, pad);
+    }
+
+    __aicore__ inline void WidenBf16(const LocalTensor<float> & dst, uint32_t padded) {
+        Cast(dst, dst[padded].template ReinterpretCast<bfloat16_t>(), RoundMode::CAST_NONE, padded);
+    }
+
+    __aicore__ inline LocalTensor<float> LoadBf16Row(TQue<TPosition::VECIN, QUEUE_DEPTH> & que,
+            const GlobalTensor<bfloat16_t> & src, uint64_t offset) {
+        auto dst = que.AllocTensor<float>();
+        CopyBf16(dst, src, offset, params.s, sp);
+        que.EnQue(dst);
+        return dst;
+    }
+
+    __aicore__ inline void CopyOut(uint64_t offset,
+            const LocalTensor<float> & src, uint32_t count) {
+        if ((GmAddr(dst_gm, offset) & 31) == 0 && (count & 7) == 0) {
+            DataCopy(dst_gm[offset], src, count);
+        } else {
+            DataCopyExtParams copy_params(1, count * (uint32_t) sizeof(float), 0, 0, 0);
+            DataCopyPad(dst_gm[offset], src, copy_params);
+        }
+    }
+
+    // Sums the rows of a [rows, cols] tile; a vector repeat reduces at most 64 fp32 values, so wider rows are reduced in slices and accumulated.
+    __aicore__ inline void RowSum(const LocalTensor<float> & dst, const LocalTensor<float> & src,
+            const LocalTensor<float> & part, uint32_t rows, uint32_t cols) {
+        const int32_t row_stride_blocks = (int32_t) (cols / 8);
+        const bool    strided           = cols <= ROW_STRIDE_MAX;
+        const uint32_t reduce_cols = cols;
+        const uint32_t first = cols < 64 ? cols : 64;
+
+        if (strided) {
+            ReduceRepeat<ReduceType::SUM>(dst, src, (int32_t) first, (int32_t) rows, 1, 1, row_stride_blocks);
+
+            uint32_t off = first;
+            while (off < reduce_cols) {
+                const uint32_t mask = (reduce_cols - off) < 64 ? (reduce_cols - off) : 64;
+                ReduceRepeat<ReduceType::SUM>(part, src[off], (int32_t) mask, (int32_t) rows, 1, 1,
+                        row_stride_blocks);
+                Add(dst, dst, part, rows);
+                off += mask;
+            }
+            return;
+        }
+
+        for (uint32_t r = 0; r < rows; ++r) {
+            ReduceRepeat<ReduceType::SUM>(dst[r], src[r * cols], (int32_t) first, 1, 1, 1, 0);
+        }
+        uint32_t off = first;
+        while (off < reduce_cols) {
+            const uint32_t mask = (reduce_cols - off) < 64 ? (reduce_cols - off) : 64;
+            for (uint32_t r = 0; r < rows; ++r) {
+                ReduceRepeat<ReduceType::SUM>(part[r], src[r * cols + off], (int32_t) mask, 1, 1, 1, 0);
+            }
+            Add(dst, dst, part, rows);
+            off += mask;
+        }
+    }
+
+    // Multiplies a [rows, cols] tile by a [cols] row with repeat instructions: the row operand keeps rep stride 0, so every repeat reads the same row. Replaces a Broadcast followed by a Mul and needs no scratch tile. A repeat covers at most 64 columns, so wide rows advance in 64 column slices.
+    __aicore__ inline void RowMul(const LocalTensor<float> & dst, const LocalTensor<float> & src0,
+            const LocalTensor<float> & row, uint32_t rows, uint32_t cols) {
+        if (cols <= ROW_STRIDE_MAX) {
+            const BinaryRepeatParams rp(1, 1, 1, cols / 8, cols / 8, 0);
+            for (uint32_t off = 0; off < cols; off += 64) {
+                const uint32_t mask = (cols - off) < 64 ? (cols - off) : 64;
+                Mul(dst[off], src0[off], row[off], mask, rows, rp);
+            }
+            return;
+        }
+        const BinaryRepeatParams rp(1, 1, 1, 0, 0, 0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t off = 0; off < cols; off += 64) {
+                const uint32_t mask = (cols - off) < 64 ? (cols - off) : 64;
+                Mul(dst[r * cols + off], src0[r * cols + off], row[off], mask, 1, rp);
+            }
+        }
+    }
+
+    // M += k (x) delta, one strided vmla per 64 columns: delta8 keeps one 32B block per delta value, so the third operand has rep stride 1 block while the row operands advance by cols blocks.
+    __aicore__ inline void OuterAcc(const LocalTensor<float> & m, const LocalTensor<float> & k_loc,
+            const LocalTensor<float> & delta8, uint32_t rows, uint32_t cols) {
+        if (cols <= ROW_STRIDE_MAX) {
+            const BinaryRepeatParams rp(1, 1, 0, cols / 8, 0, 1);
+            for (uint32_t off = 0; off < cols; off += 64) {
+                const uint64_t mask = (cols - off) < 64 ? (cols - off) : 64;
+                MulAddDst(m[off], k_loc[off], delta8, mask, rows, rp);
+            }
+            return;
+        }
+        const BinaryRepeatParams rp(1, 1, 0, 0, 0, 0);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t off = 0; off < cols; off += 64) {
+                const uint64_t mask = (cols - off) < 64 ? (cols - off) : 64;
+                MulAddDst(m[r * cols + off], k_loc[off], delta8[r * 8], mask, 1, rp);
+            }
+        }
+    }
+
+    // Row sums of a [rows, cols] tile: the high level reduction for the row widths it supports, the explicit slice reduction above them.
+    __aicore__ inline void ReduceRows(const LocalTensor<float> & dst, const LocalTensor<float> & src,
+            const LocalTensor<float> & part, uint32_t rows, uint32_t cols, bool reuse_src) {
+        if (cols <= 128) {
+            uint32_t shape[2] = { rows, cols };
+            LocalTensor<uint8_t> tmp = reduce_tmp_buf.Get<uint8_t>();
+            if (reuse_src) {
+                ReduceSum<float, Pattern::Reduce::AR, true>(dst, src, tmp, shape, false);
+            } else {
+                ReduceSum<float, Pattern::Reduce::AR>(dst, src, tmp, shape, false);
+            }
+        } else {
+            RowSum(dst, src, part, rows, cols);
+        }
+    }
+
+    // state rows -> the state buffer, one padded row per state row; on 910B a single multidim DataCopyPad moves them all
+    __aicore__ inline void LoadState(uint64_t offset, uint32_t rows) {
+        const uint32_t s = params.s;
+        const LocalTensor<float> st = state_buf.Get<float>();
+        if (sp == s && (GmAddr(state_gm, offset) & 31) == 0) {
+            DataCopy(st, state_gm[offset], rows * s);
+        } else {
+            DataCopyExtParams copy_params((uint16_t) rows, s * (uint32_t) sizeof(float), 0, 0, 0);
+            DataCopyPadExtParams<float> pad_params(true, 0, (uint8_t) (sp - s), 0.0f);
+            DataCopyPad(st, state_gm[offset], copy_params, pad_params);
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void WriteState(uint64_t offset, uint32_t rows) {
+        const uint32_t s = params.s;
+        PipeBarrier<PIPE_ALL>();
+        const LocalTensor<float> st = state_buf.Get<float>();
+        if (sp == s && (GmAddr(dst_gm, offset) & 31) == 0) {
+            DataCopy(dst_gm[offset], st, rows * s);
+        } else {
+            DataCopyExtParams copy_params((uint16_t) rows, s * (uint32_t) sizeof(float), 0, 0, 0);
+            DataCopyPad(dst_gm[offset], st, copy_params);
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void ProcessPair(uint32_t pair, uint32_t row0) {
+        const uint32_t s    = params.s;
+        const uint32_t head = pair % params.h;
+        const uint32_t seq  = pair / params.h;
+        const uint32_t hk   = head % params.hk;
+
+        // The state rows do not divide evenly by the split in general, so the last block owns fewer rows.
+        rows_here = s - row0 < rows_per ? s - row0 : rows_per;
+        if (rows_here == 0) {
+            // the ceil split can leave the last block without rows
+            return;
+        }
+
+        const uint64_t state_in_off = (uint64_t) seq * params.s_s3 + (uint64_t) head * s * s +
+            (uint64_t) row0 * s;
+        LoadState(state_in_off, rows_here);
+
+        const uint64_t attn_elems  = (uint64_t) s * params.h * params.n_tokens * params.n_seqs;
+        const uint64_t slot_stride = (uint64_t) s * s * params.h * params.n_seqs;
+        const uint64_t state_out   = attn_elems +
+            ((uint64_t) seq * params.h + head) * s * s + (uint64_t) row0 * s;
+
+        bool state_written = false;
+        if (params.n_pend > 0) {
+            // The host only promises n_pend pending tokens; a negative int32 would wrap to a huge uint32 and read past the pending tensors.
+            uint32_t n_r = (uint32_t) n_rep_gm.GetValue(seq);
+            if (n_r > params.n_pend) {
+                n_r = params.n_pend;
+            }
+            for (uint32_t t = 0; t < n_r; ++t) {
+                const uint64_t pk_off = (uint64_t) seq * params.pk_s3 + (uint64_t) t * params.pk_s2 +
+                    (uint64_t) hk * params.pk_s1;
+                const uint64_t pv_off = (uint64_t) seq * params.pv_s3 + (uint64_t) t * params.pv_s2 +
+                    (uint64_t) head * params.pv_s1;
+                const uint64_t pg_off = (uint64_t) seq * params.gb_s3 + (uint64_t) t * params.gb_s2 +
+                    (uint64_t) head * params.gb_s1;
+                const uint64_t pb_off = (uint64_t) seq * params.gb_s3 +
+                    (uint64_t) (params.n_pend + t) * params.gb_s2 + (uint64_t) head * params.gb_s1;
+                ProcessToken(pk_off, pv_off, pg_off, pb_off, 0, false, 0, state_out, slot_stride, -1,
+                        row0, true);
+            }
+        }
+        // With keep the caller wants the state after the replay, which holds even when nothing was replayed (n_pend == 0).
+        if (params.keep != 0 && !state_written) {
+            WriteState(state_out, rows_here);
+            state_written = true;
+        }
+
+        for (uint32_t t = 0; t < params.n_tokens; ++t) {
+            const uint64_t q_off = (uint64_t) seq * params.q_s3 + (uint64_t) t * params.q_s2 +
+                (uint64_t) hk * params.q_s1;
+            const uint64_t k_off = (uint64_t) seq * params.k_s3 + (uint64_t) t * params.k_s2 +
+                (uint64_t) hk * params.k_s1;
+            const uint64_t v_off = (uint64_t) seq * params.v_s3 + (uint64_t) t * params.v_s2 +
+                (uint64_t) head * params.v_s1;
+            const uint64_t g_off = (uint64_t) seq * params.g_s3 + (uint64_t) t * params.g_s2 +
+                (uint64_t) head * params.g_s1;
+            const uint64_t b_off = (uint64_t) seq * params.b_s3 + (uint64_t) t * params.b_s2 +
+                (uint64_t) head * params.b_s1;
+            const uint64_t out_off = ((uint64_t) seq * params.n_tokens + t) * params.h * s +
+                (uint64_t) head * s;
+
+            int32_t slot = -1;
+            if (params.k_snap > 1) {
+                const int64_t target = (int64_t) params.n_tokens - 1 - t;
+                if (target >= 0 && target < (int64_t) params.k_snap) {
+                    slot = (int32_t) target;
+                }
+            }
+            ProcessToken(k_off, v_off, g_off, b_off, q_off, true, out_off, state_out, slot_stride, slot,
+                    row0, false);
+        }
+
+        if (!state_written && params.k_snap == 1) {
+            WriteState(state_out, rows_here);
+        }
+    }
+
+    __aicore__ inline void ProcessToken(uint64_t k_off, uint64_t v_off, uint64_t g_off, uint64_t b_off,
+            uint64_t q_off, bool write_out, uint64_t out_off, uint64_t state_out_off, uint64_t slot_stride,
+            int32_t slot, uint32_t row0, bool pend) {
+        const uint32_t kda   = params.g0 > 1;
+        const bool     has_q = write_out;
+        const bool     bf16 = params.qkv_bf16 && !pend;
+
+        const GlobalTensor<float> & k_src    = pend ? pk_gm : k_gm;
+        const GlobalTensor<float> & v_src    = pend ? pv_gm : v_gm;
+        const GlobalTensor<float> & gate_src = pend ? gb_gm : g_gm;
+        const GlobalTensor<float> & beta_src = pend ? gb_gm : beta_gm;
+
+        // issue every load before waiting, so the copies overlap
+        LocalTensor<float> k_loc = bf16 ? LoadBf16Row(que_k, k_bf16, k_off) : LoadRow(que_k, k_src, k_off);
+        LocalTensor<float> g_loc;
+        if (kda) {
+            g_loc = LoadRow(que_g, gate_src, g_off);
+        }
+        LocalTensor<float> q_loc;
+        if (has_q) {
+            q_loc = bf16 ? LoadBf16Row(que_q, q_bf16, q_off) : LoadRow(que_q, q_gm, q_off);
+        }
+
+        const float beta_val = beta_src.GetValue(b_off);
+
+        // Both gate forms materialize exp(g) as an s-wide row on the vector unit and use it as a broadcast operand. 310P measures faster with the original 8-lane exp and scalar Muls.
+        LocalTensor<float> expg = expg_buf.Get<float>();
+        float gate_val = 0.0f;
+        if (kda) {
+            g_loc = que_g.DeQue<float>();
+            // the padding lanes of the gate row are zero, so exp fills them with 1 and keeps the padded state lanes at zero
+            Exp(expg, g_loc, sp);
+            que_g.FreeTensor(g_loc);
+        } else {
+            gate_val = gate_src.GetValue(g_off);
+            Duplicate(expg, gate_val, sp);
+            Exp(expg, expg, sp);
+        }
+
+        k_loc = que_k.DeQue<float>();
+        if (has_q) {
+            q_loc = que_q.DeQue<float>();
+        }
+
+        if (bf16) {
+            WidenBf16(k_loc, sp);
+            if (has_q) {
+                WidenBf16(q_loc, sp);
+            }
+        }
+
+        LocalTensor<float> prod  = prod_buf.Get<float>();
+        LocalTensor<float> sums  = sums_buf.Get<float>();
+        LocalTensor<float> part  = part_buf.Get<float>();
+        LocalTensor<float> delta8 = delta8_buf.Get<float>();
+
+        for (uint32_t jl = 0; jl < rows_here; jl += chunk_rows) {
+            const uint32_t cr = (rows_here - jl) < chunk_rows ? (rows_here - jl) : chunk_rows;
+
+            LocalTensor<float> m = state_buf.Get<float>()[jl * sp];
+
+            // state decay
+            RowMul(m, m, expg, cr, sp);
+
+            // delta = (v - M k) * beta
+            LocalTensor<float> v_slice = que_v.AllocTensor<float>();
+            const uint32_t cr8 = (cr + 7) & ~7u;
+            if (bf16) {
+                CopyBf16(v_slice, v_bf16, v_off + row0 + jl, cr, cr8);
+            } else {
+                CopyContiguous(v_slice, v_src, v_off + row0 + jl, cr);
+            }
+            que_v.EnQue(v_slice);
+
+            RowMul(prod, m, k_loc, cr, sp);
+            // Pending-token replay has no q/output pass to overlap the in-place reduction and measures faster with the temporary copy. New tokens use the source-reusing reduction.
+            ReduceRows(sums, prod, part, cr, sp, !pend);
+            v_slice = que_v.DeQue<float>();
+            if (bf16) {
+                WidenBf16(v_slice, cr8);
+            }
+            Sub(sums, v_slice, sums, cr);
+            que_v.FreeTensor(v_slice);
+            Muls(sums, sums, beta_val, cr);
+
+            // M += delta k^T; one 32B block per delta, so a strided vmla accumulates the outer product into M
+            Brcb(delta8, sums, (uint8_t) ((cr + 7) / 8), BrcbRepeatParams(1, 8));
+            OuterAcc(m, k_loc, delta8, cr, sp);
+
+            if (write_out) {
+                RowMul(prod, m, q_loc, cr, sp);
+                LocalTensor<float> out = que_out.AllocTensor<float>();
+                ReduceRows(out, prod, part, cr, sp, true);
+                Muls(out, out, params.scale, cr);
+                que_out.EnQue(out);
+                out = que_out.DeQue<float>();
+                CopyOut(out_off + row0 + jl, out, cr);
+                que_out.FreeTensor(out);
+            }
+        }
+
+        if (has_q) {
+            que_q.FreeTensor(q_loc);
+        }
+        que_k.FreeTensor(k_loc);
+
+        if (slot >= 0) {
+            WriteState(state_out_off + (uint64_t) slot * slot_stride, rows_here);
+        }
+    }
+
+private:
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> state_buf;
+    TBuf<TPosition::VECCALC> prod_buf;
+    TBuf<TPosition::VECCALC> expg_buf;
+    TBuf<TPosition::VECCALC> sums_buf;
+    TBuf<TPosition::VECCALC> part_buf;
+    TBuf<TPosition::VECCALC> delta8_buf;
+    TBuf<TPosition::VECCALC> reduce_tmp_buf;
+
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_k;
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_v;
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_g;
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_q;
+    TQue<TPosition::VECOUT, QUEUE_DEPTH> que_out;
+
+    GlobalTensor<bfloat16_t> q_bf16, k_bf16, v_bf16;
+    GlobalTensor<float> q_gm;
+    GlobalTensor<float> k_gm;
+    GlobalTensor<float> v_gm;
+    GlobalTensor<float> g_gm;
+    GlobalTensor<float> beta_gm;
+    GlobalTensor<float> state_gm;
+    GlobalTensor<float> pk_gm;
+    GlobalTensor<float> pv_gm;
+    GlobalTensor<float> gb_gm;
+    GlobalTensor<int32_t> n_rep_gm;
+    GlobalTensor<float> dst_gm;
+
+    gdn_kernel_params params;
+
+    uint32_t sp          = 0;
+    uint32_t row_split   = 1;
+    uint32_t rows_per    = 0;
+    uint32_t chunk_rows  = 0;
+    uint32_t queue_depth = 0;
+    uint32_t rows_here   = 0;
+    uint32_t n_pairs     = 0;
+    uint32_t n_blocks    = 0;
+};
+
+#elif CANN_ARCH_310P
+namespace {
+
+constexpr uint32_t QUEUE_DEPTH    = 2;
+constexpr uint32_t VEC_F32_REPEAT = 64;   // fp32 elements per vector repeat
+
+// 310P lacks DataCopyPad. Use scalar loads for the partial 32-byte block.
+__aicore__ inline void CopyRowIn(const LocalTensor<float> & dst, uint32_t dst_off,
+        const GlobalTensor<float> & src, uint32_t gm_off, uint32_t count) {
+    const uint32_t blocks = count / 8u;
+    if (blocks > 0) {
+        DataCopyParams p((uint16_t) 1, (uint16_t) blocks, (uint16_t) 0, (uint16_t) 0);
+        DataCopy(dst[dst_off], src[gm_off], p);
+    }
+    for (uint32_t i = blocks * 8u; i < count; ++i) {
+        dst.SetValue((int32_t) (dst_off + i), src.GetValue((int32_t) (gm_off + i)));
+    }
+}
+
+} // namespace
+
+class KernelGdn {
+public:
+    __aicore__ inline KernelGdn() = default;
+
+    __aicore__ inline void Init(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
+            GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
+            const gdn_kernel_params & p) {
+        params = p;
+
+        q_gm.SetGlobalBuffer((__gm__ float *) q);
+        k_gm.SetGlobalBuffer((__gm__ float *) k);
+        v_gm.SetGlobalBuffer((__gm__ float *) v);
+        g_gm.SetGlobalBuffer((__gm__ float *) g);
+        beta_gm.SetGlobalBuffer((__gm__ float *) beta);
+        state_gm.SetGlobalBuffer((__gm__ float *) state);
+        pk_gm.SetGlobalBuffer((__gm__ float *) pend_k);
+        pv_gm.SetGlobalBuffer((__gm__ float *) pend_v);
+        gb_gm.SetGlobalBuffer((__gm__ float *) pend_gb);
+        n_rep_gm.SetGlobalBuffer((__gm__ int32_t *) n_rep);
+        dst_gm.SetGlobalBuffer((__gm__ float *) dst);
+
+        s           = params.s;
+        s_pad       = params.s_pad;
+        row_split   = params.row_split;
+        rows_per    = params.rows_per;
+        chunk_rows  = params.chunk_rows;
+        n_pairs     = params.h * params.n_seqs;
+        n_blocks    = n_pairs * row_split;
+
+        pipe.InitBuffer(state_buf, params.bytes_state);
+        pipe.InitBuffer(prod_buf, params.bytes_prod);
+        pipe.InitBuffer(expg_buf, params.bytes_expg);
+        pipe.InitBuffer(g8_buf, params.bytes_g8);
+        pipe.InitBuffer(expg8_buf, params.bytes_expg8);
+        pipe.InitBuffer(sums_buf, params.bytes_sums);
+        // Keep the input queues at the tuned UB offsets.
+        pipe.InitBuffer(delta8_buf, params.bytes_delta8 + 32);
+
+        pipe.InitBuffer(que_k, QUEUE_DEPTH, params.bytes_que_k);
+        pipe.InitBuffer(que_v, QUEUE_DEPTH, params.bytes_que_v);
+        pipe.InitBuffer(que_g, QUEUE_DEPTH, params.bytes_que_g);
+        pipe.InitBuffer(que_q, QUEUE_DEPTH, params.bytes_que_q);
+        pipe.InitBuffer(que_out, QUEUE_DEPTH, params.bytes_que_out);
+    }
+
+    __aicore__ inline void Process() {
+        if (n_blocks == 0) {
+            return;
+        }
+        for (uint32_t blk = (uint32_t) GetBlockIdx(); blk < n_blocks; blk += (uint32_t) GetBlockNum()) {
+            const uint32_t pair  = blk % n_pairs;
+            const uint32_t split = blk / n_pairs;
+            const uint32_t row0  = split * rows_per;
+            if (row0 >= s) {
+                continue;
+            }
+            const uint32_t rows_here = (s - row0) < rows_per ? (s - row0) : rows_per;
+            ProcessPair(pair, row0, rows_here);
+        }
+    }
+
+private:
+    __aicore__ inline LocalTensor<float> LoadRow(TQue<TPosition::VECIN, QUEUE_DEPTH> & que,
+            const GlobalTensor<float> & src, uint32_t offset, uint32_t count) {
+        LocalTensor<float> dst = que.AllocTensor<float>();
+        CopyRowIn(dst, 0, src, offset, count);
+        que.EnQue(dst);
+        return dst;
+    }
+
+    // dst[rows, cols] = src0[rows, cols] * row[cols]; every repeat reads the same row (rep stride 0).
+    __aicore__ inline void RowMul(const LocalTensor<float> & dst, const LocalTensor<float> & src0,
+            const LocalTensor<float> & row, uint32_t rows, uint32_t cols) {
+        const uint8_t stride = (uint8_t) (s_pad / 8u);
+        for (uint32_t off = 0; off < cols; off += VEC_F32_REPEAT) {
+            const uint32_t m = (cols - off) < VEC_F32_REPEAT ? (cols - off) : VEC_F32_REPEAT;
+            BinaryRepeatParams rp(1, 1, 1, stride, stride, 0);
+            Mul(dst[off], src0[off], row[off], (uint64_t) m, (uint8_t) rows, rp);
+        }
+    }
+
+    // dst[rows, cols] = src[rows, cols] * value
+    __aicore__ inline void RowMuls(const LocalTensor<float> & dst, const LocalTensor<float> & src, float value,
+            uint32_t rows, uint32_t cols) {
+        const uint8_t stride = (uint8_t) (s_pad / 8u);
+        for (uint32_t off = 0; off < cols; off += VEC_F32_REPEAT) {
+            const uint32_t m = (cols - off) < VEC_F32_REPEAT ? (cols - off) : VEC_F32_REPEAT;
+            UnaryRepeatParams up(1, 1, stride, stride);
+            Muls(dst[off], src[off], value, (uint64_t) m, (uint8_t) rows, up);
+        }
+    }
+
+    // Sums the rows of a [rows, cols] tile.
+    __aicore__ inline void RowSum(const LocalTensor<float> & dst, const LocalTensor<float> & src,
+            uint32_t rows, uint32_t cols) {
+        // Fold the disposable product tile into 64 columns before the more expensive vcadd.
+        const int32_t stride = (int32_t) (s_pad / 8u);
+        uint32_t      reduce_cols = cols;
+        if (cols > VEC_F32_REPEAT) {
+            BinaryRepeatParams rp(1, 1, 1, stride, stride, stride);
+            for (uint32_t off = VEC_F32_REPEAT; off < cols; off += VEC_F32_REPEAT) {
+                const uint32_t m = (cols - off) < VEC_F32_REPEAT ? (cols - off) : VEC_F32_REPEAT;
+                Add(src, src, src[off], (uint64_t) m, (uint8_t) rows, rp);
+            }
+            reduce_cols = VEC_F32_REPEAT;
+        }
+        ReduceRepeat<ReduceType::SUM>(dst, src, (int32_t) reduce_cols, (int32_t) rows, 1, 1, stride);
+    }
+
+    // Writes rows_here state rows of one snapshot slot of one (head, sequence) pair.
+    __aicore__ inline void WriteState(uint32_t slot, uint32_t pair, uint32_t row0, uint32_t rows_here) {
+        PipeBarrier<PIPE_ALL>();
+        LocalTensor<float> src = state_buf.Get<float>();
+        const uint64_t row = params.attn_rows + (uint64_t) slot * params.state_slot_rows + (uint64_t) pair * s + row0;
+        DataCopy(dst_gm[row * s_pad], src, rows_here * s_pad);
+        PipeBarrier<PIPE_ALL>();
+    }
+
+    __aicore__ inline void ProcessPair(uint32_t pair, uint32_t row0, uint32_t rows_here) {
+        // Drain the previous pair before DMA overwrites its state.
+        if (params.multi_pair != 0u) {
+            PipeBarrier<PIPE_ALL>();
+        }
+        const uint32_t head = pair % params.h;
+        const uint32_t seq  = pair / params.h;
+        const uint32_t hk   = head % params.hk;
+
+        const uint32_t state_in_off = seq * params.s_s3 + head * s * s + row0 * s;
+        {
+            LocalTensor<float> st = state_buf.Get<float>();
+            if (s_pad == s) {
+                DataCopy(st, state_gm[state_in_off], rows_here * s);
+            } else {
+                for (uint32_t r = 0; r < rows_here; ++r) {
+                    CopyRowIn(st, r * s_pad, state_gm, state_in_off + r * s, s);
+                }
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+
+        if (params.n_pend > 0) {
+            // Limit replay to the available pending tokens.
+            uint32_t n_r = (uint32_t) n_rep_gm.GetValue(seq);
+            if (n_r > params.n_pend) {
+                n_r = params.n_pend;
+            }
+            for (uint32_t t = 0; t < n_r; ++t) {
+                const uint32_t pk_off = seq * params.pk_s3 + t * params.pk_s2 + hk * params.pk_s1;
+                const uint32_t pv_off = seq * params.pv_s3 + t * params.pv_s2 + head * params.pv_s1;
+                const uint32_t pg_off = seq * params.gb_s3 + t * params.gb_s2 + head * params.gb_s1;
+                const uint32_t pb_off = seq * params.gb_s3 + (params.n_pend + t) * params.gb_s2 +
+                    head * params.gb_s1;
+                ProcessToken(pk_off, pv_off, pg_off, pb_off, 0, false, 0, pair, row0, rows_here, -1, true);
+            }
+        }
+        // Keep the post-replay state even if no tokens were replayed.
+        if (params.keep) {
+            WriteState(0, pair, row0, rows_here);
+        }
+
+        for (uint32_t t = 0; t < params.n_tokens; ++t) {
+            const uint32_t q_off = seq * params.q_s3 + t * params.q_s2 + hk * params.q_s1;
+            const uint32_t k_off = seq * params.k_s3 + t * params.k_s2 + hk * params.k_s1;
+            const uint32_t v_off = seq * params.v_s3 + t * params.v_s2 + head * params.v_s1;
+            const uint32_t g_off = seq * params.g_s3 + t * params.g_s2 + head * params.g_s1;
+            const uint32_t b_off = seq * params.b_s3 + t * params.b_s2 + head * params.b_s1;
+            const uint32_t out_row = (seq * params.n_tokens + t) * params.h + head;
+
+            const uint32_t target = params.n_tokens - 1 - t;
+            const int32_t slot = params.k_snap > 1 && target < params.k_snap ? (int32_t) target : -1;
+            ProcessToken(k_off, v_off, g_off, b_off, q_off, true, out_row, pair, row0, rows_here, slot, false);
+        }
+
+        if (!params.keep && params.k_snap == 1) {
+            WriteState(0, pair, row0, rows_here);
+        }
+    }
+
+    __aicore__ inline void ProcessToken(uint32_t k_off, uint32_t v_off, uint32_t g_off, uint32_t b_off,
+            uint32_t q_off, bool write_out, uint32_t out_row, uint32_t pair,
+            uint32_t row0, uint32_t rows_here, int32_t slot, bool pend) {
+        const uint32_t kda   = params.g0 > 1;
+        const bool     has_q = write_out;
+
+        const GlobalTensor<float> & k_src    = pend ? pk_gm : k_gm;
+        const GlobalTensor<float> & v_src    = pend ? pv_gm : v_gm;
+        const GlobalTensor<float> & gate_src = pend ? gb_gm : g_gm;
+        const GlobalTensor<float> & beta_src = pend ? gb_gm : beta_gm;
+
+        // issue every load before waiting, so the copies overlap
+        LocalTensor<float> k_loc = LoadRow(que_k, k_src, k_off, s);
+        LocalTensor<float> v_loc = LoadRow(que_v, v_src, v_off + row0, rows_here);
+
+        LocalTensor<float> g_loc;
+        if (kda) {
+            g_loc = LoadRow(que_g, gate_src, g_off, s);
+        }
+        LocalTensor<float> q_loc;
+        if (has_q) {
+            q_loc = LoadRow(que_q, q_gm, q_off, s);
+        }
+
+        const float beta_val = beta_src.GetValue((int32_t) b_off);
+        float       g_raw    = 0.0f;
+        if (!kda) {
+            g_raw = gate_src.GetValue((int32_t) g_off);
+        }
+
+        // Use scalar Muls for the scalar gate and broadcast the KDA gate by row.
+        LocalTensor<float> expg = expg_buf.Get<float>();
+        float g_scale = 0.0f;
+        if (kda) {
+            g_loc = que_g.DeQue<float>();
+            Exp(expg, g_loc, (int32_t) s);
+            que_g.FreeTensor(g_loc);
+        } else {
+            LocalTensor<float> g8 = g8_buf.Get<float>();
+            LocalTensor<float> e8 = expg8_buf.Get<float>();
+            Duplicate(g8, g_raw, 8);
+            Exp(e8, g8, 8);
+            event_t evt = (event_t) GetTPipePtr()->FetchEventID(HardEvent::V_S);
+            SetFlag<HardEvent::V_S>(evt);
+            WaitFlag<HardEvent::V_S>(evt);
+            g_scale = e8.GetValue(0);
+        }
+
+        k_loc = que_k.DeQue<float>();
+        v_loc = que_v.DeQue<float>();
+        if (has_q) {
+            q_loc = que_q.DeQue<float>();
+        }
+
+        LocalTensor<float> prod   = prod_buf.Get<float>();
+        LocalTensor<float> sums   = sums_buf.Get<float>();
+        LocalTensor<float> delta8 = delta8_buf.Get<float>();
+
+        for (uint32_t jl = 0; jl < rows_here; jl += chunk_rows) {
+            const uint32_t cr = (rows_here - jl) < chunk_rows ? (rows_here - jl) : chunk_rows;
+
+            LocalTensor<float> m = state_buf.Get<float>()[jl * s_pad];
+
+            // state decay
+            if (kda) {
+                RowMul(m, m, expg, cr, s);
+            } else {
+                RowMuls(m, m, g_scale, cr, s);
+            }
+
+            // delta = (v - M k) * beta
+            RowMul(prod, m, k_loc, cr, s);
+            RowSum(sums, prod, cr, s);
+            Sub(sums, v_loc[jl], sums, cr);
+            Muls(sums, sums, beta_val, cr);
+
+            // Brcb expands eight deltas at a time. Only the first cr blocks are used.
+            Brcb(delta8, sums, (uint8_t) ((cr + 7u) / 8u), BrcbRepeatParams(1, 8));
+            const BinaryRepeatParams mla_rp(1, 1, 0, (uint8_t) (s_pad / 8u), 0, 1);
+            for (uint32_t off = 0; off < s; off += VEC_F32_REPEAT) {
+                const uint32_t mcol = (s - off) < VEC_F32_REPEAT ? (s - off) : VEC_F32_REPEAT;
+                MulAddDst(m[off], k_loc[off], delta8, (uint64_t) mcol, (uint8_t) cr, mla_rp);
+            }
+
+            if (write_out) {
+                RowMul(prod, m, q_loc, cr, s);
+                LocalTensor<float> out = que_out.AllocTensor<float>();
+                RowSum(out, prod, cr, s);
+                Muls(out, out, params.scale, cr);
+                que_out.EnQue(out);
+                out = que_out.DeQue<float>();
+                const uint32_t col = row0 + jl;
+                // Only the last split can extend into the row padding.
+                DataCopy(dst_gm[(uint64_t) out_row * s_pad + col], out, (cr + 7u) & ~7u);
+                que_out.FreeTensor(out);
+            }
+        }
+
+        if (has_q) {
+            que_q.FreeTensor(q_loc);
+        }
+        que_k.FreeTensor(k_loc);
+        que_v.FreeTensor(v_loc);
+
+        if (slot >= 0) {
+            WriteState((uint32_t) slot, pair, row0, rows_here);
+        }
+    }
+
+private:
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> state_buf;
+    TBuf<TPosition::VECCALC> prod_buf;
+    TBuf<TPosition::VECCALC> expg_buf;
+    TBuf<TPosition::VECCALC> g8_buf;
+    TBuf<TPosition::VECCALC> expg8_buf;
+    TBuf<TPosition::VECCALC> sums_buf;
+    TBuf<TPosition::VECCALC> delta8_buf;
+
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_k;
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_v;
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_g;
+    TQue<TPosition::VECIN, QUEUE_DEPTH> que_q;
+    TQue<TPosition::VECOUT, QUEUE_DEPTH> que_out;
+
+    GlobalTensor<float> q_gm;
+    GlobalTensor<float> k_gm;
+    GlobalTensor<float> v_gm;
+    GlobalTensor<float> g_gm;
+    GlobalTensor<float> beta_gm;
+    GlobalTensor<float> state_gm;
+    GlobalTensor<float> pk_gm;
+    GlobalTensor<float> pv_gm;
+    GlobalTensor<float> gb_gm;
+    GlobalTensor<int32_t> n_rep_gm;
+    GlobalTensor<float> dst_gm;
+
+
+    gdn_kernel_params params;
+
+    uint32_t s          = 0;
+    uint32_t s_pad      = 0;
+    uint32_t row_split  = 1;
+    uint32_t rows_per   = 0;
+    uint32_t chunk_rows = 0;
+    uint32_t n_pairs    = 0;
+    uint32_t n_blocks   = 0;
+};
+
+#endif
+
+#if CANN_ARCH_910B || CANN_ARCH_310P
+extern "C" __global__ __aicore__ void gdn_kernel(
+        GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
+        GM_ADDR pend_k, GM_ADDR pend_v, GM_ADDR pend_gb, GM_ADDR n_rep, GM_ADDR dst,
+        gdn_args<gdn_kernel_params> args) {
+#if CANN_ARCH_910B
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#else
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AICORE);
+#endif
+
+    const auto params = gdn_unpack(args);
+    KernelGdn op;
+    op.Init(q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, dst, params);
+    op.Process();
+}
+
+extern "C" void gdn_launch(uint32_t blocks, void * stream,
+        GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR g, GM_ADDR beta, GM_ADDR state,
+        GM_ADDR pk, GM_ADDR pv, GM_ADDR gb, GM_ADDR rep, GM_ADDR dst, const gdn_kernel_params * params) {
+    gdn_kernel<<<blocks, nullptr, stream>>>(q, k, v, g, beta, state, pk, pv, gb, rep, dst, gdn_pack(*params));
+}
+#endif

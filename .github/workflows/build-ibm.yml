@@ -100,7 +100,7 @@ jobs:
         run: |
           cd build
           echo "Fetch llama2c big-endian model"
-          wget https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K-be.gguf
+          wget --retry-on-http-error=429,500,502,503,504 --tries=5 --waitretry=5 https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K-be.gguf
           ./bin/llama-completion -m stories260K-be.gguf -p "One day, Lily met a Shoggoth" -n 500 -c 256
 
       - name: Test quantize (s390x)
@@ -180,8 +180,8 @@ jobs:
         run: |
           cd build
           echo "Fetch tokenizer"
-          wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories260K/tok512.bin
+          wget --retry-on-http-error=429,500,502,503,504 --tries=5 --waitretry=5 https://huggingface.co/karpathy/tinyllamas/resolve/main/stories260K/tok512.bin
           echo "Fetch llama2c model"
-          wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories260K/stories260K.bin
+          wget --retry-on-http-error=429,500,502,503,504 --tries=5 --waitretry=5 https://huggingface.co/karpathy/tinyllamas/resolve/main/stories260K/stories260K.bin
           ./bin/llama-convert-llama2c-to-ggml --copy-vocab-from-model ./tok512.bin --llama2c-model stories260K.bin --llama2c-output-model stories260K.gguf
           ./bin/llama-completion -m stories260K.gguf -p "One day, Lily met a Shoggoth" -n 500 -c 256

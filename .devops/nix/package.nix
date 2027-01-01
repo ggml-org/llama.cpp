@@ -45,8 +45,6 @@
   useVulkan ? false,
   useRpc ? false,
   useSycl ? false,
-  # Rebuild, not a runtime switch. cmake default is off.
-  syclF16 ? false,
   # null keeps JIT. AOT makes icpx run ocloc, which DPC++ does not ship.
   syclDeviceArch ? null,
   syclMaxParallelLinkJobs ? null,
@@ -290,7 +288,6 @@ effectiveStdenv.mkDerivation (finalAttrs: {
   ]
   ++ optionals useSycl [
     (cmakeBool "GGML_SYCL" true)
-    (cmakeBool "GGML_SYCL_F16" syclF16)
   ]
   ++ optionals syclAot [
     (cmakeFeature "GGML_SYCL_DEVICE_ARCH" syclDeviceArch)

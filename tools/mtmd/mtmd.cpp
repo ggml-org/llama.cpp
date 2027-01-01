@@ -30,6 +30,7 @@
 #include <climits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -280,6 +281,7 @@ enum mtmd_pos_type {
 
 
 struct mtmd_image_tokens {
+    // nx and ny are the internal output token grid. Public output dimensions depend on the position type.
     uint32_t nx = 0; // number of tokens in x direction
     uint32_t ny = 0; // number of tokens in y direction
     mtmd_pos_type pos = MTMD_POS_TYPE_NORMAL;
@@ -310,6 +312,14 @@ struct mtmd_image_tokens {
         }
         return nx * ny * nz;
     }
+
+    uint32_t output_nx() const {
+        return pos == MTMD_POS_TYPE_NORMAL || pos == MTMD_POS_TYPE_SENSENOVA_U1 ? n_tokens() : nx;
+    }
+
+    uint32_t output_ny() const {
+        return pos == MTMD_POS_TYPE_NORMAL || pos == MTMD_POS_TYPE_SENSENOVA_U1 ? 1 : ny;
+    }
     mtmd_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
 
@@ -333,7 +343,12 @@ struct mtmd_image_tokens {
 
     bool can_batch_with(const mtmd_image_tokens & other) {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+        if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
+            return false;
+        }
+        // the graph uses one input image shape for the whole batch
+        return !batch_f32.entries.empty() && !other.batch_f32.entries.empty() &&
+            batch_f32.entries[0].get_size() == other.batch_f32.entries[0].get_size();
     }
 
     mtmd_image_tokens clone() {
@@ -991,6 +1006,7 @@ struct mtmd_context {
         if (models.gen_a) {
             ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
         }
+
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
             yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams));
             yue2_flash_attn = ctx_params.flash_attn_type;
@@ -1126,6 +1142,7 @@ struct mtmd_context {
                 } break;
             case PROJECTOR_TYPE_MINICPMV4_6:
             case PROJECTOR_TYPE_MINICPMV4_7:
+            case PROJECTOR_TYPE_MINICPMO5_5:
             case PROJECTOR_TYPE_MINICPM_OCR_1_0:
                 {
                     slice_tmpl        = MTMD_SLICE_TMPL_MINICPMV_2_6;
@@ -1148,6 +1165,13 @@ struct mtmd_context {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
+                    // vllm-d3 has the same projector as Qwen3-VL, only the text model tells them apart
+                    char decision_type[64];
+                    if (text_model && llama_model_meta_val_str(text_model, "qwen35.decision.type", decision_type, sizeof(decision_type)) >= 0
+                            && std::string(decision_type) == "vllm-d3") {
+                        models.v->hparams.video_max_frames       = 32;
+                        models.v->hparams.video_max_frame_tokens = 196; // 200704 pixels
+                    }
                     image_preproc = std::make_unique<mtmd_image_preprocessor_qwen3vl>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
@@ -1441,6 +1465,20 @@ struct mtmd_context {
                     img_beg = "<vision>";
                     img_end = "</vision>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
+                } break;
+            case PROJECTOR_TYPE_GRANITE_DOCLING_V2:
+                {
+                    // Tiles are emitted in raster order, followed by the thumbnail when present.
+                    img_beg            = "";
+                    img_end            = "";
+                    sli_img_start_tmpl = "<fake_token_around_image><row_%d_col_%d>";
+                    tok_row_end        = {lookup_token("\n")};
+                    tok_row_end_trail  = true;
+                    // the overview prefix supplies the two newlines after the final tile row
+                    tok_ov_img_start   = {lookup_token("\n\n"), lookup_token("<fake_token_around_image>"), lookup_token("<global-img>")};
+                    tok_ov_img_end     = {lookup_token("<fake_token_around_image>")};
+                    ov_img_first       = false;
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_granite_docling_v2>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_GRANITE4_VISION:
                 {
@@ -2116,7 +2154,8 @@ struct mtmd_tokenizer {
             const bool has_tiling_grid = (preproc_out.grid_x > 0 && preproc_out.grid_y > 0)
                 || preproc_out.has_overview();
 
-            if (has_tiling_grid && ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7) {
+            if (has_tiling_grid && (ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMV4_7 ||
+                                    ctx->proj_type_v() == PROJECTOR_TYPE_MINICPMO5_5)) {
                 GGML_ASSERT(bitmaps.size() == 1);
                 if (ctx->has_prompt_img_id) {
                     add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
@@ -2130,6 +2169,7 @@ struct mtmd_tokenizer {
 
                 const int n_col = preproc_out.grid_x;
                 const int n_row = preproc_out.grid_y;
+                const bool has_overview = preproc_out.has_overview();
 
                 // split batch into chunks of single images
                 auto chunks = split_batch_to_chunk(std::move(preproc_out), bitmaps[0]->id);
@@ -2137,17 +2177,21 @@ struct mtmd_tokenizer {
 
                 // NOTE: preproc_out is invalidated after this point, do not use it anymore
 
-                // split_batch_to_chunk must always put the overview image first
-                auto ov_chunk = std::move(chunks.front());
-                chunks.erase(chunks.begin());
+                // split_batch_to_chunk puts the overview image first, if there is one
+                std::optional<mtmd_input_chunk> ov_chunk;
+                if (has_overview) {
+                    ov_chunk = std::move(chunks.front());
+                    chunks.erase(chunks.begin());
+                }
+                const bool overview_follows_tiles = ov_chunk.has_value() && !ctx->ov_img_first;
 
                 // add overview image (first)
-                if (ctx->ov_img_first) {
+                if (ov_chunk && ctx->ov_img_first) {
                     if (ctx->has_prompt_img_id) {
                         add_text("<image_id>" + std::to_string(n_images_added) + "</image_id>", true);
                     }
                     add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
+                    cur.entries.emplace_back(std::move(*ov_chunk));
                     add_text(ctx->tok_ov_img_end);
                 }
 
@@ -2183,7 +2227,7 @@ struct mtmd_tokenizer {
                                 add_text(ctx->tok_sli_img_mid);
                             }
                         }
-                        if ((y != n_row - 1 || ctx->tok_row_end_trail)) {
+                        if (y != n_row - 1 || (ctx->tok_row_end_trail && !overview_follows_tiles)) {
                             add_text(ctx->tok_row_end);
                         }
                     }
@@ -2191,9 +2235,9 @@ struct mtmd_tokenizer {
                 }
 
                 // add overview image (last)
-                if (!ctx->ov_img_first) {
+                if (ov_chunk && !ctx->ov_img_first) {
                     add_text(ctx->tok_ov_img_start);
-                    cur.entries.emplace_back(std::move(ov_chunk));
+                    cur.entries.emplace_back(std::move(*ov_chunk));
                     add_text(ctx->tok_ov_img_end);
                 }
             } else {
@@ -2229,12 +2273,12 @@ struct mtmd_tokenizer {
                 // [QWEN_VIDEO] improve this in the future
                 image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
 
-                if (mtmd_decode_use_mrope(ctx)) {
-                    // for Qwen2VL, we need this information for M-RoPE decoding positions
-                    image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
-                    image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                const uint32_t nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
+                const uint32_t ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                if (mtmd_decode_use_mrope(ctx) || (size_t) nx * ny == (size_t) ctx->ctx_v->model.n_output_tokens(&preproc_out.entries[0], is_video)) {
+                    image_tokens->nx = nx;
+                    image_tokens->ny = ny;
                 } else {
-                    // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
                     image_tokens->ny = 1;
                 }
@@ -2572,12 +2616,11 @@ struct mtmd_tokenizer {
             chunks.emplace_back(std::move(chunk));
         };
 
-        // overview image first
+        // overview image first (optional for some models, e.g. Granite Docling V2)
         auto & overview = preproc_out.overview;
-        if (overview.nx() == 0 || overview.ny() == 0) {
-            throw std::runtime_error(mtmd_format("%s: invalid overview image for llava-uhd style preprocessing\n", __func__));
+        if (overview.nx() > 0 && overview.ny() > 0) {
+            process_chunk(std::move(preproc_out.overview));
         }
-        process_chunk(std::move(preproc_out.overview));
 
         // then, process slices
         for (auto & entry : preproc_out.entries) {
@@ -5115,7 +5158,12 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
     }
 
     int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
-    n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
+    // a model may sample fewer frames than its processor (e.g. vllm-d3: 32)
+    int32_t max_frames = tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768;
+    if (preproc && preproc->get_video_max_frames() > 0) {
+        max_frames = std::min(max_frames, preproc->get_video_max_frames());
+    }
+    n = std::clamp(n, 4, std::max(4, max_frames));
     n = std::min(n, src_n_frames);
     cfg.n_frames = n;
 
@@ -5416,11 +5464,11 @@ size_t mtmd_image_tokens_get_n_tokens(const mtmd_image_tokens * image_tokens) {
 }
 
 size_t mtmd_image_tokens_get_nx(const mtmd_image_tokens * image_tokens) {
-    return image_tokens->nx;
+    return image_tokens->output_nx();
 }
 
 size_t mtmd_image_tokens_get_ny(const mtmd_image_tokens * image_tokens) {
-    return image_tokens->ny;
+    return image_tokens->output_ny();
 }
 
 // map a tile coordinate onto the canvas like the reference: round(linspace(0, span - 1, n)), round() breaks ties to even, matching nearbyint

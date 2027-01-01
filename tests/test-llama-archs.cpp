@@ -380,6 +380,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -390,10 +391,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_MISTRAL_LARGE4
             || arch == LLM_ARCH_HY_V4
             || arch == LLM_ARCH_HY_V4_FLASH
+            || arch == LLM_ARCH_HY_V4_NEXT_DFLY
             || arch == LLM_ARCH_XING4_0) {
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
+        if (arch == LLM_ARCH_GLM_LOOP) {
+            n_layer = 5;
+        }
         if (arch == LLM_ARCH_MISTRAL_LARGE4) {
             n_layer = 4; // cover NoPE, shared indexer and KV sharing layers
         }
@@ -481,9 +486,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_per_layer.reserve(n_layer);
         for (uint32_t il = 0; il < n_layer; il++) {
             // hy_v4_flash: the odd layers are sliding-window, with twice the heads
+            // plamo2: the first layer is recurrent, like in the released models
             n_head_per_layer.push_back(arch == LLM_ARCH_HY_V4_FLASH
                     ? (il % 2 ? 2*n_head : n_head)
-                    : (il == 1 ? 0 : n_head));
+                    : (il == (arch == LLM_ARCH_PLAMO2 ? 0u : 1u) ? 0 : n_head));
         }
         // GLM5 next KDA heads come from the uniform head count, only head_count_kv is per layer.
         if (arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_RAON1_MINI) {
@@ -520,6 +526,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head);
+    } else if (arch == LLM_ARCH_PLAMO2) {
+        // no heads on the first layer, the head size comes from the metadata
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
     } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
@@ -527,6 +537,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -536,6 +547,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             || arch == LLM_ARCH_GLM5_NEXT
             || arch == LLM_ARCH_HY_V4
             || arch == LLM_ARCH_HY_V4_FLASH
+            || arch == LLM_ARCH_HY_V4_NEXT_DFLY
             || arch == LLM_ARCH_MISTRAL4
             || arch == LLM_ARCH_MISTRAL_LARGE4
             || arch == LLM_ARCH_XING4_0) {
@@ -584,6 +596,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>({1, 0, 1, 0, 0}));
+    }
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
     if (arch == LLM_ARCH_AION) {
@@ -781,6 +799,26 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             }
             ms.add_kv(LLM_KV_ENGRAM_TOKEN_MAP,            token_map);
         }
+    }
+
+    if (arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
+        // a draft layer for each sparse layer of the hy_v4_flash fixture, it attends to the MLA rows of that layer
+        const std::vector<uint32_t> target_layers = {0, 2};
+        GGML_ASSERT(n_layer == target_layers.size());
+        ms.add_kv(LLM_KV_DFLY_SCHEMA_VERSION,           uint32_t(1));
+        ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE,             uint32_t(8));
+        ms.add_kv(LLM_KV_DFLY_TARGET_KV_LAYERS,         target_layers);
+        ms.add_kv(LLM_KV_DFLY_TARGET_INDEX_LAYERS,      target_layers);
+        ms.add_kv(LLM_KV_DFLY_TARGET_INDEX_TOP_K,       uint32_t(131072)); // the top-k of the target fixture
+        ms.add_kv(LLM_KV_DFLY_HIDDEN_CORRECTION_LENGTH, n_embd);
+        ms.add_kv(LLM_KV_DFLY_HAS_CONFIDENCE_HEAD,      true);
+        ms.add_kv(LLM_KV_DFLY_MTP_FUSION,               "slot0");
+        ms.add_kv(LLM_KV_DFLY_ROPE_LAYOUT,              "norm_adjacent");
+        ms.add_kv(LLM_KV_DFLY_SOURCE_MROPE_SECTIONS,    std::vector<uint32_t>({12, 10, 10}));
+        ms.add_kv(LLM_KV_ATTENTION_CAUSAL,              true);
+        // several query heads over the one latent KV head
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,          uint32_t(2));
+        ms.add_kv(LLM_KV_TOKENIZER_MASK_ID,             n_vocab - 1);
     }
 
     if (arch == LLM_ARCH_LLAMA4) {
@@ -1078,15 +1116,17 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false, bool no_host = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
+    model_params.load_mode = LLAMA_LOAD_MODE_NONE;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
     model_params.devices = devs_copy.data();
     model_params.split_mode = split_mode;
     model_params.tensor_buft_overrides = tensor_buft_overrides;
+    model_params.no_host = no_host;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
     llama_model_ptr model(gguf_ctx != nullptr ?
@@ -1102,8 +1142,10 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f,
+        const size_t moe_cache_host_size = 0) {
+    // a host tier is not used for experts in pinned memory, where a model that is not mapped has its host experts
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, moe_cache_host_size > 0);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1116,6 +1158,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         // the MoE cache is only used for small ubatches
         ctx_params.moe_cache_size = moe_cache_size;
         ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
+        ctx_params.moe_cache_host_size = moe_cache_host_size;
         ctx_params.n_ubatch = 2;
     }
 
@@ -1347,6 +1390,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_BAILINGMOE:
         case LLM_ARCH_BAILINGMOE2:
@@ -1504,7 +1548,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
         if (!arch_matches(arch_filter, arch)) {
             continue;
         }
-        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
             continue;
         }
         for (bool moe : {false, true}) {
@@ -1575,11 +1619,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         const llama_model_tensor_buft_override * experts; // where to keep the experts instead of the devices, see host_experts_test
         size_t                          moe_cache_size;
         float                           moe_cache_cpu_share;
+        size_t                          moe_cache_host_size;
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
-                float moe_cache_cpu_share = 0.0f)
+                float moe_cache_cpu_share = 0.0f, size_t moe_cache_host_size = 0)
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts), moe_cache_size(moe_cache_size),
-              moe_cache_cpu_share(moe_cache_cpu_share) {}
+              moe_cache_cpu_share(moe_cache_cpu_share), moe_cache_host_size(moe_cache_host_size) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
@@ -1639,6 +1684,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // the experts of the CPU read zero slots, which take part of the budget: 5 slots are left
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, CPU share", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 2304*1024, 0.5f);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // the misses are read into a host tier between the cache and the experts, which also evicts (6 slots of 288 KiB)
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, host tier", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024, 0.0f, 1792*1024);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it, the budget is split between the GPUs
                 if (devices_meta.size() > 1) {
                     dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024*devices_meta.size());
@@ -1678,7 +1726,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         if (!arch_matches(arch_filter, arch)) {
             continue;
         }
-        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
             continue;
         }
 
@@ -1724,11 +1772,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        if (arch == LLM_ARCH_GLM_LOOP) {
+                            GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 7);
+                            GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 5);
+                        }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1738,6 +1790,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+                        // the host tier served the misses: every expert that was uploaded went through it
+                        if (dc.moe_cache_host_size > 0) {
+                            const auto info = llama_test_get_moe_cache_host_info(model_and_ctx_dev.second.get());
+                            if (info.n_slots == 0 || info.misses == 0 || info.hits + info.misses + info.fallback != info.device_misses) {
+                                test_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m";
+                                snprintf(nmse_str, sizeof(nmse_str), "(tier)");
+                            }
                         }
 
                         // chunked decode matches a single batch only with causal attention over a memory
@@ -1793,7 +1854,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
                                  arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
@@ -1816,7 +1877,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share, dc.moe_cache_host_size);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
@@ -2029,7 +2090,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     for (const llm_arch & arch : llama_arch_all()) {
         max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
     }
-    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%6s|%10s|%10s|%10s|%10s|%s\n";
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%7s|%10s|%10s|%10s|%10s|%s\n";
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
@@ -2040,21 +2101,24 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
         if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
             continue;
         }
-        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || arch == LLM_ARCH_HY_V4_NEXT_DFLY) {
             continue;
         }
         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
         if (encode) {
             continue;
         }
-        for (bool moe : {false, true}) {
+        for (int config = 0; config < 4; config++) {
+            const bool moe  = config & 1;
+            // YaRN scales the rotated dims by mscale, which the cached K already carries, a shift must only rotate
+            const bool yarn = config & 2;
             if (moe && !moe_implemented(arch)) {
                 continue;
             }
             if (!moe && moe_mandatory(arch)) {
                 continue;
             }
-            const char * config_name = moe ? "MoE" : "Dense";
+            const char * config_name = yarn ? (moe ? "MoE/Y" : "Dense/Y") : (moe ? "MoE" : "Dense");
 
             // the hidden states of the prefix depend on the absolute position:
             // hunyuan/maincoder apply q/k norm weights after RoPE
@@ -2069,6 +2133,8 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             // different bases, so that a shift using the wrong one is caught
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE).c_str(),     20000.0f);
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
+            // a magnitude factor without YaRN, as in LongRoPE models
+            gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_SCALING_ATTN_FACTOR).c_str(), 1.25f);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
@@ -2088,7 +2154,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
                 continue;
             }
 
-            LOG("|%*s|%6s|", (int) max_arch_name_length, llama_arch_name(arch), config_name);
+            LOG("|%*s|%7s|", (int) max_arch_name_length, llama_arch_name(arch), config_name);
             fflush(stdout);
 
             llama_context_params ctx_params = llama_context_default_params();
@@ -2101,7 +2167,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             ctx_params.type_v          = GGML_TYPE_F32;
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
             // differs from the SWA default, so that a shift using the wrong scale is caught
-            ctx_params.rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_LINEAR;
+            ctx_params.rope_scaling_type = yarn ? LLAMA_ROPE_SCALING_TYPE_YARN : LLAMA_ROPE_SCALING_TYPE_LINEAR;
             ctx_params.rope_freq_scale   = 0.5f;
             kq_capture cap;
             ctx_params.cb_eval           = kq_capture_cb;
@@ -2253,6 +2319,213 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// hy_v4_next_dfly has no KV cache: its block attends to the MLA rows of an hy_v4_flash target and starts from the
+// hidden state of the last accepted token. Two sequences hold the same tokens, sequence 0 also decodes tokens that
+// it then rejects. While the whole sequence is visible their proposals must match, and must not depend on the batch
+// that decoded the last token. Above the top-k of the indexer the pool scores of the fixture tie and each selection
+// breaks the tie in its own way: the rows that the target exports have to belong to the sequence, the proposals
+// can differ. With h_all the target keeps the hidden state of every token, not only of its outputs.
+// With v2 the draft is a DFly2.1 one.
+static int test_hy_v4_flash_dfly(
+        const size_t seed, const float stdev, const int verbosity, const char * target_backend, const bool h_all, const bool v2) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const uint32_t n_vocab  = 128;
+    const uint32_t top_k    = 16;
+    const int32_t  n_draft  = 5;
+    const int32_t  n_accept = 2;
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+
+    // with a small top-k the indexer selects the rows of the block after a few tokens
+    gguf_context_ptr gguf_tgt = get_gguf_ctx(LLM_ARCH_HY_V4_FLASH, true);
+    gguf_context_ptr gguf_dft = get_gguf_ctx(LLM_ARCH_HY_V4_NEXT_DFLY, false);
+    gguf_set_val_u32(gguf_tgt.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_FLASH,     LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), top_k);
+    gguf_set_val_u32(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_TARGET_INDEX_TOP_K).c_str(), top_k);
+    if (v2) {
+        gguf_set_val_u32(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_SCHEMA_VERSION).c_str(),        2);
+        gguf_set_val_str(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_MTP_FUSION).c_str(),            "fuse012");
+        gguf_set_val_u32(gguf_dft.get(), llama_arch_kv_name(LLM_ARCH_HY_V4_NEXT_DFLY, LLM_KV_DFLY_LOGIT_CORRECTION_RANK).c_str(), 32);
+    }
+
+    llama_model_ptr model_tgt = get_model(gguf_tgt.get(), nullptr, seed, stdev, devs);
+    llama_model_ptr model_dft = get_model(gguf_dft.get(), nullptr, seed, stdev, devs);
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+    ctx_params.n_seq_max       = 2;
+    ctx_params.kv_unified      = true;
+
+    // the draft is freed first, it detaches from its target
+    llama_context_ptr ctx_ref(llama_init_from_model(model_tgt.get(), ctx_params));
+    llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), ctx_params));
+    ctx_params.ctx_other = ctx_tgt.get();
+    llama_context_ptr ctx_dft(ctx_tgt ? llama_init_from_model(model_dft.get(), ctx_params) : nullptr);
+    if (!ctx_ref || !ctx_tgt || !ctx_dft) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    if (h_all) {
+        llama_set_embeddings_nextn(ctx_ref.get(), true, /*masked*/ false);
+        llama_set_embeddings_nextn(ctx_tgt.get(), true, /*masked*/ false);
+    }
+
+    const std::vector<llama_token> tokens = get_tokens(64, n_vocab, seed);
+
+    // the sequences hold the same n_past tokens
+    llama_pos n_past = 0;
+
+    size_t n_failed = 0;
+    auto check = [&](bool ok, const char * what) {
+        if (!ok) {
+            LOG("FAIL: %s, %d tokens in the sequences\n", what, n_past);
+            n_failed++;
+        }
+    };
+
+    // the next n0 tokens go to sequence 0, the next n1 to sequence 1
+    // a prompt outputs its first and last token, a block that the target verifies outputs every token
+    auto decode = [&](llama_context * lctx, int32_t n0, int32_t n1, bool verify = false) {
+        common_batch batch(lctx);
+        for (llama_seq_id seq_id = 0; seq_id < 2; seq_id++) {
+            const int32_t n = seq_id == 0 ? n0 : n1;
+            for (int32_t i = 0; i < n; i++) {
+                batch.add(tokens[n_past + i], n_past + i, seq_id, verify || i == 0 || i == n - 1);
+            }
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+    };
+
+    // drops the tokens of the sequence from n_past on
+    auto rollback = [&](llama_seq_id seq_id) {
+        if (!llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), seq_id, n_past, -1)) {
+            throw std::runtime_error("failed to remove tokens");
+        }
+    };
+
+    // a block for each sequence, shift moves its start off the end of the sequence
+    std::vector<llama_dfly_request> requests;
+    auto draft = [&](llama_pos shift = 0) {
+        requests = {
+            { 0, tokens[n_past], n_past + shift, {}, {} },
+            { 1, tokens[n_past], n_past + shift, {}, {} },
+        };
+        return llama_dfly_draft(ctx_dft.get(), requests, n_draft);
+    };
+
+    // a constant token can win every position of the fixture, the confidence follows the state of the block
+    // on a device the last bits of a result depend on where the rows of its sequence are in the batch
+    const float conf_eps = target_backend == nullptr ? 5e-6f : 2e-4f;
+    auto same = [&](const llama_dfly_request & a, const llama_dfly_request & b) {
+        if (a.tokens != b.tokens) {
+            return false;
+        }
+        for (size_t i = 0; i < a.confidence.size(); i++) {
+            if (std::fabs(a.confidence[i] - b.confidence[i]) > conf_eps) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto proposed = [&]() {
+        for (const auto & r : requests) {
+            if (r.tokens.size() != (size_t) n_draft || r.confidence.size() != (size_t) n_draft) {
+                return false;
+            }
+            for (int32_t i = 0; i < n_draft; i++) {
+                if (r.tokens[i] < 0 || r.tokens[i] >= (llama_token) n_vocab || !(r.confidence[i] >= 0.0f && r.confidence[i] <= 1.0f)) {
+                    return false;
+                }
+            }
+        }
+        // see above
+        return n_past > (llama_pos) top_k || same(requests[0], requests[1]);
+    };
+    auto proposed_none = [&]() {
+        return requests[0].tokens.empty() && requests[1].tokens.empty();
+    };
+
+    // sequences of 13 and 16 tokens are visible in full, from 17 on the indexer selects
+    for (const int32_t n_prompt : { 13, 1, 21 }) {
+        if (n_past == 0) {
+            // the rows that the target exports for the draft do not change its logits
+            decode(ctx_ref.get(), n_prompt, n_prompt);
+            decode(ctx_tgt.get(), n_prompt, n_prompt);
+            const float * l_ref = llama_get_logits_ith(ctx_ref.get(), n_prompt - 1);
+            const float * l_tgt = llama_get_logits_ith(ctx_tgt.get(), n_prompt - 1);
+            const double err = nmse(std::vector<float>(l_ref, l_ref + n_vocab), std::vector<float>(l_tgt, l_tgt + n_vocab));
+            check(err < 1e-10, "the target logits change with a draft attached");
+        } else {
+            decode(ctx_tgt.get(), n_prompt, n_prompt);
+        }
+        n_past += n_prompt;
+
+        check(draft() && proposed(),      "no or different proposals after the prompt");
+        const llama_dfly_request expected = requests[0];
+        check(draft() && proposed_none(), "proposals without new target rows");
+
+        // the last token again, in a batch of its own: the same state comes from other rows
+        n_past -= 1;
+        rollback(0);
+        rollback(1);
+        decode(ctx_tgt.get(), 1, 1);
+        n_past += 1;
+        check(draft() && proposed() && (n_past > (llama_pos) top_k || same(requests[0], expected)),
+              "the proposals depend on the batch of the last token");
+
+        // sequence 0 verifies a whole block and keeps a part of it, sequence 1 decodes only that part
+        decode(ctx_tgt.get(), 1 + n_draft, 1 + n_accept, true);
+        n_past += 1 + n_accept;
+        rollback(0);
+
+        check(draft() && proposed(), "no or different proposals after the rollback");
+    }
+
+    // a block has to start right after the last token of its sequence
+    decode(ctx_tgt.get(), 1, 1);
+    n_past += 1;
+    check(draft(1) && proposed_none(), "proposals for a block that does not follow its sequence");
+
+    // one position of the block belongs to the token that it starts from
+    decode(ctx_tgt.get(), 1, 1);
+    n_past += 1;
+    requests = { { 0, tokens[n_past], n_past, {}, {} } };
+    check(!llama_dfly_draft(ctx_dft.get(), requests, 8), "more proposals than the block holds");
+
+    LOG("Summary: hy_v4_next_dfly schema %d test %s (hidden state of %s)\n", v2 ? 2 : 1, n_failed == 0 ? "passed" : "failed", h_all ? "all tokens" : "the outputs");
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2392,9 +2665,16 @@ int main(int argc, char ** argv) {
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
-            return test_llama4_rope_pattern(seed, stdev, verbosity);
+            ret = test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        for (const bool v2 : { false, true }) {
+            for (const bool h_all : { false, true }) {
+                if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_HY_V4_NEXT_DFLY)) {
+                    ret = test_hy_v4_flash_dfly(seed, stdev, verbosity, target_backend, h_all, v2);
+                }
+            }
         }
         return ret;
     } catch (const std::exception & err) {
