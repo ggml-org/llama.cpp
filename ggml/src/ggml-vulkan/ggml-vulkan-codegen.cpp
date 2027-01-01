@@ -702,7 +702,7 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     const ggml_tensor * anchor = cgraph->nodes[anchor_idx];
     // An empty anchor is never dispatched, and the shape math would divide by zero. In planning mode,
     // the layout isn't checked (see step_layout).
-    if ((anchor->type != GGML_TYPE_F32 && anchor->type != GGML_TYPE_BF16) || (!rules.plan && (!ggml_is_contiguous(anchor) || ggml_is_empty(anchor)))) {
+    if (!supported_type(anchor->type) || (!rules.plan && (!ggml_is_contiguous(anchor) || ggml_is_empty(anchor)))) {
         return false;
     }
     ep.plan = rules.plan;
@@ -1418,9 +1418,9 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             }
             return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 5 };
         case GGML_OP_UNARY:
-            return { f32_or_bf16 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
+            return { sizeof(vk_op_unary_push_constants), 2 };
         case GGML_OP_ROPE:
-            return { f32_or_bf16 ? sizeof(vk_op_rope_push_constants) : 0, 5 };
+            return { sizeof(vk_op_rope_push_constants), 5 };
         case GGML_OP_RMS_NORM:
             return { f32_or_bf16 ? sizeof(vk_op_rms_norm_push_constants) : 0, 3 };
         case GGML_OP_SSM_CONV:
