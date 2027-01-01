@@ -560,6 +560,428 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+static int test_q4_f_roundtrip(bool verbose) {
+    const auto * qfns     = ggml_get_type_traits(GGML_TYPE_Q4_F);
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q4_F);
+    static_assert(GGML_TYPE_Q4_F == 144, "published Q4_F tensor type");
+    static_assert(GGML_FTYPE_MOSTLY_Q4_F == 130, "published Q4_F ggml ftype");
+    if (qfns->blck_size != 256 || qfns->type_size != 132) {
+        return 1;
+    }
+
+    const int n_blocks = 2;
+    const int n = n_blocks * 256;
+    std::vector<float> x(n), y(n);
+    std::vector<uint8_t> encoded(ggml_row_size(GGML_TYPE_Q4_F, n));
+    std::vector<uint8_t> expected(encoded.size());
+
+    for (int b = 0; b < n_blocks; b++) {
+        const float scale = b == 0 ? 0.5f : 0.25f;
+        const float offset = b == 0 ? 1.0f : -8.0f;
+        for (int j = 0; j < 256; j++) {
+            x[b * 256 + j] = scale * (float) ((j + (b == 0 ? 0 : 7)) % 16 + offset);
+        }
+        for (int j = 0; j < 128; j++) {
+            const int q0 = (2 * j + (b == 0 ? 0 : 7)) % 16;
+            const int q1 = (2 * j + 1 + (b == 0 ? 0 : 7)) % 16;
+            expected[b * 132 + 4 + j] = (uint8_t) (q0 | (q1 << 4));
+        }
+        const ggml_fp16_t d = ggml_fp32_to_fp16(scale);
+        const ggml_fp16_t o = ggml_fp32_to_fp16(offset);
+        memcpy(&expected[b * 132 + 0], &d, sizeof(d));
+        memcpy(&expected[b * 132 + 2], &o, sizeof(o));
+    }
+
+    qfns_cpu->from_float(x.data(), encoded.data(), n);
+    int byte_failures = 0;
+    for (size_t i = 0; i < encoded.size(); i++) {
+        byte_failures += encoded[i] != expected[i];
+    }
+    qfns->to_float(encoded.data(), y.data(), n);
+
+    int n_diff = 0;
+    for (int i = 0; i < n; i++) {
+        n_diff += x[i] != y[i];
+    }
+
+    const bool failed = n_diff != 0 || byte_failures != 0;
+    if (failed || verbose) {
+        printf(" q4_f block bytes:                  %s (%d differing bytes)\n", RESULT_STR[byte_failures != 0], byte_failures);
+        printf(" q4_f fractional round trip:        %s (%d of %d values differ)\n", RESULT_STR[n_diff != 0], n_diff, n);
+    }
+    return failed;
+}
+
+struct test_q4_f_block {
+    ggml_fp16_t d;
+    ggml_fp16_t o;
+    uint8_t qs[128];
+};
+static_assert(sizeof(test_q4_f_block) == 132, "wrong test q4_f block size");
+
+struct test_q8_k_block {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+static_assert(sizeof(test_q8_k_block) == 292, "wrong test q8_K block size");
+
+static int q4_f_code(const test_q4_f_block & b, int j) {
+    return (j & 1) ? (b.qs[j >> 1] >> 4) : (b.qs[j >> 1] & 0x0F);
+}
+
+static test_q4_f_block make_q4_f_block(float d, float o, const int * codes) {
+    test_q4_f_block b{};
+    b.d = ggml_fp32_to_fp16(d);
+    b.o = ggml_fp32_to_fp16(o);
+    for (int j = 0; j < 128; j++) {
+        b.qs[j] = (uint8_t) (codes[2*j] | (codes[2*j + 1] << 4));
+    }
+    return b;
+}
+
+static void make_q8_k_block(test_q8_k_block & b, float d, const int8_t * qs) {
+    b.d = d;
+    memcpy(b.qs, qs, sizeof(b.qs));
+    for (int g = 0; g < 16; g++) {
+        int sum = 0;
+        for (int j = 0; j < 16; j++) {
+            sum += b.qs[g*16 + j];
+        }
+        b.bsums[g] = (int16_t) sum;
+    }
+}
+
+static double dot_product_f64(const float * a, const float * b, size_t n) {
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        sum += (double) a[i] * (double) b[i];
+    }
+    return sum;
+}
+
+static double q4_f_dot_formula(const test_q4_f_block * w, const test_q8_k_block * a, int nb, double * abs_sum) {
+    double sum = 0.0;
+    double mag = 0.0;
+    for (int b = 0; b < nb; b++) {
+        const double d  = ggml_fp16_to_fp32(w[b].d);
+        const double o  = ggml_fp16_to_fp32(w[b].o);
+        const double da = a[b].d;
+        double sumi = 0.0;
+        double sumy = 0.0;
+        for (int j = 0; j < 256; j++) {
+            sumi += (double) q4_f_code(w[b], j) * a[b].qs[j];
+            sumy += a[b].qs[j];
+        }
+        sum += d * da * (sumi + o * sumy);
+        mag += std::fabs(d) * std::fabs(da) * (std::fabs(sumi) + std::fabs(o) * std::fabs(sumy));
+    }
+    if (abs_sum) {
+        *abs_sum = mag;
+    }
+    return sum;
+}
+
+static int test_q4_f_contracts(bool verbose) {
+    const auto * qfns     = ggml_get_type_traits(GGML_TYPE_Q4_F);
+    const auto * qfns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q4_F);
+    const auto * q8_cpu   = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
+    int num_failed = 0;
+
+    auto check = [&](bool failed, const char * name) {
+        num_failed += failed ? 1 : 0;
+        if (failed || verbose) {
+            printf(" q4_f %-38s: %s\n", name, RESULT_STR[failed]);
+        }
+    };
+
+    const bool layout_bad =
+        qfns->blck_size != 256 || qfns->type_size != 132 || !qfns->is_quantized ||
+        qfns->to_float == nullptr || qfns->from_float_ref == nullptr ||
+        qfns_cpu->from_float == nullptr || qfns_cpu->vec_dot == nullptr ||
+        qfns_cpu->vec_dot_type != GGML_TYPE_Q8_K || qfns_cpu->nrows != 1 ||
+        ggml_row_size(GGML_TYPE_Q4_F, 256) != 132 || ggml_row_size(GGML_TYPE_Q4_F, 512) != 264 ||
+        std::string(ggml_type_name(GGML_TYPE_Q4_F)) != "q4_f" ||
+        ggml_ftype_to_ggml_type(GGML_FTYPE_MOSTLY_Q4_F) != GGML_TYPE_Q4_F;
+    check(layout_bad, "type traits and layout");
+
+    auto check_exact_block = [&](const char * name, float d, float o, const int * codes) {
+        std::vector<float> x(256);
+        for (int j = 0; j < 256; j++) {
+            x[j] = d * ((float) codes[j] + o);
+        }
+
+        const test_q4_f_block expected = make_q4_f_block(d, o, codes);
+        test_q4_f_block got{};
+        qfns_cpu->from_float(x.data(), &got, 256);
+
+        bool failed = memcmp(&got, &expected, sizeof(got)) != 0;
+        std::vector<float> y(256);
+        qfns->to_float(&got, y.data(), 256);
+        for (int j = 0; j < 256; j++) {
+            const float ref = ((float) q4_f_code(got, j) + ggml_fp16_to_fp32(got.o)) * ggml_fp16_to_fp32(got.d);
+            failed |= y[j] != ref;
+        }
+        check(failed, name);
+    };
+
+    int codes[256];
+    for (int j = 0; j < 256; j++) {
+        codes[j] = j % 16;
+    }
+    check_exact_block("adjacent packing, negative offset", 0.5f, -2.5f, codes);
+    check_exact_block("adjacent packing, positive offset", 0.5f,  2.5f, codes);
+    check_exact_block("exact fp16 scale",                 0.25f, 0.0f, codes);
+    check_exact_block("fp16 minimum scale",               1.0f / 16777216.0f, 1.5f, codes);
+    check_exact_block("largest finite fp16 scale",        65504.0f, 0.0f, codes);
+
+    for (int j = 0; j < 256; j++) {
+        codes[j] = j < 128 ? j % 16 : 15 - j % 16;
+    }
+    check_exact_block("distinct block halves", 1.0f, -8.0f, codes);
+
+    {
+        const float ds[] = { 0.25f, 0.5f, 1.0f, 1.0f / 16777216.0f };
+        const float os[] = { 0.0f, -2.5f, 3.75f, 1.5f };
+        std::vector<float> x(4 * 256);
+        std::vector<test_q4_f_block> expected(4);
+        for (int b = 0; b < 4; b++) {
+            int block_codes[256];
+            for (int j = 0; j < 256; j++) {
+                block_codes[j] = (j + 3 * b) % 16;
+                x[b * 256 + j] = ds[b] * ((float) block_codes[j] + os[b]);
+            }
+            expected[b] = make_q4_f_block(ds[b], os[b], block_codes);
+        }
+
+        std::vector<test_q4_f_block> got_cpu(4), got_ref(4);
+        qfns_cpu->from_float(x.data(), got_cpu.data(), 1024);
+        qfns->from_float_ref(x.data(), got_ref.data(), 1024);
+
+        std::vector<uint8_t> chunk(ggml_row_size(GGML_TYPE_Q4_F, 1024));
+        const size_t chunk_size = ggml_quantize_chunk(GGML_TYPE_Q4_F, x.data(), chunk.data(), 0, 1, 1024, nullptr);
+        std::vector<float> y(1024);
+        qfns->to_float(chunk.data(), y.data(), 1024);
+
+        bool failed = chunk_size != chunk.size() ||
+                      memcmp(got_cpu.data(), expected.data(), 4 * sizeof(test_q4_f_block)) != 0 ||
+                      memcmp(got_ref.data(), expected.data(), 4 * sizeof(test_q4_f_block)) != 0 ||
+                      memcmp(chunk.data(), expected.data(), 4 * sizeof(test_q4_f_block)) != 0;
+        for (int i = 0; i < 1024; i++) {
+            failed |= y[i] != x[i];
+        }
+        check(failed, "multi-block quantization and chunk");
+    }
+
+    {
+        std::vector<float> x(256, 0.0f);
+        test_q4_f_block got{};
+        qfns_cpu->from_float(x.data(), &got, 256);
+        bool failed = got.d != ggml_fp32_to_fp16(1.0f / 16777216.0f) ||
+                      got.o != ggml_fp32_to_fp16(0.0f);
+        for (int j = 0; j < 128; j++) {
+            failed |= got.qs[j] != 0;
+        }
+        check(failed, "all-zero block");
+    }
+
+    for (float v : { -3.7f, -0.5f, 0.5f, 1.0e-5f }) {
+        std::vector<float> x(256, v);
+        test_q4_f_block got{};
+        qfns_cpu->from_float(x.data(), &got, 256);
+
+        const float dq = std::max(std::fabs(v) / 15.0f, 1.0f / 16777216.0f);
+        const ggml_fp16_t expected_d = ggml_fp32_to_fp16(dq);
+        const ggml_fp16_t expected_o = ggml_fp32_to_fp16(v / ggml_fp16_to_fp32(expected_d));
+        bool failed = got.d != expected_d || got.o != expected_o;
+        for (int j = 0; j < 128; j++) {
+            failed |= got.qs[j] != 0;
+        }
+        std::vector<float> y(256);
+        qfns->to_float(&got, y.data(), 256);
+        const float expected_y = ggml_fp16_to_fp32(expected_o) * ggml_fp16_to_fp32(expected_d);
+        for (int j = 0; j < 256; j++) {
+            failed |= !std::isfinite(y[j]) || y[j] != expected_y;
+        }
+
+        char name[64];
+        snprintf(name, sizeof(name), "constant block %.6g", v);
+        check(failed, name);
+    }
+
+    {
+        std::vector<float> x(256, 0.0f);
+        int expected_codes[256] = {};
+        x[0] = 0.0f;
+        x[1] = 15.0f;
+        expected_codes[1] = 15;
+        for (int k = 0; k < 15; k++) {
+            x[2 + k] = (float) k + 0.5f;
+            expected_codes[2 + k] = k + (k & 1);
+        }
+
+        const test_q4_f_block expected = make_q4_f_block(1.0f, 0.0f, expected_codes);
+        test_q4_f_block got{};
+        qfns_cpu->from_float(x.data(), &got, 256);
+        check(memcmp(&got, &expected, sizeof(got)) != 0, "round to nearest even ties");
+    }
+
+    {
+        std::vector<test_q4_f_block> w(4);
+        std::vector<test_q8_k_block> a(4);
+
+        int zero_codes[256] = {};
+        int split_codes[256];
+        int lane_codes[256];
+        for (int j = 0; j < 256; j++) {
+            codes[j]       = j % 16;
+            split_codes[j] = j < 128 ? j % 16 : 15 - j % 16;
+            lane_codes[j]  = (j * 7 + 3) % 16;
+        }
+
+        w[0] = make_q4_f_block(0.5f, 2.5f, zero_codes);
+        w[1] = make_q4_f_block(0.5f, -2.5f, codes);
+        w[2] = make_q4_f_block(1.25f, 3.75f, split_codes);
+        w[3] = make_q4_f_block(0.0625f, -7.5f, lane_codes);
+
+        int8_t aq[256];
+        memset(aq, 10, sizeof(aq));
+        make_q8_k_block(a[0], 1.0f, aq);
+        for (int j = 0; j < 256; j++) {
+            aq[j] = (int8_t) ((j * 13) % 251 - 125);
+        }
+        make_q8_k_block(a[1], 0.01f, aq);
+        for (int j = 0; j < 256; j++) {
+            aq[j] = (int8_t) (j < 128 ? 20 + j % 80 : -(20 + j % 80));
+        }
+        make_q8_k_block(a[2], 0.125f, aq);
+        for (int j = 0; j < 256; j++) {
+            aq[j] = (int8_t) ((j & 1 ? 100 : -3) + j % 7);
+        }
+        make_q8_k_block(a[3], 0.002f, aq);
+
+        check(!ggml_validate_row_data(GGML_TYPE_Q4_F, w.data(), w.size() * sizeof(test_q4_f_block)), "valid row data");
+
+        for (int b = 0; b < 4; b++) {
+            float got = 0.0f;
+            qfns_cpu->vec_dot(256, &got, 0, &w[b], 0, &a[b], 0, 1);
+
+            double mag = 0.0;
+            const double formula = q4_f_dot_formula(&w[b], &a[b], 1, &mag);
+            std::vector<float> wf(256), af(256);
+            qfns->to_float(&w[b], wf.data(), 256);
+            for (int j = 0; j < 256; j++) {
+                af[j] = a[b].qs[j] * a[b].d;
+            }
+            const double deq = dot_product_f64(wf.data(), af.data(), 256);
+            const double tol = 1.0e-5 * std::max(1.0, mag) + 1.0e-6;
+            char name[64];
+            snprintf(name, sizeof(name), "single block dot %d", b);
+            check(std::fabs((double) got - formula) > tol || std::fabs((double) got - deq) > tol, name);
+        }
+
+        for (int nb = 1; nb <= 4; nb++) {
+            float got = 0.0f;
+            qfns_cpu->vec_dot(nb * 256, &got, 0, w.data(), 0, a.data(), 0, 1);
+
+            double mag = 0.0;
+            const double formula = q4_f_dot_formula(w.data(), a.data(), nb, &mag);
+            std::vector<float> wf(nb * 256), af(nb * 256);
+            qfns->to_float(w.data(), wf.data(), nb * 256);
+            for (int b = 0; b < nb; b++) {
+                for (int j = 0; j < 256; j++) {
+                    af[b*256 + j] = a[b].qs[j] * a[b].d;
+                }
+            }
+            const double deq = dot_product_f64(wf.data(), af.data(), nb * 256);
+            // allow fp32 reassociation across blocks; scale by the sum of absolute contributions
+            const double tol = 1.0e-5 * std::max(1.0, mag) + 1.0e-6;
+            char name[64];
+            snprintf(name, sizeof(name), "multi block dot %d", nb);
+            check(std::fabs((double) got - formula) > tol || std::fabs((double) got - deq) > tol, name);
+        }
+
+        std::vector<float> w_raw(1024), a_raw(1024);
+        uint32_t seed = 0x9E3779B9u;
+        auto next = [&]() {
+            seed = seed * 1664525u + 1013904223u;
+            return (float) ((seed >> 8) & 0xFFFF) / 65535.0f;
+        };
+        for (int i = 0; i < 1024; i++) {
+            w_raw[i] = 2.0f * next() - 1.0f;
+            a_raw[i] = 2.0f * next() - 0.5f;
+        }
+
+        std::vector<test_q4_f_block> qw(4);
+        std::vector<test_q8_k_block> qa(4);
+        qfns_cpu->from_float(w_raw.data(), qw.data(), 1024);
+        q8_cpu->from_float(a_raw.data(), qa.data(), 1024);
+
+        std::vector<float> w_deq(1024), a_deq(1024);
+        qfns->to_float(qw.data(), w_deq.data(), 1024);
+        for (int b = 0; b < 4; b++) {
+            for (int j = 0; j < 256; j++) {
+                a_deq[b*256 + j] = qa[b].qs[j] * qa[b].d;
+            }
+        }
+
+        float kernel_dot = 0.0f;
+        qfns_cpu->vec_dot(1024, &kernel_dot, 0, qw.data(), 0, qa.data(), 0, 1);
+
+        const double raw_dot = dot_product_f64(w_raw.data(), a_raw.data(), 1024);
+        const double wdeq_raw_act = dot_product_f64(w_deq.data(), a_raw.data(), 1024);
+        const double quant_dot = dot_product_f64(w_deq.data(), a_deq.data(), 1024);
+        double mag = 0.0;
+        for (int i = 0; i < 1024; i++) {
+            mag += std::fabs((double) w_deq[i] * (double) a_deq[i]);
+        }
+        const double kernel_err = std::fabs((double) kernel_dot - quant_dot);
+        const double tol = 1.0e-5 * std::max(1.0, mag) + 1.0e-4;
+        if (verbose) {
+            printf(" q4_f dot decomposition: kernel=%.6g activation=%.6g weight=%.6g\n",
+                   kernel_err, std::fabs(wdeq_raw_act - quant_dot), std::fabs(raw_dot - wdeq_raw_act));
+        }
+        check(kernel_err > tol || std::fabs(raw_dot - kernel_dot) / 1024 > MAX_DOT_PRODUCT_ERROR,
+              "dot error decomposition");
+    }
+
+    {
+        auto check_overflow = [&](const char * name, const std::vector<float> & x,
+                                  bool expect_scale_inf, bool expect_offset_inf, int offset_sign, int expected_code) {
+            test_q4_f_block got{};
+            qfns_cpu->from_float(x.data(), &got, 256);
+
+            const bool valid = ggml_validate_row_data(GGML_TYPE_Q4_F, &got, sizeof(got));
+            bool failed = valid;
+            if (expect_scale_inf) {
+                failed |= ggml_fp16_to_fp32(got.d) != INFINITY;
+            }
+            if (expect_offset_inf) {
+                const float o = ggml_fp16_to_fp32(got.o);
+                failed |= offset_sign > 0 ? o != INFINITY : o != -INFINITY;
+            }
+            for (int j = 0; j < 128; j++) {
+                failed |= (got.qs[j] & 0x0F) != expected_code || (got.qs[j] >> 4) != expected_code;
+            }
+            check(failed, name);
+        };
+
+        check_overflow("scale overflow", std::vector<float>(256, 1.0e9f), true, false, 0, 0);
+        check_overflow("offset overflow positive", [] {
+            std::vector<float> x(256, 60000.0f);
+            x[1] = 60001.0f;
+            return x;
+        }(), false, true, 1, 0);
+        check_overflow("offset overflow negative", [] {
+            std::vector<float> x(256, -60001.0f);
+            x[1] = -60000.0f;
+            return x;
+        }(), false, true, -1, 15);
+    }
+
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -585,6 +1007,8 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_q4_f_roundtrip(verbose);
+    num_failed += test_q4_f_contracts(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
