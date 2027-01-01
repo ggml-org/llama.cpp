@@ -473,12 +473,10 @@ static void test_loops(testing & t) {
         "True3False2False1"
     );
 
-    // string elements are bytes, not codepoints: 'é' is 2 bytes in UTF-8,
-    // while python iterates codepoints -- the divergence is expected here
-    test_template(t, "for over multibyte string iterates bytes",
-        "{% for c in 'é' %}{{ loop.length }}{% endfor %}",
-        json::object(),
-        g_python_mode ? "1" : "22"
+    test_template(t, "for over multibyte string iterates characters",
+        "{% for c in s %}{{ c }}{{ loop.index }}/{{ loop.length }} {% endfor %}",
+        {{"s", "aé中😀"}},
+        "a1/4 é2/4 中3/4 😀4/4 "
     );
 
     test_template(t, "for over string: nested loops",
@@ -820,6 +818,30 @@ static void test_expressions(testing & t) {
         "{% set s = a + 'bc' %}{{ s[-1] }}{{ s[-3] }}",
         {{"a", "a"}},
         "ca"
+    );
+
+    test_template(t, "string index on multibyte string",
+        "{{ s[1] }}{{ s[2] }}{{ s[-1] }}{{ s[-4] }}{{ s[4] is undefined }}{{ s[-5] is undefined }}",
+        {{"s", "aé中😀"}},
+        "é中😀aTrueTrue"
+    );
+
+    test_template(t, "string index across parts of a multibyte string",
+        "{% set s = a + '中b' %}{{ s[0] }}|{{ s[1] }}|{{ s[2] }}|{{ s[:2] }}|{{ s|length }}",
+        {{"a", "é"}},
+        "é|中|b|é中|3"
+    );
+
+    test_template(t, "string slice on multibyte string",
+        "{{ s[:2] }}|{{ s[1:3] }}|{{ s[-2:] }}|{{ s[::-1] }}|{{ s[::2] }}|{{ s[:100] }}|{{ s[9:] }}",
+        {{"s", "aé中😀"}},
+        "aé|é中|中😀|😀中éa|a中|aé中😀|"
+    );
+
+    test_template(t, "string length counts characters",
+        "{{ s|length }}{{ s|count }}{{ ''|length }}{{ s[s|length - 1] }}{{ s[:s|length - 1] }}",
+        {{"s", "aé中😀"}},
+        "440😀aé中"
     );
 
     test_template(t, "string slice negative start, stop and step",
@@ -4103,6 +4125,18 @@ static void test_string_parts(testing & t) {
 
         res = render_marked("{{ ab | upper }}");
         t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
+    });
+
+    t.test("invalid UTF-8 bytes count as one character each", [](testing & t) {
+        const std::string tmpl = "{{ s|length }}{% for c in s %}[{{ c }}]{% endfor %}{{ s[1:3] }}{{ s[-1] }}";
+        jinja::lexer lexer;
+        jinja::program ast = jinja::parse_from_tokens(lexer.tokenize(tmpl));
+        jinja::context ctx(tmpl);
+        // stray continuation byte, then a truncated 3-byte sequence
+        ctx.set_val("s", jinja::mk_val<jinja::value_string>(std::string("a\x80\xE4\xB8")));
+        jinja::runtime runtime(ctx);
+        const std::string res = runtime.gather_string_parts(runtime.execute(ast))->as_string().str();
+        t.assert_true("no byte is lost or read out of bounds", res == "4[a][\x80][\xE4][\xB8]\x80\xE4\xB8");
     });
 
     t.test("value_mark_input", [](testing & t) {

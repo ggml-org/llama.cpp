@@ -964,7 +964,7 @@ const func_builtins & value_string_t::get_builtins() const {
         {"length", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             jinja::string str = args.get_pos(0)->as_string();
-            return mk_val<value_int>(str.length());
+            return mk_val<value_int>(utf8_length(str.str()));
         }},
         {"startswith", [](const func_args & args) -> value {
             args.ensure_vals<value_string, value_string>();
@@ -1220,8 +1220,15 @@ const func_builtins & value_string_t::get_builtins() const {
             auto input = args.get_pos(0);
             args.ensure_val<value_string>(input);
 
-            // FIXME: byte-based slicing splits UTF-8 codepoints in multibyte strings
-            auto sliced = slice(input->as_string().str(), args);
+            const std::string str = input->as_string().str();
+            std::string sliced;
+            if (is_ascii(str)) {
+                sliced = slice(str, args);
+            } else {
+                for (const auto & c : slice(utf8_chars(str), args)) {
+                    sliced += c;
+                }
+            }
             auto res = mk_val<value_string>(sliced);
             res->val_str.mark_input_based_on(input->as_string());
             return res;

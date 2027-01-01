@@ -8,9 +8,53 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace jinja {
+
+bool is_ascii(std::string_view s) {
+    // no early exit, so that the compiler can vectorize the loop
+    unsigned char bits = 0;
+    for (const char c : s) {
+        bits |= static_cast<unsigned char>(c);
+    }
+    return bits < 0x80;
+}
+
+size_t utf8_length(std::string_view s) {
+    if (is_ascii(s)) {
+        return s.size();
+    }
+    size_t len = 0;
+    for (size_t pos = 0; pos < s.size(); pos += utf8_char_size(s, pos)) {
+        ++len;
+    }
+    return len;
+}
+
+std::string_view utf8_char_at(std::string_view s, size_t index) {
+    if (is_ascii(s)) {
+        return s.substr(index, 1);
+    }
+    size_t pos = 0;
+    while (index-- > 0) {
+        pos += utf8_char_size(s, pos);
+    }
+    return s.substr(pos, utf8_char_size(s, pos));
+}
+
+std::vector<std::string_view> utf8_chars(std::string_view s) {
+    std::vector<std::string_view> chars;
+    chars.reserve(utf8_length(s));
+    size_t pos = 0;
+    while (pos < s.size()) {
+        const size_t size = utf8_char_size(s, pos);
+        chars.push_back(s.substr(pos, size));
+        pos += size;
+    }
+    return chars;
+}
 
 //
 // string_part
@@ -60,16 +104,6 @@ bool string::empty() const {
         }
     }
     return true;
-}
-
-std::optional<char> string::byte_at(size_t index) const {
-    for (const auto & part : parts) {
-        if (index < part.val.size()) {
-            return part.val[index];
-        }
-        index -= part.val.size();
-    }
-    return {};
 }
 
 bool string::equals(const string & other) const {
