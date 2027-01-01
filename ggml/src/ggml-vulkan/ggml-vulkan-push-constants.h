@@ -654,12 +654,10 @@ struct vk_op_add_id_push_constants {
 };
 
 struct vk_op_rope_push_constants {
-    uint32_t rope_mode;
     uint32_t nrows;
     uint32_t n_dims;
     uint32_t n_offs;
     float freq_scale;
-    float freq_base;
     float ext_factor;
     float attn_factor;
     float corr_dims[2];

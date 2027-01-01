@@ -2,12 +2,10 @@
 #define GGML_ROPE_PARAMS
 
 struct rope_params {
-    uint rope_mode;
     uint nrows;
     uint n_dims;
     uint n_offs;
     float freq_scale;
-    float freq_base;
     float ext_factor;
     float attn_factor;
     float corr_dims[2];
