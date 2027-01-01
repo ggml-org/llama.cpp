@@ -365,6 +365,10 @@ static bool htp_kparams_solve_flash_attn(
     }
 
     const bool has_bias = ggml_flash_attn_ext_bias_is_indexed(op);
+    // the indexed bias kernel reads I32 index rows; the compact F32 relpos form is not implemented
+    if (has_bias && op->src[7]->type != GGML_TYPE_I32) {
+        return false;
+    }
     uint32_t   n_bins   = 0;
     bool       bias_f32 = false;
     if (has_bias) {

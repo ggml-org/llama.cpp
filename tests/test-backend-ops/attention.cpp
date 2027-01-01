@@ -751,12 +751,13 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     const bool mask_row;    // query 0 of each stream sees no key
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    const bool rel_pos;     // compact F32 positions instead of the dense I32 index table
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max);
+        return VARS_TO_STR15(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max, rel_pos);
     }
 
     double max_nmse_err() override {
@@ -765,9 +766,9 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 
     test_flash_attn_ext_bias_indexed(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0, bool rel_pos = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max), rel_pos(rel_pos) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -790,7 +791,9 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
         ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
         ggml_set_name(bias, "bias");
 
-        ggml_tensor * bias_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_tensor * bias_idxs = rel_pos
+            ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv + nb, n_stream)
+            : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
         ggml_set_name(bias_idxs, "bias_idxs");
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, logit_softcap);
@@ -858,6 +861,19 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
                 std::vector<ggml_fp16_t> h(f.size());
                 ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
                 ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "bias_idxs") == 0 && rel_pos) {
+                // compact positional bias: F32 row per stream, kv key positions then nb query positions
+                std::vector<float> pos(ggml_nelements(t));
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    std::uniform_int_distribution<int> dis(0, (s % 2) ? 2*n_bins : kv);
+                    for (int64_t i = 0; i < kv; ++i) {
+                        pos[s*(kv + nb) + i] = i % 23 == 5 ? -1e9f : float(dis(gen));
+                    }
+                    for (int64_t j = 0; j < nb; ++j) {
+                        pos[s*(kv + nb) + kv + j] = float(dis(gen));
+                    }
+                }
+                ggml_backend_tensor_set(t, pos.data(), 0, pos.size()*sizeof(float));
             } else if (strcmp(t->name, "bias_idxs") == 0) {
                 std::vector<int32_t> idx(ggml_nelements(t));
                 std::uniform_int_distribution<int32_t> dis(0, n_bins - 1);
@@ -1894,6 +1910,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, nb, 2, 17, kv_rows, false, GGML_TYPE_F16, 0.0f, true));
         }
     }
+    // compact positional bias: F32 positions [kv + nb, n_stream], distance evaluated per key
+    for (bool kv_rows : {false, true}) {
+        for (int64_t nb : {1, 7, 65}) {
+            for (int64_t n_stream : {1, 2}) {
+                test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, nb, n_stream, 17, kv_rows, true, GGML_TYPE_F16, 0.0f, false, false, 0, true));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 768,  7, 2,   17, kv_rows, false, GGML_TYPE_F16, 0.0f, false, false, 0, true));
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 512, 65, 1, 1025, kv_rows, true, GGML_TYPE_F16, 0.0f, false, false, 0, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 700, 7, 2, 17, false, true, GGML_TYPE_Q4_0, 0.0f, false, false, 0, true));
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (int64_t nb : {1, 4, 64}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 2048, nb, 2, 33, false, true, type, 0.0f, false, true));

@@ -411,7 +411,7 @@ void main() {
                             uint32_t bq, bh0;
                             fa_bias_row(0, bq, bh0);
                             const float mv = float(data_m[m_offset + mcol]);
-                            const uint32_t bin = uint32_t(data_bias_idx[bq * p.KV + mcol]);
+                            const uint32_t bin = fa_bias_bin(bq, mcol);
                             vec4 mb = vec4(mv);
                             [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                                 uint32_t q, h;
@@ -476,7 +476,7 @@ void main() {
                                 }
                                 uint32_t bin[4];
                                 [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
-                                    bin[k] = uint32_t(data_bias_idx[bq[k] * p.KV + mcol]);
+                                    bin[k] = fa_bias_bin(bq[k], mcol);
                                 }
                                 [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
                                     const float b = data_bias_table[(bq[k] * p.neq2 + bh[k]) * BiasBins + bin[k]];

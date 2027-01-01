@@ -233,12 +233,12 @@ void load_v(inout uint r[16], const uint32_t j, const uint32_t c) {
 }
 
 // bias of 8 keys. Relative positions give descending or equal bins, which need only one load
-float[8] load_bias(const uint32_t idx, const uint32_t table) {
+float[8] load_bias(const uint32_t q, const uint32_t col0, const uint32_t table) {
     uint32_t bins[8];
     bool run = true;
     bool same = true;
     [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
-        bins[k] = uint32_t(data_bias_idx[idx + k]);
+        bins[k] = fa_bias_bin(q, col0 + k);
         run = run && bins[k] + k == bins[0];
         same = same && bins[k] == bins[0];
     }
@@ -526,7 +526,7 @@ void main() {
                     }
                 }
             } else if (USE_BIAS && !USE_SPARSE && fa_bias_row(srow + s * 16 + half_lane, bq, bh)) {
-                const float bv[8] = load_bias(bq * p.KV + j * Bc + kt * 16 + half_id * 8 - key_shift(j, kt), (bq * p.neq2 + bh) * BiasBins);
+                const float bv[8] = load_bias(bq, j * Bc + kt * 16 + half_id * 8 - key_shift(j, kt), (bq * p.neq2 + bh) * BiasBins);
                 [[unroll]] for (uint32_t k = 0; k < 8; ++k) {
                     S[s][k] += bv[k];
                 }

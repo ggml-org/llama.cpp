@@ -266,7 +266,7 @@ void main() {
                         const uint32_t m_row = GQA_TOK > 1 ? min(row_tok(r), p.nem1 - 1) * KV : (i * Br + r) * m_stride;
                         mv[it] = FLOAT_TYPE(data_m[mact[it] && !mask_zero ? m_offset + m_row + mcol : 0]);
                         bin_base[it] = (bq * p.neq2 + bh) * BiasBins;
-                        bin[it] = data_bias_idx[bact[it] ? bq * p.KV + mcol : 0];
+                        bin[it] = int(bact[it] ? fa_bias_bin(bq, mcol) : 0u);
                     }
                     [[unroll]] for (uint32_t it = 0; it < mask_iters; ++it) {
                         const float t = data_bias_table[bact[it] ? bin_base[it] + uint32_t(bin[it]) : 0];

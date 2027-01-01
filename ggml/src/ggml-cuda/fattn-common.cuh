@@ -39,8 +39,18 @@ struct fattn_bias_indexed {
     int64_t query_stride;
     uint3   gqa_ratio; // fastdiv values, the mma kernel wraps the padded Q heads of a K/V head with them
 
+    // compact positional bias (Inkling relative attention): if rel_pos != nullptr, bias_idxs is not read,
+    // rel_pos holds one stream's packed F32 positions: n_keys cell positions, then n_queries query positions.
+    const float * rel_pos;
+    int64_t n_queries;
+    int     rel_pos_extent;
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio};
+        const int64_t stream = rel_pos && n_queries > 0 ? first_query/n_queries : 0;
+        return {bias + first_query*query_stride + head*n_bins,
+                rel_pos ? nullptr : (bias_idxs ? bias_idxs + first_query*n_keys : nullptr),
+                n_bins, n_keys, query_stride, gqa_ratio,
+                rel_pos ? rel_pos + stream*(n_keys + n_queries) : nullptr,
+                n_queries, rel_pos_extent};
     }
 
     __device__ float add_bin(float mask, int query, int bin) const {
@@ -48,7 +58,19 @@ struct fattn_bias_indexed {
     }
 
     __device__ float add(float mask, int query, int key) const {
+        if (rel_pos) {
+            return add_bin(mask, query, ggml_flash_attn_ext_rel_pos_bin(rel_pos[n_keys + query], rel_pos[key], rel_pos_extent));
+        }
         return add_bin(mask, query, bias_idxs[query*n_keys + key]);
+    }
+
+    // Same as add() for the rel_pos path with the query position supplied by the caller
+    // (hoisted out of the per-key loop).
+    __device__ float add(float mask, int query, int key, float qp) const {
+        if (rel_pos) {
+            return add_bin(mask, query, ggml_flash_attn_ext_rel_pos_bin(qp, rel_pos[key], rel_pos_extent));
+        }
+        return add(mask, query, key);
     }
 };
 
@@ -1091,11 +1113,14 @@ void launch_fattn(
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
-                           bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+                           bias_indexed && bias_idxs->type == GGML_TYPE_I32 ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
-                           bias_indexed ? bias_idxs->ne[0] : 0,
+                           bias_indexed ? (bias_idxs->type == GGML_TYPE_F32 ? bias_idxs->ne[0] - Q->ne[1] : bias_idxs->ne[0]) : 0,
                            bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
-                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
+                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0),
+                           bias_indexed && bias_idxs->type == GGML_TYPE_F32 ? (const float *) bias_idxs->data : nullptr,
+                           bias_indexed ? Q->ne[1] : 0,
+                           bias_indexed ? int(bias->ne[0] - 1) : 0}
     );
     CUDA_CHECK(cudaGetLastError());
 

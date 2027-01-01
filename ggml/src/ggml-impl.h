@@ -130,6 +130,20 @@ static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor 
     return a->src[7] != NULL;
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define GGML_FLASH_ATTN_REL_POS_HD __host__ __device__
+#else
+#define GGML_FLASH_ATTN_REL_POS_HD
+#endif
+
+// bin of the compact relative-position bias: the clamped distance for a (query position, key position) pair
+static GGML_FLASH_ATTN_REL_POS_HD inline int ggml_flash_attn_ext_rel_pos_bin(float qp, float kp, int extent) {
+    const int dist = (int) (qp - kp);
+    return (unsigned) dist < (unsigned) extent ? dist : extent;
+}
+
+#undef GGML_FLASH_ATTN_REL_POS_HD
+
 static inline float ggml_compute_softplus_f32(float input) {
     return (input > 20.0f) ? input : log1pf(expf(input));
 }
