@@ -2405,7 +2405,16 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return has_ids ? MMVF_MAX_BATCH_SIZE + 1 : 0; // MUL_MAT_ID > 8 has no MMQ/MMF and otherwise syncs on host
     }
     if (cc == GGML_CUDA_CC_GB10) { // tuned on DGX Spark GB10, also for MUL_MAT_ID
-        return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4 ? 8 : 2;
+        switch (type) {
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:  return has_ids ? 9 : 7;
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS: return 3;
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_MXFP4:   return 8;
+            default:                return 2;
+        }
     }
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return ggml_cuda_mmvq_get_mmid_max_batch(type, cc) + 1;
