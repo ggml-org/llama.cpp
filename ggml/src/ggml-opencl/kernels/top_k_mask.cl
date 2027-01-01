@@ -75,10 +75,10 @@ kernel void kernel_top_k_mask(
         ulong nbd3,
         int   fill
 ) {
-    const ulong row = get_group_id(1);
-    const ulong i1 = row % ned1;
-    const ulong i2 = (row / ned1) % ned2;
-    const ulong i3 = row / (ned1*ned2);
+    const int   row = get_group_id(1);
+    const ulong i1 = row % (int)ned1;
+    const ulong i2 = (row / (int)ned1) % (int)ned2;
+    const ulong i3 = row / (int)(ned1*ned2);
     const ulong tid = get_local_id(0);
     const ulong nth = get_local_size(0);
     const ulong n_pick = blocks ? neb1 : score ? nes0 : nem0;

@@ -223,8 +223,8 @@ kernel void kernel_mul_mv_id_iq3_s_f32(
     int r0 = get_group_id(0);
     int r1 = get_group_id(1);
     // one z slice per (token, expert slot)
-    const int iid1 = get_group_id(2)/ne20;
-    const int idx  = get_group_id(2)%ne20;
+    const int iid1 = (int)get_group_id(2)/ne20;
+    const int idx  = (int)get_group_id(2)%ne20;
     const int i02  = ((global int *) (src2 + iid1*nb21))[idx];
     if (i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
         return;

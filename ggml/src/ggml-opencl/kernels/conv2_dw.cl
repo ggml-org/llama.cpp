@@ -42,10 +42,11 @@ kernel void kernel_conv2d_dw_f32_f32(
         return;
     }
 
-    const long n = gid / COHW;
+    // 64-bit division is emulated and slow on some Adreno GPUs
+    const long n = (uint)gid / (uint)COHW;
     const long c_rem = gid - n * COHW;
-    const long c = c_rem / OHW;
-    const long oh = (c_rem - c * OHW) / OW;
+    const long c = (uint)c_rem / (uint)OHW;
+    const long oh = (uint)(c_rem - c * OHW) / (uint)OW;
     const long ow = c_rem - c * OHW - oh * OW;
 
     float sum = 0.0f;
@@ -111,10 +112,11 @@ kernel void kernel_conv2d_dwf16_f32(
         return;
     }
 
-    const long n = gid / COHW;
+    // 64-bit division is emulated and slow on some Adreno GPUs
+    const long n = (uint)gid / (uint)COHW;
     const long c_rem = gid - n * COHW;
-    const long c = c_rem / OHW;
-    const long oh = (c_rem - c * OHW) / OW;
+    const long c = (uint)c_rem / (uint)OHW;
+    const long oh = (uint)(c_rem - c * OHW) / (uint)OW;
     const long ow = c_rem - c * OHW - oh * OW;
 
     float sum = 0.0f;

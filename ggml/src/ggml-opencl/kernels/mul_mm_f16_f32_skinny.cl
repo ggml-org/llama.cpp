@@ -102,8 +102,8 @@ kernel void kernel_mul_mm_f16_f32_skinny(
     local float red[NTH_MAX * TC];
 #endif
 
-    const int nbatch    = get_global_size(2) / nsplit;
-    const int ks        = get_global_id(2) / nbatch;
+    const int nbatch    = (int)get_global_size(2) / nsplit;
+    const int ks        = (int)get_global_id(2) / nbatch;
     const int batch_idx = get_global_id(2) - ks * nbatch;
 
     const int k_begin = ks * kslice;
