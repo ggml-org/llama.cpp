@@ -93,11 +93,7 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
 #ifdef V_DOT2_F32_F16_AVAILABLE
 #ifdef GGML_HIP_USE_FDOT2_BUILTIN
     // CDNA2/3/4 require compiler wait states after v_dot2 before reading acc; inline asm hides this hazard from the backend.
-    typedef _Float16 ggml_f16x2_t __attribute__((ext_vector_type(2)));
-    ggml_f16x2_t vv, uu;
-    __builtin_memcpy(&vv, &v, sizeof(vv));
-    __builtin_memcpy(&uu, &u, sizeof(uu));
-    acc = __builtin_amdgcn_fdot2(vv, uu, acc, false);
+    acc = __builtin_amdgcn_fdot2(static_cast<__half2_raw>(v).data, static_cast<__half2_raw>(u).data, acc, false);
 #else
     asm volatile("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
 #endif // GGML_HIP_USE_FDOT2_BUILTIN
