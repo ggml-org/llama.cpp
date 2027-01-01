@@ -504,7 +504,6 @@ static ggml_cuda_device_info ggml_cuda_init() {
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = 100*prop.major + 10*prop.minor;
         if (info.devices[id].virtual_index == 0) {
-            ggml_cuda_check_arch(physical_id, prop);
             info.devices[id].prefer_fp32_acc = should_use_fp32_acc(prop, info.devices[id].cc);
         } else {
             info.devices[id].prefer_fp32_acc = info.devices[physical_id].prefer_fp32_acc;
@@ -1446,6 +1445,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
 
     ggml_cuda_set_device(buft_ctx->device);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    // the check creates a CUDA context that uses VRAM, so do not run it in processes that only enumerate devices
+    static std::once_flag arch_checked[GGML_CUDA_MAX_DEVICES];
+    const int physical_id = ggml_cuda_get_physical_device(buft_ctx->device);
+    std::call_once(arch_checked[physical_id], [physical_id]() {
+        cudaDeviceProp prop;
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, physical_id));
+        ggml_cuda_check_arch(physical_id, prop);
+    });
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
