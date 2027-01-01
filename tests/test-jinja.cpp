@@ -1942,6 +1942,24 @@ static void test_filters(testing & t) {
         "  \n\n"
     );
 
+    test_template(t, "indent first with empty input",
+        "{{ data|indent(2, first=true) }}",
+        {{ "data", "" }},
+        "  "
+    );
+
+    test_template(t, "indent with CRLF and blank lines",
+        "{{ data|indent(2) }}",
+        {{ "data", "foo\r\n\r\nbar\r\n" }},
+        "foo\n\n  bar\n"
+    );
+
+    test_template(t, "indent blank with mixed line endings",
+        "{{ data|indent(2, blank=true) }}",
+        {{ "data", "foo\rbar\r\n\nbaz\r" }},
+        "foo\n  bar\n  \n  baz"
+    );
+
     test_template(t, "indent with string",
         "{{ data|indent(width='>>>>') }}",
         {{ "data", "foo\nbar" }},

@@ -1249,23 +1249,20 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             std::string indented;
             std::string input = val_input->as_string().str();
-            std::istringstream iss = std::istringstream(input);
-            std::string line;
-            bool is_first_line = true;
-            while (std::getline(iss, line)) {
-                if (!is_first_line) {
+            // Jinja appends a newline before splitlines() to keep the last empty line.
+            input.push_back('\n');
+            for (size_t start = 0; start < input.size();) {
+                const size_t end = input.find_first_of("\r\n", start);
+                if (start > 0) {
                     indented.push_back('\n');
                 }
-                if (is_first_line ? first : (!line.empty() || blank)) {
+                if (start == 0 ? first : (end != start || blank)) {
                     indented += indent;
                 }
-                indented += line;
-                is_first_line = false;
-            }
-            if (!input.empty() && input.back() == '\n') {
-                indented.push_back('\n');
-                if (blank) {
-                    indented += indent;
+                indented.append(input, start, end - start);
+                start = end + 1;
+                if (input[end] == '\r' && input[start] == '\n') {
+                    ++start;
                 }
             }
 
