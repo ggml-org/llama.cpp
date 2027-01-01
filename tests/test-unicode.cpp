@@ -43,6 +43,9 @@ static std::vector<std::string> read_lines(const std::filesystem::path & path) {
     std::ifstream f(path, std::ios::binary);
     std::vector<std::string> lines;
     for (std::string line; std::getline(f, line); ) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         lines.push_back(line);
     }
     return lines;
