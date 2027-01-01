@@ -17,6 +17,10 @@ struct ggml_sycl_gated_delta_net_fused_cache {
 };
 
 void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+
+// XMX combination of the chunked prompt kernel on this device (GGML_SYCL_GDN_CHUNKED and F16 operands), -1: the
+// recurrent kernel. Called once at init, stored in sycl_device_info::gdn_xmx_combo.
+int ggml_sycl_gdn_xmx_combo(const sycl::device & device);
 void ggml_sycl_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_sycl_try_gdn_cache_fusion)

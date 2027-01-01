@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-math.cuh"
+#include "convert.cuh"
 #include "inkling2.cuh"
 #include "fusion.cuh"
 #include "norm.cuh"
@@ -11,8 +12,10 @@
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
 
-static __global__ void situ_f32(
-        const float * gate, const float * up, float * dst, const int ne0, const int ne1, const int ne2, const int64_t nrows,
+// T: the type of gate, up and dst (float or nv_bfloat16), the math is F32
+template <typename T>
+static __global__ void situ(
+        const T * gate, const T * up, T * dst, const int ne0, const int ne1, const int ne2, const int64_t nrows,
         const int64_t g_s1, const int64_t g_s2, const int64_t g_s3, const int64_t u_s1, const int64_t u_s2, const int64_t u_s3,
         const float s0, const float b0, const float s1, const float b1, const float s2, const float b2, const float s3, const float b3) {
     ggml_cuda_pdl_lc();
@@ -28,35 +31,47 @@ static __global__ void situ_f32(
         const int64_t i2 = (row / ne1) % ne2;
         const int64_t i3 = row / ((int64_t) ne1*ne2);
 
-        const float g = gate[i3*g_s3 + i2*g_s2 + i1*g_s1 + i0];
-        const float u = up  [i3*u_s3 + i2*u_s2 + i1*u_s1 + i0];
+        const float g = ggml_cuda_cast<float>(gate[i3*g_s3 + i2*g_s2 + i1*g_s1 + i0]);
+        const float u = ggml_cuda_cast<float>(up  [i3*u_s3 + i2*u_s2 + i1*u_s1 + i0]);
 
         const float act = s1*tanhf(s0*g + b0) + b1;
         const float sig = 1.0f/(1.0f + expf(-g));
         const float lin = s3*tanhf(s2*u + b2) + b3;
 
-        dst[row*ne0 + i0] = __fmul_rn(__fmul_rn(act, sig), lin);
+        dst[row*ne0 + i0] = ggml_cuda_cast<T>(__fmul_rn(__fmul_rn(act, sig), lin));
     }
 }
 
-void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+template <typename T>
+static void situ_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         const float * s, const float * b, ggml_tensor * dst) {
-    GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
-    GGML_ASSERT(ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, dst));
-
     const int64_t ne0   = gate->ne[0];
     const int64_t nrows = ggml_nrows(gate);
+    const size_t  ts    = sizeof(T);
 
     const int  block_size = 256;
     const dim3 grid((ne0 + block_size - 1)/block_size, std::min<int64_t>(nrows, 65535), 1);
 
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(situ_f32, params,
-            (const float *) gate->data, (const float *) up->data, (float *) dst->data, (int) ne0, (int) gate->ne[1], (int) gate->ne[2], nrows,
-            (int64_t) (gate->nb[1]/sizeof(float)), (int64_t) (gate->nb[2]/sizeof(float)), (int64_t) (gate->nb[3]/sizeof(float)),
-            (int64_t) (up->nb[1]/sizeof(float)), (int64_t) (up->nb[2]/sizeof(float)), (int64_t) (up->nb[3]/sizeof(float)),
+    ggml_cuda_kernel_launch(situ<T>, params,
+            (const T *) gate->data, (const T *) up->data, (T *) dst->data, (int) ne0, (int) gate->ne[1], (int) gate->ne[2], nrows,
+            (int64_t) (gate->nb[1]/ts), (int64_t) (gate->nb[2]/ts), (int64_t) (gate->nb[3]/ts),
+            (int64_t) (up->nb[1]/ts), (int64_t) (up->nb[2]/ts), (int64_t) (up->nb[3]/ts),
             s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3]);
+}
+
+void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+        const float * s, const float * b, ggml_tensor * dst) {
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 || gate->type == GGML_TYPE_BF16);
+    GGML_ASSERT(up->type == gate->type && dst->type == gate->type);
+    GGML_ASSERT(gate->nb[0] == ggml_type_size(gate->type) && up->nb[0] == ggml_type_size(up->type) && ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, dst));
+
+    if (gate->type == GGML_TYPE_BF16) {
+        situ_launch<nv_bfloat16>(ctx, gate, up, s, b, dst);
+    } else {
+        situ_launch<float>(ctx, gate, up, s, b, dst);
+    }
 }
 
 // one thread per (channel, run of tokens of one sequence). the last K columns of x stay in registers, right-aligned in
@@ -170,36 +185,52 @@ void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_sh
 }
 
 // ggml_cuda_memcpy_1 is not used here: its __restrict__ pointers give read-only loads, which are not safe with PDL
-template <int VEC>
-static __device__ __forceinline__ void depth_mix_load(float (&v)[VEC], const float * x) {
+template <int VEC, typename T>
+static __device__ __forceinline__ void depth_mix_load(float (&v)[VEC], const T * x) {
     static_assert(VEC == 1 || VEC == 4, "depth_mix: VEC must be 1 or 4");
-    if constexpr (VEC == 4) {
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>, "depth_mix: T must be float or nv_bfloat16");
+    if constexpr (VEC == 4 && std::is_same_v<T, float>) {
         const float4 x4 = *(const float4 *) x;
         v[0] = x4.x;
         v[1] = x4.y;
         v[2] = x4.z;
         v[3] = x4.w;
+    } else if constexpr (VEC == 4) {
+        __align__(8) nv_bfloat162 x4[2];
+        *(uint2 *) x4 = *(const uint2 *) x;
+        const float2 lo = ggml_cuda_cast<float2>(x4[0]);
+        const float2 hi = ggml_cuda_cast<float2>(x4[1]);
+        v[0] = lo.x;
+        v[1] = lo.y;
+        v[2] = hi.x;
+        v[3] = hi.y;
     } else {
-        v[0] = x[0];
+        v[0] = ggml_cuda_cast<float>(x[0]);
     }
 }
 
-template <int VEC>
-static __device__ __forceinline__ void depth_mix_store(float * x, const float (&v)[VEC]) {
+template <int VEC, typename T>
+static __device__ __forceinline__ void depth_mix_store(T * x, const float (&v)[VEC]) {
     static_assert(VEC == 1 || VEC == 4, "depth_mix: VEC must be 1 or 4");
-    if constexpr (VEC == 4) {
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>, "depth_mix: T must be float or nv_bfloat16");
+    if constexpr (VEC == 4 && std::is_same_v<T, float>) {
         *(float4 *) x = make_float4(v[0], v[1], v[2], v[3]);
+    } else if constexpr (VEC == 4) {
+        const __align__(8) nv_bfloat16 x4[4] = {
+            ggml_cuda_cast<nv_bfloat16>(v[0]), ggml_cuda_cast<nv_bfloat16>(v[1]), ggml_cuda_cast<nv_bfloat16>(v[2]), ggml_cuda_cast<nv_bfloat16>(v[3]) };
+        *(uint2 *) x = *(const uint2 *) x4;
     } else {
-        x[0] = v[0];
+        x[0] = ggml_cuda_cast<T>(v[0]);
     }
 }
 
 // one block per (query, token): the dot products of the B stack rows and of cur with the query, the softmax over the
 // B + 1 rows and the weighted sum; the norm of cur is a scale of its dot product
-// a thread takes VEC adjacent elements per access, VEC = 4 needs n % 4 == 0 and 16 byte aligned rows
-template <int block_size, int VEC>
-static __global__ void depth_mix_f32(
-        const float * stack, const float * cur, const float * query, float * dst, const int n, const int B, const int Q,
+// a thread takes VEC adjacent elements per access, VEC = 4 needs n % 4 == 0 and rows aligned to 4 elements
+// T_in: the type of the stack and of cur, T_out: the type of dst (float or nv_bfloat16), the math is F32
+template <int block_size, int VEC, typename T_in, typename T_out>
+static __global__ void depth_mix(
+        const T_in * stack, const T_in * cur, const float * query, T_out * dst, const int n, const int B, const int Q,
         const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
         const bool norm_cur, const float eps, const float scale) {
     ggml_cuda_pdl_lc();
@@ -213,8 +244,8 @@ static __global__ void depth_mix_f32(
     const int warp = tid / WARP_SIZE;
 
     const float * qv = query + q*query_s1;
-    const float * st = stack + t*stack_s2;
-    const float * xc = cur   + t*cur_s1;
+    const T_in  * st = stack + t*stack_s2;
+    const T_in  * xc = cur   + t*cur_s1;
 
     // [0, B): the stack rows, MAX: cur, MAX + 1: the sum of squares of cur
     float acc[MAX + 2];
@@ -324,6 +355,32 @@ static __global__ void depth_mix_f32(
     }
 }
 
+template <typename T_in, typename T_out>
+static void depth_mix_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
+    const int64_t n = cur->ne[0];
+    const int64_t B = stack->ne[1];
+    const int64_t T = stack->ne[2];
+    const int64_t Q = query->ne[1];
+
+    const int  block_size = 192;
+    const dim3 grid(Q, T, 1);
+
+    // vector accesses of 4 elements: n, the row strides and the base addresses must be multiples of 4 elements
+    const bool use_vec4 = n % 4 == 0 && (stack->nb[1] | stack->nb[2] | cur->nb[2]) % (4*sizeof(T_in)) == 0 && query->nb[1] % 16 == 0 &&
+        ((uintptr_t) stack->data | (uintptr_t) cur->data) % (4*sizeof(T_in)) == 0 && (uintptr_t) query->data % 16 == 0 &&
+        (uintptr_t) dst->data % (4*sizeof(T_out)) == 0;
+    auto kernel = use_vec4 ? depth_mix<block_size, 4, T_in, T_out> : depth_mix<block_size, 1, T_in, T_out>;
+
+    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(kernel, params,
+            (const T_in *) stack->data, (const T_in *) cur->data, (const float *) query->data, (T_out *) dst->data,
+            (int) n, (int) B, (int) Q,
+            (int64_t) (stack->nb[1]/sizeof(T_in)), (int64_t) (stack->nb[2]/sizeof(T_in)),
+            (int64_t) (cur->nb[2]/sizeof(T_in)), (int64_t) (query->nb[1]/sizeof(float)),
+            norm_cur, eps, scale);
+}
+
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
     const int64_t n = cur->ne[0];
@@ -332,25 +389,20 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int64_t Q = query->ne[1];
 
     GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
-    GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
+    GGML_ASSERT((stack->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) ||
+                (stack->type == GGML_TYPE_BF16 && (dst->type == GGML_TYPE_BF16 || dst->type == GGML_TYPE_F32)));
+    GGML_ASSERT(cur->type == stack->type && query->type == GGML_TYPE_F32);
+    GGML_ASSERT(stack->nb[0] == ggml_type_size(stack->type) && cur->nb[0] == ggml_type_size(cur->type) && query->nb[0] == sizeof(float));
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == n && dst->ne[1] == Q && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
-    const int  block_size = 192;
-    const dim3 grid(Q, T, 1);
-
-    // 16 byte accesses: n, the row strides and the base addresses must be multiples of 4 floats
-    const bool use_vec4 = n % 4 == 0 && (stack->nb[1] | stack->nb[2] | cur->nb[2] | query->nb[1]) % 16 == 0 &&
-        ((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) % 16 == 0;
-    auto kernel = use_vec4 ? depth_mix_f32<block_size, 4> : depth_mix_f32<block_size, 1>;
-
-    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(kernel, params,
-            (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
-            (int) n, (int) B, (int) Q,
-            (int64_t) (stack->nb[1]/sizeof(float)), (int64_t) (stack->nb[2]/sizeof(float)),
-            (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)),
-            norm_cur, eps, scale);
+    if (stack->type == GGML_TYPE_F32) {
+        depth_mix_launch<float, float>(ctx, stack, cur, norm_cur, eps, query, scale, dst);
+    } else if (dst->type == GGML_TYPE_BF16) {
+        depth_mix_launch<nv_bfloat16, nv_bfloat16>(ctx, stack, cur, norm_cur, eps, query, scale, dst);
+    } else {
+        depth_mix_launch<nv_bfloat16, float>(ctx, stack, cur, norm_cur, eps, query, scale, dst);
+    }
 }
 
 // one block per (rank row, token): the sums of squares of cur and msg and their dot products with the two halves of the row
@@ -610,6 +662,9 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
             continue;
         }
 
+        const char * label = has_w ? (has_f ? "MUL+L2_NORM+SCALE+MUL" : "MUL+L2_NORM+SCALE")
+                                   : (has_f ? "L2_NORM+SCALE+MUL" : "L2_NORM+SCALE");
+        ggml_cuda_fusion_count(cuda_ctx->device, label);
         ggml_cuda_op_l2_clip(*cuda_ctx, x, w, l2, sc, f, dst);
         return n - 1;
     }
@@ -650,12 +705,14 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         return 0;
     }
 
-    if (gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || gate->nb[0] != sizeof(float) || up->nb[0] != sizeof(float) ||
-        !ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, nd[9]) || !ggml_is_contiguous(nd[9])) {
+    const ggml_type type = gate->type;
+    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || up->type != type || gate->nb[0] != ggml_type_size(type) ||
+        up->nb[0] != ggml_type_size(type) || !ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, nd[9]) ||
+        !ggml_is_contiguous(nd[9])) {
         return 0;
     }
     for (int k = 0; k < n; ++k) {
-        if (nd[k]->type != GGML_TYPE_F32) {
+        if (nd[k]->type != type) {
             return 0;
         }
     }
@@ -675,11 +732,14 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         ggml_get_op_params_f32(nd[0], 1), ggml_get_op_params_f32(nd[2], 1), ggml_get_op_params_f32(nd[6], 1), ggml_get_op_params_f32(nd[8], 1),
     };
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "SITU");
     ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9]);
     return n - 1;
 }
 
-// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX -> TRANSPOSE -> OUT_PROD
+// depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX -> TRANSPOSE -> OUT_PROD,
+// or with the weighted sum as a mul_mat over a transposed copy of the states, as for BF16 states:
+// [RMS_NORM(cur)] -> CONCAT(stack, norm) -> TRANSPOSE -> CONT -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX -> MUL_MAT
 int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth_mix_match & match) {
     const ggml_tensor * node     = cgraph->nodes[i];
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
@@ -695,7 +755,12 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
         return 0;
     }
 
-    const bool has_rep = cgraph->nodes[j + 1]->op == GGML_OP_REPEAT;
+    const bool is_mm = cgraph->nodes[j + 1]->op == GGML_OP_TRANSPOSE;
+    const int  jr    = j + (is_mm ? 3 : 1);
+    if (jr >= cgraph->n_nodes) {
+        return 0;
+    }
+    const bool has_rep = cgraph->nodes[jr]->op == GGML_OP_REPEAT;
 
     ggml_op ops[8];
     int     n = 0;
@@ -703,13 +768,21 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
         ops[n++] = GGML_OP_RMS_NORM;
     }
     ops[n++] = GGML_OP_CONCAT;
+    if (is_mm) {
+        ops[n++] = GGML_OP_TRANSPOSE;
+        ops[n++] = GGML_OP_CONT;
+    }
     if (has_rep) {
         ops[n++] = GGML_OP_REPEAT;
     }
     ops[n++] = GGML_OP_MUL_MAT;
     ops[n++] = GGML_OP_SOFT_MAX;
-    ops[n++] = GGML_OP_TRANSPOSE;
-    ops[n++] = GGML_OP_OUT_PROD;
+    if (is_mm) {
+        ops[n++] = GGML_OP_MUL_MAT;
+    } else {
+        ops[n++] = GGML_OP_TRANSPOSE;
+        ops[n++] = GGML_OP_OUT_PROD;
+    }
 
     if (i + n > cgraph->n_nodes) {
         return 0;
@@ -720,19 +793,22 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
         }
     }
 
-    const ggml_tensor * rep = has_rep ? cgraph->nodes[j + 1] : nullptr;
-    const ggml_tensor * mm1 = cgraph->nodes[i + n - 4];
-    const ggml_tensor * sm  = cgraph->nodes[i + n - 3];
-    const ggml_tensor * tr  = cgraph->nodes[i + n - 2];
+    const ggml_tensor * rep = has_rep ? cgraph->nodes[jr] : nullptr;
+    const ggml_tensor * mm1 = cgraph->nodes[jr + (has_rep ? 1 : 0)];
+    const ggml_tensor * sm  = cgraph->nodes[jr + (has_rep ? 2 : 1)];
+    const ggml_tensor * tr  = cgraph->nodes[is_mm ? j + 1 : i + n - 2];
+    const ggml_tensor * ct  = is_mm ? cgraph->nodes[j + 2] : nullptr;
     ggml_tensor *       op  = cgraph->nodes[i + n - 1];
 
     const ggml_tensor * stack = cc->src[0];
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
     const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
 
-    if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
-        ggml_get_src_scale(mm1, 0) || ggml_get_src_scale(mm1, 1) ||
-        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != sm || op->src[0] != cc || op->src[1] != tr) {
+    const bool sum_ok = is_mm ?
+        tr->src[0] == cc && ct->src[0] == tr && op->src[0] == ct && op->src[1] == sm && !ggml_get_src_scale(op, 0) && !ggml_get_src_scale(op, 1) :
+        tr->src[0] == sm && op->src[0] == cc && op->src[1] == tr;
+    if (!sum_ok || mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
+        ggml_get_src_scale(mm1, 0) || ggml_get_src_scale(mm1, 1) || ggml_get_op_params_f32(sm, 1) != 0.0f) {
         return 0;
     }
 
@@ -741,12 +817,20 @@ int ggml_cuda_match_depth_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_depth
     const int64_t B  = stack->ne[1];
     const int64_t Q  = query->ne[1];
 
-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ stack, cur, query, cc, mm1, sm, op }) {
+    const ggml_type t_in = stack->type;
+    if ((t_in != GGML_TYPE_F32 && t_in != GGML_TYPE_BF16) || cur->type != t_in || cc->type != t_in || (ct && ct->type != t_in)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ query, mm1, sm }) {
         if (t->type != GGML_TYPE_F32) {
             return 0;
         }
     }
-    if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
+    // there is no kernel for an F32 stack with a BF16 result
+    if (op->type != GGML_TYPE_F32 && !(op->type == GGML_TYPE_BF16 && t_in == GGML_TYPE_BF16)) {
+        return 0;
+    }
+    if (cur->nb[0] != ggml_type_size(t_in) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > GGML_CUDA_DEPTH_MIX_MAX_ROWS ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
         op->ne[0] != ne || op->ne[1] != Q || op->ne[2] != T || op->ne[3] != 1 || !ggml_is_contiguous(op)) {
@@ -776,6 +860,7 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         return 0;
     }
 
+    ggml_cuda_fusion_count(cuda_ctx->device, match.norm_cur ? "RMS_NORM+DEPTH_MIX" : "DEPTH_MIX");
     ggml_cuda_op_depth_mix(*cuda_ctx, match.stack, match.cur, match.norm_cur, match.eps, match.query, match.scale,
                            match.dst);
     return n - 1;
@@ -864,6 +949,7 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
         return 0;
     }
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "LOOP_CTRL");
     ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
     return n - 1;
 }
@@ -1149,6 +1235,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.scale        = ggml_get_op_params_f32(sc, 0);
     args.bias         = ggml_get_op_params_f32(sc, 1);
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "SHORT_CONV");
     ggml_cuda_op_short_conv(*cuda_ctx, args);
     return n - 1;
 }
@@ -1194,6 +1281,7 @@ static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggm
         return 0;
     }
 
+    ggml_cuda_fusion_count(cuda_ctx->device, "PAD+MUL_MAT+SUB");
     ggml_cuda_op_rel_bias(*cuda_ctx, w, r, s, dst);
     return 2;
 }

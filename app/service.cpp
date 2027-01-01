@@ -575,15 +575,7 @@ int llama_serve(int argc, char ** argv) {
     }
     args = with_env_model(args);
     if (has_print_args(args) || !has_model_args(args, /* with_hf */ true) || is_preset_repo(args)) {
-        // a router: its children must not go through the service
-        set_env("LLAMA_APP_CMD", "serve-child");
-        std::vector<std::string> argv_s = { argv[0] };
-        argv_s.insert(argv_s.end(), args.begin(), args.end()); // with the model moved from env
-        std::vector<char *> argv_p;
-        for (auto & a : argv_s) {
-            argv_p.push_back(a.data());
-        }
-        return llama_server((int) argv_p.size(), argv_p.data());
+        return service_run(args, /* detached */ false);
     }
     return serve_through_service(args);
 }

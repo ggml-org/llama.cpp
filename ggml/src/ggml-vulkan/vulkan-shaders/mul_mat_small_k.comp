@@ -22,6 +22,9 @@ layout(push_constant) uniform parameter
     uint M_mp; uint ne11_mp; uint ne12_mp; uint r2_mp; uint r3_mp;
     uint M_L; uint ne11_L; uint ne12_L; uint r2_L; uint r3_L;
     uint total;
+#ifdef EPILOGUE
+    uint epilogue_offs[EPILOGUE_NUM_SLOTS];
+#endif
 } p;
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
@@ -31,10 +34,13 @@ layout(binding = 0, std430) readonly buffer AV4 { A_TYPEV4 data_a_v4[]; };
 #if defined(A_TYPE_PACKED32)
 layout(binding = 0, std430) readonly buffer A_PACKED32 { A_TYPE_PACKED32 data_a_packed32[]; };
 #endif
-layout(binding = 1, std430) readonly buffer B { float data_b[]; };
-layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 1, std430) readonly buffer B { B_TYPE data_b[]; };
+layout(binding = 2, std430) writeonly buffer D { D_TYPE data_d[]; };
 
 #include "dequant_funcs.glsl"
+
+#define STORE_DEFAULT(idx, value) data_d[p.d_offset + (idx)] = FLOAT_TO_D(value)
+#include "store_hook.glsl"
 
 void main() {
     const uint step = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
@@ -60,11 +66,11 @@ void main() {
         float sum = 0.0;
         [[unroll]] for (uint k = 0; k < MAX_K; ++k) {
             if (k < p.K) {
-                sum += float(dequantize1(a_idx, 0, 0)) * data_b[b_idx];
+                sum += float(dequantize1(a_idx, 0, 0)) * B_TO_FLOAT(data_b[b_idx]);
                 a_idx += p.nb00;
                 b_idx += p.nb10;
             }
         }
-        data_d[p.d_offset + idx] = sum;
+        store_result(idx, sum);
     }
 }

@@ -55,8 +55,22 @@ bool add_bank_reader(PagedGdnGroup & group, const ggml_cgraph * graph, int j) {
 }  // namespace
 
 bool paged_gdn_enabled(const GgmlOvDecoder & decoder) {
-    return !decoder.m_naive && !decoder.is_static() && !decoder.is_stateful() && !decoder.is_splited_model() &&
-           ggml_openvino_paged_gdn_enabled() && !decoder.get_compute_params().replay;
+    if (decoder.m_naive || decoder.is_static() || decoder.is_stateful() || decoder.is_splited_model() ||
+        decoder.get_compute_params().replay) {
+        return false;
+    }
+    const auto * cgraph = decoder.get_cgraph();
+    if (cgraph == nullptr) {
+        return false;
+    }
+    bool has_gdn = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+            has_gdn = true;
+            break;
+        }
+    }
+    return has_gdn && ggml_openvino_paged_gdn_enabled();
 }
 
 std::vector<PagedGdnGroup> find_paged_gdn_groups(const ggml_cgraph * graph) {

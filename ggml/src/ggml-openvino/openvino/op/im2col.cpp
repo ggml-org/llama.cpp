@@ -35,8 +35,9 @@ OutputVector translate_im2col(const NodeContext & context) {
     bool is_2D = params[6] == 1;
     ov::Output<Node> res;
 
-    ov::Output<Node> image = context.get_input(1);
-    const ov::Shape kernel_shape = context.get_input(0).get_shape();
+    ov::Output<Node> image = process_view_input_new(context, 1);
+    // only the shape of the kernel is used; a view arrives here as its whole source tensor
+    const ov::Shape kernel_shape = context.get_input_shape(0).to_shape();
 
     const size_t IC = is_2D ? kernel_shape[1] : kernel_shape[2];
     const size_t KH = is_2D ? kernel_shape[2] : 1;
@@ -131,7 +132,7 @@ OutputVector translate_im2col_3d(const NodeContext & context) {
     int32_t IC = params[9];
 
     ov::Output<Node> image = process_view_input_new(context, 1);
-    const ov::Shape kernel_shape = context.get_input(0).get_shape();
+    const ov::Shape kernel_shape = context.get_input_shape(0).to_shape();
     const ov::Shape image_shape = image.get_shape();
     const ov::Shape out_shape = context.get_output_shape().to_shape();
 

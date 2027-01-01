@@ -309,6 +309,14 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         }
 
         const auto & node_output_names = decoder->get_output_names(node_idx);
+        if (operation_type == "GGML_OP_VIEW" && decoder->get_op_case(node_idx) == 7) {
+            // Virtual/scratch flat-KV view: its base buffer is excluded from model inputs and consumed directly.
+            return ov::OutputVector{};
+        }
+        if (decoder->is_fused_sdpa_skipped(node_idx)) {
+            // KQ MUL_MAT / SOFT_MAX absorbed into the fused SDPA MUL_MAT (op_case == 5).
+            return ov::OutputVector{};
+        }
         if (operation_type == "GGML_OP_VIEW" && decoder->get_op_case(node_idx) == 2 && node_output_names.size() == 1) {
             auto direct_output = tensor_map->find(node_output_names[0]);
             if (direct_output != tensor_map->end()) {
@@ -333,13 +341,13 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
             converted_outputs = it->second(node_context);
         }
 
-        FRONT_END_OP_CONVERSION_CHECK(node_output_names.size() == converted_outputs.size(), "Number of ",
-                                      operation_type, " outputs greater than number of converted outputs, which are ",
-                                      node_output_names.size(), " and ", converted_outputs.size(), " respectively.");
+        FRONT_END_OP_CONVERSION_CHECK(node_output_names.size() == converted_outputs.size(), operation_type, " has ",
+                                      node_output_names.size(), " outputs, but its translation gives ",
+                                      converted_outputs.size());
 
         for (size_t i = 0; i < node_output_names.size(); ++i) {
             auto output_name = node_output_names[i];
-            if (i < converted_outputs.size() && converted_outputs[i].get_node_shared_ptr() != nullptr) {
+            if (converted_outputs[i].get_node_shared_ptr() != nullptr) {
                 (*tensor_map)[output_name] = converted_outputs[i];
             }
         }
