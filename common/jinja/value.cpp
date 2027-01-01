@@ -889,32 +889,25 @@ const func_builtins & value_float_t::get_builtins() const {
 
 // python slice semantics for the optional start/end arguments of startswith/endswith
 // FIXME: start/end are byte offsets; python uses codepoint offsets
-static void string_slice_bounds(const func_args & args, size_t len, int64_t & start, int64_t & end) {
-    auto norm = [&](size_t pos, int64_t dflt) -> int64_t {
-        if (pos >= args.count()) {
-            return dflt;
-        }
-        value v = args.get_pos(pos);
-        if (v->is_none()) {
-            return dflt;
-        }
-        if (!is_val<value_int>(v) && !is_val<value_bool>(v)) {
-            throw raised_exception(args.func_name + "() slice indices must be integers or None");
-        }
-        int64_t i = v->as_int();
-        if (i < 0) {
-            i += (int64_t) len;
-            if (i < 0) {
-                i = 0;
-            }
-        }
-        return i;
-    };
-    start = norm(2, 0);
-    end   = norm(3, (int64_t) len);
-    if (end > (int64_t) len) {
-        end = (int64_t) len;
+static std::optional<int64_t> affix_bound_arg(const func_args & args, size_t pos) {
+    if (pos >= args.count()) {
+        return std::nullopt;
     }
+    value v = args.get_pos(pos);
+    if (v->is_none()) {
+        return std::nullopt;
+    }
+    if (!is_val<value_int>(v) && !is_val<value_bool>(v)) {
+        throw raised_exception(args.func_name + "() slice indices must be integers or None");
+    }
+    return v->as_int();
+}
+
+static void string_slice_bounds(const func_args & args, size_t len, int64_t & start, int64_t & end) {
+    const int64_t n = (int64_t) len;
+    // start is not capped at len, unlike a slice start: 'abc'.startswith('', 4) is False
+    start = adjust_slice_bound(affix_bound_arg(args, 2), 0, n, 0, std::numeric_limits<int64_t>::max());
+    end   = adjust_slice_bound(affix_bound_arg(args, 3), n, n, 0, n);
 }
 
 static bool string_startswith(const std::string & str, const std::string & prefix, int64_t start, int64_t end) {
