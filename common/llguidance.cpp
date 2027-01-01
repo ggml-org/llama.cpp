@@ -1,6 +1,7 @@
 #include "sampling.h"
 #include "log.h"
 
+#include <stdexcept>
 #ifdef LLAMA_USE_LLGUIDANCE
 
 #    include "llguidance.h"
@@ -39,7 +40,10 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
 static void llama_sampler_llg_accept_impl(llama_sampler * smpl, llama_token token) {
     auto * ctx = (llama_sampler_llg *) smpl->ctx;
     if (ctx->grammar) {
-        llg_matcher_consume_token(ctx->grammar, token);
+        if (llg_matcher_consume_token(ctx->grammar, token) != 0) {
+            const char * err = llg_matcher_get_error(ctx->grammar);
+            throw std::runtime_error(err ? err : "llg_matcher_consume_token() failed");
+        }
     }
 }
 
@@ -51,7 +55,6 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
             if (llg_matcher_compute_mask(ctx->grammar) == 0) {
                 mask = llg_matcher_get_mask(ctx->grammar);
             } else {
-                GGML_ABORT("llg error: %s\n", llg_matcher_get_error(ctx->grammar));
             }
         }
 
@@ -63,7 +66,6 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
         }
     }
 }
-
 
 static void llama_sampler_llg_reset(llama_sampler * smpl) {
     auto * ctx = (llama_sampler_llg *) smpl->ctx;

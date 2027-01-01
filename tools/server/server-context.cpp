@@ -5339,14 +5339,21 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
-            {
-                scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+            try {
+                {
+                    scoped_timer timer(t_sampl, n_sampl);
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                }
+
+                slot.i_batch = -1;
+
+                common_sampler_accept(slot.smpl.get(), id, true);
+            } catch (const std::exception & e) {
+                send_error(slot, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                slot.release();
+                slot.i_batch = -1;
+                return;
             }
-
-            slot.i_batch = -1;
-
-            common_sampler_accept(slot.smpl.get(), id, true);
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
@@ -5409,17 +5416,24 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
-                    // synthetic acceptance replaces verification entirely, so it comes first
-                    accepted = server_sample_and_accept_synth(
-                            slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
-                } else if (slot.spec_is_replay) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
-                } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
-                } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                try {
+                    if (!synth_probs.empty()) {
+                        // synthetic acceptance replaces verification entirely, so it comes first
+                        accepted = server_sample_and_accept_synth(
+                                slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
+                                synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                    } else if (slot.spec_is_replay) {
+                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    } else if (use_rejection) {
+                        accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    } else {
+                        accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    }
+                } catch (const std::exception & e) {
+                    send_error(slot, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                    slot.release();
+                    slot.i_batch = -1;
+                    return;
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
