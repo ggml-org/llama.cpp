@@ -388,8 +388,10 @@ static ggml_cuda_device_info ggml_cuda_init() {
         bool prefer_fp32_acc = false;
         if (get_device(pci_bus_id, &device) == NVML_SUCCESS && get_brand(device, &brand) == NVML_SUCCESS) {
             prefer_fp32_acc = brand == NVML_BRAND_QUADRO ||
+                              brand == NVML_BRAND_TESLA ||
                               brand == NVML_BRAND_QUADRO_RTX ||
-                              brand == NVML_BRAND_NVIDIA_RTX;
+                              brand == NVML_BRAND_NVIDIA_RTX ||
+                              brand == NVML_BRAND_NVIDIA;
         }
         return prefer_fp32_acc;
     };
@@ -3710,7 +3712,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (prec_src1 == GGML_PREC_F32 && !fp8_id_mmvf && (op->op == GGML_OP_MUL_MAT_ID || !f32_src1_ok || a->type != GGML_TYPE_F32)) {
                     return false;
                 }
-                if (prec_src1 == GGML_PREC_BF16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
+                if ((prec_src1 == GGML_PREC_TF32 || prec_src1 == GGML_PREC_BF16) && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
                     return false;
                 }
 #ifdef GGML_USE_MUSA

@@ -274,6 +274,7 @@ extern "C" {
     enum ggml_prec {
         GGML_PREC_UNDEFINED = 0,
         GGML_PREC_F32       = 10,
+        GGML_PREC_TF32      = 13,
         GGML_PREC_BF16      = 15,
         GGML_PREC_F16       = 20,
         GGML_PREC_Q8        = 30,
