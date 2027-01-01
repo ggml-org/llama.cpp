@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <clocale>
 #include <exception>
 #include <mutex>
@@ -515,6 +516,13 @@ static int server_run_download(common_params & params, server_role & role) {
     dl.should_stop = [cancelled]() {
         return cancelled->load(std::memory_order_relaxed);
     };
+
+    // in tests, hold the download for a short time so that requests can act on a download on its way
+    if (!common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty()) {
+        for (int i = 0; i < 200 && !dl.should_stop(); i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
 
     bool ok = true;
     try {

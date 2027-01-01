@@ -1017,8 +1017,8 @@ def test_router_download_conflicts():
 
     server.make_request("DELETE", f"/models?model={MODEL_DOWNLOAD_ID}")
 
-    # a download on its way is not started again; the entry reports the state before
-    # the child fetches anything, so the probe lands inside the download
+    # a download on its way is not started again; the fake timing holds the download
+    # worker before it fetches anything, so the probe lands inside the download
     res = server.make_request("POST", "/models", data={"model": MODEL_DOWNLOAD_ID})
     assert res.status_code == 200
     _wait_for_model_status(MODEL_DOWNLOAD_ID, {"downloading"}, timeout=30)
