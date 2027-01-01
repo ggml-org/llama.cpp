@@ -274,11 +274,11 @@ private:
     // Adapted from https://github.com/python-pillow/Pillow/blob/main/src/libImaging/Resample.c
     //
     // Key properties:
-    // 1. Separable filtering: horizontal pass followed by vertical pass
+    // 1. Separable filtering: horizontal and vertical passes, ordered as in Pillow 13
     // 2. Pre-computes normalized filter coefficients for each output pixel
     // 3. Fixed-point integer arithmetic (22 fractional bits) for speed and determinism
     //
-    // RESIZE_ALGO_FLAG_TORCH is the same, except for the int16 weights of torchvision (aten/src/ATen/native/cpu/UpSampleKernel.cpp)
+    // RESIZE_ALGO_FLAG_TORCH is the same, except for the int16 weights and fixed horizontal-first pass order of torchvision (aten/src/ATen/native/cpu/UpSampleKernel.cpp)
     static bool resize_pillow(
             const mtmd_image_u8 & img,
             mtmd_image_u8 & dst,
@@ -564,9 +564,20 @@ private:
         // Perform two-pass resampling
         const uint8_t * src = img.get_ro_buf().data();
         if (need_horizontal && need_vertical) {
-            auto temp = resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz);
+            // Pillow 13 runs the vertical pass first when the height shrinks
+            // by more than twice the width shrink. torchvision always runs
+            // the horizontal pass first.
+            const int width_shrink = src_width - target_width;
+            const int height_shrink = src_height - target_height;
+            const bool vertical_first = !int16_weights && height_shrink > 0 && height_shrink > 2 * width_shrink;
             dst.set_size({target_width, target_height}, false);
-            dst.cpy_buf(resample_vertical(temp.data(), target_width, target_height, ksize_vert, bounds_vert, weights_vert));
+            if (vertical_first) {
+                auto temp = resample_vertical(src, src_width, target_height, ksize_vert, bounds_vert, weights_vert);
+                dst.cpy_buf(resample_horizontal(temp.data(), src_width, target_height, target_width, ksize_horiz, bounds_horiz, weights_horiz));
+            } else {
+                auto temp = resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz);
+                dst.cpy_buf(resample_vertical(temp.data(), target_width, target_height, ksize_vert, bounds_vert, weights_vert));
+            }
         } else if (need_horizontal) {
             dst.set_size({target_width, src_height}, false);
             dst.cpy_buf(resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz));
