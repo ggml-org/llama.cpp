@@ -1830,8 +1830,7 @@ int32_t llama_memory_recurrent::validate_hybrid_inject(
         return true;
     };
 
-    // Quantized conv states (r_l / p_l) change block grouping under transpose (!rs_replay) or
-    // trailing zero-padding (rs_replay), so validate the exact Phase 2 packed layout in Phase 1.
+    // Quantized conv states (r_l / p_l) change block grouping under transpose (!rs_replay) or trailing zero-padding (rs_replay), so validate the exact Phase 2 packed layout in Phase 1.
     auto enqueue_rs_conv_val = [&](ggml_type type, const float * ptr, uint32_t src_elems,
                                    uint32_t taps, uint32_t dim, int64_t ne0, uint32_t il, const char * field_name) -> bool {
         if (!ptr || src_elems == 0u || ne0 <= 0 ||

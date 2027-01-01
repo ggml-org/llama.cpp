@@ -7382,8 +7382,7 @@ void server_routes::init_routes() {
                 res->error(format_error_response("binary MongrelKV body empty or exceeds max blob size limit", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            // Validate/hash/pin/model-check/numeric-scan and pre-check store admission directly over req.body
-            // so invalid/duplicate/conflict/over-capacity binary uploads never copy req.body.
+            // Validate/hash/pin/model-check/numeric-scan and pre-check store admission directly over req.body so invalid/duplicate/conflict/over-capacity binary uploads never copy req.body.
             int prep_status = 400;
             if (!ctx_server.prepare_verified_mongrelkv_page_from_view(
                     tenant_id,

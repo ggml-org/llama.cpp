@@ -53,8 +53,7 @@ struct llama_memory_bufs {
     bool empty() const { return bufs.empty(); }
 
     // Relinquish ownership of all ggml contexts and backend buffers without freeing them.
-    // Used on teardown only if an async DMA ring failed synchronization persistently,
-    // preventing device-side DMA use-after-free.
+    // Used on teardown only if an async DMA ring failed synchronization persistently, preventing device-side DMA use-after-free.
     void release_all_buffers() noexcept {
         for (auto & [ctx, buf] : bufs) {
             (void) buf.release();
@@ -315,10 +314,7 @@ public:
     using tile_1d_fn_t = bool (*)(void * ctx, uint8_t * dst, size_t row_start, size_t row_count);
     using tile_2d_fn_t = bool (*)(void * ctx, uint8_t * dst, size_t dst_stride, size_t row_start, size_t row_count);
 
-    // Directly write/convert contiguous 1D rows into bounded pinned upload tiles (without intermediate
-    // pageable staging, extra memcpy, or std::function heap allocation) and enqueue async H2D DMA per tile,
-    // retaining pinned ownership via event fencing until DMA completion. Falls back safely to direct
-    // plain-CPU writes or bounded synchronous staging for non-GPU, non-async, unaligned, or oversized-row layouts.
+    // Directly write/convert contiguous 1D rows into bounded pinned upload tiles (without intermediate pageable staging, extra memcpy, or std::function heap allocation) and enqueue async H2D DMA per tile, retaining pinned ownership via event fencing until DMA completion. Falls back safely to direct plain-CPU writes or bounded synchronous staging for non-GPU, non-async, unaligned, or oversized-row layouts.
     bool upload_1d_tiled(
             ggml_tensor * tensor,
             size_t dst_offset,
@@ -353,9 +349,7 @@ public:
                 thunk, const_cast<void *>(static_cast<const void *>(std::addressof(fill_tile))));
     }
 
-    // Directly write/convert 2D strided rows (e.g. transposed V slabs) into bounded pinned upload tiles
-    // and enqueue async 2D H2D DMA per tile. `dst_stride` is guaranteed >= `row_bytes` (`row_bytes` for
-    // packed GPU/fallback tiles and `n_copies > 1 ? stride_tensor : row_bytes` for direct plain-CPU writes).
+    // Directly write/convert 2D strided rows (e.g. transposed V slabs) into bounded pinned upload tiles and enqueue async 2D H2D DMA per tile. `dst_stride` is guaranteed >= `row_bytes` (`row_bytes` for packed GPU/fallback tiles and `n_copies > 1 ? stride_tensor : row_bytes` for direct plain-CPU writes).
     bool upload_2d_tiled(
             ggml_tensor * tensor,
             size_t dst_offset,
@@ -456,8 +450,7 @@ private:
     size_t batch_direct_pinned_tiles = 0;
 };
 
-// Reusable pinned host staging buffer for batched async D2H tensor downloads with a single synchronize per flush
-// and byte-aware parallel range-sliced conversion across worker threads.
+// Reusable pinned host staging buffer for batched async D2H tensor downloads with a single synchronize per flush and byte-aware parallel range-sliced conversion across worker threads.
 class llama_pinned_download_ring {
 public:
     static constexpr size_t DEFAULT_BUF_BYTES =  16u * 1024u * 1024u;
@@ -493,8 +486,7 @@ public:
             std::function<bool(const uint8_t *)> on_complete,
             bool * out_callback_error = nullptr);
 
-    // Enqueue async 1D/2D D2H transfers whose conversion callbacks can be split across independent
-    // row ranges on flush. `src` always points to `row_start`; for 2D, `src_stride >= row_bytes`.
+    // Enqueue async 1D/2D D2H transfers whose conversion callbacks can be split across independent row ranges on flush. `src` always points to `row_start`; for 2D, `src_stride >= row_bytes`.
     bool enqueue_1d_tiled(
             const ggml_tensor * tensor,
             size_t src_offset,
@@ -515,9 +507,7 @@ public:
     // Full-path range-splittable 1D/2D download + conversion:
     //   1. Enqueues async D2H into pinned download buffer on async GPU backends (<= MAX_BUF_BYTES).
     //   2. Reads directly in parallel from aligned contiguous plain-CPU tensors with zero staging copy.
-    //   3. Falls back safely to tiled synchronous reads + parallel slice conversion using staging
-    //      bounded by max(DEFAULT_BUF_BYTES [16 MiB], row_bytes); oversized single-row staging
-    //      (> DEFAULT_BUF_BYTES) is released immediately after the call completes.
+    //   3. Falls back safely to tiled synchronous reads + parallel slice conversion using staging bounded by max(DEFAULT_BUF_BYTES [16 MiB], row_bytes); oversized single-row staging (> DEFAULT_BUF_BYTES) is released immediately after the call completes.
     bool download_1d_tiled(
             const ggml_tensor * tensor,
             size_t src_offset,
@@ -699,11 +689,7 @@ struct llama_memory_hydrated_snapshot {
     size_t                                    total_bytes    = 0;
 };
 
-// Batched tensor copy for hydrated snapshot capture/restore: delegates directly to
-// ggml_backend_tensor_copy_n for all non-CPU/device buffers, small copies, and
-// cross-pair overlapping batches, and parallelizes large verified-disjoint CPU
-// host-to-host copies across worker threads. Individual (srcs[i], dsts[i]) pairs
-// must satisfy ggml_backend_tensor_copy_n's non-overlap precondition.
+// Batched tensor copy for hydrated snapshot capture/restore: delegates directly to ggml_backend_tensor_copy_n for all non-CPU/device buffers, small copies, and cross-pair overlapping batches, and parallelizes large verified-disjoint CPU host-to-host copies across worker threads. Individual (srcs[i], dsts[i]) pairs must satisfy ggml_backend_tensor_copy_n's non-overlap precondition.
 void llama_memory_copy_tensors_n(
         const ggml_tensor * const * srcs,
         ggml_tensor * const * dsts,
@@ -714,8 +700,7 @@ struct llama_memory_byte_range {
     uintptr_t hi = 0u;
 };
 
-// Append a writable destination interval [ptr, ptr + nbytes) with checked non-null and
-// uintptr_t wrap validation. Returns false on null non-empty pointer or address overflow.
+// Append a writable destination interval [ptr, ptr + nbytes) with checked non-null and uintptr_t wrap validation. Returns false on null non-empty pointer or address overflow.
 bool llama_memory_append_writable_range(
         std::vector<llama_memory_byte_range> & ranges,
         const void * ptr,
@@ -732,16 +717,12 @@ enum class llama_inject_validation : uint8_t {
 // Explicit allowlist of non-IQ KV/recurrent storage types supported for sparse/hybrid F32 roundtrip.
 bool llama_memory_type_supports_f32_roundtrip(ggml_type type, uint32_t n_cols);
 
-// Pre-quantization per-block numeric bounds check preventing float-to-int UB and FP16 scale/min
-// overflow before calling ggml from_float_ref quantizers.
+// Pre-quantization per-block numeric bounds check preventing float-to-int UB and FP16 scale/min overflow before calling ggml from_float_ref quantizers.
 bool llama_memory_validate_quant_f32_blocks(ggml_type dst_type, const float * src, int64_t n_elems);
 
 using llama_memory_parallel_fn_t = bool (*)(void * ctx, size_t task_idx);
 
-// Execute independent work items in parallel when total_bytes >= min_parallel_bytes, stopping early
-// on first failure. Worker count is bounded by CPU affinity (up to 16), n_tasks, and
-// max(1, total_bytes / min_bytes_per_worker). Returns true iff every task returns true; on failure,
-// writes the smallest failing task index to out_first_failed (if non-null).
+// Execute independent work items in parallel when total_bytes >= min_parallel_bytes, stopping early on first failure. Worker count is bounded by CPU affinity (up to 16), n_tasks, and max(1, total_bytes / min_bytes_per_worker). Returns true iff every task returns true; on failure, writes the smallest failing task index to out_first_failed (if non-null).
 // Uses non-owning function pointer + context to avoid std::function heap allocations on hot/Phase-2 paths.
 bool llama_memory_parallel_for_raw(
         size_t n_tasks,

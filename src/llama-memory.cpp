@@ -360,8 +360,7 @@ struct staging_trim_guard {
 static bool resize_exact_staging(std::vector<uint8_t> & buf, size_t needed) {
     try {
         if (needed > buf.capacity()) {
-            // Release the smaller buffer first and reserve exact capacity so std::vector::resize()
-            // never triggers 2x geometric overshoot above max(DEFAULT_BUF_BYTES, row_bytes).
+            // Release the smaller buffer first and reserve exact capacity so std::vector::resize() never triggers 2x geometric overshoot above max(DEFAULT_BUF_BYTES, row_bytes).
             std::vector<uint8_t>().swap(buf);
             buf.reserve(needed);
         }
@@ -448,8 +447,7 @@ llama_pinned_upload_ring::~llama_pinned_upload_ring() noexcept {
         for (size_t i = 0u; i < NUM_SLOTS; ++i) {
             auto & slot = ring->slots[i];
             if (slot.in_flight || slot.used > 0u) {
-                // Intentionally release unconfirmed pinned staging memory (and live event) rather than
-                // freeing host memory out from under potentially active device DMA.
+                // Intentionally release unconfirmed pinned staging memory (and live event) rather than freeing host memory out from under potentially active device DMA.
                 (void) slot.buf.release();
                 slot.ptr = nullptr;
                 slot.cap = 0u;
@@ -1095,8 +1093,7 @@ void llama_pinned_upload_ring::upload_2d(
             sync_ring(*ring);
         }
         if (n_copies > 1u && stride_data < row_bytes) {
-            // Backends such as CUDA/HIP require spitch >= width for 2D copies (rejecting broadcast stride_data == 0
-            // or packed overlap stride_data < row_bytes); fall back to safe per-row 1D uploads.
+            // Backends such as CUDA/HIP require spitch >= width for 2D copies (rejecting broadcast stride_data == 0 or packed overlap stride_data < row_bytes); fall back to safe per-row 1D uploads.
             const auto * src_u8 = static_cast<const uint8_t *>(src);
             for (size_t r = 0u; r < n_copies; ++r) {
                 ggml_backend_tensor_set(tensor, src_u8 + r * stride_data, dst_offset + r * stride_tensor, row_bytes);
@@ -1251,8 +1248,7 @@ llama_pinned_download_ring::~llama_pinned_download_ring() noexcept {
         if (!db || (!db->sync_failed && !db->touched)) {
             continue;
         }
-        // Intentionally release unconfirmed pinned staging memory and backend stream
-        // rather than freeing host memory out from under potentially active D2H DMA.
+        // Intentionally release unconfirmed pinned staging memory and backend stream rather than freeing host memory out from under potentially active D2H DMA.
         (void) db->buf.release();
         db->ptr = nullptr;
         db->cap = 0u;

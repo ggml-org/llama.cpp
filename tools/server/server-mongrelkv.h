@@ -319,8 +319,7 @@ struct mongrelkv_parsed_bundle {
 
 struct mongrelkv_byte_buf_io_access;
 
-// Owned byte buffer supporting uninitialized right-sized allocations for internal direct file I/O
-// (zero 64 KiB stack bounce, zero upfront zero-fill) and zero-copy adoption of std::vector<uint8_t>&&.
+// Owned byte buffer supporting uninitialized right-sized allocations for internal direct file I/O (zero 64 KiB stack bounce, zero upfront zero-fill) and zero-copy adoption of std::vector<uint8_t>&&.
 class mongrelkv_byte_buf {
 public:
     mongrelkv_byte_buf() = default;
@@ -398,9 +397,7 @@ struct mongrelkv_capture_workspace_stats {
 
 // Bounded reusable uninitialized FP32 capture workspace pool controls & diagnostics.
 // Conservative default pool budget is min(mongrelkv_max_decoded_bytes(), 4 GiB on 64-bit / 256 MiB on 32-bit).
-// Overridable via LLAMA_MONGRELKV_CAPTURE_WORKSPACE_BYTES (strict base-10 bytes; 0 disables pooling while still
-// using uninitialized direct allocations without upfront zero-fill; oversized valid decimal values saturate to
-// MONGRELKV_HARD_MAX_DECODED_BYTES = 8 GiB on 64-bit / 256 MiB on 32-bit).
+// Overridable via LLAMA_MONGRELKV_CAPTURE_WORKSPACE_BYTES (strict base-10 bytes; 0 disables pooling while still using uninitialized direct allocations without upfront zero-fill; oversized valid decimal values saturate to MONGRELKV_HARD_MAX_DECODED_BYTES = 8 GiB on 64-bit / 256 MiB on 32-bit).
 void   mongrelkv_release_capture_workspace_pool() noexcept;
 void   mongrelkv_set_capture_workspace_pool_bytes_override(int64_t max_bytes) noexcept;
 size_t mongrelkv_capture_workspace_pool_budget_bytes() noexcept;
@@ -509,9 +506,7 @@ bool   mongrelkv_parse_bool_env(const char * env, bool default_value);
 
 // Strictly parse a positive base-10 byte-limit env var with an optional lower-precedence fallback env var.
 // Precedence: primary_env (if non-null and non-empty) > fallback_env > min(default_bytes, hard_max_bytes).
-// If primary_env is non-empty and invalid (non-digit, zero, or uint64 overflow), it fails safe to
-// min(default_bytes, hard_max_bytes) without falling through to fallback_env. Valid values above
-// hard_max_bytes clamp to hard_max_bytes.
+// If primary_env is non-empty and invalid (non-digit, zero, or uint64 overflow), it fails safe to min(default_bytes, hard_max_bytes) without falling through to fallback_env. Valid values above hard_max_bytes clamp to hard_max_bytes.
 size_t mongrelkv_parse_limit_env_with_fallback(
         const char * primary_env,
         const char * fallback_env,
@@ -521,19 +516,16 @@ size_t mongrelkv_parse_limit_env_with_fallback(
 // Runtime-configurable bounded capacity profiles (overflow-safe, fail-closed):
 // - Default profile: 1 GiB wire / 4 GiB decoded on 64-bit (256 MiB / 256 MiB on 32-bit).
 // - Long-context profile (LLAMA_MONGRELKV_LONG_CONTEXT=1): 3 GiB wire / 8 GiB decoded on 64-bit.
-// - Explicit env overrides (clamped to hard ceilings): LLAMA_MONGRELKV_MAX_BLOB_BYTES (fallback: MONGRELKV_MAX_BLOB_BYTES),
-//   LLAMA_MONGRELKV_MAX_DECODED_BYTES (fallback: MONGRELKV_MAX_DECODED_BYTES), LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES.
+// - Explicit env overrides (clamped to hard ceilings): LLAMA_MONGRELKV_MAX_BLOB_BYTES (fallback: MONGRELKV_MAX_BLOB_BYTES), LLAMA_MONGRELKV_MAX_DECODED_BYTES (fallback: MONGRELKV_MAX_DECODED_BYTES), LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES.
 size_t mongrelkv_max_blob_bytes();
 size_t mongrelkv_max_decoded_bytes();
 size_t mongrelkv_max_base64_len();
 size_t mongrelkv_http_payload_max_bytes();
 
-// Exact upper bound on decoded byte length for a base64 payload (exact for canonical standard base64,
-// safe upper bound when whitespace is present; overflow-safe).
+// Exact upper bound on decoded byte length for a base64 payload (exact for canonical standard base64, safe upper bound when whitespace is present; overflow-safe).
 size_t mongrelkv_estimate_base64_decoded_upper_bound(const char * b64, size_t len) noexcept;
 
-// Strictly validate RFC 4648 canonical base64 length/padding (at most 2 trailing '=', padded length % 4 == 0,
-// data chars >= 2 and mod 4 != 1, decoded byte count in [1, max_blob_bytes]) and compute exact decoded byte count.
+// Strictly validate RFC 4648 canonical base64 length/padding (at most 2 trailing '=', padded length % 4 == 0, data chars >= 2 and mod 4 != 1, decoded byte count in [1, max_blob_bytes]) and compute exact decoded byte count.
 bool mongrelkv_validate_canonical_base64(
         const char * b64,
         size_t len,
@@ -541,8 +533,7 @@ bool mongrelkv_validate_canonical_base64(
         size_t & out_decoded_bytes,
         std::string & err);
 
-// Validate and decode a base64 string in one pass directly into an exact-sized uninitialized mongrelkv_byte_buf
-// (retained_bytes() == size(), zero excess base64 capacity retained) and release b64_inout on success.
+// Validate and decode a base64 string in one pass directly into an exact-sized uninitialized mongrelkv_byte_buf (retained_bytes() == size(), zero excess base64 capacity retained) and release b64_inout on success.
 bool mongrelkv_decode_base64_to_buf(
         std::string & b64_inout,
         size_t max_blob_bytes,
@@ -589,8 +580,7 @@ bool mongrelkv_quantize_group32_inplace(
         std::string & err);
 
 // Fused group-32 simulation (sim_bits == 0, 4, or 8) + hybrid KV wire encoding (Q8_0 or F16).
-// Preserves exact bit-for-bit output parity with mongrelkv_quantize_group32_inplace() followed by
-// Q8_0/F16 wire encoding, without mutating src or making a second full-tensor pass.
+// Preserves exact bit-for-bit output parity with mongrelkv_quantize_group32_inplace() followed by Q8_0/F16 wire encoding, without mutating src or making a second full-tensor pass.
 bool mongrelkv_encode_hybrid_kv_fused(
         const float * src,
         size_t n_elems,
@@ -1052,9 +1042,7 @@ bool mongrelkv_prepare_verified_page(
         const std::string & requested_handle = "");
 
 // Zero-copy pre-storage verification directly over a caller-owned byte span (e.g. HTTP binary request body).
-// Validates tenant/handle/size/digest pins/parse/model/numerics and optionally pre-checks store admission
-// (200 existing idempotent hit, 409 conflict, 507 capacity) BEFORE allocating one right-sized uninitialized
-// buffer copy only when a brand-new verified page will actually be stored.
+// Validates tenant/handle/size/digest pins/parse/model/numerics and optionally pre-checks store admission (200 existing idempotent hit, 409 conflict, 507 capacity) BEFORE allocating one right-sized uninitialized buffer copy only when a brand-new verified page will actually be stored.
 bool mongrelkv_prepare_verified_page_from_view(
         const struct llama_model * model,
         llama_memory_t mem,
@@ -1294,9 +1282,7 @@ bool mongrelkv_extract_from_context(
         mongrelkv_page_summary * out_summary,
         std::string & err);
 
-// Extract a live sequence's state directly from an already-synchronized llama_memory_t handle
-// (used internally by mongrelkv_extract_from_context() and focused unit tests; optional
-// vocab_size_override is only consulted when model has no loaded vocabulary, e.g. synthetic test models).
+// Extract a live sequence's state directly from an already-synchronized llama_memory_t handle (used internally by mongrelkv_extract_from_context() and focused unit tests; optional vocab_size_override is only consulted when model has no loaded vocabulary, e.g. synthetic test models).
 bool mongrelkv_extract_from_memory(
         const struct llama_model * model,
         llama_memory_t mem,

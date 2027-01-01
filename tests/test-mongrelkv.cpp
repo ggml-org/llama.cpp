@@ -735,8 +735,7 @@ static int capture_from_model(
     }
     llama_batch_ext_free(batch);
 
-    // Extract canonical page (Bolt MKKV v2, Cascade 3 CHSP v1/v2, or Qwen4 MHSP v1/v2)
-    // directly into an uninitialized mongrelkv_byte_buf (zero wire zero-fill).
+    // Extract canonical page (Bolt MKKV v2, Cascade 3 CHSP v1/v2, or Qwen4 MHSP v1/v2) directly into an uninitialized mongrelkv_byte_buf (zero wire zero-fill).
     const uint32_t n_tokens = static_cast<uint32_t>(tokens.size());
     mongrelkv_byte_buf blob;
     mongrelkv_page_summary summary;
@@ -870,8 +869,7 @@ static void test_model_compat_and_slot_sched_offset() {
 
         mongrelkv_parsed parsed_ovf;
         std::string err;
-        // 1. On 64-bit under default 1 GiB / 4 GiB limits, the 265.625 MiB decoded blob parses cleanly,
-        //    while a > 4 GiB decoded payload (wire < 1 GiB) is rejected upfront across encode, parse, and put().
+        // 1. On 64-bit under default 1 GiB / 4 GiB limits, the 265.625 MiB decoded blob parses cleanly, while a > 4 GiB decoded payload (wire < 1 GiB) is rejected upfront across encode, parse, and put().
         if (sizeof(size_t) >= 8) {
             mongrelkv_set_limits_override(MONGRELKV_MAX_BLOB_BYTES, MONGRELKV_MAX_DECODED_BYTES);
             CHECK(mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
@@ -936,8 +934,7 @@ static void test_model_compat_and_slot_sched_offset() {
             CHECK(store_4g.entry_count() == 0u, "rejected > 4 GiB decoded blob must not enter store");
         }
 
-        // 2. Under explicit 256 MiB / 256 MiB ceiling, the complete 39.9 MiB wire / 265.625 MiB decoded blob
-        //    must fail closed across mongrelkv_parse, mongrelkv_encode_v2, and mongrelkv_page_store::put().
+        // 2. Under explicit 256 MiB / 256 MiB ceiling, the complete 39.9 MiB wire / 265.625 MiB decoded blob must fail closed across mongrelkv_parse, mongrelkv_encode_v2, and mongrelkv_page_store::put().
         mongrelkv_set_limits_override(256u * 1024u * 1024u, 256u * 1024u * 1024u);
         err.clear();
         CHECK(!mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
@@ -3687,8 +3684,7 @@ static void test_configurable_long_context_limits() {
         env_fb_dec.unset();
     }
 
-    // 3. Zero-copy HTTP upload helpers: mongrelkv_byte_buf(std::string&&), base64 upper bound,
-    //    resizable inline budget lease, and view-based pre-copy binary page verification.
+    // 3. Zero-copy HTTP upload helpers: mongrelkv_byte_buf(std::string&&), base64 upper bound, resizable inline budget lease, and view-based pre-copy binary page verification.
     {
         // 3a. mongrelkv_byte_buf zero-copy adoption of std::string (heap-allocated > SSO threshold)
         std::string s(128u, '\x5A');
@@ -3992,14 +3988,16 @@ static void test_configurable_long_context_limits() {
         CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
               "default 1-plane decoded bytes exact");
 
-        // Tightening via fallback env MONGRELKV_MAX_DECODED_BYTES=256 MiB -> MUST fail closed!
+        // Tightening via fallback env MONGRELKV_MAX_DECODED_BYTES=256 MiB -> MUST fail closed with exact full-page minimum byte hint!
         env_fb_dec.set("268435456");
+        const size_t expected_long_decoded = static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float);
         CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
               "311 MiB decoded MLA page must be rejected when MONGRELKV_MAX_DECODED_BYTES=256 MiB");
+        CHECK(err.find("to at least " + std::to_string(expected_long_decoded)) != std::string::npos,
+              "MKKV decoded ceiling error must report exact full-page minimum byte requirement");
         env_fb_dec.unset();
 
-        // 4 GiB -> 8 GiB long-context boundary check (44-byte MLA header+layer0 claiming 4.29 GiB decoded):
-        // layer 0: 2,000,000 * 1 * 576 * 4 B = 4,608,000,000 B (~4.29 GiB) > 4 GiB default, < 8 GiB long-context.
+        // 4 GiB -> 8 GiB long-context boundary check (44-byte MLA header+layer0 claiming 4.29 GiB decoded; layer 0: 2,000,000 * 1 * 576 * 4 B = 4,608,000,000 B (~4.29 GiB) > 4 GiB default, < 8 GiB long-context).
         constexpr uint32_t T_4G = 2000000u;
         const uint32_t k4g_len  = static_cast<uint32_t>(static_cast<size_t>(T_4G) * H_LONG * (D_LONG / 2u));
         const uint32_t ks4g_len = static_cast<uint32_t>(static_cast<size_t>(T_4G) * H_LONG * (D_LONG / 32u) * 2u);
@@ -4952,8 +4950,7 @@ static void test_direct_confined_file_read_and_byte_buf() {
 #endif
     }
 
-    // 3. Bounded pool reuse: destroy a 2 MiB buffer back to pool, verify next 2 MiB read reuses exact backing storage,
-    // and verify slightly smaller read (~1.9 MiB) zeroes unused slack tail on commit.
+    // 3. Bounded pool reuse: destroy a 2 MiB buffer back to pool, verify next 2 MiB read reuses exact backing storage, and verify slightly smaller read (~1.9 MiB) zeroes unused slack tail on commit.
     {
         mongrelkv_release_io_blob_pool();
         const size_t big_sz   = 2u * 1024u * 1024u;
@@ -5244,9 +5241,7 @@ static void test_direct_confined_file_read_and_byte_buf() {
             std::string mc, merr;
             const bool ok_r = mongrelkv_read_confined_file(base_dir.string(), "mutating.bin", mb, mc, merr);
             if (ok_r) {
-                // Note: on Linux tmpfs, shmem_file_read_iter can observe zeroed tail holes concurrently with
-                // ftruncate()+pwrite() above sz_small; [0, sz_small) is never truncated or overwritten,
-                // and every returned tail byte in [sz_small, mb.size()) must be either the written p_big byte or a zero hole.
+                // Note: on Linux tmpfs, shmem_file_read_iter can observe zeroed tail holes concurrently with ftruncate()+pwrite() above sz_small; [0, sz_small) is never truncated or overwritten, and every returned tail byte in [sz_small, mb.size()) must be either the written p_big byte or a zero hole.
                 if (mb.size() < sz_small || mb.size() > sz_big ||
                     std::memcmp(mb.data(), p_big.data(), sz_small) != 0) {
                     any_bad = true;
@@ -5357,8 +5352,7 @@ static void test_pipelined_and_concurrent_digests() {
     const fs::path base_dir = tmp_root / "pages";
     fs::create_directories(base_dir);
 
-    // Build 3 valid MKKV v2 pages spanning small (<1 MiB), boundary (~1.0 MiB, 2-thread threshold),
-    // and multi-chunk (~9.0 MiB, crossing multiple 4 MiB pipeline chunks with odd tail).
+    // Build 3 valid MKKV v2 pages spanning small (<1 MiB), boundary (~1.0 MiB, 2-thread threshold), and multi-chunk (~9.0 MiB, crossing multiple 4 MiB pipeline chunks with odd tail).
     auto build_page = [&](uint32_t n_tok, float scale_seed, std::vector<uint8_t> & blob) {
         const uint16_t n_h = 4u;
         const uint16_t hd  = 256u;
@@ -5397,8 +5391,7 @@ static void test_pipelined_and_concurrent_digests() {
         CHECK(mongrelkv_crc32(blob.data(), blob.size()) == ref_crc, "mongrelkv_crc32 parity");
         CHECK(write_file_bytes((base_dir / tc.first).string(), blob), "write pipelined test page");
 
-        // Verify 1-thread, 2-thread, 3-thread, and auto worker overrides all produce bit-exact digests
-        // across BOTH strict_disk_reverify (direct load_page_from_path_ex) AND immutable_path_cache::load_page.
+        // Verify 1-thread, 2-thread, 3-thread, and auto worker overrides all produce bit-exact digests across BOTH strict_disk_reverify (direct load_page_from_path_ex) AND immutable_path_cache::load_page.
         for (size_t nt : { size_t(1u), size_t(2u), size_t(3u), size_t(0u) }) {
             mongrelkv_set_worker_threads_override(nt);
 
@@ -5482,9 +5475,7 @@ static void test_pipelined_and_concurrent_digests() {
               "page_store::put concurrent digest must match reference SHA-256 and CRC32");
     }
 
-    // Deterministic post-chunk-1 read-abort test: guarantees 3-thread pipeline workers are active
-    // after >=4 MiB published, then injects an I/O error and verifies clean worker join, empty fail-closed
-    // output, non-recycled discard, and bit-exact subsequent load.
+    // Deterministic post-chunk-1 read-abort test: guarantees 3-thread pipeline workers are active after >=4 MiB published, then injects an I/O error and verifies clean worker join, empty fail-closed output, non-recycled discard, and bit-exact subsequent load.
     {
         const std::string ref_sha = hash_sha256_hex(p_large.data(), p_large.size());
         const uint32_t    ref_crc = crc32_ieee(p_large.data(), p_large.size());
@@ -5599,8 +5590,7 @@ static void test_pipelined_and_concurrent_digests() {
 static void test_hydrated_precheck_and_default_entry_cap() {
     llama_backend_init();
     {
-        // 1. Verify conservative lower-bound estimator & pre-capture budget/generation/residency skip
-        // across GQA (F16, Q8_0, v_trans=false/true) and K-only MLA caches.
+        // 1. Verify conservative lower-bound estimator & pre-capture budget/generation/residency skip across GQA (F16, Q8_0, v_trans=false/true) and K-only MLA caches.
         auto verify_kv_cache_precheck = [&](bool is_mla, ggml_type tk, ggml_type tv, bool v_trans) {
             const uint32_t n_layers   = 2u;
             const uint32_t n_kv_heads = is_mla ? 1u : 2u;
@@ -5881,8 +5871,7 @@ static void test_hydrated_precheck_and_default_entry_cap() {
                   "exact-fit hybrid_idx snapshot must not false-skip and must populate cache");
         }
 
-        // 2. Default entry cap (64 entries, 2 GiB bytes): verify 32-page working set (Suite 7B)
-        // and full 64-page working set retain 100% residency with 0 evictions, and 65th triggers 1 eviction.
+        // 2. Default entry cap (64 entries, 2 GiB bytes): verify 32-page working set (Suite 7B) and full 64-page working set retain 100% residency with 0 evictions, and 65th triggers 1 eviction.
         {
             std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
             m->hparams = {};
@@ -5973,9 +5962,7 @@ static void test_hydrated_precheck_and_default_entry_cap() {
 
 static void test_fused_group32_q8_0_mhsp_chsp_parity() {
     // 1. Adversarial + randomized bit-exact parity across sim_bits = {0, 4, 8} and kv_type = {Q8_0, F16}:
-    //    Two-pass reference (mongrelkv_quantize_group32_inplace + scalar wire encode)
-    //    vs Fused scalar (force_scalar=true)
-    //    vs Fused default/AVX2 (force_scalar=false).
+    //    Two-pass reference (mongrelkv_quantize_group32_inplace + scalar wire encode) vs Fused scalar (force_scalar=true) vs Fused default/AVX2 (force_scalar=false).
     {
         std::vector<float> blocks;
         auto push_block = [&](const std::array<float, 32> & blk) {
@@ -6419,8 +6406,7 @@ static void test_capture_workspace_reuse_and_byte_buf_encoders() {
         }
     }
 
-    // 1. Direct mongrelkv_byte_buf vs std::vector<uint8_t> bit-exact SHA-256 parity + sentinel-poisoned reuse
-    //    + fail-closed empty cleanup across all three encoders (MKKV v2, CHSP, MHSP).
+    // 1. Direct mongrelkv_byte_buf vs std::vector<uint8_t> bit-exact SHA-256 parity + sentinel-poisoned reuse + fail-closed empty cleanup across all three encoders (MKKV v2, CHSP, MHSP).
     {
         // 1a. MKKV v2 (> 1 MiB wire output to exercise io_blob_pool reuse on mongrelkv_byte_buf!)
         const uint16_t n_h   = 2u;
@@ -6589,8 +6575,7 @@ static void test_capture_workspace_reuse_and_byte_buf_encoders() {
               std::memcmp(blob_b1.data(), blob_v1.data(), blob_v1.size()) == 0,
               "MKKV extract byte_buf vs vector output must be 100% bit-exact");
 
-        // Slack reuse: extract a slightly smaller prefix (448 tokens = 3.5 MiB <= 4 MiB, within 25% slack)
-        // onto the recycled 4 MiB slab and verify bit-exact parity against a fresh unpooled capture!
+        // Slack reuse: extract a slightly smaller prefix (448 tokens = 3.5 MiB <= 4 MiB, within 25% slack) onto the recycled 4 MiB slab and verify bit-exact parity against a fresh unpooled capture!
         {
             const uint32_t sub_tok = 448u;
             mongrelkv_byte_buf sub_pooled;
@@ -6740,8 +6725,7 @@ static void test_capture_workspace_reuse_and_byte_buf_encoders() {
                   "MLA extract byte_buf vs vector must match bit-for-bit");
         }
 
-        // 3b. CHSP end-to-end (>= 1 MiB FP32 slab: 2 attn layers * 256 tok * 2 heads * 128 hd * 2 planes * 4B = 2 MiB+)
-        //     confirming actual workspace pool reuse + fused chsp_k8v4_l5k4v8_rec8 parity!
+        // 3b. CHSP end-to-end (>= 1 MiB FP32 slab: 2 attn layers * 256 tok * 2 heads * 128 hd * 2 planes * 4B = 2 MiB+) confirming actual workspace pool reuse + fused chsp_k8v4_l5k4v8_rec8 parity!
         {
             std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
             m->attn_rot = false;

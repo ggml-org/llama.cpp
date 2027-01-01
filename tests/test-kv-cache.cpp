@@ -3354,8 +3354,7 @@ int main() {
                             GGML_ASSERT(std::fabs(base_r[0] - 2.0f) < 0.1f && std::fabs(base_s[0] + 1.0f) < 0.05f);
 
                             if (!replay) {
-                                // Canonical [n_taps=2, conv_dim=32]: each tap has [70000 x 16, 0 x 16] -> canonical blocks have min=0, max=70000 (valid FP16),
-                                // but transposed [conv_dim=32, n_taps=2] groups channels 0..15 into block 0 with ALL 32 values == 70000 (min=70000 overflows Q4_1 FP16 m!).
+                                // Canonical [n_taps=2, conv_dim=32]: each tap has [70000 x 16, 0 x 16] -> canonical blocks have min=0, max=70000 (valid FP16), but transposed [conv_dim=32, n_taps=2] groups channels 0..15 into block 0 with ALL 32 values == 70000 (min=70000 overflows Q4_1 FP16 m!).
                                 // Phase 1 MUST reject this BEFORE seq_rm(), leaving seq 0 completely intact!
                                 std::vector<float> r_bad(r_sz, 0.0f);
                                 for (uint32_t tap = 0; tap < 2u; ++tap) {
@@ -3541,9 +3540,7 @@ int main() {
                         llama_hybrid_state_view st0 = { &kv_v0, 1, &rv1, 1, &iv0, 1, toks0.data(), n_tok0 };
                         GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok0, &st0) == 0);
 
-                        // Reset mem_attn's head to 0 via empty-range seq_add() (sets head=0 without mutating cells or setting has_shift)
-                        // so seq_rm(0)'s min(head, 8) keeps head == 0! Then find_slot() is guaranteed to scan seq 1's SWA-recyclable
-                        // cells [0..3] FIRST before genuinely empty [8..11]; allow_swa_recycle=false must skip [0..7] and reuse [8..11].
+                        // Reset mem_attn's head to 0 via empty-range seq_add() (sets head=0 without mutating cells or setting has_shift) so seq_rm(0)'s min(head, 8) keeps head == 0! Then find_slot() is guaranteed to scan seq 1's SWA-recyclable cells [0..3] FIRST before genuinely empty [8..11]; allow_swa_recycle=false must skip [0..7] and reuse [8..11].
                         mem.get_mem_attn()->seq_add(0, 100, 101, 1);
                         std::vector<float> k0_new(n_tok0 * 32, 3.0f), v0_new(n_tok0 * 32, -3.0f);
                         llama_kv_layer_view kv_v0_new = { 1, 1, 32, k0_new.data(), v0_new.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
@@ -3632,8 +3629,7 @@ int main() {
                 {
                     ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
 
-                    // 11a. Large attention K/V F32 injection (> MAX_SLOT_BYTES = 32 MiB per plane -> 4-slot pinned rotation)
-                    //      across F32/F16/Q8_0/Q4_1, v_trans = false/true, contiguous + fragmented runs, on both GPU and CPU.
+                    // 11a. Large attention K/V F32 injection (> MAX_SLOT_BYTES = 32 MiB per plane -> 4-slot pinned rotation) across F32/F16/Q8_0/Q4_1, v_trans = false/true, contiguous + fragmented runs, on both GPU and CPU.
                     {
                         struct large_kv_cfg {
                             ggml_type type;
@@ -4134,8 +4130,7 @@ int main() {
                                 ggml_backend_tensor_get(t_grow, &g0, 0u, sizeof(float));
                                 GGML_ASSERT(g0 == 77.5f);
 
-                                // 5) Sync fallback path in upload_2d with oversized row > MAX_SLOT_BYTES AND stride_data == 0 broadcast
-                                //    must NEVER call cudaMemcpy2DAsync with spitch < width (P1-2)!
+                                // 5) Sync fallback path in upload_2d with oversized row > MAX_SLOT_BYTES AND stride_data == 0 broadcast must NEVER call cudaMemcpy2DAsync with spitch < width (P1-2)!
                                 {
                                     ggml_context_ptr ctx_b(ggml_init({ ggml_tensor_overhead() * 2u, nullptr, true }));
                                     ggml_tensor * t_huge2 = ggml_new_tensor_2d(ctx_b.get(), GGML_TYPE_F32, (int64_t) (HUGE_BYTES / sizeof(float)), 2);
@@ -5425,9 +5420,7 @@ int main() {
                                 }
                             }
 
-                            // 3) Successive 12 MiB -> 16 MiB -> 20 MiB unaligned fallback_staging requests:
-                            //    must allocate exact capacity without 2x std::vector::resize() overshoot,
-                            //    retain <= 16 MiB staging, and release > 16 MiB staging immediately after return!
+                            // 3) Successive 12 MiB -> 16 MiB -> 20 MiB unaligned fallback_staging requests: must allocate exact capacity without 2x std::vector::resize() overshoot, retain <= 16 MiB staging, and release > 16 MiB staging immediately after return!
                             {
                                 constexpr size_t SZ_12M = 12u * 1024u * 1024u;
                                 constexpr size_t SZ_16M = 16u * 1024u * 1024u;
@@ -5670,8 +5663,7 @@ int main() {
                             }
                         }
 
-                        // 12e-3: llama_memory_hybrid_idx (indexer ring==k_raw, pooled overlap, recurrent r/s/p overlap,
-                        //        cross-component attn/recr/idx/tok_hist overlap, and adjacent-arena positive control)
+                        // 12e-3: llama_memory_hybrid_idx (indexer ring==k_raw, pooled overlap, recurrent r/s/p overlap, cross-component attn/recr/idx/tok_hist overlap, and adjacent-arena positive control)
                         {
                             std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
                             init_model(*m, 2);
