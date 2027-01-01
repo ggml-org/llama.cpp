@@ -1,7 +1,9 @@
 import pytest
 from utils import *
 import base64
+import io
 import requests
+import wave
 
 pytestmark = pytest.mark.reuse_server
 
@@ -102,6 +104,39 @@ def test_vision_chat_completion(prompt, image_url, success, re_content):
         assert match_regex(re_content, choice["message"]["content"])
     else:
         assert res.status_code != 200
+
+
+def make_wav_base64() -> str:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\0\0" * 1600)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "image_url, reason",
+    [
+        ("data:image/png;base64," + base64.b64encode(b"not an image").decode("utf-8"), "unsupported or invalid"),
+        ("data:image/png;base64," + make_wav_base64(), "does not support audio input"),
+    ]
+)
+def test_vision_chat_completion_decode_error(image_url, reason):
+    global server
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this:\n"},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ]},
+        ],
+    })
+    assert res.status_code == 400
+    assert "Failed to load image or audio file" in res.body["error"]["message"]
+    assert reason in res.body["error"]["message"]
 
 
 @pytest.mark.parametrize("chat_input_special", [True, False])

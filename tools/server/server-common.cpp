@@ -1109,7 +1109,7 @@ static void load_mtmd_bitmaps(
     for (auto & file : files) {
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
-            throw std::runtime_error("Failed to load image or audio file");
+            throw std::runtime_error(std::string("Failed to load image or audio file: ") + (out.error ? out.error : "unknown error"));
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {

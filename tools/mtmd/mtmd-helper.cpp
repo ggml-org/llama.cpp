@@ -603,11 +603,11 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         const int sample_rate = mtmd_get_audio_sample_rate(ctx);
         if (sample_rate < 0) {
             LOG_ERR("This model does not support audio input\n");
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, "this model does not support audio input"};
         }
         if (!audio_helpers::decode_audio_from_buf(buf, len, sample_rate, pcmf32, opt.audio_resample_sinc)) {
             LOG_ERR("Unable to read WAV audio file from buffer\n");
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, "failed to decode the audio"};
         }
         // the same file gives other samples with the other resampler
         if (opt.audio_resample_sinc && !id.empty()) {
@@ -615,7 +615,7 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         }
         auto * result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-        return {result, nullptr};
+        return {result, nullptr, nullptr};
     }
 
     // otherwise, we assume it's an image
@@ -623,18 +623,18 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     int ny = 0;
     if (wuffs_image_info_from_memory(buf, len, &nx, &ny) &&
         !validate_image_dimensions(nx, ny)) {
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "the image dimensions are invalid or too large"};
     }
     auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
     if (data) {
         if (!validate_image_dimensions(nx, ny)) {
             wuffs_image_free(data);
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, "the image dimensions are invalid or too large"};
         }
         auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
         wuffs_image_free(data);
-        return {result, nullptr};
+        return {result, nullptr, nullptr};
     }
 
     // Wuffs is built without webp; decode it with the video decoder as a single frame
@@ -642,17 +642,17 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         auto * result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
         if (!result) {
             LOG_ERR("%s: failed to decode webp buffer\n", __func__);
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, "failed to decode the WebP image (WebP needs ffmpeg)"};
         }
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-        return {result, nullptr};
+        return {result, nullptr, nullptr};
     }
 
     // last try: load as video
     auto video_ctx = video_init(ctx, fname, buf, len, opt.video_params);
     if (!video_ctx) {
         LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unsupported or invalid image, audio or video format"};
     }
     mtmd_helper_video_set_id(video_ctx, id); // propagate the hash to the frames
     auto * result = mtmd_bitmap_init_lazy(ctx,
@@ -666,7 +666,7 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
             return ret;
         });
     mtmd_bitmap_set_is_video(result, true);
-    return {result, video_ctx};
+    return {result, video_ctx, nullptr};
 }
 
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder,
@@ -680,13 +680,13 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, NULL, 0);
     if (!wlen) {
         LOG_ERR("Unable to convert filename to UTF-16: %s\n", fname);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to open the file"};
     }
     std::vector<wchar_t> wfname(wlen);
     wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, wfname.data(), wlen);
     if (!wlen) {
         LOG_ERR("Unable to convert filename to UTF-16: %s\n", fname);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to open the file"};
     }
     FILE * f = _wfopen(wfname.data(), L"rb");
 #else
@@ -694,7 +694,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
 #endif
     if (!f) {
         LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to open the file"};
     }
 
     std::vector<unsigned char> buf;
@@ -705,7 +705,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
     if (file_size < 0) {
         LOG_ERR("Failed to get file size of %s\n", fname);
         fclose(f);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to read the file"};
     }
     buf.resize(file_size);
 
@@ -713,7 +713,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
     fclose(f);
     if (n_read != (size_t)file_size) {
         LOG_ERR("Failed to read entire file %s", fname);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to read the file"};
     }
 
     return mtmd_helper_bitmap_init_impl(ctx, fname, buf.data(), buf.size(), placeholder, opt);

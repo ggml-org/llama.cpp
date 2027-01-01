@@ -985,6 +985,7 @@ MAKE_TEST(test_helper_image_malformed) {
 
     auto result = mtmd_helper_bitmap_init_from_buf(nullptr, truncated_png.data(), truncated_png.size(), false, opt);
     t.assert_true("truncated PNG rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
+    t.assert_true("truncated PNG error", result.error != nullptr && strstr(result.error, "unsupported or invalid") != nullptr);
     mtmd_helper_video_free(result.video_ctx);
     mtmd_bitmap_free(result.bitmap);
 }
