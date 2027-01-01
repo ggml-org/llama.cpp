@@ -31,6 +31,7 @@ static void test_calculate_diff_split_overlaps(testing & t);
 static void test_calculate_diff_split_tag_boundaries(testing & t);
 static void test_calculate_diff_split_generation_prompt(testing & t);
 static void test_calculate_diff_split(testing & t);
+static void test_generation_prompt_default(testing & t);
 
 static void test_until_common_prefix_basic(testing & t);
 static void test_until_common_prefix(testing & t);
@@ -547,6 +548,7 @@ int main(int argc, char * argv[]) {
     }
 
     t.test("diff_split", test_calculate_diff_split);
+    t.test("generation_prompt_default", test_generation_prompt_default);
     t.test("common_prefix", test_until_common_prefix);
     t.test("common_suffix", test_after_common_suffix);
     t.test("compare_variants", test_compare_variants);
@@ -646,6 +648,17 @@ static void test_calculate_diff_split(testing & t) {
     t.test("calculate_diff_split overlaps", test_calculate_diff_split_overlaps);
     t.test("calculate_diff_split tag boundaries", test_calculate_diff_split_tag_boundaries);
     t.test("calculate_diff_split generation prompt", test_calculate_diff_split_generation_prompt);
+}
+
+static void test_generation_prompt_default(testing & t) {
+    common_chat_template tmpl(
+        "{{ messages[0].content }}{% if add_generation_prompt is not defined or add_generation_prompt %}<assistant>{% endif %}",
+        "", "");
+    generation_params params;
+    params.messages = json::array({{{"role", "user"}, {"content", "hello"}}});
+    params.add_generation_prompt = false;
+    t.assert_equal("prompt without assistant prefix", "hello", common_chat_template_direct_apply(tmpl, params).str());
+    t.assert_equal("generation prompt", "<assistant>", common_chat_template_generation_prompt(tmpl, params));
 }
 
 static void test_calculate_diff_split_basic(testing & t) {
