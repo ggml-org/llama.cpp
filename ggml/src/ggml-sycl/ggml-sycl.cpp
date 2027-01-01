@@ -3499,7 +3499,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
     use_fp16 = use_fp16 && ggml_sycl_src1_f16_ok(dst);
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
     const int32_t src1_prec = ggml_sycl_src1_prec(dst);
-    const bool src1_bf16_ok = src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_F16;
+    const bool src1_bf16_ok = src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_BF16;
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_BF16 && src1_bf16_ok &&
         (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
         (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
