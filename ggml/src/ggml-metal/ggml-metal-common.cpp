@@ -7,6 +7,29 @@
 
 #include <vector>
 
+bool ggml_metal_tensor_is_aligned(const ggml_tensor * t) {
+    size_t align = 1;
+
+    switch (t->type) {
+        case GGML_TYPE_F32:  align = 16; break;
+        case GGML_TYPE_F16:  align = 8;  break;
+        case GGML_TYPE_BF16: align = 8;  break;
+        default: break;
+    }
+
+    if ((uintptr_t) t->data % align != 0) {
+        return false;
+    }
+
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] > 1 && t->nb[i] % align != 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
 // 512 run on the simdgroup kernel and need no threadgroup memory. The wider ones allocate
 // float[N] per threadgroup, so they are only available where that fits.
@@ -159,6 +182,8 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
         ((uintptr_t) src0->data) % 2 == 0 &&
+        ggml_metal_tensor_is_aligned(src0) &&
+        ggml_metal_tensor_is_aligned(src1) &&
         src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;

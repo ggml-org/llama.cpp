@@ -350,9 +350,7 @@ class SpecialVocab:
                                     if add_sep and not special_sep and tokenizer_config:
                                         tokenizer_config['sep_token'] = special_eos
                         continue
-        if not tokenizer_config:
-            return True
-        chat_template = tokenizer_config.get('chat_template')
+        chat_template = (tokenizer_config or {}).get('chat_template')
         chat_template_json = path / 'chat_template.json'
         chat_template_jinja = path / 'chat_template.jinja'
         if chat_template_jinja.is_file():
@@ -370,6 +368,8 @@ class SpecialVocab:
             self.chat_template = chat_template
         else:
             logger.warning(f'Bad type for chat_template field in {tokenizer_config_file!r} - ignoring')
+        if not tokenizer_config:
+            return True
         # decode clean-up of spaces before punctuation (transformers clean_up_tokenization_spaces)
         clean_spaces = tokenizer_config.get('clean_up_tokenization_spaces')
         if isinstance(clean_spaces, bool):

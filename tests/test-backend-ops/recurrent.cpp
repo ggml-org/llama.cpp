@@ -12,16 +12,17 @@ struct test_ssm_conv : public test_case {
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
     const bool non_cont;
+    const int64_t off; // a and b start off and 2*off elements into their tensors
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, ne_b, non_cont);
+        return VARS_TO_STR5(type, ne_a, ne_b, non_cont, off);
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1},
-            bool non_cont = false)
-        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont) {}
+            bool non_cont = false, int64_t off = 0)
+        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont), off(off) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
@@ -32,6 +33,12 @@ struct test_ssm_conv : public test_case {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         }
         ggml_tensor * b   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        if (off) {
+            ggml_tensor * a_full = ggml_new_tensor_1d(ctx, type, ggml_nelements(a) + off);
+            ggml_tensor * b_full = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(b) + 2 * off);
+            a = ggml_view_3d(ctx, a_full, ne_a[0], ne_a[1], ne_a[2], a->nb[1], a->nb[2], off * a->nb[0]);
+            b = ggml_view_2d(ctx, b_full, ne_b[0], ne_b[1], b->nb[1], 2 * off * b->nb[0]);
+        }
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
     }
@@ -215,6 +222,7 @@ struct test_gated_delta_net : public test_case {
     const float   g_min;
 
     const ggml_type type_qkv; // type of q, k and v
+    const bool      offset_qkv; // q, k and v start 1, 2 and 3 elements into their tensors
 
     std::string vars() override {
         std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k);
@@ -223,6 +231,9 @@ struct test_gated_delta_net : public test_case {
         }
         if (type_qkv != type) {
             s += "," + VAR_TO_STR(type_qkv);
+        }
+        if (offset_qkv) {
+            s += "," + VAR_TO_STR(offset_qkv);
         }
         return s;
     }
@@ -237,10 +248,15 @@ struct test_gated_delta_net : public test_case {
     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
             int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f,
-            ggml_type type_qkv = GGML_TYPE_F32)
+            ggml_type type_qkv = GGML_TYPE_F32, bool offset_qkv = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
           v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min),
-          type_qkv(type_qkv) {}
+          type_qkv(type_qkv), offset_qkv(offset_qkv) {}
+
+    ggml_tensor * new_offset_tensor(ggml_context * ctx, const ggml_tensor * t, int64_t offset) {
+        ggml_tensor * full = ggml_new_tensor_4d(ctx, t->type, t->ne[0] + 4, t->ne[1], t->ne[2], t->ne[3]);
+        return ggml_view_4d(ctx, full, t->ne[0], t->ne[1], t->ne[2], t->ne[3], full->nb[1], full->nb[2], full->nb[3], offset * full->nb[0]);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q;
@@ -294,6 +310,11 @@ struct test_gated_delta_net : public test_case {
             ggml_tensor * k_permuted = ggml_new_tensor_4d(ctx, type_qkv, head_size, n_seq_tokens, head_count, n_seqs);
             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
             k = ggml_cpy(ctx, k, k_permuted);
+        }
+        if (offset_qkv) {
+            q = ggml_cpy(ctx, q, new_offset_tensor(ctx, q, 1));
+            k = ggml_cpy(ctx, k, new_offset_tensor(ctx, k, 2));
+            v = ggml_cpy(ctx, v, new_offset_tensor(ctx, v, 3));
         }
         ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
         return out;
@@ -539,6 +560,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}));
+    // inputs that are not aligned to the storage buffer offset alignment
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32,  {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, false, 1));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, false, 1));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 3, 1024, 2, 1}, {3, 1024, 1, 1}, false, 1));
 
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
@@ -605,6 +630,14 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 3, 2, 1, false, 4, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 3, 2, 1, true, 4, true, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 65, 1, 2, false, 4, false, GGML_TYPE_BF16));
+    // fewer and more heads select other value widths of the Vulkan coopmat1 kernel
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, 65, 1, 1, false, false, false, false, false, false, -20.0f, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 65, 2, 2, false, 4, false, GGML_TYPE_BF16));
+    // q, k and v views that are not aligned to the storage buffer offset alignment
+    for (ggml_type type_qkv : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 2, false, false, false, false, false, false, -20.0f, type_qkv, true));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, 65, 1, 1, false, false, false, false, false, false, -20.0f, type_qkv, true));
+    }
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));
@@ -684,6 +717,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int64_t n_tokens : {64, 65, 257}) {
         test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, n_tokens, 1, 1, false, false, true));
     }
+
+    // Weak decay over a long prompt: rounding errors in the chunked kernels build up in the state.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1, 1, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 2048, 1, 1, false, false, false, false, false, false, /*g_min=*/-0.001f));
 
     // Odd V strides require element loads instead of aligned matrix loads.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 3, 128, 65, 1, 1, false, false, false, true));

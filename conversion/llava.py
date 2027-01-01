@@ -43,6 +43,13 @@ class LlavaVisionModel(MmprojModel):
             raise ValueError(f"Unsupported model type: {self.hparams['model_type']}")
         logger.info(f"Image break token id: {self.img_break_tok_id}")
 
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        # keep the text embeddings, [IMG_BREAK] is extracted from them
+        if item[0].endswith("embed_tokens.weight"):
+            return ModelBase.filter_tensors(item)
+        return super().filter_tensors(item)
+
     def get_token_id(self, token: str) -> int:
         tokenizer_config_file = self.dir_model / 'tokenizer_config.json'
         with open(tokenizer_config_file, "r", encoding="utf-8") as f:
@@ -139,12 +146,6 @@ class Mistral3EmbeddingVisionModel(LlavaVisionModel):
         if text_config.get("is_causal") is not False:
             raise NotImplementedError("Expected a Nemotron Embed model for Mistral3Model, but is_causal is not False")
         super().__init__(dir_model, *args, **kwargs)
-
-    @classmethod
-    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
-        if item[0].endswith("embed_tokens.weight"):
-            return ModelBase.filter_tensors(item)
-        return super().filter_tensors(item)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()

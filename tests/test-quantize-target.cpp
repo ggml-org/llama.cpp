@@ -1022,6 +1022,24 @@ static void test_needs_scale_pin(testing & t, const fixture & f) {
     t.assert_equal("without a target, the preliminary check gives the error", (size_t) 1, count_matches(no_target.log, "cannot quantize blk.0.attn_q.weight to nvfp4: this type needs a weight scale that llama-quantize does not compute"));
 }
 
+// pinning one tensor must not shift the counters that pick types for later tensors
+static void test_override_counter(testing & t, const fixture & f) {
+    llama_model_quantize_params params = base_params(f);
+    params.state_file = nullptr;
+    params.target_bpw = -1.0f;
+    params.ftype      = LLAMA_FTYPE_MOSTLY_Q4_K_M;
+    const quant_run plain = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    const llama_model_tensor_override pin[] = { { "^blk\\.0\\.ffn_down\\.weight$", GGML_TYPE_Q8_0 }, { nullptr, GGML_TYPE_COUNT } };
+    params.tt_overrides = pin;
+    const quant_run pinned = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    t.assert_equal("quantize succeeds", 0u, plain.rc);
+    t.assert_equal("quantize succeeds", 0u, pinned.rc);
+    t.assert_equal("the pin sets blk.0.ffn_down", std::string("q8_0"), type_name_of(pinned, "blk.0.ffn_down.weight"));
+    t.assert_equal("only the pinned tensor changes type", (size_t) 1, count_type_changes(plain, pinned));
+}
+
 static void test_probed_file(testing & t, const fixture & f) {
     const auto errors = probe_errors(f);
     t.assert_equal("a run with dKL probes logs a measured score per scored tensor", scored_names(f).size(), errors.size());
@@ -1466,6 +1484,7 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("signal_handlers",      [&](testing & t) { test_signal_handlers(t, f); });
     t.test("type_flags",           [&](testing & t) { test_type_flags(t, f); });
     t.test("needs_scale_pin",      [&](testing & t) { test_needs_scale_pin(t, f); });
+    t.test("override_counter",     [&](testing & t) { test_override_counter(t, f); });
     t.test("probed_file",          [&](testing & t) { test_probed_file(t, f); });
     t.test("unprobed_rule",        [&](testing & t) { test_unprobed_rule(t, f); });
     t.test("probe_key",            [&](testing & t) { test_probe_key(t, f); });

@@ -28,11 +28,15 @@ bool ggml_openvino_npu_gdn_uses_plugin_compiler();
 
 // Graphs with a MoE block in the batched form (see translate_moe_tiled). NPUW isolates the
 // experts into functions and runs only the routed experts per token, with the router on the host (the HOST_ROUTED mode of
-// NPUW_LLM_*_MOE_HINT, which only the NPUW LLM pipeline sets itself), with one expert chunk size and no expert request
-// pool. Keys the environment already sets (GGML_OPENVINO_NPU_CONFIG) are kept.
+// NPUW_LLM_*_MOE_HINT, which only the NPUW LLM pipeline sets itself), with the expert chunk size of
+// ggml_openvino_npu_moe_token_chunk() and no expert request pool. Keys the environment already sets (GGML_OPENVINO_NPU_CONFIG) are kept.
 ov::AnyMap ggml_openvino_npu_moe_config(const ov::AnyMap & base);
 
-// Static prefill graph. With GGML_OPENVINO_NPU_HFA_PREFILL, switches NPUW to the HFA attention pipeline.
+// The prefill graph of a MoE model compiles with NPUW_FUNCALL_ASYNC=NO (the decode graph keeps the default YES), unless
+// GGML_OPENVINO_NPU_CONFIG sets NPUW_FUNCALL_ASYNC. Part of the model cache key.
+bool ggml_openvino_npu_moe_prefill_async_off();
+
+// Static prefill graph. Apply GGML_OPENVINO_NPU_ENCODER_CONFIG to cacheless graphs, or the HFA pipeline to LLMs that opt in.
 ov::AnyMap ggml_openvino_npu_prefill_config(const ov::AnyMap & base, const GgmlOvDecoder & decoder);
 
 // Static decode graph. With GGML_OPENVINO_NPU_DECODE_UNFOLD, unfolds NPUW function calls into separate infer
