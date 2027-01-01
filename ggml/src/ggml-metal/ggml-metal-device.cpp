@@ -943,6 +943,14 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
     ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
 
+    // Use one weight tile for large two-row Q8_0 projections on M3 Pro.
+    const ggml_tensor * src0 = op->src[0];
+    if (src0->type == GGML_TYPE_Q8_0 && op->src[1]->ne[1] == 2 &&
+        (src0->ne[0] >= 6144 || src0->ne[1] >= 6144) &&
+        ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->device_id == GGML_METAL_DEVICE_M3_PRO) {
+        tiling.nt = 1;
+    }
+
     auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
     while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
         tiling.nsg /= 2;
