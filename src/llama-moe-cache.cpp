@@ -1268,6 +1268,9 @@ struct llama_moe_cache::impl {
         int32_t           n_threads    = 0; // of the CPU backend
         int32_t           n_threads_tp = 0; // of the threadpool
         std::atomic<int32_t> n_threads_next{1}; // of the context, for the next graph
+        bool              cpumask[GGML_MAX_N_THREADS] = {}; // affinity of the threadpool, all-zero = default
+        bool              cpumask_valid               = false;
+        bool              cpu_strict                  = false;
         decltype(ggml_threadpool_new)             * threadpool_new  = nullptr;
         decltype(ggml_threadpool_free)            * threadpool_free = nullptr;
         decltype(ggml_backend_cpu_set_threadpool) * set_threadpool  = nullptr;
@@ -2196,6 +2199,15 @@ struct llama_moe_cache::impl {
         p->cache->serve(*p);
     }
 
+    void set_cpu_mask(const bool cpumask[GGML_MAX_N_THREADS], bool strict) {
+        hp.cpumask_valid = false;
+        for (int32_t i = 0; i < GGML_MAX_N_THREADS; ++i) {
+            hp.cpumask[i] = cpumask[i];
+            hp.cpumask_valid = hp.cpumask_valid || cpumask[i];
+        }
+        hp.cpu_strict = strict;
+    }
+
     void serve(const host_part::part & p) {
         int32_t count;
         memcpy(&count, hp.base, sizeof(count));
@@ -2216,6 +2228,10 @@ struct llama_moe_cache::impl {
             if (n_threads > hp.n_threads_tp) {
                 ggml_threadpool_t old = hp.threadpool;
                 ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads);
+                if (hp.cpumask_valid) {
+                    memcpy(tpp.cpumask, hp.cpumask, sizeof(tpp.cpumask));
+                    tpp.strict_cpu = hp.cpu_strict;
+                }
                 hp.threadpool   = hp.threadpool_new(&tpp);
                 hp.n_threads_tp = n_threads;
                 hp.set_threadpool(hp.backend.get(), hp.threadpool);
@@ -3400,6 +3416,10 @@ bool llama_moe_cache::required(const llama_model & model) {
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
     return pimpl->get_experts(w, il);
+}
+
+void llama_moe_cache::set_cpu_mask(const bool cpumask[GGML_MAX_N_THREADS], bool strict) {
+    pimpl->set_cpu_mask(cpumask, strict);
 }
 
 std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {
