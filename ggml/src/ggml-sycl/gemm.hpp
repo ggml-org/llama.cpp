@@ -20,6 +20,8 @@
 #include "dnnl.hpp"
 #include "dnnl_sycl.hpp"
 
+extern int g_ggml_sycl_dnn_deterministic;
+
 class DnnlGemmWrapper {
 public:
     using dt = dnnl::memory::data_type;
@@ -62,10 +64,11 @@ public:
         const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        if (g_ggml_sycl_dnn_deterministic) { primitive_attr.set_deterministic(true); }
 
-#ifdef GGML_SYCL_F16
-        primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
-#endif
+        if (g_ggml_sycl_fp16) {
+            primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+        }
 
         auto a_mem = dnnl::memory(a_in_md, eng, const_cast<void*>(a));
         auto b_mem = dnnl::memory(b_in_md, eng, const_cast<void*>(b));

@@ -23,7 +23,7 @@ Example of a `preset.ini`:
 ```ini
 [*]
 ctx-size             = 0
-mmap                 = 1
+load-mode            = mmap
 kv-unified           = 1
 parallel             = 4
 spec-default         = 1
@@ -63,7 +63,7 @@ If you want to define multiple preset configurations for one or more GGUF models
 
 ```ini
 [*]
-mmap = 1
+load-mode   = mmap
 
 [gpt-oss-20b-hf]
 hf          = ggml-org/gpt-oss-20b-GGUF

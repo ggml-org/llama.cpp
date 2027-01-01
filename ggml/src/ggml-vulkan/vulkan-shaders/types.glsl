@@ -1114,8 +1114,10 @@ vec4 bf16_to_fp32(uvec4 u)
 #endif
 #if defined(DATA_B_BF16)
 #define B_TO_FLOAT(x) bf16_to_fp32(uint32_t(x))
+#define B_TO_VEC4(x) bf16_to_fp32(uvec4(x))
 #else
 #define B_TO_FLOAT(x) float(x)
+#define B_TO_VEC4(x) vec4(x)
 #endif
 #if defined(DATA_C_BF16)
 #define C_TO_FLOAT(x) bf16_to_fp32(uint32_t(x))

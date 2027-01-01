@@ -138,6 +138,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_NPUW_UNFOLD_IREQS", env_type::STR},
     {"GGML_OPENVINO_COMPILATION_NUM_THREADS", env_type::STR},
     {"GGML_OPENVINO_NPU_CONFIG", env_type::STR},
+    {"GGML_OPENVINO_NPU_ENCODER_CONFIG", env_type::STR},
     {"GGML_OPENVINO_GPU_CONFIG", env_type::STR},
     {"GGML_OPENVINO_CPU_CONFIG", env_type::STR},
     // NPUW dump options require an OpenVINO developer build (NPU_PLUGIN_DEVELOPER_BUILD).
@@ -203,6 +204,7 @@ constexpr env_var env_vars[] = {
     {"GGML_OPENVINO_GPU_KV_ROUND_UP", env_type::BOOL},
     {"GGML_OPENVINO_NPU_HFA_PREFILL", env_type::BOOL},
     {"GGML_OPENVINO_NPU_MOE_DEVICE_ROUTED", env_type::BOOL},
+    {"GGML_OPENVINO_NPU_DECODE_LEAN_STATE", env_type::BOOL},
     {"GGML_OPENVINO_NPU_DECODE_UNFOLD", env_type::BOOL},
     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
@@ -331,23 +333,6 @@ namespace {
 constexpr const char * OPENVINO_GPU_PREFIX = "GPU";
 constexpr const char * OPENVINO_NPU_PREFIX = "NPU";
 
-// RAII guard for an OpenCL queue created during init: if any later step aborts, the queue is released unless ownership is explicitly transferred.
-struct ggml_openvino_cl_queue_guard {
-    cl_command_queue queue = nullptr;
-
-    ~ggml_openvino_cl_queue_guard() {
-        if (queue != nullptr) {
-            clReleaseCommandQueue(queue);
-        }
-    }
-
-    cl_command_queue release() {
-        cl_command_queue out = queue;
-        queue = nullptr;
-        return out;
-    }
-};
-
 static cl_context ggml_openvino_get_opencl_context(const std::string & device_name) {
     try {
         auto ov_ctx = ov_singleton_core().get_default_context(device_name).as<ov::intel_gpu::ocl::ClContext>();
@@ -407,12 +392,11 @@ static cl_command_queue ggml_openvino_create_opencl_queue(cl_context cl_ctx,
     const cl_queue_properties * queue_properties = profiling_enabled ? profiling_properties : nullptr;
 
     cl_int err;
-    ggml_openvino_cl_queue_guard queue_guard;
-    queue_guard.queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
+    cl_command_queue queue = clCreateCommandQueueWithProperties(cl_ctx, cl_device, queue_properties, &err);
     if (err != CL_SUCCESS) {
         GGML_ABORT("ggml-openvino: failed to create the OpenCL queue for %s: %d", device_name.c_str(), err);
     }
-    return queue_guard.release();
+    return queue;
 }
 
 static void ggml_openvino_init_gpu_device_context(ggml_openvino_device_config & cfg,
@@ -432,12 +416,6 @@ static void ggml_openvino_init_gpu_device_context(ggml_openvino_device_config & 
 
     // Create OpenVINO remote context with queue sharing.
     gpu.remote_context = ov::intel_gpu::ocl::ClContext(ov_singleton_core(), gpu.cl_queue);
-}
-
-static void ggml_openvino_init_npu_device_context(const std::string & device_name) {
-    GGML_UNUSED(device_name);
-    // Remote tensor is not used for NPU yet.
-    // remote_context = ov_singleton_core().get_default_context(device_name);
 }
 
 static bool ggml_openvino_is_gpu_device(const std::string & device_name) {
@@ -473,11 +451,6 @@ static void ggml_openvino_init_runtime_context_for_device(ggml_openvino_device_c
                                                           const bool profiling_enabled) {
     if (ggml_openvino_is_gpu_device(device_name)) {
         ggml_openvino_init_gpu_device_context(cfg, device_name, profiling_enabled);
-        return;
-    }
-
-    if (ggml_openvino_is_npu_device(device_name)) {
-        ggml_openvino_init_npu_device_context(device_name);
     }
 }
 
@@ -547,12 +520,10 @@ void ggml_openvino_device_config::init() {
     const char * cache_dir = ggml_openvino_getenv_str("GGML_OPENVINO_CACHE_DIR");
     ggml_openvino_build_compile_config_for_device(*this, cache_dir);
 
-    if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2) {
+    const bool profiling_enabled = ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2;
+    if (profiling_enabled) {
         compile_config.insert(ov::enable_profiling(true));
     }
-
-    // Read once, then thread through helper calls to keep init control flow explicit.
-    const bool profiling_enabled = ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING") >= 2;
 
     for (const auto & name : selected_devices) {
         ggml_openvino_init_runtime_context_for_device(*this, name, profiling_enabled);
@@ -707,7 +678,13 @@ int ggml_openvino_gdn_decompose_chunk() {
 
 int ggml_openvino_npu_moe_token_chunk() {
     const int chunk = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_MOE_TOKEN_CHUNK");
-    return chunk > 0 ? chunk : 64;
+    if (chunk > 0) {
+        return chunk;
+    }
+    // 0: NPUW compiles 8 sizes and picks one per expert call. With the DRIVER compiler, inference fails when these models come from a cache ("Cannot find tensor for port"), so a cache gets one fixed size.
+    const bool has_cache = ggml_openvino_getenv_str("GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR") != nullptr ||
+                           ggml_openvino_getenv_str("GGML_OPENVINO_CACHE_DIR") != nullptr;
+    return has_cache ? 64 : 0;
 }
 
 float ggml_openvino_gdn_q_scale() {
@@ -781,6 +758,10 @@ bool ggml_openvino_npu_l0_host_tensors_enabled() {
 
 bool ggml_openvino_npu_hfa_prefill_enabled() {
     return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_HFA_PREFILL") != 0;
+}
+
+bool ggml_openvino_npu_decode_lean_state_enabled() {
+    return ggml_openvino_is_npu() && ggml_openvino_getenv_int("GGML_OPENVINO_NPU_DECODE_LEAN_STATE") != 0;
 }
 
 bool ggml_openvino_npu_moe_device_routed_enabled() {
@@ -1287,8 +1268,11 @@ bool ggml_openvino_use_zp_correction(const ggml_tensor * tensor) {
     default:
         return false;
     }
+    // On by default for Q4_1: Q4_0 files keep a few sensitive ffn_down tensors in it, and a rounded zero point lowers their accuracy.
+    const int zp_default = tensor->type == GGML_TYPE_Q4_1 ? 1 : 0;
     return ggml_openvino_is_gpu() && tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
-           !ggml_openvino_use_exact_zero_point(tensor) && ggml_openvino_getenv_int("GGML_OPENVINO_ZP_CORRECTION") > 0;
+           !ggml_openvino_use_exact_zero_point(tensor) &&
+           ggml_openvino_getenv_int("GGML_OPENVINO_ZP_CORRECTION", zp_default) > 0;
 }
 
 // =====================================================
