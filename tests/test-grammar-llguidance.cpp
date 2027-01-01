@@ -1143,6 +1143,14 @@ start: /[A-Z ]*/)";
     llama_sampler_apply(sampler, &tok_arr);
     assert(cur[tok_arr.selected].id == tok_eos);
 }
+static void test_invalid_grammar() {
+    auto * invalid_lark = llama_sampler_init_llg(vocab, "lark", "start: [unclosed");
+    assert(invalid_lark == nullptr);
+
+    auto * invalid_schema = llama_sampler_init_llg(vocab, "json_schema", "{not valid json");
+    assert(invalid_schema == nullptr);
+}
+
 
 int main(int argc, const char ** argv) {
     fprintf(stdout, "Running llguidance integration tests...\n");
@@ -1195,6 +1203,8 @@ int main(int argc, const char ** argv) {
     test_json_schema();
 
     test_sampler_chain();
+    test_invalid_grammar();
+    
 
     llama_free(ctx);
     llama_model_free(model);
