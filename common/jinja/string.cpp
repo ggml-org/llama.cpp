@@ -208,19 +208,23 @@ string string::capitalize() {
     }
     return *this;
 }
+// mirrors Python str.title(): uppercase after an uncased char, lowercase after a cased one
+static bool is_cased(unsigned char c) {
+    // non-ASCII bytes count as cased, so UTF-8 text keeps its case
+    return std::isupper(c) || std::islower(c) || c >= 0x80;
+}
+
 string string::titlecase() {
-    bool capitalize_next = true;
+    bool prev_is_cased = false;
     for (auto & part : parts) {
         for (char & c : part.val) {
             const auto uc = static_cast<unsigned char>(c);
-            if (std::isspace(uc)) {
-                capitalize_next = true;
-            } else if (capitalize_next) {
-                c = static_cast<char>(std::toupper(uc));
-                capitalize_next = false;
-            } else {
-                c = static_cast<char>(std::tolower(uc));
+            if (!is_cased(uc)) {
+                prev_is_cased = false;
+                continue;
             }
+            c = static_cast<char>(prev_is_cased ? std::tolower(uc) : std::toupper(uc));
+            prev_is_cased = true;
         }
     }
     return *this;
