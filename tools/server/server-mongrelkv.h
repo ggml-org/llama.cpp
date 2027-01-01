@@ -197,6 +197,8 @@ struct mongrelkv_chsp_encode_input {
     std::vector<std::vector<float>>    attn_k_f32;
     std::vector<std::vector<float>>    attn_v_f32;
     std::vector<float>                 last_hidden_f32;
+    std::vector<uint8_t>               attn_k_sim_bits; // empty = none, else size == n_attn (0, 4, or 8)
+    std::vector<uint8_t>               attn_v_sim_bits; // empty = none, else size == n_attn (0, 4, or 8)
 };
 
 struct mongrelkv_mhsp_header {
@@ -270,6 +272,8 @@ struct mongrelkv_mhsp_layer_encode_input {
     std::vector<float>       idx_pooled_f32;
     std::vector<float>       gdn_conv_f32;
     std::vector<float>       gdn_state_f32; // canonical HF head order [nv, dv, dk]
+    uint8_t                  k_sim_bits = 0; // 0 = none, 4 or 8 = fused group-32 simulation before wire encode
+    uint8_t                  v_sim_bits = 0; // 0 = none, 4 or 8 = fused group-32 simulation before wire encode
 };
 
 struct mongrelkv_mhsp_encode_input {
@@ -499,6 +503,20 @@ bool mongrelkv_quantize_group32_inplace(
         uint32_t head_dim,
         int bits,
         std::string & err);
+
+// Fused group-32 simulation (sim_bits == 0, 4, or 8) + hybrid KV wire encoding (Q8_0 or F16).
+// Preserves exact bit-for-bit output parity with mongrelkv_quantize_group32_inplace() followed by
+// Q8_0/F16 wire encoding, without mutating src or making a second full-tensor pass.
+bool mongrelkv_encode_hybrid_kv_fused(
+        const float * src,
+        size_t n_elems,
+        uint32_t head_dim,
+        mongrelkv_hybrid_kv_type kv_type,
+        uint8_t sim_bits,
+        uint8_t * dst,
+        const char * what,
+        std::string & err,
+        bool force_scalar = false);
 
 bool mongrelkv_encode_recurrent_state(
         const float * src,

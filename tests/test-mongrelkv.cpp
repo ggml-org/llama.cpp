@@ -5369,6 +5369,401 @@ static void test_hydrated_precheck_and_default_entry_cap() {
     llama_backend_free();
 }
 
+static void test_fused_group32_q8_0_mhsp_chsp_parity() {
+    // 1. Adversarial + randomized bit-exact parity across sim_bits = {0, 4, 8} and kv_type = {Q8_0, F16}:
+    //    Two-pass reference (mongrelkv_quantize_group32_inplace + scalar wire encode)
+    //    vs Fused scalar (force_scalar=true)
+    //    vs Fused default/AVX2 (force_scalar=false).
+    {
+        std::vector<float> blocks;
+        auto push_block = [&](const std::array<float, 32> & blk) {
+            blocks.insert(blocks.end(), blk.begin(), blk.end());
+        };
+
+        // Block 0: all +0.0f / -0.0f mix
+        {
+            std::array<float, 32> b{};
+            for (size_t j = 0; j < 32u; ++j) {
+                b[j] = (j & 1u) ? -0.0f : 0.0f;
+            }
+            push_block(b);
+        }
+        // Block 1: sub-1e-8f values (hits max(amax, 1e-8f) floor and Q8_0 subnormal / all-zero any_nz=false rule)
+        {
+            std::array<float, 32> b{};
+            for (size_t j = 0; j < 32u; ++j) {
+                const float sign = (j & 1u) ? -1.0f : 1.0f;
+                b[j] = sign * (1e-10f * static_cast<float>(j + 1u));
+            }
+            push_block(b);
+        }
+        // Block 2: subnormal FP16 scale boundary (amax in [1e-7, 1e-5], hits sb=0x0001u clamp)
+        {
+            std::array<float, 32> b{};
+            for (size_t j = 0; j < 32u; ++j) {
+                b[j] = ((j & 1u) ? -1.0f : 1.0f) * (3e-7f * static_cast<float>(j));
+            }
+            push_block(b);
+        }
+        // Block 3: exact half-integer rounding ties for 4-bit (qmax=7) and +/- 1 ULP neighbors
+        for (float base_scale : { 1.0f, 0.7f, 1.3f, 3.14159265f, 13.7f }) {
+            std::array<float, 32> b{};
+            b[0] = 7.0f * base_scale;
+            b[1] = -7.0f * base_scale;
+            const float ties[14] = {
+                0.5f, -0.5f, 1.5f, -1.5f, 2.5f, -2.5f, 3.5f,
+                -3.5f, 4.5f, -4.5f, 5.5f, -5.5f, 6.5f, -6.5f
+            };
+            for (size_t j = 0; j < 14u; ++j) {
+                b[2u + j] = ties[j] * base_scale;
+            }
+            b[16] = std::nextafter(-0.5f, 0.0f) * base_scale;
+            b[17] = std::nextafter(-0.5f, -1.0f) * base_scale;
+            b[18] = std::nextafter(0.5f, 0.0f) * base_scale;
+            b[19] = std::nextafter(0.5f, 1.0f) * base_scale;
+            b[20] = std::nextafter(-1.5f, -1.0f) * base_scale;
+            b[21] = std::nextafter(-1.5f, -2.0f) * base_scale;
+            b[22] = std::nextafter(1.5f, 1.0f) * base_scale;
+            b[23] = std::nextafter(1.5f, 2.0f) * base_scale;
+            for (size_t j = 24u; j < 32u; ++j) {
+                b[j] = (static_cast<float>(j) - 27.5f) * 0.25f * base_scale;
+            }
+            push_block(b);
+        }
+        // Block 4: exact half-integer ties for 8-bit (qmax=127)
+        for (float base_scale : { 1.0f, 0.37f, 2.7182818f }) {
+            std::array<float, 32> b{};
+            b[0] = 127.0f * base_scale;
+            b[1] = -127.0f * base_scale;
+            for (size_t j = 2u; j < 32u; ++j) {
+                const float k = static_cast<float>(static_cast<int>(j) - 16) + 0.5f;
+                b[j] = k * base_scale;
+            }
+            push_block(b);
+        }
+        // Block 5: near FP16 max value (valid for Q8_0 scale = amax/127 <= 65504, and valid for F16 < 65504)
+        {
+            std::array<float, 32> b{};
+            b[0] = 65000.0f;
+            b[1] = -65000.0f;
+            for (size_t j = 2u; j < 32u; ++j) {
+                b[j] = (static_cast<float>(j) - 16.0f) * 1000.0f;
+            }
+            push_block(b);
+        }
+        // Blocks 6..4095: deterministic pseudo-random diverse scales (tiny to large)
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+        };
+        for (size_t blk = 0; blk < 4096u; ++blk) {
+            std::array<float, 32> b{};
+            const int exp_pick = static_cast<int>(next_u32() % 11u) - 6; // 1e-6 .. 1e4
+            const float mag = std::pow(10.0f, static_cast<float>(exp_pick));
+            for (size_t j = 0; j < 32u; ++j) {
+                const float u = static_cast<float>(static_cast<int32_t>(next_u32())) / 2147483648.0f;
+                b[j] = u * mag;
+            }
+            push_block(b);
+        }
+
+        const size_t n_elems  = blocks.size();
+        const size_t n_blocks = n_elems / 32u;
+
+        for (mongrelkv_hybrid_kv_type kv_t : { MONGRELKV_HYBRID_KV_Q8_0, MONGRELKV_HYBRID_KV_F16 }) {
+            const size_t wire_bytes = (kv_t == MONGRELKV_HYBRID_KV_Q8_0) ? (n_blocks * 34u) : (n_elems * 2u);
+            for (uint8_t sb : { uint8_t{0}, uint8_t{4}, uint8_t{8} }) {
+                std::vector<float> ref_in = blocks;
+                std::string err;
+                if (sb != 0u) {
+                    CHECK(mongrelkv_quantize_group32_inplace(ref_in.data(), n_elems, 128u, sb, err),
+                          "reference group32 inplace must succeed");
+                }
+                std::vector<uint8_t> ref_out(wire_bytes, 0xA5u);
+                CHECK(mongrelkv_encode_hybrid_kv_fused(
+                        ref_in.data(), n_elems, 128u, kv_t, /*sim_bits=*/0u, ref_out.data(), "ref", err, /*force_scalar=*/true),
+                      "reference scalar wire encode must succeed");
+
+                std::vector<float> src_copy = blocks;
+                std::vector<uint8_t> fused_scalar(wire_bytes, 0x5Au);
+                std::vector<uint8_t> fused_fast(wire_bytes, 0x3Cu);
+                CHECK(mongrelkv_encode_hybrid_kv_fused(
+                        src_copy.data(), n_elems, 128u, kv_t, sb, fused_scalar.data(), "fused_s", err, /*force_scalar=*/true),
+                      "fused scalar encode must succeed");
+                CHECK(mongrelkv_encode_hybrid_kv_fused(
+                        src_copy.data(), n_elems, 128u, kv_t, sb, fused_fast.data(), "fused_v", err, /*force_scalar=*/false),
+                      "fused AVX2/default encode must succeed");
+
+                CHECK(src_copy == blocks, "fused encoder must never mutate caller src buffer");
+                CHECK(fused_scalar == ref_out, "fused scalar output must be 100% bit-exact vs two-pass reference");
+                CHECK(fused_fast == ref_out, "fused AVX2/default output must be 100% bit-exact vs two-pass reference");
+                CHECK(mongrelkv_sha256_hex(fused_fast.data(), fused_fast.size()) ==
+                      mongrelkv_sha256_hex(ref_out.data(), ref_out.size()),
+                      "fused encoder SHA-256 must match two-pass reference exactly");
+            }
+        }
+
+        // Large valid Q8_0 scale near FP16 max (amax = 8.3e6 -> amax/127 = 65354 <= 65504) vs overflow (8.4e6 -> Inf)
+        for (uint8_t sb : { uint8_t{0}, uint8_t{4}, uint8_t{8} }) {
+            std::array<float, 32> ok_blk{};
+            ok_blk[0] = 8.3e6f;
+            ok_blk[1] = -4.15e6f;
+            std::vector<float> ref_in(ok_blk.begin(), ok_blk.end());
+            std::string err;
+            if (sb != 0u) {
+                CHECK(mongrelkv_quantize_group32_inplace(ref_in.data(), 32u, 32u, sb, err), "near-max ref sim");
+            }
+            std::array<uint8_t, 34> ref_o{}, fs_o{}, fv_o{};
+            CHECK(mongrelkv_encode_hybrid_kv_fused(ref_in.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 0u, ref_o.data(), "ok", err, true), "near-max ref");
+            CHECK(mongrelkv_encode_hybrid_kv_fused(ok_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fs_o.data(), "ok", err, true), "near-max fs");
+            CHECK(mongrelkv_encode_hybrid_kv_fused(ok_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fv_o.data(), "ok", err, false), "near-max fv");
+            CHECK(fs_o == ref_o && fv_o == ref_o, "near-FP16-max Q8_0 block must match bit-for-bit");
+
+            // Overflow scale (8.4e6 / 127 > 65504) and FLT_MAX must fail closed identically on scalar & AVX2
+            for (float bad_val : { 8.4e6f, std::numeric_limits<float>::max() }) {
+                std::array<float, 32> ov_blk{};
+                ov_blk[0] = bad_val;
+                CHECK(!mongrelkv_encode_hybrid_kv_fused(ov_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fs_o.data(), "ov", err, true),
+                      "overflow Q8_0 scale must fail closed (scalar)");
+                CHECK(!mongrelkv_encode_hybrid_kv_fused(ov_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, fv_o.data(), "ov", err, false),
+                      "overflow Q8_0 scale must fail closed (AVX2/default)");
+            }
+        }
+
+        // Non-finite fail-closed across every AVX2 8-lane vector (lanes 0, 7, 15, 24, 31)
+        const float bad_floats[4] = {
+            std::numeric_limits<float>::quiet_NaN(),
+            -std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity()
+        };
+        for (size_t lane : { size_t{0}, size_t{7}, size_t{15}, size_t{24}, size_t{31} }) {
+            for (float bv : bad_floats) {
+                for (uint8_t sb : { uint8_t{0}, uint8_t{4}, uint8_t{8} }) {
+                    std::array<float, 32> nf_blk{};
+                    nf_blk[lane] = bv;
+                    std::array<uint8_t, 34> out_b{};
+                    std::string err;
+                    CHECK(!mongrelkv_encode_hybrid_kv_fused(nf_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, out_b.data(), "nf", err, true),
+                          "non-finite input must fail closed (scalar)");
+                    CHECK(!mongrelkv_encode_hybrid_kv_fused(nf_blk.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, sb, out_b.data(), "nf", err, false),
+                          "non-finite input must fail closed (AVX2/default)");
+                }
+            }
+        }
+
+        // Invalid argument fail-closed checks
+        {
+            std::array<float, 32> z{};
+            std::array<uint8_t, 34> out_b{};
+            std::string err;
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 3u, out_b.data(), "bad", err), "sim_bits=3 rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 32u, 48u, MONGRELKV_HYBRID_KV_Q8_0, 4u, out_b.data(), "bad", err), "unaligned head_dim rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 16u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, out_b.data(), "bad", err), "unaligned n_elems rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(nullptr, 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, out_b.data(), "bad", err), "null src rejected");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(z.data(), 32u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, nullptr, "bad", err), "null dst rejected");
+            CHECK(mongrelkv_encode_hybrid_kv_fused(nullptr, 0u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 4u, nullptr, "empty", err), "0-elem valid sim_bits accepted");
+            CHECK(!mongrelkv_encode_hybrid_kv_fused(nullptr, 0u, 32u, MONGRELKV_HYBRID_KV_Q8_0, 5u, nullptr, "empty", err), "0-elem invalid sim_bits rejected");
+        }
+    }
+
+    // 2. Full MHSP multi-chunk end-to-end bit-exact SHA-256 parity (two-pass vs fused K4/V8 + layer-35 Q8)
+    {
+        const uint32_t n_pos      = 1280u; // 1280 * 2 * 64 = 163840 elems > 131072 chunk size -> exercises multi-chunk parallel split!
+        const uint32_t n_kv_heads = 2u;
+        const uint32_t head_dim   = 64u;
+        const size_t   kv_elems   = static_cast<size_t>(n_pos) * n_kv_heads * head_dim;
+        const uint32_t n_layers   = 36u;   // layer 35 tests the Q8 K exception while layer 3 tests K4/V8
+
+        mongrelkv_mhsp_encode_input inp;
+        inp.rec_quant              = MONGRELKV_REC_INT8_G32;
+        inp.envelope.n_pos         = n_pos;
+        inp.envelope.tmax          = n_pos;
+        inp.header.hidden          = 64u;
+        inp.header.n_layers        = n_layers;
+        inp.header.n_qsa           = 2u;
+        inp.header.n_gdn           = n_layers - 2u;
+        inp.header.n_kv_heads      = n_kv_heads;
+        inp.header.head_dim        = head_dim;
+        inp.header.idx_hd          = 32u;
+        inp.header.idx_kpool       = 8u;
+        inp.header.ple_index       = 0u;
+        inp.header.hc              = 1u;
+        inp.header.gdn_nk          = 2u;
+        inp.header.gdn_nv          = 4u;
+        inp.header.gdn_dk          = 8u;
+        inp.header.gdn_dv          = 8u;
+        inp.header.gdn_dconv       = 4u;
+        inp.header.ple_conv_k      = 2u;
+        inp.header.ple_ngram       = 1u;
+        inp.header.vocab           = 1000u;
+        inp.header.kv_type         = MONGRELKV_HYBRID_KV_Q8_0;
+        inp.ple_conv_f32.assign(64u, 0.125f);
+        inp.last_h_nextn_f32.assign(64u, -0.25f);
+        inp.tok_hist.resize(n_pos);
+        for (uint32_t i = 0; i < n_pos; ++i) {
+            inp.tok_hist[i] = static_cast<int32_t>(i % 997u);
+        }
+
+        const size_t conv_el  = 3u * (2u * 8u + 2u * 8u + 4u * 8u);
+        const size_t state_el = 4u * 8u * 8u;
+        const size_t ring_el  = 64u * 32u;
+        const size_t pool_el  = (n_pos / 8u) * 32u;
+        inp.layers.resize(n_layers);
+        for (uint32_t il = 0; il < n_layers; ++il) {
+            auto & le = inp.layers[il];
+            le.row.layer_id = static_cast<uint16_t>(il);
+            if (il == 3u || il == 35u) {
+                le.row.layer_type  = MONGRELKV_MHSP_LAYER_QSA;
+                le.row.presence    = MONGRELKV_MHSP_PRESENCE_KV | MONGRELKV_MHSP_PRESENCE_INDEXER;
+                le.row.pool_stride = 8u;
+                le.row.n_pool      = n_pos / 8u;
+                le.k_f32.resize(kv_elems);
+                le.v_f32.resize(kv_elems);
+                for (size_t j = 0; j < kv_elems; ++j) {
+                    le.k_f32[j] = std::sin(static_cast<float>(j + il * 17u) * 0.013f) * 4.5f;
+                    le.v_f32[j] = std::cos(static_cast<float>(j + il * 29u) * 0.017f) * 3.25f;
+                }
+                le.idx_ring_f32.assign(ring_el, 0.0625f);
+                le.idx_pooled_f32.assign(pool_el, -0.0625f);
+            } else {
+                le.row.layer_type  = MONGRELKV_MHSP_LAYER_GDN;
+                le.row.presence    = MONGRELKV_MHSP_PRESENCE_CONV | MONGRELKV_MHSP_PRESENCE_GDN;
+                le.row.pool_stride = 1u;
+                le.row.n_pool      = n_pos;
+                le.gdn_conv_f32.assign(conv_el, 0.1f * static_cast<float>(il % 5u));
+                le.gdn_state_f32.assign(state_el, -0.2f * static_cast<float>((il % 7u) + 1u));
+            }
+        }
+
+        // Two-pass reference
+        mongrelkv_mhsp_encode_input ref_inp = inp;
+        std::string err;
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[3].k_f32.data(),  kv_elems, head_dim, 4, err), "ref L3 K4");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[3].v_f32.data(),  kv_elems, head_dim, 8, err), "ref L3 V8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[35].k_f32.data(), kv_elems, head_dim, 8, err), "ref L35 K8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_inp.layers[35].v_f32.data(), kv_elems, head_dim, 8, err), "ref L35 V8");
+        std::vector<uint8_t> ref_blob;
+        CHECK(mongrelkv_mhsp_encode(ref_inp, ref_blob, err), "two-pass MHSP encode must succeed");
+
+        // Fused single-pass (sim_bits set directly on QSA layers)
+        mongrelkv_mhsp_encode_input fused_inp = inp;
+        fused_inp.layers[3].k_sim_bits  = 4u;
+        fused_inp.layers[3].v_sim_bits  = 8u;
+        fused_inp.layers[35].k_sim_bits = 8u;
+        fused_inp.layers[35].v_sim_bits = 8u;
+        std::vector<uint8_t> fused_blob;
+        CHECK(mongrelkv_mhsp_encode(fused_inp, fused_blob, err), "fused MHSP encode must succeed");
+
+        CHECK(fused_blob.size() == ref_blob.size() && fused_blob == ref_blob,
+              "fused MHSP encoded blob must be 100% byte-identical to two-pass reference");
+        CHECK(mongrelkv_sha256_hex(fused_blob.data(), fused_blob.size()) ==
+              mongrelkv_sha256_hex(ref_blob.data(), ref_blob.size()),
+              "fused MHSP SHA-256 must match two-pass reference exactly");
+        CHECK(fused_inp.layers[3].k_f32 == inp.layers[3].k_f32 &&
+              fused_inp.layers[35].v_f32 == inp.layers[35].v_f32,
+              "fused MHSP encode must leave input FP32 tensors unmodified");
+
+        // Negative checks on MHSP sim_bits
+        {
+            mongrelkv_mhsp_encode_input bad = fused_inp;
+            bad.layers[0].k_sim_bits = 4u; // layer 0 is GDN (non-KV)
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_mhsp_encode(bad, out, err) && out.empty(), "sim_bits on GDN layer must fail closed");
+        }
+        {
+            mongrelkv_mhsp_encode_input bad = fused_inp;
+            bad.layers[3].k_sim_bits = 3u;
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_mhsp_encode(bad, out, err) && out.empty(), "unsupported MHSP sim_bits=3 must fail closed");
+        }
+    }
+
+    // 3. Full CHSP multi-chunk end-to-end bit-exact SHA-256 parity (two-pass vs fused K8/V4 + L5 K4/V8)
+    {
+        const uint32_t n_pos      = 1280u; // 163840 elems > 131072 chunk size -> exercises parallel chunk split!
+        const uint32_t n_kv_heads = 2u;
+        const uint32_t head_dim   = 64u;
+        const size_t   kv_elems   = static_cast<size_t>(n_pos) * n_kv_heads * head_dim;
+
+        mongrelkv_chsp_encode_input cinp;
+        cinp.rec_quant                 = MONGRELKV_REC_INT8_G32;
+        cinp.envelope.n_pos            = n_pos;
+        cinp.envelope.tmax             = n_pos;
+        cinp.header.hidden             = 64u;
+        cinp.header.n_mamba            = 2u;
+        cinp.header.n_attn             = 2u;
+        cinp.header.n_heads            = 4u;
+        cinp.header.n_kv_heads         = n_kv_heads;
+        cinp.header.head_dim           = head_dim;
+        cinp.header.rope_dim           = 0u;
+        cinp.header.ssm_conv_kernel    = 4u;
+        cinp.header.ssm_inner_size     = 64u;
+        cinp.header.ssm_n_groups       = 2u;
+        cinp.header.ssm_state_size     = 16u;
+        cinp.header.ssm_n_heads        = 4u;
+        cinp.header.ssm_head_dim       = 16u;
+        cinp.header.kv_type            = MONGRELKV_HYBRID_KV_Q8_0;
+        cinp.header.last_hidden_valid  = 1u;
+        cinp.header.position_contract  = "pure_nope";
+        cinp.header.layer_pattern      = "MAMA";
+
+        const size_t conv_el = 3u * (64u + 2u * 2u * 16u);
+        const size_t ssm_el  = 4u * 16u * 16u;
+        cinp.mamba_conv_f32.assign(2u, std::vector<float>(conv_el, 0.25f));
+        cinp.mamba_ssm_f32.assign(2u,  std::vector<float>(ssm_el, -0.375f));
+        cinp.last_hidden_f32.assign(64u, 0.5f);
+        cinp.attn_k_f32.resize(2u, std::vector<float>(kv_elems));
+        cinp.attn_v_f32.resize(2u, std::vector<float>(kv_elems));
+        for (size_t a = 0; a < 2u; ++a) {
+            for (size_t j = 0; j < kv_elems; ++j) {
+                cinp.attn_k_f32[a][j] = std::sin(static_cast<float>(j + a * 31u) * 0.011f) * 2.5f;
+                cinp.attn_v_f32[a][j] = std::cos(static_cast<float>(j + a * 19u) * 0.019f) * 5.0f;
+            }
+        }
+
+        // Two-pass reference
+        mongrelkv_chsp_encode_input ref_c = cinp;
+        std::string err;
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_k_f32[0].data(), kv_elems, head_dim, 4, err), "chsp ref A0 K4");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_v_f32[0].data(), kv_elems, head_dim, 8, err), "chsp ref A0 V8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_k_f32[1].data(), kv_elems, head_dim, 8, err), "chsp ref A1 K8");
+        CHECK(mongrelkv_quantize_group32_inplace(ref_c.attn_v_f32[1].data(), kv_elems, head_dim, 4, err), "chsp ref A1 V4");
+        std::vector<uint8_t> ref_blob;
+        CHECK(mongrelkv_chsp_encode(ref_c, ref_blob, err), "two-pass CHSP encode must succeed");
+
+        // Fused single-pass
+        mongrelkv_chsp_encode_input fused_c = cinp;
+        fused_c.attn_k_sim_bits = { 4u, 8u };
+        fused_c.attn_v_sim_bits = { 8u, 4u };
+        std::vector<uint8_t> fused_blob;
+        CHECK(mongrelkv_chsp_encode(fused_c, fused_blob, err), "fused CHSP encode must succeed");
+
+        CHECK(fused_blob.size() == ref_blob.size() && fused_blob == ref_blob,
+              "fused CHSP encoded blob must be 100% byte-identical to two-pass reference");
+        CHECK(mongrelkv_sha256_hex(fused_blob.data(), fused_blob.size()) ==
+              mongrelkv_sha256_hex(ref_blob.data(), ref_blob.size()),
+              "fused CHSP SHA-256 must match two-pass reference exactly");
+
+        // Negative checks on CHSP sim_bits
+        {
+            mongrelkv_chsp_encode_input bad = fused_c;
+            bad.attn_k_sim_bits = { 4u }; // mismatched count
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_chsp_encode(bad, out, err) && out.empty(), "mismatched CHSP sim_bits count must fail closed");
+        }
+        {
+            mongrelkv_chsp_encode_input bad = fused_c;
+            bad.attn_v_sim_bits = { 8u, 6u };
+            std::vector<uint8_t> out;
+            CHECK(!mongrelkv_chsp_encode(bad, out, err) && out.empty(), "unsupported CHSP sim_bits=6 must fail closed");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -5437,11 +5832,12 @@ int main(int argc, char ** argv) {
     test_direct_confined_file_read_and_byte_buf();
     test_pipelined_and_concurrent_digests();
     test_hydrated_precheck_and_default_entry_cap();
+    test_fused_group32_q8_0_mhsp_chsp_parity();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (27/27 test suites)\n");
+    std::printf("test-mongrelkv PASSED (28/28 test suites)\n");
     return 0;
 }

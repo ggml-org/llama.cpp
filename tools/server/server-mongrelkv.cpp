@@ -611,6 +611,141 @@ static bool dequant_q8_0_to_f16_avx2_f16c(const uint8_t * data, size_t n_blocks,
     }
     return true;
 }
+
+__attribute__((target("avx2,f16c")))
+static bool encode_hybrid_kv_q8_0_fused_avx2(
+        const float * src,
+        size_t n_blocks,
+        uint8_t sim_bits,
+        uint8_t * dst,
+        const char * what,
+        std::string & err) {
+    const __m256  sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256i exp_mask  = _mm256_set1_epi32(0x7F800000);
+    const __m256  v_127     = _mm256_set1_ps(127.0f);
+    const __m256  v_n127    = _mm256_set1_ps(-127.0f);
+    const float   qmax_f    = sim_bits == 4u ? 7.0f : 127.0f;
+    const __m256  v_qmax    = _mm256_set1_ps(qmax_f);
+    const __m256  v_nqmax   = _mm256_set1_ps(-qmax_f);
+
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const float * grp = src + b * 32u;
+        uint8_t * out_blk = dst + b * 34u;
+
+        __m256 x0 = _mm256_loadu_ps(grp +  0u);
+        __m256 x1 = _mm256_loadu_ps(grp +  8u);
+        __m256 x2 = _mm256_loadu_ps(grp + 16u);
+        __m256 x3 = _mm256_loadu_ps(grp + 24u);
+
+        {
+            const __m256i b0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x0), exp_mask), exp_mask);
+            const __m256i b1 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x1), exp_mask), exp_mask);
+            const __m256i b2 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x2), exp_mask), exp_mask);
+            const __m256i b3 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x3), exp_mask), exp_mask);
+            const __m256i u  = _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3));
+            if (_mm256_testz_si256(u, u) == 0) {
+                err = std::string(what) + " contains non-finite FP32 value";
+                return false;
+            }
+        }
+
+        __m256 am01 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, x0), _mm256_andnot_ps(sign_mask, x1));
+        __m256 am23 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, x2), _mm256_andnot_ps(sign_mask, x3));
+        __m256 am8  = _mm256_max_ps(am01, am23);
+        __m128 m4   = _mm_max_ps(_mm256_castps256_ps128(am8), _mm256_extractf128_ps(am8, 1));
+        __m128 m2   = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        float amax  = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1)));
+
+        if (amax == 0.0f) {
+            std::memset(out_blk, 0, 34u);
+            continue;
+        }
+
+        if (sim_bits != 0u) {
+            const float  scale = std::max(amax, 1e-8f) / qmax_f;
+            const __m256 vsc   = _mm256_set1_ps(scale);
+
+            const __m256 s0 = _mm256_max_ps(v_nqmax, _mm256_min_ps(v_qmax, _mm256_div_ps(x0, vsc)));
+            const __m256 s1 = _mm256_max_ps(v_nqmax, _mm256_min_ps(v_qmax, _mm256_div_ps(x1, vsc)));
+            const __m256 s2 = _mm256_max_ps(v_nqmax, _mm256_min_ps(v_qmax, _mm256_div_ps(x2, vsc)));
+            const __m256 s3 = _mm256_max_ps(v_nqmax, _mm256_min_ps(v_qmax, _mm256_div_ps(x3, vsc)));
+
+            const __m256i q0 = _mm256_cvttps_epi32(_mm256_round_ps(s0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m256i q1 = _mm256_cvttps_epi32(_mm256_round_ps(s1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m256i q2 = _mm256_cvttps_epi32(_mm256_round_ps(s2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m256i q3 = _mm256_cvttps_epi32(_mm256_round_ps(s3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+
+            x0 = _mm256_mul_ps(_mm256_cvtepi32_ps(q0), vsc);
+            x1 = _mm256_mul_ps(_mm256_cvtepi32_ps(q1), vsc);
+            x2 = _mm256_mul_ps(_mm256_cvtepi32_ps(q2), vsc);
+            x3 = _mm256_mul_ps(_mm256_cvtepi32_ps(q3), vsc);
+
+            {
+                const __m256i b0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x0), exp_mask), exp_mask);
+                const __m256i b1 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x1), exp_mask), exp_mask);
+                const __m256i b2 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x2), exp_mask), exp_mask);
+                const __m256i b3 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(x3), exp_mask), exp_mask);
+                const __m256i u  = _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3));
+                if (_mm256_testz_si256(u, u) == 0) {
+                    err = std::string(what) + " contains non-finite FP32 value";
+                    return false;
+                }
+            }
+
+            am01 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, x0), _mm256_andnot_ps(sign_mask, x1));
+            am23 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, x2), _mm256_andnot_ps(sign_mask, x3));
+            am8  = _mm256_max_ps(am01, am23);
+            m4   = _mm_max_ps(_mm256_castps256_ps128(am8), _mm256_extractf128_ps(am8, 1));
+            m2   = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            amax = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1)));
+            if (amax == 0.0f) {
+                std::memset(out_blk, 0, 34u);
+                continue;
+            }
+        }
+
+        uint16_t sb = mongrelkv_f32_to_f16_bits(amax / 127.0f);
+        if ((sb & 0x7C00u) == 0x7C00u) {
+            err = std::string(what) + " Q8_0 FP16 scale overflowed";
+            return false;
+        }
+        if ((sb & 0x7FFFu) == 0u) {
+            sb = 0x0001u;
+        }
+        const float sc = mongrelkv_f16_to_f32(sb);
+        if (sc > 0.0f) {
+            const __m256 vsc = _mm256_set1_ps(sc);
+            const __m256 s0 = _mm256_max_ps(v_n127, _mm256_min_ps(v_127, _mm256_div_ps(x0, vsc)));
+            const __m256 s1 = _mm256_max_ps(v_n127, _mm256_min_ps(v_127, _mm256_div_ps(x1, vsc)));
+            const __m256 s2 = _mm256_max_ps(v_n127, _mm256_min_ps(v_127, _mm256_div_ps(x2, vsc)));
+            const __m256 s3 = _mm256_max_ps(v_n127, _mm256_min_ps(v_127, _mm256_div_ps(x3, vsc)));
+
+            const __m256i q0 = _mm256_cvttps_epi32(_mm256_round_ps(s0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m256i q1 = _mm256_cvttps_epi32(_mm256_round_ps(s1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m256i q2 = _mm256_cvttps_epi32(_mm256_round_ps(s2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            const __m256i q3 = _mm256_cvttps_epi32(_mm256_round_ps(s3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+
+            const __m128i p01 = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
+            const __m128i p23 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
+            const __m128i p45 = _mm_packs_epi32(_mm256_castsi256_si128(q2), _mm256_extracti128_si256(q2, 1));
+            const __m128i p67 = _mm_packs_epi32(_mm256_castsi256_si128(q3), _mm256_extracti128_si256(q3, 1));
+            const __m128i b0  = _mm_packs_epi16(p01, p23);
+            const __m128i b1  = _mm_packs_epi16(p45, p67);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(out_blk +  2u), b0);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(out_blk + 18u), b1);
+            const __m128i nz = _mm_or_si128(b0, b1);
+            if (_mm_testz_si128(nz, nz) != 0) {
+                sb = 0u;
+            }
+        } else {
+            std::memset(out_blk + 2u, 0, 32u);
+            sb = 0u;
+        }
+        out_blk[0] = static_cast<uint8_t>(sb & 0xFFu);
+        out_blk[1] = static_cast<uint8_t>((sb >> 8) & 0xFFu);
+    }
+    return true;
+}
 #endif // MONGRELKV_HAVE_X86_INTRINSICS
 
 #if MONGRELKV_HAVE_ARM64_INTRINSICS
@@ -1753,17 +1888,6 @@ bool decode_f32_wire_slice(const uint8_t * data, size_t n_elems, std::vector<flo
     return true;
 }
 
-bool encode_f32_wire_slice(const std::vector<float> & src, std::vector<uint8_t> & out, const char * what, std::string & err) {
-    for (float v : src) {
-        if (!std::isfinite(v)) {
-            err = std::string(what) + " contains non-finite FP32 value";
-            return false;
-        }
-        write_f32_le(out, v);
-    }
-    return true;
-}
-
 bool encode_f32_wire_slice_to_buf(const std::vector<float> & src, uint8_t * dst, const char * what, std::string & err) {
     const size_t n = src.size();
     const float * p = src.data();
@@ -1791,35 +1915,14 @@ bool encode_f32_wire_slice_to_buf(const std::vector<float> & src, uint8_t * dst,
     return true;
 }
 
-bool encode_hybrid_kv_to_buf(
+bool encode_hybrid_kv_q8_0_fused_scalar(
         const float * src,
-        size_t n_elems,
-        mongrelkv_hybrid_kv_type kv_type,
+        size_t n_blocks,
+        uint8_t sim_bits,
         uint8_t * dst,
         const char * what,
         std::string & err) {
-    if (kv_type == MONGRELKV_HYBRID_KV_F16) {
-        for (size_t i = 0; i < n_elems; ++i) {
-            if (!std::isfinite(src[i])) {
-                err = std::string(what) + " contains non-finite FP32 value";
-                return false;
-            }
-            const uint16_t bits = mongrelkv_f32_to_f16_bits(src[i]);
-            if ((bits & 0x7C00u) == 0x7C00u) {
-                err = std::string(what) + " FP16 KV overflowed to Inf/NaN";
-                return false;
-            }
-            dst[i * 2u + 0u] = static_cast<uint8_t>(bits & 0xFFu);
-            dst[i * 2u + 1u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
-        }
-        return true;
-    }
-    if (kv_type == MONGRELKV_HYBRID_KV_Q8_0) {
-        if ((n_elems % 32u) != 0) {
-            err = std::string(what) + " Q8_0 element count must be divisible by 32";
-            return false;
-        }
-        const size_t n_blocks = n_elems / 32u;
+    if (sim_bits == 0u) {
         for (size_t b = 0; b < n_blocks; ++b) {
             const float * grp = src + b * 32u;
             uint8_t * out_blk = dst + b * 34u;
@@ -1832,39 +1935,98 @@ bool encode_hybrid_kv_to_buf(
                 }
                 amax = std::max(amax, std::fabs(v));
             }
-            uint16_t sb = 0u;
-            if (amax > 0.0f) {
-                sb = mongrelkv_f32_to_f16_bits(amax / 127.0f);
-                if ((sb & 0x7C00u) == 0x7C00u) {
-                    err = std::string(what) + " Q8_0 FP16 scale overflowed";
-                    return false;
+            if (amax == 0.0f) {
+                std::memset(out_blk, 0, 34u);
+                continue;
+            }
+            uint16_t sb = mongrelkv_f32_to_f16_bits(amax / 127.0f);
+            if ((sb & 0x7C00u) == 0x7C00u) {
+                err = std::string(what) + " Q8_0 FP16 scale overflowed";
+                return false;
+            }
+            if ((sb & 0x7FFFu) == 0u) {
+                sb = 0x0001u;
+            }
+            const float sc = mongrelkv_f16_to_f32(sb);
+            bool any_nz = false;
+            for (size_t j = 0; j < 32u; ++j) {
+                const float scaled = sc > 0.0f ? std::clamp(grp[j] / sc, -127.0f, 127.0f) : 0.0f;
+                const long qv = std::clamp<long>(round_ties_to_even_f32(scaled), -127L, 127L);
+                out_blk[2u + j] = static_cast<uint8_t>(static_cast<int8_t>(qv));
+                if (qv != 0) {
+                    any_nz = true;
                 }
-                if ((sb & 0x7FFFu) == 0u) {
-                    sb = 0x0001u;
-                }
-                const float sc = mongrelkv_f16_to_f32(sb);
-                bool any_nz = false;
-                for (size_t j = 0; j < 32u; ++j) {
-                    const float scaled = sc > 0.0f ? std::clamp(grp[j] / sc, -127.0f, 127.0f) : 0.0f;
-                    const long qv = std::clamp<long>(round_ties_to_even_f32(scaled), -127L, 127L);
-                    out_blk[2u + j] = static_cast<uint8_t>(static_cast<int8_t>(qv));
-                    if (qv != 0) {
-                        any_nz = true;
-                    }
-                }
-                if (!any_nz) {
-                    sb = 0u;
-                }
-            } else {
-                std::memset(out_blk + 2u, 0, 32u);
+            }
+            if (!any_nz) {
+                sb = 0u;
             }
             out_blk[0] = static_cast<uint8_t>(sb & 0xFFu);
             out_blk[1] = static_cast<uint8_t>((sb >> 8) & 0xFFu);
         }
         return true;
     }
-    err = std::string(what) + " unsupported hybrid KV type";
-    return false;
+
+    const long  qmax   = (1L << (sim_bits - 1u)) - 1L;
+    const float qmax_f = static_cast<float>(qmax);
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const float * grp = src + b * 32u;
+        uint8_t * out_blk = dst + b * 34u;
+        float amax = 0.0f;
+        for (size_t j = 0; j < 32u; ++j) {
+            const float v = grp[j];
+            if (!std::isfinite(v)) {
+                err = std::string(what) + " contains non-finite FP32 value";
+                return false;
+            }
+            amax = std::max(amax, std::fabs(v));
+        }
+        if (amax == 0.0f) {
+            std::memset(out_blk, 0, 34u);
+            continue;
+        }
+        const float scale = std::max(amax, 1e-8f) / qmax_f;
+        float rec[32];
+        float amax2 = 0.0f;
+        for (size_t j = 0; j < 32u; ++j) {
+            const float scaled = std::clamp(grp[j] / scale, -qmax_f, qmax_f);
+            const long  q      = std::clamp<long>(round_ties_to_even_f32(scaled), -qmax, qmax);
+            const float r      = static_cast<float>(q) * scale;
+            if (!std::isfinite(r)) {
+                err = std::string(what) + " contains non-finite FP32 value";
+                return false;
+            }
+            rec[j] = r;
+            amax2  = std::max(amax2, std::fabs(r));
+        }
+        if (amax2 == 0.0f) {
+            std::memset(out_blk, 0, 34u);
+            continue;
+        }
+        uint16_t sb = mongrelkv_f32_to_f16_bits(amax2 / 127.0f);
+        if ((sb & 0x7C00u) == 0x7C00u) {
+            err = std::string(what) + " Q8_0 FP16 scale overflowed";
+            return false;
+        }
+        if ((sb & 0x7FFFu) == 0u) {
+            sb = 0x0001u;
+        }
+        const float sc = mongrelkv_f16_to_f32(sb);
+        bool any_nz = false;
+        for (size_t j = 0; j < 32u; ++j) {
+            const float scaled = sc > 0.0f ? std::clamp(rec[j] / sc, -127.0f, 127.0f) : 0.0f;
+            const long  qv     = std::clamp<long>(round_ties_to_even_f32(scaled), -127L, 127L);
+            out_blk[2u + j] = static_cast<uint8_t>(static_cast<int8_t>(qv));
+            if (qv != 0) {
+                any_nz = true;
+            }
+        }
+        if (!any_nz) {
+            sb = 0u;
+        }
+        out_blk[0] = static_cast<uint8_t>(sb & 0xFFu);
+        out_blk[1] = static_cast<uint8_t>((sb >> 8) & 0xFFu);
+    }
+    return true;
 }
 
 bool encode_recurrent_state_to_buf(
@@ -2297,78 +2459,6 @@ bool decode_hybrid_kv_to_f32(
         std::string & err) {
     out.resize(n_elems);
     return decode_hybrid_kv_range_to_f32(data, 0u, n_elems, kv_type, out.data(), what, err);
-}
-
-bool encode_hybrid_kv_from_f32(
-        const float * src,
-        size_t n_elems,
-        mongrelkv_hybrid_kv_type kv_type,
-        std::vector<uint8_t> & out,
-        const char * what,
-        std::string & err) {
-    for (size_t i = 0; i < n_elems; ++i) {
-        if (!std::isfinite(src[i])) {
-            err = std::string(what) + " contains non-finite FP32 value";
-            return false;
-        }
-    }
-    if (kv_type == MONGRELKV_HYBRID_KV_F16) {
-        for (size_t i = 0; i < n_elems; ++i) {
-            const uint16_t bits = mongrelkv_f32_to_f16_bits(src[i]);
-            if ((bits & 0x7C00u) == 0x7C00u) {
-                err = std::string(what) + " FP16 KV overflowed to Inf/NaN";
-                return false;
-            }
-            write_u16_le(out, bits);
-        }
-        return true;
-    }
-    if (kv_type == MONGRELKV_HYBRID_KV_Q8_0) {
-        if ((n_elems % 32u) != 0) {
-            err = std::string(what) + " Q8_0 element count must be divisible by 32";
-            return false;
-        }
-        const size_t n_blocks = n_elems / 32u;
-        for (size_t b = 0; b < n_blocks; ++b) {
-            const float * grp = src + b * 32u;
-            float amax = 0.0f;
-            for (size_t j = 0; j < 32u; ++j) {
-                amax = std::max(amax, std::fabs(grp[j]));
-            }
-            uint16_t sb = 0u;
-            int8_t codes[32] = {};
-            if (amax > 0.0f) {
-                sb = mongrelkv_f32_to_f16_bits(amax / 127.0f);
-                if ((sb & 0x7C00u) == 0x7C00u) {
-                    err = std::string(what) + " Q8_0 FP16 scale overflowed";
-                    return false;
-                }
-                if ((sb & 0x7FFFu) == 0u) {
-                    sb = 0x0001u;
-                }
-                const float sc = mongrelkv_f16_to_f32(sb);
-                bool any_nz = false;
-                for (size_t j = 0; j < 32u; ++j) {
-                    const float scaled = sc > 0.0f ? std::clamp(grp[j] / sc, -127.0f, 127.0f) : 0.0f;
-                    const long qv = std::clamp<long>(round_ties_to_even_f32(scaled), -127L, 127L);
-                    codes[j] = static_cast<int8_t>(qv);
-                    if (qv != 0) {
-                        any_nz = true;
-                    }
-                }
-                if (!any_nz) {
-                    sb = 0u;
-                }
-            }
-            write_u16_le(out, sb);
-            for (size_t j = 0; j < 32u; ++j) {
-                out.push_back(static_cast<uint8_t>(codes[j]));
-            }
-        }
-        return true;
-    }
-    err = std::string(what) + " unsupported hybrid KV type";
-    return false;
 }
 
 bool parse_hybrid_envelope(
@@ -3149,6 +3239,108 @@ bool mongrelkv_quantize_group32_inplace(
         }
     }
     return true;
+}
+
+bool mongrelkv_encode_hybrid_kv_fused(
+        const float * src,
+        size_t n_elems,
+        uint32_t head_dim,
+        mongrelkv_hybrid_kv_type kv_type,
+        uint8_t sim_bits,
+        uint8_t * dst,
+        const char * what,
+        std::string & err,
+        bool force_scalar) {
+    if (!what) {
+        what = "hybrid KV";
+    }
+    if ((!src || !dst) && n_elems > 0u) {
+        err = std::string(what) + " null buffer pointer";
+        return false;
+    }
+    if (sim_bits != 0u) {
+        if ((sim_bits != 4u && sim_bits != 8u) ||
+            head_dim == 0u || (head_dim % 32u) != 0u || (n_elems % 32u) != 0u) {
+            err = "unaligned KV or unsupported precision for group32 quantization";
+            return false;
+        }
+    }
+    if (kv_type == MONGRELKV_HYBRID_KV_F16) {
+        if (sim_bits == 0u) {
+            for (size_t i = 0; i < n_elems; ++i) {
+                if (!std::isfinite(src[i])) {
+                    err = std::string(what) + " contains non-finite FP32 value";
+                    return false;
+                }
+                const uint16_t bits = mongrelkv_f32_to_f16_bits(src[i]);
+                if ((bits & 0x7C00u) == 0x7C00u) {
+                    err = std::string(what) + " FP16 KV overflowed to Inf/NaN";
+                    return false;
+                }
+                dst[i * 2u + 0u] = static_cast<uint8_t>(bits & 0xFFu);
+                dst[i * 2u + 1u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+            }
+            return true;
+        }
+        const long  qmax     = (1L << (sim_bits - 1u)) - 1L;
+        const float qmax_f   = static_cast<float>(qmax);
+        const size_t n_groups = n_elems / 32u;
+        for (size_t g = 0; g < n_groups; ++g) {
+            const float * grp = src + g * 32u;
+            uint8_t * out_grp = dst + g * 64u;
+            float amax = 0.0f;
+            for (size_t j = 0; j < 32u; ++j) {
+                const float v = grp[j];
+                if (!std::isfinite(v)) {
+                    err = std::string(what) + " contains non-finite FP32 value";
+                    return false;
+                }
+                amax = std::max(amax, std::fabs(v));
+            }
+            if (amax == 0.0f) {
+                std::memset(out_grp, 0, 64u);
+                continue;
+            }
+            const float scale = std::max(amax, 1e-8f) / qmax_f;
+            for (size_t j = 0; j < 32u; ++j) {
+                const float scaled = std::clamp(grp[j] / scale, -qmax_f, qmax_f);
+                const long  q      = std::clamp<long>(round_ties_to_even_f32(scaled), -qmax, qmax);
+                const float r      = static_cast<float>(q) * scale;
+                if (!std::isfinite(r)) {
+                    err = std::string(what) + " contains non-finite FP32 value";
+                    return false;
+                }
+                const uint16_t bits = mongrelkv_f32_to_f16_bits(r);
+                if ((bits & 0x7C00u) == 0x7C00u) {
+                    err = std::string(what) + " FP16 KV overflowed to Inf/NaN";
+                    return false;
+                }
+                out_grp[j * 2u + 0u] = static_cast<uint8_t>(bits & 0xFFu);
+                out_grp[j * 2u + 1u] = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+            }
+        }
+        return true;
+    }
+    if (kv_type == MONGRELKV_HYBRID_KV_Q8_0) {
+        if ((n_elems % 32u) != 0u) {
+            err = std::string(what) + " Q8_0 element count must be divisible by 32";
+            return false;
+        }
+        const size_t n_blocks = n_elems / 32u;
+        if (n_blocks == 0u) {
+            return true;
+        }
+#if MONGRELKV_HAVE_X86_INTRINSICS
+        if (!force_scalar && has_x86_avx2_f16c()) {
+            return encode_hybrid_kv_q8_0_fused_avx2(src, n_blocks, sim_bits, dst, what, err);
+        }
+#else
+        (void) force_scalar;
+#endif
+        return encode_hybrid_kv_q8_0_fused_scalar(src, n_blocks, sim_bits, dst, what, err);
+    }
+    err = std::string(what) + " unsupported hybrid KV type";
+    return false;
 }
 
 bool mongrelkv_encode_recurrent_state(
@@ -3980,6 +4172,23 @@ bool mongrelkv_chsp_encode(
         err = "CHSP encode input vector counts mismatch header";
         return false;
     }
+    if ((!inp.attn_k_sim_bits.empty() && inp.attn_k_sim_bits.size() != inp.header.n_attn) ||
+        (!inp.attn_v_sim_bits.empty() && inp.attn_v_sim_bits.size() != inp.header.n_attn)) {
+        err = "CHSP encode sim_bits vector counts mismatch n_attn";
+        return false;
+    }
+    for (uint32_t i = 0; i < inp.header.n_attn; ++i) {
+        const uint8_t kb = inp.attn_k_sim_bits.empty() ? 0u : inp.attn_k_sim_bits[i];
+        const uint8_t vb = inp.attn_v_sim_bits.empty() ? 0u : inp.attn_v_sim_bits[i];
+        if ((kb != 0u && kb != 4u && kb != 8u) || (vb != 0u && vb != 4u && vb != 8u)) {
+            err = "CHSP encode unsupported group32 sim_bits";
+            return false;
+        }
+        if ((kb != 0u || vb != 0u) && (inp.header.head_dim == 0u || (inp.header.head_dim % 32u) != 0u)) {
+            err = "CHSP encode unaligned head_dim for group32 simulation";
+            return false;
+        }
+    }
 
     // Enforce configured expanded FP32 ceiling upfront before encoding payload.
     const size_t max_blob    = mongrelkv_max_blob_bytes();
@@ -4024,14 +4233,49 @@ bool mongrelkv_chsp_encode(
     fh.insert(fh.end(), h.position_contract.begin(), h.position_contract.end());
     fh.insert(fh.end(), h.layer_pattern.begin(), h.layer_pattern.end());
 
-    std::vector<uint8_t> payload;
+    size_t conv_wire_bytes = 0, ssm_wire_bytes = 0, last_hidden_wire_bytes = 0;
+    if (!checked_byte_len({conv_el, 4u}, max_blob, conv_wire_bytes) ||
+        !hybrid_rec_encoded_bytes(ssm_el, inp.rec_quant, ssm_wire_bytes) ||
+        !checked_byte_len({h.hidden, 4u}, max_blob, last_hidden_wire_bytes)) {
+        err = "CHSP encode wire size overflow";
+        return false;
+    }
+
+    size_t header_bytes = 0;
+    if (add_overflow(MONGRELKV_HYBRID_ENVELOPE_BYTES, fh.size(), header_bytes) ||
+        header_bytes > std::numeric_limits<uint32_t>::max()) {
+        err = "CHSP encoded header size overflow";
+        return false;
+    }
+
+    struct chsp_enc_task {
+        enum kind_t { MAMBA_CONV, MAMBA_SSM, ATTN_K, ATTN_V } kind;
+        uint32_t idx;
+        size_t   elem_off;
+        size_t   elem_cnt;
+        size_t   out_off;
+    };
+    std::vector<chsp_enc_task> tasks;
+    tasks.reserve(static_cast<size_t>(h.n_mamba) * 2u + static_cast<size_t>(h.n_attn) * 2u);
+
+    size_t pay_off = 0;
+    auto push_task_and_adv = [&](chsp_enc_task::kind_t kind, uint32_t idx, size_t elem_off, size_t elem_cnt, size_t bytes) -> bool {
+        size_t out_off = 0;
+        if (add_overflow(header_bytes, pay_off, out_off) || add_overflow(pay_off, bytes, pay_off)) {
+            err = "CHSP encoded payload size overflow";
+            return false;
+        }
+        tasks.push_back({kind, idx, elem_off, elem_cnt, out_off});
+        return true;
+    };
+
     for (uint32_t i = 0; i < h.n_mamba; ++i) {
         if (inp.mamba_conv_f32[i].size() != conv_el || inp.mamba_ssm_f32[i].size() != ssm_el) {
             err = "CHSP encode mamba layer element count mismatch";
             return false;
         }
-        if (!encode_f32_wire_slice(inp.mamba_conv_f32[i], payload, "CHSP conv_state", err) ||
-            !mongrelkv_encode_recurrent_state(inp.mamba_ssm_f32[i].data(), ssm_el, inp.rec_quant, payload, err)) {
+        if (!push_task_and_adv(chsp_enc_task::MAMBA_CONV, i, 0u, conv_el, conv_wire_bytes) ||
+            !push_task_and_adv(chsp_enc_task::MAMBA_SSM,  i, 0u, ssm_el,  ssm_wire_bytes)) {
             return false;
         }
     }
@@ -4044,20 +4288,77 @@ bool mongrelkv_chsp_encode(
             err = "CHSP encode attention KV element count mismatch";
             return false;
         }
-        if (!encode_hybrid_kv_from_f32(inp.attn_k_f32[i].data(), attn_elems, h.kv_type, payload, "CHSP attn K", err) ||
-            !encode_hybrid_kv_from_f32(inp.attn_v_f32[i].data(), attn_elems, h.kv_type, payload, "CHSP attn V", err)) {
-            return false;
+        for (int kv_idx = 0; kv_idx < 2; ++kv_idx) {
+            const auto kind = kv_idx == 0 ? chsp_enc_task::ATTN_K : chsp_enc_task::ATTN_V;
+            size_t off = 0;
+            size_t bytes_accum = 0;
+            while (off < attn_elems) {
+                const size_t cnt = std::min(MONGRELKV_PARALLEL_CHUNK_ELEMS, attn_elems - off);
+                const size_t chunk_bytes = (h.kv_type == MONGRELKV_HYBRID_KV_Q8_0) ? ((cnt / 32u) * 34u) : (cnt * 2u);
+                if (!push_task_and_adv(kind, i, off, cnt, chunk_bytes)) {
+                    return false;
+                }
+                off         += cnt;
+                bytes_accum += chunk_bytes;
+            }
+            if (bytes_accum != attn_bytes) {
+                err = "CHSP encode attention KV byte size mismatch";
+                return false;
+            }
         }
     }
-    if (!encode_f32_wire_slice(inp.last_hidden_f32, payload, "CHSP last_hidden", err)) {
+
+    size_t last_hidden_off = 0;
+    if (add_overflow(header_bytes, pay_off, last_hidden_off) ||
+        add_overflow(pay_off, last_hidden_wire_bytes, pay_off)) {
+        err = "CHSP encoded payload size overflow";
         return false;
     }
 
-    size_t header_bytes = 0, total = 0;
-    if (add_overflow(MONGRELKV_HYBRID_ENVELOPE_BYTES, fh.size(), header_bytes) ||
-        add_overflow(header_bytes, payload.size(), total) ||
+    size_t total = 0;
+    if (add_overflow(header_bytes, pay_off, total) ||
+        pay_off > std::numeric_limits<uint32_t>::max() ||
         total > max_blob) {
         err = "CHSP encoded page exceeds maximum blob size limit";
+        return false;
+    }
+
+    out_blob.resize(total);
+    uint8_t * base = out_blob.data();
+    std::memcpy(base + MONGRELKV_HYBRID_ENVELOPE_BYTES, fh.data(), fh.size());
+
+    const size_t total_work =
+            static_cast<size_t>(h.n_attn) * 2u * attn_elems +
+            static_cast<size_t>(h.n_mamba) * ssm_el;
+    const size_t n_threads = mongrelkv_worker_threads(tasks.size(), total_work);
+    const bool enc_ok = parallel_for_tasks(tasks.size(), n_threads, [&](size_t ti, std::string & lerr) -> bool {
+        const auto & t = tasks[ti];
+        uint8_t * dst  = base + t.out_off;
+        switch (t.kind) {
+            case chsp_enc_task::MAMBA_CONV:
+                return encode_f32_wire_slice_to_buf(inp.mamba_conv_f32[t.idx], dst, "CHSP conv_state", lerr);
+            case chsp_enc_task::MAMBA_SSM:
+                return encode_recurrent_state_to_buf(inp.mamba_ssm_f32[t.idx].data(), ssm_el, inp.rec_quant, dst, lerr);
+            case chsp_enc_task::ATTN_K: {
+                const uint8_t sb = inp.attn_k_sim_bits.empty() ? 0u : inp.attn_k_sim_bits[t.idx];
+                return mongrelkv_encode_hybrid_kv_fused(
+                        inp.attn_k_f32[t.idx].data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, sb, dst, "CHSP attn K", lerr);
+            }
+            case chsp_enc_task::ATTN_V: {
+                const uint8_t sb = inp.attn_v_sim_bits.empty() ? 0u : inp.attn_v_sim_bits[t.idx];
+                return mongrelkv_encode_hybrid_kv_fused(
+                        inp.attn_v_f32[t.idx].data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, sb, dst, "CHSP attn V", lerr);
+            }
+        }
+        return false;
+    }, err);
+    if (!enc_ok) {
+        out_blob.clear();
+        return false;
+    }
+
+    if (!encode_f32_wire_slice_to_buf(inp.last_hidden_f32, base + last_hidden_off, "CHSP last_hidden", err)) {
+        out_blob.clear();
         return false;
     }
 
@@ -4066,13 +4367,13 @@ bool mongrelkv_chsp_encode(
     env.version       = ver;
     env.flags         = flags;
     env.header_bytes  = static_cast<uint32_t>(header_bytes);
-    env.payload_bytes = static_cast<uint32_t>(payload.size());
+    env.payload_bytes = static_cast<uint32_t>(pay_off);
     env.rec_quant     = inp.rec_quant;
 
-    out_blob.reserve(total);
-    write_hybrid_envelope(out_blob, env);
-    out_blob.insert(out_blob.end(), fh.begin(), fh.end());
-    out_blob.insert(out_blob.end(), payload.begin(), payload.end());
+    std::vector<uint8_t> env_bytes;
+    env_bytes.reserve(MONGRELKV_HYBRID_ENVELOPE_BYTES);
+    write_hybrid_envelope(env_bytes, env);
+    std::memcpy(base, env_bytes.data(), env_bytes.size());
     return true;
 }
 
@@ -4513,6 +4814,21 @@ bool mongrelkv_mhsp_encode(
         if ((r.presence & MONGRELKV_MHSP_PRESENCE_GDN) != 0u) {
             ++n_gdn_state_rows;
         }
+        if (l.k_sim_bits != 0u || l.v_sim_bits != 0u) {
+            if ((r.presence & MONGRELKV_MHSP_PRESENCE_KV) == 0u) {
+                err = "MHSP encode sim_bits set on non-KV layer";
+                return false;
+            }
+            if ((l.k_sim_bits != 0u && l.k_sim_bits != 4u && l.k_sim_bits != 8u) ||
+                (l.v_sim_bits != 0u && l.v_sim_bits != 4u && l.v_sim_bits != 8u)) {
+                err = "MHSP encode unsupported group32 sim_bits";
+                return false;
+            }
+            if (h.head_dim == 0u || (h.head_dim % 32u) != 0u) {
+                err = "MHSP encode unaligned head_dim for group32 simulation";
+                return false;
+            }
+        }
     }
     if (qsa_rows != h.n_qsa || gdn_rows != h.n_gdn || mtp_rows != static_cast<uint32_t>(h.has_mtp)) {
         err = "MHSP encode layer row counts mismatch header";
@@ -4561,6 +4877,8 @@ bool mongrelkv_mhsp_encode(
     struct mhsp_enc_task {
         enum kind_t { KV_K, KV_V, IDX_RING, IDX_POOL, GDN_CONV, GDN_STATE } kind;
         size_t layer_idx;
+        size_t elem_off;
+        size_t elem_cnt;
         size_t out_off;
     };
     std::vector<mhsp_enc_task> tasks;
@@ -4575,6 +4893,15 @@ bool mongrelkv_mhsp_encode(
         }
         return true;
     };
+    auto push_task_and_adv = [&](mhsp_enc_task::kind_t kind, size_t li, size_t elem_off, size_t elem_cnt, size_t bytes) -> bool {
+        size_t out_off = 0;
+        if (add_overflow(header_bytes, pay_off, out_off) || !adv_pay(bytes)) {
+            err = "MHSP encoded payload size overflow";
+            return false;
+        }
+        tasks.push_back({kind, li, elem_off, elem_cnt, out_off});
+        return true;
+    };
 
     for (size_t li = 0; li < inp.layers.size(); ++li) {
         const auto & l = inp.layers[li];
@@ -4583,13 +4910,23 @@ bool mongrelkv_mhsp_encode(
                 err = "MHSP encode KV element count mismatch";
                 return false;
             }
-            tasks.push_back({mhsp_enc_task::KV_K, li, header_bytes + pay_off});
-            if (!adv_pay(kv_bytes)) {
-                return false;
-            }
-            tasks.push_back({mhsp_enc_task::KV_V, li, header_bytes + pay_off});
-            if (!adv_pay(kv_bytes)) {
-                return false;
+            for (int kv_idx = 0; kv_idx < 2; ++kv_idx) {
+                const auto kind = kv_idx == 0 ? mhsp_enc_task::KV_K : mhsp_enc_task::KV_V;
+                size_t off = 0;
+                size_t bytes_accum = 0;
+                while (off < kv_elems) {
+                    const size_t cnt = std::min(MONGRELKV_PARALLEL_CHUNK_ELEMS, kv_elems - off);
+                    const size_t chunk_bytes = (h.kv_type == MONGRELKV_HYBRID_KV_Q8_0) ? ((cnt / 32u) * 34u) : (cnt * 2u);
+                    if (!push_task_and_adv(kind, li, off, cnt, chunk_bytes)) {
+                        return false;
+                    }
+                    off         += cnt;
+                    bytes_accum += chunk_bytes;
+                }
+                if (bytes_accum != kv_bytes) {
+                    err = "MHSP encode KV byte size mismatch";
+                    return false;
+                }
             }
         }
     }
@@ -4607,12 +4944,8 @@ bool mongrelkv_mhsp_encode(
                 err = "MHSP encode indexer size overflow";
                 return false;
             }
-            tasks.push_back({mhsp_enc_task::IDX_RING, li, header_bytes + pay_off});
-            if (!adv_pay(rb)) {
-                return false;
-            }
-            tasks.push_back({mhsp_enc_task::IDX_POOL, li, header_bytes + pay_off});
-            if (!adv_pay(pb)) {
+            if (!push_task_and_adv(mhsp_enc_task::IDX_RING, li, 0u, ring_el, rb) ||
+                !push_task_and_adv(mhsp_enc_task::IDX_POOL, li, 0u, pooled_el, pb)) {
                 return false;
             }
         }
@@ -4629,8 +4962,7 @@ bool mongrelkv_mhsp_encode(
                 err = "MHSP encode GDN conv size overflow";
                 return false;
             }
-            tasks.push_back({mhsp_enc_task::GDN_CONV, li, header_bytes + pay_off});
-            if (!adv_pay(cb)) {
+            if (!push_task_and_adv(mhsp_enc_task::GDN_CONV, li, 0u, conv_el, cb)) {
                 return false;
             }
         }
@@ -4639,8 +4971,7 @@ bool mongrelkv_mhsp_encode(
                 err = "MHSP encode GDN state element count mismatch";
                 return false;
             }
-            tasks.push_back({mhsp_enc_task::GDN_STATE, li, header_bytes + pay_off});
-            if (!adv_pay(state_wire_bytes)) {
+            if (!push_task_and_adv(mhsp_enc_task::GDN_STATE, li, 0u, state_el, state_wire_bytes)) {
                 return false;
             }
         }
@@ -4667,7 +4998,9 @@ bool mongrelkv_mhsp_encode(
     }
 
     size_t total = 0;
-    if (add_overflow(header_bytes, pay_off, total) || total > max_blob) {
+    if (add_overflow(header_bytes, pay_off, total) ||
+        pay_off > std::numeric_limits<uint32_t>::max() ||
+        total > max_blob) {
         err = "MHSP encoded page exceeds maximum blob size limit";
         return false;
     }
@@ -4726,9 +5059,11 @@ bool mongrelkv_mhsp_encode(
         uint8_t * dst  = base + t.out_off;
         switch (t.kind) {
             case mhsp_enc_task::KV_K:
-                return encode_hybrid_kv_to_buf(l.k_f32.data(), kv_elems, h.kv_type, dst, "MHSP QSA K", lerr);
+                return mongrelkv_encode_hybrid_kv_fused(
+                        l.k_f32.data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, l.k_sim_bits, dst, "MHSP QSA K", lerr);
             case mhsp_enc_task::KV_V:
-                return encode_hybrid_kv_to_buf(l.v_f32.data(), kv_elems, h.kv_type, dst, "MHSP QSA V", lerr);
+                return mongrelkv_encode_hybrid_kv_fused(
+                        l.v_f32.data() + t.elem_off, t.elem_cnt, h.head_dim, h.kv_type, l.v_sim_bits, dst, "MHSP QSA V", lerr);
             case mhsp_enc_task::IDX_RING:
                 return encode_f32_wire_slice_to_buf(l.idx_ring_f32, dst, "MHSP indexer ring", lerr);
             case mhsp_enc_task::IDX_POOL:
@@ -10215,13 +10550,11 @@ bool mongrelkv_extract_from_context(
             return false;
         }
         if (apply_k8v4_l5k4v8) {
+            enc.attn_k_sim_bits.resize(attn_l.size());
+            enc.attn_v_sim_bits.resize(attn_l.size());
             for (size_t i = 0; i < attn_l.size(); ++i) {
-                const int k_bits = (attn_l[i] == 5u) ? 4 : 8;
-                const int v_bits = (attn_l[i] == 5u) ? 8 : 4;
-                if (!mongrelkv_quantize_group32_inplace(enc.attn_k_f32[i].data(), kv_elems, head_dim, k_bits, err) ||
-                    !mongrelkv_quantize_group32_inplace(enc.attn_v_f32[i].data(), kv_elems, head_dim, v_bits, err)) {
-                    return false;
-                }
+                enc.attn_k_sim_bits[i] = (attn_l[i] == 5u) ? 4u : 8u;
+                enc.attn_v_sim_bits[i] = (attn_l[i] == 5u) ? 8u : 4u;
             }
         }
         if (!mongrelkv_chsp_encode(enc, out_blob, err)) {
@@ -10416,37 +10749,28 @@ bool mongrelkv_extract_from_context(
         return false;
     }
 
-    // Permute GGUF-tiled GDN states in-place to canonical HF order and apply QSA group32 quantization in parallel.
-    struct mhsp_post_task {
-        enum kind_t { GDN_PERM, QSA_K, QSA_V } kind;
-        uint32_t il;
-        int bits;
-    };
-    std::vector<mhsp_post_task> post_tasks;
-    post_tasks.reserve(n_layer + attn_l.size());
+    // Permute GGUF-tiled GDN states in-place to canonical HF order in parallel;
+    // QSA group-32 K4/V8 simulation is fused directly into mongrelkv_mhsp_encode() Q8_0 wire encoding.
+    std::vector<uint32_t> gdn_perm_layers;
+    gdn_perm_layers.reserve(recr_l.size());
     for (uint32_t il = 0; il < n_layer; ++il) {
-        const auto & le = enc.layers[il];
+        auto & le = enc.layers[il];
         if (le.row.layer_type == MONGRELKV_MHSP_LAYER_GDN) {
-            post_tasks.push_back({mhsp_post_task::GDN_PERM, il, 0});
+            gdn_perm_layers.push_back(il);
         } else if (le.row.layer_type == MONGRELKV_MHSP_LAYER_QSA && apply_k4v8_l35q8) {
-            post_tasks.push_back({mhsp_post_task::QSA_K, il, (il == 35u) ? 8 : 4});
-            post_tasks.push_back({mhsp_post_task::QSA_V, il, 8});
+            le.k_sim_bits = (il == 35u) ? 8u : 4u;
+            le.v_sim_bits = 8u;
         }
     }
-    const size_t n_post_threads = mongrelkv_worker_threads(post_tasks.size(), total_layer_work);
-    if (!parallel_for_tasks(post_tasks.size(), n_post_threads, [&](size_t ti, std::string & lerr) -> bool {
-        const auto & pt = post_tasks[ti];
-        auto & le = enc.layers[pt.il];
-        if (pt.kind == mhsp_post_task::GDN_PERM) {
-            return mongrelkv_gdn_permute_conv_v_channels(
-                           le.gdn_conv_f32.data(), le.gdn_conv_f32.data(),
-                           gdn_dconv, gdn_nk, gdn_nv, gdn_dk, gdn_dv, /*hf_to_gguf=*/false, lerr) &&
-                   mongrelkv_gdn_permute_v_heads(
-                           le.gdn_state_f32.data(), le.gdn_state_f32.data(),
-                           gdn_nk, gdn_nv, gdn_dk, gdn_dv, /*hf_to_gguf=*/false, lerr);
-        }
-        float * buf = (pt.kind == mhsp_post_task::QSA_K) ? le.k_f32.data() : le.v_f32.data();
-        return mongrelkv_quantize_group32_inplace(buf, kv_elems, head_dim, pt.bits, lerr);
+    const size_t n_perm_threads = mongrelkv_worker_threads(gdn_perm_layers.size(), recr_l.size() * s_elems);
+    if (!parallel_for_tasks(gdn_perm_layers.size(), n_perm_threads, [&](size_t ti, std::string & lerr) -> bool {
+        auto & le = enc.layers[gdn_perm_layers[ti]];
+        return mongrelkv_gdn_permute_conv_v_channels(
+                       le.gdn_conv_f32.data(), le.gdn_conv_f32.data(),
+                       gdn_dconv, gdn_nk, gdn_nv, gdn_dk, gdn_dv, /*hf_to_gguf=*/false, lerr) &&
+               mongrelkv_gdn_permute_v_heads(
+                       le.gdn_state_f32.data(), le.gdn_state_f32.data(),
+                       gdn_nk, gdn_nv, gdn_dk, gdn_dv, /*hf_to_gguf=*/false, lerr);
     }, err)) {
         return false;
     }
