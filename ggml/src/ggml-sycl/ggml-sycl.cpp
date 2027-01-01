@@ -4082,8 +4082,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                         scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                              /*num_src=*/2, " : converting src1 to Q8_1");
                         try {
-                            quantize_row_q8_1_sycl<quantize_q8_1>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
-                                                                  src1_padded_col_size, stream);
+                            quantize_row_q8_1_sycl<quantize_f>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
+                                                               src1_padded_col_size, stream);
                         } catch (const sycl::exception & exc) {
                             std::cerr << "Quantize_row_q8_1_sycl error" << exc.what()
                                       << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
@@ -5221,11 +5221,19 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     size_t nrows = src0->ne[1];
     size_t size = ggml_nbytes(src0);
 
-    // MoE expert weights are addressed per expert via nb[2], so each slice must
+    // MoE expert weights and grouped weights are addressed per slice via nb[2], so each slice must
     // remain self-contained after reorder.
     if (src0->ne[2] > 1) {
         GGML_ASSERT((size_t) size == (size_t) src0->ne[2] * src0->nb[2]);
         switch (src0->type) {
+            case GGML_TYPE_Q4_0:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) {
+                    return reorder_qw_q4_0(x, ncols, nrows, n, 0, stream);
+                });
+            case GGML_TYPE_IQ4_NL:
+                return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2], [&](uint8_t * x, size_t n) {
+                    return reorder_qw_iq4<block_iq4_nl>(x, n, stream);
+                });
             case GGML_TYPE_Q8_0:
                 return reorder_qw_q8_0_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q2_K:
@@ -5297,13 +5305,21 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     }
 }
 
+// A matrix per group, each with its own activation, e.g. attn_output_a of deepseek4. Each group is reordered on its own.
+// The reorder kernels load 4-byte words, so each group has to start at a multiple of 4.
+static bool is_grouped_weight(const ggml_tensor * src0, const ggml_tensor * src1) {
+    return src0->ne[2] > 1 && src0->ne[3] == 1 && src1->ne[2] == src0->ne[2] && src1->ne[3] == 1 &&
+           ggml_is_contiguous(src0) && src0->nb[2] % 4 == 0;
+}
+
 static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
     return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
            ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
            dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
            // ne[1] <= 8 so multi-column decode (spec / MTP verify) also bootstraps the reorder;
            // all reorderable types have a _switch_ncols kernel.
-           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
+           dst->src[1]->ne[1] <= 8 &&
+           ((dst->src[1]->ne[2] == 1 && dst->src[1]->ne[3] == 1) || is_grouped_weight(dst->src[0], dst->src[1]));
 }
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
