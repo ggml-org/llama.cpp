@@ -55,13 +55,24 @@ static __device__ __forceinline__ const ggml_cuda_mmvq_group_args & ggml_cuda_mm
     return group;
 }
 
+// In a partial block, reuse the last weight row for results that will not be written.
+template <int rows_per_block>
+static __device__ __forceinline__ void ggml_cuda_mmvq_row_offsets(
+        uint32_t (&offsets)[rows_per_block], uint32_t base, uint32_t row0, uint32_t nrows, uint32_t stride) {
+    offsets[0] = base + row0*stride;
+#pragma unroll
+    for (int i = 1; i < rows_per_block; ++i) {
+        offsets[i] = base + min(row0 + i, nrows - 1)*stride;
+    }
+}
+
 // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
 // For a group launch, group holds the ggml_cuda_mmvq_group_args (one weight type, 2D src1, F32 dst, no fusion, ids, channels or samples), otherwise it is empty.
 template <ggml_type type, int ncols_dst, bool has_fusion, ggml_cuda_mmvq_k_mode k_mode = GGML_CUDA_MMVQ_K_DEFAULT, typename... group_t>
 __launch_bounds__(ggml_cuda_mmvq_get_nthreads(type, ncols_dst, k_mode), ggml_cuda_mmvq_get_occupancy(type, ncols_dst, k_mode))
 static __global__ void ggml_cuda_mmvq_kernel(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
-        const ggml_type type_dst, const uint32_t ncols_x, uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const ggml_type type_dst, const uint32_t ncols_x, uint32_t nrows_dst, const uint3 nchannels_y, uint32_t stride_row_x, const uint32_t stride_col_y,
         uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
@@ -102,20 +113,19 @@ static __global__ void ggml_cuda_mmvq_kernel(
 
     // in a group, find this block's matrix m, its first block and its row stride
     uint32_t block0 = 0;
-    [[maybe_unused]] uint32_t group_stride_row_x = 0;
     if constexpr (is_group) {
         const ggml_cuda_mmvq_group_args & args = ggml_cuda_mmvq_get_group_args(group...);
         int m = 0;
         while (m < args.n - 1 && blockIdx.x >= args.block_end[m]) {
             ++m;
         }
-        block0             = m > 0 ? args.block_end[m - 1] : 0;
-        vx                 = args.x[m];
-        dst                = args.dst[m];
-        stride_col_dst     = args.stride_col_dst[m];
-        nrows_dst          = args.stride_col_dst[m];
-        group_stride_row_x = args.stride_row_x[m];
-        ids                = nullptr; // groups have no ids, so the ids branch below compiles out
+        block0         = m > 0 ? args.block_end[m - 1] : 0;
+        vx             = args.x[m];
+        dst            = args.dst[m];
+        stride_col_dst = args.stride_col_dst[m];
+        nrows_dst      = args.stride_col_dst[m];
+        stride_row_x   = args.stride_row_x[m];
+        ids            = nullptr; // groups have no ids, so the ids branch below compiles out
     }
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
@@ -126,15 +136,6 @@ static __global__ void ggml_cuda_mmvq_kernel(
     // The host selects small K using the default block's coverage. Keep the loop if the small block covers less.
     constexpr auto config_default = ggml_cuda_mmvq_get_config(type, 1, GGML_CUDA_MMVQ_K_DEFAULT);
     constexpr bool single_iter = small_k && blocks_per_iter >= config_default.vdr * config_default.nthreads / qi;
-
-    // rows past the end of a group matrix read its last row, their results are not written
-    int row_offset[rows_per_cuda_block];
-    if constexpr (is_group) {
-#pragma unroll
-        for (int i = 0; i < rows_per_cuda_block; ++i) {
-            row_offset[i] = min(row0 + i, int(stride_col_dst) - 1) * int(group_stride_row_x);
-        }
-    }
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
@@ -264,7 +265,9 @@ static __global__ void ggml_cuda_mmvq_kernel(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+    const uint32_t kbx_base = is_group ? 0 : sample_x*stride_sample_x + channel_x*stride_channel_x;
+    uint32_t row_offset[rows_per_cuda_block];
+    ggml_cuda_mmvq_row_offsets(row_offset, kbx_base, row0, nrows_dst, stride_row_x);
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -278,7 +281,7 @@ static __global__ void ggml_cuda_mmvq_kernel(
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)((is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    const size_t off = (size_t)(row_offset[i] + kbx_pf) * ggml_cuda_type_traits<type>::bs;
                     ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
@@ -295,11 +298,11 @@ static __global__ void ggml_cuda_mmvq_kernel(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
+                    vx, &y[j*stride_col_y + kby], row_offset[i] + kbx, kqs);
                 if constexpr (has_fusion && !small_k) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], row_offset[i] + kbx, kqs);
                     }
                 }
             }
@@ -320,7 +323,7 @@ static __global__ void ggml_cuda_mmvq_kernel(
 #pragma unroll
                     for (int i = 0; i < rows_per_cuda_block; ++i) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], row_offset[i] + kbx, kqs);
                     }
                 }
                 if constexpr (single_iter) {
@@ -519,7 +522,8 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
-    const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
+    uint32_t row_offset[c_rows_per_block];
+    ggml_cuda_mmvq_row_offsets(row_offset, channel_x*stride_channel_x, row0, nrows_x, stride_row_x);
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
@@ -531,10 +535,10 @@ static __global__ void ggml_cuda_mmvq_moe_kernel(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            tmp[i] += vec_dot_q_cuda(vx, &y[kby], row_offset[i] + kbx, kqs);
             if constexpr (has_fusion) {
                 if (use_gate) {
-                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], row_offset[i] + kbx, kqs);
                 }
             }
         }
