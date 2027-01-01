@@ -1,10 +1,12 @@
 #include "keep_sum_square_fp32.h"
 
+#include <algorithm>
 #include <map>
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/core/visibility.hpp>
 #include <openvino/op/add.hpp>
 #include <openvino/op/broadcast.hpp>
+#include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
 #include <openvino/op/divide.hpp>
@@ -12,11 +14,15 @@
 #include <openvino/op/reduce_mean.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
+#include <openvino/op/result.hpp>
+#include <openvino/op/slice.hpp>
 #include <openvino/op/sqrt.hpp>
 #include <openvino/op/squeeze.hpp>
 #include <openvino/op/tile.hpp>
+#include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
 #include <openvino/op/util/gather_base.hpp>
+#include <openvino/op/util/pad_base.hpp>
 #include <openvino/pass/pattern/op/wrap_type.hpp>
 #include <unordered_set>
 #include <vector>
@@ -69,8 +75,8 @@ void keep_island_in_fp32(const std::vector<std::shared_ptr<ov::Node>> & island) 
         for (auto input : node->inputs()) {
             const auto source = input.get_source_output();
             const auto * producer = source.get_node();
-            if (members.count(producer) || ov::is_type<ov::op::v0::Constant>(producer) ||
-                ov::is_type<ov::op::v0::Convert>(producer)) {
+            if (members.count(producer) || !source.get_element_type().is_real() ||
+                ov::is_type<ov::op::v0::Constant>(producer) || ov::is_type<ov::op::v0::Convert>(producer)) {
                 continue;
             }
             auto & convert = converts_in[source];
@@ -179,6 +185,51 @@ bool GatherResidualAddends::run_on_model(const std::shared_ptr<ov::Model> & mode
         }
     }
     return changed;
+}
+
+bool KeepTokenIdsFP32::run_on_model(const std::shared_ptr<ov::Model> & model) {
+    const auto moves_data = [](const ov::Node * node) {
+        return ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Concat>(node) ||
+               ov::is_type<ov::op::util::PadBase>(node) || ov::is_type<ov::op::v8::Slice>(node) ||
+               ov::is_type<ov::op::v1::Transpose>(node) || ov::is_type<ov::op::v0::Squeeze>(node) ||
+               ov::is_type<ov::op::v0::Unsqueeze>(node);
+    };
+
+    bool reaches_result = false;
+    std::vector<std::shared_ptr<ov::Node>> island;
+    std::unordered_set<const ov::Node *> seen;
+    for (const auto & node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v0::Convert>(node) || !node->get_input_element_type(0).is_integral_number() ||
+            node->get_output_element_type(0) != ov::element::f32) {
+            continue;
+        }
+        std::vector<std::shared_ptr<ov::Node>> path{node};
+        bool is_output = false;
+        for (size_t i = 0; i < path.size(); ++i) {
+            for (const auto & target : path[i]->output(0).get_target_inputs()) {
+                const auto * consumer = target.get_node();
+                const bool is_result = ov::is_type<ov::op::v0::Result>(consumer);
+                is_output |= is_result;
+                if ((is_result || moves_data(consumer)) &&
+                    std::find(path.begin(), path.end(), consumer->shared_from_this()) == path.end()) {
+                    path.push_back(target.get_node()->shared_from_this());
+                }
+            }
+        }
+        if (!is_output) {
+            continue;
+        }
+        reaches_result = true;
+        for (const auto & member : path) {
+            if (seen.insert(member.get()).second) {
+                island.push_back(member);
+            }
+        }
+    }
+    if (reaches_result) {
+        keep_island_in_fp32(island);
+    }
+    return reaches_result;
 }
 
 KeepSumSquareFP32::KeepSumSquareFP32() {

@@ -129,6 +129,14 @@
 		return editor?.getContentDOM();
 	}
 
+	export function beginDictation() {
+		return editor?.beginDictation();
+	}
+
+	export function writeDictation(next: string) {
+		editor?.writeDictation(next);
+	}
+
 	export function getCaretRect() {
 		return editor?.getCaretRect() ?? null;
 	}

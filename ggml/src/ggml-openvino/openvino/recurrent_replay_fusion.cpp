@@ -152,6 +152,14 @@ RecurrentReplayFusion::RecurrentReplayFusion(const std::shared_ptr<GgmlDecoder> 
         }
         m_groups.push_back(std::move(group));
     }
+    // the generic CPY translation reads token-last windows, so a replay convolution needs its group
+    for (int i = 0; i < m_graph->n_nodes; ++i) {
+        const auto node = m_graph->nodes[i];
+        FRONT_END_OP_CONVERSION_CHECK(
+            m_nodes.count(i) != 0 || !GgmlOvDecoder::is_conv_state_writeback(node) ||
+                node->src[0]->src[0]->op_params[0] != 1,
+            "Recurrent rollback is not supported for this convolution history layout: ", node->name);
+    }
     if (ggml_openvino_getenv_int("GGML_OPENVINO_DUMP_CGRAPH")) {
         const auto conv =
             std::count_if(m_groups.begin(), m_groups.end(), [](const Group & group) { return group.conv; });

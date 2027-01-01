@@ -183,6 +183,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,   // standalone draft model speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   // Eagle3 speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      // Multi-token prediction
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY,     // HY4 Flash DFly2 speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  // DFlash2 speculative decoding (DFlash + selector)
@@ -349,6 +350,7 @@ struct common_params_model {
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+    bool n_max_explicit = false; // set by --spec-draft-n-max, draft-dfly drafts 5 tokens otherwise
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
     float p_split = 0.1f; // speculative decoding split probability
@@ -625,10 +627,13 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_host_size = 0;     // host cache size in bytes for routed MoE experts read from the model files
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+    size_t moe_cache_fit_ram   = 0;     // RAM in bytes that the program fills after the load, moe_cache_fit leaves it out of the host cache (e.g. the prompt cache of the server)
 
     std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
 
@@ -640,6 +645,7 @@ struct common_params {
         bool n_ubatch      = false;
         bool n_batch       = false;
         bool cpu_share     = false;
+        bool host_size     = false;
     } moe_cache_fit_keep;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;

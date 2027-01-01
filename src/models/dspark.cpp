@@ -504,11 +504,15 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         return;
     }
 
+    const bool is_block = is_draft_block(*this);
+    const bool use_rnn  = is_block && n_tokens > ubatch.n_seqs_unq && hparams.dspark_f_rnn &&
+            (ubatch.embd_state || (is_reserve && n_outputs == 0));
+
     // the Inkling2 rnn head state arrives as the state embedding of the block tokens
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * rnn_state  = nullptr;
     bool          greedy     = false;
-    if (hparams.dspark_f_rnn && ubatch.embd_state) {
+    if (use_rnn) {
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp_tokens);
         res->t_inp_tokens = inp_tokens;
@@ -530,15 +534,18 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         inp_attn_iswa->self_attn_mask_swa.block_uniform = true;
     }
 
-    ggml_tensor * cur = build_layers(inp_tokens);
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
+    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
 
     build_logits(cur);
 
     // bias the draft logits with the Markov head
-    if (!hparams.dspark_f_rnn) {
-        build_dspark_markov_head(*this, model, inp_tokens);
-    } else if (rnn_state) {
-        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, greedy);
+    if (is_block) {
+        if (!hparams.dspark_f_rnn) {
+            build_dspark_markov_head(*this, model, inp_tokens);
+        } else if (rnn_state) {
+            build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, greedy);
+        }
     }
 }
 
@@ -600,6 +607,9 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
+
+    const bool is_block = is_draft_block(*this);
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
 
     const int64_t hc = hparams.dsv4_hc_mult;
     inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens);
@@ -668,6 +678,10 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     ggml_tensor * cur = build_hc_head(inpL, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
     cb(cur, "hc_head", -1);
 
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
     // confidence head input: the reference scores the pre-norm collapsed hidden state
     res->t_embd = cur;
 
@@ -679,7 +693,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 
-    if (model.dspark_markov_w1) {
+    if (is_block && model.dspark_markov_w1) {
         build_dspark_markov_head(*this, model, inp_tokens);
     }
 }
@@ -747,6 +761,9 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
+
+    const bool is_block = is_draft_block(*this);
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
 
     const int64_t hc            = hparams.dsv4_hc_mult;
     const int64_t n_groups      = hparams.dsv4_o_group_count;
@@ -873,6 +890,10 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     ggml_tensor * cur = build_hc_pre(inpL, pre_prev, -1);
     cb(cur, "hc_out", -1);
 
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
     // confidence head takes the un-normed collapsed state
     res->t_embd = cur;
 
@@ -884,7 +905,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 
-    if (model.dspark_markov_w1) {
+    if (is_block && model.dspark_markov_w1) {
         build_dspark_markov_head(*this, model, inp_tokens);
     }
 }
@@ -962,6 +983,9 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
 
     res->add_input(std::move(inp));
 
+    const bool is_block = is_draft_block(*this);
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
+
     ggml_tensor * inpL = build_dspark_inp_block(*this, model, inp_tokens);
     cb(inpL, "inp_noise_embd", -1);
 
@@ -1036,7 +1060,12 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
         cb(inpL, "l_out", il);
     }
 
-    ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    ggml_tensor * cur = inpL;
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
+    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
@@ -1052,7 +1081,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     cb(logits, "result_output", -1);
     res->t_logits = logits;
 
-    if (model.dspark_markov_w1) {
+    if (is_block && model.dspark_markov_w1) {
         build_dspark_markov_head(*this, model, inp_tokens, cur);
     }
 }
