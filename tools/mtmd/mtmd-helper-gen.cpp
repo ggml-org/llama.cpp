@@ -227,11 +227,10 @@ public:
         seq_id = inp->seq_id;
         const char * profile = std::getenv("GGML_QWEN3TTS_TIMINGS");
         timings.enabled = profile && std::strcmp(profile, "1") == 0;
-        const auto setup_start = timings.enabled ? clock::now() : clock::time_point{};
-
         if (!ensure_cache()) {
             return 1;
         }
+        const auto setup_start = timings.enabled ? clock::now() : clock::time_point{};
 
         const std::string lang   = tts_resolve_lang((inp->lang && inp->lang[0]) ? inp->lang : "english");
         const llama_token c_lang = find_special_token(vocab, ("<|codec_language_" + lang + "|>").c_str());
