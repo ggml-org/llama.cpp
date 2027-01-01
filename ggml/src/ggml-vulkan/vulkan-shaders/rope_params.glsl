@@ -14,7 +14,6 @@ struct rope_params {
     int sections[4];
     uint is_imrope;
     uint is_back;
-    uint set_rows_stride;
 
     uint ne00;
     uint ne01;

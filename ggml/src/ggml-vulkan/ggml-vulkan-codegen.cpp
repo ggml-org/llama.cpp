@@ -1420,7 +1420,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
         case GGML_OP_UNARY:
             return { sizeof(vk_op_unary_push_constants), 2 };
         case GGML_OP_ROPE:
-            return { sizeof(vk_op_rope_push_constants), 5 };
+            return { sizeof(vk_op_rope_push_constants), 4 };
         case GGML_OP_RMS_NORM:
             return { f32_or_bf16 ? sizeof(vk_op_rms_norm_push_constants) : 0, 3 };
         case GGML_OP_SSM_CONV:
