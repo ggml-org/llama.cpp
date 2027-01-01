@@ -281,7 +281,7 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 static __global__ void ggml_cuda_arch_probe(int * dst) {
     *dst = 1;
 }
@@ -318,7 +318,7 @@ static void ggml_cuda_check_arch(int device, const cudaDeviceProp & prop) {
     GGML_LOG_WARN("%s: device %d (%s, compute capability %d.%d, compiled archs: %s): %s. Rebuild with -DCMAKE_CUDA_ARCHITECTURES=%d%d%s-real\n",
                   __func__, device, prop.name, prop.major, prop.minor, archs, reason.c_str(), prop.major, prop.minor, prop.major == 12 ? "a" : "");
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
