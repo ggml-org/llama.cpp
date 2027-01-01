@@ -1567,6 +1567,24 @@ static void test_filters(testing & t) {
         "1"
     );
 
+    test_template(t, "int from string with non-integer defaults",
+        "{{ 'abc'|int('fallback') }} {{ 'abc'|int(default=none) is none }} {{ 'ff'|int('fallback', 16) }}",
+        json::object(),
+        "fallback True 255"
+    );
+
+    test_template(t, "int preserves the default type on conversion failure",
+        "{{ 'abc'|int(2.75) }} {{ 'abc'|int(false) is sameas false }}",
+        json::object(),
+        "2.75 True"
+    );
+
+    test_template(t, "int distinguishes an undefined default from an omitted default",
+        "{{ 'abc'|int(default=missing) is undefined }} {{ 'abc'|int(base=2) }}",
+        json::object(),
+        "True 0"
+    );
+
     test_template(t, "int from string with base",
         "{{ '11'|int(base=2) }}",
         json::object(),
