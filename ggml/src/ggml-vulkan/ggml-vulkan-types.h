@@ -1142,8 +1142,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_prefill_f32_d256;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d96;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d128;
-    // [src0/dst 0=fp32,1=bf16][0=plain,1=silu,2=bias+silu]
-    vk_pipeline pipeline_ssm_conv[2][3];
+    // Indexed by src0/dst type: 0=fp32, 1=bf16
+    vk_pipeline pipeline_ssm_conv[2];
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
