@@ -2784,6 +2784,25 @@ struct llama_model_falcon_h1 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_river1 : public llama_model_base {
+    llama_model_river1(const llama_model_params & params) : llama_model_base(params) {}
+
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+
+        ggml_tensor * gated_norm(ggml_tensor * x, ggml_tensor * norm, ggml_tensor * down, ggml_tensor * up, int il);
+        ggml_tensor * engram(ggml_tensor * x, ggml_tensor * ids, int il);
+        ggml_tensor * moe(ggml_tensor * x, int il);
+    };
+};
+
 struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

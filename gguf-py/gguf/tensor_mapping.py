@@ -27,7 +27,20 @@ class TensorNameMap:
         MODEL_TENSOR.DFLY_CONFIDENCE:       ("model.dfly_layers.confidence_head.proj",),
 
         # Token embeddings
+        MODEL_TENSOR.TOKEN_EMBD_NORM_DOWN: (
+            "embed.gated_norm.w_down",  # river1
+        ),
+        MODEL_TENSOR.TOKEN_EMBD_NORM_UP: (
+            "embed.gated_norm.w_up",  # river1
+        ),
+        MODEL_TENSOR.OUTPUT_NORM_DOWN: (
+            "final.gated_norm.w_down",  # river1
+        ),
+        MODEL_TENSOR.OUTPUT_NORM_UP: (
+            "final.gated_norm.w_up",  # river1
+        ),
         MODEL_TENSOR.TOKEN_EMBD: (
+            "token_embed",  # river1
             "gpt_neox.embed_in",                         # gptneox
             "transformer.wte",                           # gpt2 gpt-j mpt refact qwen dbrx jais exaone
             "transformer.word_embeddings",               # falcon
@@ -75,6 +88,7 @@ class TensorNameMap:
 
         # Normalization of token embeddings
         MODEL_TENSOR.TOKEN_EMBD_NORM: (
+            "embed.norm",  # river1
             "word_embeddings_layernorm",  # bloom
             "embeddings.LayerNorm",       # bert
             "embeddings.norm",            # modern-bert
@@ -101,6 +115,7 @@ class TensorNameMap:
 
         # Output
         MODEL_TENSOR.OUTPUT: (
+            "output_proj",  # river1
             "embed_out",                 # gptneox
             "lm_head",                   # gpt2 mpt falcon llama-hf baichuan qwen mamba dbrx jais nemotron exaone olmoe olmo2 phimoe plamo2 llama4
             "output",                    # llama-pth bloom internlm2
@@ -123,6 +138,7 @@ class TensorNameMap:
         ),
         # Output norm
         MODEL_TENSOR.OUTPUT_NORM: (
+            "final.norm",  # river1
             "model.dfly_layers.final_norm",            # hy_v4_next_dfly
             "gpt_neox.final_layer_norm",               # gptneox
             "transformer.ln_f",                        # gpt2 gpt-j falcon jais exaone
@@ -1901,14 +1917,17 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.HC_HEAD_FN: (
+            "final.mhc.projection",  # river1
             "model.hc_head.hc_head_fn",  # hy-v4
         ),
 
         MODEL_TENSOR.HC_HEAD_BASE: (
+            "final.mhc.bias",  # river1
             "model.hc_head.hc_head_base", # hy-v4
         ),
 
         MODEL_TENSOR.HC_HEAD_SCALE: (
+            "final.mhc.scale",  # river1
             "model.hc_head.hc_head_scale", # hy-v4
         ),
 
@@ -3546,6 +3565,43 @@ class TensorNameMap:
 
     # architecture-specific block mappings
     arch_block_mappings_cfg: dict[MODEL_ARCH, dict[MODEL_TENSOR, tuple[str, ...]]] = {
+        MODEL_ARCH.RIVER1: {
+            MODEL_TENSOR.ATTN_Q:              ("layers.{bid}.attn.w_q",),
+            MODEL_TENSOR.ATTN_K:              ("layers.{bid}.attn.w_k",),
+            MODEL_TENSOR.ATTN_V:              ("layers.{bid}.attn.w_v",),
+            MODEL_TENSOR.ATTN_OUT:            ("layers.{bid}.attn.w_o",),
+            MODEL_TENSOR.ATTN_KV_A_MQA:       ("layers.{bid}.attn.w_c",),
+            MODEL_TENSOR.ATTN_GATE:           ("layers.{bid}.attn.attn_gate",),
+            MODEL_TENSOR.ATTN_K_CONV:         ("layers.{bid}.attn.sconv_k",),
+            MODEL_TENSOR.ATTN_POST_CONV:      ("layers.{bid}.sconv_attn",),
+            MODEL_TENSOR.FFN_POST_CONV:       ("layers.{bid}.sconv_mlp",),
+            MODEL_TENSOR.FFN_GATE_INP:        ("layers.{bid}.mlp.router",),
+            MODEL_TENSOR.FFN_EXP_PROBS_B:     ("layers.{bid}.mlp.router_bias",),
+            MODEL_TENSOR.MOE_LATENT_DOWN:     ("layers.{bid}.mlp.w_latent_down",),
+            MODEL_TENSOR.MOE_LATENT_UP:       ("layers.{bid}.mlp.w_latent_up",),
+            MODEL_TENSOR.FFN_NORM_EXP:        ("layers.{bid}.mlp.latent_norm",),
+            MODEL_TENSOR.ENGRAM_KV:           ("layers.{bid}.engram.wkv",),
+            MODEL_TENSOR.ENGRAM_GATE:         ("layers.{bid}.engram.gate",),
+            MODEL_TENSOR.FFN_GATE_EXP:        ("layers.{bid}.mlp.expert_mlp.w_gate",),
+            MODEL_TENSOR.FFN_GATE_SHEXP:      ("layers.{bid}.shared.w_gate",),
+            MODEL_TENSOR.FFN_UP_EXP:          ("layers.{bid}.mlp.expert_mlp.w_up",),
+            MODEL_TENSOR.FFN_UP_SHEXP:        ("layers.{bid}.shared.w_up",),
+            MODEL_TENSOR.FFN_DOWN_EXP:        ("layers.{bid}.mlp.expert_mlp.w_down",),
+            MODEL_TENSOR.FFN_DOWN_SHEXP:      ("layers.{bid}.shared.w_down",),
+            MODEL_TENSOR.ATTN_NORM:           ("layers.{bid}.attn.norm",),
+            MODEL_TENSOR.HC_ATTN_FN:          ("layers.{bid}.attn.mhc.projection",),
+            MODEL_TENSOR.HC_ATTN_BASE:        ("layers.{bid}.attn.mhc.base",),
+            MODEL_TENSOR.HC_ATTN_SCALE:       ("layers.{bid}.attn.mhc.scale",),
+            MODEL_TENSOR.FFN_NORM:            ("layers.{bid}.mlp.norm",),
+            MODEL_TENSOR.HC_FFN_FN:           ("layers.{bid}.mlp.mhc.projection",),
+            MODEL_TENSOR.HC_FFN_BASE:         ("layers.{bid}.mlp.mhc.base",),
+            MODEL_TENSOR.HC_FFN_SCALE:        ("layers.{bid}.mlp.mhc.scale",),
+            MODEL_TENSOR.ATTN_NORM_DOWN:      ("layers.{bid}.attn.gated_norm.w_down",),
+            MODEL_TENSOR.ATTN_NORM_UP:        ("layers.{bid}.attn.gated_norm.w_up",),
+            MODEL_TENSOR.FFN_NORM_DOWN:       ("layers.{bid}.mlp.gated_norm.w_down",),
+            MODEL_TENSOR.FFN_NORM_UP:         ("layers.{bid}.mlp.gated_norm.w_up",),
+            MODEL_TENSOR.ENGRAM_TABLE:        ("layers.{bid}.engram.table",),
+        },
         MODEL_ARCH.HY_V4_NEXT_DFLY: {
             MODEL_TENSOR.ATTN_NORM:       ("model.dfly_layers.{bid}.input_layernorm",),
             MODEL_TENSOR.ATTN_SINKS:      ("model.dfly_layers.{bid}.self_attn.learnable_sink_param",),

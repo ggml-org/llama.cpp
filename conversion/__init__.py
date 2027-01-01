@@ -21,6 +21,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "AfmoeForCausalLM": "afmoe",
     "AionInstructForCausalLM": "aion",
     "LagunaForCausalLM": "laguna",
+    "River1ForCausalLM": "river1",
     "RicursiveForCausalLM": "ricursive",
     "FlintForCausalLM": "flint",
     "ApertusForCausalLM": "apertus",
