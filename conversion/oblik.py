@@ -15,27 +15,14 @@ from .base import ModelBase, TextModel, gguf, logger
 class OblikModel(TextModel):
     """Oblik: a Bengali + English Mixture-of-Experts language model.
 
-    The reference implementation (FM repo, model/oblik_model.py) is a plain
-    PyTorch module rather than a transformers class, so this converter is
-    self-contained: it reads oblik's config.json directly and maps tensor
-    names explicitly.
+    The reference implementation (https://huggingface.co/raihan-js/oblik) is a plain PyTorch module rather than a transformers class, so this converter is self-contained: it reads oblik's config.json directly and maps tensor names explicitly.
 
     Architecture (16 layers, untied embeddings):
-      - GQA attention: 16 query heads, 4 key/value heads, head_dim 128,
-        no bias anywhere. RoPE rotates consecutive pairs (theta 10000).
-        RMSNorm with eps 1e-6.
-      - The first moe_start_layer (2) layers use a dense SwiGLU FFN
-        (intermediate size dense_dim = 4096).
-      - The remaining 14 layers are MoE: 8 routed experts (intermediate
-        size expert_dim = 768) with softmax gating over all experts,
-        top-2 selection and weights renormalized after selection, plus
-        1 ungated shared expert added plainly to the routed output.
+      - GQA attention: 16 query heads, 4 key/value heads, head_dim 128, no bias anywhere. RoPE rotates consecutive pairs (theta 10000). RMSNorm with eps 1e-6.
+      - The first moe_start_layer (2) layers use a dense SwiGLU FFN (intermediate size dense_dim = 4096).
+      - The remaining 14 layers are MoE: 8 routed experts (intermediate size expert_dim = 768) with softmax gating over all experts, top-2 selection and weights renormalized after selection, plus 1 ungated shared expert added plainly to the routed output.
 
-    Tensor orientation: the GGUF writer reverses dimensions at write time,
-    so tensors are yielded in their source (HF-style) orientation and
-    stacked along dim 0; no transposes are needed. The router
-    (moe.gate.weight, [n_expert, n_embd]) becomes ffn_gate_inp
-    [n_embd, n_expert] purely through the writer's dim reversal.
+    Tensor orientation: the GGUF writer reverses dimensions at write time, so tensors are yielded in their source (HF-style) orientation and stacked along dim 0; no transposes are needed. The router (moe.gate.weight, [n_expert, n_embd]) becomes ffn_gate_inp [n_embd, n_expert] purely through the writer's dim reversal.
     """
 
     model_arch = gguf.MODEL_ARCH.OBLIK
@@ -63,38 +50,30 @@ class OblikModel(TextModel):
         self.gguf_writer.add_expert_used_count(h["top_k"])                   # 2
         self.gguf_writer.add_leading_dense_block_count(h["moe_start_layer"]) # 2
         self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SOFTMAX)
-        # expert_weights_scale is intentionally not written: oblik renormalizes
-        # the selected expert weights (build_moe_ffn norm_w = true) instead of
-        # scaling them, which matches the C++ default of 0.0 (no scaling).
+        # expert_weights_scale is intentionally not written.
+        # oblik renormalizes the selected expert weights (build_moe_ffn norm_w = true); the C++ default of 0.0 means no scaling.
 
         self.gguf_writer.add_file_type(self.ftype)
         logger.info(f"gguf: file type = {self.ftype}")
 
     def get_vocab_base_pre(self, tokenizer) -> str:
-        # oblik uses a default BertPreTokenizer (split on whitespace) whose
-        # hash is not in the base table. It is equivalent to llama.cpp's
-        # "whitespace" pre-type for this vocab: no merge pair in the 58731
-        # merges has a punctuation character at its junction, so BPE can
-        # never merge across a punctuation boundary and the two splitters
-        # produce identical segments.
+        # oblik uses a default BertPreTokenizer (split on whitespace) whose hash is not in the base table.
+        # It is equivalent to llama.cpp's "whitespace" pre-type for this vocab.
+        # Verified: no merge pair in the 58731 merges has a punctuation character at its junction.
+        # So BPE can never merge across a punctuation boundary and both splitters produce identical segments.
         return "whitespace"
 
     def set_vocab(self):
-        # oblik ships a BertPreTokenizer-based BPE tokenizer.json; the base
-        # helper pins tokenizer.ggml.model/pre = "whitespace", writes the
-        # token list/types and the merges, and marks the four added tokens
-        # (<pad>/<unk>/<bos>/<eos>, all special) as CONTROL.
+        # oblik ships a BertPreTokenizer-based BPE tokenizer.json.
+        # The base helper pins tokenizer.ggml.model/pre = "whitespace" and writes the token list/types and the merges.
+        # It marks the four added tokens (<pad>/<unk>/<bos>/<eos>, all special) as CONTROL.
         self._set_vocab_whitespace()
-        # llama.cpp's whitespace tokenizer concatenates pieces with no
-        # separator; HF decodes with a single-space join (skip_special_tokens
-        # semantics). This flag makes detokenize match the reference; it also
-        # selects literal (non-byte-escaped) piece rendering in the C++ side.
+        # llama.cpp's whitespace tokenizer concatenates pieces with no separator; HF decodes with a single-space join.
+        # This flag makes detokenize match the reference; it also selects literal (non-byte-escaped) piece rendering in the C++ side.
         self.gguf_writer.add_space_join(True)
-        # BPE models default to cleaning up punctuation spaces at decode
-        # time (" ," -> ","). oblik's tokenizer config does not enable
-        # clean_up_tokenization_spaces and the reference decode keeps " ,"
-        # as-is, so write the flag explicitly. Models without the key (e.g.
-        # jina-v2-base-zh) keep the BPE default, as before.
+        # BPE models default to cleaning up punctuation spaces at decode time (" ," -> ",").
+        # oblik's tokenizer config does not enable clean_up_tokenization_spaces and the reference decode keeps " ," as-is, so write the flag explicitly.
+        # Models without the key (e.g. jina-v2-base-zh) keep the BPE default, as before.
         self.gguf_writer.add_clean_spaces(False)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
@@ -141,8 +120,8 @@ class OblikModel(TextModel):
                 raise ValueError(f"Unexpected dense FFN tensor {name!r}")
             return
 
-        # MoE router: [n_expert, n_embd] -> ffn_gate_inp [n_embd, n_expert]
-        # (the writer's dim reversal performs the transpose)
+        # MoE router: [n_expert, n_embd] -> ffn_gate_inp [n_embd, n_expert].
+        # The writer's dim reversal performs the transpose.
         if name.endswith(".moe.gate.weight"):
             yield from super().modify_tensors(data_torch, self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_INP, bid), bid)
             return

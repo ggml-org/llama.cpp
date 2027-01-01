@@ -4453,10 +4453,8 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
                     return _try_copy(token_text.data(), token_text.size());
                 }
                 if (attr & LLAMA_TOKEN_ATTR_NORMAL) {
-                    // SOPRANO and HF-style space-join models (oblik) store the
-                    // pieces as literal text, so they must not go through
-                    // llama_decode_text; other BPE vocabularies (GPT-2,
-                    // jina-v2-base-zh) store byte-escaped pieces and need it.
+                    // SOPRANO and space_join models store literal pieces and must skip llama_decode_text.
+                    // Byte-escaped BPE vocabularies (GPT-2, jina-v2-base-zh) store escaped pieces and need it.
                     if (pre_type == LLAMA_VOCAB_PRE_TYPE_SOPRANO || space_join) {
                         return _try_copy(token_text.data(), token_text.size());
                     }
@@ -4563,20 +4561,16 @@ int32_t llama_vocab::impl::detokenize(
     bool remove_first_space = (type == LLAMA_VOCAB_TYPE_BPE || type == LLAMA_VOCAB_TYPE_SPM) &&
         metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST;
 
-    // space_join: join rendered pieces with a single space (HF-style decode of a
-    // whitespace tokenizer). The first rendered piece gets no leading space; pieces
-    // that are suppressed (control/unknown tokens with special = false, or empty
-    // pieces) do not consume a separator. The decision depends only on the token
-    // sequence, so the sizing pass and the retry pass agree.
+    // space_join: join rendered pieces with single spaces, like the reference tokenizer.
+    // Suppressed pieces (non-special control/unknown tokens, empty pieces) do not consume a separator.
+    // The sizing pass and the retry pass agree because the decision depends only on the token sequence.
     bool rendered_any = false;
 
     for (int32_t i = 0; i < n_tokens; ++i) {
         GGML_ASSERT(avail >= 0);
 
-        // token_to_piece returns 0 for CONTROL/UNKNOWN tokens (unless unparsing)
-        // and negative only when a nonempty piece does not fit, so "will this
-        // token render" is decidable before writing: the separator must go in
-        // BEFORE the piece, never after token_to_piece has written it.
+        // token_to_piece returns 0 for CONTROL/UNKNOWN tokens (unless unparsing) and negative only when a nonempty piece does not fit.
+        // So write the separator BEFORE the piece; once the piece is written it is too late.
         const bool renders = unparse_special || !(token_get_attr(tokens[i]) & (LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_CONTROL));
         const bool need_space = space_join && rendered_any && renders;
 
@@ -4597,9 +4591,8 @@ int32_t llama_vocab::impl::detokenize(
             remove_first_space = false;
         }
         if (n_chars < 0) {
-            // the piece does not fit in the buffer; account for its size so the
-            // retry with the correct size writes everything (the separator, if
-            // any, was already accounted for above)
+            // the piece does not fit; account for its size so the retry writes everything.
+            // The separator was already accounted for above.
             avail = 0;
             total -= n_chars;
             rendered_any = true;

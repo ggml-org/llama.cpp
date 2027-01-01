@@ -2416,11 +2416,9 @@ private:
         std::string token_str = result.text_to_send;
 
         // space_join: join rendered pieces with a single space (HF-style decode).
-        // slot.generated.text holds only the generated tokens, so the separator
-        // goes before every rendered piece after the first one; the stream then
-        // matches the space-joined rendering of the generated suffix of the full
-        // prompt + generation sequence. Suppressed tokens (empty token_str) never
-        // consume a separator.
+        // slot.generated.text holds only the generated tokens, so the separator goes before every rendered piece after the first one.
+        // The stream then matches the space-joined rendering of the generated suffix of the full prompt + generation sequence.
+        // Suppressed tokens (empty token_str) never consume a separator.
         if (llama_vocab_get_space_join(vocab) && !token_str.empty() && !slot.generated.text.empty()) {
             token_str.insert(token_str.begin(), ' ');
             result.text_to_send = token_str;
@@ -6993,10 +6991,8 @@ void server_routes::init_routes() {
         if (body.count("tokens") != 0) {
             const llama_tokens tokens = body.at("tokens").get<llama_tokens>();
             if (llama_vocab_get_space_join(ctx_server.vocab)) {
-                // space-join (HF-style decode): use the canonical detokenizer so
-                // the output matches the batch detokenization used for generation;
-                // a size probe with text=nullptr is safe because impl::detokenize
-                // guards every write behind avail > 0
+                // space-join (HF-style decode): use the canonical detokenizer so the output matches the batch detokenization used for generation.
+                // A size probe with text=nullptr is safe because impl::detokenize guards every write behind avail > 0.
                 const int32_t probe = llama_detokenize(
                         ctx_server.vocab, tokens.data(), (int32_t) tokens.size(),
                         nullptr, 0, false, true);

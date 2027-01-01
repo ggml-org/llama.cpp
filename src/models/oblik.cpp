@@ -1,11 +1,8 @@
 #include "models.h"
 
 // Oblik: Bengali + English MoE language model, ~1.08B total / ~417M active.
-// Reference implementation: FM repo model/oblik_model.py.
-// - 16 transformer layers; the first moe_start_layer (2) are dense FFN,
-//   the remaining 14 are MoE: 8 routed experts (softmax gating over all
-//   experts, top-2, weights renormalized after selection) plus 1 ungated
-//   shared expert added plainly to the routed output.
+// Reference: https://huggingface.co/raihan-js/oblik
+// - 16 layers: the first moe_start_layer (2) are dense FFN; the rest are MoE with 8 routed experts (softmax over all experts, top-2, weights renormalized after selection) plus 1 ungated shared expert.
 // - GQA attention: 16 query heads, 4 key/value heads, head_dim 128, no bias.
 // - RoPE rotates consecutive pairs (theta 10000) -> LLAMA_ROPE_TYPE_NORM.
 // - RMSNorm eps 1e-6; embeddings untied.
@@ -19,9 +16,8 @@ void llama_model_oblik::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead, false);
     ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func);
 
-    // expert_weights_scale: oblik renormalizes the selected expert weights
-    // instead of scaling them; the converter omits the key, so the 0.0f
-    // default applies and build_moe_ffn performs no scaling.
+    // oblik renormalizes the selected expert weights, so the converter omits expert_weights_scale.
+    // build_moe_ffn therefore applies no scaling (0.0f default).
 }
 
 void llama_model_oblik::load_arch_tensors(llama_model_loader &) {
@@ -143,8 +139,7 @@ llama_model_oblik::graph::graph(const llm_graph_params & params) : llm_graph_con
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
-            // MoE layer: softmax over all experts, top-k selection,
-            // weights renormalized after selection (norm_w = true)
+            // MoE layer: softmax over all experts, top-k selection, weights renormalized after selection (norm_w = true)
             ggml_tensor * moe_out = build_moe_ffn(cur,
                     model.layers[il].ffn_gate_inp,
                     model.layers[il].ffn_up_exps,
