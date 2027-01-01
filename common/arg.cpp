@@ -1632,7 +1632,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cpuparams.priority = (enum ggml_sched_priority) prio;
         }
-    ));
+    ).set_env("LLAMA_ARG_PRIO"));
     add_opt(common_arg(
         {"--poll"}, "<0...100>",
         string_format("use polling level to wait for work (0 - no polling, default: %u)\n", (unsigned) params.cpuparams.poll),
@@ -1676,7 +1676,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.cpuparams_batch.priority = (enum ggml_sched_priority) prio;
         }
-    ));
+    ).set_env("LLAMA_ARG_PRIO_BATCH"));
     add_opt(common_arg(
         {"--poll-batch"}, "<0|1>",
         "use polling to wait for work (default: same as --poll)",
@@ -4320,7 +4320,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.speculative.draft.cpuparams.priority = (enum ggml_sched_priority) prio;
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_PRIO"));
     add_opt(common_arg(
         {"--spec-draft-poll", "--poll-draft"}, "<0|1>",
         "Use polling to wait for draft model work (default: same as --poll)",
@@ -4364,7 +4364,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.speculative.draft.cpuparams_batch.priority = (enum ggml_sched_priority) prio;
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_PRIO_BATCH"));
     add_opt(common_arg(
         {"--spec-draft-poll-batch", "--poll-batch-draft"}, "<0|1>",
         "Use polling to wait for draft model work (default: --poll-draft)",
