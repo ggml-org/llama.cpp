@@ -2787,6 +2787,13 @@ struct llama_moe_cache::impl {
         if (pb == nullptr) {
             return 0;
         }
+        static const bool skip_prefill_copy = []() {
+            const char * env = std::getenv("LLAMA_MOE_CACHE_SKIP_PREFILL_COPY");
+            return env != nullptr && std::atoi(env) != 0;
+        }();
+        if (skip_prefill_copy && host_tier(groups[layers[pb->il].ig]).n_host_slots == 0) {
+            return 0;
+        }
         const binding & b = *pb;
         const group & g = groups[layers[b.il].ig];
 
