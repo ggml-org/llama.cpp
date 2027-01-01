@@ -467,6 +467,7 @@ bool   mongrelkv_allow_mla_int4();
 void   mongrelkv_set_limits_override(size_t max_blob_bytes, size_t max_decoded_bytes);
 void   mongrelkv_set_allow_mla_int4_override(int mode);
 void   mongrelkv_set_worker_threads_override(size_t max_threads);
+void   mongrelkv_set_read_fail_after_bytes_override(size_t byte_limit);
 
 // Resolve per-layer MKKV extraction quantization plan enforcing MLA production policy (MLA defaults to int8, permits explicit bf16, and rejects 4-bit/mixed-4-bit unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1).
 bool   mongrelkv_resolve_mkkv_extract_quants(

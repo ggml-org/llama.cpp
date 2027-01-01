@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -19,6 +20,10 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+
+#if defined(__linux__)
+#include <sched.h>
 #endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -74,14 +79,54 @@ inline bool host_is_little_endian() {
 }
 
 static std::atomic<size_t> g_worker_threads_override{0u};
+static std::atomic<size_t> g_read_fail_after_bytes_override{0u};
+
+size_t mongrelkv_available_cpus() noexcept {
+#if defined(__linux__)
+#if defined(CPU_COUNT)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        const int n = CPU_COUNT(&set);
+        return n > 0 ? static_cast<size_t>(n) : 1u;
+    }
+#if defined(CPU_ALLOC) && defined(CPU_ALLOC_SIZE) && defined(CPU_ZERO_S) && defined(CPU_COUNT_S) && defined(CPU_FREE)
+    if (errno == EINVAL) {
+        for (size_t ncpus = 2048u; ncpus <= 65536u; ncpus *= 2u) {
+            cpu_set_t * dyn = CPU_ALLOC(ncpus);
+            if (!dyn) {
+                break;
+            }
+            const size_t sz = CPU_ALLOC_SIZE(ncpus);
+            CPU_ZERO_S(sz, dyn);
+            const int rc = sched_getaffinity(0, sz, dyn);
+            if (rc == 0) {
+                const int n = CPU_COUNT_S(sz, dyn);
+                CPU_FREE(dyn);
+                return n > 0 ? static_cast<size_t>(n) : 1u;
+            }
+            const int saved = errno;
+            CPU_FREE(dyn);
+            if (saved != EINVAL) {
+                break;
+            }
+        }
+    }
+#endif
+#endif
+    return 1u;
+#else
+    const unsigned hw = std::thread::hardware_concurrency();
+    return hw > 0u ? static_cast<size_t>(hw) : 1u;
+#endif
+}
 
 size_t mongrelkv_worker_threads(size_t n_tasks, size_t total_work, size_t min_work = MONGRELKV_PARALLEL_MIN_WORK) {
     const size_t ov = g_worker_threads_override.load(std::memory_order_relaxed);
     if (ov == 1u || n_tasks <= 1u || total_work < min_work * 2u) {
         return 1u;
     }
-    const unsigned hw_raw = std::thread::hardware_concurrency();
-    const size_t hw = hw_raw > 0u ? std::min<size_t>(hw_raw, 32u) : 1u;
+    const size_t hw = std::min<size_t>(mongrelkv_available_cpus(), 32u);
     const size_t cap = (ov > 0u) ? std::min<size_t>(ov, 32u) : hw;
     const size_t by_work = std::max<size_t>(1u, total_work / min_work);
     return std::min({cap, n_tasks, by_work});
@@ -190,10 +235,10 @@ bool parallel_for_tasks(size_t n_tasks, size_t n_threads, Fn && fn, std::string 
 }
 
 // ---------------------------------------------------------------------------
-// Hardware-accelerated SHA-256 (x86_64 SHA-NI / ARM64 SHA2) + AVX2/F16C kernels
+// Hardware-accelerated incremental SHA-256 (x86_64 SHA-NI / ARM64 SHA2 / scalar)
+// + AVX2/F16C kernels
 // ---------------------------------------------------------------------------
 
-#if MONGRELKV_HAVE_X86_INTRINSICS || MONGRELKV_HAVE_ARM64_INTRINSICS
 static constexpr uint32_t k_sha256_round_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
     0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -213,44 +258,42 @@ static constexpr uint32_t k_sha256_round_k[64] = {
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
 };
 
-static std::array<uint8_t, 32> sha256_run_blocks(
-        const uint8_t * data,
-        size_t len,
-        void (*process_blocks)(uint32_t[8], const uint8_t *, size_t)) {
-    uint32_t h[8] = {
-        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-    };
-    const size_t n_blocks = len / 64u;
-    if (n_blocks > 0u) {
-        process_blocks(h, data, n_blocks);
-    }
-
-    uint8_t tail[128];
-    std::memset(tail, 0, sizeof(tail));
-    const size_t rem = len % 64u;
-    if (rem > 0u) {
-        std::memcpy(tail, data + n_blocks * 64u, rem);
-    }
-    tail[rem] = 0x80u;
-    const size_t tail_blocks = (rem < 56u) ? 1u : 2u;
-    const uint64_t bit_len = static_cast<uint64_t>(len) << 3;
-    uint8_t * len_dst = tail + tail_blocks * 64u - 8u;
-    for (int i = 0; i < 8; ++i) {
-        len_dst[i] = static_cast<uint8_t>((bit_len >> (56 - i * 8)) & 0xFFu);
-    }
-    process_blocks(h, tail, tail_blocks);
-
-    std::array<uint8_t, 32> out{};
-    for (int i = 0; i < 8; ++i) {
-        out[static_cast<size_t>(i) * 4u + 0u] = static_cast<uint8_t>((h[i] >> 24) & 0xFFu);
-        out[static_cast<size_t>(i) * 4u + 1u] = static_cast<uint8_t>((h[i] >> 16) & 0xFFu);
-        out[static_cast<size_t>(i) * 4u + 2u] = static_cast<uint8_t>((h[i] >>  8) & 0xFFu);
-        out[static_cast<size_t>(i) * 4u + 3u] = static_cast<uint8_t>((h[i]      ) & 0xFFu);
-    }
-    return out;
+static inline uint32_t sha256_rotr(uint32_t x, unsigned n) noexcept {
+    return (x >> n) | (x << (32u - n));
 }
-#endif
+
+static void sha256_process_blocks_scalar(uint32_t state[8], const uint8_t * data, size_t n_blocks) noexcept {
+    uint32_t w[64];
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t * blk = data + b * 64u;
+        for (size_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[i * 4u + 0u]) << 24) |
+                   (static_cast<uint32_t>(blk[i * 4u + 1u]) << 16) |
+                   (static_cast<uint32_t>(blk[i * 4u + 2u]) <<  8) |
+                   (static_cast<uint32_t>(blk[i * 4u + 3u]));
+        }
+        for (size_t i = 16u; i < 64u; ++i) {
+            const uint32_t s0 = sha256_rotr(w[i - 15u], 7u) ^ sha256_rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+            const uint32_t s1 = sha256_rotr(w[i -  2u], 17u) ^ sha256_rotr(w[i -  2u], 19u) ^ (w[i -  2u] >> 10);
+            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+        }
+        uint32_t a = state[0], b0 = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f  = state[5], g = state[6], h = state[7];
+        for (size_t i = 0; i < 64u; ++i) {
+            const uint32_t S1   = sha256_rotr(e, 6u) ^ sha256_rotr(e, 11u) ^ sha256_rotr(e, 25u);
+            const uint32_t ch   = (e & f) ^ ((~e) & g);
+            const uint32_t tmp1 = h + S1 + ch + k_sha256_round_k[i] + w[i];
+            const uint32_t S0   = sha256_rotr(a, 2u) ^ sha256_rotr(a, 13u) ^ sha256_rotr(a, 22u);
+            const uint32_t maj  = (a & b0) ^ (a & c) ^ (b0 & c);
+            const uint32_t tmp2 = S0 + maj;
+
+            h = g; g = f; f = e; e = d + tmp1;
+            d = c; c = b0; b0 = a; a = tmp1 + tmp2;
+        }
+        state[0] += a; state[1] += b0; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f;  state[6] += g; state[7] += h;
+    }
+}
 
 #if MONGRELKV_HAVE_X86_INTRINSICS
 static bool detect_x86_sha_ni() {
@@ -304,7 +347,7 @@ static bool has_x86_avx2_f16c() {
 }
 
 __attribute__((target("sha,sse4.1")))
-static void sha256_process_blocks_x86_shani(uint32_t state[8], const uint8_t * data, size_t n_blocks) {
+static void sha256_process_blocks_x86_shani(uint32_t state[8], const uint8_t * data, size_t n_blocks) noexcept {
     const __m128i bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
     __m128i state0 = _mm_set_epi32(
             static_cast<int>(state[0]), static_cast<int>(state[1]),
@@ -589,7 +632,7 @@ static bool has_arm64_sha2() {
 }
 
 __attribute__((target("+crypto")))
-static void sha256_process_blocks_arm64_sha2(uint32_t state[8], const uint8_t * data, size_t n_blocks) {
+static void sha256_process_blocks_arm64_sha2(uint32_t state[8], const uint8_t * data, size_t n_blocks) noexcept {
     uint32x4_t abcd = vld1q_u32(state + 0);
     uint32x4_t efgh = vld1q_u32(state + 4);
 
@@ -5061,6 +5104,10 @@ void mongrelkv_set_worker_threads_override(size_t max_threads) {
     g_worker_threads_override.store(max_threads, std::memory_order_relaxed);
 }
 
+void mongrelkv_set_read_fail_after_bytes_override(size_t byte_limit) {
+    g_read_fail_after_bytes_override.store(byte_limit, std::memory_order_relaxed);
+}
+
 size_t mongrelkv_max_blob_bytes() {
     const size_t ov = g_mkkv_max_blob_override.load(std::memory_order_acquire);
     if (ov > 0u) {
@@ -5890,24 +5937,95 @@ bool mongrelkv_validate_blob_for_model(
     return validate_parsed_bundle_for_model(model, mem, bundle, out_summary, err);
 }
 
-std::array<uint8_t, 32> mongrelkv_sha256(const void * data, size_t len) {
-    if (len <= (std::numeric_limits<uint64_t>::max() >> 3)) {
+namespace {
+
+using sha256_block_fn_t = void (*)(uint32_t[8], const uint8_t *, size_t) noexcept;
+
+sha256_block_fn_t select_sha256_block_fn() noexcept {
 #if MONGRELKV_HAVE_X86_INTRINSICS
-        if (has_x86_sha_ni()) {
-            return sha256_run_blocks(static_cast<const uint8_t *>(data), len, sha256_process_blocks_x86_shani);
-        }
-#elif MONGRELKV_HAVE_ARM64_INTRINSICS
-        if (has_arm64_sha2()) {
-            return sha256_run_blocks(static_cast<const uint8_t *>(data), len, sha256_process_blocks_arm64_sha2);
-        }
-#endif
+    if (has_x86_sha_ni()) {
+        return sha256_process_blocks_x86_shani;
     }
-    return hash_sha256(data, len);
+#elif MONGRELKV_HAVE_ARM64_INTRINSICS
+    if (has_arm64_sha2()) {
+        return sha256_process_blocks_arm64_sha2;
+    }
+#endif
+    return sha256_process_blocks_scalar;
 }
 
-std::string mongrelkv_sha256_hex(const void * data, size_t len) {
+struct sha256_stream {
+    uint32_t          h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    uint8_t           rem[64]    = {};
+    size_t            rem_len    = 0u;
+    uint64_t          total_len  = 0u;
+    bool              overflowed = false;
+    sha256_block_fn_t process_fn = select_sha256_block_fn();
+
+    void update(const uint8_t * p, size_t n) noexcept {
+        if (!p || n == 0u || overflowed) {
+            return;
+        }
+        constexpr uint64_t k_max_bytes = std::numeric_limits<uint64_t>::max() >> 3;
+        if (static_cast<uint64_t>(n) > k_max_bytes - total_len) {
+            overflowed = true;
+            return;
+        }
+        total_len += static_cast<uint64_t>(n);
+
+        if (rem_len > 0u) {
+            const size_t take = std::min(64u - rem_len, n);
+            std::memcpy(rem + rem_len, p, take);
+            rem_len += take;
+            p       += take;
+            n       -= take;
+            if (rem_len == 64u) {
+                process_fn(h, rem, 1u);
+                rem_len = 0u;
+            }
+        }
+        const size_t n_blocks = n / 64u;
+        if (n_blocks > 0u) {
+            process_fn(h, p, n_blocks);
+            p += n_blocks * 64u;
+            n -= n_blocks * 64u;
+        }
+        if (n > 0u) {
+            std::memcpy(rem, p, n);
+            rem_len = n;
+        }
+    }
+
+    std::array<uint8_t, 32> finish() noexcept {
+        uint8_t tail[128] = {};
+        if (rem_len > 0u) {
+            std::memcpy(tail, rem, rem_len);
+        }
+        tail[rem_len] = 0x80u;
+        const size_t tail_blocks = (rem_len < 56u) ? 1u : 2u;
+        const uint64_t bit_len = total_len << 3;
+        uint8_t * len_dst = tail + tail_blocks * 64u - 8u;
+        for (int i = 0; i < 8; ++i) {
+            len_dst[i] = static_cast<uint8_t>((bit_len >> (56 - i * 8)) & 0xFFu);
+        }
+        process_fn(h, tail, tail_blocks);
+
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[static_cast<size_t>(i) * 4u + 0u] = static_cast<uint8_t>((h[i] >> 24) & 0xFFu);
+            out[static_cast<size_t>(i) * 4u + 1u] = static_cast<uint8_t>((h[i] >> 16) & 0xFFu);
+            out[static_cast<size_t>(i) * 4u + 2u] = static_cast<uint8_t>((h[i] >>  8) & 0xFFu);
+            out[static_cast<size_t>(i) * 4u + 3u] = static_cast<uint8_t>((h[i]      ) & 0xFFu);
+        }
+        return out;
+    }
+};
+
+std::string sha256_digest_to_hex(const std::array<uint8_t, 32> & digest) {
     static constexpr char hex[] = "0123456789abcdef";
-    const auto digest = mongrelkv_sha256(data, len);
     std::string out;
     out.resize(64u);
     for (size_t i = 0; i < 32u; ++i) {
@@ -5915,6 +6033,25 @@ std::string mongrelkv_sha256_hex(const void * data, size_t len) {
         out[i * 2u + 1u] = hex[digest[i] & 0x0Fu];
     }
     return out;
+}
+
+} // namespace
+
+std::array<uint8_t, 32> mongrelkv_sha256(const void * data, size_t len) {
+    if (!data || len == 0u) {
+        sha256_stream s;
+        return s.finish();
+    }
+    if (len <= (std::numeric_limits<uint64_t>::max() >> 3)) {
+        sha256_stream s;
+        s.update(static_cast<const uint8_t *>(data), len);
+        return s.finish();
+    }
+    return hash_sha256(data, len);
+}
+
+std::string mongrelkv_sha256_hex(const void * data, size_t len) {
+    return sha256_digest_to_hex(mongrelkv_sha256(data, len));
 }
 
 namespace {
@@ -5943,14 +6080,10 @@ constexpr crc32_slicing8_tables make_crc32_slicing8_tables() {
 
 static constexpr crc32_slicing8_tables k_crc32_tables = make_crc32_slicing8_tables();
 
-} // namespace
-
-uint32_t mongrelkv_crc32(const void * data, size_t len) {
-    if (!data || len == 0u) {
-        return 0u;
+uint32_t crc32_update_slicing8(uint32_t c, const uint8_t * p, size_t len) noexcept {
+    if (!p || len == 0u) {
+        return c;
     }
-    const auto * p = static_cast<const uint8_t *>(data);
-    uint32_t c = 0xFFFFFFFFu;
     const bool le = host_is_little_endian();
 
     while (len >= 8u) {
@@ -5980,7 +6113,52 @@ uint32_t mongrelkv_crc32(const void * data, size_t len) {
         ++p;
         --len;
     }
-    return c ^ 0xFFFFFFFFu;
+    return c;
+}
+
+void compute_blob_digests(
+        const uint8_t * data,
+        size_t len,
+        std::string & out_sha256_hex,
+        uint32_t & out_crc32) {
+    if (data && len >= 1u * 1024u * 1024u && mongrelkv_worker_threads(2u, len, 512u * 1024u) >= 2u) {
+        uint32_t crc_res = 0u;
+        std::thread crc_th;
+        bool spawned = false;
+        try {
+            crc_th = std::thread([&]() noexcept {
+                crc_res = mongrelkv_crc32(data, len);
+            });
+            spawned = true;
+        } catch (...) {
+            spawned = false;
+        }
+        struct join_guard {
+            std::thread & t;
+            ~join_guard() noexcept {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        } jg{crc_th};
+        if (spawned) {
+            out_sha256_hex = mongrelkv_sha256_hex(data, len);
+            crc_th.join();
+            out_crc32 = crc_res;
+            return;
+        }
+    }
+    out_sha256_hex = mongrelkv_sha256_hex(data, len);
+    out_crc32      = mongrelkv_crc32(data, len);
+}
+
+} // namespace
+
+uint32_t mongrelkv_crc32(const void * data, size_t len) {
+    if (!data || len == 0u) {
+        return 0u;
+    }
+    return crc32_update_slicing8(0xFFFFFFFFu, static_cast<const uint8_t *>(data), len) ^ 0xFFFFFFFFu;
 }
 
 std::string mongrelkv_crc32_hex(uint32_t crc) {
@@ -6719,6 +6897,199 @@ static io_blob_pool_registry & get_io_blob_pool_registry() noexcept {
     return reg;
 }
 
+struct computed_blob_digests {
+    bool        valid    = false;
+    size_t      byte_len = 0u;
+    std::string sha256;
+    uint32_t    crc32    = 0u;
+};
+
+// Pipelined incremental SHA-256 + slicing-by-8 CRC32 overlapping bounded chunk reads directly
+// over the immutable destination buffer address. Always joins workers on scope exit BEFORE
+// caller's fail_discard_guard can release backing memory.
+struct read_digest_pipeline {
+    static constexpr size_t k_pipe_chunk_bytes = 4u * 1024u * 1024u;
+
+    bool                    active         = false;
+    const uint8_t *         base           = nullptr;
+    std::mutex              mu;
+    std::condition_variable cv;
+    size_t                  ready          = 0u;
+    bool                    done           = false;
+    bool                    aborted        = false;
+    bool                    has_sha_thread = false;
+    bool                    has_crc_thread = false;
+    std::thread             sha_th;
+    std::thread             crc_th;
+
+    sha256_stream           inline_sha;
+    uint32_t                inline_crc     = 0xFFFFFFFFu;
+
+    std::array<uint8_t, 32> worker_sha_raw{};
+    size_t                  worker_sha_hashed     = 0u;
+    bool                    worker_sha_overflowed = false;
+    uint32_t                worker_crc_val        = 0u;
+    size_t                  worker_crc_hashed     = 0u;
+
+    ~read_digest_pipeline() noexcept {
+        if (has_sha_thread || has_crc_thread) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                aborted = true;
+                done    = true;
+            }
+            cv.notify_all();
+        }
+        if (sha_th.joinable()) {
+            sha_th.join();
+        }
+        if (crc_th.joinable()) {
+            crc_th.join();
+        }
+    }
+
+    void start(const uint8_t * buf_ptr, size_t expected_sz) noexcept {
+        active = true;
+        base   = buf_ptr;
+        const size_t n_threads = mongrelkv_worker_threads(3u, expected_sz, 512u * 1024u);
+        if (n_threads >= 2u && expected_sz >= 1u * 1024u * 1024u) {
+            try {
+                sha_th = std::thread([this]() noexcept {
+                    sha256_stream ss;
+                    size_t hashed = 0u;
+                    while (true) {
+                        size_t avail   = 0u;
+                        bool   is_done = false;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [this, hashed]() { return aborted || ready > hashed || done; });
+                            if (aborted) {
+                                return;
+                            }
+                            avail   = ready;
+                            is_done = done;
+                        }
+                        if (avail > hashed) {
+                            ss.update(base + hashed, avail - hashed);
+                            hashed = avail;
+                        } else if (is_done) {
+                            break;
+                        }
+                    }
+                    worker_sha_hashed     = hashed;
+                    worker_sha_overflowed = ss.overflowed;
+                    if (!ss.overflowed) {
+                        worker_sha_raw = ss.finish();
+                    }
+                });
+                has_sha_thread = true;
+            } catch (...) {
+                has_sha_thread = false;
+            }
+        }
+        if (has_sha_thread && n_threads >= 3u && expected_sz >= 2u * 1024u * 1024u) {
+            try {
+                crc_th = std::thread([this]() noexcept {
+                    uint32_t cs = 0xFFFFFFFFu;
+                    size_t hashed = 0u;
+                    while (true) {
+                        size_t avail   = 0u;
+                        bool   is_done = false;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [this, hashed]() { return aborted || ready > hashed || done; });
+                            if (aborted) {
+                                return;
+                            }
+                            avail   = ready;
+                            is_done = done;
+                        }
+                        if (avail > hashed) {
+                            cs = crc32_update_slicing8(cs, base + hashed, avail - hashed);
+                            hashed = avail;
+                        } else if (is_done) {
+                            break;
+                        }
+                    }
+                    worker_crc_hashed = hashed;
+                    worker_crc_val    = cs ^ 0xFFFFFFFFu;
+                });
+                has_crc_thread = true;
+            } catch (...) {
+                has_crc_thread = false;
+            }
+        }
+    }
+
+    void on_chunk(size_t prev_total, size_t new_total) noexcept {
+        if (!active) {
+            return;
+        }
+        const size_t got = new_total - prev_total;
+        if (has_sha_thread || has_crc_thread) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ready = new_total;
+            }
+            if (has_sha_thread && has_crc_thread) {
+                cv.notify_all();
+            } else {
+                cv.notify_one();
+            }
+        }
+        if (!has_sha_thread) {
+            inline_sha.update(base + prev_total, got);
+        }
+        if (!has_crc_thread) {
+            inline_crc = crc32_update_slicing8(inline_crc, base + prev_total, got);
+        }
+    }
+
+    void signal_eof() noexcept {
+        if (!active) {
+            return;
+        }
+        if (has_sha_thread || has_crc_thread) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                done = true;
+            }
+            cv.notify_all();
+        }
+    }
+
+    bool finish_and_extract(size_t total_bytes, computed_blob_digests & out) {
+        out = {};
+        if (!active) {
+            return false;
+        }
+        signal_eof();
+        if (sha_th.joinable()) {
+            sha_th.join();
+        }
+        if (crc_th.joinable()) {
+            crc_th.join();
+        }
+        const bool sha_overflowed = has_sha_thread ? worker_sha_overflowed : inline_sha.overflowed;
+        if (sha_overflowed) {
+            return false;
+        }
+        if (has_sha_thread && worker_sha_hashed != total_bytes) {
+            return false;
+        }
+        if (has_crc_thread && worker_crc_hashed != total_bytes) {
+            return false;
+        }
+        const std::array<uint8_t, 32> sha_raw = has_sha_thread ? worker_sha_raw : inline_sha.finish();
+        const uint32_t crc_val = has_crc_thread ? worker_crc_val : (inline_crc ^ 0xFFFFFFFFu);
+        out.sha256   = sha256_digest_to_hex(sha_raw);
+        out.crc32    = crc_val;
+        out.byte_len = total_bytes;
+        out.valid    = true;
+        return true;
+    }
+};
+
 template <typename AllocFn, typename DataFn, typename CommitFn, typename ClearFn, typename DiscardFn>
 bool read_confined_file_direct(
         const std::string & base_dir,
@@ -6726,6 +7097,7 @@ bool read_confined_file_direct(
         std::string & out_canonical_path,
         std::string & err,
         mongrelkv_file_identity * out_identity,
+        computed_blob_digests * out_digests,
         AllocFn && buf_alloc,
         DataFn && buf_data,
         CommitFn && buf_commit,
@@ -6736,6 +7108,9 @@ bool read_confined_file_direct(
     if (out_identity) {
         *out_identity = {};
     }
+    if (out_digests) {
+        *out_digests = {};
+    }
 
     std::filesystem::path target;
     if (!resolve_confined_canonical_path(base_dir, path, target, out_canonical_path, err)) {
@@ -6743,7 +7118,9 @@ bool read_confined_file_direct(
     }
 
     constexpr size_t k_max_read_chunk = 128u * 1024u * 1024u; // <= INT_MAX & Linux 0x7ffff000 read(2) cap
+    const size_t chunk_cap = out_digests ? read_digest_pipeline::k_pipe_chunk_bytes : k_max_read_chunk;
 
+    // Declared BEFORE `pipe` so `pipe` ALWAYS joins worker threads before `buf_discard()` can run.
     struct fail_discard_guard {
         DiscardFn & discard_fn;
         bool        armed = true;
@@ -6791,9 +7168,15 @@ bool read_confined_file_direct(
         return false;
     }
 
+    read_digest_pipeline pipe;
+    if (out_digests) {
+        pipe.start(buf_data(), expected_sz);
+    }
+
+    const size_t fail_after_bytes = g_read_fail_after_bytes_override.load(std::memory_order_relaxed);
     size_t total = 0u;
     while (total < expected_sz) {
-        const size_t req = std::min(expected_sz - total, k_max_read_chunk);
+        const size_t req = std::min(expected_sz - total, chunk_cap);
         const ssize_t n = ::read(fd, buf_data() + total, req);
         if (n < 0) {
             if (errno == EINTR) {
@@ -6806,7 +7189,19 @@ bool read_confined_file_direct(
             err = "short read on confined MongrelKV page file";
             return false;
         }
+        const size_t prev_total = total;
         total += static_cast<size_t>(n);
+        if (out_digests) {
+            pipe.on_chunk(prev_total, total);
+        }
+        if (fail_after_bytes > 0u && total >= fail_after_bytes) {
+            err = "injected I/O error reading confined MongrelKV page file";
+            return false;
+        }
+    }
+
+    if (out_digests) {
+        pipe.signal_eof();
     }
 
     // Fail closed if the file grew concurrently beyond st_pre.st_size.
@@ -6825,6 +7220,13 @@ bool read_confined_file_direct(
             return false;
         }
         break;
+    }
+
+    if (out_digests) {
+        if (!pipe.finish_and_extract(total, *out_digests)) {
+            err = "failed to compute confined MongrelKV page digests";
+            return false;
+        }
     }
 
     buf_commit(total);
@@ -6872,9 +7274,16 @@ bool read_confined_file_direct(
         err = "out of memory allocating confined MongrelKV page buffer";
         return false;
     }
+
+    read_digest_pipeline pipe;
+    if (out_digests) {
+        pipe.start(buf_data(), expected_sz);
+    }
+
+    const size_t fail_after_bytes = g_read_fail_after_bytes_override.load(std::memory_order_relaxed);
     size_t total = 0u;
     while (total < expected_sz) {
-        const size_t req = std::min(expected_sz - total, k_max_read_chunk);
+        const size_t req = std::min(expected_sz - total, chunk_cap);
         const size_t got = std::fread(buf_data() + total, 1u, req, fp);
         if (std::ferror(fp)) {
             err = "I/O error reading confined MongrelKV page file";
@@ -6884,8 +7293,21 @@ bool read_confined_file_direct(
             err = "short read on confined MongrelKV page file";
             return false;
         }
+        const size_t prev_total = total;
         total += got;
+        if (out_digests) {
+            pipe.on_chunk(prev_total, total);
+        }
+        if (fail_after_bytes > 0u && total >= fail_after_bytes) {
+            err = "injected I/O error reading confined MongrelKV page file";
+            return false;
+        }
     }
+
+    if (out_digests) {
+        pipe.signal_eof();
+    }
+
     uint8_t extra_byte = 0u;
     const size_t extra_got = std::fread(&extra_byte, 1u, 1u, fp);
     if (std::ferror(fp)) {
@@ -6900,6 +7322,14 @@ bool read_confined_file_direct(
         err = "unexpected read state probing EOF on confined MongrelKV page file";
         return false;
     }
+
+    if (out_digests) {
+        if (!pipe.finish_and_extract(total, *out_digests)) {
+            err = "failed to compute confined MongrelKV page digests";
+            return false;
+        }
+    }
+
     buf_commit(total);
     discard_guard.armed = false;
     return true;
@@ -7116,13 +7546,15 @@ bool read_confined_file_byte_buf_ex(
         mongrelkv_byte_buf & out_blob,
         std::string & out_canonical_path,
         std::string & err,
-        mongrelkv_file_identity * out_identity) {
+        mongrelkv_file_identity * out_identity,
+        computed_blob_digests * out_digests = nullptr) {
     return read_confined_file_direct(
             base_dir,
             path,
             out_canonical_path,
             err,
             out_identity,
+            out_digests,
             [&](size_t expected_sz, size_t max_blob) -> bool {
                 return mongrelkv_byte_buf_io_access::allocate_for_io(
                         out_blob, expected_sz, exact_capacity, max_blob);
@@ -7143,7 +7575,7 @@ bool mongrelkv_read_confined_file(
         std::string & err,
         mongrelkv_file_identity * out_identity) {
     return read_confined_file_byte_buf_ex(
-            base_dir, path, /*exact_capacity=*/false, out_blob, out_canonical_path, err, out_identity);
+            base_dir, path, /*exact_capacity=*/false, out_blob, out_canonical_path, err, out_identity, nullptr);
 }
 
 bool mongrelkv_read_confined_file(
@@ -7159,6 +7591,7 @@ bool mongrelkv_read_confined_file(
             out_canonical_path,
             err,
             out_identity,
+            nullptr,
             [&](size_t expected_sz, size_t /*max_blob*/) -> bool {
                 try {
                     out_blob.resize(expected_sz);
@@ -7281,7 +7714,9 @@ uint64_t mongrelkv_path_meta_cache::generation() const {
     return generation_;
 }
 
-bool mongrelkv_prepare_verified_page(
+namespace {
+
+bool prepare_verified_page_impl(
         const struct llama_model * model,
         llama_memory_t mem,
         const std::string & tenant_id,
@@ -7294,7 +7729,8 @@ bool mongrelkv_prepare_verified_page(
         std::shared_ptr<const mongrelkv_stored_page> & out_page,
         std::string & err,
         mongrelkv_prepare_stats * out_stats,
-        const std::string & requested_handle) {
+        const std::string & requested_handle,
+        const computed_blob_digests * precomputed) {
     out_page.reset();
     if (out_stats) {
         *out_stats = {};
@@ -7317,8 +7753,13 @@ bool mongrelkv_prepare_verified_page(
     page->blob         = std::move(blob);
     page->inline_lease = std::move(inline_lease);
 
-    page->sha256    = mongrelkv_sha256_hex(page->blob.data(), page->blob.size());
-    page->crc32     = mongrelkv_crc32(page->blob.data(), page->blob.size());
+    if (precomputed && precomputed->valid && precomputed->byte_len == page->blob.size() &&
+        precomputed->sha256.size() == 64u) {
+        page->sha256 = precomputed->sha256;
+        page->crc32  = precomputed->crc32;
+    } else {
+        compute_blob_digests(page->blob.data(), page->blob.size(), page->sha256, page->crc32);
+    }
     page->crc32_hex = mongrelkv_crc32_hex(page->crc32);
 
     if (!mongrelkv_verify_blob_digests(
@@ -7404,6 +7845,39 @@ bool mongrelkv_prepare_verified_page(
     }
     out_page = std::move(page);
     return true;
+}
+
+} // namespace
+
+bool mongrelkv_prepare_verified_page(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        mongrelkv_byte_buf && blob,
+        std::shared_ptr<void> inline_lease,
+        const std::string & expected_sha256,
+        bool has_expected_crc32,
+        uint32_t expected_crc32,
+        mongrelkv_digest_cache * digest_cache,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err,
+        mongrelkv_prepare_stats * out_stats,
+        const std::string & requested_handle) {
+    return prepare_verified_page_impl(
+            model,
+            mem,
+            tenant_id,
+            std::move(blob),
+            std::move(inline_lease),
+            expected_sha256,
+            has_expected_crc32,
+            expected_crc32,
+            digest_cache,
+            out_page,
+            err,
+            out_stats,
+            requested_handle,
+            nullptr);
 }
 
 mongrelkv_immutable_path_cache::mongrelkv_immutable_path_cache(bool enabled, size_t max_bytes, size_t max_entries)
@@ -7506,16 +7980,17 @@ bool mongrelkv_immutable_path_cache::load_page(
     mongrelkv_byte_buf blob;
     std::string read_canon;
     mongrelkv_file_identity read_fid;
+    computed_blob_digests read_digests;
     if (!read_confined_file_byte_buf_ex(
-            base_dir, page_path, /*exact_capacity=*/use_cache, blob, read_canon, err, &read_fid)) {
+            base_dir, page_path, /*exact_capacity=*/use_cache, blob, read_canon, err, &read_fid, &read_digests)) {
         return false;
     }
 
     std::shared_ptr<const mongrelkv_stored_page> prepared;
-    if (!mongrelkv_prepare_verified_page(
+    if (!prepare_verified_page_impl(
             model, mem, tenant_id, std::move(blob), nullptr,
             expected_sha256, has_expected_crc32, expected_crc32,
-            digest_cache, prepared, err, out_stats)) {
+            digest_cache, prepared, err, out_stats, "", &read_digests)) {
         return false;
     }
 
@@ -7772,10 +8247,12 @@ bool mongrelkv_load_page_from_path_ex(
         }
     } else {
         mongrelkv_byte_buf blob;
-        if (!mongrelkv_read_confined_file(base_dir, page_path, blob, loaded_canon, err, &loaded_fid)) {
+        computed_blob_digests read_digests;
+        if (!read_confined_file_byte_buf_ex(
+                base_dir, page_path, /*exact_capacity=*/false, blob, loaded_canon, err, &loaded_fid, &read_digests)) {
             return false;
         }
-        if (!mongrelkv_prepare_verified_page(
+        if (!prepare_verified_page_impl(
                 model,
                 eff_mem,
                 tenant_id,
@@ -7787,7 +8264,9 @@ bool mongrelkv_load_page_from_path_ex(
                 digest_cache,
                 loaded_page,
                 err,
-                &prep_stats)) {
+                &prep_stats,
+                "",
+                &read_digests)) {
             return false;
         }
     }
@@ -9814,8 +10293,7 @@ int mongrelkv_page_store::put(
         return 400;
     }
 
-    page->sha256           = mongrelkv_sha256_hex(page->blob.data(), page->blob.size());
-    page->crc32            = mongrelkv_crc32(page->blob.data(), page->blob.size());
+    compute_blob_digests(page->blob.data(), page->blob.size(), page->sha256, page->crc32);
     page->crc32_hex        = mongrelkv_crc32_hex(page->crc32);
     page->format           = summary.format;
     page->scope_id         = summary.scope_id;

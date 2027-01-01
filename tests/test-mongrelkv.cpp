@@ -4696,6 +4696,292 @@ static void test_direct_confined_file_read_and_byte_buf() {
     }
 }
 
+static void test_pipelined_and_concurrent_digests() {
+    namespace fs = std::filesystem;
+    std::string err;
+
+    struct cleanup_guard {
+        fs::path dir;
+        bool     owned = false;
+        ~cleanup_guard() {
+            mongrelkv_set_read_fail_after_bytes_override(0u);
+            mongrelkv_set_worker_threads_override(0u);
+            mongrelkv_set_limits_override(0u, 0u);
+            mongrelkv_release_io_blob_pool();
+            if (owned && !dir.empty()) {
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        }
+    };
+
+    cleanup_guard guard{};
+    fs::path tmp_root;
+    {
+        const uint64_t now_ns = static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+        const size_t tid_h = std::hash<std::thread::id>{}(std::this_thread::get_id());
+#if !defined(_WIN32)
+        const uint64_t pid = static_cast<uint64_t>(::getpid());
+#else
+        const uint64_t pid = 0u;
+#endif
+        for (uint64_t attempt = 0u; attempt < 1000u; ++attempt) {
+            const fs::path cand = fs::temp_directory_path() /
+                    ("mkkv_pipe_digest_test_" + std::to_string(pid) + "_" +
+                     std::to_string(tid_h) + "_" + std::to_string(now_ns + attempt));
+            std::error_code ec;
+            if (fs::create_directory(cand, ec)) {
+                tmp_root    = cand;
+                guard.dir   = cand;
+                guard.owned = true;
+                break;
+            }
+        }
+        CHECK(guard.owned, "failed to create exclusive temp directory for pipelined digest test");
+    }
+    const fs::path base_dir = tmp_root / "pages";
+    fs::create_directories(base_dir);
+
+    // Build 3 valid MKKV v2 pages spanning small (<1 MiB), boundary (~1.0 MiB, 2-thread threshold),
+    // and multi-chunk (~9.0 MiB, crossing multiple 4 MiB pipeline chunks with odd tail).
+    auto build_page = [&](uint32_t n_tok, float scale_seed, std::vector<uint8_t> & blob) {
+        const uint16_t n_h = 4u;
+        const uint16_t hd  = 256u;
+        const size_t   el  = static_cast<size_t>(n_tok) * n_h * hd;
+        std::vector<float> k_f32(el), v_f32(el);
+        for (size_t i = 0; i < el; ++i) {
+            k_f32[i] = std::sin(static_cast<float>(i) * 0.013f + scale_seed) * 1.5f;
+            v_f32[i] = std::cos(static_cast<float>(i) * 0.017f - scale_seed) * 1.25f;
+        }
+        std::vector<mongrelkv_layer_encode_input> enc = {
+            { 0u, hd, MONGRELKV_QUANT_BF16, k_f32.data(), v_f32.data() },
+        };
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, blob, err), err.c_str());
+    };
+
+    std::vector<uint8_t> p_small, p_mid, p_large;
+    build_page(19u,   0.1f, p_small);  // ~78 KiB (< 1 MiB)
+    build_page(261u,  0.4f, p_mid);    // ~1.04 MiB (>= 1 MiB, < 2 MiB -> 2-thread mode)
+    build_page(2317u, 0.9f, p_large);  // ~9.27 MiB (> 2 * 4 MiB chunks + odd tail -> 3-thread mode)
+    CHECK(p_small.size() < 1024u * 1024u, "p_small must be < 1 MiB");
+    CHECK(p_mid.size() > 1024u * 1024u && p_mid.size() < 2u * 1024u * 1024u, "p_mid must lie in [1 MiB, 2 MiB)");
+    CHECK(p_large.size() > 8u * 1024u * 1024u && (p_large.size() % (4u * 1024u * 1024u)) != 0u,
+          "p_large must span multiple 4 MiB pipeline chunks with non-zero remainder");
+
+    const std::pair<const char *, const std::vector<uint8_t> *> cases[] = {
+        { "small.mkkv", &p_small },
+        { "mid.mkkv",   &p_mid   },
+        { "large.mkkv", &p_large },
+    };
+
+    for (const auto & tc : cases) {
+        const std::vector<uint8_t> & blob = *tc.second;
+        const std::string ref_sha = hash_sha256_hex(blob.data(), blob.size());
+        const uint32_t    ref_crc = crc32_ieee(blob.data(), blob.size());
+        CHECK(mongrelkv_sha256_hex(blob.data(), blob.size()) == ref_sha, "mongrelkv_sha256_hex parity");
+        CHECK(mongrelkv_crc32(blob.data(), blob.size()) == ref_crc, "mongrelkv_crc32 parity");
+        CHECK(write_file_bytes((base_dir / tc.first).string(), blob), "write pipelined test page");
+
+        // Verify 1-thread, 2-thread, 3-thread, and auto worker overrides all produce bit-exact digests
+        // across BOTH strict_disk_reverify (direct load_page_from_path_ex) AND immutable_path_cache::load_page.
+        for (size_t nt : { size_t(1u), size_t(2u), size_t(3u), size_t(0u) }) {
+            mongrelkv_set_worker_threads_override(nt);
+
+            mongrelkv_digest_cache dcache(16u);
+            mongrelkv_inject_options opts;
+            opts.tenant_id          = "t_pipe";
+            opts.expected_sha256    = ref_sha;
+            opts.has_expected_crc32 = true;
+            opts.expected_crc32     = ref_crc;
+
+            std::shared_ptr<const mongrelkv_stored_page> page_direct;
+            mongrelkv_path_load_stats lst;
+            CHECK(mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    opts, /*strict_disk_reverify=*/true, nullptr, nullptr, &dcache, nullptr,
+                    page_direct, err, &lst), err.c_str());
+            CHECK(page_direct && page_direct->sha256 == ref_sha && page_direct->crc32 == ref_crc &&
+                  page_direct->blob.size() == blob.size() &&
+                  std::memcmp(page_direct->blob.data(), blob.data(), blob.size()) == 0,
+                  "pipelined direct path load must match reference SHA-256, CRC32, and bytes bit-for-bit");
+
+            mongrelkv_immutable_path_cache icache(false);
+            std::shared_ptr<const mongrelkv_stored_page> page_ic;
+            mongrelkv_prepare_stats pst;
+            CHECK(icache.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc, &dcache, page_ic, err, &pst), err.c_str());
+            CHECK(page_ic && page_ic->sha256 == ref_sha && page_ic->crc32 == ref_crc,
+                  "pipelined immutable_path_cache::load_page (disabled) must match reference digests");
+
+            mongrelkv_immutable_path_cache icache_on(true, 64u * 1024u * 1024u, 8u);
+            std::shared_ptr<const mongrelkv_stored_page> page_ic_on, page_ic_hit;
+            mongrelkv_prepare_stats pst_on, pst_hit;
+            CHECK(icache_on.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc, &dcache, page_ic_on, err, &pst_on), err.c_str());
+            CHECK(page_ic_on && !pst_on.immutable_path_cache_hit &&
+                  page_ic_on->sha256 == ref_sha && page_ic_on->crc32 == ref_crc &&
+                  page_ic_on->blob.capacity() == blob.size() &&
+                  icache_on.total_bytes() == blob.size(),
+                  "pipelined enabled immutable_path_cache::load_page must cache exact capacity and match digests");
+            CHECK(icache_on.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc, &dcache, page_ic_hit, err, &pst_hit), err.c_str());
+            CHECK(page_ic_hit && pst_hit.immutable_path_cache_hit &&
+                  page_ic_hit->sha256 == ref_sha && page_ic_hit->crc32 == ref_crc,
+                  "second enabled immutable_path_cache::load_page must hit cache");
+
+            // Fail-closed digest pin checks on pipelined path.
+            std::string bad_sha = ref_sha;
+            bad_sha[0] = (bad_sha[0] == 'a') ? 'b' : 'a';
+            std::shared_ptr<const mongrelkv_stored_page> page_bad;
+            CHECK(!icache.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    bad_sha, true, ref_crc, &dcache, page_bad, err) && !page_bad,
+                  "pipelined load must fail closed on expected_sha256 mismatch");
+            CHECK(!icache.load_page(
+                    nullptr, nullptr, "t_pipe", base_dir.string(), tc.first,
+                    ref_sha, true, ref_crc ^ 1u, &dcache, page_bad, err) && !page_bad,
+                  "pipelined load must fail closed on expected_crc32 mismatch");
+
+            // Concurrent in-memory prepare & page_store::put parity (1t vs multi-thread).
+            std::shared_ptr<const mongrelkv_stored_page> page_mem;
+            CHECK(mongrelkv_prepare_verified_page(
+                    nullptr, nullptr, "t_pipe", std::vector<uint8_t>(blob), nullptr,
+                    ref_sha, true, ref_crc, nullptr, page_mem, err), err.c_str());
+            CHECK(page_mem && page_mem->sha256 == ref_sha && page_mem->crc32 == ref_crc,
+                  "in-memory mongrelkv_prepare_verified_page must match reference digests");
+        }
+    }
+
+    // Verify mongrelkv_page_store::put concurrent digest path on >= 1 MiB page.
+    {
+        mongrelkv_set_worker_threads_override(4u);
+        mongrelkv_page_store store(32u * 1024u * 1024u, 8u);
+        std::shared_ptr<const mongrelkv_stored_page> stored;
+        const std::string ref_sha = hash_sha256_hex(p_mid.data(), p_mid.size());
+        const uint32_t    ref_crc = crc32_ieee(p_mid.data(), p_mid.size());
+        CHECK(store.put("t_pipe", "h_mid", std::vector<uint8_t>(p_mid), stored, err) == 200, err.c_str());
+        CHECK(stored && stored->sha256 == ref_sha && stored->crc32 == ref_crc,
+              "page_store::put concurrent digest must match reference SHA-256 and CRC32");
+    }
+
+    // Deterministic post-chunk-1 read-abort test: guarantees 3-thread pipeline workers are active
+    // after >=4 MiB published, then injects an I/O error and verifies clean worker join, empty fail-closed
+    // output, non-recycled discard, and bit-exact subsequent load.
+    {
+        const std::string ref_sha = hash_sha256_hex(p_large.data(), p_large.size());
+        const uint32_t    ref_crc = crc32_ieee(p_large.data(), p_large.size());
+        mongrelkv_set_worker_threads_override(3u);
+        mongrelkv_set_read_fail_after_bytes_override(4u * 1024u * 1024u);
+
+        mongrelkv_inject_options opts;
+        opts.tenant_id          = "t_pipe";
+        opts.expected_sha256    = ref_sha;
+        opts.has_expected_crc32 = true;
+        opts.expected_crc32     = ref_crc;
+
+        std::shared_ptr<const mongrelkv_stored_page> aborted_page;
+        std::string aerr;
+        CHECK(!mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), "large.mkkv",
+                opts, /*strict_disk_reverify=*/true, nullptr, nullptr, nullptr, nullptr, aborted_page, aerr) &&
+              aborted_page == nullptr &&
+              aerr.find("injected I/O error") != std::string::npos,
+              "deterministic post-chunk-1 read abort must fire injected error and join all pipeline workers cleanly");
+
+        mongrelkv_set_read_fail_after_bytes_override(0u);
+        std::shared_ptr<const mongrelkv_stored_page> clean_page;
+        CHECK(mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), "large.mkkv",
+                opts, /*strict_disk_reverify=*/true, nullptr, nullptr, nullptr, nullptr, clean_page, err), err.c_str());
+        CHECK(clean_page && clean_page->sha256 == ref_sha && clean_page->crc32 == ref_crc &&
+              clean_page->blob.size() == p_large.size(),
+              "subsequent 3-thread pipelined load after abort must succeed bit-exact");
+    }
+
+    // Verify pipelined worker abort/join safety under concurrent truncation (multi-thread mode).
+#if !defined(_WIN32)
+    {
+        mongrelkv_set_worker_threads_override(3u);
+        const fs::path trunc_path = base_dir / "trunc_pipe.mkkv";
+        CHECK(write_file_bytes(trunc_path.string(), p_large), "write trunc_pipe.mkkv");
+        const size_t half_sz = p_large.size() / 2u;
+
+        // Precompute digests BEFORE launching mutator so reader immediately overlaps active truncation cycles.
+        const std::string ref_sha = hash_sha256_hex(p_large.data(), p_large.size());
+        const uint32_t    ref_crc = crc32_ieee(p_large.data(), p_large.size());
+        mongrelkv_inject_options opts;
+        opts.tenant_id          = "t_pipe";
+        opts.expected_sha256    = ref_sha;
+        opts.has_expected_crc32 = true;
+        opts.expected_crc32     = ref_crc;
+
+        std::atomic<bool> stop_mut(false);
+        std::atomic<bool> mut_err(false);
+        std::atomic<int>  mut_cycles(0);
+        std::thread mutator([&]() {
+            const int fd = ::open(trunc_path.c_str(), O_RDWR);
+            if (fd < 0) {
+                mut_err.store(true, std::memory_order_relaxed);
+                return;
+            }
+            for (int i = 0; i == 0 || !stop_mut.load(std::memory_order_relaxed); ++i) {
+                if (::ftruncate(fd, static_cast<off_t>(half_sz)) != 0) {
+                    mut_err.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                size_t wrote = 0u;
+                const size_t rem = p_large.size() - half_sz;
+                while (wrote < rem) {
+                    const ssize_t n = ::pwrite(
+                            fd, p_large.data() + half_sz + wrote, rem - wrote, static_cast<off_t>(half_sz + wrote));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        mut_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    if (n == 0) {
+                        mut_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    wrote += static_cast<size_t>(n);
+                }
+                if (mut_err.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                mut_cycles.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::yield();
+            }
+            ::close(fd);
+        });
+
+        bool bad_state = false;
+        for (int r = 0; r < 20; ++r) {
+            std::shared_ptr<const mongrelkv_stored_page> out_p;
+            std::string lerr;
+            const bool ok_l = mongrelkv_load_page_from_path_ex(
+                    nullptr, nullptr, nullptr, "t_pipe", base_dir.string(), "trunc_pipe.mkkv",
+                    opts, /*strict_disk_reverify=*/true, nullptr, nullptr, nullptr, nullptr, out_p, lerr);
+            if (ok_l) {
+                if (!out_p || out_p->sha256 != ref_sha || out_p->crc32 != ref_crc ||
+                    out_p->blob.size() != p_large.size()) {
+                    bad_state = true;
+                }
+            } else if (out_p != nullptr) {
+                bad_state = true;
+            }
+        }
+        stop_mut.store(true, std::memory_order_relaxed);
+        mutator.join();
+        CHECK(!mut_err.load() && mut_cycles.load() > 0, "pipelined truncation mutator must succeed");
+        CHECK(!bad_state, "pipelined load under concurrent truncation must either verify bit-exact or fail closed cleanly");
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -4762,11 +5048,12 @@ int main(int argc, char ** argv) {
     test_mhsp_inplace_gdn_permute_and_parallel_encode_parity();
     test_slicing8_crc32_and_parallel_encode_v2_parity();
     test_direct_confined_file_read_and_byte_buf();
+    test_pipelined_and_concurrent_digests();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (25/25 test suites)\n");
+    std::printf("test-mongrelkv PASSED (26/26 test suites)\n");
     return 0;
 }
