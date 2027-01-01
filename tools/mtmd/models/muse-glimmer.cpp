@@ -57,6 +57,14 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     pos_embd = ggml_interpolate(ctx0, pos_embd, pos_w_out, pos_h_out, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
     pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
     pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
+    if (pos_w_out > n_per_side || pos_h_out > n_per_side) {
+        // ggml_interpolate clamps border taps; scale them to match
+        // F.grid_sample(align_corners=False, padding_mode="zeros").
+        ggml_tensor * pos_scale = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tok);
+        ggml_set_name(pos_scale, "muse_glimmer_pos_scale");
+        ggml_set_input(pos_scale);
+        pos_embd = ggml_mul(ctx0, pos_embd, pos_scale);
+    }
 
     // Exact pt=2 temporal Conv3d via (patch_embeddings_0, patch_embeddings_1) when available;
     // falls back to temporal-average conv2d for legacy folded mmproj files without patch_embeddings_1.

@@ -1578,6 +1578,24 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("muse_glimmer_pos_w",    rpos_w);
                 set_input_i32("muse_glimmer_pos_h",    rpos_h);
 
+                const bool swap_pos_wh = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
+                const int pos_w_out = swap_pos_wh ? grid_h : grid_w;
+                const int pos_h_out = swap_pos_wh ? grid_w : grid_h;
+                if (pos_w_out > pgrid || pos_h_out > pgrid) {
+                    auto axis_alpha = [pgrid](int coord, int out_dim) {
+                        const float s = (coord + 0.5f) * pgrid / (float) out_dim - 0.5f;
+                        return std::min(1.0f, std::min(s + 1.0f, (float) pgrid - s));
+                    };
+                    std::vector<float> pos_scale(n_tok);
+                    for (int y = 0; y < pos_h_out; y++) {
+                        const float ay = axis_alpha(y, pos_h_out);
+                        for (int x = 0; x < pos_w_out; x++) {
+                            pos_scale[y * pos_w_out + x] = ay * axis_alpha(x, pos_w_out);
+                        }
+                    }
+                    set_input_f32("muse_glimmer_pos_scale", pos_scale);
+                }
+
                 // block-diagonal window mask (permuted order)
                 std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
                 {
