@@ -753,7 +753,7 @@ struct test_argmax : public test_case {
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     std::vector<float> data(t->ne[0]);
                     for (int i = 0; i < t->ne[0]; i++) {
-                        data[i] = i;
+                        data[i] = r % 2 == 0 ? -1 - i : i;
                     }
                     std::shuffle(data.begin(), data.end(), rng);
                     ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
@@ -1326,6 +1326,62 @@ struct test_bin_bcast : public test_case {
 
     double max_maa_err() override {
         return op == ggml_add ? 1e-4 : 1e-3;
+    }
+};
+
+// GGML_OP_ADD/SUB/MUL/DIV with a permuted src0
+struct test_bin_perm0 : public test_case {
+    const ggml_op op;
+    const ggml_type type;
+    const std::array<int64_t, 4> ne_a; // shape of src0 before the permute
+    const std::array<int, 4> perm;
+    const std::array<int64_t, 4> ne_b;
+    const bool inplace;     // use the _inplace variant, so dst is the permuted view too
+    const ggml_type type_b; // type of src1, GGML_TYPE_COUNT -> same as src0
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR5(type, ne_a, perm, ne_b, inplace);
+        if (type_b != GGML_TYPE_COUNT) {
+            s += "," + VAR_TO_STR(type_b);
+        }
+        return s;
+    }
+
+    test_bin_perm0(ggml_op op, ggml_type type, std::array<int64_t, 4> ne_a, std::array<int, 4> perm, std::array<int64_t, 4> ne_b,
+            bool inplace = false, ggml_type type_b = GGML_TYPE_COUNT)
+        : op(op), type(type), ne_a(ne_a), perm(perm), ne_b(ne_b), inplace(inplace), type_b(type_b) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+        ggml_set_name(a, "a");
+
+        a = ggml_permute(ctx, a, perm[0], perm[1], perm[2], perm[3]);
+        ggml_set_name(a, "a_permuted");
+
+        ggml_tensor * b = ggml_new_tensor(ctx, type_b == GGML_TYPE_COUNT ? type : type_b, 4, ne_b.data());
+        ggml_set_name(b, "b");
+
+        ggml_tensor * out = nullptr;
+        switch (op) {
+            case GGML_OP_ADD: out = inplace ? ggml_add_inplace(ctx, a, b) : ggml_add(ctx, a, b); break;
+            case GGML_OP_SUB: out = inplace ? ggml_sub_inplace(ctx, a, b) : ggml_sub(ctx, a, b); break;
+            case GGML_OP_MUL: out = inplace ? ggml_mul_inplace(ctx, a, b) : ggml_mul(ctx, a, b); break;
+            case GGML_OP_DIV: out = inplace ? ggml_div_inplace(ctx, a, b) : ggml_div(ctx, a, b); break;
+            default: GGML_ABORT("unsupported op");
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (op == GGML_OP_MUL || op == GGML_OP_DIV) {
+                init_tensor_uniform(t, 0.9f, 1.1f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -4000,6 +4056,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 33, true,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1,  true,  GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 33, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2056, 4, 37, true,  GGML_TYPE_BF16));
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
@@ -4027,6 +4087,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
+    // the 16-byte vector paths: BF16 at the Qwen4-35B-A3B width, prompt and decode
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 33, true, true, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 1,  true, true, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 33, true, true, false, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 33, true, false, true, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_dsv4_hc_post(2056, 37, true, true, false, GGML_TYPE_BF16)); // n_embd = 8*257
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -4207,6 +4273,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
+    // a few long rows, which can take the TOP_K path
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {24577,  1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {129023, 3, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {151936, 8, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {24577,  1, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {151936, 2, 1, 1}, true));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
@@ -4219,6 +4291,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_repeat(GGML_TYPE_I16, {10, 5, 4, ne3}, {1, 1, 1, 2}));
         test_cases.emplace_back(new test_repeat(GGML_TYPE_BF16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
     }
+    test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {64, 1, 1, 1}, {1, 1, 5, 1}));
+    test_cases.emplace_back(new test_repeat(GGML_TYPE_F16, {64, 1, 1, 1}, {1, 1, 5, 1}));
+    test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {64, 1, 2, 1}, {1, 3, 2, 2}));
 
     for (bool view : {false, true}) {
         test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 1}, view));
@@ -4464,6 +4539,34 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         //add_test_bin_bcast(type, {3, 3, 2560, 1280}, {1, 1, 1, 1});
         //add_test_bin_bcast(type, {3, 3, 2560, 1280}, {2, 1, 1, 1});
     }
+
+    for (ggml_op op : {GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV}) {
+        // {128, 7, 20, 1} -> {128, 20, 7, 1}, grouped conv bias in zaya1
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}));
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F16, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}));
+        // src1 is a single row / a single value per row
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 1, 1, 1}));
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {1, 20, 1, 1}));
+        // src1 is broadcast along dim 1 / repeated along dim 0
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 5, 1, 1}));
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {32, 20, 1, 1}));
+        // {64, 5, 4, 3} -> {64, 3, 5, 4}, the row stride is not uniform across dims 2 and 3
+        test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {64, 5, 4, 3}, {0, 2, 3, 1}, {64, 3, 5, 4}));
+        for (bool inplace : {false, true}) {
+            // {64, 5, 1, 3} -> {64, 3, 1, 5}, ne[2] == 1 and ne[3] > 1
+            test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {64, 5, 1, 3}, {0, 3, 2, 1}, {64, 3, 1, 5}, inplace));
+            // {128, 7, 1, 3} -> {128, 1, 7, 3}, only a size-1 dim moves, so src0 is both contiguous and permuted
+            test_cases.emplace_back(new test_bin_perm0(op, GGML_TYPE_F32, {128, 7, 1, 3}, {0, 2, 1, 3}, {128, 1, 7, 3}, inplace));
+        }
+    }
+    // rows not a multiple of 128 bytes
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F32, {33, 5, 4, 3}, {0, 2, 1, 3}, {33, 4, 5, 3}));
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F16, {33, 5, 4, 3}, {0, 2, 1, 3}, {33, 4, 5, 3}));
+    // permuted dst: the in-place op writes back through the permuted view
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F32, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}, true));
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F16, {64, 5, 4, 3}, {0, 2, 3, 1}, {64, 3, 5, 4}, true));
+    // mixed src0/src1 types
+    test_cases.emplace_back(new test_bin_perm0(GGML_OP_ADD, GGML_TYPE_F16, {128, 7, 20, 1}, {0, 2, 1, 3}, {128, 20, 1, 1}, false, GGML_TYPE_F32));
 
     for (auto op : {ggml_add, ggml_add_inplace}) {
         for (int64_t n : {1, 7, 33}) {
@@ -5175,6 +5278,9 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 512, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200000, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200000, 8, 1, 1}));
 
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {512, 34, 2, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 1, 1}));
@@ -5248,6 +5354,13 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         for (auto nrows : {1, 2, 4, 8, 16, 32}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048));
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
+        }
+    }
+    // qwen4exp indexer, one score per block of 4 cells: 8960 and 35840 cells
+    for (auto cols : {2240, 8960}) {
+        for (auto nrows : {1, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512, true));
         }
     }
     // bitonic vs radix crossover

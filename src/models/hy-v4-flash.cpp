@@ -4,6 +4,7 @@
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 
+#include <algorithm>
 #include <cmath>
 
 // hy_v4 iHC, gated MLA and sinks, plus: sparse and sliding-window layers over one MLA geometry,
@@ -17,7 +18,7 @@ static constexpr float HY_V4_FLASH_ENGRAM_EPS = 1.1920929e-07f;
 
 // the weights keep the reference's interleaved rope pairs, the M-RoPE kernels need NeoX halves
 // q and k get the same reorder, so their dot product does not change
-static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
+ggml_tensor * llama_model_hy_v4_flash::rope_to_neox(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_rot = x->ne[0];
     x = ggml_reshape_4d(ctx, ggml_cont(ctx, x), 2, n_rot/2, x->ne[1], x->ne[2]);
     x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
@@ -751,7 +752,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_indexer_rope(
         int sections[GGML_MROPE_SECTIONS];
         std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
 
-        back = ggml_rope_multi(ctx0, hy_v4_flash_rope_to_neox(ctx0, back), pos, nullptr, n_rot, sections, rope_type, n_ctx_orig,
+        back = ggml_rope_multi(ctx0, rope_to_neox(ctx0, back), pos, nullptr, n_rot, sections, rope_type, n_ctx_orig,
                 freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
     } else {
         back = ggml_rope_ext(ctx0, ggml_cont(ctx0, back), pos, nullptr, n_rot, rope_type, n_ctx_orig,
@@ -837,6 +838,18 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
 
+    // Sampling determines the last accepted row after the target graph has run.
+    if (n_outputs > 0 && tail && n_kv > hparams.indexer_top_k &&
+            std::binary_search(cparams.dfly_layers.begin(), cparams.dfly_layers.end(), il)) {
+        auto * picks = ggml_get_rows(ctx0, top_k, inp_out_ids);
+        auto * selected = ggml_get_rows(ctx0, inp_pool->pool_idxs, ggml_reshape_1d(ctx0, picks, n_top_pool*n_outputs));
+        selected = ggml_reshape_2d(ctx0, selected, kpool*n_top_pool, n_outputs);
+        selected = ggml_concat(ctx0, selected, ggml_get_rows(ctx0, tail, inp_out_ids), 0);
+        ggml_set_output(selected);
+        ggml_build_forward_expand(gf, selected);
+        res->t_dfly_cells[il] = selected;
+    }
+
     if (cparams.fused_top_k_mask) {
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
         ggml_tensor * sel = ggml_top_k_mask(ctx0, kq_mask, top_k, score, inp_pool->pool_idxs, tail);
@@ -900,8 +913,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
             ggml_row_size(kv_cmpr_pe->type, kv_lora_rank));
 
     if (hparams.use_mrope()) {
-        q_pe = hy_v4_flash_rope_to_neox(ctx0, q_pe);
-        k_pe = hy_v4_flash_rope_to_neox(ctx0, k_pe);
+        q_pe = rope_to_neox(ctx0, q_pe);
+        k_pe = rope_to_neox(ctx0, k_pe);
     }
     q_pe = build_rope(q_pe, inp_pos, il);
     cb(q_pe, "q_pe", il);
@@ -922,12 +935,21 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
     ggml_tensor * Kcur = ggml_concat(ctx0, kv_cmpr, k_pe, 0);
     ggml_tensor * Vcur = kv_cmpr;
 
+    // V is a view of the cached K: with rotated keys the latent output is rotated back before wv_b
+    ggml_tensor * k_rot = hparams.is_swa(il) ? inp_attn->get_swa()->self_k_rot[il] : inp_attn->get_dsa()->self_k_rot_mla[il];
+    ggml_tensor * v_mla = k_rot ? nullptr : layer.wv_b;
+
+    if (k_rot) {
+        Qcur = llama_mul_mat_hadamard(ctx0, Qcur, k_rot);
+        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, k_rot);
+    }
+
     ggml_tensor * attn;
 
     if (hparams.is_swa(il)) {
         attn = build_attn(inp_attn->get_swa(),
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, layer.wv_b, kq_scale, il);
+                Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, v_mla, kq_scale, il);
     } else {
         // as build_attn of the DSA input, with the cells of the picked pools instead of a top-k of cells
         auto * inp_dsa = inp_attn->get_dsa();
@@ -946,7 +968,15 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         ggml_tensor * k = mctx_mla->get_k(ctx0, il);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-        attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il);
+        attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, v_mla, n_sel, kq_scale, il);
+    }
+
+    if (k_rot) {
+        attn = ggml_reshape_3d(ctx0, attn, kv_lora_rank, n_head_l, n_tokens);
+        attn = llama_mul_mat_hadamard(ctx0, attn, k_rot);
+        attn = build_lora_mm(layer.wv_b, ggml_permute(ctx0, attn, 0, 2, 1, 3));
+        attn = ggml_cont(ctx0, ggml_permute(ctx0, attn, 0, 2, 1, 3));
+        attn = ggml_reshape_2d(ctx0, attn, attn->ne[0]*attn->ne[1], attn->ne[2]);
     }
     cb(attn, "attn_kqv", il);
 
@@ -1021,7 +1051,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
 
     llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn);
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    inp_out_ids = build_inp_out_ids();
 
     // Engram gathers go before the token embeddings, so the mixed embd copies after them land on the GPU
     // and the host split keeps only small single threaded lookups

@@ -27,24 +27,6 @@ namespace frontend {
 namespace ggml {
 namespace op {
 
-static bool is_static_one(const ov::Dimension & dim) {
-    return dim.is_static() && dim.get_length() == 1;
-}
-
-static bool same_static_dim(const ov::Dimension & lhs, const ov::Dimension & rhs) {
-    return lhs.is_static() && rhs.is_static() && lhs.get_length() == rhs.get_length();
-}
-
-static bool is_attention_sinks_input_shape(const ov::PartialShape & candidate, const ov::PartialShape & logits_shape) {
-    if (candidate.rank().is_dynamic() || logits_shape.rank().is_dynamic() || candidate.rank().get_length() != 4 ||
-        logits_shape.rank().get_length() != 4) {
-        return false;
-    }
-
-    return is_static_one(candidate[0]) && is_static_one(candidate[1]) && is_static_one(candidate[2]) &&
-           same_static_dim(candidate[3], logits_shape[1]);
-}
-
 // Reimplementation of GGML_OP_SOFT_MAX semantics for OpenVINO backend:
 // 1) logits = src0 * scale
 // 2) logits += mask (if provided)
@@ -59,8 +41,8 @@ OutputVector translate_soft_max(const NodeContext & context) {
     memcpy(&max_bias, (float *) context.get_output_op_params() + 1, sizeof(float));
 
     ov::Output<ov::Node> logits = context.get_input(0);
-    const bool second_input_is_sinks =
-        context.get_input_size() == 2 && is_attention_sinks_input_shape(context.get_input_shape(1), context.get_output_shape());
+    // op case 1: sinks without a mask, the second input is the sinks
+    const bool second_input_is_sinks = context.get_op_case() == 1;
     const bool has_mask = context.get_input_size() > 1 && !second_input_is_sinks;
     const bool has_sinks = second_input_is_sinks || context.get_input_size() > 2;
     const size_t sinks_input_idx = second_input_is_sinks ? 1 : 2;

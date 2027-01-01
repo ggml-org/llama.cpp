@@ -437,6 +437,37 @@ def test_systemone_noncausal_parallel():
         assert_answers_close(single["angry"], answers["angry"], 1e-6)
 
 
+@pytest.mark.parametrize("n_images", [0, 1])
+def test_systemone_noncausal_many_questions(n_images: int, tmp_path):
+    global server
+    image = get_img_url("IMG_BASE64_URI_0")
+
+    def decide(n_slots: int):
+        global server
+        server = ServerPreset.tinydecision("pplx-decider")
+        server.override_kv = "qwen35.attention.causal=bool:false"
+        server.n_slots = n_slots
+        server.debug = True
+        server.log_path = str(tmp_path / f"server-{n_slots}.log")
+        server.start()
+        res = server.make_request("POST", "/v1/systemone", data={
+            "state": TEST_STATE,
+            "questions": TEST_QUESTIONS,
+            "images": [image] * n_images,
+        })
+        assert res.status_code == 200
+        server.stop()
+        # each prompt is read whole, no question waits for the shared prefix of another
+        with open(server.log_path) as f:
+            assert "__TEST_TAG_WAIT_PARENT_SLOT__" not in f.read()
+        return res.body["answers"]
+
+    single = decide(1)
+    parallel = decide(len(TEST_QUESTIONS))
+    for qid in TEST_QUESTIONS:
+        assert_answers_close(single[qid], parallel[qid], 1e-5)
+
+
 def test_systemone_d1_special_tokens():
     global server
     server = ServerPreset.tinydecision("lfm3-d1-omni")

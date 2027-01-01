@@ -101,7 +101,8 @@ describe('model picker drawer on a phone', () => {
 
 		await expect.element(screen.getByRole('dialog')).toBeVisible();
 
-		await screen.getByRole('button', { name: /Q4_K_M/ }).click();
+		// The modal drawer blocks clicks on the model button. Open the picker as the chat form does.
+		screen.component.open();
 
 		await expect
 			.element(screen.getByRole('heading', { name: MODELS_SHEET_TEXT.SELECT_MODEL }))

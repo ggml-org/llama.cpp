@@ -374,6 +374,28 @@ bool ggml_hrx_dispatch(ggml_backend_hrx_context * ctx, ggml_hrx_kernel * kernel,
                                               constants.data(), constants.size(), refs.data(), refs.size(), 0));
 }
 
+const ggml_tensor * ggml_hrx_scratch(ggml_backend_hrx_context * ctx, size_t size) {
+    if (ctx->scratch.empty() || ggml_backend_buffer_get_size(ctx->scratch.back()) < size) {
+        // Dispatches in flight can use the old buffer. The context frees it at the end.
+        size = std::max(size, 2 * (ctx->scratch.empty() ? 0 : ggml_backend_buffer_get_size(ctx->scratch.back())));
+        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(&ctx->device->buft, size);
+        if (buffer == nullptr) {
+            return nullptr;
+        }
+        ctx->scratch.push_back(buffer);
+        ggml_tensor & t = ctx->scratch_tensor;
+        t               = {};
+        t.type          = GGML_TYPE_I8;
+        t.buffer        = buffer;
+        t.data          = ggml_backend_buffer_get_base(buffer);
+        t.ne[0]         = (int64_t) size;
+        t.ne[1] = t.ne[2] = t.ne[3] = 1;
+        t.nb[0]         = 1;
+        t.nb[1] = t.nb[2] = t.nb[3] = size;
+    }
+    return &ctx->scratch_tensor;
+}
+
 static ggml_guid_t ggml_backend_hrx_guid() {
     static ggml_guid guid = { 0xd2, 0x3d, 0x72, 0x83, 0xb2, 0x82, 0x4d, 0xe0, 0x8a, 0x3e, 0x21, 0x1d, 0x68, 0x87, 0x2f, 0x4b };
     return &guid;
@@ -440,6 +462,9 @@ static void ggml_backend_hrx_free(ggml_backend_t backend) {
     GGML_HRX_CHECK(hrx_stream_synchronize(ctx->stream));
     hrx_stream_release(ctx->stream);
     ggml_hrx_readback_release(ctx);
+    for (ggml_backend_buffer_t buffer : ctx->scratch) {
+        ggml_backend_buffer_free(buffer);
+    }
     delete ctx;
     delete backend;
 }
@@ -879,7 +904,33 @@ static const ggml_backend_reg_i ggml_backend_hrx_reg_interface = {
 };
 
 ggml_backend_reg_t ggml_backend_hrx_reg(void) {
+#if defined(_WIN32) && defined(GGML_BACKEND_SHARED)
+    // Leak to avoid deadlock. HRX signals worker threads during teardown and
+    // waits for them to finish pending work. During Windows process shutdown,
+    // those threads are terminated before DLL static destructors run. The
+    // registry destructor can then deadlock in hrx_device_group_release()
+    // while waiting for workers that can no longer respond. Linux tears things
+    // down in a different order, so this isn't an issue there.
+    //
+    // A hook such as ggml_backend_reg_free() could let backends release their
+    // resources before Windows starts shutting down the process. But that
+    // doesn't exist at the moment.
+    //
+    // This is actually what Microsoft recommends for DLLs during process
+    // termination:
+    //    When handling DLL_PROCESS_DETACH, a DLL should free resources such as
+    //    heap memory only if the DLL is being unloaded dynamically... If the
+    //    process is terminating ... all threads in the process except the
+    //    current thread either have exited already or have been explicitly
+    //    terminated by a call to the ExitProcess function, which might leave
+    //    some process resources such as heaps in an inconsistent state. In this
+    //    case, it is not safe for the DLL to clean up the resources. Instead,
+    //    the DLL should allow the operating system to reclaim the memory.
+    // https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain#remarks
+    static auto & reg_ctx = *new ggml_hrx_reg_context();
+#else
     static ggml_hrx_reg_context reg_ctx;
+#endif
     static ggml_backend_reg     reg = { GGML_BACKEND_API_VERSION, ggml_backend_hrx_reg_interface, &reg_ctx };
 
     static std::once_flag once;

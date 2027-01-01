@@ -25,7 +25,7 @@ from conversion.inkling2 import Inkling2Model, _E4M3, _E2M1
 from conversion.llama import LlamaModel
 from conversion.nemotron import NemotronHModel
 from conversion.phi import PhiMoeModel
-from conversion.qwen import Qwen2MoeModel, Qwen3NextModel
+from conversion.qwen import Qwen2MoeModel, Qwen3NextModel, Qwen3_5TextModel
 from conversion.qwen4exp import Qwen4ExpTextModel
 
 
@@ -1058,6 +1058,60 @@ class TestQwen4ExpPleScale(unittest.TestCase):
                 np.testing.assert_array_equal(data, values * 0.25)
                 with self.assertRaisesRegex(ValueError, "source weight scale is missing"):
                     self.convert(scaled=False, **kwargs)
+
+
+class TestQwen35SharedInputMerge(unittest.TestCase):
+    """Weights that read the same input merge in pre-quantized checkpoints too, unless a half is quantized."""
+
+    QKV  = "blk.0.attn_qkv.weight"
+    GATE = "blk.0.attn_gate.weight"
+    QKV_GATE = "blk.0.attn_qkv_gate.weight"
+
+    def merge(self, qkv, gate, written=(), preserved=()):
+        hparams = {
+            "model_type": "qwen3_5_text",
+            "architectures": ["Qwen3_5ForCausalLM"],
+            "num_hidden_layers": 4,
+            "full_attention_interval": 4,
+            "mtp_num_hidden_layers": 1,
+            "quantization_config": {"quant_method": "modelopt"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "config.json").write_text(json.dumps(hparams))
+            save_file({"unused": torch.zeros(1)}, str(path / "model.safetensors"))
+            model = Qwen3_5TextModel(path, gguf.LlamaFileType.GUESSED, path / "out.gguf", hparams=hparams)
+            # another tensor of the checkpoint stays FP8, as the Qwen4 n-gram table does
+            model._fp8_e4m3_preserved.update(preserved)
+            for name in written:
+                model.gguf_writer.add_tensor(name, np.zeros((1, 36), dtype=np.uint8), raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+            # the gate arrives first: the merged rows must still be [qkv | gate]
+            out = []
+            if gate is not None:
+                out += model._merge_shared_input(self.GATE, gate, 0)
+            out += model._merge_shared_input(self.QKV, qkv, 0)
+            return dict(out)
+
+    def test_plain_halves_merge(self):
+        qkv = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+        gate = torch.full((1, 3), -1.0, dtype=torch.bfloat16)
+        for preserved in ((), ("model.language_model.embed_tokens_per_layer.weight",)):
+            with self.subTest(preserved=preserved):
+                out = self.merge(qkv, gate, preserved=preserved)
+                self.assertEqual(set(out), {self.QKV_GATE})
+                torch.testing.assert_close(out[self.QKV_GATE], torch.cat([qkv, gate]))
+
+    def test_quantized_half_stays_separate(self):
+        qkv = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+        gate = torch.full((1, 3), -1.0, dtype=torch.bfloat16)
+        out = self.merge(qkv.to(torch.float8_e4m3fn), gate)
+        self.assertEqual(set(out), {self.QKV, self.GATE})
+        torch.testing.assert_close(out[self.GATE], gate)
+
+        # the other half was written before the tensor pass, as NVFP4 weights are
+        out = self.merge(qkv, None, written=(self.GATE,))
+        self.assertEqual(set(out), {self.QKV})
+        torch.testing.assert_close(out[self.QKV], qkv)
 
 
 if __name__ == "__main__":
