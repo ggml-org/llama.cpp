@@ -1578,6 +1578,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // decode at head size 128 with 2 query heads per KV head (Qwen3-1.7B)
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+        for (int kv : { 33, 257, 4097, }) {
+            for (bool sinks : { false, true, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, kv, 1, true, sinks, 0, 0, GGML_PREC_F32,
+                                                                type_KV, type_KV));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 3}, 257, 1, true, false, 8.0f, 0, GGML_PREC_F32,
+                                                        type_KV, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, 257, 1, true, false, 0, 10.0f, GGML_PREC_F32,
+                                                        type_KV, type_KV, {0, 1, 2, 3}, true, false, 0, 0, /*mask_heads=*/16));
+    }
+
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
     for (int kv : { 1024, 2048, }) {
