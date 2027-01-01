@@ -4246,6 +4246,456 @@ static void test_slicing8_crc32_and_parallel_encode_v2_parity() {
     }
 }
 
+static void test_direct_confined_file_read_and_byte_buf() {
+    namespace fs = std::filesystem;
+    std::string err;
+
+    struct cleanup_guard {
+        fs::path dir;
+        ~cleanup_guard() {
+            mongrelkv_set_limits_override(0u, 0u);
+            mongrelkv_release_io_blob_pool();
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    };
+
+    const fs::path tmp_root = fs::temp_directory_path() /
+            ("mkkv_direct_read_test_" + std::to_string(std::hash<std::string>{}(mongrelkv_sha256_hex("direct_read", 11u))));
+    const fs::path base_dir = tmp_root / "pages";
+    fs::remove_all(tmp_root);
+    fs::create_directories(base_dir);
+    cleanup_guard guard{tmp_root};
+
+    // 1. mongrelkv_byte_buf default, copy/move/self-assign, clear, and zero-copy vector adoption.
+    {
+        mongrelkv_byte_buf b;
+        CHECK(b.empty() && b.size() == 0u && b.data() == nullptr, "default byte_buf must be empty");
+
+        std::vector<uint8_t> vec = { 0x10u, 0x20u, 0x30u, 0x40u, 0x50u };
+        const uint8_t * orig_ptr = vec.data();
+        mongrelkv_byte_buf adopted(std::move(vec));
+        CHECK(adopted.size() == 5u && adopted.data() == orig_ptr, "byte_buf vector adoption must be zero-copy");
+
+        mongrelkv_byte_buf b_copy(adopted);
+        CHECK(b_copy.size() == 5u && b_copy.capacity() == 5u &&
+              std::memcmp(b_copy.data(), adopted.data(), 5u) == 0 && b_copy.data() != adopted.data(),
+              "byte_buf copy constructor must produce independent bit-exact copy");
+
+        mongrelkv_byte_buf b_assign;
+        b_assign = b_copy;
+        CHECK(b_assign.size() == 5u && std::memcmp(b_assign.data(), adopted.data(), 5u) == 0,
+              "byte_buf copy assignment must be bit-exact");
+
+        // Self-copy and self-move assignment must preserve contents safely.
+        mongrelkv_byte_buf * copy_alias = &b_assign;
+        b_assign = *copy_alias;
+        CHECK(b_assign.size() == 5u && std::memcmp(b_assign.data(), adopted.data(), 5u) == 0,
+              "byte_buf self-copy assignment must preserve contents");
+        mongrelkv_byte_buf * move_alias = &b_assign;
+        b_assign = std::move(*move_alias);
+        CHECK(b_assign.size() == 5u && std::memcmp(b_assign.data(), adopted.data(), 5u) == 0,
+              "byte_buf self-move assignment must preserve contents");
+
+        mongrelkv_byte_buf b_moved(std::move(b_copy));
+        CHECK(b_moved.size() == 5u && b_copy.empty(), "byte_buf move ctor must transfer ownership");
+        b_copy = std::move(b_moved);
+        CHECK(b_copy.size() == 5u && b_moved.empty(), "byte_buf move assignment must transfer ownership");
+
+        std::vector<uint8_t> vec2 = { 0xAAu, 0xBBu };
+        const uint8_t * ptr2 = vec2.data();
+        b_copy = std::move(vec2);
+        CHECK(b_copy.size() == 2u && b_copy.data() == ptr2, "byte_buf vector move assignment must be zero-copy");
+        b_copy.clear();
+        CHECK(b_copy.empty() && b_copy.size() == 0u && b_copy.data() == nullptr, "clear must empty byte_buf");
+    }
+
+    // 2. Direct confined file reads across small, odd, and multi-MiB (>= 1 MiB pooled) sizes + parity between both overloads.
+    auto fill_pattern = [](size_t n, uint64_t seed) {
+        std::vector<uint8_t> v(n);
+        uint64_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            v[i] = static_cast<uint8_t>(s >> 56);
+        }
+        return v;
+    };
+
+    const size_t test_sizes[] = { 1u, 17u, 65535u, 65536u, 65537u, 2u * 1024u * 1024u + 137u };
+    for (size_t idx = 0; idx < sizeof(test_sizes) / sizeof(test_sizes[0]); ++idx) {
+        const size_t sz = test_sizes[idx];
+        const auto payload = fill_pattern(sz, 0x9E3779B97F4A7C15ULL + idx * 17u);
+        const std::string rel = "sample_" + std::to_string(idx) + ".bin";
+        CHECK(write_file_bytes((base_dir / rel).string(), payload), "write sample file");
+
+        mongrelkv_byte_buf buf;
+        std::string canon;
+        mongrelkv_file_identity fid;
+        CHECK(mongrelkv_read_confined_file(base_dir.string(), rel, buf, canon, err, &fid), err.c_str());
+        CHECK(buf.size() == sz && std::memcmp(buf.data(), payload.data(), sz) == 0,
+              "direct mongrelkv_byte_buf read must match file contents bit-for-bit");
+#if !defined(_WIN32)
+        CHECK(fid.valid && fid.size == static_cast<uint64_t>(sz), "direct read must populate valid file identity");
+#endif
+
+        std::vector<uint8_t> vbuf;
+        std::string canon_v;
+        mongrelkv_file_identity fid_v;
+        CHECK(mongrelkv_read_confined_file(base_dir.string(), rel, vbuf, canon_v, err, &fid_v), err.c_str());
+        CHECK(vbuf == payload && canon_v == canon, "vector overload must match direct read bit-for-bit");
+#if !defined(_WIN32)
+        CHECK(fid_v == fid, "vector overload must produce identical file identity");
+#endif
+    }
+
+    // 3. Bounded pool reuse: destroy a 2 MiB buffer back to pool, verify next 2 MiB read reuses exact backing storage,
+    // and verify slightly smaller read (~1.9 MiB) zeroes unused slack tail on commit.
+    {
+        mongrelkv_release_io_blob_pool();
+        const size_t big_sz   = 2u * 1024u * 1024u;
+        const size_t small_sz = 1950u * 1024u; // within 12.5% reuse window
+        const auto p_big_a = fill_pattern(big_sz, 0x1111111111111111ULL);
+        const auto p_big_b = fill_pattern(big_sz, 0x2222222222222222ULL);
+        const auto p_small = fill_pattern(small_sz, 0x3333333333333333ULL);
+        CHECK(write_file_bytes((base_dir / "pool_a.bin").string(), p_big_a), "write pool_a.bin");
+        CHECK(write_file_bytes((base_dir / "pool_b.bin").string(), p_big_b), "write pool_b.bin");
+        CHECK(write_file_bytes((base_dir / "pool_s.bin").string(), p_small), "write pool_s.bin");
+
+        const uint8_t * ptr_first = nullptr;
+        {
+            mongrelkv_byte_buf b1;
+            std::string canon;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_a.bin", b1, canon, err), err.c_str());
+            CHECK(b1.size() == big_sz && std::memcmp(b1.data(), p_big_a.data(), big_sz) == 0, "pool_a content match");
+            ptr_first = b1.data();
+        }
+        {
+            mongrelkv_byte_buf b2;
+            std::string canon;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_b.bin", b2, canon, err), err.c_str());
+            CHECK(b2.size() == big_sz && std::memcmp(b2.data(), p_big_b.data(), big_sz) == 0, "pool_b content match");
+            CHECK(b2.data() == ptr_first, "second same-size >=1 MiB read should reuse pooled backing buffer");
+        }
+        {
+            mongrelkv_byte_buf b3;
+            std::string canon;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_s.bin", b3, canon, err), err.c_str());
+            CHECK(b3.size() == small_sz && b3.capacity() == big_sz && b3.data() == ptr_first,
+                  "slightly smaller read within reuse slack should reuse pooled backing buffer");
+            CHECK(std::memcmp(b3.data(), p_small.data(), small_sz) == 0, "pool_s content match");
+            // Verify unused tail bytes were zeroed on commit_size so no prior-request bytes remain.
+            bool tail_all_zero = true;
+            for (size_t i = small_sz; i < b3.capacity(); ++i) {
+                if (b3.data()[i] != 0u) {
+                    tail_all_zero = false;
+                    break;
+                }
+            }
+            CHECK(tail_all_zero, "recycled buffer unused tail must be zeroed on commit_size");
+        }
+
+        // Reusing a single mongrelkv_byte_buf across consecutive reads recycles on entry and hits the pool.
+        {
+            mongrelkv_release_io_blob_pool();
+            mongrelkv_byte_buf reusable;
+            std::string canon;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_a.bin", reusable, canon, err), err.c_str());
+            CHECK(reusable.size() == big_sz && reusable.capacity() == big_sz, "initial reusable read exact capacity");
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_s.bin", reusable, canon, err), err.c_str());
+            CHECK(reusable.size() == small_sz && reusable.capacity() == big_sz,
+                  "consecutive read into same mongrelkv_byte_buf must recycle and reuse its previous buffer");
+        }
+
+        // Pool detachment: mongrelkv_release_io_blob_pool() retires active pool so in-flight buffers CANNOT repopulate it.
+        {
+            mongrelkv_release_io_blob_pool();
+            mongrelkv_byte_buf inflight;
+            std::string canon;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_a.bin", inflight, canon, err), err.c_str());
+            CHECK(inflight.capacity() == big_sz, "inflight 2 MiB buffer allocated");
+            mongrelkv_release_io_blob_pool(); // retires the pool while `inflight` is still alive
+            inflight.clear();                 // weak_ptr expired -> must NOT repopulate pool!
+
+            mongrelkv_byte_buf after_retire;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "pool_s.bin", after_retire, canon, err), err.c_str());
+            CHECK(after_retire.size() == small_sz && after_retire.capacity() == small_sz,
+                  "retired pool must prevent outstanding buffers from repopulating (capacity must be exact small_sz, not 2 MiB)");
+        }
+        mongrelkv_release_io_blob_pool();
+
+        // Pool eviction (max 2 entries) and budget enforcement:
+        // Hold 3 distinct >=1 MiB buffers alive (1.125, 1.4, 2.0 MiB), release in order e1 -> e2 -> e3 -> oldest (e1) is evicted.
+        // Prove e1 was evicted (and NOT reused for 1088 KiB, which is >= 1 MiB and within 12.5% slack of 1152 KiB but NOT 1400 KiB) while e2 & e3 remain cached!
+        const size_t s1      = 1152u * 1024u;
+        const size_t s1_near = 1088u * 1024u; // >= 1 MiB; 1088 * 1.125 = 1224 >= 1152 (matches s1) and < 1400 (excludes s2)
+        const size_t s2      = 1400u * 1024u;
+        const size_t s3      = 2048u * 1024u;
+        CHECK(write_file_bytes((base_dir / "ev1.bin").string(), fill_pattern(s1, 0xA1u)), "write ev1.bin");
+        CHECK(write_file_bytes((base_dir / "ev1_near.bin").string(), fill_pattern(s1_near, 0xA4u)), "write ev1_near.bin");
+        CHECK(write_file_bytes((base_dir / "ev2.bin").string(), fill_pattern(s2, 0xA2u)), "write ev2.bin");
+        CHECK(write_file_bytes((base_dir / "ev3.bin").string(), fill_pattern(s3, 0xA3u)), "write ev3.bin");
+        const uint8_t * p2_addr = nullptr;
+        const uint8_t * p3_addr = nullptr;
+        {
+            mongrelkv_byte_buf e1, e2, e3;
+            std::string c1, c2, c3;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev1.bin", e1, c1, err), err.c_str());
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev2.bin", e2, c2, err), err.c_str());
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev3.bin", e3, c3, err), err.c_str());
+            p2_addr = e2.data();
+            p3_addr = e3.data();
+            // Destroy in order e1 -> e2 -> e3 so e1 is evicted by k_max_entries=2 when e3 recycles.
+            e1.clear();
+            e2.clear();
+            e3.clear();
+        }
+        {
+            mongrelkv_byte_buf r1_near, r2, r3;
+            std::string c1, c2, c3;
+            // Read ev1_near (1088 KiB >= 1 MiB): if e1 (1152 KiB) were still pooled it would have capacity()==s1; eviction guarantees exact capacity==s1_near!
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev1_near.bin", r1_near, c1, err), err.c_str());
+            CHECK(r1_near.size() == s1_near && r1_near.capacity() == s1_near,
+                  "oldest 1152 KiB entry must have been evicted by k_max_entries=2");
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev2.bin", r2, c2, err), err.c_str());
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "ev3.bin", r3, c3, err), err.c_str());
+            CHECK(r2.data() == p2_addr && r3.data() == p3_addr, "pool must retain the 2 newest entries");
+        }
+        // Lower budget via mongrelkv_set_limits_override -> retires pool & prevents >budget recycling.
+        mongrelkv_set_limits_override(1536u * 1024u, 0u);
+        {
+            mongrelkv_byte_buf r_over;
+            std::string c_over;
+            CHECK(!mongrelkv_read_confined_file(base_dir.string(), "ev3.bin", r_over, c_over, err) && r_over.empty(),
+                  "2 MiB read must fail closed when max_blob override is 1.5 MiB");
+        }
+        mongrelkv_set_limits_override(0u, 0u);
+        mongrelkv_release_io_blob_pool();
+    }
+
+    // 3b. Concurrent pool acquire/recycle + limit override stress test (race-free under mutex).
+    {
+        const size_t csz = 1200u * 1024u;
+        const auto cpat = fill_pattern(csz, 0xCAFEBABEULL);
+        CHECK(write_file_bytes((base_dir / "conc.bin").string(), cpat), "write conc.bin");
+        std::atomic<bool> ok(true);
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int it = 0; it < 8; ++it) {
+                    if (t == 3 && (it % 2 == 0)) {
+                        mongrelkv_set_limits_override(2u * 1024u * 1024u, 0u);
+                        mongrelkv_set_limits_override(0u, 0u);
+                    }
+                    mongrelkv_byte_buf cb;
+                    std::string cc, cerr;
+                    if (!mongrelkv_read_confined_file(base_dir.string(), "conc.bin", cb, cc, cerr) ||
+                        cb.size() != csz || std::memcmp(cb.data(), cpat.data(), csz) != 0) {
+                        ok.store(false, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto & th : workers) {
+            th.join();
+        }
+        CHECK(ok.load(), "concurrent pool acquire/recycle/limit-override stress test must pass cleanly");
+        mongrelkv_set_limits_override(0u, 0u);
+        mongrelkv_release_io_blob_pool();
+    }
+
+    // 3c. End-to-end mongrelkv_load_page_from_path_ex + immutable_path_cache exact capacity accounting (>= 1 MiB page with slack buffer pooled) & teardown pool retirement.
+    {
+        // Build a valid >= 1 MiB MKKV v2 page (1 layer, 256 tokens, 4 kv_heads, head_dim 256, BF16 K+V = 1 MiB + header).
+        const uint32_t n_tok = 256u;
+        const uint16_t n_h   = 4u;
+        const uint16_t hd    = 256u;
+        const size_t   el    = static_cast<size_t>(n_tok) * n_h * hd;
+        std::vector<float> k_f32(el, 0.25f), v_f32(el, -0.5f);
+        std::vector<mongrelkv_layer_encode_input> enc = {
+            { 0u, hd, MONGRELKV_QUANT_BF16, k_f32.data(), v_f32.data() },
+        };
+        std::vector<uint8_t> page_blob;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_GLOBAL, n_h, n_tok, enc, page_blob, err), err.c_str());
+        CHECK(page_blob.size() > 1024u * 1024u, "test MKKV v2 page must exceed 1 MiB pool threshold");
+        const std::string page_sha = mongrelkv_sha256_hex(page_blob.data(), page_blob.size());
+        const uint32_t    page_crc = mongrelkv_crc32(page_blob.data(), page_blob.size());
+        CHECK(write_file_bytes((base_dir / "e2e_big.mkkv").string(), page_blob), "write e2e_big.mkkv");
+
+        // Prime the I/O pool with a slightly larger buffer (+64 KiB, inside 12.5% slack).
+        const size_t slack_sz = page_blob.size() + 64u * 1024u;
+        CHECK(write_file_bytes((base_dir / "slack_prime.bin").string(), fill_pattern(slack_sz, 0x99u)), "write slack_prime.bin");
+        mongrelkv_release_io_blob_pool();
+        {
+            mongrelkv_byte_buf primer;
+            std::string pc;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "slack_prime.bin", primer, pc, err), err.c_str());
+        } // `primer` (size = page_blob.size() + 64 KiB) is now sitting in the pool.
+
+        mongrelkv_path_meta_cache meta_c;
+        mongrelkv_immutable_path_cache imm_c(true, 16u * 1024u * 1024u, 8u);
+        mongrelkv_digest_cache dig_c;
+        mongrelkv_inject_options opts;
+        opts.tenant_id = "t_e2e";
+        opts.expected_sha256 = page_sha;
+        opts.has_expected_crc32 = true;
+        opts.expected_crc32 = page_crc;
+
+        std::shared_ptr<const mongrelkv_stored_page> loaded;
+        mongrelkv_path_load_stats lst;
+        CHECK(mongrelkv_load_page_from_path_ex(
+                nullptr, nullptr, nullptr, "t_e2e", base_dir.string(), "e2e_big.mkkv",
+                opts, false, &meta_c, &imm_c, &dig_c, nullptr, loaded, err, &lst), err.c_str());
+        CHECK(loaded && loaded->blob.size() == page_blob.size() &&
+              loaded->blob.capacity() == page_blob.size() &&
+              imm_c.total_bytes() == loaded->blob.capacity() &&
+              lst.file_read_count == 1u,
+              "immutable_path_cache must reject oversized slack pooled buffers and account exact backing capacity");
+        // Invalidate while `loaded` is still alive -> retires pool so neither cache nor `loaded` repopulates pool.
+        imm_c.invalidate();
+        loaded.reset();
+        CHECK(imm_c.total_bytes() == 0u && imm_c.entry_count() == 0u,
+              "immutable_path_cache invalidate must drop entries");
+        // Confirm pool is empty (no +64 KiB slack buffer left over).
+        {
+            mongrelkv_byte_buf probe;
+            std::string pc;
+            CHECK(mongrelkv_read_confined_file(base_dir.string(), "e2e_big.mkkv", probe, pc, err), err.c_str());
+            CHECK(probe.capacity() == page_blob.size(),
+                  "invalidate() must retire pooled buffers so no oversized buffer lingers");
+        }
+        mongrelkv_release_io_blob_pool();
+    }
+
+    // 3e. Allocation-free mongrelkv_parse_bool_env edge cases (mixed case, whitespace, empty, high-bit bytes).
+    {
+        CHECK(mongrelkv_parse_bool_env("TrUe", false) == true, "mixed-case true");
+        CHECK(mongrelkv_parse_bool_env("yEs", false) == true, "mixed-case yes");
+        CHECK(mongrelkv_parse_bool_env("oN", false) == true, "mixed-case on");
+        CHECK(mongrelkv_parse_bool_env("FaLsE", true) == false, "mixed-case false");
+        CHECK(mongrelkv_parse_bool_env("nO", true) == false, "mixed-case no");
+        CHECK(mongrelkv_parse_bool_env("oFf", true) == false, "mixed-case off");
+        CHECK(mongrelkv_parse_bool_env(" true", false) == false && mongrelkv_parse_bool_env("true ", false) == false,
+              "whitespace-padded bool env must fall back to default");
+        CHECK(mongrelkv_parse_bool_env(" true", true) == true && mongrelkv_parse_bool_env("false ", true) == true,
+              "whitespace-padded bool env preserves default true");
+        CHECK(mongrelkv_parse_bool_env("\xC0\xFF", false) == false && mongrelkv_parse_bool_env("\xC0\xFF", true) == true,
+              "high-bit non-ASCII bytes must safely fall back to default");
+        CHECK(mongrelkv_parse_bool_env("yes\x80", false) == false, "trailing high-bit byte rejected");
+    }
+
+#if !defined(_WIN32)
+    // 3d. Concurrent truncation / growth fail-closed invariant check (never returns partial/corrupt payload).
+    {
+        const fs::path mut_path = base_dir / "mutating.bin";
+        const size_t sz_small = 64u * 1024u;
+        const size_t sz_big   = 512u * 1024u;
+        const auto p_big = fill_pattern(sz_big, 0x8888u);
+        CHECK(write_file_bytes(mut_path.string(), p_big), "write initial mutating.bin");
+
+        std::atomic<bool> stop_writer(false);
+        std::atomic<bool> writer_err(false);
+        std::atomic<int>  writer_cycles(0);
+        std::thread writer([&]() {
+            const int fd = ::open(mut_path.c_str(), O_RDWR);
+            if (fd < 0) {
+                writer_err.store(true, std::memory_order_relaxed);
+                return;
+            }
+            for (int i = 0; (i == 0 || !stop_writer.load(std::memory_order_relaxed)) && i < 200; ++i) {
+                if (::ftruncate(fd, static_cast<off_t>(sz_small)) != 0) {
+                    writer_err.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                size_t wrote = 0u;
+                const size_t tail_len = sz_big - sz_small;
+                while (wrote < tail_len) {
+                    const ssize_t n = ::pwrite(
+                            fd,
+                            p_big.data() + sz_small + wrote,
+                            tail_len - wrote,
+                            static_cast<off_t>(sz_small + wrote));
+                    if (n < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        writer_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    if (n == 0) {
+                        writer_err.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    wrote += static_cast<size_t>(n);
+                }
+                if (writer_err.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                writer_cycles.fetch_add(1, std::memory_order_relaxed);
+            }
+            ::close(fd);
+        });
+        bool any_bad = false;
+        for (int r = 0; r < 100; ++r) {
+            mongrelkv_byte_buf mb;
+            std::string mc, merr;
+            const bool ok_r = mongrelkv_read_confined_file(base_dir.string(), "mutating.bin", mb, mc, merr);
+            if (ok_r) {
+                if (mb.size() < sz_small || mb.size() > sz_big ||
+                    std::memcmp(mb.data(), p_big.data(), mb.size()) != 0) {
+                    any_bad = true;
+                }
+            } else if (!mb.empty()) {
+                any_bad = true;
+            }
+        }
+        stop_writer.store(true, std::memory_order_relaxed);
+        writer.join();
+        CHECK(!writer_err.load() && writer_cycles.load() > 0, "concurrent truncate/grow writer must execute cleanly");
+        CHECK(!any_bad, "concurrent truncate/grow must either read exact prefix bytes or fail closed with empty buffer");
+    }
+#endif
+
+    // 4. Fail-closed boundary & confinement checks: empty file, exact max_blob vs max_blob+1, outside path, directory, symlink.
+    {
+        const fs::path empty_f = base_dir / "empty.bin";
+        CHECK(write_file_bytes(empty_f.string(), {}), "write empty.bin");
+        mongrelkv_byte_buf buf;
+        std::string canon;
+        CHECK(!mongrelkv_read_confined_file(base_dir.string(), "empty.bin", buf, canon, err) && buf.empty(),
+              "empty file must fail closed");
+
+        const size_t cap = 4096u;
+        mongrelkv_set_limits_override(cap, 0u);
+        const auto exact_p = fill_pattern(cap, 0x4444u);
+        const auto over_p  = fill_pattern(cap + 1u, 0x5555u);
+        CHECK(write_file_bytes((base_dir / "exact.bin").string(), exact_p), "write exact.bin");
+        CHECK(write_file_bytes((base_dir / "over.bin").string(), over_p), "write over.bin");
+
+        CHECK(mongrelkv_read_confined_file(base_dir.string(), "exact.bin", buf, canon, err) &&
+              buf.size() == cap && std::memcmp(buf.data(), exact_p.data(), cap) == 0,
+              "file of exact max_blob bytes must succeed");
+        CHECK(!mongrelkv_read_confined_file(base_dir.string(), "over.bin", buf, canon, err) && buf.empty(),
+              "file of max_blob + 1 bytes must fail closed");
+        mongrelkv_set_limits_override(0u, 0u);
+
+        const fs::path subdir = base_dir / "subdir";
+        fs::create_directories(subdir);
+        CHECK(!mongrelkv_read_confined_file(base_dir.string(), "subdir", buf, canon, err) && buf.empty(),
+              "directory must fail closed (S_ISREG)");
+
+        const fs::path outside = tmp_root / "outside.bin";
+        CHECK(write_file_bytes(outside.string(), exact_p), "write outside.bin");
+        CHECK(!mongrelkv_read_confined_file(base_dir.string(), "../outside.bin", buf, canon, err) && buf.empty(),
+              "dot-dot path traversal must fail closed");
+#if !defined(_WIN32)
+        const fs::path sym = base_dir / "sym.bin";
+        CHECK(::symlink((base_dir / "exact.bin").c_str(), sym.c_str()) == 0, "create symlink");
+        CHECK(!mongrelkv_read_confined_file(base_dir.string(), "sym.bin", buf, canon, err) && buf.empty(),
+              "symlink must fail closed (O_NOFOLLOW)");
+#endif
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -4311,11 +4761,12 @@ int main(int argc, char ** argv) {
     test_stat_verified_hydrated_first_and_default_sizing();
     test_mhsp_inplace_gdn_permute_and_parallel_encode_parity();
     test_slicing8_crc32_and_parallel_encode_v2_parity();
+    test_direct_confined_file_read_and_byte_buf();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (24/24 test suites)\n");
+    std::printf("test-mongrelkv PASSED (25/25 test suites)\n");
     return 0;
 }

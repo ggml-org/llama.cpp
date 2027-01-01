@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -308,13 +309,56 @@ struct mongrelkv_parsed_bundle {
     mongrelkv_mhsp_parsed mhsp;
 };
 
+struct mongrelkv_byte_buf_io_access;
+
+// Owned byte buffer supporting uninitialized right-sized allocations for internal direct file I/O
+// (zero 64 KiB stack bounce, zero upfront zero-fill) and zero-copy adoption of std::vector<uint8_t>&&.
+class mongrelkv_byte_buf {
+public:
+    mongrelkv_byte_buf() = default;
+    ~mongrelkv_byte_buf();
+
+    mongrelkv_byte_buf(mongrelkv_byte_buf && other) noexcept;
+    mongrelkv_byte_buf & operator=(mongrelkv_byte_buf && other) noexcept;
+
+    mongrelkv_byte_buf(const mongrelkv_byte_buf & other);
+    mongrelkv_byte_buf & operator=(const mongrelkv_byte_buf & other);
+
+    // Zero-copy adoption of an existing std::vector<uint8_t>.
+    mongrelkv_byte_buf(std::vector<uint8_t> && vec) noexcept;
+    mongrelkv_byte_buf & operator=(std::vector<uint8_t> && vec) noexcept;
+
+    void clear() noexcept;
+
+    const uint8_t * data() const noexcept     { return raw_ ? raw_.get() : ((vec_ && !vec_->empty()) ? vec_->data() : nullptr); }
+    size_t          size() const noexcept     { return raw_ ? raw_size_ : (vec_ ? vec_->size() : 0u); }
+    size_t          capacity() const noexcept { return raw_ ? raw_cap_ : (vec_ ? vec_->capacity() : 0u); }
+    bool            empty() const noexcept    { return size() == 0u; }
+
+private:
+    friend struct mongrelkv_byte_buf_io_access;
+
+    void release_raw_to_pool() noexcept;
+
+    std::unique_ptr<uint8_t[]>          raw_;
+    size_t                              raw_size_      = 0u;
+    size_t                              raw_cap_       = 0u;
+    bool                                pool_eligible_ = false;
+    bool                                was_reused_    = false;
+    std::weak_ptr<void>                 pool_ref_;
+    std::optional<std::vector<uint8_t>> vec_;
+};
+
+// Release any cached buffers retained in the bounded direct-I/O read buffer pool.
+void mongrelkv_release_io_blob_pool() noexcept;
+
 struct mongrelkv_stored_page {
     std::string           tenant_id;
     std::string           handle;
     std::string           sha256;
     uint32_t              crc32            = 0;
     std::string           crc32_hex;
-    std::vector<uint8_t>  blob;
+    mongrelkv_byte_buf    blob;
     std::shared_ptr<void> inline_lease; // optional RAII in-flight byte lease for inline mongrel_kv_v2_b64 pages
     mongrelkv_page_format format           = MONGRELKV_FORMAT_MKKV;
     uint8_t               scope_id         = 0;
@@ -782,7 +826,17 @@ bool mongrelkv_stat_confined_file(
         mongrelkv_file_identity & out_id,
         std::string & err);
 
-// Confined single-fd file reader (O_NOFOLLOW, canonical prefix check under base_dir, max blob cap, optional pre/post fstat identity).
+// Confined single-fd direct file reader (O_NOFOLLOW, canonical prefix check under base_dir, max blob cap, optional pre/post fstat identity).
+// Reads directly into owned uninitialized storage (zero 64 KiB stack bounce, zero upfront zero-fill).
+bool mongrelkv_read_confined_file(
+        const std::string & base_dir,
+        const std::string & path,
+        mongrelkv_byte_buf & out_blob,
+        std::string & out_canonical_path,
+        std::string & err,
+        mongrelkv_file_identity * out_identity = nullptr);
+
+// Compatibility overload populating a std::vector<uint8_t> directly (zero 64 KiB stack bounce).
 bool mongrelkv_read_confined_file(
         const std::string & base_dir,
         const std::string & path,
@@ -856,7 +910,7 @@ bool mongrelkv_prepare_verified_page(
         const struct llama_model * model,
         llama_memory_t mem,
         const std::string & tenant_id,
-        std::vector<uint8_t> && blob,
+        mongrelkv_byte_buf && blob,
         std::shared_ptr<void> inline_lease,
         const std::string & expected_sha256,
         bool has_expected_crc32,

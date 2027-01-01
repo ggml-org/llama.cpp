@@ -6,10 +6,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <new>
 #include <set>
@@ -4978,16 +4978,33 @@ size_t mongrelkv_parse_optional_cache_entries_env(
     return static_cast<size_t>(val);
 }
 
+namespace {
+
+bool ascii_ieq(const char * s, const char * lit) noexcept {
+    while (*s != '\0' && *lit != '\0') {
+        unsigned char c = static_cast<unsigned char>(*s);
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<unsigned char>(c - 'A' + 'a');
+        }
+        if (c != static_cast<unsigned char>(*lit)) {
+            return false;
+        }
+        ++s;
+        ++lit;
+    }
+    return *s == '\0' && *lit == '\0';
+}
+
+} // namespace
+
 bool mongrelkv_parse_bool_env(const char * env, bool default_value) {
     if (!env || env[0] == '\0') {
         return default_value;
     }
-    std::string s(env);
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-    if (s == "1" || s == "true" || s == "yes" || s == "on") {
+    if (ascii_ieq(env, "1") || ascii_ieq(env, "true") || ascii_ieq(env, "yes") || ascii_ieq(env, "on")) {
         return true;
     }
-    if (s == "0" || s == "false" || s == "no" || s == "off") {
+    if (ascii_ieq(env, "0") || ascii_ieq(env, "false") || ascii_ieq(env, "no") || ascii_ieq(env, "off")) {
         return false;
     }
     return default_value;
@@ -4999,7 +5016,7 @@ std::atomic<size_t> g_mkkv_max_blob_override{0u};
 std::atomic<size_t> g_mkkv_max_decoded_override{0u};
 std::atomic<int>    g_mkkv_allow_mla_int4_override{-1};
 
-size_t parse_bounded_limit_env(const char * env, size_t default_bytes, size_t hard_max_bytes) {
+size_t parse_bounded_limit_env(const char * env, size_t default_bytes, size_t hard_max_bytes) noexcept {
     if (!env || env[0] == '\0') {
         return default_bytes;
     }
@@ -5030,8 +5047,9 @@ void mongrelkv_set_limits_override(size_t max_blob_bytes, size_t max_decoded_byt
             max_blob_bytes == 0u ? 0u : std::min(max_blob_bytes, MONGRELKV_HARD_MAX_BLOB_BYTES);
     const size_t clamped_dec =
             max_decoded_bytes == 0u ? 0u : std::min(max_decoded_bytes, MONGRELKV_HARD_MAX_DECODED_BYTES);
-    g_mkkv_max_blob_override.store(clamped_blob, std::memory_order_relaxed);
-    g_mkkv_max_decoded_override.store(clamped_dec, std::memory_order_relaxed);
+    g_mkkv_max_blob_override.store(clamped_blob, std::memory_order_release);
+    g_mkkv_max_decoded_override.store(clamped_dec, std::memory_order_release);
+    mongrelkv_release_io_blob_pool();
 }
 
 void mongrelkv_set_allow_mla_int4_override(int mode) {
@@ -5044,7 +5062,7 @@ void mongrelkv_set_worker_threads_override(size_t max_threads) {
 }
 
 size_t mongrelkv_max_blob_bytes() {
-    const size_t ov = g_mkkv_max_blob_override.load(std::memory_order_relaxed);
+    const size_t ov = g_mkkv_max_blob_override.load(std::memory_order_acquire);
     if (ov > 0u) {
         return ov;
     }
@@ -5057,7 +5075,7 @@ size_t mongrelkv_max_blob_bytes() {
 }
 
 size_t mongrelkv_max_decoded_bytes() {
-    const size_t ov = g_mkkv_max_decoded_override.load(std::memory_order_relaxed);
+    const size_t ov = g_mkkv_max_decoded_override.load(std::memory_order_acquire);
     if (ov > 0u) {
         return ov;
     }
@@ -6555,14 +6573,165 @@ bool mongrelkv_stat_confined_file(
 #endif
 }
 
-bool mongrelkv_read_confined_file(
+namespace {
+
+struct io_blob_pool_entry {
+    std::unique_ptr<uint8_t[]> ptr;
+    size_t                     cap = 0u;
+};
+
+struct io_blob_pool_state {
+    static constexpr size_t k_min_entry_bytes = 1u * 1024u * 1024u;
+    static constexpr size_t k_max_entries     = 2u;
+
+    std::mutex                                    mu;
+    std::array<io_blob_pool_entry, k_max_entries> entries{};
+    size_t                                        count       = 0u;
+    size_t                                        total_bytes = 0u;
+
+    static size_t budget_bytes() noexcept {
+        const size_t max_blob = mongrelkv_max_blob_bytes();
+        const size_t hard_cap = (sizeof(size_t) >= 8)
+                ? static_cast<size_t>(1024ULL * 1024ULL * 1024ULL)
+                : static_cast<size_t>(256u * 1024u * 1024u);
+        return std::min(max_blob, hard_cap);
+    }
+
+    bool try_acquire(
+            size_t needed,
+            bool exact_only,
+            size_t max_cap_limit,
+            std::unique_ptr<uint8_t[]> & out_ptr,
+            size_t & out_cap) noexcept {
+        if (needed < k_min_entry_bytes) {
+            return false;
+        }
+        size_t max_acceptable = needed;
+        if (!exact_only) {
+            const size_t slack = std::min<size_t>(needed / 8u, 16u * 1024u * 1024u);
+            max_acceptable = (needed <= std::numeric_limits<size_t>::max() - slack)
+                    ? (needed + slack)
+                    : std::numeric_limits<size_t>::max();
+            if (max_cap_limit > 0u && max_acceptable > max_cap_limit) {
+                max_acceptable = max_cap_limit;
+            }
+        }
+        if (max_acceptable < needed) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        size_t best_idx = count;
+        for (size_t i = 0u; i < count; ++i) {
+            const size_t c = entries[i].cap;
+            if (c >= needed && c <= max_acceptable) {
+                if (best_idx == count || c < entries[best_idx].cap) {
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_idx == count) {
+            return false;
+        }
+        out_ptr = std::move(entries[best_idx].ptr);
+        out_cap = entries[best_idx].cap;
+        total_bytes -= out_cap;
+        for (size_t i = best_idx + 1u; i < count; ++i) {
+            entries[i - 1u] = std::move(entries[i]);
+        }
+        entries[count - 1u] = {};
+        --count;
+        return true;
+    }
+
+    void recycle(std::unique_ptr<uint8_t[]> && ptr, size_t cap) noexcept {
+        if (!ptr || cap < k_min_entry_bytes) {
+            return;
+        }
+        std::array<std::unique_ptr<uint8_t[]>, k_max_entries> to_drop{};
+        size_t n_drop = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const size_t budget = budget_bytes();
+            if (cap <= budget) {
+                while (count > 0u && (count >= k_max_entries || total_bytes > budget - cap)) {
+                    total_bytes -= entries[0].cap;
+                    to_drop[n_drop++] = std::move(entries[0].ptr);
+                    for (size_t i = 1u; i < count; ++i) {
+                        entries[i - 1u] = std::move(entries[i]);
+                    }
+                    entries[count - 1u] = {};
+                    --count;
+                }
+                if (count < k_max_entries && total_bytes <= budget - cap) {
+                    entries[count] = io_blob_pool_entry{std::move(ptr), cap};
+                    ++count;
+                    total_bytes += cap;
+                }
+            }
+        }
+        // Evicted buffers (`to_drop`) and any unaccepted `ptr` are destroyed outside `mu`.
+    }
+
+    void clear() noexcept {
+        std::array<io_blob_pool_entry, k_max_entries> dropped{};
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            dropped.swap(entries);
+            count       = 0u;
+            total_bytes = 0u;
+        }
+        // `dropped` is destroyed outside `mu`.
+    }
+};
+
+struct io_blob_pool_registry {
+    std::mutex                          mu;
+    std::shared_ptr<io_blob_pool_state> current;
+
+    std::shared_ptr<io_blob_pool_state> acquire() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!current) {
+            try {
+                current = std::make_shared<io_blob_pool_state>();
+            } catch (...) {
+                return nullptr;
+            }
+        }
+        return current;
+    }
+
+    void retire() noexcept {
+        std::shared_ptr<io_blob_pool_state> old_pool;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            old_pool = std::move(current);
+        }
+        if (old_pool) {
+            old_pool->clear();
+            // `old_pool` is destroyed here outside `mu`; any outstanding weak_ptrs
+            // immediately expire and cannot repopulate the pool.
+        }
+    }
+};
+
+static io_blob_pool_registry & get_io_blob_pool_registry() noexcept {
+    static io_blob_pool_registry reg;
+    return reg;
+}
+
+template <typename AllocFn, typename DataFn, typename CommitFn, typename ClearFn, typename DiscardFn>
+bool read_confined_file_direct(
         const std::string & base_dir,
         const std::string & path,
-        std::vector<uint8_t> & out_blob,
         std::string & out_canonical_path,
         std::string & err,
-        mongrelkv_file_identity * out_identity) {
-    out_blob.clear();
+        mongrelkv_file_identity * out_identity,
+        AllocFn && buf_alloc,
+        DataFn && buf_data,
+        CommitFn && buf_commit,
+        ClearFn && buf_clear,
+        DiscardFn && buf_discard) {
+    buf_clear();
     out_canonical_path.clear();
     if (out_identity) {
         *out_identity = {};
@@ -6572,6 +6741,18 @@ bool mongrelkv_read_confined_file(
     if (!resolve_confined_canonical_path(base_dir, path, target, out_canonical_path, err)) {
         return false;
     }
+
+    constexpr size_t k_max_read_chunk = 128u * 1024u * 1024u; // <= INT_MAX & Linux 0x7ffff000 read(2) cap
+
+    struct fail_discard_guard {
+        DiscardFn & discard_fn;
+        bool        armed = true;
+        ~fail_discard_guard() noexcept {
+            if (armed) {
+                discard_fn();
+            }
+        }
+    } discard_guard{buf_discard};
 
 #if !defined(_WIN32)
     int flags = O_RDONLY | O_NOFOLLOW;
@@ -6603,13 +6784,17 @@ bool mongrelkv_read_confined_file(
         return false;
     }
     const mongrelkv_file_identity id_pre = make_file_identity_from_stat(st_pre);
-
     const size_t expected_sz = static_cast<size_t>(st_pre.st_size);
-    std::vector<uint8_t> buf;
-    buf.reserve(expected_sz);
-    uint8_t chunk[65536];
-    while (true) {
-        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+
+    if (!buf_alloc(expected_sz, max_blob)) {
+        err = "out of memory allocating confined MongrelKV page buffer";
+        return false;
+    }
+
+    size_t total = 0u;
+    while (total < expected_sz) {
+        const size_t req = std::min(expected_sz - total, k_max_read_chunk);
+        const ssize_t n = ::read(fd, buf_data() + total, req);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -6618,28 +6803,41 @@ bool mongrelkv_read_confined_file(
             return false;
         }
         if (n == 0) {
-            break;
-        }
-        if (buf.size() > max_blob - static_cast<size_t>(n)) {
-            err = "MongrelKV page file grew beyond maximum blob size limit during read";
+            err = "short read on confined MongrelKV page file";
             return false;
         }
-        buf.insert(buf.end(), chunk, chunk + n);
+        total += static_cast<size_t>(n);
     }
-    if (buf.empty()) {
-        err = "MongrelKV page file is empty";
-        return false;
+
+    // Fail closed if the file grew concurrently beyond st_pre.st_size.
+    while (true) {
+        uint8_t extra_byte = 0u;
+        const ssize_t n = ::read(fd, &extra_byte, 1u);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            err = "I/O error reading confined MongrelKV page file";
+            return false;
+        }
+        if (n > 0) {
+            err = "MongrelKV page file grew during read";
+            return false;
+        }
+        break;
     }
+
+    buf_commit(total);
     if (out_identity) {
         struct stat st_post = {};
         if (::fstat(fd, &st_post) == 0 && S_ISREG(st_post.st_mode)) {
             const mongrelkv_file_identity id_post = make_file_identity_from_stat(st_post);
-            if (id_pre == id_post && static_cast<uint64_t>(buf.size()) == id_post.size) {
+            if (id_pre == id_post && static_cast<uint64_t>(total) == id_post.size) {
                 *out_identity = id_post;
             }
         }
     }
-    out_blob = std::move(buf);
+    discard_guard.armed = false;
     return true;
 #else
     std::error_code ec;
@@ -6649,24 +6847,331 @@ bool mongrelkv_read_confined_file(
     }
     const size_t max_blob = mongrelkv_max_blob_bytes();
     const auto fsz = std::filesystem::file_size(target, ec);
-    if (ec || fsz == 0u || fsz > max_blob) {
+    if (ec || fsz == 0u || static_cast<uint64_t>(fsz) > static_cast<uint64_t>(max_blob)) {
         err = "MongrelKV page file is empty or exceeds maximum blob size limit";
         return false;
     }
-    std::ifstream f(target, std::ios::binary);
-    if (!f) {
+    std::FILE * fp = ::_wfopen(target.c_str(), L"rb");
+    if (!fp) {
         err = "failed to open confined MongrelKV page file";
         return false;
     }
-    std::vector<uint8_t> buf(static_cast<size_t>(fsz));
-    f.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
-    if (!f || static_cast<size_t>(f.gcount()) != buf.size()) {
-        err = "short read on confined MongrelKV page file";
+    struct file_guard {
+        std::FILE * fp;
+        ~file_guard() noexcept {
+            if (fp) {
+                std::fclose(fp);
+            }
+        }
+    } guard{fp};
+    // Bypass stdio intermediate buffering so fread writes directly into the destination buffer.
+    (void) std::setvbuf(fp, nullptr, _IONBF, 0u);
+
+    const size_t expected_sz = static_cast<size_t>(fsz);
+    if (!buf_alloc(expected_sz, max_blob)) {
+        err = "out of memory allocating confined MongrelKV page buffer";
         return false;
     }
-    out_blob = std::move(buf);
+    size_t total = 0u;
+    while (total < expected_sz) {
+        const size_t req = std::min(expected_sz - total, k_max_read_chunk);
+        const size_t got = std::fread(buf_data() + total, 1u, req, fp);
+        if (std::ferror(fp)) {
+            err = "I/O error reading confined MongrelKV page file";
+            return false;
+        }
+        if (got == 0u) {
+            err = "short read on confined MongrelKV page file";
+            return false;
+        }
+        total += got;
+    }
+    uint8_t extra_byte = 0u;
+    const size_t extra_got = std::fread(&extra_byte, 1u, 1u, fp);
+    if (std::ferror(fp)) {
+        err = "I/O error reading confined MongrelKV page file";
+        return false;
+    }
+    if (extra_got > 0u) {
+        err = "MongrelKV page file grew during read";
+        return false;
+    }
+    if (!std::feof(fp)) {
+        err = "unexpected read state probing EOF on confined MongrelKV page file";
+        return false;
+    }
+    buf_commit(total);
+    discard_guard.armed = false;
     return true;
 #endif
+}
+
+} // namespace
+
+struct mongrelkv_byte_buf_io_access {
+    static bool allocate_for_io(
+            mongrelkv_byte_buf & buf,
+            size_t n,
+            bool exact_only,
+            size_t max_cap_limit) noexcept {
+        buf.clear();
+        if (n == 0u) {
+            return true;
+        }
+        if (n >= io_blob_pool_state::k_min_entry_bytes) {
+            auto pool = get_io_blob_pool_registry().acquire();
+            std::unique_ptr<uint8_t[]> ptr;
+            size_t cap = 0u;
+            if (pool && pool->try_acquire(n, exact_only, max_cap_limit, ptr, cap)) {
+                buf.raw_           = std::move(ptr);
+                buf.raw_size_      = 0u;
+                buf.raw_cap_       = cap;
+                buf.pool_eligible_ = true;
+                buf.was_reused_    = true;
+                buf.pool_ref_      = pool;
+                return true;
+            }
+            std::unique_ptr<uint8_t[]> fresh(new (std::nothrow) uint8_t[n]);
+            if (!fresh) {
+                return false;
+            }
+            buf.raw_           = std::move(fresh);
+            buf.raw_size_      = 0u;
+            buf.raw_cap_       = n;
+            buf.was_reused_    = false;
+            buf.pool_eligible_ = (pool != nullptr);
+            if (pool) {
+                buf.pool_ref_ = pool;
+            }
+            return true;
+        }
+        std::unique_ptr<uint8_t[]> fresh(new (std::nothrow) uint8_t[n]);
+        if (!fresh) {
+            return false;
+        }
+        buf.raw_           = std::move(fresh);
+        buf.raw_size_      = 0u;
+        buf.raw_cap_       = n;
+        buf.pool_eligible_ = false;
+        buf.was_reused_    = false;
+        buf.pool_ref_.reset();
+        return true;
+    }
+
+    static uint8_t * mutable_data(mongrelkv_byte_buf & buf) noexcept {
+        return buf.raw_ ? buf.raw_.get() : ((buf.vec_ && !buf.vec_->empty()) ? buf.vec_->data() : nullptr);
+    }
+
+    static void commit_io(mongrelkv_byte_buf & buf, size_t n) noexcept {
+        if (buf.raw_) {
+            const size_t eff = std::min(n, buf.raw_cap_);
+            if (buf.was_reused_ && eff < buf.raw_cap_) {
+                std::memset(buf.raw_.get() + eff, 0, buf.raw_cap_ - eff);
+            }
+            buf.raw_size_   = eff;
+            buf.was_reused_ = false;
+        } else if (buf.vec_ && n < buf.vec_->size()) {
+            buf.vec_->resize(n);
+        }
+    }
+
+    static void discard(mongrelkv_byte_buf & buf) noexcept {
+        buf.raw_.reset();
+        buf.raw_size_      = 0u;
+        buf.raw_cap_       = 0u;
+        buf.pool_eligible_ = false;
+        buf.was_reused_    = false;
+        buf.pool_ref_.reset();
+        buf.vec_.reset();
+    }
+};
+
+mongrelkv_byte_buf::~mongrelkv_byte_buf() {
+    release_raw_to_pool();
+}
+
+mongrelkv_byte_buf::mongrelkv_byte_buf(mongrelkv_byte_buf && other) noexcept
+    : raw_(std::move(other.raw_)),
+      raw_size_(other.raw_size_),
+      raw_cap_(other.raw_cap_),
+      pool_eligible_(other.pool_eligible_),
+      was_reused_(other.was_reused_),
+      pool_ref_(std::move(other.pool_ref_)),
+      vec_(std::move(other.vec_)) {
+    other.raw_size_      = 0u;
+    other.raw_cap_       = 0u;
+    other.pool_eligible_ = false;
+    other.was_reused_    = false;
+    other.pool_ref_.reset();
+    other.vec_.reset();
+}
+
+mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(mongrelkv_byte_buf && other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    release_raw_to_pool();
+    raw_           = std::move(other.raw_);
+    raw_size_      = other.raw_size_;
+    raw_cap_       = other.raw_cap_;
+    pool_eligible_ = other.pool_eligible_;
+    was_reused_    = other.was_reused_;
+    pool_ref_      = std::move(other.pool_ref_);
+    vec_           = std::move(other.vec_);
+    other.raw_size_      = 0u;
+    other.raw_cap_       = 0u;
+    other.pool_eligible_ = false;
+    other.was_reused_    = false;
+    other.pool_ref_.reset();
+    other.vec_.reset();
+    return *this;
+}
+
+mongrelkv_byte_buf::mongrelkv_byte_buf(const mongrelkv_byte_buf & other) {
+    const size_t n = other.size();
+    if (n > 0u) {
+        raw_.reset(new uint8_t[n]);
+        std::memcpy(raw_.get(), other.data(), n);
+        raw_size_ = n;
+        raw_cap_  = n;
+    }
+}
+
+mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(const mongrelkv_byte_buf & other) {
+    if (this == &other) {
+        return *this;
+    }
+    const size_t n = other.size();
+    std::unique_ptr<uint8_t[]> next;
+    if (n > 0u) {
+        next.reset(new uint8_t[n]);
+        std::memcpy(next.get(), other.data(), n);
+    }
+    release_raw_to_pool();
+    raw_           = std::move(next);
+    raw_size_      = n;
+    raw_cap_       = n;
+    pool_eligible_ = false;
+    was_reused_    = false;
+    pool_ref_.reset();
+    vec_.reset();
+    return *this;
+}
+
+mongrelkv_byte_buf::mongrelkv_byte_buf(std::vector<uint8_t> && vec) noexcept {
+    if (!vec.empty()) {
+        vec_.emplace(std::move(vec));
+    }
+}
+
+mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(std::vector<uint8_t> && vec) noexcept {
+    release_raw_to_pool();
+    raw_.reset();
+    raw_size_      = 0u;
+    raw_cap_       = 0u;
+    pool_eligible_ = false;
+    was_reused_    = false;
+    pool_ref_.reset();
+    if (!vec.empty()) {
+        if (vec_.has_value()) {
+            *vec_ = std::move(vec);
+        } else {
+            vec_.emplace(std::move(vec));
+        }
+    } else {
+        vec_.reset();
+    }
+    return *this;
+}
+
+void mongrelkv_byte_buf::release_raw_to_pool() noexcept {
+    if (raw_ && pool_eligible_) {
+        if (auto sp = std::static_pointer_cast<io_blob_pool_state>(pool_ref_.lock())) {
+            sp->recycle(std::move(raw_), raw_cap_);
+        }
+    }
+}
+
+void mongrelkv_byte_buf::clear() noexcept {
+    release_raw_to_pool();
+    raw_.reset();
+    raw_size_      = 0u;
+    raw_cap_       = 0u;
+    pool_eligible_ = false;
+    was_reused_    = false;
+    pool_ref_.reset();
+    vec_.reset();
+}
+
+void mongrelkv_release_io_blob_pool() noexcept {
+    get_io_blob_pool_registry().retire();
+}
+
+namespace {
+
+bool read_confined_file_byte_buf_ex(
+        const std::string & base_dir,
+        const std::string & path,
+        bool exact_capacity,
+        mongrelkv_byte_buf & out_blob,
+        std::string & out_canonical_path,
+        std::string & err,
+        mongrelkv_file_identity * out_identity) {
+    return read_confined_file_direct(
+            base_dir,
+            path,
+            out_canonical_path,
+            err,
+            out_identity,
+            [&](size_t expected_sz, size_t max_blob) -> bool {
+                return mongrelkv_byte_buf_io_access::allocate_for_io(
+                        out_blob, expected_sz, exact_capacity, max_blob);
+            },
+            [&]() -> uint8_t * { return mongrelkv_byte_buf_io_access::mutable_data(out_blob); },
+            [&](size_t total) { mongrelkv_byte_buf_io_access::commit_io(out_blob, total); },
+            [&]() { out_blob.clear(); },
+            [&]() { mongrelkv_byte_buf_io_access::discard(out_blob); });
+}
+
+} // namespace
+
+bool mongrelkv_read_confined_file(
+        const std::string & base_dir,
+        const std::string & path,
+        mongrelkv_byte_buf & out_blob,
+        std::string & out_canonical_path,
+        std::string & err,
+        mongrelkv_file_identity * out_identity) {
+    return read_confined_file_byte_buf_ex(
+            base_dir, path, /*exact_capacity=*/false, out_blob, out_canonical_path, err, out_identity);
+}
+
+bool mongrelkv_read_confined_file(
+        const std::string & base_dir,
+        const std::string & path,
+        std::vector<uint8_t> & out_blob,
+        std::string & out_canonical_path,
+        std::string & err,
+        mongrelkv_file_identity * out_identity) {
+    return read_confined_file_direct(
+            base_dir,
+            path,
+            out_canonical_path,
+            err,
+            out_identity,
+            [&](size_t expected_sz, size_t /*max_blob*/) -> bool {
+                try {
+                    out_blob.resize(expected_sz);
+                    return true;
+                } catch (const std::bad_alloc &) {
+                    out_blob.clear();
+                    return false;
+                }
+            },
+            [&]() -> uint8_t * { return out_blob.data(); },
+            [&](size_t total) { out_blob.resize(total); },
+            [&]() { out_blob.clear(); },
+            [&]() { out_blob.clear(); });
 }
 
 mongrelkv_path_meta_cache::mongrelkv_path_meta_cache(size_t max_entries)
@@ -6780,7 +7285,7 @@ bool mongrelkv_prepare_verified_page(
         const struct llama_model * model,
         llama_memory_t mem,
         const std::string & tenant_id,
-        std::vector<uint8_t> && blob,
+        mongrelkv_byte_buf && blob,
         std::shared_ptr<void> inline_lease,
         const std::string & expected_sha256,
         bool has_expected_crc32,
@@ -6910,13 +7415,20 @@ bool mongrelkv_immutable_path_cache::is_enabled() const {
 }
 
 void mongrelkv_immutable_path_cache::set_enabled(bool enabled) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    if (enabled_ != enabled) {
-        enabled_ = enabled;
-        ++generation_;
-        index_.clear();
-        lru_.clear();
-        cur_bytes_ = 0u;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (enabled_ != enabled) {
+            enabled_ = enabled;
+            ++generation_;
+            index_.clear();
+            lru_.clear();
+            cur_bytes_ = 0u;
+            changed = true;
+        }
+    }
+    if (changed) {
+        mongrelkv_release_io_blob_pool();
     }
 }
 
@@ -6991,10 +7503,11 @@ bool mongrelkv_immutable_path_cache::load_page(
         }
     }
 
-    std::vector<uint8_t> blob;
+    mongrelkv_byte_buf blob;
     std::string read_canon;
     mongrelkv_file_identity read_fid;
-    if (!mongrelkv_read_confined_file(base_dir, page_path, blob, read_canon, err, &read_fid)) {
+    if (!read_confined_file_byte_buf_ex(
+            base_dir, page_path, /*exact_capacity=*/use_cache, blob, read_canon, err, &read_fid)) {
         return false;
     }
 
@@ -7006,29 +7519,31 @@ bool mongrelkv_immutable_path_cache::load_page(
         return false;
     }
 
-    if (use_cache && prepared && prepared->blob.size() <= max_bytes_) {
+    if (use_cache && prepared && prepared->blob.capacity() <= max_bytes_) {
         std::lock_guard<std::mutex> lk(mutex_);
         if (enabled_ && generation_ == snapshot_gen) {
+            const size_t cap = prepared->blob.capacity();
             path_key key{tenant_id, read_canon, model_fp, generation_};
             auto it = index_.find(key);
             if (it != index_.end()) {
-                cur_bytes_ -= it->second->page->blob.size();
-                it->second->page    = prepared;
-                it->second->file_id = read_fid;
-                cur_bytes_ += prepared->blob.size();
-                lru_.splice(lru_.begin(), lru_, it->second);
-            } else {
-                const size_t sz = prepared->blob.size();
-                while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - sz)) {
-                    cur_bytes_ -= lru_.back().page->blob.size();
-                    index_.erase(lru_.back().key);
-                    lru_.pop_back();
-                }
-                if (lru_.size() < max_entries_ && cur_bytes_ <= max_bytes_ - sz) {
-                    cur_bytes_ += sz;
-                    lru_.push_front(lru_item{key, prepared, read_fid});
+                cur_bytes_ -= it->second->page->blob.capacity();
+                lru_.erase(it->second);
+                index_.erase(it);
+            }
+            while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - cap)) {
+                cur_bytes_ -= lru_.back().page->blob.capacity();
+                index_.erase(lru_.back().key);
+                lru_.pop_back();
+            }
+            if (lru_.size() < max_entries_ && cur_bytes_ <= max_bytes_ - cap) {
+                lru_.push_front(lru_item{key, prepared, read_fid});
+                try {
                     index_.emplace(std::move(key), lru_.begin());
+                } catch (...) {
+                    lru_.pop_front();
+                    throw;
                 }
+                cur_bytes_ += cap;
             }
         }
     }
@@ -7044,11 +7559,14 @@ bool mongrelkv_immutable_path_cache::load_page(
 }
 
 void mongrelkv_immutable_path_cache::invalidate() {
-    std::lock_guard<std::mutex> lk(mutex_);
-    ++generation_;
-    index_.clear();
-    lru_.clear();
-    cur_bytes_ = 0u;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++generation_;
+        index_.clear();
+        lru_.clear();
+        cur_bytes_ = 0u;
+    }
+    mongrelkv_release_io_blob_pool();
 }
 
 void mongrelkv_immutable_path_cache::invalidate_tenant(const std::string & tenant_id) {
@@ -7056,7 +7574,7 @@ void mongrelkv_immutable_path_cache::invalidate_tenant(const std::string & tenan
     ++generation_;
     for (auto it = lru_.begin(); it != lru_.end(); ) {
         if (it->key.tenant_id == tenant_id) {
-            cur_bytes_ -= it->page->blob.size();
+            cur_bytes_ -= it->page->blob.capacity();
             index_.erase(it->key);
             it = lru_.erase(it);
         } else {
@@ -7070,7 +7588,7 @@ void mongrelkv_immutable_path_cache::invalidate_path(const std::string & tenant_
     ++generation_;
     for (auto it = lru_.begin(); it != lru_.end(); ) {
         if (it->key.tenant_id == tenant_id && it->key.canonical_path == canonical_path) {
-            cur_bytes_ -= it->page->blob.size();
+            cur_bytes_ -= it->page->blob.capacity();
             index_.erase(it->key);
             it = lru_.erase(it);
         } else {
@@ -7253,7 +7771,7 @@ bool mongrelkv_load_page_from_path_ex(
             return false;
         }
     } else {
-        std::vector<uint8_t> blob;
+        mongrelkv_byte_buf blob;
         if (!mongrelkv_read_confined_file(base_dir, page_path, blob, loaded_canon, err, &loaded_fid)) {
             return false;
         }
