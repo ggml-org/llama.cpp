@@ -3,6 +3,7 @@
 #include "download.h"
 #include "gguf.h"
 #include "llama.h"
+#include "ngram-map.h"
 #include "speculative.h"
 
 #include <cmath>
@@ -217,6 +218,17 @@ static void test(void) {
             const auto draft = common_base_params_to_speculative(base);
             assert(!draft.moe_cache_fit); // the MoE cache is only used by the target context
         }
+    }
+
+    // The most frequent continuation differs from the latest match in both histories.
+    for (const llama_tokens & tokens : std::vector<llama_tokens>{
+            {0, 1, 10, 11, 1, 10, 11, 1, 10, 11, 1, 20, 21, 99, 99},
+            {0, 1, 20, 21, 1, 10, 11, 1, 10, 11, 1, 10, 11, 1, 10, 11, 1, 20, 21, 99, 99}}) {
+        common_ngram_map map(1, 2, false, 1);
+        common_ngram_map_begin(map, tokens);
+        llama_tokens draft;
+        common_ngram_map_draft(map, tokens, 1, draft);
+        assert(draft == llama_tokens({10, 11}));
     }
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
