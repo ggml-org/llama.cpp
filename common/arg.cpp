@@ -742,8 +742,8 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             }) || params.speculative.draft.probabilistic) {
             throw std::invalid_argument("draft-dfly requires greedy drafting and a dedicated draft model");
         }
-        if (!params.speculative.has_dft() || !params.mmproj.path.empty()) {
-            throw std::invalid_argument("draft-dfly requires a text-only target and -md");
+        if (!params.speculative.has_dft()) {
+            throw std::invalid_argument("draft-dfly requires -md");
         }
         auto & draft = params.speculative.draft;
         if (!draft.n_max_explicit) {

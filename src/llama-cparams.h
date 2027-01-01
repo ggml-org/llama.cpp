@@ -20,6 +20,7 @@ struct llama_dfly_inputs {
     // set once, when the draft attaches to its target
     const llama_cparams * cparams_tgt = nullptr; // rotation settings of the target layers
     std::vector<ggml_tensor *> keys;             // per draft layer, the MLA K rows of its target layer
+    std::vector<ggml_tensor *> k_rot;            // per draft layer, the rotation of these rows in a quantized cache, or nullptr
 
     int32_t n_draft = 0; // proposals per block
     std::vector<row> rows;

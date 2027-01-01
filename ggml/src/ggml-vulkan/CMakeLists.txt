@@ -46,6 +46,7 @@ ggml_add_backend_library(ggml-vulkan
                          ggml-vulkan-buffers.cpp
                          ggml-vulkan-comm.cpp
                          ggml-vulkan-debug.cpp
+                         ggml-vulkan-internal-ops.cpp
                         )
 
 # hide symbols, so dlclosed duplicate copies cannot interpose them

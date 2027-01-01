@@ -5356,6 +5356,13 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 2048, true));
         }
     }
+    // qwen4exp indexer, one score per block of 4 cells: 8960 and 35840 cells
+    for (auto cols : {2240, 8960}) {
+        for (auto nrows : {1, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512, true));
+        }
+    }
     // bitonic vs radix crossover
     for (auto cols : {520, 1000, 2048, 3000, 4096}) {
         for (auto nrows : {2, 16, 32, 48, 64, 128, 256, 512}) {

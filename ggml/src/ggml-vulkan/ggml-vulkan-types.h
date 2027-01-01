@@ -485,6 +485,8 @@ enum vk_device_architecture {
     QUALCOMM_ADRENO,
 };
 
+static_assert(AMD_RDNA4 == 5 && INTEL_XE2 == 10, "update VK_ARCH_* in mul_mmq_cm1.comp");
+
 enum vk_conv_shapes {
     CONV_SHAPE_128x128,
     CONV_SHAPE_64x32,
@@ -1219,6 +1221,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_count_experts;
     vk_pipeline pipeline_count_experts_bf16;
 
+    // the internal ops of the MoE expert cache
+    vk_pipeline pipeline_cache_assign;
+    vk_pipeline pipeline_cache_book;
+    vk_pipeline pipeline_cache_fill_v4;
+    vk_pipeline pipeline_cache_fill_u32;
+
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
 
@@ -1582,6 +1590,8 @@ struct ggml_backend_vk_context {
     std::vector<const ggml_tensor *> unsynced_nodes_read;
     // The unsynced_nodes_written from expensive dispatches, which generated epilogues avoid reading.
     std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
+    // the copies of ggml_internal_cache_fill since the last sync: a node that takes the result of one of them follows it
+    std::vector<const ggml_tensor *> unsynced_cache_fills;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.

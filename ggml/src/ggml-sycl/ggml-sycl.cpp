@@ -2537,6 +2537,8 @@ static void mul_mat_vec_nc_bf16_f32( // nc == non-contiguous
     const int row_dst = row_x;
     const int idst = channel*nrows_dst + row_dst;
 
+    GGML_UNUSED(stride3_x);
+
     float tmp = 0.0f;
 
     for (int col_x0 = 0; col_x0 < ncols_x; col_x0 += item_ct1.get_local_range(2)) {
@@ -2581,6 +2583,8 @@ static void mul_mat_vec_nc_f16_f32( // nc == non-contiguous
     const int idst = channel*nrows_dst + row_dst;
 
     float tmp = 0.0f;
+
+    GGML_UNUSED(stride3_x);
 
     for (int col_x0 = 0; col_x0 < ncols_x;
          col_x0 += item_ct1.get_local_range(2)) {
@@ -3447,10 +3451,15 @@ inline void ggml_sycl_op_mul_mat_sycl(
         bool use_fp16 = g_ggml_sycl_fp16;
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    // oneDNN's jit gemm for m=1, k=1 assumes 4-byte aligned operands (libdnnl 3.13).
+    // At an odd element offset the output shifts by one column. A batch slice stride
+    // can put src0_dd_i there. Those shapes take the f32 route below instead.
+    const bool dnnl_m1k1_unaligned = row_diff == 1 && ne10 == 1 && ((uintptr_t) src0_dd_i % 4 != 0);
+
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
         ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1]) {
+        row_diff == src0->ne[1] && !dnnl_m1k1_unaligned) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
         if (src1->type != GGML_TYPE_BF16) {
@@ -4259,11 +4268,11 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
-    GGML_ASSERT(src0->type == GGML_TYPE_F16
 #ifdef GGML_SYCL_HAS_BF16
-                || src0->type == GGML_TYPE_BF16
+    GGML_ASSERT(src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+#else
+    GGML_ASSERT(src0->type == GGML_TYPE_F16);
 #endif
-    );
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->ne[1] == 1);
     GGML_ASSERT(src1->ne[3] == 1);

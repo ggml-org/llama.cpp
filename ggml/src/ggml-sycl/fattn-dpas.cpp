@@ -238,10 +238,11 @@ struct fa_dpas_params {
 // LG: 256-register file (no spills at 32 rows, same occupancy). Q8: K/V are q8_0, else q4_0.
 // F16: K/V are plain f16 -- hf-hf DPAS both stages, no block unpacking (experimental GGML_SYCL_FA_DPAS_F16_KV arm).
 // KR: K/V rows are read through p.kv_rows; a separate variant so that the kernels without it are unchanged.
+// kv_len: per-slice end of a grouped list, only padding follows; or null. Only KR reads it. Not a member of p: shifting the fields of p slows down these kernels.
 // PIPE (ST 2, 16 rows): load each tile into registers one phase early, so the V loads overlap Q.K and the K loads overlap P.V.
 // PIPE P.V takes whole V blocks: the sub-groups of one block split its key groups and add their O at the end.
 template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool F16, bool KR, bool PIPE>
-static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
+static void fattn_dpas_kernel(const fa_dpas_params p, const int32_t * kv_len, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
     constexpr int RTMAX = RMAX / 8;                         // 8-row tiles in Q.K
     constexpr int TK    = 16 * KG;                          // keys per tile
@@ -354,7 +355,13 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 sycl::group_barrier(it.get_group());
 
                 const int    k_begin = split * p.chunk;
-                const int    k_end   = sycl::min(k_begin + p.chunk, p.ne11);
+                int          k_max   = p.ne11;
+                if constexpr (KR) {
+                    if (kv_len) {
+                        k_max = kv_len[seq];
+                    }
+                }
+                const int    k_end   = sycl::min(k_begin + p.chunk, k_max);
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
                 const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
@@ -1005,12 +1012,33 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
+
+    // a grouped list holds the union of its queries' rows, then padding (row -1): stop the keys of each list at its last row
+    ggml_sycl_pool_alloc<int32_t> kv_len(ctx.pool());
+    if (kv_rows && ne01 > 1) {
+        const int32_t * rows = p.kv_rows;
+        int32_t *       len  = kv_len.alloc(ne03);
+        stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ne03 * 256), sycl::range<1>(256)),
+                             [=](sycl::nd_item<1> it) {
+                                 const int64_t   s = it.get_group(0);
+                                 const int32_t * r = rows + s * ne11;
+                                 int             n = 0;
+                                 for (int e = it.get_local_id(0); e < ne11; e += 256) {
+                                     n = r[e] >= 0 ? e + 1 : n;
+                                 }
+                                 n = sycl::reduce_over_group(it.get_group(), n, sycl::maximum<int>());
+                                 if (it.get_local_id(0) == 0) {
+                                     len[s] = n;
+                                 }
+                             });
+    }
+
     auto launch = [&](auto lg) {
         constexpr bool LG = decltype(lg)::value;
         if (kv_rows) {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, true, PIPE>(p, nkvh, ne03, stream);
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, true, PIPE>(p, kv_len.get(), nkvh, ne03, stream);
         } else {
-            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, false, PIPE>(p, nkvh, ne03, stream);
+            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, F16, false, PIPE>(p, nullptr, nkvh, ne03, stream);
         }
     };
     if constexpr (DEC) {

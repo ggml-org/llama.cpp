@@ -291,6 +291,9 @@ llama_model_hy_v4_next_dfly::graph::graph(const llm_graph_params & params) : llm
         auto * storage = inp->data.keys[il];
         auto * ids = ggml_view_1d(ctx0, inp->indices, inp->indices->ne[0], il*inp->indices->nb[1]);
         auto * past = ggml_get_rows(ctx0, storage, ids);
+        if (inp->data.k_rot[il]) {
+            past = llama_mul_mat_hadamard(ctx0, past, inp->data.k_rot[il]);
+        }
         past = ggml_reshape_3d(ctx0, past, rank + rot, inp->mask->ne[0] - width, n);
         auto * keys = ggml_concat(ctx0, past, ggml_reshape_3d(ctx0, local, rank + rot, width, n), 1);
         keys = ggml_reshape_4d(ctx0, keys, rank + rot, 1, keys->ne[1], n);
