@@ -716,7 +716,8 @@ void process_shaders() {
     string_to_spv("contig_cpy_f8_e4m3_f16_native", "contig_copy.comp", {{"A_TYPE", "uint8_t"}, {"D_TYPE", "float16_t"}, {"DATA_A_F8_E4M3", "1"}, {"USE_NATIVE_FP8", "1"}});
     string_to_spv("cpy_f32_i32", "copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "int"}});
     string_to_spv("cpy_i32_f32", "copy.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float"}});
-
+    string_to_spv("cpy_64", "copy.comp", {{"A_TYPE", "uvec2"}, {"D_TYPE", "uvec2"}});
+    string_to_spv("contig_cpy_64", "contig_copy.comp", {{"A_TYPE", "uvec2"}, {"D_TYPE", "uvec2"}});
     string_to_spv("cpy_transpose_16", "copy_transpose.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}, {"SH_TYPE", "uint"}});
     string_to_spv("cpy_transpose_32", "copy_transpose.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"SH_TYPE", "uint"}});
     string_to_spv("cpy_transpose_f32_f16", "copy_transpose.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"SH_TYPE", "float"}});
