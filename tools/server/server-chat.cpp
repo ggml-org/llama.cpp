@@ -675,6 +675,11 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
         }
     }
 
+    // thinking type "disabled" wins over the effort: templates can reject a level when thinking is off
+    if (json_value(json_value(body, "thinking", json::object()), "type", std::string()) == "disabled") {
+        oai_body["reasoning_effort"] = "none";
+    }
+
     // Handle Anthropic-specific metadata param
     if (body.contains("metadata")) {
         json metadata = json_value(body, "metadata", json::object());
