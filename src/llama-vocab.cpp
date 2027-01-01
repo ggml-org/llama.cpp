@@ -598,6 +598,7 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
             }
             break;
         case LLAMA_VOCAB_PRE_TYPE_QWEN35:
+        case LLAMA_VOCAB_PRE_TYPE_THX03:
             res.regexes = {
                 llama_vocab_regex(
                     // (?i:'s|'t|'re|'ve|'m|'ll|'d)
@@ -1000,8 +1001,8 @@ struct llm_tokenizer_bpe_session {
                 }
             }
             word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
-        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON || tok_pre == LLAMA_VOCAB_PRE_TYPE_EXAONE_MOE) {
-            // The HF tokenizers of Raon-1 mini, EXAONE 4.5 and K-EXAONE apply an NFC normalizer before pre-tokenization.
+        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON || tok_pre == LLAMA_VOCAB_PRE_TYPE_EXAONE_MOE || tok_pre == LLAMA_VOCAB_PRE_TYPE_THX03) {
+            // The HF tokenizers of Raon-1 mini, EXAONE 4.5, K-EXAONE and THX-03 apply an NFC normalizer before pre-tokenization.
             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
             std::string normalized_text;
             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
@@ -2907,6 +2908,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 clean_spaces = false;
             } else if (tokenizer_pre == "bilge") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_BILGE;
+                clean_spaces = false;
+            } else if (tokenizer_pre == "thx03") {
+                // same split as qwen35, with an NFC normalizer
+                pre_type = LLAMA_VOCAB_PRE_TYPE_THX03;
                 clean_spaces = false;
             } else if (
                     tokenizer_pre == "qwen35") {

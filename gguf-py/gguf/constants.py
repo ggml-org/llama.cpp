@@ -676,6 +676,7 @@ class MODEL_ARCH(IntEnum):
     VLLM_DECISION2   = auto()
     CLEF_OMNI        = auto()
     CLEF2            = auto()
+    THX03            = auto()
     CLOVER_MOE       = auto()
     QWEN4EXP         = auto()
     PHI2             = auto()
@@ -1166,6 +1167,12 @@ class MODEL_TENSOR(IntEnum):
     DECISION_QUERY                = auto()
     DECISION_OPTION_MLP           = auto()
     DECISION_QUERY_MLP            = auto()
+    DECISION_ROLE_NORM            = auto()
+    DECISION_ROLE_PROJ            = auto()
+    DECISION_ROLE_EMBD            = auto()
+    DEC_TOKEN_MIX_NORM            = auto()
+    DEC_TOKEN_MIX_UP              = auto()
+    DEC_TOKEN_MIX_DOWN            = auto()
     CONV1D               = auto()
     CONVNEXT_DW          = auto()
     CONVNEXT_NORM        = auto()
@@ -1741,6 +1748,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.VLLM_DECISION2:   "vllm-decision2",
     MODEL_ARCH.CLEF_OMNI:        "clef-omni",
     MODEL_ARCH.CLEF2:            "clef2",
+    MODEL_ARCH.THX03:            "thx03",
     MODEL_ARCH.CLOVER_MOE:       "clover_moe",
     MODEL_ARCH.QWEN4EXP:         "qwen4exp",
     MODEL_ARCH.PHI2:             "phi2",
@@ -2230,6 +2238,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DECISION_QUERY:                "decision.query",
     MODEL_TENSOR.DECISION_OPTION_MLP:           "decision.option_mlp",
     MODEL_TENSOR.DECISION_QUERY_MLP:            "decision.query_mlp",
+    MODEL_TENSOR.DECISION_ROLE_NORM:            "decision.role_norm",
+    MODEL_TENSOR.DECISION_ROLE_PROJ:            "decision.role_proj",
+    MODEL_TENSOR.DECISION_ROLE_EMBD:            "decision.role_embd",
+    MODEL_TENSOR.DEC_TOKEN_MIX_NORM:            "dec.blk.{bid}.token_mix_norm",
+    MODEL_TENSOR.DEC_TOKEN_MIX_UP:              "dec.blk.{bid}.token_mix_up",
+    MODEL_TENSOR.DEC_TOKEN_MIX_DOWN:            "dec.blk.{bid}.token_mix_down",
     MODEL_TENSOR.CONV1D:                    "conv1d",
     MODEL_TENSOR.CONVNEXT_DW:               "convnext.{bid}.dw",
     MODEL_TENSOR.CONVNEXT_NORM:             "convnext.{bid}.norm",
@@ -4037,6 +4051,42 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DECISION_OPTION_NORM,
         MODEL_TENSOR.DECISION_SCALES,
         MODEL_TENSOR.DECISION_SCORER,
+        MODEL_TENSOR.DECISION_SCORER_OUT,
+    ],
+    MODEL_ARCH.THX03: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_Q_NORM,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_K_NORM,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_POST_NORM,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.ATTN_QKV,
+        MODEL_TENSOR.FFN_GATE,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_CONV1D,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_ALPHA,
+        MODEL_TENSOR.SSM_OUT,
+        # decision head
+        MODEL_TENSOR.DECISION_ROLE_NORM,
+        MODEL_TENSOR.DECISION_ROLE_PROJ,
+        MODEL_TENSOR.DECISION_ROLE_EMBD,
+        MODEL_TENSOR.DEC_TOKEN_MIX_NORM,
+        MODEL_TENSOR.DEC_TOKEN_MIX_UP,
+        MODEL_TENSOR.DEC_TOKEN_MIX_DOWN,
+        MODEL_TENSOR.DEC_FFN_NORM,
+        MODEL_TENSOR.DEC_FFN_DOWN,
+        MODEL_TENSOR.DEC_FFN_UP,
+        MODEL_TENSOR.DECISION_OPTION_NORM,
         MODEL_TENSOR.DECISION_SCORER_OUT,
     ],
     MODEL_ARCH.VLLM_DECISION2: [
@@ -8065,6 +8115,7 @@ class DecisionType:
     H2O_LIGHTNING = "h2o-lightning"  # same as openjev, labels read after an answer prefill
     MINICPM_OCR_JEV = "openbmb-minicpm-ocr-jev"  # class scores of a value head read at the last token, one fixed task
     CLEF_OMNI = "cloudflare-clef-omni"  # same as clef on the Qwen3-Omni thinker, with audio input and no video input
+    THX03 = "halx-thx03"  # all questions in one prompt, mixer head over the state, question, option and readout of each option
     NEMOTRON_DECISION = "nvidia-nemotron-decision"  # option logits at a final mask in a bidirectional sequence
 
 

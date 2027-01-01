@@ -282,8 +282,7 @@ public:
 };
 
 // the backbone is copied from llama_model_qwen35::graph, without the memory module
-llama_model_clef::graph::graph(const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(static_cast<const llama_model_clef &>(*params.model)) {
+ggml_tensor * llama_model_clef::graph::build_backbone(llm_graph_input_attn_no_cache * inp_attn) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -294,8 +293,6 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
     inpL = build_inp_embd(model.tok_embd);
 
     ggml_tensor * inp_pos = build_inp_pos();
-
-    auto * inp_attn = llama_clef_head::build_attn_inp_causal(*this);
 
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
@@ -334,10 +331,14 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
     cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
-    // the head is always evaluated, so that the graph has the same nodes for every batch
-    cur = model.head.build(*this, cur);
+    return cur;
+}
 
-    res->t_embd = cur;
+llama_model_clef::graph::graph(const llm_graph_params & params) : graph(params, no_build{}) {
+    ggml_tensor * cur = build_backbone(llama_clef_head::build_attn_inp_causal(*this));
+
+    // the head is always evaluated, so that the graph has the same nodes for every batch
+    res->t_embd = static_cast<const llama_model_clef &>(*params.model).head.build(*this, cur);
 }
 
 // causal mask by batch order: the tokens of an image share the same position

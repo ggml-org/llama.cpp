@@ -3254,6 +3254,13 @@ struct llama_model_clef : public llama_model_qwen35 {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
+    protected:
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) :
+            llm_build_delta_net_base(params), model(static_cast<const llama_model_qwen35 &>(*params.model)) {}
+
+        // returns the normalized hidden states, [n_embd, n_tokens]
+        ggml_tensor * build_backbone(llm_graph_input_attn_no_cache * inp_attn);
     private:
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_no_cache * inp_attn,
@@ -3265,7 +3272,56 @@ struct llama_model_clef : public llama_model_qwen35 {
                     ggml_tensor * cur,
                             int   il);
 
-        const llama_model_clef & model;
+        const llama_model_qwen35 & model;
+    };
+
+    bool has_lm_head() const override { return false; }
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+// the clef backbone, with a mixer head over the spans of each option: state, question, option, readout
+struct llama_model_thx03 : public llama_model_qwen35 {
+    llama_model_thx03(const struct llama_model_params & params) : llama_model_qwen35(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    llama_memory_i * create_memory(const llama_memory_params &, const llama_cparams &) const override { return nullptr; }
+
+    struct head_layer {
+        ggml_tensor * token_norm   = nullptr;
+        ggml_tensor * token_norm_b = nullptr;
+        ggml_tensor * token_up     = nullptr;
+        ggml_tensor * token_up_b   = nullptr;
+        ggml_tensor * token_down   = nullptr;
+        ggml_tensor * token_down_b = nullptr;
+        ggml_tensor * ffn_norm     = nullptr;
+        ggml_tensor * ffn_norm_b   = nullptr;
+        ggml_tensor * ffn_up       = nullptr;
+        ggml_tensor * ffn_up_b     = nullptr;
+        ggml_tensor * ffn_down     = nullptr;
+        ggml_tensor * ffn_down_b   = nullptr;
+    };
+
+    uint32_t n_layer_head = 0;
+
+    std::vector<head_layer> head_layers;
+
+    ggml_tensor * role_norm     = nullptr;
+    ggml_tensor * role_norm_b   = nullptr;
+    ggml_tensor * role_proj     = nullptr;
+    ggml_tensor * role_proj_b   = nullptr;
+    ggml_tensor * role_embd     = nullptr;
+    ggml_tensor * option_norm   = nullptr;
+    ggml_tensor * option_norm_b = nullptr;
+    ggml_tensor * scorer_out    = nullptr;
+    ggml_tensor * scorer_out_b  = nullptr;
+
+    class input_decision;
+
+    struct graph : public llama_model_clef::graph {
+        graph(const llm_graph_params & params);
+    private:
+        // returns the score of each span, [1, n_spans]
+        ggml_tensor * build_head(const llama_model_thx03 & model, ggml_tensor * hidden, input_decision * inp);
     };
 
     bool has_lm_head() const override { return false; }
