@@ -1291,15 +1291,15 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     return d * sumi;
 }
 
-#define VDR_JQ2_K_Q8_1_MMVQ 2
-
+template <int vdr>
 static __device__ __forceinline__ float vec_dot_jq2_k_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_jq2_k * bq2 = (const block_jq2_k *) vbq + kbx;
 
-    const int g   = iqs/VDR_JQ2_K_Q8_1_MMVQ; // 32-weight group, 0...7
-    const int qs0 = 8*(g/4);                 // first qs int of the group
+    const int g   = iqs/vdr; // 32-weight group, 0...7
+    const int qs0 = 8*(g/4); // first qs int of the group
 
     int sumi = 0;
 #pragma unroll
@@ -1325,14 +1325,14 @@ static __device__ __forceinline__ float vec_dot_jq2_k_q8_1(
     return d * sumi;
 }
 
-#define VDR_JQ3_K_Q8_1_MMVQ 2
-
+template <int vdr>
 static __device__ __forceinline__ float vec_dot_jq3_k_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_jq3_k * bq3 = (const block_jq3_k *) vbq + kbx;
 
-    const int g   = iqs/VDR_JQ3_K_Q8_1_MMVQ;
+    const int g   = iqs/vdr;
     const int qs0 = 8*(g/4);
 
     int sumi = 0;
@@ -1364,14 +1364,14 @@ static __device__ __forceinline__ float vec_dot_jq3_k_q8_1(
     return d * sumi;
 }
 
-#define VDR_JQ4_K_Q8_1_MMVQ 4
-
+template <int vdr>
 static __device__ __forceinline__ float vec_dot_jq4_k_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(vdr == 4, "only vdr == 4 is implemented");
 
     const block_jq4_k * bq4 = (const block_jq4_k *) vbq + kbx;
 
-    const int g  = iqs/VDR_JQ4_K_Q8_1_MMVQ;
+    const int g  = iqs/vdr;
     const int hs = bq4->scales_h[g/2] >> 4*(g%2); // the group's two 2-bit scale halves
 
     int sumi = 0;
@@ -1398,14 +1398,14 @@ static __device__ __forceinline__ float vec_dot_jq4_k_q8_1(
     return d * sumi;
 }
 
-#define VDR_JQ5_K_Q8_1_MMVQ 4
-
+template <int vdr>
 static __device__ __forceinline__ float vec_dot_jq5_k_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(vdr == 4, "only vdr == 4 is implemented");
 
     const block_jq5_k * bq5 = (const block_jq5_k *) vbq + kbx;
 
-    const int g   = iqs/VDR_JQ5_K_Q8_1_MMVQ;
+    const int g   = iqs/vdr;
     const int qs0 = 8*(g/2);
     const int hs  = bq5->scales_h[g/2] >> 4*(g%2);
 
@@ -1435,14 +1435,14 @@ static __device__ __forceinline__ float vec_dot_jq5_k_q8_1(
     return d * sumi;
 }
 
-#define VDR_JQ6_K_Q8_1_MMVQ 4
-
+template <int vdr>
 static __device__ __forceinline__ float vec_dot_jq6_k_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(vdr == 4, "only vdr == 4 is implemented");
 
     const block_jq6_k * bq6 = (const block_jq6_k *) vbq + kbx;
 
-    const int g   = iqs/VDR_JQ6_K_Q8_1_MMVQ;
+    const int g   = iqs/vdr;
     const int qs0 = 8*(g/2);
     const int qh0 = 8*(g/4);
 
