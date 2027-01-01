@@ -43,7 +43,7 @@ constexpr size_t   MONGRELKV_DEFAULT_CACHE_ENTRIES = 128u;
 constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_BYTES =
         sizeof(size_t) >= 8 ? static_cast<size_t>(2048ULL * 1024ULL * 1024ULL)
                             : (256u * 1024u * 1024u);
-constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES = 16u;
+constexpr size_t   MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES = 64u;
 constexpr size_t   MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES     = 1024u;
 constexpr size_t   MONGRELKV_DEFAULT_DIGEST_CACHE_ENTRIES   = 512u;
 constexpr size_t   MONGRELKV_DEFAULT_PATH_META_CACHE_ENTRIES = 1024u;
@@ -387,6 +387,7 @@ struct mongrelkv_inject_stats {
     uint64_t hydrated_cache_hits      = 0;
     uint64_t hydrated_cache_misses    = 0;
     uint64_t hydrated_cache_evictions = 0;
+    bool     hydrated_capture_skipped = false; // true when hydrated snapshot capture was skipped before allocation/copy
 };
 
 struct mongrelkv_inject_options {
@@ -746,6 +747,12 @@ public:
     std::shared_ptr<const mongrelkv_hydrated_cache_entry> lookup_hit_only(
             const mongrelkv_hydrated_cache_key & key);
 
+    // Returns true iff cache is enabled, min_bytes fits within max_bytes_, and expected_gen (if non-zero) matches current generation_.
+    bool can_admit(size_t min_bytes, uint64_t expected_gen = 0u) const;
+
+    // Returns true iff key's generation matches, min_bytes fits within max_bytes_, cache is enabled, and key is not already resident.
+    bool can_admit(const mongrelkv_hydrated_cache_key & key, size_t min_bytes) const;
+
     bool insert(
             const mongrelkv_hydrated_cache_key & key,
             std::shared_ptr<const mongrelkv_hydrated_cache_entry> entry);
@@ -1077,6 +1084,34 @@ bool mongrelkv_load_page_from_path_ex(
         std::string & err,
         mongrelkv_path_load_stats * out_stats = nullptr,
         const std::string * context_geom_fp_override = nullptr);
+
+// Conservative guaranteed lower bound on llama_memory_seq_capture_hydrated_snapshot() tensor bytes.
+// Always <= actual captured snapshot size (backend buffer alignment padding and full recurrent/indexer layouts can only be >= this value).
+size_t mongrelkv_estimate_min_hydrated_snapshot_bytes(
+        llama_memory_t mem,
+        uint32_t n_tokens,
+        const struct llama_kv_layer_view * kv_views,
+        size_t n_kv_views,
+        const struct llama_idx_layer_view * idx_views = nullptr,
+        size_t n_idx_views = 0u,
+        const struct llama_recurrent_layer_view * recr_views = nullptr,
+        size_t n_recr_views = 0u) noexcept;
+
+// Pre-check budget/generation/residency BEFORE allocating and copying a hydrated snapshot into hydrated_cache.
+// Sets *out_skipped_before_capture = true when capture was skipped without invoking llama_memory_seq_capture_hydrated_snapshot().
+bool mongrelkv_try_cache_hydrated_snapshot(
+        llama_memory_t mem,
+        llama_seq_id seq_id,
+        int32_t pos_offset,
+        uint32_t n_tokens,
+        uint32_t n_layers,
+        size_t min_snapshot_bytes,
+        const std::string & tenant_id,
+        const std::string & sha256,
+        uint32_t crc32,
+        const mongrelkv_hydrated_cache_key & hyd_key,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        bool * out_skipped_before_capture = nullptr);
 
 bool mongrelkv_inject_page_into_context(
         const struct llama_model * model,

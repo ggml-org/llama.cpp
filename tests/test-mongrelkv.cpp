@@ -1,6 +1,8 @@
 #include "server-mongrelkv.h"
 #include "server-slot-sched.h"
 #include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-model.h"
 #include "hash/hash.h"
 #include "ggml.h"
@@ -3469,19 +3471,19 @@ static void test_stat_verified_hydrated_first_and_default_sizing() {
         CHECK(MONGRELKV_DEFAULT_IMMUTABLE_PATH_CACHE_BYTES == static_cast<size_t>(1024ULL * 1024ULL * 1024ULL),
               "default immutable path cache budget must be 1 GiB on 64-bit");
     }
-    CHECK(MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES == 16u, "default hydrated cache entries must remain 16");
+    CHECK(MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES == 64u, "default hydrated cache entries must be 64");
     CHECK(MONGRELKV_DEFAULT_PATH_META_CACHE_ENTRIES == 1024u, "default path meta cache entries must be 1024");
 
     // LLAMA_MONGRELKV_HYDRATED_CACHE_ENTRIES strict base-10 parser
-    CHECK(mongrelkv_parse_optional_cache_entries_env(nullptr, 16u) == 16u, "null entries env fallback");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("", 16u) == 16u, "empty entries env fallback");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("0", 16u) == 0u, "entries=0 disables cache");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("-1", 16u) == 16u, "negative entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("+32", 16u) == 16u, "leading plus entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env(" 32", 16u) == 16u, "leading whitespace entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("32x", 16u) == 16u, "trailing suffix entries rejected");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("64", 16u) == 64u, "valid entries accepted");
-    CHECK(mongrelkv_parse_optional_cache_entries_env("999999999999999", 16u) == MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES,
+    CHECK(mongrelkv_parse_optional_cache_entries_env(nullptr, MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "null entries env fallback");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "empty entries env fallback");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("0", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 0u, "entries=0 disables cache");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("-1", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "negative entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("+32", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "leading plus entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env(" 32", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "leading whitespace entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("32x", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 64u, "trailing suffix entries rejected");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("128", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == 128u, "valid entries accepted");
+    CHECK(mongrelkv_parse_optional_cache_entries_env("999999999999999", MONGRELKV_DEFAULT_HYDRATED_CACHE_ENTRIES) == MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES,
           "huge entries clamped to MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES");
 
     // LLAMA_MONGRELKV_IMMUTABLE_PATH_CACHE_BYTES strict base-10 parser
@@ -4640,9 +4642,19 @@ static void test_direct_confined_file_read_and_byte_buf() {
             std::string mc, merr;
             const bool ok_r = mongrelkv_read_confined_file(base_dir.string(), "mutating.bin", mb, mc, merr);
             if (ok_r) {
+                // Note: on Linux tmpfs, shmem_file_read_iter can observe zeroed tail holes concurrently with
+                // ftruncate()+pwrite() above sz_small; [0, sz_small) is never truncated or overwritten,
+                // and every returned tail byte in [sz_small, mb.size()) must be either the written p_big byte or a zero hole.
                 if (mb.size() < sz_small || mb.size() > sz_big ||
-                    std::memcmp(mb.data(), p_big.data(), mb.size()) != 0) {
+                    std::memcmp(mb.data(), p_big.data(), sz_small) != 0) {
                     any_bad = true;
+                } else {
+                    for (size_t i = sz_small; i < mb.size(); ++i) {
+                        if (mb.data()[i] != p_big[i] && mb.data()[i] != 0u) {
+                            any_bad = true;
+                            break;
+                        }
+                    }
                 }
             } else if (!mb.empty()) {
                 any_bad = true;
@@ -4982,6 +4994,381 @@ static void test_pipelined_and_concurrent_digests() {
 #endif
 }
 
+static void test_hydrated_precheck_and_default_entry_cap() {
+    llama_backend_init();
+    {
+        // 1. Verify conservative lower-bound estimator & pre-capture budget/generation/residency skip
+        // across GQA (F16, Q8_0, v_trans=false/true) and K-only MLA caches.
+        auto verify_kv_cache_precheck = [&](bool is_mla, ggml_type tk, ggml_type tv, bool v_trans) {
+            const uint32_t n_layers   = 2u;
+            const uint32_t n_kv_heads = is_mla ? 1u : 2u;
+            const uint32_t head_dim   = 64u;
+            const uint32_t n_tokens   = 16u;
+            const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+
+            std::unique_ptr<llama_model> m(llama_model_create(
+                    is_mla ? LLM_ARCH_DEEPSEEK2 : LLM_ARCH_LLAMA, llama_model_default_params()));
+            m->attn_rot = false;
+            m->hparams = {};
+            m->hparams.n_layer_all = n_layers;
+            m->hparams.n_head_arr.fill(n_kv_heads * 2u);
+            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+            if (is_mla) {
+                m->hparams.n_embd_head_k_mla_impl = head_dim;
+                m->hparams.n_embd_head_v_mla_impl = head_dim;
+                m->hparams.n_embd_head_k_full     = head_dim;
+                m->hparams.n_embd_head_v_full     = head_dim;
+            } else {
+                m->hparams.n_embd_head_k_full = head_dim;
+                m->hparams.n_embd_head_v_full = head_dim;
+            }
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(n_layers);
+
+            llama_kv_cache kv(*m, false, m->hparams, tk, is_mla ? tk : tv,
+                    v_trans, /*offload=*/false, /*unified=*/true,
+                    64u, 2u, 0u, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            std::vector<float> k_in(elems, 0.25f), v_in(elems, -0.25f);
+            llama_kv_layer_view lvs[2] = {
+                { 0u, n_kv_heads, head_dim, k_in.data(), is_mla ? nullptr : v_in.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                { 1u, n_kv_heads, head_dim, k_in.data(), is_mla ? nullptr : v_in.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+            };
+            CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tokens, lvs, n_layers) == 0,
+                  "inject seed KV for hydrated precheck test");
+
+            const size_t min_est = mongrelkv_estimate_min_hydrated_snapshot_bytes(&kv, n_tokens, lvs, n_layers);
+            // Duplicate layer views in estimator must not double-count.
+            llama_kv_layer_view lvs_dup[3] = { lvs[0], lvs[1], lvs[0] };
+            CHECK(mongrelkv_estimate_min_hydrated_snapshot_bytes(&kv, n_tokens, lvs_dup, 3u) == min_est,
+                  "estimator must deduplicate repeated layer_idx entries");
+            // Passing idx/recr views for a non-hybrid plain KV cache must NOT inflate the estimate.
+            llama_idx_layer_view dummy_iv{ 0u, 64u, 0u, 0u, nullptr, nullptr, nullptr };
+            llama_recurrent_layer_view dummy_rv{ 0u, 1024u, 4096u, 512u, nullptr, nullptr, nullptr };
+            CHECK(mongrelkv_estimate_min_hydrated_snapshot_bytes(&kv, n_tokens, lvs, n_layers, &dummy_iv, 1u, &dummy_rv, 1u) == min_est,
+                  "estimator must ignore idx/recr views on non-hybrid plain KV memory");
+
+            llama_memory_hydrated_snapshot * raw_ref = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 0, n_tokens);
+            CHECK(raw_ref != nullptr, "reference hydrated snapshot capture must succeed");
+            const size_t actual_nbytes = llama_memory_hydrated_snapshot_nbytes(raw_ref);
+            llama_memory_hydrated_snapshot_free(raw_ref);
+
+            CHECK(min_est > 0u && min_est <= actual_nbytes,
+                  "estimated min hydrated snapshot bytes must be positive and strictly <= actual allocated snapshot size");
+
+            const std::string sha = mongrelkv_sha256_hex("hyd_precheck", 12u);
+            const uint32_t    crc = mongrelkv_crc32("hyd_precheck", 12u);
+
+            // (a) Uncacheable (max_bytes = min_est - 1): MUST skip BEFORE capture allocation/copy!
+            {
+                mongrelkv_hydrated_cache small_c(min_est - 1u, 16u);
+                mongrelkv_hydrated_cache_key key{ "t1", sha, crc, 0, 0, "geom", small_c.generation() };
+                CHECK(!small_c.can_admit(min_est, small_c.generation()), "can_admit must reject min_est > max_bytes");
+                CHECK(!small_c.can_admit(key, min_est), "keyed can_admit must reject min_est > max_bytes");
+                bool skipped = false;
+                const bool inserted = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &small_c, &skipped);
+                CHECK(!inserted && skipped && small_c.entry_count() == 0u && small_c.total_bytes() == 0u,
+                      "uncacheable snapshot must be skipped BEFORE capture allocation/copy");
+            }
+
+            // (b) Exact-fit boundary (max_bytes = actual_nbytes): MUST NOT false-skip; must capture & insert cleanly!
+            {
+                mongrelkv_hydrated_cache exact_c(actual_nbytes, 16u);
+                mongrelkv_hydrated_cache_key key{ "t1", sha, crc, 0, 0, "geom", exact_c.generation() };
+                CHECK(exact_c.can_admit(key, min_est), "can_admit must accept min_est <= max_bytes");
+                bool skipped = false;
+                const bool inserted = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &exact_c, &skipped);
+                CHECK(inserted && !skipped && exact_c.entry_count() == 1u && exact_c.total_bytes() == actual_nbytes,
+                      "exact-fit snapshot must not false-skip and must populate hydrated cache");
+
+                // (c) Already-resident key (concurrent cold miss): MUST skip redundant capture!
+                bool skipped_dup = false;
+                const bool inserted_dup = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &exact_c, &skipped_dup);
+                CHECK(!inserted_dup && skipped_dup && exact_c.entry_count() == 1u,
+                      "already-resident key must skip duplicate hydrated capture");
+
+                // (d) Stale invalidation generation: MUST skip before capture!
+                exact_c.invalidate();
+                bool skipped_stale = false;
+                const bool inserted_stale = mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &exact_c, &skipped_stale);
+                CHECK(!inserted_stale && skipped_stale && exact_c.entry_count() == 0u,
+                      "stale generation key must skip hydrated capture before allocation");
+            }
+
+            // (e) Disabled cache (max_entries=0 or max_bytes=0): MUST skip before capture!
+            {
+                mongrelkv_hydrated_cache zero_e(actual_nbytes * 4u, 0u);
+                mongrelkv_hydrated_cache_key key{ "t1", sha, crc, 0, 0, "geom", zero_e.generation() };
+                bool skipped = false;
+                CHECK(!mongrelkv_try_cache_hydrated_snapshot(
+                        &kv, 0, 0, n_tokens, n_layers, min_est, "t1", sha, crc, key, &zero_e, &skipped) && skipped,
+                      "max_entries=0 must skip hydrated capture before allocation");
+            }
+        };
+
+        verify_kv_cache_precheck(/*is_mla=*/false, GGML_TYPE_F16,  GGML_TYPE_F16,  /*v_trans=*/false);
+        verify_kv_cache_precheck(/*is_mla=*/false, GGML_TYPE_F16,  GGML_TYPE_F16,  /*v_trans=*/true);
+        verify_kv_cache_precheck(/*is_mla=*/false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, /*v_trans=*/false);
+        verify_kv_cache_precheck(/*is_mla=*/true,  GGML_TYPE_F16,  GGML_TYPE_F16,  /*v_trans=*/false);
+
+        // 1b. Hybrid (attention + recurrent, including quantized Q4_0 recurrent) lower-bound estimator & pre-capture skip.
+        for (ggml_type rtype : { GGML_TYPE_F32, GGML_TYPE_Q4_0 }) {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+            m->hparams = {};
+            m->hparams.n_layer_all        = 2;
+            m->hparams.n_embd             = 64;
+            m->hparams.n_embd_head_k_full = 64;
+            m->hparams.n_embd_head_v_full = 64;
+            m->hparams.ssm_d_conv         = 4;
+            m->hparams.ssm_d_inner        = 64;
+            m->hparams.ssm_d_state        = 32;
+            m->hparams.ssm_dt_rank        = 2;
+            m->hparams.ssm_n_group        = 1;
+            m->hparams.n_head_arr.fill(0);
+            m->hparams.n_head_kv_arr.fill(0);
+            m->hparams.is_recr_impl.fill(0);
+            m->hparams.is_recr_impl[0]  = 1;
+            m->hparams.n_head_arr[1]    = 2;
+            m->hparams.n_head_kv_arr[1] = 1;
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(2);
+
+            llama_memory_hybrid hmem(
+                    *m, false,
+                    GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                    rtype, rtype, 2,
+                    2, 0, false, false, true,
+                    [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                    [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+            const uint32_t n_tok = 8u;
+            std::vector<float> k1(n_tok * 64u, 0.25f), v1(n_tok * 64u, -0.25f);
+            std::vector<float> r0(m->hparams.n_embd_r(), 0.125f), s0(m->hparams.n_embd_s(), -0.125f);
+            llama_kv_layer_view kv_v{ 1u, 1u, 64u, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            llama_recurrent_layer_view rv{ 0u, m->hparams.n_embd_r(), m->hparams.n_embd_s(), 0u, r0.data(), s0.data(), nullptr };
+            llama_hybrid_state_view hsv{ &kv_v, 1u, &rv, 1u, nullptr, 0u, nullptr, 0u };
+            CHECK(llama_memory_seq_inject_hybrid_state(&hmem, 0, 0, n_tok, &hsv) == 0,
+                  "inject seed hybrid state for hydrated precheck test");
+
+            const size_t min_est = mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &hmem, n_tok, &kv_v, 1u, nullptr, 0u, &rv, 1u);
+            llama_memory_hydrated_snapshot * raw_ref = llama_memory_seq_capture_hydrated_snapshot(&hmem, 0, 0, n_tok);
+            CHECK(raw_ref != nullptr, "reference hybrid hydrated snapshot capture must succeed");
+            const size_t actual_nbytes = llama_memory_hydrated_snapshot_nbytes(raw_ref);
+            llama_memory_hydrated_snapshot_free(raw_ref);
+            CHECK(min_est > 0u && min_est <= actual_nbytes,
+                  "hybrid min hydrated snapshot estimate must be positive and strictly <= actual snapshot bytes");
+
+            const std::string sha = mongrelkv_sha256_hex("hyb_precheck", 12u);
+            const uint32_t    crc = mongrelkv_crc32("hyb_precheck", 12u);
+            mongrelkv_hydrated_cache tiny_c(min_est - 1u, 16u);
+            mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "g", tiny_c.generation() };
+            bool skipped = false;
+            CHECK(!mongrelkv_try_cache_hydrated_snapshot(
+                    &hmem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k, &tiny_c, &skipped) &&
+                  skipped && tiny_c.entry_count() == 0u,
+                  "uncacheable hybrid snapshot must skip before capture allocation/copy");
+
+            mongrelkv_hydrated_cache fit_c(actual_nbytes, 16u);
+            mongrelkv_hydrated_cache_key k2{ "t1", sha, crc, 0, 0, "g", fit_c.generation() };
+            bool skipped2 = false;
+            CHECK(mongrelkv_try_cache_hydrated_snapshot(
+                    &hmem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k2, &fit_c, &skipped2) &&
+                  !skipped2 && fit_c.entry_count() == 1u && fit_c.total_bytes() == actual_nbytes,
+                  "exact-fit hybrid snapshot must not false-skip and must populate cache");
+
+            // Overflow saturation check in estimator (must return SIZE_MAX rather than wrapping).
+            llama_kv_layer_view huge_kv = kv_v;
+            huge_kv.n_kv_heads = std::numeric_limits<uint32_t>::max();
+            huge_kv.head_dim   = std::numeric_limits<uint32_t>::max();
+            CHECK(mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &hmem, std::numeric_limits<uint32_t>::max(), &huge_kv, 1u) == std::numeric_limits<size_t>::max(),
+                  "estimator overflow must saturate to SIZE_MAX");
+        }
+
+        // 1c. llama_memory_hybrid_idx (attention + recurrent + QSA indexer + PLE) lower-bound estimator & pre-capture skip.
+        {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+            m->attn_rot = false;
+            m->hparams = {};
+            m->hparams.n_layer_all            = 2;
+            m->hparams.n_embd                 = 8;
+            m->hparams.n_embd_head_k_full     = 32;
+            m->hparams.n_embd_head_v_full     = 32;
+            m->hparams.n_head_arr.fill(1);
+            m->hparams.n_head_kv_arr.fill(1);
+            m->hparams.is_recr_impl.fill(0);
+            m->hparams.is_recr_impl[0]        = 1;
+            m->hparams.is_recr_impl[1]        = 0;
+            m->hparams.ssm_d_conv             = 4;
+            m->hparams.ssm_d_state            = 8;
+            m->hparams.ssm_n_group            = 2;
+            m->hparams.ssm_dt_rank            = 4;
+            m->hparams.ssm_d_inner            = 32;
+            m->hparams.indexer_head_size      = 16;
+            m->hparams.indexer_kpool          = 2;
+            m->hparams.indexer_kpool_row      = 2;
+            m->hparams.indexer_kpool_by_order = true;
+            m->hparams.dsv4_hc_mult           = 2;
+            m->hparams.ple_ngram_size         = 2;
+            m->hparams.ple_conv_kernel        = 3;
+            m->hparams.ple_n_heads            = 4;
+            m->hparams.is_ple_impl.reset();
+            m->hparams.is_ple_impl.set(0);
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(2);
+
+            llama_memory_hybrid_idx himem(
+                    *m, false,
+                    GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                    GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                    2, 0, false, false, true,
+                    [&](int32_t il) { return !m->hparams.is_recr(il); },
+                    [&](int32_t il) { return  m->hparams.is_recr(il); },
+                    [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+            const uint32_t n_tok  = 6u;
+            const uint32_t n_pool = n_tok / 2u;
+            std::vector<float> k1(n_tok * 32u, 0.25f), v1(n_tok * 32u, -0.25f);
+            std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+            std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+            std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+            std::vector<float> ring_k(64u * 16u, 0.125f);
+            std::vector<float> pool_k(n_pool * 16u, -0.125f);
+            std::vector<llama_token> toks = { 101, 202, 303, 404, 505, 606 };
+
+            llama_kv_layer_view kv_v{ 1u, 1u, 32u, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            llama_recurrent_layer_view rv{ 0u, static_cast<uint32_t>(r0.size()), static_cast<uint32_t>(s0.size()),
+                                           static_cast<uint32_t>(p0.size()), r0.data(), s0.data(), p0.data() };
+            llama_idx_layer_view iv{ 1u, 16u, 2u, n_pool, nullptr, ring_k.data(), pool_k.data() };
+            llama_hybrid_state_view hsv{ &kv_v, 1u, &rv, 1u, &iv, 1u, toks.data(), n_tok };
+            CHECK(llama_memory_seq_inject_hybrid_state(&himem, 0, 0, n_tok, &hsv) == 0,
+                  "inject seed hybrid_idx state for hydrated precheck test");
+
+            const size_t min_est_no_idx = mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &himem, n_tok, &kv_v, 1u, nullptr, 0u, &rv, 1u);
+            const size_t min_est = mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    &himem, n_tok, &kv_v, 1u, &iv, 1u, &rv, 1u);
+            llama_memory_hydrated_snapshot * raw_ref = llama_memory_seq_capture_hydrated_snapshot(&himem, 0, 0, n_tok);
+            CHECK(raw_ref != nullptr, "reference hybrid_idx hydrated snapshot capture must succeed");
+            const size_t actual_nbytes = llama_memory_hydrated_snapshot_nbytes(raw_ref);
+            llama_memory_hydrated_snapshot_free(raw_ref);
+            CHECK(min_est > min_est_no_idx && min_est <= actual_nbytes,
+                  "hybrid_idx estimator must account for indexer bytes while remaining <= actual snapshot size");
+
+            const std::string sha = mongrelkv_sha256_hex("hidx_precheck", 13u);
+            const uint32_t    crc = mongrelkv_crc32("hidx_precheck", 13u);
+            mongrelkv_hydrated_cache tiny_c(min_est - 1u, 16u);
+            mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "g", tiny_c.generation() };
+            bool skipped = false;
+            CHECK(!mongrelkv_try_cache_hydrated_snapshot(
+                    &himem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k, &tiny_c, &skipped) &&
+                  skipped && tiny_c.entry_count() == 0u,
+                  "uncacheable hybrid_idx snapshot must skip before capture allocation/copy");
+
+            mongrelkv_hydrated_cache fit_c(actual_nbytes, 16u);
+            mongrelkv_hydrated_cache_key k2{ "t1", sha, crc, 0, 0, "g", fit_c.generation() };
+            bool skipped2 = false;
+            CHECK(mongrelkv_try_cache_hydrated_snapshot(
+                    &himem, 0, 0, n_tok, 2u, min_est, "t1", sha, crc, k2, &fit_c, &skipped2) &&
+                  !skipped2 && fit_c.entry_count() == 1u && fit_c.total_bytes() == actual_nbytes,
+                  "exact-fit hybrid_idx snapshot must not false-skip and must populate cache");
+        }
+
+        // 2. Default entry cap (64 entries, 2 GiB bytes): verify 32-page working set (Suite 7B)
+        // and full 64-page working set retain 100% residency with 0 evictions, and 65th triggers 1 eviction.
+        {
+            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+            m->hparams = {};
+            m->hparams.n_layer_all = 1;
+            m->hparams.n_embd_head_k_full = 32;
+            m->hparams.n_embd_head_v_full = 32;
+            m->hparams.n_head_arr.fill(1);
+            m->hparams.n_head_kv_arr.fill(1);
+            std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+            m->layers.resize(1);
+
+            llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 16u, 1u, 0u, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            std::vector<float> k0(4u * 32u, 0.5f), v0(4u * 32u, -0.5f);
+            llama_kv_layer_view lv{ 0u, 1u, 32u, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+            CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 4u, &lv, 1u) == 0, "inject seed for 64-entry cap test");
+            llama_memory_hydrated_snapshot * raw_s = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 0, 4u);
+            CHECK(raw_s != nullptr, "capture small snapshot for 64-entry test");
+            std::shared_ptr<llama_memory_hydrated_snapshot> sp(raw_s, llama_memory_hydrated_snapshot_free);
+            const size_t snap_nb = llama_memory_hydrated_snapshot_nbytes(sp.get());
+
+            mongrelkv_hydrated_cache default_c; // defaults: 2 GiB, 64 entries
+            CHECK(default_c.max_entries() == 64u, "default hydrated cache max_entries must be 64");
+            const uint64_t gen = default_c.generation();
+
+            for (size_t i = 0u; i < 64u; ++i) {
+                const std::string tag = "ws_page_" + std::to_string(i);
+                const std::string sha = mongrelkv_sha256_hex(tag.data(), tag.size());
+                const uint32_t    crc = mongrelkv_crc32(tag.data(), tag.size());
+                mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "geom", gen };
+                auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+                e->tenant_id = "t1";
+                e->sha256    = sha;
+                e->crc32     = crc;
+                e->n_tokens  = 4u;
+                e->n_layers  = 1u;
+                e->nbytes    = snap_nb;
+                e->snapshot  = sp;
+                CHECK(default_c.insert(k, e), "insert entry within 64-entry default cap");
+            }
+            auto st64 = default_c.stats();
+            CHECK(st64.entries == 64u && st64.evictions == 0u,
+                  "64 entries must fit in default hydrated cache with 0 evictions (fixes working-set-32 thrashing)");
+            // Every one of the 32 (and 64) entries must hit!
+            for (size_t i = 0u; i < 32u; ++i) {
+                const std::string tag = "ws_page_" + std::to_string(i);
+                mongrelkv_hydrated_cache_key k{ "t1", mongrelkv_sha256_hex(tag.data(), tag.size()),
+                                                mongrelkv_crc32(tag.data(), tag.size()), 0, 0, "geom", gen };
+                CHECK(default_c.lookup(k) != nullptr, "working-set-32 entry must hit in 64-entry default cache");
+            }
+            // Inserting a 65th entry triggers exactly 1 eviction.
+            {
+                const std::string tag = "ws_page_64";
+                const std::string sha = mongrelkv_sha256_hex(tag.data(), tag.size());
+                const uint32_t    crc = mongrelkv_crc32(tag.data(), tag.size());
+                mongrelkv_hydrated_cache_key k{ "t1", sha, crc, 0, 0, "geom", gen };
+                auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+                e->tenant_id = "t1"; e->sha256 = sha; e->crc32 = crc; e->n_tokens = 4u; e->n_layers = 1u; e->nbytes = snap_nb; e->snapshot = sp;
+                CHECK(default_c.insert(k, e), "65th insert must evict LRU and succeed");
+                auto st65 = default_c.stats();
+                CHECK(st65.entries == 64u && st65.evictions == 1u, "65th insert must trigger exactly 1 eviction");
+            }
+
+            // 3. Replacement with a LARGER entry on an existing key must evict other entries to preserve max_bytes_.
+            {
+                mongrelkv_hydrated_cache tight_c(snap_nb * 2u, 4u);
+                const uint64_t tg = tight_c.generation();
+                mongrelkv_hydrated_cache_key k1{ "t1", mongrelkv_sha256_hex("r1", 2u), 1u, 0, 0, "g", tg };
+                mongrelkv_hydrated_cache_key k2{ "t1", mongrelkv_sha256_hex("r2", 2u), 2u, 0, 0, "g", tg };
+                auto make_e = [&](size_t bytes) {
+                    auto e = std::make_shared<mongrelkv_hydrated_cache_entry>();
+                    e->tenant_id = "t1"; e->n_tokens = 4u; e->n_layers = 1u; e->nbytes = bytes; e->snapshot = sp;
+                    return e;
+                };
+                CHECK(tight_c.insert(k1, make_e(snap_nb)), "insert k1 (1x)");
+                CHECK(tight_c.insert(k2, make_e(snap_nb)), "insert k2 (1x)");
+                CHECK(tight_c.total_bytes() == snap_nb * 2u && tight_c.entry_count() == 2u, "2x bytes resident");
+                // Replace k1 with a 2x-byte entry -> must evict k2 so total_bytes_ never exceeds max_bytes_!
+                CHECK(tight_c.insert(k1, make_e(snap_nb * 2u)), "larger replacement of k1 must succeed after evicting k2");
+                CHECK(tight_c.total_bytes() == snap_nb * 2u && tight_c.entry_count() == 1u &&
+                      tight_c.contains(k1) && !tight_c.contains(k2),
+                      "larger replacement must preserve max_bytes_ cap by evicting LRU");
+            }
+        }
+    }
+    llama_backend_free();
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -5049,11 +5436,12 @@ int main(int argc, char ** argv) {
     test_slicing8_crc32_and_parallel_encode_v2_parity();
     test_direct_confined_file_read_and_byte_buf();
     test_pipelined_and_concurrent_digests();
+    test_hydrated_precheck_and_default_entry_cap();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (26/26 test suites)\n");
+    std::printf("test-mongrelkv PASSED (27/27 test suites)\n");
     return 0;
 }

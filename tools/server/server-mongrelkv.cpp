@@ -6497,13 +6497,41 @@ std::shared_ptr<const mongrelkv_hydrated_cache_entry> mongrelkv_hydrated_cache::
     return it->second->entry;
 }
 
+bool mongrelkv_hydrated_cache::can_admit(size_t min_bytes, uint64_t expected_gen) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (max_bytes_ == 0u || max_entries_ == 0u || min_bytes > max_bytes_) {
+        return false;
+    }
+    if (expected_gen != 0u && expected_gen != generation_) {
+        return false;
+    }
+    return true;
+}
+
+bool mongrelkv_hydrated_cache::can_admit(
+        const mongrelkv_hydrated_cache_key & key,
+        size_t min_bytes) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (max_bytes_ == 0u || max_entries_ == 0u || min_bytes > max_bytes_) {
+        return false;
+    }
+    if (key.invalidation_gen != generation_) {
+        return false;
+    }
+    if (index_.find(key) != index_.end()) {
+        return false;
+    }
+    return true;
+}
+
 bool mongrelkv_hydrated_cache::insert(
         const mongrelkv_hydrated_cache_key & key,
         std::shared_ptr<const mongrelkv_hydrated_cache_entry> entry) {
     if (max_bytes_ == 0u || max_entries_ == 0u || !entry || !entry->snapshot) {
         return false;
     }
-    if (entry->nbytes > max_bytes_) {
+    const size_t nb = entry->nbytes;
+    if (nb > max_bytes_) {
         return false;
     }
     std::lock_guard<std::mutex> lk(mutex_);
@@ -6513,23 +6541,26 @@ bool mongrelkv_hydrated_cache::insert(
     auto it = index_.find(key);
     if (it != index_.end()) {
         cur_bytes_ -= it->second->entry->nbytes;
-        it->second->entry = std::move(entry);
-        cur_bytes_ += it->second->entry->nbytes;
-        lru_.splice(lru_.begin(), lru_, it->second);
-        return true;
+        lru_.erase(it->second);
+        index_.erase(it);
     }
-    while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - entry->nbytes)) {
+    while (!lru_.empty() && (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - nb)) {
         cur_bytes_ -= lru_.back().entry->nbytes;
         index_.erase(lru_.back().key);
         lru_.pop_back();
         ++evictions_;
     }
-    if (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - entry->nbytes) {
+    if (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - nb) {
         return false;
     }
-    cur_bytes_ += entry->nbytes;
     lru_.push_front(lru_item{key, std::move(entry)});
-    index_.emplace(key, lru_.begin());
+    try {
+        index_.emplace(key, lru_.begin());
+    } catch (...) {
+        lru_.pop_front();
+        throw;
+    }
+    cur_bytes_ += nb;
     return true;
 }
 
@@ -8450,6 +8481,217 @@ bool mongrelkv_stage_hybrid_kv_native(
     }, err);
 }
 
+namespace {
+
+size_t saturating_add_size(size_t a, size_t b) noexcept {
+    return (a > std::numeric_limits<size_t>::max() - b) ? std::numeric_limits<size_t>::max() : (a + b);
+}
+
+bool checked_ggml_row_bytes(ggml_type type, size_t n_elems, size_t & out_bytes) noexcept {
+    out_bytes = 0u;
+    if (type >= GGML_TYPE_COUNT) {
+        return false;
+    }
+    const int64_t blck = ggml_blck_size(type);
+    const size_t  tsz  = ggml_type_size(type);
+    if (blck <= 0 || tsz == 0u || (n_elems % static_cast<size_t>(blck)) != 0u) {
+        return false;
+    }
+    const size_t n_blocks = n_elems / static_cast<size_t>(blck);
+    if (mul_overflow(n_blocks, tsz, out_bytes)) {
+        out_bytes = std::numeric_limits<size_t>::max();
+    }
+    return true;
+}
+
+size_t min_roundtrip_tensor_bytes(size_t n_elems) noexcept {
+    if (n_elems == 0u) {
+        return 0u;
+    }
+    bool   any_valid = false;
+    size_t best      = std::numeric_limits<size_t>::max();
+    for (int t = 0; t < static_cast<int>(GGML_TYPE_COUNT); ++t) {
+        const auto gt = static_cast<ggml_type>(t);
+        if (ggml_needs_scale(gt)) {
+            continue;
+        }
+        bool supported = (gt == GGML_TYPE_F32 || gt == GGML_TYPE_F16 || gt == GGML_TYPE_BF16);
+        if (!supported) {
+            const auto * tr = ggml_get_type_traits(gt);
+            supported = (tr != nullptr && tr->from_float_ref != nullptr && tr->to_float != nullptr);
+        }
+        if (!supported) {
+            continue;
+        }
+        size_t bytes = 0u;
+        if (checked_ggml_row_bytes(gt, n_elems, bytes)) {
+            if (!any_valid || bytes < best) {
+                best      = bytes;
+                any_valid = true;
+            }
+        }
+    }
+    return any_valid ? best : 0u;
+}
+
+} // namespace
+
+size_t mongrelkv_estimate_min_hydrated_snapshot_bytes(
+        llama_memory_t mem,
+        uint32_t n_tokens,
+        const struct llama_kv_layer_view * kv_views,
+        size_t n_kv_views,
+        const struct llama_idx_layer_view * idx_views,
+        size_t n_idx_views,
+        const struct llama_recurrent_layer_view * recr_views,
+        size_t n_recr_views) noexcept {
+    if (!mem || n_tokens == 0u) {
+        return 0u;
+    }
+    size_t total = 0u;
+    ggml_type idx_type_k = GGML_TYPE_COUNT;
+
+    if (kv_views && n_kv_views > 0u) {
+        for (size_t i = 0u; i < n_kv_views; ++i) {
+            const auto & lv = kv_views[i];
+            bool dup = false;
+            for (size_t j = 0u; j < i; ++j) {
+                if (kv_views[j].layer_idx == lv.layer_idx) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            ggml_type tk = GGML_TYPE_COUNT;
+            ggml_type tv = GGML_TYPE_COUNT;
+            bool v_trans = false;
+            if (!llama_memory_get_kv_layer_types(mem, lv.layer_idx, &tk, &tv, &v_trans)) {
+                continue;
+            }
+            if (idx_type_k == GGML_TYPE_COUNT && tk < GGML_TYPE_COUNT) {
+                idx_type_k = tk;
+            }
+            size_t th = 0u, elems = 0u;
+            if (mul_overflow(static_cast<size_t>(n_tokens), static_cast<size_t>(lv.n_kv_heads), th) ||
+                mul_overflow(th, static_cast<size_t>(lv.head_dim), elems)) {
+                return std::numeric_limits<size_t>::max();
+            }
+            size_t kb = 0u;
+            if (checked_ggml_row_bytes(tk, elems, kb)) {
+                total = saturating_add_size(total, kb);
+            }
+            if (tv != GGML_TYPE_COUNT) {
+                size_t vb = 0u;
+                if (checked_ggml_row_bytes(tv, elems, vb)) {
+                    total = saturating_add_size(total, vb);
+                }
+            }
+        }
+    }
+
+    if (idx_views && n_idx_views > 0u && idx_type_k < GGML_TYPE_COUNT && llama_memory_has_idx_cache(mem)) {
+        for (size_t i = 0u; i < n_idx_views; ++i) {
+            const auto & iv = idx_views[i];
+            bool dup = false;
+            for (size_t j = 0u; j < i; ++j) {
+                if (idx_views[j].layer_idx == iv.layer_idx) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            size_t idx_elems = 0u;
+            if (mul_overflow(static_cast<size_t>(n_tokens), static_cast<size_t>(iv.idx_dim), idx_elems)) {
+                return std::numeric_limits<size_t>::max();
+            }
+            size_t ib = 0u;
+            if (checked_ggml_row_bytes(idx_type_k, idx_elems, ib)) {
+                total = saturating_add_size(total, ib);
+            }
+        }
+    }
+
+    // Recurrent tensors in llama_memory_recurrent only allow !ggml_needs_scale roundtrip-capable types;
+    // min_roundtrip_tensor_bytes() computes the exact mathematical minimum across all valid GGML dtypes.
+    if (recr_views && n_recr_views > 0u && llama_memory_supports_hybrid_state(mem)) {
+        for (size_t i = 0u; i < n_recr_views; ++i) {
+            const auto & rv = recr_views[i];
+            bool dup = false;
+            for (size_t j = 0u; j < i; ++j) {
+                if (recr_views[j].layer_idx == rv.layer_idx) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            total = saturating_add_size(total, min_roundtrip_tensor_bytes(static_cast<size_t>(rv.r_elems)));
+            total = saturating_add_size(total, min_roundtrip_tensor_bytes(static_cast<size_t>(rv.s_elems)));
+            total = saturating_add_size(total, min_roundtrip_tensor_bytes(static_cast<size_t>(rv.p_elems)));
+        }
+    }
+
+    return total;
+}
+
+bool mongrelkv_try_cache_hydrated_snapshot(
+        llama_memory_t mem,
+        llama_seq_id seq_id,
+        int32_t pos_offset,
+        uint32_t n_tokens,
+        uint32_t n_layers,
+        size_t min_snapshot_bytes,
+        const std::string & tenant_id,
+        const std::string & sha256,
+        uint32_t crc32,
+        const mongrelkv_hydrated_cache_key & hyd_key,
+        mongrelkv_hydrated_cache * hydrated_cache,
+        bool * out_skipped_before_capture) {
+    if (out_skipped_before_capture) {
+        *out_skipped_before_capture = false;
+    }
+    if (!mem || !hydrated_cache || !hydrated_cache->is_enabled()) {
+        if (out_skipped_before_capture) {
+            *out_skipped_before_capture = true;
+        }
+        return false;
+    }
+    // Pre-check byte cap, entry cap, generation validity, and existing residency BEFORE
+    // allocating snapshot buffers and copying hundreds of MiB out of live KV/hybrid memory.
+    if (!hydrated_cache->can_admit(hyd_key, min_snapshot_bytes)) {
+        if (out_skipped_before_capture) {
+            *out_skipped_before_capture = true;
+        }
+        return false;
+    }
+    llama_memory_hydrated_snapshot * raw_snap =
+            llama_memory_seq_capture_hydrated_snapshot(mem, seq_id, pos_offset, n_tokens);
+    if (!raw_snap) {
+        return false;
+    }
+    std::shared_ptr<llama_memory_hydrated_snapshot> snap_ptr(
+            raw_snap,
+            [](llama_memory_hydrated_snapshot * p) { llama_memory_hydrated_snapshot_free(p); });
+    const size_t nb = llama_memory_hydrated_snapshot_nbytes(snap_ptr.get());
+    if (nb > hydrated_cache->max_bytes()) {
+        return false;
+    }
+    auto entry = std::make_shared<mongrelkv_hydrated_cache_entry>();
+    entry->tenant_id = tenant_id;
+    entry->sha256    = sha256;
+    entry->crc32     = crc32;
+    entry->n_tokens  = n_tokens;
+    entry->n_layers  = n_layers;
+    entry->nbytes    = nb;
+    entry->snapshot  = std::move(snap_ptr);
+    return hydrated_cache->insert(hyd_key, std::move(entry));
+}
+
 static bool mongrelkv_inject_impl(
         const struct llama_model * model,
         struct llama_context * ctx,
@@ -8602,31 +8844,27 @@ static bool mongrelkv_inject_impl(
         hydrated_cache->record_disabled_miss();
     }
 
-    auto try_cache_hydrated = [&](uint32_t n_tokens, uint32_t n_layers) {
+    auto try_cache_hydrated = [&](uint32_t n_tokens, uint32_t n_layers, size_t min_snapshot_bytes) {
         if (!use_hyd_cache) {
             return;
         }
-        llama_memory_hydrated_snapshot * raw_snap =
-                llama_memory_seq_capture_hydrated_snapshot(mem, seq_id, opts.pos_offset, n_tokens);
-        if (!raw_snap) {
-            return;
+        bool skipped_before_capture = false;
+        (void) mongrelkv_try_cache_hydrated_snapshot(
+                mem,
+                seq_id,
+                opts.pos_offset,
+                n_tokens,
+                n_layers,
+                min_snapshot_bytes,
+                eff_tenant,
+                actual_sha256,
+                actual_crc32,
+                hyd_key,
+                hydrated_cache,
+                &skipped_before_capture);
+        if (out_stats && skipped_before_capture) {
+            out_stats->hydrated_capture_skipped = true;
         }
-        std::shared_ptr<llama_memory_hydrated_snapshot> snap_ptr(
-                raw_snap,
-                [](llama_memory_hydrated_snapshot * p) { llama_memory_hydrated_snapshot_free(p); });
-        const size_t nb = llama_memory_hydrated_snapshot_nbytes(snap_ptr.get());
-        if (nb > hydrated_cache->max_bytes()) {
-            return;
-        }
-        auto entry = std::make_shared<mongrelkv_hydrated_cache_entry>();
-        entry->tenant_id = eff_tenant;
-        entry->sha256    = actual_sha256;
-        entry->crc32     = actual_crc32;
-        entry->n_tokens  = n_tokens;
-        entry->n_layers  = n_layers;
-        entry->nbytes    = nb;
-        entry->snapshot  = std::move(snap_ptr);
-        hydrated_cache->insert(hyd_key, std::move(entry));
     };
 
     const bool le_host = host_is_little_endian();
@@ -9004,7 +9242,11 @@ static bool mongrelkv_inject_impl(
             return false;
         }
 
-        try_cache_hydrated(parsed.n_tokens, parsed.n_layers);
+        const size_t min_snap_bytes = use_hyd_cache
+                ? mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                        mem, parsed.n_tokens, views.data(), views.size())
+                : 0u;
+        try_cache_hydrated(parsed.n_tokens, parsed.n_layers, min_snap_bytes);
 
         const auto t_inj1 = std::chrono::steady_clock::now();
         if (out_stats) {
@@ -9277,7 +9519,14 @@ static bool mongrelkv_inject_impl(
             }
             return false;
         }
-        try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(attn_l.size() + recr_l.size()));
+        const size_t min_snap_bytes = use_hyd_cache
+                ? mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                        mem, parsed.envelope.n_pos,
+                        kv_views.data(), kv_views.size(),
+                        nullptr, 0u,
+                        recr_views.data(), recr_views.size())
+                : 0u;
+        try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(attn_l.size() + recr_l.size()), min_snap_bytes);
 
         const auto t_inj1 = std::chrono::steady_clock::now();
         if (out_stats) {
@@ -9616,7 +9865,14 @@ static bool mongrelkv_inject_impl(
         }
         return false;
     }
-    try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(kv_views.size() + recr_views.size()));
+    const size_t min_snap_bytes = use_hyd_cache
+            ? mongrelkv_estimate_min_hydrated_snapshot_bytes(
+                    mem, parsed.envelope.n_pos,
+                    kv_views.data(), kv_views.size(),
+                    has_idx ? idx_views.data() : nullptr, has_idx ? idx_views.size() : 0u,
+                    recr_views.data(), recr_views.size())
+            : 0u;
+    try_cache_hydrated(parsed.envelope.n_pos, static_cast<uint32_t>(kv_views.size() + recr_views.size()), min_snap_bytes);
 
     const auto t_inj1 = std::chrono::steady_clock::now();
     if (out_stats) {
