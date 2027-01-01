@@ -3851,3 +3851,18 @@ struct llama_model_domyn_edge : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
+// Oblik: Bengali + English MoE LM (see FM repo model/oblik_model.py).
+// GQA attention as qwen2moe; MoE FFN as kimi-linear (softmax gating, top-k 2,
+// renormalized weights, plus one ungated shared expert added plainly).
+struct llama_model_oblik : public llama_model_base {
+    llama_model_oblik(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
