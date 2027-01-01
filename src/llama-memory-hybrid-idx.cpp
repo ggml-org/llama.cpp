@@ -370,6 +370,33 @@ int32_t llama_memory_hybrid_idx::seq_extract_sparse_kv(
             nullptr, 0, /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
 }
 
+int32_t llama_memory_hybrid_idx::validate_mirrored_occupancy(llama_seq_id seq_id) const {
+    if (get_mem_attn()->get_stream(seq_id) != mem_idx->get_stream(seq_id)) {
+        LLAMA_LOG_ERROR("%s: attention/indexer stream mismatch for seq_id=%d (%u != %u)\n",
+                __func__, seq_id, get_mem_attn()->get_stream(seq_id), mem_idx->get_stream(seq_id));
+        return -1;
+    }
+    const auto & attn_cells = get_mem_attn()->get_cells(seq_id);
+    const auto & idx_cells  = mem_idx->get_cells(seq_id);
+    if (attn_cells.size() != idx_cells.size()) {
+        LLAMA_LOG_ERROR("%s: attention/indexer cell count mismatch (%u != %u)\n",
+                __func__, attn_cells.size(), idx_cells.size());
+        return -1;
+    }
+    for (uint32_t c = 0; c < attn_cells.size(); ++c) {
+        const bool attn_free_after_rm = attn_cells.is_empty(c) ||
+                (attn_cells.seq_count(c) == 1 && attn_cells.seq_has(c, seq_id));
+        const bool idx_free_after_rm  = idx_cells.is_empty(c) ||
+                (idx_cells.seq_count(c) == 1 && idx_cells.seq_has(c, seq_id));
+        if (attn_free_after_rm && !idx_free_after_rm) {
+            LLAMA_LOG_ERROR("%s: mirrored cell %u occupancy mismatch between attention and indexer caches\n",
+                    __func__, c);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         llama_seq_id seq_id,
         llama_pos pos_offset,
@@ -419,6 +446,15 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         }
     }
 
+    // Verify mirrored stream and cell occupancy alignment + pre-reserve Phase 2 sub-cache scratch BEFORE any destructive seq_rm().
+    if (validate_mirrored_occupancy(seq_id) != 0) {
+        return -1;
+    }
+    if (mem_idx->reserve_sparse_idx_inject_scratch(seq_id, n_tokens, state->idx_layers, state->n_idx_layers, hp.indexer_head_size, hp.n_pos_per_embd()) != 0 ||
+        get_mem_recr()->reserve_hybrid_inject_scratch(state->recr_layers, state->n_recr_layers) != 0) {
+        return -1;
+    }
+
     // Phase 2: atomic commit with RAII rollback dropping seq_id across all 3 sub-caches on error.
     uploader.reset_batch_stats();
     bool committed = false;
@@ -443,7 +479,7 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         const int32_t rc = get_mem_attn()->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, /*prevalidated=*/true, &uploader);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &sinfo_attn, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
@@ -452,14 +488,14 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
         const int32_t rc = mem_idx->seq_inject_sparse_idx_with_sinfo(seq_id, pos_offset, n_tokens,
                 state->idx_layers, state->n_idx_layers,
                 hp.indexer_head_size, hp.indexer_kpool,
-                hp.n_pos_per_embd(), state->tok_hist, sinfo_attn, &uploader);
+                hp.n_pos_per_embd(), state->tok_hist, sinfo_attn, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
     }
     {
         const int32_t rc = get_mem_recr()->seq_inject_hybrid(seq_id, pos_offset, n_tokens,
-                state->recr_layers, state->n_recr_layers, &uploader);
+                state->recr_layers, state->n_recr_layers, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
@@ -658,6 +694,9 @@ int32_t llama_memory_hybrid_idx::restore_hydrated_snapshot(
         if (rc != 0) {
             return rc;
         }
+    }
+    if (validate_mirrored_occupancy(seq_id) != 0) {
+        return -1;
     }
 
     uploader.reset_batch_stats();

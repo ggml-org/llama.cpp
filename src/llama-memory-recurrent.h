@@ -68,6 +68,8 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    uint64_t hybrid_inject_validate_calls() const { return hybrid_inject_validate_count.load(std::memory_order_relaxed); }
+
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
     uint32_t used = 0; // used cells (i.e. at least one seq_id)
@@ -145,13 +147,17 @@ private:
             uint32_t n_tokens,
             const llama_recurrent_layer_view * req_layers,
             uint32_t n_layers) const;
+    int32_t reserve_hybrid_inject_scratch(
+            const llama_recurrent_layer_view * req_layers,
+            uint32_t n_layers);
     int32_t seq_inject_hybrid(
             llama_seq_id seq_id,
             llama_pos pos_offset,
             uint32_t n_tokens,
             const llama_recurrent_layer_view * req_layers,
             uint32_t n_layers,
-            llama_pinned_upload_ring * ext_uploader = nullptr);
+            llama_pinned_upload_ring * ext_uploader = nullptr,
+            llama_inject_validation validation = llama_inject_validation::REQUIRED);
     std::unique_ptr<llama_recr_hydrated_part> capture_hydrated_part(
             llama_seq_id seq_id,
             llama_pos pos_offset,
@@ -206,6 +212,10 @@ private:
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 
     mutable llama_pinned_upload_ring uploader;
+    mutable std::atomic<uint64_t> hybrid_inject_validate_count{0};
+    std::vector<float>     inject_work_f32;
+    std::vector<uint8_t>   inject_staging;
+    std::vector<llama_pos> inject_ubatch_pos;
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {

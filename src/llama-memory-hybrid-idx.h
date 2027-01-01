@@ -154,6 +154,9 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    // Verify attention and indexer streams/cells stay aligned after seq_rm(seq_id) before any Phase 2 mutation.
+    int32_t validate_mirrored_occupancy(llama_seq_id seq_id) const;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);

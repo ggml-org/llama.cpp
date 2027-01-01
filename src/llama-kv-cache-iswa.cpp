@@ -388,9 +388,9 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
         uint32_t n_tok_hist,
         bool allow_mrope_1d,
         bool allow_ple_tok_hist,
-        bool prevalidated,
-        llama_pinned_upload_ring * ext_uploader) {
-    if (!prevalidated) {
+        llama_pinned_upload_ring * ext_uploader,
+        llama_inject_validation validation) {
+    if (validation != llama_inject_validation::PREVALIDATED) {
         const int32_t vrc = validate_sparse_inject_ex(seq_id, pos_offset, n_tokens, layers, n_layers,
                 tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist);
         if (vrc != 0) {
@@ -438,7 +438,7 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
     {
         const int32_t rc = kv_base->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 base_layers.data(), (uint32_t) base_layers.size(),
-                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true, &ring);
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, &ring, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
@@ -447,7 +447,7 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
     if (!swa_layers.empty()) {
         const int32_t rc = kv_swa->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 swa_layers.data(), (uint32_t) swa_layers.size(),
-                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, /*prevalidated=*/true, &ring);
+                tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, &ring, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }

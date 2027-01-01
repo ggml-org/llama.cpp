@@ -499,3 +499,28 @@ void llama_memory_copy_tensors_n(
         const ggml_tensor * const * srcs,
         ggml_tensor * const * dsts,
         size_t n_tensors);
+
+enum class llama_inject_validation : uint8_t {
+    REQUIRED     = 0,
+    PREVALIDATED = 1,
+};
+
+// Explicit allowlist of non-IQ KV/recurrent storage types supported for sparse/hybrid F32 roundtrip.
+bool llama_memory_type_supports_f32_roundtrip(ggml_type type, uint32_t n_cols);
+
+// Pre-quantization per-block numeric bounds check preventing float-to-int UB and FP16 scale/min
+// overflow before calling ggml from_float_ref quantizers.
+bool llama_memory_validate_quant_f32_blocks(ggml_type dst_type, const float * src, int64_t n_elems);
+
+// Execute independent work items in parallel when total_bytes >= min_parallel_bytes, stopping early
+// on first failure. Worker count is bounded by CPU affinity (up to 16), n_tasks, and
+// max(1, total_bytes / min_bytes_per_worker). Returns true iff every task returns true; on failure,
+// writes the smallest failing task index to out_first_failed (if non-null).
+bool llama_memory_parallel_for(
+        size_t n_tasks,
+        size_t total_bytes,
+        size_t min_parallel_bytes,
+        const std::function<bool(size_t task_idx)> & fn,
+        size_t * out_first_failed = nullptr,
+        size_t min_bytes_per_worker = 1u * 1024u * 1024u,
+        size_t * out_threads_used = nullptr);

@@ -147,8 +147,8 @@ private:
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
             bool allow_ple_tok_hist,
-            bool prevalidated = false,
-            llama_pinned_upload_ring * ext_uploader = nullptr);
+            llama_pinned_upload_ring * ext_uploader = nullptr,
+            llama_inject_validation validation = llama_inject_validation::REQUIRED);
 
     bool capture_hydrated_parts(
             llama_seq_id seq_id,

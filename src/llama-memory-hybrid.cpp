@@ -297,6 +297,9 @@ int32_t llama_memory_hybrid::seq_inject_hybrid_state(
         if (rc != 0) {
             return rc;
         }
+        if (mem_recr->reserve_hybrid_inject_scratch(state->recr_layers, state->n_recr_layers) != 0) {
+            return -1;
+        }
     }
 
     // Phase 2: atomic commit with RAII rollback clearing both sub-caches on error.
@@ -327,14 +330,14 @@ int32_t llama_memory_hybrid::seq_inject_hybrid_state(
         const int32_t rc = mem_attn->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, nullptr, /*prevalidated=*/true, &uploader);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, nullptr, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
     }
     {
         const int32_t rc = mem_recr->seq_inject_hybrid(seq_id, pos_offset, n_tokens,
-                state->recr_layers, state->n_recr_layers, &uploader);
+                state->recr_layers, state->n_recr_layers, &uploader, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }

@@ -8,11 +8,17 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <numeric>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void init_model(llama_model & model, uint32_t n_layer) {
@@ -2666,6 +2672,958 @@ int main() {
                         }
                         for (size_t i = 0; i < sp1.size(); ++i) {
                             GGML_ASSERT(sp1[i] == pool1[i] && sp2[i] == pool2[i]);
+                        }
+                    }
+                }
+
+                // 10. Single-pass hybrid validation (no duplicate recurrent/indexer scan) & parallel >= 4 MiB validation fail-closed parity
+                {
+                    // 10a. Verify llama_memory_hybrid validates attention and recurrent ONCE per hybrid injection
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_inner = 16;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_n_group = 2;
+                        m->hparams.n_head_arr.fill(0);
+                        m->hparams.n_head_kv_arr.fill(0);
+                        m->hparams.is_recr_impl.fill(0);
+                        m->hparams.is_recr_impl[0]  = 1;
+                        m->hparams.n_head_arr[1]    = 2;
+                        m->hparams.n_head_kv_arr[1] = 1;
+
+                        llama_memory_hybrid mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                                [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+                        const uint32_t n_tok = 4;
+                        std::vector<float> k1(n_tok * 32, 1.25f), v1(n_tok * 32, -0.75f);
+                        std::vector<float> r0(m->hparams.n_embd_r(), 0.5f), s0(m->hparams.n_embd_s(), -1.5f);
+                        llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view rv = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), 0, r0.data(), s0.data(), nullptr };
+                        llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, nullptr, 0, nullptr, 0 };
+
+                        const uint64_t a0 = mem.get_mem_attn()->sparse_inject_validate_calls();
+                        const uint64_t r_cnt0 = mem.get_mem_recr()->hybrid_inject_validate_calls();
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+                        GGML_ASSERT(mem.get_mem_attn()->sparse_inject_validate_calls() - a0 == 1u);
+                        GGML_ASSERT(mem.get_mem_recr()->hybrid_inject_validate_calls() - r_cnt0 == 1u);
+                    }
+
+                    // 10b. Verify llama_memory_hybrid_iswa validates base, SWA, and recurrent ONCE per hybrid injection
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+                        init_model(*m, 3);
+                        m->hparams.n_embd = 32;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.n_embd_head_k_swa  = 32;
+                        m->hparams.n_embd_head_v_swa  = 32;
+                        m->hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+                        m->hparams.n_swa = 8;
+                        m->hparams.is_swa_impl.fill(0);
+                        m->hparams.is_swa_impl[1] = 1;
+                        m->hparams.is_recr_impl.fill(0);
+                        m->hparams.is_recr_impl[2] = 1;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_inner = 16;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_n_group = 2;
+
+                        llama_memory_hybrid_iswa mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, false, 16, 16,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, true);
+
+                        const uint32_t n_tok = 4;
+                        std::vector<float> k0(n_tok * 32, 1.0f), v0(n_tok * 32, -1.0f);
+                        std::vector<float> k1(n_tok * 32, 2.0f), v1(n_tok * 32, -2.0f);
+                        std::vector<float> r2(144, 0.5f), s2(128, -0.5f);
+                        llama_kv_layer_view kv_both[2] = {
+                            { 0, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                            { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 },
+                        };
+                        llama_recurrent_layer_view rv = { 2, 144, 128, 0, r2.data(), s2.data(), nullptr };
+                        llama_hybrid_state_view st = { kv_both, 2, &rv, 1, nullptr, 0, nullptr, 0 };
+
+                        const uint64_t b0 = mem.get_mem_attn()->get_base()->sparse_inject_validate_calls();
+                        const uint64_t s0_cnt = mem.get_mem_attn()->get_swa()->sparse_inject_validate_calls();
+                        const uint64_t r0_cnt = mem.get_mem_recr()->hybrid_inject_validate_calls();
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+                        GGML_ASSERT(mem.get_mem_attn()->get_base()->sparse_inject_validate_calls() - b0 == 1u);
+                        GGML_ASSERT(mem.get_mem_attn()->get_swa()->sparse_inject_validate_calls() - s0_cnt == 1u);
+                        GGML_ASSERT(mem.get_mem_recr()->hybrid_inject_validate_calls() - r0_cnt == 1u);
+                    }
+
+                    // 10c. Verify llama_memory_hybrid_idx validates attention, indexer, and recurrent ONCE AND preserves prior state on bad inputs
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd = 8;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.is_recr_impl[0] = 1;
+                        m->hparams.is_recr_impl[1] = 0;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_n_group = 2;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_d_inner = 32;
+                        m->hparams.indexer_head_size = 16;
+                        m->hparams.indexer_kpool = 2;
+                        m->hparams.indexer_kpool_row = 2;
+                        m->hparams.indexer_kpool_by_order = true;
+                        m->hparams.dsv4_hc_mult = 2;
+                        m->hparams.ple_ngram_size = 2;
+                        m->hparams.ple_conv_kernel = 3;
+                        m->hparams.ple_n_heads = 4;
+                        m->hparams.is_ple_impl.reset();
+                        m->hparams.is_ple_impl.set(0);
+
+                        llama_memory_hybrid_idx mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return !m->hparams.is_recr(il); },
+                                [&](int32_t il) { return  m->hparams.is_recr(il); },
+                                [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                        const uint32_t n_tok = 6;
+                        const uint32_t n_pool = n_tok / 2;
+                        std::vector<float> k1(n_tok * 32, 1.5f), v1(n_tok * 32, -2.5f);
+                        std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+                        std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+                        std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+                        std::vector<float> ring_k(64 * 16, 0.125f);
+                        std::vector<float> pool_k(n_pool * 16, -0.25f);
+                        std::vector<llama_token> toks = { 11, 22, 33, 44, 55, 66 };
+
+                        llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view rv = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), r0.data(), s0.data(), p0.data() };
+                        llama_idx_layer_view iv = { 1, 16, 2, n_pool, nullptr, ring_k.data(), pool_k.data() };
+                        llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, &iv, 1, toks.data(), n_tok };
+
+                        const uint64_t a0 = mem.get_mem_attn()->sparse_inject_validate_calls();
+                        const uint64_t i0 = mem.get_mem_idx()->sparse_idx_inject_validate_calls();
+                        const uint64_t r0_cnt = mem.get_mem_recr()->hybrid_inject_validate_calls();
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+                        GGML_ASSERT(mem.get_mem_attn()->sparse_inject_validate_calls() - a0 == 1u);
+                        GGML_ASSERT(mem.get_mem_idx()->sparse_idx_inject_validate_calls() - i0 == 1u);
+                        GGML_ASSERT(mem.get_mem_recr()->hybrid_inject_validate_calls() - r0_cnt == 1u);
+
+                        // Injecting invalid values (with distinct replacement values in all other fields) must fail BEFORE mutating seq 0
+                        std::vector<float> exp_ring(64 * 16, 0.0f);
+                        for (uint32_t t = 0; t < n_tok; ++t) {
+                            std::memcpy(exp_ring.data() + (size_t) (t & 63u) * 16u,
+                                    ring_k.data() + (size_t) (t & 63u) * 16u, 16u * sizeof(float));
+                        }
+                        auto assert_seq0_intact = [&]() {
+                            std::vector<float> ek(n_tok * 32), ev(n_tok * 32), er(r0.size()), es(s0.size()), ep(p0.size());
+                            std::vector<float> erng(64 * 16, -9.0f), epl(n_pool * 16);
+                            std::vector<llama_token> etok(n_tok, 0);
+                            llama_kv_layer_mut_view ko = { 1, 1, 32, ek.data(), ev.data() };
+                            llama_recurrent_layer_mut_view ro = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), er.data(), es.data(), ep.data() };
+                            llama_idx_layer_mut_view io = { 1, 16, 2, n_pool, nullptr, erng.data(), epl.data() };
+                            llama_hybrid_state_mut_view out = { &ko, 1, &ro, 1, &io, 1, etok.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out) == 0);
+                            GGML_ASSERT(ek == k1 && ev == v1 && er == r0 && es == s0 && ep == p0 && erng == exp_ring && epl == pool_k && etok == toks);
+                        };
+
+                        // Distinct valid replacement payloads paired with a single invalid field to catch any partial write
+                        std::vector<float> alt_k(n_tok * 32, 9.0f), alt_v(n_tok * 32, -9.0f);
+                        std::vector<float> alt_r(r0.size(), 3.25f), alt_s(s0.size(), -3.5f), alt_p(p0.size(), 3.75f);
+                        std::vector<float> alt_ring(64 * 16, 2.25f), alt_pool(n_pool * 16, -2.5f);
+                        std::vector<llama_token> alt_toks = { 71, 72, 73, 74, 75, 76 };
+                        llama_kv_layer_view alt_kv = { 1, 1, 32, alt_k.data(), alt_v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view alt_rv = { 0, (uint32_t) alt_r.size(), (uint32_t) alt_s.size(), (uint32_t) alt_p.size(), alt_r.data(), alt_s.data(), alt_p.data() };
+                        llama_idx_layer_view alt_iv = { 1, 16, 2, n_pool, nullptr, alt_ring.data(), alt_pool.data() };
+
+                        {
+                            std::vector<float> bad_r = alt_r;
+                            bad_r.back() = std::numeric_limits<float>::quiet_NaN();
+                            llama_recurrent_layer_view rv_bad = alt_rv;
+                            rv_bad.r_f32 = bad_r.data();
+                            llama_hybrid_state_view st_bad = { &alt_kv, 1, &rv_bad, 1, &alt_iv, 1, alt_toks.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+                            assert_seq0_intact();
+                        }
+                        {
+                            std::vector<float> bad_s = alt_s;
+                            bad_s.back() = std::numeric_limits<float>::infinity();
+                            llama_recurrent_layer_view rv_bad = alt_rv;
+                            rv_bad.s_f32 = bad_s.data();
+                            llama_hybrid_state_view st_bad = { &alt_kv, 1, &rv_bad, 1, &alt_iv, 1, alt_toks.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+                            assert_seq0_intact();
+                        }
+                        {
+                            std::vector<float> bad_p = alt_p;
+                            bad_p.back() = -std::numeric_limits<float>::infinity();
+                            llama_recurrent_layer_view rv_bad = alt_rv;
+                            rv_bad.p_f32 = bad_p.data();
+                            llama_hybrid_state_view st_bad = { &alt_kv, 1, &rv_bad, 1, &alt_iv, 1, alt_toks.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+                            assert_seq0_intact();
+                        }
+                        {
+                            std::vector<float> bad_ring = alt_ring;
+                            bad_ring.back() = 70000.0f; // F16 overflow!
+                            llama_idx_layer_view iv_bad = alt_iv;
+                            iv_bad.ring_f32 = bad_ring.data();
+                            llama_hybrid_state_view st_bad = { &alt_kv, 1, &alt_rv, 1, &iv_bad, 1, alt_toks.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+                            assert_seq0_intact();
+                        }
+                        {
+                            std::vector<float> bad_pool = alt_pool;
+                            bad_pool.back() = std::numeric_limits<float>::quiet_NaN();
+                            llama_idx_layer_view iv_bad = alt_iv;
+                            iv_bad.pooled_f32 = bad_pool.data();
+                            llama_hybrid_state_view st_bad = { &alt_kv, 1, &alt_rv, 1, &iv_bad, 1, alt_toks.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+                            assert_seq0_intact();
+                        }
+                    }
+
+                    // 10d. Parallel >= 4 MiB native validation scans (raw F16, raw BF16, raw Q8_0, and F32->F16) with fail-closed boundary checks
+                    {
+                        const uint32_t n_tok      = 2048;
+                        const uint32_t n_kv_heads = 8;
+                        const uint32_t head_dim   = 128;
+                        const uint32_t n_embd_gqa = n_kv_heads * head_dim; // 1024
+                        const size_t   n_elems    = (size_t) n_tok * n_embd_gqa; // 2,097,152 -> 4 MiB in F16/BF16 per plane (8 MiB K+V)
+
+                        // Raw F16 (8 MiB total across K+V) & F32->F16 (16 MiB FP32 total across K+V)
+                        {
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                            init_model(*m, 1);
+                            m->hparams.n_head_arr.fill(n_kv_heads);
+                            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+                            m->hparams.n_embd_head_k_full = head_dim;
+                            m->hparams.n_embd_head_v_full = head_dim;
+
+                            llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                                    false, false, true, n_tok, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                            const ggml_fp16_t ok_k_h = ggml_fp32_to_fp16(1.25f);
+                            const ggml_fp16_t ok_v_h = ggml_fp32_to_fp16(-0.75f);
+                            std::vector<ggml_fp16_t> k_raw(n_elems, ok_k_h);
+                            std::vector<ggml_fp16_t> v_raw(n_elems, ok_v_h);
+                            llama_kv_layer_view lv = { 0, n_kv_heads, head_dim, nullptr, nullptr, k_raw.data(), v_raw.data(), GGML_TYPE_F16, GGML_TYPE_F16 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == 0);
+
+                            // Corrupt distinct replacement raw F16 at first element, 1 MiB chunk boundary (524288), and exact last element
+                            std::vector<ggml_fp16_t> k_bad(n_elems, ggml_fp32_to_fp16(5.0f));
+                            std::vector<ggml_fp16_t> v_bad(n_elems, ggml_fp32_to_fp16(-5.0f));
+                            llama_kv_layer_view lv_bad = { 0, n_kv_heads, head_dim, nullptr, nullptr, k_bad.data(), v_bad.data(), GGML_TYPE_F16, GGML_TYPE_F16 };
+                            for (size_t bad_idx : { (size_t) 0u, (size_t) 524288u, n_elems - 1u }) {
+                                k_bad[bad_idx] = 0x7C00u; // +Inf
+                                GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv_bad, 1) == -1);
+                                k_bad[bad_idx] = ggml_fp32_to_fp16(5.0f);
+                            }
+                            v_bad[n_elems - 1u] = 0x7E00u; // qNaN
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv_bad, 1) == -1);
+
+                            // Verify FULL seq 0 buffers remained intact across all failed injections
+                            std::vector<float> ek(n_elems), ev(n_elems);
+                            llama_kv_layer_mut_view ex = { 0, n_kv_heads, head_dim, ek.data(), ev.data() };
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, n_tok, &ex, 1) == 0);
+                            GGML_ASSERT(ek == std::vector<float>(n_elems, 1.25f) && ev == std::vector<float>(n_elems, -0.75f));
+
+                            // Large FP32 -> F16 (16 MiB total)
+                            std::vector<float> k_f32(n_elems, 2.5f), v_f32(n_elems, -3.5f);
+                            llama_kv_layer_view lv_f32 = { 0, n_kv_heads, head_dim, k_f32.data(), v_f32.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv_f32, 1) == 0);
+
+                            std::vector<float> k_f32_bad(n_elems, 6.0f), v_f32_bad(n_elems, -6.0f);
+                            llama_kv_layer_view lv_f32_bad = { 0, n_kv_heads, head_dim, k_f32_bad.data(), v_f32_bad.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            k_f32_bad.back() = 70000.0f; // F16 overflow at exact last element
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv_f32_bad, 1) == -1);
+                            k_f32_bad.back() = 6.0f;
+
+                            v_f32_bad[262144u] = std::numeric_limits<float>::quiet_NaN(); // exact 1 MiB chunk boundary
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv_f32_bad, 1) == -1);
+
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, n_tok, &ex, 1) == 0);
+                            GGML_ASSERT(ek == k_f32 && ev == v_f32);
+                        }
+
+                        // Raw BF16 (8 MiB total across K+V)
+                        {
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                            init_model(*m, 1);
+                            m->hparams.n_head_arr.fill(n_kv_heads);
+                            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+                            m->hparams.n_embd_head_k_full = head_dim;
+                            m->hparams.n_embd_head_v_full = head_dim;
+
+                            llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_BF16, GGML_TYPE_BF16,
+                                    false, false, true, n_tok, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                            const ggml_bf16_t ok_k_b = ggml_fp32_to_bf16(0.5f);
+                            const ggml_bf16_t ok_v_b = ggml_fp32_to_bf16(-1.5f);
+                            std::vector<ggml_bf16_t> k_raw(n_elems, ok_k_b);
+                            std::vector<ggml_bf16_t> v_raw(n_elems, ok_v_b);
+                            llama_kv_layer_view lv = { 0, n_kv_heads, head_dim, nullptr, nullptr, k_raw.data(), v_raw.data(), GGML_TYPE_BF16, GGML_TYPE_BF16 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == 0);
+
+                            for (size_t bad_idx : { (size_t) 524288u, n_elems - 1u }) {
+                                k_raw[bad_idx].bits = 0xFF80u; // -Inf BF16
+                                GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == -1);
+                                k_raw[bad_idx] = ok_k_b;
+                            }
+                            v_raw[n_elems - 1u].bits = 0x7FC0u; // qNaN BF16
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == -1);
+                            v_raw[n_elems - 1u] = ok_v_b;
+
+                            std::vector<float> ek(n_elems), ev(n_elems);
+                            llama_kv_layer_mut_view ex = { 0, n_kv_heads, head_dim, ek.data(), ev.data() };
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, n_tok, &ex, 1) == 0);
+                            GGML_ASSERT(ek == std::vector<float>(n_elems, 0.5f) && ev == std::vector<float>(n_elems, -1.5f));
+                        }
+
+                        // Raw Q8_0 (4.46 MiB total across K+V; 34-byte blocks do NOT divide 1 MiB evenly!)
+                        {
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                            init_model(*m, 1);
+                            m->hparams.n_head_arr.fill(n_kv_heads);
+                            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+                            m->hparams.n_embd_head_k_full = head_dim;
+                            m->hparams.n_embd_head_v_full = head_dim;
+                            m->attn_rot = false;
+
+                            llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
+                                    false, false, true, n_tok, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+                            const size_t tsz = ggml_type_size(GGML_TYPE_Q8_0); // 34 bytes per 32 elements
+                            const size_t n_blocks = n_elems / 32u;             // 65,536 blocks -> 2,228,224 bytes per plane
+                            const size_t plane_bytes = n_blocks * tsz;
+                            std::vector<uint8_t> k_raw(plane_bytes, 0u);
+                            std::vector<uint8_t> v_raw(plane_bytes, 0u);
+                            const ggml_fp16_t d_ok = ggml_fp32_to_fp16(0.25f);
+                            for (size_t b = 0; b < n_blocks; ++b) {
+                                std::memcpy(k_raw.data() + b * tsz, &d_ok, sizeof(d_ok));
+                                std::memset(k_raw.data() + b * tsz + 2u, 4, 32u); // 0.25 * 4 = 1.0f
+                                std::memcpy(v_raw.data() + b * tsz, &d_ok, sizeof(d_ok));
+                                std::memset(v_raw.data() + b * tsz + 2u, (uint8_t) (int8_t) -8, 32u); // 0.25 * -8 = -2.0f
+                            }
+                            llama_kv_layer_view lv = { 0, n_kv_heads, head_dim, nullptr, nullptr, k_raw.data(), v_raw.data(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == 0);
+
+                            const size_t chunk_blk = (1024u * 1024u) / tsz; // 30,840 blocks
+                            const ggml_fp16_t d_inf = 0x7C00u;
+                            const ggml_fp16_t d_nan = 0x7E00u;
+                            for (size_t bad_blk : { (size_t) 0u, chunk_blk - 1u, chunk_blk, n_blocks - 1u }) {
+                                std::memcpy(k_raw.data() + bad_blk * tsz, &d_inf, sizeof(d_inf));
+                                GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == -1);
+                                std::memcpy(k_raw.data() + bad_blk * tsz, &d_ok, sizeof(d_ok));
+                            }
+                            std::memcpy(v_raw.data() + (n_blocks - 1u) * tsz, &d_nan, sizeof(d_nan));
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == -1);
+                            std::memcpy(v_raw.data() + (n_blocks - 1u) * tsz, &d_ok, sizeof(d_ok));
+
+                            std::vector<float> ek(n_elems), ev(n_elems);
+                            llama_kv_layer_mut_view ex = { 0, n_kv_heads, head_dim, ek.data(), ev.data() };
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, n_tok, &ex, 1) == 0);
+                            GGML_ASSERT(ek == std::vector<float>(n_elems, 1.0f) && ev == std::vector<float>(n_elems, -2.0f));
+                        }
+                    }
+
+                    // 10e. Parallel >= 4 MiB recurrent validation scan across multiple recurrent layers (each layer < 4 MiB, total >= 6 MiB)
+                    {
+                        const uint32_t n_recr_layers = 6;
+                        const uint32_t n_total_layers = n_recr_layers + 1;
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+                        init_model(*m, n_total_layers);
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_inner = 2048; // s_elems = 2048 * 128 = 262,144 floats = 1 MiB per layer -> 6 MiB total
+                        m->hparams.ssm_d_state = 128;
+                        m->hparams.ssm_dt_rank = 16;
+                        m->hparams.ssm_n_group = 4;
+                        m->hparams.n_head_arr.fill(0);
+                        m->hparams.n_head_kv_arr.fill(0);
+                        m->hparams.is_recr_impl.fill(0);
+                        for (uint32_t il = 0; il < n_recr_layers; ++il) {
+                            m->hparams.is_recr_impl[il] = 1;
+                        }
+                        m->hparams.n_head_arr[n_recr_layers]    = 2;
+                        m->hparams.n_head_kv_arr[n_recr_layers] = 1;
+
+                        llama_memory_hybrid mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, 16, 0, LLAMA_SWA_TYPE_NONE,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                                [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+                        const uint32_t n_tok = 4;
+                        std::vector<float> k_att(n_tok * 32, 1.0f), v_att(n_tok * 32, -1.0f);
+                        const uint32_t r_sz = m->hparams.n_embd_r();
+                        const uint32_t s_sz = m->hparams.n_embd_s();
+                        GGML_ASSERT((size_t) n_recr_layers * s_sz * sizeof(float) >= 6u * 1024u * 1024u);
+
+                        std::vector<std::vector<float>> r_bufs(n_recr_layers, std::vector<float>(r_sz, 0.25f));
+                        std::vector<std::vector<float>> s_bufs(n_recr_layers, std::vector<float>(s_sz, -0.5f));
+                        std::vector<llama_recurrent_layer_view> rvs(n_recr_layers);
+                        for (uint32_t il = 0; il < n_recr_layers; ++il) {
+                            rvs[il] = { il, r_sz, s_sz, 0, r_bufs[il].data(), s_bufs[il].data(), nullptr };
+                        }
+                        llama_kv_layer_view kv_v = { n_recr_layers, 1, 32, k_att.data(), v_att.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_hybrid_state_view st = { &kv_v, 1, rvs.data(), n_recr_layers, nullptr, 0, nullptr, 0 };
+
+                        const uint64_t rc_before = mem.get_mem_recr()->hybrid_inject_validate_calls();
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+                        GGML_ASSERT(mem.get_mem_recr()->hybrid_inject_validate_calls() - rc_before == 1u);
+
+                        // Corrupt distinct replacement last layer's exact last float -> parallel recurrent validator must fail closed and preserve ALL seq 0 layers!
+                        std::vector<float> alt_k_att(n_tok * 32, 7.0f), alt_v_att(n_tok * 32, -7.0f);
+                        std::vector<std::vector<float>> alt_r_bufs(n_recr_layers, std::vector<float>(r_sz, 3.25f));
+                        std::vector<std::vector<float>> alt_s_bufs(n_recr_layers, std::vector<float>(s_sz, -3.5f));
+                        std::vector<llama_recurrent_layer_view> alt_rvs(n_recr_layers);
+                        for (uint32_t il = 0; il < n_recr_layers; ++il) {
+                            alt_rvs[il] = { il, r_sz, s_sz, 0, alt_r_bufs[il].data(), alt_s_bufs[il].data(), nullptr };
+                        }
+                        llama_kv_layer_view alt_kv_v = { n_recr_layers, 1, 32, alt_k_att.data(), alt_v_att.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_hybrid_state_view alt_st = { &alt_kv_v, 1, alt_rvs.data(), n_recr_layers, nullptr, 0, nullptr, 0 };
+
+                        alt_s_bufs.back().back() = std::numeric_limits<float>::quiet_NaN();
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &alt_st) == -1);
+                        alt_s_bufs.back().back() = -3.5f;
+
+                        alt_r_bufs.back().back() = -std::numeric_limits<float>::infinity();
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &alt_st) == -1);
+
+                        // Confirm EVERY layer and EVERY element of seq 0 remained completely intact
+                        std::vector<float> ek(n_tok * 32), ev(n_tok * 32);
+                        std::vector<std::vector<float>> er(n_recr_layers, std::vector<float>(r_sz));
+                        std::vector<std::vector<float>> es(n_recr_layers, std::vector<float>(s_sz));
+                        std::vector<llama_recurrent_layer_mut_view> rv_out(n_recr_layers);
+                        for (uint32_t il = 0; il < n_recr_layers; ++il) {
+                            rv_out[il] = { il, r_sz, s_sz, 0, er[il].data(), es[il].data(), nullptr };
+                        }
+                        llama_kv_layer_mut_view kv_out = { n_recr_layers, 1, 32, ek.data(), ev.data() };
+                        llama_hybrid_state_mut_view st_out = { &kv_out, 1, rv_out.data(), n_recr_layers, nullptr, 0, nullptr, 0 };
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &st_out) == 0);
+                        GGML_ASSERT(ek == k_att && ev == v_att);
+                        for (uint32_t il = 0; il < n_recr_layers; ++il) {
+                            GGML_ASSERT(er[il] == r_bufs[il] && es[il] == s_bufs[il]);
+                        }
+                    }
+
+                    // 10f. Parallel >= 4 MiB indexer k_raw_f32 validation scan with fail-closed boundary check
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd = 8;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.is_recr_impl[0] = 1;
+                        m->hparams.is_recr_impl[1] = 0;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_n_group = 2;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_d_inner = 32;
+                        m->hparams.indexer_head_size = 128;
+                        m->hparams.indexer_kpool = 4;
+                        m->hparams.indexer_kpool_row = 2;
+                        m->hparams.indexer_kpool_by_order = true;
+                        m->hparams.dsv4_hc_mult = 2;
+                        m->hparams.ple_ngram_size = 2;
+                        m->hparams.ple_conv_kernel = 3;
+                        m->hparams.ple_n_heads = 4;
+                        m->hparams.is_ple_impl.reset();
+                        m->hparams.is_ple_impl.set(0);
+
+                        const uint32_t n_tok  = 8192; // 8192 * 128 * 4 B = 4 MiB exact in k_raw_f32!
+                        const uint32_t idx_d  = 128;
+                        const uint32_t kpool  = 4;
+                        const uint32_t n_pool = n_tok / kpool;
+
+                        llama_memory_hybrid_idx mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, n_tok, 0, LLAMA_SWA_TYPE_NONE,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return !m->hparams.is_recr(il); },
+                                [&](int32_t il) { return  m->hparams.is_recr(il); },
+                                [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                        std::vector<float> k1(n_tok * 32, 0.5f), v1(n_tok * 32, -0.5f);
+                        std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+                        std::vector<float> s0(m->hparams.n_embd_s(), -0.25f);
+                        std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.5f);
+                        std::vector<float> k_raw_idx((size_t) n_tok * idx_d, 0.75f);
+                        std::vector<float> pool_idx((size_t) n_pool * idx_d, -0.75f);
+                        std::vector<llama_token> toks(n_tok, 42);
+
+                        llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view rv = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), r0.data(), s0.data(), p0.data() };
+                        llama_idx_layer_view iv = { 1, idx_d, kpool, n_pool, k_raw_idx.data(), nullptr, pool_idx.data() };
+                        llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, &iv, 1, toks.data(), n_tok };
+
+                        const uint64_t ic0 = mem.get_mem_idx()->sparse_idx_inject_validate_calls();
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+                        GGML_ASSERT(mem.get_mem_idx()->sparse_idx_inject_validate_calls() - ic0 == 1u);
+
+                        std::vector<float> alt_k_raw_idx((size_t) n_tok * idx_d, 4.25f);
+                        alt_k_raw_idx.back() = 70000.0f; // F16 overflow at exact last float of >= 4 MiB indexer buffer!
+                        llama_idx_layer_view iv_bad = { 1, idx_d, kpool, n_pool, alt_k_raw_idx.data(), nullptr, pool_idx.data() };
+                        llama_hybrid_state_view st_bad = { &kv_v, 1, &rv, 1, &iv_bad, 1, toks.data(), n_tok };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+
+                        std::vector<float> ek_idx((size_t) n_tok * idx_d, 0.0f);
+                        llama_idx_layer_mut_view iv_out = { 1, idx_d, kpool, 0, ek_idx.data(), nullptr, nullptr };
+                        llama_hybrid_state_mut_view out = { nullptr, 0, nullptr, 0, &iv_out, 1, nullptr, 0 };
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out) == 0);
+                        GGML_ASSERT(ek_idx == k_raw_idx);
+                    }
+
+                    // 10g. Direct unit tests for llama_memory_parallel_for (threshold, byte-per-worker cap, real parallelism, lowest-index multi-failure, exception safety)
+                    {
+                        // Below threshold -> strictly 1 thread
+                        {
+                            size_t used = 99u;
+                            std::atomic<size_t> ran{0u};
+                            GGML_ASSERT(llama_memory_parallel_for(
+                                    16u, 2u * 1024u * 1024u, 4u * 1024u * 1024u,
+                                    [&](size_t) { ran.fetch_add(1u, std::memory_order_relaxed); return true; },
+                                    nullptr, 1u * 1024u * 1024u, &used));
+                            GGML_ASSERT(used == 1u && ran.load() == 16u);
+                        }
+
+                        // Byte-per-worker cap: 64 tasks totaling 4 MiB with 1 MiB/worker -> at most 4 threads (never 16!)
+                        {
+                            size_t used = 99u;
+                            std::atomic<size_t> ran{0u};
+                            GGML_ASSERT(llama_memory_parallel_for(
+                                    64u, 4u * 1024u * 1024u, 4u * 1024u * 1024u,
+                                    [&](size_t) { ran.fetch_add(1u, std::memory_order_relaxed); return true; },
+                                    nullptr, 1u * 1024u * 1024u, &used));
+                            GGML_ASSERT(used >= 1u && used <= 4u && ran.load() == 64u);
+                        }
+
+                        // Actual multi-thread execution via deterministic 2-thread rendezvous when >= 2 CPUs are available
+                        {
+                            size_t probe_threads = 0u;
+                            GGML_ASSERT(llama_memory_parallel_for(
+                                    2u, 8u * 1024u * 1024u, 4u * 1024u * 1024u,
+                                    [](size_t) { return true; },
+                                    nullptr, 4u * 1024u * 1024u, &probe_threads));
+                            GGML_ASSERT(probe_threads >= 1u && probe_threads <= 2u);
+
+                            size_t used = 0u;
+                            std::mutex mu;
+                            std::set<std::thread::id> tids;
+                            std::atomic<size_t> arrived{0u};
+                            GGML_ASSERT(llama_memory_parallel_for(
+                                    2u, 8u * 1024u * 1024u, 4u * 1024u * 1024u,
+                                    [&](size_t) {
+                                        arrived.fetch_add(1u, std::memory_order_acq_rel);
+                                        if (probe_threads >= 2u) {
+                                            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                                            while (arrived.load(std::memory_order_acquire) < 2u &&
+                                                   std::chrono::steady_clock::now() < deadline) {
+                                                std::this_thread::yield();
+                                            }
+                                        }
+                                        std::lock_guard<std::mutex> lk(mu);
+                                        tids.insert(std::this_thread::get_id());
+                                        return true;
+                                    },
+                                    nullptr, 4u * 1024u * 1024u, &used));
+                            GGML_ASSERT(used == probe_threads);
+                            if (used >= 2u) {
+                                GGML_ASSERT(tids.size() == 2u);
+                            } else {
+                                GGML_ASSERT(tids.size() == 1u);
+                            }
+
+                            // Deterministic lowest-index multi-failure: task 1 fails BEFORE task 0 returns false; first_fail MUST be 0!
+                            size_t first_fail = 999u;
+                            std::atomic<size_t> fail_arrived{0u};
+                            std::atomic<bool>   high_failed{false};
+                            size_t fail_used = 0u;
+                            const bool ok = llama_memory_parallel_for(
+                                    8u, 16u * 1024u * 1024u, 4u * 1024u * 1024u,
+                                    [&](size_t idx) {
+                                        if (idx == 0u || idx == 1u) {
+                                            // Both task 0 and task 1 enter concurrently; task 1 fails first while task 0 waits briefly then fails too
+                                            fail_arrived.fetch_add(1u, std::memory_order_acq_rel);
+                                            if (probe_threads >= 2u) {
+                                                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                                                while (fail_arrived.load(std::memory_order_acquire) < 2u &&
+                                                       std::chrono::steady_clock::now() < deadline) {
+                                                    std::this_thread::yield();
+                                                }
+                                                if (idx == 0u) {
+                                                    while (!high_failed.load(std::memory_order_acquire) &&
+                                                           std::chrono::steady_clock::now() < deadline) {
+                                                        std::this_thread::yield();
+                                                    }
+                                                } else {
+                                                    high_failed.store(true, std::memory_order_release);
+                                                }
+                                            }
+                                            return false;
+                                        }
+                                        return true;
+                                    },
+                                    &first_fail, 4u * 1024u * 1024u, &fail_used);
+                            GGML_ASSERT(!ok && first_fail == 0u);
+                        }
+
+                        // Exception handling inside worker task: caught cleanly, no std::terminate
+                        {
+                            size_t first_fail = 999u;
+                            const bool ok = llama_memory_parallel_for(
+                                    8u, 8u * 1024u * 1024u, 4u * 1024u * 1024u,
+                                    [&](size_t idx) -> bool {
+                                        if (idx == 4u) {
+                                            throw std::runtime_error("simulated worker exception");
+                                        }
+                                        return true;
+                                    },
+                                    &first_fail, 1u * 1024u * 1024u, nullptr);
+                            GGML_ASSERT(!ok && first_fail == 4u);
+                        }
+                    }
+
+                    // 10h. Quantized recurrent conv-state transposed/padded preflight (Q4_1 FP16-min overflow after transpose) & prevalidated Q8_0 F32 KV roundtrip
+                    {
+                        for (bool replay : { false, true }) {
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_NEMOTRON_H_MOE, llama_model_default_params()));
+                            init_model(*m, 2);
+                            m->hparams.n_embd_head_k_full = 32;
+                            m->hparams.n_embd_head_v_full = 32;
+                            m->hparams.ssm_d_conv  = 3;  // n_taps = 2
+                            m->hparams.ssm_d_inner = 32; // r_elems = 2 * 32 = 64 (2 Q4_1 blocks of 32)
+                            m->hparams.ssm_d_state = 8;
+                            m->hparams.ssm_dt_rank = 4;
+                            m->hparams.ssm_n_group = 0;  // conv_dim = ssm_d_inner + 2*ssm_n_group*ssm_d_state = 32
+                            m->hparams.n_head_arr.fill(0);
+                            m->hparams.n_head_kv_arr.fill(0);
+                            m->hparams.is_recr_impl.fill(0);
+                            m->hparams.is_recr_impl[0]  = 1;
+                            m->hparams.n_head_arr[1]    = 2;
+                            m->hparams.n_head_kv_arr[1] = 1;
+                            m->attn_rot = false;
+
+                            llama_memory_hybrid mem(
+                                    *m, false,
+                                    GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                                    GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, 2,
+                                    2, replay ? 1 : 0, replay, false, true,
+                                    [&](int32_t il) { return llama_model_has_kv_layer(m.get(), il); },
+                                    [&](int32_t il) { return llama_model_is_recurrent_layer(m.get(), il); });
+
+                            const uint32_t n_tok = 4;
+                            const uint32_t r_sz  = m->hparams.n_embd_r();
+                            const uint32_t s_sz  = m->hparams.n_embd_s();
+                            GGML_ASSERT(r_sz == 64u);
+
+                            // Inject valid seq 0 (exercises prevalidated quantized Q8_0 KV & Q4_1/Q8_0 recurrent fast path!)
+                            std::vector<float> k_ok(n_tok * 32, 1.5f), v_ok(n_tok * 32, -2.0f);
+                            std::vector<float> r_ok(r_sz, 2.0f), s_ok(s_sz, -1.0f);
+                            llama_kv_layer_view kv_ok = { 1, 1, 32, k_ok.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            llama_recurrent_layer_view rv_ok = { 0, r_sz, s_sz, 0, r_ok.data(), s_ok.data(), nullptr };
+                            llama_hybrid_state_view st_ok = { &kv_ok, 1, &rv_ok, 1, nullptr, 0, nullptr, 0 };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_ok) == 0);
+
+                            // Extract baseline seq 0 for exact bit-level preservation checks
+                            std::vector<float> base_k(n_tok * 32), base_v(n_tok * 32), base_r(r_sz), base_s(s_sz);
+                            llama_kv_layer_mut_view ko0 = { 1, 1, 32, base_k.data(), base_v.data() };
+                            llama_recurrent_layer_mut_view ro0 = { 0, r_sz, s_sz, 0, base_r.data(), base_s.data(), nullptr };
+                            llama_hybrid_state_mut_view out0 = { &ko0, 1, &ro0, 1, nullptr, 0, nullptr, 0 };
+                            GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out0) == 0);
+                            GGML_ASSERT(std::fabs(base_k[0] - 1.5f) < 0.05f && std::fabs(base_v[0] + 2.0f) < 0.05f);
+                            GGML_ASSERT(std::fabs(base_r[0] - 2.0f) < 0.1f && std::fabs(base_s[0] + 1.0f) < 0.05f);
+
+                            if (!replay) {
+                                // Canonical [n_taps=2, conv_dim=32]: each tap has [70000 x 16, 0 x 16] -> canonical blocks have min=0, max=70000 (valid FP16),
+                                // but transposed [conv_dim=32, n_taps=2] groups channels 0..15 into block 0 with ALL 32 values == 70000 (min=70000 overflows Q4_1 FP16 m!).
+                                // Phase 1 MUST reject this BEFORE seq_rm(), leaving seq 0 completely intact!
+                                std::vector<float> r_bad(r_sz, 0.0f);
+                                for (uint32_t tap = 0; tap < 2u; ++tap) {
+                                    for (uint32_t ch = 0; ch < 16u; ++ch) {
+                                        r_bad[tap * 32u + ch] = 70000.0f;
+                                    }
+                                }
+                                std::vector<float> alt_k(n_tok * 32, 8.0f), alt_v(n_tok * 32, -8.0f), alt_s(s_sz, 4.0f);
+                                llama_kv_layer_view kv_alt = { 1, 1, 32, alt_k.data(), alt_v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                                llama_recurrent_layer_view rv_bad = { 0, r_sz, s_sz, 0, r_bad.data(), alt_s.data(), nullptr };
+                                llama_hybrid_state_view st_bad = { &kv_alt, 1, &rv_bad, 1, nullptr, 0, nullptr, 0 };
+                                GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_bad) == -1);
+
+                                // Verify seq 0 was NOT destroyed or modified
+                                std::vector<float> ek(n_tok * 32), ev(n_tok * 32), er(r_sz), es(s_sz);
+                                llama_kv_layer_mut_view ko = { 1, 1, 32, ek.data(), ev.data() };
+                                llama_recurrent_layer_mut_view ro = { 0, r_sz, s_sz, 0, er.data(), es.data(), nullptr };
+                                llama_hybrid_state_mut_view out = { &ko, 1, &ro, 1, nullptr, 0, nullptr, 0 };
+                                GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out) == 0);
+                                GGML_ASSERT(ek == base_k && ev == base_v && er == base_r && es == base_s);
+                            }
+
+                            // Quantized Q8_0 KV scale overflow (1e8f / 127 > 65504) must also fail in Phase 1 preserving seq 0
+                            {
+                                std::vector<float> k_ovf(n_tok * 32, 3.0f);
+                                k_ovf.back() = 1e8f;
+                                llama_kv_layer_view kv_ovf = { 1, 1, 32, k_ovf.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                                llama_hybrid_state_view st_ovf = { &kv_ovf, 1, &rv_ok, 1, nullptr, 0, nullptr, 0 };
+                                GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_ovf) == -1);
+
+                                std::vector<float> ek(n_tok * 32), ev(n_tok * 32), er(r_sz), es(s_sz);
+                                llama_kv_layer_mut_view ko = { 1, 1, 32, ek.data(), ev.data() };
+                                llama_recurrent_layer_mut_view ro = { 0, r_sz, s_sz, 0, er.data(), es.data(), nullptr };
+                                llama_hybrid_state_mut_view out = { &ko, 1, &ro, 1, nullptr, 0, nullptr, 0 };
+                                GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out) == 0);
+                                GGML_ASSERT(ek == base_k && ev == base_v && er == base_r && es == base_s);
+                            }
+                        }
+                    }
+
+                    // 10i. Indexer mirrored-cell occupancy mismatch must be caught in Phase 1 BEFORE destructive seq_rm()
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd = 8;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.is_recr_impl[0] = 1;
+                        m->hparams.is_recr_impl[1] = 0;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_n_group = 2;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_d_inner = 32;
+                        m->hparams.indexer_head_size = 16;
+                        m->hparams.indexer_kpool = 2;
+                        m->hparams.indexer_kpool_row = 2;
+                        m->hparams.indexer_kpool_by_order = true;
+                        m->hparams.dsv4_hc_mult = 2;
+                        m->hparams.ple_ngram_size = 2;
+                        m->hparams.ple_conv_kernel = 3;
+                        m->hparams.ple_n_heads = 4;
+                        m->hparams.is_ple_impl.reset();
+                        m->hparams.is_ple_impl.set(0);
+
+                        llama_memory_hybrid_idx mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return !m->hparams.is_recr(il); },
+                                [&](int32_t il) { return  m->hparams.is_recr(il); },
+                                [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                        const uint32_t n_tok  = 4;
+                        const uint32_t n_pool = n_tok / 2;
+                        std::vector<float> k1(n_tok * 32, 1.5f), v1(n_tok * 32, -2.5f);
+                        std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+                        std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+                        std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+                        std::vector<float> ring_k(64 * 16, 0.125f);
+                        std::vector<float> pool_k(n_pool * 16, -0.25f);
+                        std::vector<llama_token> toks = { 1, 2, 3, 4 };
+
+                        llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view rv = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), r0.data(), s0.data(), p0.data() };
+                        llama_idx_layer_view iv = { 1, 16, 2, n_pool, nullptr, ring_k.data(), pool_k.data() };
+                        llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, &iv, 1, toks.data(), n_tok };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+                        auto * snap0 = llama_memory_seq_capture_hydrated_snapshot(&mem, 0, 0, n_tok);
+                        GGML_ASSERT(snap0 != nullptr);
+
+                        // Desync mem_idx by occupying an otherwise-free cell for seq 1 ONLY in mem_idx
+                        llama_batch_allocr balloc(m->hparams.n_pos_per_embd());
+                        llama_ubatch ub = balloc.ubatch_reserve(1, 1);
+                        llama_seq_id sid1 = 1;
+                        ub.seq_id_unq[0] = sid1;
+                        ub.pos[0]        = 0;
+                        ub.n_seq_id[0]   = 1;
+                        ub.seq_id[0]     = &sid1;
+                        ub.token[0]      = 99;
+                        const auto sinfo_desync = mem.get_mem_idx()->find_slot(ub, false);
+                        GGML_ASSERT(!sinfo_desync.empty());
+                        mem.get_mem_idx()->apply_ubatch(sinfo_desync, ub);
+
+                        // Both cold replacement AND hydrated restore on seq 0 must fail in Phase 1 with -1 and preserve seq 0 intact!
+                        std::vector<float> alt_k(n_tok * 32, 9.0f), alt_v(n_tok * 32, -9.0f);
+                        llama_kv_layer_view kv_alt = { 1, 1, 32, alt_k.data(), alt_v.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_hybrid_state_view st_alt = { &kv_alt, 1, &rv, 1, &iv, 1, toks.data(), n_tok };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st_alt) == -1);
+                        GGML_ASSERT(llama_memory_seq_restore_hydrated_snapshot(&mem, 0, snap0) == -1);
+                        llama_memory_hydrated_snapshot_free(snap0);
+
+                        std::vector<float> ek(n_tok * 32), ev(n_tok * 32), er(r0.size()), es(s0.size()), ep(p0.size());
+                        std::vector<float> erng(64 * 16), epl(n_pool * 16);
+                        std::vector<llama_token> etok(n_tok, 0);
+                        llama_kv_layer_mut_view ko = { 1, 1, 32, ek.data(), ev.data() };
+                        llama_recurrent_layer_mut_view ro = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), er.data(), es.data(), ep.data() };
+                        llama_idx_layer_mut_view io = { 1, 16, 2, n_pool, nullptr, erng.data(), epl.data() };
+                        llama_hybrid_state_mut_view out = { &ko, 1, &ro, 1, &io, 1, etok.data(), n_tok };
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out) == 0);
+                        GGML_ASSERT(ek == k1 && ev == v1 && er == r0 && es == s0 && ep == p0 && epl == pool_k && etok == toks);
+                    }
+
+                    // 10j. SWA-enabled hybrid_idx with SWA-recyclable occupied cells must NEVER recycle other seq's cells or corrupt state
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd = 8;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.is_recr_impl[0] = 1;
+                        m->hparams.is_recr_impl[1] = 0;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_n_group = 2;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_d_inner = 32;
+                        m->hparams.indexer_head_size = 16;
+                        m->hparams.indexer_kpool = 2;
+                        m->hparams.indexer_kpool_row = 2;
+                        m->hparams.indexer_kpool_by_order = true;
+                        m->hparams.dsv4_hc_mult = 2;
+                        m->hparams.ple_ngram_size = 2;
+                        m->hparams.ple_conv_kernel = 3;
+                        m->hparams.ple_n_heads = 4;
+                        m->hparams.is_ple_impl.reset();
+                        m->hparams.is_ple_impl.set(0);
+
+                        // kv_size = 12, n_swa = 4 (standard SWA): seq 1 occupies 8 cells [0..7] -> positions 0..3 are SWA-masked/recyclable in mem_attn!
+                        llama_memory_hybrid_idx mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, 12, 4, LLAMA_SWA_TYPE_STANDARD,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return !m->hparams.is_recr(il); },
+                                [&](int32_t il) { return  m->hparams.is_recr(il); },
+                                [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                        const uint32_t n_tok1 = 8;
+                        const uint32_t n_pool1 = n_tok1 / 2;
+                        std::vector<float> k1(n_tok1 * 32, 1.0f), v1(n_tok1 * 32, -1.0f);
+                        std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+                        std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+                        std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+                        std::vector<float> ring1(64 * 16, 0.125f), pool1(n_pool1 * 16, -0.25f);
+                        std::vector<llama_token> toks1 = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+                        llama_kv_layer_view kv_v1 = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view rv1 = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), r0.data(), s0.data(), p0.data() };
+                        llama_idx_layer_view iv1 = { 1, 16, 2, n_pool1, nullptr, ring1.data(), pool1.data() };
+                        llama_hybrid_state_view st1 = { &kv_v1, 1, &rv1, 1, &iv1, 1, toks1.data(), n_tok1 };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 1, 0, n_tok1, &st1) == 0);
+
+                        // Inject 4 tokens into seq 0 -> must allocate the 4 genuinely empty cells [8..11], NOT seq 1's SWA-masked [0..3]!
+                        const uint32_t n_tok0 = 4;
+                        const uint32_t n_pool0 = n_tok0 / 2;
+                        std::vector<float> k0(n_tok0 * 32, 2.0f), v0(n_tok0 * 32, -2.0f);
+                        std::vector<float> ring0(64 * 16, 0.5f), pool0(n_pool0 * 16, -0.5f);
+                        std::vector<llama_token> toks0 = { 11, 12, 13, 14 };
+                        llama_kv_layer_view kv_v0 = { 1, 1, 32, k0.data(), v0.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_idx_layer_view iv0 = { 1, 16, 2, n_pool0, nullptr, ring0.data(), pool0.data() };
+                        llama_hybrid_state_view st0 = { &kv_v0, 1, &rv1, 1, &iv0, 1, toks0.data(), n_tok0 };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok0, &st0) == 0);
+
+                        // Reset mem_attn's head to 0 via empty-range seq_add() (sets head=0 without mutating cells or setting has_shift)
+                        // so seq_rm(0)'s min(head, 8) keeps head == 0! Then find_slot() is guaranteed to scan seq 1's SWA-recyclable
+                        // cells [0..3] FIRST before genuinely empty [8..11]; allow_swa_recycle=false must skip [0..7] and reuse [8..11].
+                        mem.get_mem_attn()->seq_add(0, 100, 101, 1);
+                        std::vector<float> k0_new(n_tok0 * 32, 3.0f), v0_new(n_tok0 * 32, -3.0f);
+                        llama_kv_layer_view kv_v0_new = { 1, 1, 32, k0_new.data(), v0_new.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_hybrid_state_view st0_new = { &kv_v0_new, 1, &rv1, 1, &iv0, 1, toks0.data(), n_tok0 };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok0, &st0_new) == 0);
+                        k0 = k0_new;
+                        v0 = v0_new;
+                        std::vector<uint32_t> cells_s1, cells_s0;
+                        mem.get_mem_attn()->get_cells_in_pos_range(1, 0, (llama_pos) n_tok1, 12, cells_s1);
+                        mem.get_mem_attn()->get_cells_in_pos_range(0, 0, (llama_pos) n_tok0, 12, cells_s0);
+                        GGML_ASSERT(cells_s1.size() == n_tok1 && cells_s1.front() == 0u && cells_s1.back() == 7u);
+                        GGML_ASSERT(cells_s0.size() == n_tok0 && cells_s0.front() == 8u && cells_s0.back() == 11u);
+
+                        // Attempting to replace seq 0 with 6 tokens (only 4 exclusive + 0 free empty cells; seq 1's 4 SWA-masked cells are NOT recyclable!) must fail with -2 preserving BOTH seq 0 and seq 1!
+                        const uint32_t n_tok_big = 6;
+                        const uint32_t n_pool_big = n_tok_big / 2;
+                        std::vector<float> kb(n_tok_big * 32, 5.0f), vb(n_tok_big * 32, -5.0f);
+                        std::vector<float> poolb(n_pool_big * 16, -1.0f);
+                        std::vector<llama_token> toksb = { 21, 22, 23, 24, 25, 26 };
+                        llama_kv_layer_view kv_vb = { 1, 1, 32, kb.data(), vb.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_idx_layer_view ivb = { 1, 16, 2, n_pool_big, nullptr, ring0.data(), poolb.data() };
+                        llama_hybrid_state_view stb = { &kv_vb, 1, &rv1, 1, &ivb, 1, toksb.data(), n_tok_big };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok_big, &stb) == -2);
+
+                        // Both seq 0 and seq 1 remain completely intact
+                        std::vector<float> ek1(n_tok1 * 32), ev1(n_tok1 * 32);
+                        llama_kv_layer_mut_view ko1 = { 1, 1, 32, ek1.data(), ev1.data() };
+                        llama_hybrid_state_mut_view out1 = { &ko1, 1, nullptr, 0, nullptr, 0, nullptr, 0 };
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 1, 0, n_tok1, &out1) == 0);
+                        GGML_ASSERT(ek1 == k1 && ev1 == v1);
+                        std::vector<float> ek0(n_tok0 * 32), ev0(n_tok0 * 32);
+                        llama_kv_layer_mut_view ko0 = { 1, 1, 32, ek0.data(), ev0.data() };
+                        llama_hybrid_state_mut_view out0 = { &ko0, 1, nullptr, 0, nullptr, 0, nullptr, 0 };
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok0, &out0) == 0);
+                        GGML_ASSERT(ek0 == k0 && ev0 == v0);
+                    }
+
+                    // 10k. Quantizer extreme finite F32 inputs (FLT_MAX/-FLT_MAX, tiny subnormals) & unsupported IQ* types fail closed with ZERO UB or abort
+                    {
+                        // IQ* types must be rejected cleanly by supports_sparse_kv() / supports_f32_roundtrip without aborting
+                        GGML_ASSERT(!llama_memory_type_supports_f32_roundtrip(GGML_TYPE_IQ3_XXS, 256));
+                        GGML_ASSERT(!llama_memory_type_supports_f32_roundtrip(GGML_TYPE_IQ4_XS, 256));
+                        GGML_ASSERT(!llama_memory_type_supports_f32_roundtrip(GGML_TYPE_IQ2_XXS, 256));
+                        GGML_ASSERT(llama_memory_type_supports_f32_roundtrip(GGML_TYPE_Q8_0, 32));
+                        GGML_ASSERT(llama_memory_type_supports_f32_roundtrip(GGML_TYPE_Q4_1, 32));
+
+                        // Extreme finite F32 inputs across Q4_1, Q5_1, Q8_0, Q4_0, Q5_0: FLT_MAX/-FLT_MAX and tiny subnormals where 1/d overflows
+                        for (ggml_type qt : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 }) {
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                            init_model(*m, 1);
+                            m->hparams.n_embd_head_k_full = 32;
+                            m->hparams.n_embd_head_v_full = 32;
+                            m->attn_rot = false;
+
+                            llama_kv_cache kv(*m, false, m->hparams, qt, qt,
+                                    false, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                            GGML_ASSERT(kv.supports_sparse_kv());
+
+                            std::vector<float> k_ok(32, 1.0f), v_ok(32, -1.0f);
+                            llama_kv_layer_view lv_ok = { 0, 1, 32, k_ok.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 1, &lv_ok, 1) == 0);
+
+                            // Case 1: (-FLT_MAX, +FLT_MAX) -> Q4_1/Q5_1 (max - min) overflows to Inf; Q8_0/Q4_0/Q5_0 d overflows FP16
+                            std::vector<float> k_ext(32, 0.0f);
+                            k_ext[0] = FLT_MAX;
+                            k_ext[1] = -FLT_MAX;
+                            llama_kv_layer_view lv_ext = { 0, 1, 32, k_ext.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 1, &lv_ext, 1) == -1);
+
+                            // Case 2: tiny subnormal nonzero block where d != 0 but 1.0f / d overflows to Inf!
+                            std::vector<float> k_sub(32, 0.0f);
+                            k_sub[0] = 1e-38f;
+                            llama_kv_layer_view lv_sub = { 0, 1, 32, k_sub.data(), v_ok.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, 1, &lv_sub, 1) == -1);
+
+                            // Verify seq 0 remained intact
+                            std::vector<float> ek(32), ev(32);
+                            llama_kv_layer_mut_view ex = { 0, 1, 32, ek.data(), ev.data() };
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, 1, &ex, 1) == 0);
+                            GGML_ASSERT(std::fabs(ek[0] - 1.0f) < 0.1f && std::fabs(ev[0] + 1.0f) < 0.1f);
                         }
                     }
                 }

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -13,6 +15,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 llama_memory_status llama_memory_status_combine(llama_memory_status s0, llama_memory_status s1) {
     bool has_update = false;
@@ -756,6 +762,47 @@ void llama_pinned_download_ring::abort_and_sync() noexcept {
 
 namespace {
 
+static size_t llama_memory_available_cpus() {
+#if defined(__linux__)
+#if defined(CPU_COUNT)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        const int cnt = CPU_COUNT(&set);
+        return cnt > 0 ? std::min<size_t>((size_t) cnt, 16u) : 1u;
+    }
+#if defined(CPU_ALLOC) && defined(CPU_ALLOC_SIZE) && defined(CPU_ZERO_S) && defined(CPU_COUNT_S) && defined(CPU_FREE)
+    if (errno == EINVAL) {
+        for (size_t ncpus = 2048u; ncpus <= 65536u; ncpus *= 2u) {
+            cpu_set_t * dyn = CPU_ALLOC(ncpus);
+            if (!dyn) {
+                break;
+            }
+            const size_t sz = CPU_ALLOC_SIZE(ncpus);
+            CPU_ZERO_S(sz, dyn);
+            const int rc  = sched_getaffinity(0, sz, dyn);
+            const int err = errno;
+            const int cnt = (rc == 0) ? CPU_COUNT_S(sz, dyn) : 0;
+            CPU_FREE(dyn);
+            if (rc == 0) {
+                return cnt > 0 ? std::min<size_t>((size_t) cnt, 16u) : 1u;
+            }
+            if (err != EINVAL) {
+                break;
+            }
+        }
+    }
+#endif
+#endif
+    // Conservative fallback on Linux affinity-query failure or missing CPU_COUNT macros.
+    return 1u;
+#else
+    const unsigned hw_raw = std::thread::hardware_concurrency();
+    const size_t avail = hw_raw > 0u ? (size_t) hw_raw : 1u;
+    return std::min<size_t>(avail, 16u);
+#endif
+}
+
 static ggml_backend_buffer_type_t resolve_root_buft(const ggml_tensor * t) {
     if (!t) {
         return nullptr;
@@ -894,8 +941,7 @@ void llama_memory_copy_tensors_n(
         batches.push_back({batch_start, chunks.size() - batch_start});
     }
 
-    const unsigned hw_raw = std::thread::hardware_concurrency();
-    const size_t hw = hw_raw > 0u ? std::min<size_t>(hw_raw, 16u) : 1u;
+    const size_t hw = llama_memory_available_cpus();
     const size_t n_threads = std::min(hw, batches.size());
     if (n_threads <= 1u) {
         ggml_backend_tensor_copy_n(srcs, dsts, n_tensors);
@@ -937,4 +983,274 @@ void llama_memory_copy_tensors_n(
         }
     }
     worker();
+}
+
+bool llama_memory_type_supports_f32_roundtrip(ggml_type type, uint32_t n_cols) {
+    if (n_cols == 0u) {
+        return false;
+    }
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return true;
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1: {
+            const auto * traits = ggml_get_type_traits(type);
+            return traits != nullptr
+                && traits->from_float_ref != nullptr
+                && traits->to_float != nullptr
+                && traits->blck_size > 0
+                && n_cols <= (uint32_t) std::numeric_limits<int>::max()
+                && (n_cols % (uint32_t) traits->blck_size) == 0u;
+        }
+        default:
+            return false;
+    }
+}
+
+bool llama_memory_validate_quant_f32_blocks(ggml_type dst_type, const float * src, int64_t n_elems) {
+    if (!src || n_elems <= 0 || n_elems > (int64_t) std::numeric_limits<int>::max()) {
+        return false;
+    }
+    const auto * traits = ggml_get_type_traits(dst_type);
+    if (!traits || !traits->from_float_ref || !traits->to_float ||
+        traits->blck_size <= 0 || (n_elems % traits->blck_size) != 0) {
+        return false;
+    }
+    const int64_t blck = traits->blck_size;
+    const int64_t nb   = n_elems / blck;
+
+    switch (dst_type) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0: {
+            const float denom = (dst_type == GGML_TYPE_Q8_0) ? 127.0f
+                              : (dst_type == GGML_TYPE_Q4_0) ? -8.0f
+                                                             : -16.0f;
+            for (int64_t b = 0; b < nb; ++b) {
+                const float * blk = src + b * blck;
+                float amax = 0.0f;
+                float vmax = 0.0f;
+                for (int64_t j = 0; j < blck; ++j) {
+                    const float v = blk[j];
+                    if (!std::isfinite(v)) {
+                        return false;
+                    }
+                    const float av = std::fabs(v);
+                    if (av > amax) {
+                        amax = av;
+                        vmax = v;
+                    }
+                }
+                const float d = ((dst_type == GGML_TYPE_Q8_0) ? amax : vmax) / denom;
+                if (!std::isfinite(d) || (ggml_fp32_to_fp16(d) & 0x7C00u) == 0x7C00u) {
+                    return false;
+                }
+                if (d != 0.0f) {
+                    const float id = 1.0f / d;
+                    if (!std::isfinite(id)) {
+                        return false;
+                    }
+                    for (int64_t j = 0; j < blck; ++j) {
+                        const float scaled = blk[j] * id;
+                        if (!std::isfinite(scaled)) {
+                            return false;
+                        }
+                        if (dst_type == GGML_TYPE_Q8_0) {
+                            const float r = std::round(scaled);
+                            if (r < -128.0f || r > 127.0f) {
+                                return false;
+                            }
+                        } else if (dst_type == GGML_TYPE_Q4_0) {
+                            const float s = scaled + 8.5f;
+                            if (s < 0.0f || s > 127.0f) {
+                                return false;
+                            }
+                        } else {
+                            const float s = scaled + 16.5f;
+                            if (s < 0.0f || s > 127.0f) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_1: {
+            const float denom = (dst_type == GGML_TYPE_Q4_1) ? 15.0f : 31.0f;
+            for (int64_t b = 0; b < nb; ++b) {
+                const float * blk = src + b * blck;
+                float vmin = std::numeric_limits<float>::max();
+                float vmax = -std::numeric_limits<float>::max();
+                for (int64_t j = 0; j < blck; ++j) {
+                    const float v = blk[j];
+                    if (!std::isfinite(v)) {
+                        return false;
+                    }
+                    if (v < vmin) vmin = v;
+                    if (v > vmax) vmax = v;
+                }
+                const float span = vmax - vmin;
+                if (!std::isfinite(span)) {
+                    return false;
+                }
+                const float d = span / denom;
+                if (!std::isfinite(d) ||
+                    (ggml_fp32_to_fp16(d) & 0x7C00u) == 0x7C00u ||
+                    (ggml_fp32_to_fp16(vmin) & 0x7C00u) == 0x7C00u) {
+                    return false;
+                }
+                if (d != 0.0f) {
+                    const float id = 1.0f / d;
+                    if (!std::isfinite(id)) {
+                        return false;
+                    }
+                    for (int64_t j = 0; j < blck; ++j) {
+                        const float diff   = blk[j] - vmin;
+                        const float scaled = diff * id;
+                        const float s      = scaled + 0.5f;
+                        if (!std::isfinite(s)) {
+                            return false;
+                        }
+                        if (dst_type == GGML_TYPE_Q4_1) {
+                            if (s < 0.0f || s > 127.0f) {
+                                return false;
+                            }
+                        } else {
+                            if (s < 0.0f || s >= 256.0f) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool llama_memory_parallel_for(
+        size_t n_tasks,
+        size_t total_bytes,
+        size_t min_parallel_bytes,
+        const std::function<bool(size_t task_idx)> & fn,
+        size_t * out_first_failed,
+        size_t min_bytes_per_worker,
+        size_t * out_threads_used) {
+    if (n_tasks == 0u) {
+        if (out_threads_used) {
+            *out_threads_used = 0u;
+        }
+        return true;
+    }
+
+    const size_t hw = llama_memory_available_cpus();
+    size_t max_by_bytes = n_tasks;
+    if (min_bytes_per_worker > 0u) {
+        max_by_bytes = std::max<size_t>(1u, total_bytes / min_bytes_per_worker);
+    }
+    const size_t n_threads = (total_bytes >= min_parallel_bytes && n_tasks > 1u && hw > 1u)
+            ? std::min({ hw, n_tasks, max_by_bytes })
+            : 1u;
+
+    if (n_threads <= 1u) {
+        if (out_threads_used) {
+            *out_threads_used = 1u;
+        }
+        for (size_t i = 0u; i < n_tasks; ++i) {
+            bool ok = false;
+            try {
+                ok = fn(i);
+            } catch (...) {
+                ok = false;
+            }
+            if (!ok) {
+                if (out_first_failed) {
+                    *out_first_failed = i;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::atomic<size_t> next_task{0u};
+    std::atomic<bool>   failed{false};
+    std::atomic<size_t> first_fail{std::numeric_limits<size_t>::max()};
+
+    auto record_fail = [&](size_t idx) noexcept {
+        size_t cur = first_fail.load(std::memory_order_relaxed);
+        while (idx < cur && !first_fail.compare_exchange_weak(
+                cur, idx, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        }
+        failed.store(true, std::memory_order_release);
+    };
+
+    auto worker = [&]() noexcept {
+        while (!failed.load(std::memory_order_acquire)) {
+            const size_t idx = next_task.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= n_tasks) {
+                break;
+            }
+            bool ok = false;
+            try {
+                ok = fn(idx);
+            } catch (...) {
+                ok = false;
+            }
+            if (!ok) {
+                record_fail(idx);
+                break;
+            }
+        }
+    };
+
+    size_t actual_threads = 1u;
+    {
+        std::vector<std::thread> threads;
+        try {
+            threads.reserve(n_threads - 1u);
+        } catch (...) {
+        }
+        struct join_guard {
+            std::vector<std::thread> & ts;
+            ~join_guard() noexcept {
+                for (auto & t : ts) {
+                    if (t.joinable()) {
+                        t.join();
+                    }
+                }
+            }
+        } guard{threads};
+
+        for (size_t t = 1u; t < n_threads; ++t) {
+            try {
+                threads.emplace_back(worker);
+            } catch (...) {
+                break;
+            }
+        }
+        actual_threads = 1u + threads.size();
+        worker();
+    }
+
+    if (out_threads_used) {
+        *out_threads_used = actual_threads;
+    }
+
+    if (failed.load(std::memory_order_acquire)) {
+        if (out_first_failed) {
+            *out_first_failed = first_fail.load(std::memory_order_acquire);
+        }
+        return false;
+    }
+    return true;
 }
