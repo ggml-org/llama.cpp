@@ -320,7 +320,6 @@ static int ggml_cuda_ar_size_class(size_t nbytes) {
 }
 
 struct ggml_cuda_ar_event_slot {
-    cudaEvent_t app = nullptr;  // upstream computation complete
     cudaEvent_t cpy[GGML_CUDA_AR_COPY_MAX_CHUNKS] = {};  // copy-engine D2H chunks complete
     cudaEvent_t h2d = nullptr;  // copy-engine H2Ds complete (handoff AR stream -> compute stream)
 };
@@ -470,13 +469,6 @@ static size_t ggml_cuda_ar_chunk_bytes(const ggml_cuda_ar_pipeline * p, size_t n
                     std::max(GGML_CUDA_AR_COPY_CHUNK_BYTES_HEURISTIC_MIN, nbytes / 4));
 }
 
-static void ggml_cuda_ar_wait_for_compute(
-        ggml_cuda_ar_pipeline * p, ggml_backend_cuda_context * cuda_ctx, int rank, int slot) {
-    ggml_cuda_ar_event_slot & ev = p->ev_pool[rank][slot];
-    CUDA_CHECK(cudaEventRecord(ev.app, cuda_ctx->stream()));
-    CUDA_CHECK(cudaStreamWaitEvent(p->streams[rank], ev.app));
-}
-
 // ---------------------------------------------------------------------------
 // Init / free
 // ---------------------------------------------------------------------------
@@ -589,11 +581,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
                       __func__, p->copy_chunk_bytes, GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN);
         p->copy_chunk_bytes = GGML_CUDA_AR_COPY_CHUNK_BYTES_MIN;
     }
-    // Default 1: BF16 round-trip is always on for F32 inputs (any non-zero
-    // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
-    // byte threshold to opt out for small tensors.
-    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
-    // Diagnostics: fixed chunked-kernel grid.  0 = autotuned.
+    p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 16*1024);
     p->kernel_blocks    = (int) std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_BLOCKS", 0), GGML_CUDA_AR_MAX_BLOCKS);
     p->kernel_threads   = (int) std::min<uint64_t>(ggml_cuda_ar_env_u64("GGML_CUDA_AR_THREADS", 0), 1024) / 64 * 64;
     p->ext_fn           = ext_fn;
@@ -617,7 +605,6 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
 
         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
             bool ok =
-                cudaEventCreateWithFlags(&p->ev_pool[i][s].app, cudaEventDisableTiming) == cudaSuccess &&
                 cudaEventCreateWithFlags(&p->ev_pool[i][s].h2d, cudaEventDisableTiming) == cudaSuccess;
             for (int c = 0; ok && c < GGML_CUDA_AR_COPY_MAX_CHUNKS; ++c) {
                 ok = cudaEventCreateWithFlags(&p->ev_pool[i][s].cpy[c], cudaEventDisableTiming) == cudaSuccess;
@@ -737,7 +724,6 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
         ggml_cuda_set_device(p->devices[i]);
         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
-            if (p->ev_pool[i][s].app) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].app)); }
             for (int c = 0; c < GGML_CUDA_AR_COPY_MAX_CHUNKS; ++c) {
                 if (p->ev_pool[i][s].cpy[c]) { CUDA_CHECK(cudaEventDestroy(p->ev_pool[i][s].cpy[c])); }
             }
@@ -798,19 +784,17 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
         GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
 
-        ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
-
         // Wait for peer's H2D from our host_large[i] (recorded in the
         // previous AR's stage 2) to complete before we overwrite host_large[i].
         // host_large_read_done[peer] = peer finished reading host_large[i].
         // No-op on the first AR -- no prior record exists.
         if (p->host_large_read_done_valid) {
             const int peer = 1 - i;
-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->host_large_read_done[peer]));
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->host_large_read_done[peer]));
         }
 
         if (!compute[i]) {
-            CUDA_CHECK(cudaMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
+            CUDA_CHECK(cudaMemsetAsync(src_buf[i], 0, nbytes, cuda_ctx[i]->stream()));
         }
 
         for (size_t c = 0; c < copy_chunks; ++c) {
@@ -820,8 +804,8 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
 
             CUDA_CHECK(cudaMemcpyAsync(
                 p->host_large[i].host + offset, reinterpret_cast<char *>(src_buf[i]) + offset, this_bytes,
-                cudaMemcpyDeviceToHost, p->streams[i]));
-            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c], p->streams[i]));
+                cudaMemcpyDeviceToHost, cuda_ctx[i]->stream()));
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c], cuda_ctx[i]->stream()));
         }
     }
 
@@ -924,11 +908,10 @@ static bool ggml_cuda_ar_allreduce_peer_copy_impl(
         cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
         GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
 
-        ggml_cuda_ar_wait_for_compute(p, cuda_ctx[i], i, slot);
         if (!compute[i]) {
-            CUDA_CHECK(cudaMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
+            CUDA_CHECK(cudaMemsetAsync(src_buf[i], 0, nbytes, cuda_ctx[i]->stream()));
         }
-        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[0], p->streams[i]));
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[0], cuda_ctx[i]->stream()));
     }
 
     // Stage 2: pull the peer's src into dev_tmp on the AR stream.
@@ -1032,10 +1015,6 @@ bool ggml_cuda_ar_allreduce(
 
     const size_t   input_nbytes = ggml_nbytes(tensors[0]);
 
-    // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
-    // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
-    // NCCL's behaviour. The pre-conversion zeroes inactive shards so the
-    // inner paths see them as already-prepared compute tensors.
     const bool use_bf16 =
         input_type == GGML_TYPE_F32 &&
         p->bf16_threshold > 0 &&
@@ -1246,19 +1225,24 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
-static __global__ void ggml_cuda_ar_gate_kernel(const int * flag, int value) {
-    for (int i = 0; i < (1 << 20) && ggml_cuda_ar_signal_get(flag) != value; ++i) {
+// keeps the stream busy, so that the host can queue all timed work before the GPU starts it
+static __global__ void ggml_cuda_ar_spin_kernel(int n) {
+    for (int i = 0; i < n; ++i) {
         ggml_cuda_ar_spin_sleep();
     }
 }
+
+// one iteration of the spin kernel takes ~150-400 ns
+static constexpr int GGML_CUDA_AR_SPIN_ITER_MIN = 1 << 9;
+static constexpr int GGML_CUDA_AR_SPIN_ITER_MAX = 1 << 14;
 
 struct ggml_cuda_ar_tuner {
     ggml_cuda_ar_pipeline *   p          = nullptr;
     ggml_backend_t *          backends   = nullptr;
     void *                    buf[2]     = {};
     ggml_tensor               tensors[2] = {};
-    ggml_cuda_ar_host_mapping gate;
-    int                       gate_value = 0;
+    int                       n_measure  = 0;
+    int                       spin_iter[GGML_CUDA_AR_METHOD_COUNT] = {};  // per method, the host needs very different times to queue them
     cudaEvent_t               ev_start[2] = {};
     cudaEvent_t               ev_end[2]   = {};
     bool                      had_stream[2] = {};
@@ -1274,10 +1258,7 @@ struct ggml_cuda_ar_tuner {
             had_stream[i] = ctx->streams[ctx->device][ctx->curr_stream_no] != nullptr;
             had_pool[i]   = ctx->pools  [ctx->device][ctx->curr_stream_no] != nullptr;
         }
-        if (gate.alloc(sizeof(int)) != cudaSuccess) {
-            return false;
-        }
-        *(volatile int *) gate.host = gate_value;
+        std::fill(std::begin(spin_iter), std::end(spin_iter), GGML_CUDA_AR_SPIN_ITER_MIN);
         for (int i = 0; i < 2; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             if (cudaMalloc(&buf[i], buf_bytes) != cudaSuccess ||
@@ -1321,7 +1302,6 @@ struct ggml_cuda_ar_tuner {
                 CUDA_CHECK(cudaEventDestroy(ev_end[i]));
             }
         }
-        gate.free();
 
         // all work is done, the next AllReduce must not wait for events of a destroyed stream
         p->host_large_read_done_valid = false;
@@ -1349,52 +1329,51 @@ struct ggml_cuda_ar_tuner {
         return (int64_t) (wire_bytes / (bf16 ? sizeof(nv_bfloat16) : sizeof(float)));
     }
 
-    // time per AllReduce in us with the current p->tuning, FLT_MAX on failure
-    float measure(int n_iter, bool warmup) {
+    // GPU time per AllReduce in us with the current p->tuning, FLT_MAX on failure
+    float measure(ggml_cuda_ar_method method, int n_iter, bool warmup) {
         ggml_tensor * t[2] = { &tensors[0], &tensors[1] };
 
-        // not timed: grows the memory pools and lets NCCL connect before the streams are gated
+        // not timed: grows the memory pools and lets NCCL connect
         if (warmup && !ggml_cuda_ar_allreduce(p, backends, t)) {
             return FLT_MAX;
         }
-        cudaStream_t streams[2];
-        for (int i = 0; i < 2; ++i) {
-            ggml_cuda_set_device(p->devices[i]);
-            streams[i] = cuda_ctx(i)->stream();
-            CUDA_CHECK(cudaStreamSynchronize(streams[i]));
-        }
 
-        gate_value++;
-        for (int i = 0; i < 2; ++i) {
-            ggml_cuda_set_device(p->devices[i]);
-            ggml_cuda_ar_gate_kernel<<<1, 1, 0, streams[i]>>>(reinterpret_cast<const int *>(gate.dev), gate_value);
-            CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaEventRecord(ev_start[i], streams[i]));
-        }
-        const int64_t t_start = ggml_time_us();
-        bool ok = true;
-        for (int it = 0; it < n_iter && ok; ++it) {
-            ok = ggml_cuda_ar_allreduce(p, backends, t);
-        }
-        const int64_t t_host = ggml_time_us() - t_start;
-        for (int i = 0; i < 2; ++i) {
-            ggml_cuda_set_device(p->devices[i]);
-            CUDA_CHECK(cudaEventRecord(ev_end[i], streams[i]));
-        }
-        *(volatile int *) gate.host = gate_value;
+        for (;;) {
+            n_measure++;
+            for (int i = 0; i < 2; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                ggml_cuda_ar_spin_kernel<<<1, 1, 0, cuda_ctx(i)->stream()>>>(spin_iter[method]);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaEventRecord(ev_start[i], cuda_ctx(i)->stream()));
+            }
+            bool ok = true;
+            for (int it = 0; it < n_iter && ok; ++it) {
+                ok = ggml_cuda_ar_allreduce(p, backends, t);
+            }
+            // the time is spoiled by gaps if a GPU started the timed work before the host queued all of it
+            bool queued_ahead = true;
+            for (int i = 0; i < 2; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                queued_ahead = queued_ahead && cudaEventQuery(ev_start[i]) == cudaErrorNotReady;
+                CUDA_CHECK(cudaEventRecord(ev_end[i], cuda_ctx(i)->stream()));
+            }
+            (void) cudaGetLastError(); // clear cudaErrorNotReady
 
-        float t_gpu_ms = 0.0f;
-        for (int i = 0; i < 2; ++i) {
-            float ms = 0.0f;
-            CUDA_CHECK(cudaEventSynchronize(ev_end[i]));
-            CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start[i], ev_end[i]));
-            t_gpu_ms = std::max(t_gpu_ms, ms);
+            float t_gpu_ms = 0.0f;
+            for (int i = 0; i < 2; ++i) {
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventSynchronize(ev_end[i]));
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start[i], ev_end[i]));
+                t_gpu_ms = std::max(t_gpu_ms, ms);
+            }
+            if (!ok) {
+                return FLT_MAX;
+            }
+            if (queued_ahead || spin_iter[method] >= GGML_CUDA_AR_SPIN_ITER_MAX) {
+                return 1000.0f*t_gpu_ms / n_iter;
+            }
+            spin_iter[method] *= 2;
         }
-        if (!ok) {
-            return FLT_MAX;
-        }
-        // a slow host is the limit when it cannot queue the work as fast as the GPUs run it
-        return std::max(1000.0f*t_gpu_ms, (float) t_host) / n_iter;
     }
 
     // coordinate descent, starts at the grid of the next smaller class; sets the best grid and returns its time
@@ -1414,7 +1393,7 @@ struct ggml_cuda_ar_tuner {
         auto eval = [&](int bi, int ti) {
             if (t[bi][ti] < 0.0f) {
                 grid = { blocks[bi], threads[ti] };
-                t[bi][ti] = measure(n_iter, warmup);
+                t[bi][ti] = measure(mailbox ? GGML_CUDA_AR_METHOD_KERNEL_P2P : GGML_CUDA_AR_METHOD_KERNEL_HOST, n_iter, warmup);
                 warmup = false;
             }
             return t[bi][ti];
@@ -1518,7 +1497,7 @@ static void ggml_cuda_ar_autotune(ggml_cuda_ar_pipeline * p, ggml_backend_t * ba
     std::string summary;
     for (int c = 0; c < GGML_CUDA_AR_N_CLASSES; ++c) {
         const int64_t t_class = ggml_time_us();
-        const int     n_meas  = tu.gate_value;
+        const int     n_meas  = tu.n_measure;
         const size_t bytes  = GGML_CUDA_AR_CLASS_BYTES[c];
         const int    n_iter = bytes < GGML_CUDA_AR_MAX_BYTES ? 16 : 4;
         tu.set_size(bytes);
@@ -1535,7 +1514,7 @@ static void ggml_cuda_ar_autotune(ggml_cuda_ar_pipeline * p, ggml_backend_t * ba
             if (kernel && c < GGML_CUDA_AR_N_GRID_CLASSES) {
                 t[m] = tu.tune_grid(ggml_cuda_ar_method_is_p2p(method) ? 1 : 0, c, n_iter);
             } else {
-                t[m] = tu.measure(n_iter, true);
+                t[m] = tu.measure(method, n_iter, true);
             }
         }
 
@@ -1555,7 +1534,7 @@ static void ggml_cuda_ar_autotune(ggml_cuda_ar_pipeline * p, ggml_backend_t * ba
 
         const int gc = std::min(c, GGML_CUDA_AR_N_GRID_CLASSES - 1);
         GGML_LOG_DEBUG("%s: %8zu bytes (%d measurements, %.0f ms): kernel-host %.1f us (%dx%d), kernel-p2p %.1f us (%dx%d), copy-host %.1f us, copy-p2p %.1f us, nccl %.1f us\n",
-                       __func__, bytes, tu.gate_value - n_meas, (ggml_time_us() - t_class) / 1000.0,
+                       __func__, bytes, tu.n_measure - n_meas, (ggml_time_us() - t_class) / 1000.0,
                        t[0] == FLT_MAX ? -1.0f : t[0], p->tuning.grid[0][gc].blocks, p->tuning.grid[0][gc].threads,
                        t[1] == FLT_MAX ? -1.0f : t[1], p->tuning.grid[1][gc].blocks, p->tuning.grid[1][gc].threads,
                        t[2] == FLT_MAX ? -1.0f : t[2], t[3] == FLT_MAX ? -1.0f : t[3], t[4] == FLT_MAX ? -1.0f : t[4]);
