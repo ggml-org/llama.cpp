@@ -509,7 +509,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
                 const int k0 = k00 + k01;
                 // The scales of K-quants are small, their product with the src1 scales can be a subnormal FP16 number: multiply in FP32.
-#if defined(GCN) && defined(V_DOT2_F32_F16_AVAILABLE)
+#if defined(V_DOT2_F32_F16_AVAILABLE)
                 const half2 dm = x_dm[i*sram_stride  + k0/QI8_1];
                 const half2 ds = y_ds[j*MMQ_TILE_Y_K + k01/QI8_1];
                 float & acc = sum[j0/nwarps*I/warp_size + i0/warp_size];
@@ -521,7 +521,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const float2 dm = __half22float2(x_dm[i*sram_stride  + k0/QI8_1]);
                 const float2 ds = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
                 sum[j0/nwarps*I/warp_size + i0/warp_size] += sumi*(dm.x*ds.x) + dm.y*ds.y;
-#endif // defined(GCN) && defined(V_DOT2_F32_F16_AVAILABLE)
+#endif // defined(V_DOT2_F32_F16_AVAILABLE)
             }
         }
     }
