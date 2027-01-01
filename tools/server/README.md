@@ -38,12 +38,12 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-t, --threads N` | number of CPU threads to use during generation (default: -1)<br/>(env: LLAMA_ARG_THREADS) |
 | `-tb, --threads-batch N` | number of threads to use during batch and prompt processing (default: same as --threads)<br/>(env: LLAMA_ARG_THREADS_BATCH) |
 | `-C, --cpu-mask M` | CPU affinity mask: arbitrarily long hex. Complements cpu-range (default: "")<br/>(env: LLAMA_ARG_CPU_MASK) |
-| `-Cr, --cpu-range lo-hi` | range of CPUs for affinity. Complements --cpu-mask |
+| `-Cr, --cpu-range lo-hi` | range of CPUs for affinity. Complements --cpu-mask<br/>(env: LLAMA_ARG_CPU_RANGE) |
 | `--cpu-strict <0\|1>` | use strict CPU placement (default: 0) |
 | `--prio N` | set process/thread priority : low(-1), normal(0), medium(1), high(2), realtime(3) (default: 0) |
 | `--poll <0...100>` | use polling level to wait for work (0 - no polling, default: 50) |
 | `-Cb, --cpu-mask-batch M` | CPU affinity mask: arbitrarily long hex. Complements cpu-range-batch (default: same as --cpu-mask)<br/>(env: LLAMA_ARG_CPU_MASK_BATCH) |
-| `-Crb, --cpu-range-batch lo-hi` | ranges of CPUs for affinity. Complements --cpu-mask-batch |
+| `-Crb, --cpu-range-batch lo-hi` | ranges of CPUs for affinity. Complements --cpu-mask-batch<br/>(env: LLAMA_ARG_CPU_RANGE_BATCH) |
 | `--cpu-strict-batch <0\|1>` | use strict CPU placement (default: same as --cpu-strict) |
 | `--prio-batch N` | set process/thread priority : 0-normal, 1-medium, 2-high, 3-realtime (default: 0) |
 | `--poll-batch <0\|1>` | use polling to wait for work (default: same as --poll) |
@@ -267,7 +267,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-threads, -td, --threads-draft N` | number of threads to use during generation (default: same as --threads)<br/>(env: LLAMA_ARG_SPEC_DRAFT_THREADS) |
 | `--spec-draft-threads-batch, -tbd, --threads-batch-draft N` | number of threads to use during batch and prompt processing (default: same as --threads-draft)<br/>(env: LLAMA_ARG_SPEC_DRAFT_THREADS_BATCH) |
 | `--spec-draft-cpu-mask, -Cd, --cpu-mask-draft M` | Draft model CPU affinity mask. Complements cpu-range-draft (default: same as --cpu-mask)<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_MASK) |
-| `--spec-draft-cpu-range, -Crd, --cpu-range-draft lo-hi` | Ranges of CPUs for affinity. Complements --cpu-mask-draft |
+| `--spec-draft-cpu-range, -Crd, --cpu-range-draft lo-hi` | Ranges of CPUs for affinity. Complements --cpu-mask-draft<br/>(env: LLAMA_ARG_SPEC_DRAFT_CPU_RANGE) |
 | `--spec-draft-cpu-strict, --cpu-strict-draft <0\|1>` | Use strict CPU placement for draft model (default: same as --cpu-strict) |
 | `--spec-draft-prio, --prio-draft N` | set draft process/thread priority : 0-normal, 1-medium, 2-high, 3-realtime (default: 0) |
 | `--spec-draft-poll, --poll-draft <0\|1>` | Use polling to wait for draft model work (default: same as --poll) |
