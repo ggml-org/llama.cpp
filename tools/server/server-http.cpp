@@ -840,7 +840,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
 void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
     handlers.emplace(path, handler);
     auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
-        std::string body = req.body;
+        std::string body;
         std::map<std::string, uploaded_file> files;
 
         if (req.is_multipart_form_data()) {
@@ -868,6 +868,8 @@ void server_http_context::post(const std::string & path, const server_http_conte
                     file.content_type,
                 };
             }
+        } else {
+            body = req.body;
         }
 
         server_http_req_ptr request = std::make_unique<server_http_req>(server_http_req{
@@ -875,7 +877,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
             get_headers(req),
             req.path,
             build_query_string(req),
-            body,
+            std::move(body),
             std::move(files),
             req.is_connection_closed
         });

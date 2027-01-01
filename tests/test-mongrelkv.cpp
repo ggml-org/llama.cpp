@@ -36,6 +36,52 @@ namespace {
 
 static int g_failures = 0;
 
+struct scoped_env_var {
+    std::string name;
+    bool        had_orig = false;
+    std::string orig_val;
+
+    explicit scoped_env_var(const char * var_name) : name(var_name) {
+        const char * cur = std::getenv(name.c_str());
+        if (cur != nullptr) {
+            had_orig = true;
+            orig_val = cur;
+        }
+        unset();
+    }
+
+    scoped_env_var(const scoped_env_var &) = delete;
+    scoped_env_var & operator=(const scoped_env_var &) = delete;
+
+    void set(const char * value) const {
+#if defined(_WIN32)
+        (void) _putenv_s(name.c_str(), value ? value : "");
+#else
+        if (value != nullptr) {
+            (void) ::setenv(name.c_str(), value, 1);
+        } else {
+            (void) ::unsetenv(name.c_str());
+        }
+#endif
+    }
+
+    void unset() const {
+#if defined(_WIN32)
+        (void) _putenv_s(name.c_str(), "");
+#else
+        (void) ::unsetenv(name.c_str());
+#endif
+    }
+
+    ~scoped_env_var() {
+        if (had_orig) {
+            set(orig_val.c_str());
+        } else {
+            unset();
+        }
+    }
+};
+
 #define CHECK(cond, msg)                                                                   \
     do {                                                                                   \
         if (!(cond)) {                                                                     \
@@ -752,10 +798,10 @@ static void test_model_compat_and_slot_sched_offset() {
         CHECK(budget.cur_bytes() == 0u, "all leases released -> 0 bytes");
     }
 
-    // mongrelkv_encode_v2 upfront > 256 MiB rejection without encoding + clears out_blob on error
+    // mongrelkv_encode_v2 upfront oversize wire rejection without encoding + clears out_blob on error
     {
         float dummy = 0.0f;
-        // 4 layers * 2 * (n_tokens=400000 * 1 * 512 * 2 B BF16) >> 256 MiB
+        // 4 layers * 2 * (n_tokens=600000 * 1 * 512 * 2 B BF16) = 4.58 GiB >> 3 GiB hard wire ceiling
         std::vector<mongrelkv_layer_encode_input> huge = {
             {5,  512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
             {11, 512, MONGRELKV_QUANT_BF16, &dummy, &dummy},
@@ -764,16 +810,30 @@ static void test_model_compat_and_slot_sched_offset() {
         };
         std::vector<uint8_t> out = { 1, 2, 3 };
         std::string err;
-        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1, 400000u, huge, out, err), "oversized encode must fail upfront");
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1, 600000u, huge, out, err), "oversized encode must fail upfront");
         CHECK(out.empty(), "out_blob must be cleared on encode error");
     }
 
-    // mongrelkv_parse(), mongrelkv_encode_v2(), and mongrelkv_page_store::put() enforce unified 256 MiB MONGRELKV_MAX_DECODED_BYTES ceiling (400) directly AND fast-reject 507 on full store!
+    // mongrelkv_parse(), mongrelkv_encode_v2(), and mongrelkv_page_store::put() enforce unified decoded ceiling (400) directly AND fast-reject 507 on full store!
     {
-        CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
-              "MONGRELKV_MAX_DECODED_BYTES must match normative 256 MiB ceiling");
+        struct limit_reset_guard {
+            ~limit_reset_guard() {
+                mongrelkv_set_limits_override(0u, 0u);
+            }
+        } lim_guard;
 
-        // Build a synthetic int4_g32 blob whose wire size (~42 MB) < 256 MiB while decoded FP32 K+V (4 * 2 * 17000 * 1 * 512 * 4B = 278.5 MB) > 256 MiB!
+        constexpr size_t k_exp_max_blob =
+                sizeof(size_t) >= 8 ? static_cast<size_t>(1024ULL * 1024ULL * 1024ULL)
+                                    : (256u * 1024u * 1024u);
+        constexpr size_t k_exp_max_decoded =
+                sizeof(size_t) >= 8 ? static_cast<size_t>(4096ULL * 1024ULL * 1024ULL)
+                                    : (256u * 1024u * 1024u);
+        CHECK(MONGRELKV_MAX_BLOB_BYTES == k_exp_max_blob,
+              "MONGRELKV_MAX_BLOB_BYTES must match default 1 GiB (64-bit) / 256 MiB (32-bit) ceiling");
+        CHECK(MONGRELKV_MAX_DECODED_BYTES == k_exp_max_decoded,
+              "MONGRELKV_MAX_DECODED_BYTES must match default 4 GiB (64-bit) / 256 MiB (32-bit) ceiling");
+
+        // Build a synthetic int4_g32 blob whose wire size (~39.9 MiB) < 256 MiB while decoded FP32 K+V (4 * 2 * 17000 * 1 * 512 * 4 B = 278,528,000 B = 265.625 MiB) > 256 MiB and < 4 GiB.
         const uint32_t nt = 17000u;
         const uint16_t nh = 1u;
         const uint16_t hd = 512u;
@@ -807,12 +867,83 @@ static void test_model_compat_and_slot_sched_offset() {
             push_u32((uint32_t) scales_len);
             dec_ovf.insert(dec_ovf.end(), 2u * data_len + 2u * scales_len, 0u);
         }
+
         mongrelkv_parsed parsed_ovf;
         std::string err;
-        CHECK(!mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
-              "mongrelkv_parse must reject decoded_bytes > 256 MiB directly");
+        // 1. On 64-bit under default 1 GiB / 4 GiB limits, the 265.625 MiB decoded blob parses cleanly,
+        //    while a > 4 GiB decoded payload (wire < 1 GiB) is rejected upfront across encode, parse, and put().
+        if (sizeof(size_t) >= 8) {
+            mongrelkv_set_limits_override(MONGRELKV_MAX_BLOB_BYTES, MONGRELKV_MAX_DECODED_BYTES);
+            CHECK(mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
+                  "265.625 MiB decoded blob must parse cleanly under default 4 GiB decoded cap");
 
-        // mongrelkv_encode_v2 must also fail upfront when decoded FP32 > 256 MiB even if wire < 256 MiB
+            float dummy4g = 0.0f;
+            // 4 layers * 2 * (270000 * 1 * 512 * 4 B) = 4,423,680,000 B (4.12 GiB) > 4 GiB decoded, while INT4_G32 wire (~593.3 MiB) < 1 GiB.
+            const uint32_t nt_4g = 270000u;
+            std::vector<mongrelkv_layer_encode_input> dec_enc_4g = {
+                {5,  hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+                {11, hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+                {17, hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+                {23, hd, MONGRELKV_QUANT_INT4_G32, &dummy4g, &dummy4g},
+            };
+            std::vector<uint8_t> enc_out_4g;
+            CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, nh, nt_4g, dec_enc_4g, enc_out_4g, err),
+                  "mongrelkv_encode_v2 must reject decoded_bytes > 4 GiB upfront even when wire < 1 GiB");
+            CHECK(err.find("decoded memory budget") != std::string::npos,
+                  "encode > 4 GiB decoded error must report decoded memory budget");
+
+            // Header + layer-0 descriptor declaring layer-0 decoded = 270000 * 4 * 512 * 8 B = 4,423,680,000 B (4.12 GiB) > 4 GiB (44 bytes, zero huge alloc).
+            const uint16_t nh_4g = 4u;
+            const uint32_t l0_data = static_cast<uint32_t>(static_cast<size_t>(nt_4g) * nh_4g * hd / 2u);
+            const uint32_t l0_sc   = static_cast<uint32_t>((static_cast<size_t>(nt_4g) * nh_4g * hd / 32u) * 2u);
+            std::vector<uint8_t> hdr_4g;
+            hdr_4g.reserve(MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES);
+            const uint8_t h4[20] = {
+                'M','K','K','V', 2,0, MONGRELKV_SCOPE_FA_5_11_17_23, 0xFF, 0,0,
+                (uint8_t)(nh_4g & 0xFF), (uint8_t)(nh_4g >> 8),
+                (uint8_t)(nt_4g & 0xFF), (uint8_t)((nt_4g >> 8) & 0xFF), (uint8_t)((nt_4g >> 16) & 0xFF), (uint8_t)((nt_4g >> 24) & 0xFF),
+                4,0, 0,0
+            };
+            hdr_4g.insert(hdr_4g.end(), h4, h4 + 20);
+            auto push4_u16 = [&](uint16_t v) { hdr_4g.push_back((uint8_t)(v & 0xFF)); hdr_4g.push_back((uint8_t)(v >> 8)); };
+            auto push4_u32 = [&](uint32_t v) {
+                hdr_4g.push_back((uint8_t)(v & 0xFF)); hdr_4g.push_back((uint8_t)((v >> 8) & 0xFF));
+                hdr_4g.push_back((uint8_t)((v >> 16) & 0xFF)); hdr_4g.push_back((uint8_t)((v >> 24) & 0xFF));
+            };
+            push4_u16(5u);
+            push4_u16(hd);
+            hdr_4g.push_back(MONGRELKV_QUANT_INT4_G32);
+            hdr_4g.push_back(32u);
+            hdr_4g.push_back(0u);
+            hdr_4g.push_back(0u);
+            push4_u32(l0_data);
+            push4_u32(l0_data);
+            push4_u32(l0_sc);
+            push4_u32(l0_sc);
+
+            err.clear();
+            CHECK(!mongrelkv_parse(hdr_4g.data(), hdr_4g.size(), parsed_ovf, err),
+                  "mongrelkv_parse must reject decoded_bytes > 4 GiB under default cap");
+            CHECK(err.find("decoded memory budget") != std::string::npos,
+                  "parse > 4 GiB decoded error must report decoded memory budget");
+
+            mongrelkv_page_store store_4g(MONGRELKV_DEFAULT_CACHE_BYTES, 4u);
+            std::shared_ptr<const mongrelkv_stored_page> out_p4g;
+            err.clear();
+            const int rc4g = store_4g.put("t1", "ovf_dec_4g", std::move(hdr_4g), out_p4g, err);
+            CHECK(rc4g == 400 && err.find("decoded memory budget") != std::string::npos,
+                  "put() must reject decoded_bytes > 4 GiB with 400");
+            CHECK(store_4g.entry_count() == 0u, "rejected > 4 GiB decoded blob must not enter store");
+        }
+
+        // 2. Under explicit 256 MiB / 256 MiB ceiling, the complete 39.9 MiB wire / 265.625 MiB decoded blob
+        //    must fail closed across mongrelkv_parse, mongrelkv_encode_v2, and mongrelkv_page_store::put().
+        mongrelkv_set_limits_override(256u * 1024u * 1024u, 256u * 1024u * 1024u);
+        err.clear();
+        CHECK(!mongrelkv_parse(dec_ovf.data(), dec_ovf.size(), parsed_ovf, err),
+              "mongrelkv_parse must reject decoded_bytes > active 256 MiB cap directly");
+
+        // mongrelkv_encode_v2 must also fail upfront when decoded FP32 > active cap even if wire < active cap
         float dummy = 0.0f;
         std::vector<mongrelkv_layer_encode_input> dec_enc = {
             {5,  hd, MONGRELKV_QUANT_INT4_G32, &dummy, &dummy},
@@ -822,12 +953,12 @@ static void test_model_compat_and_slot_sched_offset() {
         };
         std::vector<uint8_t> enc_out;
         CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, nh, nt, dec_enc, enc_out, err),
-              "mongrelkv_encode_v2 must reject decoded_bytes > 256 MiB upfront");
+              "mongrelkv_encode_v2 must reject decoded_bytes > active 256 MiB cap upfront");
 
         mongrelkv_page_store store(MONGRELKV_DEFAULT_CACHE_BYTES, 4u);
         std::shared_ptr<const mongrelkv_stored_page> out_p;
         const int rc = store.put("t1", "ovf_dec", std::move(dec_ovf), out_p, err);
-        CHECK(rc == 400, "put() must reject decoded_bytes > MONGRELKV_MAX_DECODED_BYTES with 400");
+        CHECK(rc == 400, "put() must reject decoded_bytes > active decoded cap with 400");
         CHECK(store.entry_count() == 0u, "rejected decoded-oversize blob must not enter store");
     }
     {
@@ -2310,10 +2441,14 @@ static void test_generic_global_scope_8_and_negatives() {
           "MONGRELKV_SCOPE_GENERIC_MLA must have has_local == false");
     CHECK(mongrelkv_scope_has_local(10u),
           "unknown scope_id 10 must fail closed with has_local == true");
-    CHECK(MONGRELKV_MAX_BLOB_BYTES == 256u * 1024u * 1024u,
-          "MONGRELKV_MAX_BLOB_BYTES must remain normative 256 MiB");
-    CHECK(MONGRELKV_MAX_DECODED_BYTES == 256u * 1024u * 1024u,
-          "MONGRELKV_MAX_DECODED_BYTES must remain normative 256 MiB");
+    CHECK(MONGRELKV_MAX_BLOB_BYTES ==
+              (sizeof(size_t) >= 8 ? static_cast<size_t>(1024ULL * 1024ULL * 1024ULL)
+                                   : static_cast<size_t>(256u * 1024u * 1024u)),
+          "MONGRELKV_MAX_BLOB_BYTES must be 1 GiB on 64-bit (256 MiB on 32-bit)");
+    CHECK(MONGRELKV_MAX_DECODED_BYTES ==
+              (sizeof(size_t) >= 8 ? static_cast<size_t>(4096ULL * 1024ULL * 1024ULL)
+                                   : static_cast<size_t>(256u * 1024u * 1024u)),
+          "MONGRELKV_MAX_DECODED_BYTES must be 4 GiB on 64-bit (256 MiB on 32-bit)");
 
     // 1. Positive v2 roundtrips for Gemma 4 30L (26B-A4B), Gemma 4 60L (31B), Gemma 4 E2B, and pure-GQA 48L (Hy-MT3).
     struct generic_case {
@@ -3394,12 +3529,417 @@ static void test_configurable_long_context_limits() {
         }
     } guard;
 
-    mongrelkv_set_limits_override(0u, 0u);
-    CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_MAX_BLOB_BYTES, "default wire cap is 256 MiB");
-    CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES, "default decoded cap is 256 MiB");
-    CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_MAX_BLOB_BYTES, "HTTP payload cap covers default blob cap");
+    // Isolate this test from ambient MongrelKV limit env vars and restore them on exit.
+    scoped_env_var env_long_ctx("LLAMA_MONGRELKV_LONG_CONTEXT");
+    scoped_env_var env_llama_blob("LLAMA_MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var env_fb_blob("MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var env_llama_dec("LLAMA_MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var env_fb_dec("MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var env_http_cap("LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES");
 
-    // Synthetic INT4_G32 scope=9 MLA blob: 27L x 1H x 576D x 5248T gives ~311.35 MiB decoded (> 256 MiB) and ~45.9 MiB wire (< 256 MiB).
+    mongrelkv_set_limits_override(0u, 0u);
+    CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_MAX_BLOB_BYTES, "default wire cap is 1 GiB (64-bit) / 256 MiB (32-bit)");
+    CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES, "default decoded cap is 4 GiB (64-bit) / 256 MiB (32-bit)");
+    CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_MAX_BLOB_BYTES, "HTTP payload cap covers default blob cap");
+    CHECK(mongrelkv_http_payload_max_bytes() >= mongrelkv_max_base64_len(), "HTTP payload cap covers default base64 blob cap");
+    if (sizeof(size_t) >= 8) {
+        CHECK(mongrelkv_max_base64_len() == static_cast<size_t>(1431655768ULL),
+              "exact Base64 length ceiling for 1 GiB default blob must be 1,431,655,768");
+    }
+
+    // 1. Pure parser unit tests for primary > fallback > default precedence & fail-closed validation.
+    {
+        constexpr size_t k_def32 = 128u * 1024u * 1024u;
+        constexpr size_t k_cap32 = 256u * 1024u * 1024u;
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, nullptr, k_def32, k_cap32) == k_def32,
+              "null/null -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("", "", k_def32, k_cap32) == k_def32,
+              "empty/empty -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "1", k_def32, k_cap32) == 1u,
+              "null/1 -> minimum positive 1 byte");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("1", "67108864", k_def32, k_cap32) == 1u,
+              "primary 1 byte wins");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "67108864", k_def32, k_cap32) == 67108864u,
+              "null/valid -> fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("", "67108864", k_def32, k_cap32) == 67108864u,
+              "empty/valid -> fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("33554432", "67108864", k_def32, k_cap32) == 33554432u,
+              "valid/valid -> primary wins");
+        // Invalid non-empty primary must fail safe to default, NEVER falling through to fallback!
+        CHECK(mongrelkv_parse_limit_env_with_fallback("abc", "67108864", k_def32, k_cap32) == k_def32,
+              "non-numeric primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("0", "67108864", k_def32, k_cap32) == k_def32,
+              "zero primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("-1", "67108864", k_def32, k_cap32) == k_def32,
+              "negative primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("+123", "67108864", k_def32, k_cap32) == k_def32,
+              "leading plus primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(" 67108864", "67108864", k_def32, k_cap32) == k_def32,
+              "leading whitespace primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("67108864 ", "67108864", k_def32, k_cap32) == k_def32,
+              "trailing whitespace primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("64MB", "67108864", k_def32, k_cap32) == k_def32,
+              "suffixed primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("18446744073709551615", "67108864", k_def32, k_cap32) == k_cap32,
+              "UINT64_MAX valid decimal clamps to hard_max");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("18446744073709551616", "67108864", k_def32, k_cap32) == k_def32,
+              "UINT64_MAX+1 overflow primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("99999999999999999999999", "67108864", k_def32, k_cap32) == k_def32,
+              "uint64-overflow primary must fail safe to default without fallback");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "bad", k_def32, k_cap32) == k_def32,
+              "invalid fallback -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "+123", k_def32, k_cap32) == k_def32,
+              "leading plus fallback -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "67108864 ", k_def32, k_cap32) == k_def32,
+              "trailing whitespace fallback -> default");
+        CHECK(mongrelkv_parse_limit_env_with_fallback("999999999999999", "67108864", k_def32, k_cap32) == k_cap32,
+              "oversized valid primary clamps to hard_max");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, "999999999999999", k_def32, k_cap32) == k_cap32,
+              "oversized valid fallback clamps to hard_max");
+        CHECK(mongrelkv_parse_limit_env_with_fallback(nullptr, nullptr, k_cap32 + 1024u, k_cap32) == k_cap32,
+              "default > hard_max clamps to hard_max");
+    }
+
+    // 2. End-to-end env var precedence: programmatic override > LLAMA_MONGRELKV_MAX_* > MONGRELKV_MAX_* > LLAMA_MONGRELKV_LONG_CONTEXT=1 > default.
+    {
+        // LLAMA_MONGRELKV_LONG_CONTEXT=1 alone -> 3 GiB / 8 GiB on 64-bit
+        env_long_ctx.set("1");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES,
+              "LLAMA_MONGRELKV_LONG_CONTEXT=1 activates 3 GiB blob cap");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES,
+              "LLAMA_MONGRELKV_LONG_CONTEXT=1 activates 8 GiB decoded cap");
+        if (sizeof(size_t) >= 8) {
+            CHECK(mongrelkv_max_base64_len() == static_cast<size_t>(4294967296ULL),
+                  "exact Base64 ceiling for 3 GiB long-context blob must be 4,294,967,296 (no 32-bit truncation)");
+        }
+        env_long_ctx.unset();
+
+        // Fallback env vars MONGRELKV_MAX_BLOB_BYTES / MONGRELKV_MAX_DECODED_BYTES active when LLAMA_MONGRELKV_MAX_* unset
+        env_fb_blob.set("536870912");   // 512 MiB
+        env_fb_dec.set("2147483648");   // 2 GiB
+        const size_t exp_fb_blob = std::min<size_t>(static_cast<size_t>(536870912ULL), MONGRELKV_HARD_MAX_BLOB_BYTES);
+        const size_t exp_fb_dec  = std::min<size_t>(static_cast<size_t>(2147483648ULL), MONGRELKV_HARD_MAX_DECODED_BYTES);
+        CHECK(mongrelkv_max_blob_bytes() == exp_fb_blob,
+              "MONGRELKV_MAX_BLOB_BYTES fallback applies when LLAMA_MONGRELKV_MAX_BLOB_BYTES is unset");
+        CHECK(mongrelkv_max_decoded_bytes() == exp_fb_dec,
+              "MONGRELKV_MAX_DECODED_BYTES fallback applies when LLAMA_MONGRELKV_MAX_DECODED_BYTES is unset");
+
+        // Empty primary falls back to MONGRELKV_MAX_*
+        env_llama_blob.set("");
+        env_llama_dec.set("");
+        CHECK(mongrelkv_max_blob_bytes() == exp_fb_blob,
+              "empty LLAMA_MONGRELKV_MAX_BLOB_BYTES falls back to MONGRELKV_MAX_BLOB_BYTES");
+        CHECK(mongrelkv_max_decoded_bytes() == exp_fb_dec,
+              "empty LLAMA_MONGRELKV_MAX_DECODED_BYTES falls back to MONGRELKV_MAX_DECODED_BYTES");
+
+        // Primary LLAMA_MONGRELKV_MAX_* takes highest precedence over MONGRELKV_MAX_*
+        env_llama_blob.set("268435456"); // 256 MiB
+        env_llama_dec.set("1073741824"); // 1 GiB
+        const size_t exp_pri_blob = std::min<size_t>(static_cast<size_t>(268435456ULL), MONGRELKV_HARD_MAX_BLOB_BYTES);
+        const size_t exp_pri_dec  = std::min<size_t>(static_cast<size_t>(1073741824ULL), MONGRELKV_HARD_MAX_DECODED_BYTES);
+        CHECK(mongrelkv_max_blob_bytes() == exp_pri_blob,
+              "LLAMA_MONGRELKV_MAX_BLOB_BYTES overrides MONGRELKV_MAX_BLOB_BYTES");
+        CHECK(mongrelkv_max_decoded_bytes() == exp_pri_dec,
+              "LLAMA_MONGRELKV_MAX_DECODED_BYTES overrides MONGRELKV_MAX_DECODED_BYTES");
+
+        // Programmatic override beats LLAMA_MONGRELKV_MAX_*, MONGRELKV_MAX_*, and LLAMA_MONGRELKV_LONG_CONTEXT=1
+        env_long_ctx.set("1");
+        mongrelkv_set_limits_override(64u * 1024u * 1024u, 128u * 1024u * 1024u);
+        CHECK(mongrelkv_max_blob_bytes() == 64u * 1024u * 1024u,
+              "programmatic blob override takes precedence over env vars and LONG_CONTEXT");
+        CHECK(mongrelkv_max_decoded_bytes() == 128u * 1024u * 1024u,
+              "programmatic decoded override takes precedence over env vars and LONG_CONTEXT");
+        mongrelkv_set_limits_override(0u, 0u);
+        env_long_ctx.unset();
+
+        // Invalid primary fails safe to base (default or long-context), NEVER falling through to MONGRELKV_MAX_*
+        env_llama_blob.set("invalid");
+        env_llama_dec.set("0");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_MAX_BLOB_BYTES,
+              "invalid LLAMA_MONGRELKV_MAX_BLOB_BYTES fails safe to default, not fallback");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_MAX_DECODED_BYTES,
+              "zero LLAMA_MONGRELKV_MAX_DECODED_BYTES fails safe to default, not fallback");
+        env_long_ctx.set("1");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES,
+              "invalid LLAMA_MONGRELKV_MAX_BLOB_BYTES with LONG_CONTEXT=1 fails safe to long-context base");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES,
+              "zero LLAMA_MONGRELKV_MAX_DECODED_BYTES with LONG_CONTEXT=1 fails safe to long-context base");
+
+        // Oversized fallback clamps to hard ceilings + HTTP payload scales with fallback blob limit
+        env_long_ctx.unset();
+        env_llama_blob.unset();
+        env_llama_dec.unset();
+        env_fb_blob.set("2147483648"); // 2 GiB
+        if (sizeof(size_t) >= 8) {
+            CHECK(mongrelkv_max_blob_bytes() == static_cast<size_t>(2147483648ULL),
+                  "MONGRELKV_MAX_BLOB_BYTES=2 GiB active on 64-bit");
+            CHECK(mongrelkv_http_payload_max_bytes() >= mongrelkv_max_base64_len(),
+                  "HTTP payload cap scales automatically with MONGRELKV_MAX_BLOB_BYTES");
+        }
+        env_fb_blob.set("999999999999999");
+        env_fb_dec.set("999999999999999");
+        CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_HARD_MAX_BLOB_BYTES,
+              "oversized MONGRELKV_MAX_BLOB_BYTES clamps to hard cap");
+        CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_HARD_MAX_DECODED_BYTES,
+              "oversized MONGRELKV_MAX_DECODED_BYTES clamps to hard cap");
+
+        env_fb_blob.unset();
+        env_fb_dec.unset();
+    }
+
+    // 3. Zero-copy HTTP upload helpers: mongrelkv_byte_buf(std::string&&), base64 upper bound,
+    //    resizable inline budget lease, and view-based pre-copy binary page verification.
+    {
+        // 3a. mongrelkv_byte_buf zero-copy adoption of std::string (heap-allocated > SSO threshold)
+        std::string s(128u, '\x5A');
+        const uint8_t * orig_ptr = reinterpret_cast<const uint8_t *>(s.data());
+        mongrelkv_byte_buf sbuf(std::move(s));
+        CHECK(sbuf.size() == 128u && sbuf.data() == orig_ptr,
+              "mongrelkv_byte_buf(std::string&&) must adopt buffer zero-copy");
+        mongrelkv_byte_buf smoved(std::move(sbuf));
+        CHECK(sbuf.empty() && smoved.size() == 128u && smoved.data() == orig_ptr,
+              "mongrelkv_byte_buf move preserves std::string buffer zero-copy");
+        mongrelkv_byte_buf scopy(smoved);
+        CHECK(scopy.size() == 128u && scopy.data() != orig_ptr &&
+              std::memcmp(scopy.data(), orig_ptr, 128u) == 0,
+              "mongrelkv_byte_buf copy creates independent deep copy");
+        smoved.clear();
+        CHECK(smoved.empty() && smoved.data() == nullptr && smoved.size() == 0u,
+              "mongrelkv_byte_buf::clear resets adopted std::string");
+
+        // 3b. Base64 decoded upper bound exactness & 1 GiB boundary
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("", 0u) == 0u, "empty b64 -> 0");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AA==", 4u) == 1u, "AA== -> 1");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AAA=", 4u) == 2u, "AAA= -> 2");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AAAA", 4u) == 3u, "AAAA -> 3");
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound("AAAA\nAA=", 8u) == 5u, "whitespace b64 upper bound >= actual 4");
+        // Verify exact 1 GiB canonical base64 length (1,431,655,768 ending in "==") computes exact 1 GiB (not +2).
+        const char eq2[4] = { 'A', 'A', '=', '=' };
+        CHECK(mongrelkv_estimate_base64_decoded_upper_bound(eq2, 4u) == 1u, "4-char == exact");
+        if (sizeof(size_t) >= 8) {
+            constexpr size_t k_1g_b64 = static_cast<size_t>(1431655768ULL);
+            constexpr size_t k_1g     = static_cast<size_t>(1024ULL * 1024ULL * 1024ULL);
+            // Check formula directly on a small 8-byte buffer with "==" + large non-multiple / exact ceiling
+            CHECK((k_1g_b64 / 4u) * 3u - 2u == k_1g, "1 GiB base64 == formula exact");
+        }
+
+        // 3c. Resizable inline budget lease (pre-decode acquire -> shrink_to -> RAII release)
+        mongrelkv_inline_budget budget(1000u);
+        std::shared_ptr<mongrelkv_inline_budget::lease_handle> h1, h2;
+        CHECK(budget.try_acquire_resizable(700u, h1) && budget.cur_bytes() == 700u, "acquire 700");
+        CHECK(!budget.try_acquire_resizable(400u, h2) && budget.cur_bytes() == 700u, "over-budget rejected before decode");
+        h1->shrink_to(500u);
+        CHECK(budget.cur_bytes() == 500u, "shrink_to releases excess 200 bytes atomically");
+        h1->shrink_to(600u); // growing ignored
+        CHECK(budget.cur_bytes() == 500u, "shrink_to with larger value is a no-op");
+        CHECK(budget.try_acquire_resizable(400u, h2) && budget.cur_bytes() == 900u, "second acquire fits after shrink");
+        h1.reset();
+        CHECK(budget.cur_bytes() == 400u, "RAII release of shrunk lease restores exact 500 bytes");
+        h2.reset();
+        CHECK(budget.cur_bytes() == 0u, "all leases released -> 0");
+
+        // 3d. mongrelkv_prepare_verified_page_from_view: zero-copy reject (400/409/507) & idempotent 200 + safe owned copy
+        std::vector<float> kv_a(64u, 0.25f);
+        std::vector<float> kv_b(64u, -0.75f);
+        std::vector<mongrelkv_layer_encode_input> la = {
+            { 5, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+            { 11, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+            { 17, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+            { 23, 64, MONGRELKV_QUANT_INT8_G32, kv_a.data(), kv_a.data() },
+        };
+        std::vector<mongrelkv_layer_encode_input> lb = {
+            { 5, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+            { 11, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+            { 17, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+            { 23, 64, MONGRELKV_QUANT_INT8_G32, kv_b.data(), kv_b.data() },
+        };
+        std::vector<uint8_t> blob_a, blob_b;
+        std::string verr;
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1u, 1u, la, blob_a, verr), verr.c_str());
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, 1u, 1u, lb, blob_b, verr), verr.c_str());
+
+        mongrelkv_digest_cache dcache(16u);
+        mongrelkv_page_store   pstore(blob_a.size(), 1u); // fits exactly 1 page!
+        std::shared_ptr<const mongrelkv_stored_page> vp1, stored1, vp_dup, vp_conf, vp_full, vp_bad;
+        int st = 0;
+
+        // Fresh valid page: creates owned copy independent of caller buffer
+        std::vector<uint8_t> scratch_a = blob_a;
+        CHECK(mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", scratch_a.data(), scratch_a.size(),
+                  "", false, 0u, &dcache, &pstore, vp1, st, verr, nullptr, "h1") &&
+              st == 200 && vp1 != nullptr,
+              "fresh binary view verify succeeds");
+        // Poison caller buffer to prove zero dangling pointers in vp1->parsed!
+        std::fill(scratch_a.begin(), scratch_a.end(), 0xFFu);
+        CHECK(vp1->blob.size() == blob_a.size() &&
+              std::memcmp(vp1->blob.data(), blob_a.data(), blob_a.size()) == 0,
+              "verified page owns independent copy of blob");
+        CHECK(vp1->parsed.valid && !vp1->parsed.mkkv.layers.empty() &&
+              vp1->parsed.mkkv.layers[0].k_data >= vp1->blob.data() &&
+              vp1->parsed.mkkv.layers[0].k_data < vp1->blob.data() + vp1->blob.size(),
+              "rebound parsed pointers must point inside owned page->blob");
+        CHECK(pstore.put_verified("t1", "h1", vp1, stored1, verr) == 200 && stored1.get() == vp1.get(),
+              "put_verified admits view-prepared page zero-copy");
+
+        // Idempotent duplicate on FULL store -> pre-check returns exact existing stored1 pointer with zero copy!
+        CHECK(mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_a.data(), blob_a.size(),
+                  "", false, 0u, &dcache, &pstore, vp_dup, st, verr, nullptr, "h1") &&
+              st == 200 && vp_dup.get() == stored1.get(),
+              "idempotent view verify on full store must return existing stored page zero-copy");
+
+        // Different content on same handle -> pre-check rejects 409 without copying!
+        CHECK(!mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_b.data(), blob_b.size(),
+                  "", false, 0u, &dcache, &pstore, vp_conf, st, verr, nullptr, "h1") &&
+              st == 409 && vp_conf == nullptr,
+              "conflicting handle on view verify must return 409");
+
+        // New handle on full store -> pre-check rejects 507 without copying!
+        CHECK(!mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_b.data(), blob_b.size(),
+                  "", false, 0u, &dcache, &pstore, vp_full, st, verr, nullptr, "h2") &&
+              st == 507 && vp_full == nullptr,
+              "over-capacity view verify must return 507");
+
+        // Bad digest pin on existing blob -> must STILL fail 400 (never bypassed by store hit)!
+        CHECK(!mongrelkv_prepare_verified_page_from_view(
+                  nullptr, nullptr, "t1", blob_a.data(), blob_a.size(),
+                  std::string(64u, '0'), false, 0u, &dcache, &pstore, vp_bad, st, verr, nullptr, "h1") &&
+              st == 400 && vp_bad == nullptr,
+              "bad digest pin must fail closed 400 even when identical blob is already cached");
+
+        // 3e. Canonical base64 strict padding validation, zero-slack decoded buffer, and retained_bytes() DoS defense
+        {
+            auto b64_encode = [](const uint8_t * ptr, size_t n) -> std::string {
+                static constexpr char k_tbl[] =
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                out.reserve(((n + 2u) / 3u) * 4u);
+                for (size_t i = 0u; i < n; i += 3u) {
+                    const uint32_t b0 = ptr[i];
+                    const uint32_t b1 = (i + 1u < n) ? ptr[i + 1u] : 0u;
+                    const uint32_t b2 = (i + 2u < n) ? ptr[i + 2u] : 0u;
+                    const uint32_t v  = (b0 << 16u) | (b1 << 8u) | b2;
+                    out.push_back(k_tbl[(v >> 18u) & 0x3Fu]);
+                    out.push_back(k_tbl[(v >> 12u) & 0x3Fu]);
+                    out.push_back((i + 1u < n) ? k_tbl[(v >> 6u) & 0x3Fu] : '=');
+                    out.push_back((i + 2u < n) ? k_tbl[v & 0x3Fu] : '=');
+                }
+                return out;
+            };
+
+            const std::string b64_a = b64_encode(blob_a.data(), blob_a.size());
+            size_t exact_dec = 0u;
+            std::string b64_err;
+            CHECK(mongrelkv_validate_canonical_base64(b64_a.data(), b64_a.size(), MONGRELKV_MAX_BLOB_BYTES, exact_dec, b64_err) &&
+                  exact_dec == blob_a.size(),
+                  "canonical base64 validation must report exact decoded length");
+
+            // Decode valid base64 into exact-sized buffer: retained_bytes() == size() == capacity(), input freed!
+            std::string b64_copy = b64_a;
+            b64_copy.reserve(b64_copy.size() + 65536u); // extra spare capacity on input string
+            mongrelkv_byte_buf dec_buf;
+            CHECK(mongrelkv_decode_base64_to_buf(b64_copy, MONGRELKV_MAX_BLOB_BYTES, dec_buf, b64_err), b64_err.c_str());
+            CHECK(b64_copy.empty(), "mongrelkv_decode_base64_to_buf must release input base64 string on success");
+            CHECK(dec_buf.size() == blob_a.size() &&
+                  dec_buf.capacity() == blob_a.size() &&
+                  dec_buf.retained_bytes() == blob_a.size() &&
+                  std::memcmp(dec_buf.data(), blob_a.data(), blob_a.size()) == 0,
+                  "decoded base64 buffer must retain exact decoded bytes with zero slack");
+
+            // Reject non-canonical trailing '=' padding DoS chains and malformed base64 lengths!
+            std::string padded_dos = b64_a + std::string(4096u, '=');
+            mongrelkv_byte_buf bad_buf;
+            CHECK(!mongrelkv_decode_base64_to_buf(padded_dos, MONGRELKV_MAX_BLOB_BYTES, bad_buf, b64_err) && bad_buf.empty(),
+                  "trailing 4096 '=' padding chain must be rejected fail-closed");
+            const std::vector<std::string> bad_b64_cases = {
+                "",
+                "=",
+                "==",
+                "===",
+                "A===",
+                "AAAA====",
+                "AA====",
+                "AAAA==",
+                "AA=",
+                "AAAAA",
+                "AA=AAA==",
+                b64_a + "====",
+            };
+            for (const auto & bad_in : bad_b64_cases) {
+                std::string tmp = bad_in;
+                CHECK(!mongrelkv_decode_base64_to_buf(tmp, MONGRELKV_MAX_BLOB_BYTES, bad_buf, b64_err) && bad_buf.empty(),
+                      ("invalid/non-canonical base64 must fail closed: " + bad_in).c_str());
+            }
+            // Reject decoded size > max_blob_bytes BEFORE decoding
+            {
+                std::string tmp = b64_a;
+                CHECK(!mongrelkv_decode_base64_to_buf(tmp, blob_a.size() - 1u, bad_buf, b64_err) && bad_buf.empty(),
+                      "base64 payload exceeding max_blob_bytes must fail closed upfront");
+            }
+            // Accept canonical unpadded (AA / AAA), 1-pad (AAA=), 2-pad (AA==), and URL-safe (-_)
+            {
+                std::string s_unpad2 = "AA";
+                std::string s_unpad3 = "AAA";
+                std::string s_url    = "-_8=";
+                mongrelkv_byte_buf b1, b2, b3;
+                CHECK(mongrelkv_decode_base64_to_buf(s_unpad2, 16u, b1, b64_err) && b1.size() == 1u && b1.retained_bytes() == 1u, "unpadded 2-char b64");
+                CHECK(mongrelkv_decode_base64_to_buf(s_unpad3, 16u, b2, b64_err) && b2.size() == 2u && b2.retained_bytes() == 2u, "unpadded 3-char b64");
+                CHECK(mongrelkv_decode_base64_to_buf(s_url, 16u, b3, b64_err) && b3.size() == 2u && b3.retained_bytes() == 2u &&
+                      b3.data()[0] == 0xFBu && b3.data()[1] == 0xFFu, "URL-safe base64");
+            }
+
+            // Defense-in-depth: retained_bytes() accounts for spare vector/string capacity and blocks budget bypass!
+            constexpr size_t k_bloat_cap = 1024u * 1024u; // 1 MiB reserved spare capacity
+            std::string bloated_str;
+            bloated_str.reserve(k_bloat_cap);
+            bloated_str.assign(reinterpret_cast<const char *>(blob_a.data()), blob_a.size());
+            mongrelkv_byte_buf bloated_sbuf(std::move(bloated_str));
+            CHECK(bloated_sbuf.size() == blob_a.size() && bloated_sbuf.retained_bytes() >= k_bloat_cap,
+                  "retained_bytes() must account for oversized std::string spare capacity");
+
+            std::vector<uint8_t> bloated_vec;
+            bloated_vec.reserve(k_bloat_cap);
+            bloated_vec.assign(blob_a.begin(), blob_a.end());
+            mongrelkv_byte_buf bloated_vbuf(std::move(bloated_vec));
+            CHECK(bloated_vbuf.size() == blob_a.size() && bloated_vbuf.retained_bytes() >= k_bloat_cap,
+                  "retained_bytes() must account for oversized std::vector spare capacity");
+
+            // Store with 64 KiB cap (> blob_a.size(), < 1 MiB bloated capacity) must reject bloated page with 507
+            mongrelkv_page_store strict_store(64u * 1024u, 8u);
+            std::shared_ptr<const mongrelkv_stored_page> bloated_page, stored_out;
+            CHECK(mongrelkv_prepare_verified_page(
+                      nullptr, nullptr, "t1", std::move(bloated_sbuf), nullptr,
+                      "", false, 0u, nullptr, bloated_page, verr, nullptr, "bloated_h"),
+                  verr.c_str());
+            CHECK(strict_store.put_verified("t1", "bloated_h", bloated_page, stored_out, verr) == 507 &&
+                  strict_store.entry_count() == 0u && strict_store.total_bytes() == 0u,
+                  "put_verified must charge retained_bytes() and reject 1 MiB-bloated page in 64 KiB store with 507");
+
+            std::vector<uint8_t> bloated_put_vec;
+            bloated_put_vec.reserve(k_bloat_cap);
+            bloated_put_vec.assign(blob_a.begin(), blob_a.end());
+            CHECK(strict_store.put("t1", "bloated_put", std::move(bloated_put_vec), stored_out, verr) == 507 &&
+                  strict_store.entry_count() == 0u && strict_store.total_bytes() == 0u,
+                  "put() must charge retained_bytes() and reject 1 MiB-bloated vector in 64 KiB store with 507");
+
+            // Compact decoded page from mongrelkv_decode_base64_to_buf fits cleanly in the 64 KiB store and erases to 0 bytes!
+            std::shared_ptr<const mongrelkv_stored_page> compact_page;
+            CHECK(mongrelkv_prepare_verified_page(
+                      nullptr, nullptr, "t1", std::move(dec_buf), nullptr,
+                      "", false, 0u, nullptr, compact_page, verr, nullptr, "compact_h"),
+                  verr.c_str());
+            CHECK(strict_store.put_verified("t1", "compact_h", compact_page, stored_out, verr) == 200 &&
+                  strict_store.total_bytes() == blob_a.size(),
+                  "compact decoded page fits within 64 KiB store with exact retained_bytes() accounting");
+            CHECK(strict_store.erase("t1", "compact_h") && strict_store.total_bytes() == 0u,
+                  "erase() must subtract exact retained_bytes() returning total_bytes() to 0");
+        }
+    }
+
+    // Synthetic INT4_G32 scope=9 MLA blob: 27L x 1H x 576D x 5248T gives ~311.35 MiB decoded (> 256 MiB, < 4 GiB) and ~45.9 MiB wire (< 1 GiB).
     constexpr uint32_t T_LONG = 5248u;
     constexpr uint16_t L_LONG = 27u;
     constexpr uint16_t H_LONG = 1u;
@@ -3445,21 +3985,76 @@ static void test_configurable_long_context_limits() {
 
     mongrelkv_parsed parsed;
     std::string err;
-    // Under normative 256 MiB profile -> MUST fail closed
-    CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
-          "311 MiB decoded MLA page must be rejected under default 256 MiB decoded cap");
+    if (sizeof(size_t) >= 8) {
+        // Under default 1 GiB / 4 GiB profile -> 311.35 MiB decoded MLA page parses out of the box!
+        CHECK(mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err), err.c_str());
+        CHECK(parsed.n_tokens == T_LONG && parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "default 4 GiB cap accepts 311 MiB MLA page");
+        CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
+              "default 1-plane decoded bytes exact");
 
-    // Under long-context profile (3 GiB wire / 8 GiB decoded) -> MUST parse & validate cleanly!
+        // Tightening via fallback env MONGRELKV_MAX_DECODED_BYTES=256 MiB -> MUST fail closed!
+        env_fb_dec.set("268435456");
+        CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
+              "311 MiB decoded MLA page must be rejected when MONGRELKV_MAX_DECODED_BYTES=256 MiB");
+        env_fb_dec.unset();
+
+        // 4 GiB -> 8 GiB long-context boundary check (44-byte MLA header+layer0 claiming 4.29 GiB decoded):
+        // layer 0: 2,000,000 * 1 * 576 * 4 B = 4,608,000,000 B (~4.29 GiB) > 4 GiB default, < 8 GiB long-context.
+        constexpr uint32_t T_4G = 2000000u;
+        const uint32_t k4g_len  = static_cast<uint32_t>(static_cast<size_t>(T_4G) * H_LONG * (D_LONG / 2u));
+        const uint32_t ks4g_len = static_cast<uint32_t>(static_cast<size_t>(T_4G) * H_LONG * (D_LONG / 32u) * 2u);
+        std::vector<uint8_t> mla_4g(MONGRELKV_HEADER_BYTES + MONGRELKV_V2_DESC_BYTES, 0u);
+        std::memcpy(mla_4g.data(), "MKKV", 4u);
+        auto p16 = [&](size_t off, uint16_t v) { mla_4g[off] = (uint8_t)(v & 0xFFu); mla_4g[off + 1] = (uint8_t)(v >> 8); };
+        auto p32 = [&](size_t off, uint32_t v) {
+            mla_4g[off] = (uint8_t)(v & 0xFFu); mla_4g[off + 1] = (uint8_t)((v >> 8) & 0xFFu);
+            mla_4g[off + 2] = (uint8_t)((v >> 16) & 0xFFu); mla_4g[off + 3] = (uint8_t)((v >> 24) & 0xFFu);
+        };
+        p16(4, 2u);
+        mla_4g[6] = MONGRELKV_SCOPE_GENERIC_MLA;
+        mla_4g[7] = 0xFFu;
+        p16(10, H_LONG);
+        p32(12, T_4G);
+        p16(16, 1u);
+        p16(20, 0u);
+        p16(22, D_LONG);
+        mla_4g[24] = static_cast<uint8_t>(MONGRELKV_QUANT_INT4_G32);
+        mla_4g[25] = 32u;
+        p32(28, k4g_len);
+        p32(32, 0u);
+        p32(36, ks4g_len);
+        p32(40, 0u);
+
+        err.clear();
+        CHECK(!mongrelkv_parse(mla_4g.data(), mla_4g.size(), parsed, err) &&
+              err.find("decoded memory budget") != std::string::npos,
+              "4.29 GiB decoded MLA page must fail decoded budget under default 4 GiB cap");
+
+        env_long_ctx.set("1");
+        err.clear();
+        CHECK(!mongrelkv_parse(mla_4g.data(), mla_4g.size(), parsed, err) &&
+              err.find("truncated k_data") != std::string::npos,
+              "4.29 GiB decoded MLA page must pass decoded budget under LLAMA_MONGRELKV_LONG_CONTEXT=1 (8 GiB)");
+        env_long_ctx.unset();
+    } else {
+        // On 32-bit (256 MiB default cap) -> 311 MiB decoded MLA page fails closed.
+        CHECK(!mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err),
+              "311 MiB decoded MLA page must be rejected under 32-bit 256 MiB decoded cap");
+    }
+
+    // Under explicit long-context override (3 GiB wire / 8 GiB decoded on 64-bit) -> MUST parse & validate cleanly!
     mongrelkv_set_limits_override(MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES);
     CHECK(mongrelkv_max_blob_bytes() == MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "long-context wire cap active");
     CHECK(mongrelkv_max_decoded_bytes() == MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES, "long-context decoded cap active");
     CHECK(mongrelkv_http_payload_max_bytes() >= MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "HTTP payload cap scales for long context");
     CHECK(mongrelkv_max_base64_len() >= MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES, "base64 len overflow-safe");
 
-    CHECK(mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err), err.c_str());
-    CHECK(parsed.n_tokens == T_LONG && parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "long-context MLA parsed");
-    CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
-          "long-context 1-plane decoded bytes exact");
+    if (sizeof(size_t) >= 8) {
+        CHECK(mongrelkv_parse(long_blob.data(), long_blob.size(), parsed, err), err.c_str());
+        CHECK(parsed.n_tokens == T_LONG && parsed.scope_id == MONGRELKV_SCOPE_GENERIC_MLA, "long-context MLA parsed");
+        CHECK(mongrelkv_decoded_bytes(parsed) == static_cast<size_t>(L_LONG) * T_LONG * H_LONG * D_LONG * sizeof(float),
+              "long-context 1-plane decoded bytes exact");
+    }
 
     // Clamping to hard ceiling on huge overrides
     mongrelkv_set_limits_override(std::numeric_limits<size_t>::max(), std::numeric_limits<size_t>::max());
@@ -6490,6 +7085,15 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "unknown argument: %s\n", cmd.c_str());
         return 2;
     }
+
+    // Isolate all 29 unit test suites from ambient MongrelKV env vars (CLI modes above keep caller env intact).
+    scoped_env_var suite_env_long_ctx("LLAMA_MONGRELKV_LONG_CONTEXT");
+    scoped_env_var suite_env_llama_blob("LLAMA_MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var suite_env_fb_blob("MONGRELKV_MAX_BLOB_BYTES");
+    scoped_env_var suite_env_llama_dec("LLAMA_MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var suite_env_fb_dec("MONGRELKV_MAX_DECODED_BYTES");
+    scoped_env_var suite_env_http_cap("LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES");
+    scoped_env_var suite_env_ws_pool("LLAMA_MONGRELKV_CAPTURE_WORKSPACE_BYTES");
 
     test_v2_roundtrip_and_mixed_quant();
     test_v1_exact_int4_signed_nibbles_and_bf16();

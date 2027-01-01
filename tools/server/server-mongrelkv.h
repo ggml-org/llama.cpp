@@ -23,8 +23,12 @@ constexpr size_t   MONGRELKV_CHSP_FIXED_HEADER_BYTES = 58u;
 constexpr size_t   MONGRELKV_MHSP_FIXED_HEADER_BYTES = 76u;
 constexpr size_t   MONGRELKV_MHSP_LAYER_ROW_BYTES    = 16u;
 constexpr size_t   MONGRELKV_MHSP_INDEXER_RING_ENTRIES = 64u;
-constexpr size_t   MONGRELKV_MAX_BLOB_BYTES    = 256u * 1024u * 1024u;
-constexpr size_t   MONGRELKV_MAX_DECODED_BYTES = 256u * 1024u * 1024u;
+constexpr size_t   MONGRELKV_MAX_BLOB_BYTES =
+        sizeof(size_t) >= 8 ? static_cast<size_t>(1024ULL * 1024ULL * 1024ULL)
+                            : (256u * 1024u * 1024u);
+constexpr size_t   MONGRELKV_MAX_DECODED_BYTES =
+        sizeof(size_t) >= 8 ? static_cast<size_t>(4096ULL * 1024ULL * 1024ULL)
+                            : (256u * 1024u * 1024u);
 constexpr size_t   MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES =
         sizeof(size_t) >= 8 ? static_cast<size_t>(3072ULL * 1024ULL * 1024ULL)
                             : MONGRELKV_MAX_BLOB_BYTES;
@@ -328,15 +332,42 @@ public:
     mongrelkv_byte_buf(const mongrelkv_byte_buf & other);
     mongrelkv_byte_buf & operator=(const mongrelkv_byte_buf & other);
 
-    // Zero-copy adoption of an existing std::vector<uint8_t>.
+    // Zero-copy adoption of an existing std::vector<uint8_t> or std::string (e.g. in-place decoded base64).
     mongrelkv_byte_buf(std::vector<uint8_t> && vec) noexcept;
     mongrelkv_byte_buf & operator=(std::vector<uint8_t> && vec) noexcept;
+    mongrelkv_byte_buf(std::string && str) noexcept;
+    mongrelkv_byte_buf & operator=(std::string && str) noexcept;
 
     void clear() noexcept;
 
-    const uint8_t * data() const noexcept     { return raw_ ? raw_.get() : ((vec_ && !vec_->empty()) ? vec_->data() : nullptr); }
-    size_t          size() const noexcept     { return raw_ ? raw_size_ : (vec_ ? vec_->size() : 0u); }
-    size_t          capacity() const noexcept { return raw_ ? raw_cap_ : (vec_ ? vec_->capacity() : 0u); }
+    const uint8_t * data() const noexcept {
+        if (raw_) {
+            return raw_.get();
+        }
+        if (vec_ && !vec_->empty()) {
+            return vec_->data();
+        }
+        if (str_ && !str_->empty()) {
+            return reinterpret_cast<const uint8_t *>(str_->data());
+        }
+        return nullptr;
+    }
+    size_t          size() const noexcept     { return raw_ ? raw_size_ : (vec_ ? vec_->size() : (str_ ? str_->size() : 0u)); }
+    size_t          capacity() const noexcept { return raw_ ? raw_cap_ : (vec_ ? vec_->capacity() : (str_ ? str_->capacity() : 0u)); }
+    // Total backing capacity currently retained by this buffer (>= size()).
+    // Used for memory-budget and store accounting so spare container capacity cannot bypass byte caps.
+    size_t          retained_bytes() const noexcept {
+        if (raw_) {
+            return raw_cap_;
+        }
+        if (vec_) {
+            return std::max(vec_->size(), vec_->capacity());
+        }
+        if (str_) {
+            return std::max(str_->size(), str_->capacity());
+        }
+        return 0u;
+    }
     bool            empty() const noexcept    { return size() == 0u; }
 
 private:
@@ -351,6 +382,7 @@ private:
     bool                                was_reused_    = false;
     std::weak_ptr<void>                 pool_ref_;
     std::optional<std::vector<uint8_t>> vec_;
+    std::optional<std::string>          str_;
 };
 
 // Release any cached buffers retained in the bounded direct-I/O read buffer pool.
@@ -446,7 +478,7 @@ bool   mongrelkv_model_is_compatible(const struct llama_model * model);
 std::string mongrelkv_model_format_name(const struct llama_model * model, llama_memory_t mem);
 size_t mongrelkv_decoded_bytes(const mongrelkv_parsed & parsed);
 
-// Zero-dequant metadata-only inspection for MKKV, CHSP, and MHSP blobs (header, framing, layer table, MHSP tok_hist SHA-256, and 256 MiB ceiling; zero tensor decoding or full-payload numeric scan).
+// Zero-dequant metadata-only inspection for MKKV, CHSP, and MHSP blobs (header, framing, layer table, MHSP tok_hist SHA-256, and configured blob/decoded ceilings; zero tensor decoding or full-payload numeric scan).
 bool mongrelkv_inspect_metadata(
         const uint8_t * data,
         size_t len,
@@ -475,14 +507,47 @@ size_t mongrelkv_parse_optional_cache_entries_env(
         size_t max_entries = MONGRELKV_MAX_HYDRATED_CACHE_ENTRIES);
 bool   mongrelkv_parse_bool_env(const char * env, bool default_value);
 
+// Strictly parse a positive base-10 byte-limit env var with an optional lower-precedence fallback env var.
+// Precedence: primary_env (if non-null and non-empty) > fallback_env > min(default_bytes, hard_max_bytes).
+// If primary_env is non-empty and invalid (non-digit, zero, or uint64 overflow), it fails safe to
+// min(default_bytes, hard_max_bytes) without falling through to fallback_env. Valid values above
+// hard_max_bytes clamp to hard_max_bytes.
+size_t mongrelkv_parse_limit_env_with_fallback(
+        const char * primary_env,
+        const char * fallback_env,
+        size_t default_bytes,
+        size_t hard_max_bytes) noexcept;
+
 // Runtime-configurable bounded capacity profiles (overflow-safe, fail-closed):
-// - Normative default profile: 256 MiB wire / 256 MiB decoded.
-// - Long-context profile (LLAMA_MONGRELKV_LONG_CONTEXT=1): 3 GiB wire / 8 GiB decoded.
-// - Explicit env overrides: LLAMA_MONGRELKV_MAX_BLOB_BYTES, LLAMA_MONGRELKV_MAX_DECODED_BYTES, LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES (clamped to hard ceilings).
+// - Default profile: 1 GiB wire / 4 GiB decoded on 64-bit (256 MiB / 256 MiB on 32-bit).
+// - Long-context profile (LLAMA_MONGRELKV_LONG_CONTEXT=1): 3 GiB wire / 8 GiB decoded on 64-bit.
+// - Explicit env overrides (clamped to hard ceilings): LLAMA_MONGRELKV_MAX_BLOB_BYTES (fallback: MONGRELKV_MAX_BLOB_BYTES),
+//   LLAMA_MONGRELKV_MAX_DECODED_BYTES (fallback: MONGRELKV_MAX_DECODED_BYTES), LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES.
 size_t mongrelkv_max_blob_bytes();
 size_t mongrelkv_max_decoded_bytes();
 size_t mongrelkv_max_base64_len();
 size_t mongrelkv_http_payload_max_bytes();
+
+// Exact upper bound on decoded byte length for a base64 payload (exact for canonical standard base64,
+// safe upper bound when whitespace is present; overflow-safe).
+size_t mongrelkv_estimate_base64_decoded_upper_bound(const char * b64, size_t len) noexcept;
+
+// Strictly validate RFC 4648 canonical base64 length/padding (at most 2 trailing '=', padded length % 4 == 0,
+// data chars >= 2 and mod 4 != 1, decoded byte count in [1, max_blob_bytes]) and compute exact decoded byte count.
+bool mongrelkv_validate_canonical_base64(
+        const char * b64,
+        size_t len,
+        size_t max_blob_bytes,
+        size_t & out_decoded_bytes,
+        std::string & err);
+
+// Validate and decode a base64 string in one pass directly into an exact-sized uninitialized mongrelkv_byte_buf
+// (retained_bytes() == size(), zero excess base64 capacity retained) and release b64_inout on success.
+bool mongrelkv_decode_base64_to_buf(
+        std::string & b64_inout,
+        size_t max_blob_bytes,
+        mongrelkv_byte_buf & out_buf,
+        std::string & err);
 
 // MLA production precision policy: defaults to false (MLA defaults to int8, permits explicit bf16, and rejects 4-bit/mixed-4-bit extraction and registration unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1 is set).
 bool   mongrelkv_allow_mla_int4();
@@ -968,6 +1033,8 @@ private:
     std::map<meta_key, std::list<lru_entry>::iterator> index_;
 };
 
+class mongrelkv_page_store;
+
 // Single-pass parse + model validation + numeric verification + digest-pin check + digest-cache lookup/insert.
 bool mongrelkv_prepare_verified_page(
         const struct llama_model * model,
@@ -980,6 +1047,27 @@ bool mongrelkv_prepare_verified_page(
         uint32_t expected_crc32,
         mongrelkv_digest_cache * digest_cache,
         std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        std::string & err,
+        mongrelkv_prepare_stats * out_stats = nullptr,
+        const std::string & requested_handle = "");
+
+// Zero-copy pre-storage verification directly over a caller-owned byte span (e.g. HTTP binary request body).
+// Validates tenant/handle/size/digest pins/parse/model/numerics and optionally pre-checks store admission
+// (200 existing idempotent hit, 409 conflict, 507 capacity) BEFORE allocating one right-sized uninitialized
+// buffer copy only when a brand-new verified page will actually be stored.
+bool mongrelkv_prepare_verified_page_from_view(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        const uint8_t * data,
+        size_t len,
+        const std::string & expected_sha256,
+        bool has_expected_crc32,
+        uint32_t expected_crc32,
+        mongrelkv_digest_cache * digest_cache,
+        const mongrelkv_page_store * store_for_precheck,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        int & out_http_status,
         std::string & err,
         mongrelkv_prepare_stats * out_stats = nullptr,
         const std::string & requested_handle = "");
@@ -1256,6 +1344,20 @@ public:
             std::shared_ptr<const mongrelkv_stored_page> & out_page,
             std::string & err);
 
+    // Pre-check store admission before copying a verified binary payload:
+    //   200: identical (tenant_id, handle, sha256, crc32, size) already stored (returned in out_existing)
+    //   409: handle exists for tenant with different digest
+    //   507: capacity exceeded (entries or bytes)
+    //   0:   admissible as a new entry (caller still calls put_verified() atomically under mutex)
+    int check_put_admission(
+            const std::string & tenant_id,
+            const std::string & handle,
+            const std::string & sha256,
+            uint32_t crc32,
+            size_t blob_bytes,
+            std::shared_ptr<const mongrelkv_stored_page> & out_existing,
+            std::string & err) const;
+
     // Admit an already single-pass-verified page into the store (zero redundant parse, numeric scan, or hash).
     int put_verified(
             const std::string & tenant_id,
@@ -1292,11 +1394,44 @@ private:
 // Thread-safe RAII global in-flight byte cap for queued inline mongrel_kv_v2_b64 requests.
 class mongrelkv_inline_budget {
 public:
+    struct lease_handle {
+        std::shared_ptr<std::atomic<size_t>> counter;
+        std::atomic<size_t>                  bytes{0u};
+
+        lease_handle(std::shared_ptr<std::atomic<size_t>> c, size_t b) noexcept
+            : counter(std::move(c)), bytes(b) {}
+
+        ~lease_handle() {
+            const size_t rem = bytes.exchange(0u, std::memory_order_acq_rel);
+            if (rem > 0u && counter) {
+                counter->fetch_sub(rem, std::memory_order_release);
+            }
+        }
+
+        lease_handle(const lease_handle &) = delete;
+        lease_handle & operator=(const lease_handle &) = delete;
+
+        // Atomically release excess leased bytes (e.g. after in-place base64 decode shrinks below upper bound).
+        void shrink_to(size_t new_bytes) noexcept {
+            size_t cur = bytes.load(std::memory_order_acquire);
+            while (new_bytes < cur) {
+                if (bytes.compare_exchange_weak(
+                        cur, new_bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    if (counter) {
+                        counter->fetch_sub(cur - new_bytes, std::memory_order_release);
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
     explicit mongrelkv_inline_budget(size_t max_bytes = MONGRELKV_DEFAULT_CACHE_BYTES)
         : max_bytes_(max_bytes),
           cur_bytes_(std::make_shared<std::atomic<size_t>>(0)) {}
 
     bool try_acquire(size_t bytes, std::shared_ptr<void> & out_lease);
+    bool try_acquire_resizable(size_t bytes, std::shared_ptr<lease_handle> & out_lease);
 
     size_t cur_bytes() const { return cur_bytes_->load(std::memory_order_relaxed); }
     size_t max_bytes() const { return max_bytes_; }

@@ -1,5 +1,6 @@
 #include "server-mongrelkv.h"
 
+#include "base64.hpp"
 #include "vendor/hash/hash.h"
 
 #include <algorithm>
@@ -4731,7 +4732,7 @@ bool mongrelkv_mhsp_parse(
         return false;
     }
 
-    // Decompression-bomb guard: expanded FP32 size must fit in MONGRELKV_MAX_DECODED_BYTES
+    // Decompression-bomb guard: expanded FP32 size must fit in configured decoded ceiling
     size_t exp_total = len;
     if (n_gdn_state_rows > 0u && state_f32_bytes > state_wire_bytes) {
         size_t extra = 0;
@@ -5629,6 +5630,18 @@ void mongrelkv_set_read_fail_after_bytes_override(size_t byte_limit) {
     g_read_fail_after_bytes_override.store(byte_limit, std::memory_order_relaxed);
 }
 
+size_t mongrelkv_parse_limit_env_with_fallback(
+        const char * primary_env,
+        const char * fallback_env,
+        size_t default_bytes,
+        size_t hard_max_bytes) noexcept {
+    const size_t clamped_default = std::min(default_bytes, hard_max_bytes);
+    if (primary_env && primary_env[0] != '\0') {
+        return parse_bounded_limit_env(primary_env, clamped_default, hard_max_bytes);
+    }
+    return parse_bounded_limit_env(fallback_env, clamped_default, hard_max_bytes);
+}
+
 size_t mongrelkv_max_blob_bytes() {
     const size_t ov = g_mkkv_max_blob_override.load(std::memory_order_acquire);
     if (ov > 0u) {
@@ -5636,10 +5649,14 @@ size_t mongrelkv_max_blob_bytes() {
     }
     const bool long_ctx = mongrelkv_parse_bool_env(std::getenv("LLAMA_MONGRELKV_LONG_CONTEXT"), false);
     const size_t base = long_ctx ? MONGRELKV_LONG_CONTEXT_MAX_BLOB_BYTES : MONGRELKV_MAX_BLOB_BYTES;
-    return parse_bounded_limit_env(
-            std::getenv("LLAMA_MONGRELKV_MAX_BLOB_BYTES"),
-            base,
-            MONGRELKV_HARD_MAX_BLOB_BYTES);
+    // Consume each std::getenv() pointer before invoking std::getenv() again (ISO C lifetime rule).
+    const char * primary = std::getenv("LLAMA_MONGRELKV_MAX_BLOB_BYTES");
+    if (primary && primary[0] != '\0') {
+        return mongrelkv_parse_limit_env_with_fallback(
+                primary, nullptr, base, MONGRELKV_HARD_MAX_BLOB_BYTES);
+    }
+    return mongrelkv_parse_limit_env_with_fallback(
+            nullptr, std::getenv("MONGRELKV_MAX_BLOB_BYTES"), base, MONGRELKV_HARD_MAX_BLOB_BYTES);
 }
 
 size_t mongrelkv_max_decoded_bytes() {
@@ -5649,10 +5666,14 @@ size_t mongrelkv_max_decoded_bytes() {
     }
     const bool long_ctx = mongrelkv_parse_bool_env(std::getenv("LLAMA_MONGRELKV_LONG_CONTEXT"), false);
     const size_t base = long_ctx ? MONGRELKV_LONG_CONTEXT_MAX_DECODED_BYTES : MONGRELKV_MAX_DECODED_BYTES;
-    return parse_bounded_limit_env(
-            std::getenv("LLAMA_MONGRELKV_MAX_DECODED_BYTES"),
-            base,
-            MONGRELKV_HARD_MAX_DECODED_BYTES);
+    // Consume each std::getenv() pointer before invoking std::getenv() again (ISO C lifetime rule).
+    const char * primary = std::getenv("LLAMA_MONGRELKV_MAX_DECODED_BYTES");
+    if (primary && primary[0] != '\0') {
+        return mongrelkv_parse_limit_env_with_fallback(
+                primary, nullptr, base, MONGRELKV_HARD_MAX_DECODED_BYTES);
+    }
+    return mongrelkv_parse_limit_env_with_fallback(
+            nullptr, std::getenv("MONGRELKV_MAX_DECODED_BYTES"), base, MONGRELKV_HARD_MAX_DECODED_BYTES);
 }
 
 size_t mongrelkv_max_base64_len() {
@@ -5690,6 +5711,73 @@ size_t mongrelkv_http_payload_max_bytes() {
             std::getenv("LLAMA_MONGRELKV_HTTP_MAX_PAYLOAD_BYTES"),
             def_cap,
             HARD_HTTP_CAP);
+}
+
+size_t mongrelkv_estimate_base64_decoded_upper_bound(const char * b64, size_t len) noexcept {
+    if (!b64 || len == 0u) {
+        return 0u;
+    }
+    const size_t full_groups = (len / 4u) + ((len % 4u) != 0u ? 1u : 0u);
+    if (full_groups > std::numeric_limits<size_t>::max() / 3u) {
+        return std::numeric_limits<size_t>::max();
+    }
+    size_t ub = full_groups * 3u;
+    if ((len % 4u) == 0u && b64[len - 1u] == '=') {
+        --ub;
+        if (len >= 2u && b64[len - 2u] == '=') {
+            --ub;
+        }
+    }
+    return ub;
+}
+
+bool mongrelkv_validate_canonical_base64(
+        const char * b64,
+        size_t len,
+        size_t max_blob_bytes,
+        size_t & out_decoded_bytes,
+        std::string & err) {
+    out_decoded_bytes = 0u;
+    if (!b64 || len == 0u) {
+        err = "base64 payload is empty";
+        return false;
+    }
+    if (max_blob_bytes == 0u) {
+        err = "base64 payload exceeds maximum blob size limit";
+        return false;
+    }
+    // Reject non-canonical trailing '=' chains in O(1) (RFC 4648 allows at most 2 trailing '=' chars).
+    size_t n_eq = 0u;
+    while (n_eq < len && b64[len - 1u - n_eq] == '=') {
+        ++n_eq;
+        if (n_eq > 2u) {
+            err = "invalid base64 padding (more than 2 trailing '=' characters)";
+            return false;
+        }
+    }
+    if (n_eq > 0u && (len % 4u) != 0u) {
+        err = "invalid base64 padded length (must be a multiple of 4)";
+        return false;
+    }
+    const size_t data_chars = len - n_eq;
+    if (data_chars < 2u || (data_chars % 4u) == 1u) {
+        err = "invalid base64 payload length";
+        return false;
+    }
+    const size_t full_quads = data_chars / 4u;
+    const size_t rem        = data_chars % 4u; // 0, 2, or 3
+    const size_t rem_bytes  = (rem == 0u) ? 0u : (rem - 1u);
+    if (full_quads > (std::numeric_limits<size_t>::max() - rem_bytes) / 3u) {
+        err = "base64 decoded size overflow";
+        return false;
+    }
+    const size_t decoded_bytes = full_quads * 3u + rem_bytes;
+    if (decoded_bytes == 0u || decoded_bytes > max_blob_bytes) {
+        err = "base64 payload exceeds maximum blob size limit";
+        return false;
+    }
+    out_decoded_bytes = decoded_bytes;
+    return true;
 }
 
 bool mongrelkv_allow_mla_int4() {
@@ -5791,14 +5879,18 @@ bool mongrelkv_compute_rope_delta_pos(
     return true;
 }
 
-bool mongrelkv_inline_budget::try_acquire(size_t bytes, std::shared_ptr<void> & out_lease) {
+bool mongrelkv_inline_budget::try_acquire_resizable(
+        size_t bytes,
+        std::shared_ptr<lease_handle> & out_lease) {
     out_lease.reset();
-    if (bytes == 0) {
+    if (bytes == 0u) {
         return true;
     }
     if (bytes > max_bytes_) {
         return false;
     }
+    // Allocate handle before CAS so a bad_alloc never leaks cur_bytes_.
+    auto handle = std::make_shared<lease_handle>(cur_bytes_, 0u);
     size_t cur = cur_bytes_->load(std::memory_order_relaxed);
     while (true) {
         if (cur > max_bytes_ - bytes) {
@@ -5808,12 +5900,18 @@ bool mongrelkv_inline_budget::try_acquire(size_t bytes, std::shared_ptr<void> & 
             break;
         }
     }
-    auto counter = cur_bytes_;
-    out_lease = std::shared_ptr<void>(
-            static_cast<void *>(nullptr),
-            [counter, bytes](void *) {
-                counter->fetch_sub(bytes, std::memory_order_release);
-            });
+    handle->bytes.store(bytes, std::memory_order_release);
+    out_lease = std::move(handle);
+    return true;
+}
+
+bool mongrelkv_inline_budget::try_acquire(size_t bytes, std::shared_ptr<void> & out_lease) {
+    out_lease.reset();
+    std::shared_ptr<lease_handle> handle;
+    if (!try_acquire_resizable(bytes, handle)) {
+        return false;
+    }
+    out_lease = std::move(handle);
     return true;
 }
 
@@ -7947,8 +8045,54 @@ struct mongrelkv_byte_buf_io_access {
         return true;
     }
 
+    static bool copy_into_uninit_raw(mongrelkv_byte_buf & buf, const uint8_t * src, size_t n) noexcept {
+        buf.clear();
+        if (n == 0u) {
+            return true;
+        }
+        if (!src) {
+            return false;
+        }
+        std::unique_ptr<uint8_t[]> fresh(new (std::nothrow) uint8_t[n]);
+        if (!fresh) {
+            return false;
+        }
+        std::memcpy(fresh.get(), src, n);
+        buf.raw_           = std::move(fresh);
+        buf.raw_size_      = n;
+        buf.raw_cap_       = n;
+        buf.pool_eligible_ = false;
+        buf.was_reused_    = false;
+        buf.pool_ref_.reset();
+        return true;
+    }
+
+    static void adopt_owned_raw(
+            mongrelkv_byte_buf & buf,
+            std::unique_ptr<uint8_t[]> && raw,
+            size_t n) noexcept {
+        buf.clear();
+        if (raw && n > 0u) {
+            buf.raw_           = std::move(raw);
+            buf.raw_size_      = n;
+            buf.raw_cap_       = n;
+            buf.pool_eligible_ = false;
+            buf.was_reused_    = false;
+            buf.pool_ref_.reset();
+        }
+    }
+
     static uint8_t * mutable_data(mongrelkv_byte_buf & buf) noexcept {
-        return buf.raw_ ? buf.raw_.get() : ((buf.vec_ && !buf.vec_->empty()) ? buf.vec_->data() : nullptr);
+        if (buf.raw_) {
+            return buf.raw_.get();
+        }
+        if (buf.vec_ && !buf.vec_->empty()) {
+            return buf.vec_->data();
+        }
+        if (buf.str_ && !buf.str_->empty()) {
+            return reinterpret_cast<uint8_t *>(&(*buf.str_)[0]);
+        }
+        return nullptr;
     }
 
     static void commit_io(mongrelkv_byte_buf & buf, size_t n) noexcept {
@@ -7961,6 +8105,8 @@ struct mongrelkv_byte_buf_io_access {
             buf.was_reused_ = false;
         } else if (buf.vec_ && n < buf.vec_->size()) {
             buf.vec_->resize(n);
+        } else if (buf.str_ && n < buf.str_->size()) {
+            buf.str_->resize(n);
         }
     }
 
@@ -7972,8 +8118,48 @@ struct mongrelkv_byte_buf_io_access {
         buf.was_reused_    = false;
         buf.pool_ref_.reset();
         buf.vec_.reset();
+        buf.str_.reset();
     }
 };
+
+bool mongrelkv_decode_base64_to_buf(
+        std::string & b64_inout,
+        size_t max_blob_bytes,
+        mongrelkv_byte_buf & out_buf,
+        std::string & err) {
+    out_buf.clear();
+    size_t expected_decoded = 0u;
+    if (!mongrelkv_validate_canonical_base64(
+            b64_inout.data(), b64_inout.size(), max_blob_bytes, expected_decoded, err)) {
+        return false;
+    }
+    std::unique_ptr<uint8_t[]> raw(new (std::nothrow) uint8_t[expected_decoded]);
+    if (!raw) {
+        err = "out of memory allocating decoded base64 blob";
+        return false;
+    }
+    uint8_t * end_ptr = nullptr;
+    try {
+        end_ptr = base64::decode(
+                b64_inout.data(),
+                b64_inout.data() + b64_inout.size(),
+                raw.get(),
+                base64::alphabet::auto_,
+                base64::decoding_behavior::moderate);
+    } catch (const std::exception &) {
+        err = "invalid base64 payload";
+        return false;
+    }
+    const size_t written = static_cast<size_t>(end_ptr - raw.get());
+    if (written != expected_decoded) {
+        err = "invalid base64 payload (decoded size mismatch)";
+        return false;
+    }
+    // Release encoded base64 string capacity immediately so only exact decoded bytes are retained.
+    std::string().swap(b64_inout);
+    mongrelkv_byte_buf_io_access::adopt_owned_raw(out_buf, std::move(raw), written);
+    return true;
+}
 
 mongrelkv_byte_buf::~mongrelkv_byte_buf() {
     release_raw_to_pool();
@@ -7986,13 +8172,15 @@ mongrelkv_byte_buf::mongrelkv_byte_buf(mongrelkv_byte_buf && other) noexcept
       pool_eligible_(other.pool_eligible_),
       was_reused_(other.was_reused_),
       pool_ref_(std::move(other.pool_ref_)),
-      vec_(std::move(other.vec_)) {
+      vec_(std::move(other.vec_)),
+      str_(std::move(other.str_)) {
     other.raw_size_      = 0u;
     other.raw_cap_       = 0u;
     other.pool_eligible_ = false;
     other.was_reused_    = false;
     other.pool_ref_.reset();
     other.vec_.reset();
+    other.str_.reset();
 }
 
 mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(mongrelkv_byte_buf && other) noexcept {
@@ -8007,12 +8195,14 @@ mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(mongrelkv_byte_buf && other) 
     was_reused_    = other.was_reused_;
     pool_ref_      = std::move(other.pool_ref_);
     vec_           = std::move(other.vec_);
+    str_           = std::move(other.str_);
     other.raw_size_      = 0u;
     other.raw_cap_       = 0u;
     other.pool_eligible_ = false;
     other.was_reused_    = false;
     other.pool_ref_.reset();
     other.vec_.reset();
+    other.str_.reset();
     return *this;
 }
 
@@ -8044,6 +8234,7 @@ mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(const mongrelkv_byte_buf & ot
     was_reused_    = false;
     pool_ref_.reset();
     vec_.reset();
+    str_.reset();
     return *this;
 }
 
@@ -8061,6 +8252,7 @@ mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(std::vector<uint8_t> && vec) 
     pool_eligible_ = false;
     was_reused_    = false;
     pool_ref_.reset();
+    str_.reset();
     if (!vec.empty()) {
         if (vec_.has_value()) {
             *vec_ = std::move(vec);
@@ -8069,6 +8261,33 @@ mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(std::vector<uint8_t> && vec) 
         }
     } else {
         vec_.reset();
+    }
+    return *this;
+}
+
+mongrelkv_byte_buf::mongrelkv_byte_buf(std::string && str) noexcept {
+    if (!str.empty()) {
+        str_.emplace(std::move(str));
+    }
+}
+
+mongrelkv_byte_buf & mongrelkv_byte_buf::operator=(std::string && str) noexcept {
+    release_raw_to_pool();
+    raw_.reset();
+    raw_size_      = 0u;
+    raw_cap_       = 0u;
+    pool_eligible_ = false;
+    was_reused_    = false;
+    pool_ref_.reset();
+    vec_.reset();
+    if (!str.empty()) {
+        if (str_.has_value()) {
+            *str_ = std::move(str);
+        } else {
+            str_.emplace(std::move(str));
+        }
+    } else {
+        str_.reset();
     }
     return *this;
 }
@@ -8090,6 +8309,7 @@ void mongrelkv_byte_buf::clear() noexcept {
     was_reused_    = false;
     pool_ref_.reset();
     vec_.reset();
+    str_.reset();
 }
 
 void mongrelkv_release_io_blob_pool() noexcept {
@@ -8844,6 +9064,149 @@ bool mongrelkv_prepare_verified_page(
             out_stats,
             requested_handle,
             nullptr);
+}
+
+bool mongrelkv_prepare_verified_page_from_view(
+        const struct llama_model * model,
+        llama_memory_t mem,
+        const std::string & tenant_id,
+        const uint8_t * data,
+        size_t len,
+        const std::string & expected_sha256,
+        bool has_expected_crc32,
+        uint32_t expected_crc32,
+        mongrelkv_digest_cache * digest_cache,
+        const mongrelkv_page_store * store_for_precheck,
+        std::shared_ptr<const mongrelkv_stored_page> & out_page,
+        int & out_http_status,
+        std::string & err,
+        mongrelkv_prepare_stats * out_stats,
+        const std::string & requested_handle) {
+    out_page.reset();
+    out_http_status = 400;
+    if (out_stats) {
+        *out_stats = {};
+    }
+    if (!mongrelkv_validate_tenant(tenant_id)) {
+        err = "invalid tenant_id";
+        return false;
+    }
+    if (!requested_handle.empty() && !mongrelkv_validate_handle(requested_handle)) {
+        err = "invalid page_handle";
+        return false;
+    }
+    if (!data || len == 0u || len > mongrelkv_max_blob_bytes()) {
+        err = "MongrelKV blob empty or exceeds maximum blob size limit";
+        return false;
+    }
+
+    std::string sha256;
+    uint32_t crc32 = 0u;
+    compute_blob_digests(data, len, sha256, crc32);
+
+    if (!mongrelkv_verify_blob_digests(
+            sha256, crc32, expected_sha256, has_expected_crc32, expected_crc32, err)) {
+        return false;
+    }
+
+    const std::string model_fp = model ? mongrelkv_model_geometry_fingerprint(model, mem) : std::string("nomodel");
+
+    mongrelkv_page_summary summary;
+    bool digest_hit = false;
+    if (digest_cache && digest_cache->lookup(sha256, crc32, len, model_fp, summary)) {
+        digest_hit = true;
+        if (out_stats) {
+            out_stats->digest_cache_hit = true;
+        }
+    } else {
+        // Validate directly over the caller's byte view before allocating any persistent copy.
+        mongrelkv_parsed_bundle tmp_parsed;
+        if (!parse_blob_into_bundle(data, len, tmp_parsed, summary, err)) {
+            return false;
+        }
+        if (out_stats) {
+            out_stats->parse_count += 1u;
+        }
+        if (model != nullptr) {
+            if (!validate_parsed_bundle_for_model(model, mem, tmp_parsed, summary, err)) {
+                return false;
+            }
+        }
+        bool num_ok = false;
+        if (tmp_parsed.format == MONGRELKV_FORMAT_MKKV) {
+            num_ok = mongrelkv_validate_numeric(tmp_parsed.mkkv, err);
+        } else if (tmp_parsed.format == MONGRELKV_FORMAT_CHSP) {
+            num_ok = mongrelkv_chsp_validate_numeric(tmp_parsed.chsp, err);
+        } else {
+            num_ok = mongrelkv_mhsp_validate_numeric(tmp_parsed.mhsp, err);
+        }
+        if (out_stats) {
+            out_stats->numeric_scan_count += 1u;
+        }
+        if (!num_ok) {
+            return false;
+        }
+        if (digest_cache) {
+            digest_cache->insert(sha256, crc32, len, model_fp, summary);
+        }
+    }
+
+    std::string handle = requested_handle;
+    if (handle.empty()) {
+        const std::string prefix = (summary.format == MONGRELKV_FORMAT_CHSP) ? "chsp_" :
+                                   (summary.format == MONGRELKV_FORMAT_MHSP) ? "mhsp_" : "mkkv_";
+        handle = prefix + sha256.substr(0, 32);
+    }
+
+    // Pre-check store admission (idempotent 200 hit, 409 conflict, or 507 full store) BEFORE copying bytes.
+    if (store_for_precheck != nullptr) {
+        std::shared_ptr<const mongrelkv_stored_page> existing;
+        const int pre_rc = store_for_precheck->check_put_admission(
+                tenant_id, handle, sha256, crc32, len, existing, err);
+        if (pre_rc == 200 && existing) {
+            out_page        = std::move(existing);
+            out_http_status = 200;
+            return true;
+        }
+        if (pre_rc == 409 || pre_rc == 507) {
+            out_http_status = pre_rc;
+            return false;
+        }
+    }
+
+    auto page = std::make_shared<mongrelkv_stored_page>();
+    if (!mongrelkv_byte_buf_io_access::copy_into_uninit_raw(page->blob, data, len)) {
+        err             = "out of memory copying verified MongrelKV blob";
+        out_http_status = 507;
+        return false;
+    }
+
+    if (!digest_hit) {
+        // Rebind parsed slice pointers to page->blob's final owned storage (zero dangling pointers to caller's view).
+        mongrelkv_page_summary rebind_summary;
+        if (!parse_blob_into_bundle(page->blob.data(), page->blob.size(), page->parsed, rebind_summary, err)) {
+            return false;
+        }
+    }
+
+    page->tenant_id        = tenant_id;
+    page->handle           = std::move(handle);
+    page->sha256           = std::move(sha256);
+    page->crc32            = crc32;
+    page->crc32_hex        = mongrelkv_crc32_hex(crc32);
+    page->format           = summary.format;
+    page->scope_id         = summary.scope_id;
+    page->n_kv_heads       = summary.n_kv_heads;
+    page->n_tokens         = summary.n_tokens;
+    page->n_layers         = summary.n_layers;
+    page->has_local        = summary.has_local;
+    page->has_recurrent    = summary.has_recurrent;
+    page->decoded_bytes    = summary.decoded_bytes;
+    page->numeric_verified = true;
+    page->model_verified   = (model != nullptr);
+    out_page               = std::move(page);
+    out_http_status        = 200;
+    return true;
 }
 
 mongrelkv_immutable_path_cache::mongrelkv_immutable_path_cache(bool enabled, size_t max_bytes, size_t max_entries)
@@ -11677,13 +12040,15 @@ int mongrelkv_page_store::put(
         return 400;
     }
 
+    const size_t charge_bytes = page->blob.retained_bytes();
+
     // Fast-reject 507 on a full store BEFORE expensive full-blob numeric scan + SHA-256 whenever the request cannot match an existing entry (preserving idempotent 200 & 409).
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const bool store_full =
                 entries_.size() >= max_entries_ ||
-                page->blob.size() > max_bytes_ ||
-                cur_bytes_ > max_bytes_ - page->blob.size();
+                charge_bytes > max_bytes_ ||
+                cur_bytes_ > max_bytes_ - charge_bytes;
         if (store_full) {
             bool could_match_existing = false;
             if (!requested_handle.empty()) {
@@ -11747,17 +12112,46 @@ int mongrelkv_page_store::put(
         return 409;
     }
 
-    if (entries_.size() >= max_entries_ || page->blob.size() > max_bytes_ || cur_bytes_ > max_bytes_ - page->blob.size()) {
+    if (entries_.size() >= max_entries_ || charge_bytes > max_bytes_ || cur_bytes_ > max_bytes_ - charge_bytes) {
         err = "MongrelKV page cache capacity exceeded";
         return 507;
     }
 
     ++generation_;
     page->store_generation = generation_;
-    cur_bytes_ += page->blob.size();
+    cur_bytes_ += charge_bytes;
     entries_.emplace(key, page);
     out_page = page;
     return 200;
+}
+
+int mongrelkv_page_store::check_put_admission(
+        const std::string & tenant_id,
+        const std::string & handle,
+        const std::string & sha256,
+        uint32_t crc32,
+        size_t blob_bytes,
+        std::shared_ptr<const mongrelkv_stored_page> & out_existing,
+        std::string & err) const {
+    out_existing.reset();
+    const auto key = std::make_pair(tenant_id, handle);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it != entries_.end()) {
+        if (mongrelkv_ct_equal(it->second->sha256, sha256) &&
+            it->second->crc32 == crc32 &&
+            it->second->blob.size() == blob_bytes) {
+            out_existing = it->second;
+            return 200;
+        }
+        err = "page_handle already exists for tenant with different content SHA-256";
+        return 409;
+    }
+    if (entries_.size() >= max_entries_ || blob_bytes > max_bytes_ || cur_bytes_ > max_bytes_ - blob_bytes) {
+        err = "MongrelKV page cache capacity exceeded";
+        return 507;
+    }
+    return 0;
 }
 
 int mongrelkv_page_store::put_verified(
@@ -11801,7 +12195,7 @@ int mongrelkv_page_store::put_verified(
         return 409;
     }
 
-    const size_t sz = verified_page->blob.size();
+    const size_t sz = verified_page->blob.retained_bytes();
     if (entries_.size() >= max_entries_ || sz > max_bytes_ || cur_bytes_ > max_bytes_ - sz) {
         err = "MongrelKV page cache capacity exceeded";
         return 507;
@@ -11838,7 +12232,7 @@ int mongrelkv_page_store::put_verified(
         stored_ptr = std::move(copy);
     }
 
-    cur_bytes_ += stored_ptr->blob.size();
+    cur_bytes_ += stored_ptr->blob.retained_bytes();
     entries_.emplace(key, stored_ptr);
     out_page = stored_ptr;
     return 200;
@@ -11866,7 +12260,7 @@ bool mongrelkv_page_store::erase(
     if (it == entries_.end()) {
         return false;
     }
-    cur_bytes_ -= it->second->blob.size();
+    cur_bytes_ -= it->second->blob.retained_bytes();
     entries_.erase(it);
     ++generation_;
     return true;

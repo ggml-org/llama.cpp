@@ -1215,7 +1215,7 @@ public:
 
     bool prepare_verified_mongrelkv_page(
             const std::string & tenant_id,
-            std::vector<uint8_t> && blob,
+            mongrelkv_byte_buf && blob,
             std::shared_ptr<void> inline_lease,
             const std::string & expected_sha256,
             bool has_expected_crc32,
@@ -1234,6 +1234,35 @@ public:
                 expected_crc32,
                 &mkkv_digest_cache,
                 out_page,
+                err,
+                nullptr,
+                requested_handle);
+    }
+
+    bool prepare_verified_mongrelkv_page_from_view(
+            const std::string & tenant_id,
+            const uint8_t * data,
+            size_t len,
+            const std::string & expected_sha256,
+            bool has_expected_crc32,
+            uint32_t expected_crc32,
+            std::shared_ptr<const mongrelkv_stored_page> & out_page,
+            int & out_http_status,
+            std::string & err,
+            const std::string & requested_handle = "") {
+        return mongrelkv_prepare_verified_page_from_view(
+                model_tgt,
+                ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr,
+                tenant_id,
+                data,
+                len,
+                expected_sha256,
+                has_expected_crc32,
+                expected_crc32,
+                &mkkv_digest_cache,
+                &mkkv_store,
+                out_page,
+                out_http_status,
                 err,
                 nullptr,
                 requested_handle);
@@ -6563,31 +6592,41 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         res->error(format_error_response("mongrelkv_v2_b64 must be a non-empty base64 string", ERROR_TYPE_INVALID_REQUEST));
                         return res;
                     }
-                    const std::string b64_2 = data.at("mongrelkv_v2_b64").get<std::string>();
+                    std::string b64_2 = data.at("mongrelkv_v2_b64").get<std::string>();
                     if (has_b1 && b64 != b64_2) {
                         res->error(format_error_response("conflicting mongrel_kv_v2_b64 and mongrelkv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
                         return res;
                     }
-                    b64 = b64_2;
+                    b64 = std::move(b64_2);
                 }
+                const size_t max_blob    = mongrelkv_max_blob_bytes();
                 const size_t max_b64_len = mongrelkv_max_base64_len();
                 if (b64.empty() || b64.size() > max_b64_len) {
                     res->error(format_error_response("mongrel_kv_v2_b64 empty or exceeds maximum encoded size", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                std::string decoded;
-                try {
-                    decoded = base64::decode(b64);
-                } catch (const std::exception &) {
-                    res->error(format_error_response("invalid base64 payload in mongrel_kv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
+                // Strictly validate RFC 4648 canonical padding and exact decoded byte count BEFORE acquiring lease or decoding.
+                size_t exact_decoded = 0u;
+                std::string b64_err;
+                if (!mongrelkv_validate_canonical_base64(b64.data(), b64.size(), max_blob, exact_decoded, b64_err)) {
+                    res->error(format_error_response(b64_err.empty() ? "invalid base64 payload in mongrel_kv_v2_b64" : b64_err, ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                std::vector<uint8_t> blob(decoded.begin(), decoded.end());
-                std::string().swap(decoded);
-                std::shared_ptr<void> inline_lease;
-                if (!ctx_server.mkkv_inline_budget.try_acquire(blob.size(), inline_lease)) {
+                // Pre-check inline memory budget BEFORE allocating decoded storage so over-budget requests fail fast.
+                std::shared_ptr<mongrelkv_inline_budget::lease_handle> inline_lease;
+                if (!ctx_server.mkkv_inline_budget.try_acquire_resizable(exact_decoded, inline_lease)) {
                     res->error(format_error_response("in-flight inline MongrelKV memory budget exceeded; retry later or pre-stage via /v1/mongrelkv/pages", ERROR_TYPE_UNAVAILABLE));
                     return res;
+                }
+                mongrelkv_byte_buf blob;
+                if (!mongrelkv_decode_base64_to_buf(b64, max_blob, blob, b64_err)) {
+                    res->error(format_error_response(b64_err.empty() ? "invalid base64 payload in mongrel_kv_v2_b64" : b64_err, ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                // Defense-in-depth: never shrink lease below actual retained heap capacity of blob.
+                const size_t retained = blob.retained_bytes();
+                if (inline_lease && retained < exact_decoded) {
+                    inline_lease->shrink_to(retained);
                 }
                 // Single-pass parse, model geometry validation, numeric verification, and digest-pin enforcement (with TOCTOU-safe digest cache).
                 std::string merr;
@@ -7312,7 +7351,6 @@ void server_routes::init_routes() {
         std::string expected_sha256;
         bool        has_expected_crc32 = false;
         uint32_t    expected_crc32     = 0;
-        std::vector<uint8_t> blob;
 
         {
             const std::string sha_hdr = get_header_ci("X-MongrelKV-Expected-SHA256");
@@ -7332,16 +7370,44 @@ void server_routes::init_routes() {
             }
         }
 
+        std::shared_ptr<const mongrelkv_stored_page> verified_page;
+        std::string merr;
+
         if (is_binary) {
             req_handle = get_header_ci("X-MongrelKV-Handle");
             if (req_handle.empty()) {
                 req_handle = get_header_ci("X-MongrelKV-Page-Id");
             }
             if (req.body.empty() || req.body.size() > mongrelkv_max_blob_bytes()) {
-                res->error(format_error_response("binary MongrelKV body empty or exceeds 256 MiB limit", ERROR_TYPE_INVALID_REQUEST));
+                res->error(format_error_response("binary MongrelKV body empty or exceeds max blob size limit", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            blob.assign(req.body.begin(), req.body.end());
+            // Validate/hash/pin/model-check/numeric-scan and pre-check store admission directly over req.body
+            // so invalid/duplicate/conflict/over-capacity binary uploads never copy req.body.
+            int prep_status = 400;
+            if (!ctx_server.prepare_verified_mongrelkv_page_from_view(
+                    tenant_id,
+                    reinterpret_cast<const uint8_t *>(req.body.data()),
+                    req.body.size(),
+                    expected_sha256,
+                    has_expected_crc32,
+                    expected_crc32,
+                    verified_page,
+                    prep_status,
+                    merr,
+                    req_handle)) {
+                if (prep_status == 409 || prep_status == 507) {
+                    res->status = prep_status;
+                    res->data = safe_json_to_str({{"error", {
+                        {"code",    prep_status},
+                        {"message", merr.empty() ? "failed to store MongrelKV page" : merr},
+                        {"type",    prep_status == 409 ? "conflict_error" : "insufficient_storage"},
+                    }}});
+                } else {
+                    res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
+                }
+                return res;
+            }
         } else {
             json body;
             try {
@@ -7440,57 +7506,55 @@ void server_routes::init_routes() {
                 res->error(format_error_response("missing mongrel_kv_v2_b64 field", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
+            if (has_b1 && !body.at("mongrel_kv_v2_b64").is_string()) {
+                res->error(format_error_response("mongrel_kv_v2_b64 must be a base64 string", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (has_b2 && !body.at("mongrelkv_v2_b64").is_string()) {
+                res->error(format_error_response("mongrelkv_v2_b64 must be a base64 string", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
             std::string b64;
             if (has_b1) {
-                if (!body.at("mongrel_kv_v2_b64").is_string()) {
-                    res->error(format_error_response("mongrel_kv_v2_b64 must be a base64 string", ERROR_TYPE_INVALID_REQUEST));
-                    return res;
-                }
                 b64 = body.at("mongrel_kv_v2_b64").get<std::string>();
             }
             if (has_b2) {
-                if (!body.at("mongrelkv_v2_b64").is_string()) {
-                    res->error(format_error_response("mongrelkv_v2_b64 must be a base64 string", ERROR_TYPE_INVALID_REQUEST));
-                    return res;
-                }
-                const std::string b64_2 = body.at("mongrelkv_v2_b64").get<std::string>();
+                std::string b64_2 = body.at("mongrelkv_v2_b64").get<std::string>();
                 if (has_b1 && b64 != b64_2) {
                     res->error(format_error_response("conflicting mongrel_kv_v2_b64 and mongrelkv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                b64 = b64_2;
+                b64 = std::move(b64_2);
             }
+            body = json(); // release JSON DOM immediately before in-place decode
+
+            const size_t max_blob    = mongrelkv_max_blob_bytes();
             const size_t max_b64_len = mongrelkv_max_base64_len();
             if (b64.empty() || b64.size() > max_b64_len) {
                 res->error(format_error_response("mongrel_kv_v2_b64 empty or exceeds maximum encoded size", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            std::string decoded;
-            try {
-                decoded = base64::decode(b64);
-            } catch (const std::exception &) {
-                res->error(format_error_response("invalid base64 payload in mongrel_kv_v2_b64", ERROR_TYPE_INVALID_REQUEST));
+            mongrelkv_byte_buf blob;
+            std::string b64_err;
+            if (!mongrelkv_decode_base64_to_buf(b64, max_blob, blob, b64_err)) {
+                res->error(format_error_response(b64_err.empty() ? "invalid base64 payload in mongrel_kv_v2_b64" : b64_err, ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            blob.assign(decoded.begin(), decoded.end());
-            std::string().swap(decoded);
-        }
 
-        // Single-pass parse, model geometry check, numeric validation, digest-pin enforcement, and store admission.
-        std::shared_ptr<const mongrelkv_stored_page> verified_page;
-        std::string merr;
-        if (!ctx_server.prepare_verified_mongrelkv_page(
-                tenant_id,
-                std::move(blob),
-                nullptr,
-                expected_sha256,
-                has_expected_crc32,
-                expected_crc32,
-                verified_page,
-                merr,
-                req_handle)) {
-            res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
-            return res;
+            // Single-pass parse, model geometry check, numeric validation, digest-pin enforcement, and store admission.
+            if (!ctx_server.prepare_verified_mongrelkv_page(
+                    tenant_id,
+                    std::move(blob),
+                    nullptr,
+                    expected_sha256,
+                    has_expected_crc32,
+                    expected_crc32,
+                    verified_page,
+                    merr,
+                    req_handle)) {
+                res->error(format_error_response(merr.empty() ? "invalid MongrelKV payload" : merr, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
         }
 
         std::shared_ptr<const mongrelkv_stored_page> stored;
