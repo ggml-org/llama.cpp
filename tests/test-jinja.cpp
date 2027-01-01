@@ -1726,6 +1726,29 @@ static void test_filters(testing & t) {
         "fallback"
     );
 
+    test_template(t, "default on string with keyword arguments",
+        "{{ ''|default(default_value='fallback', boolean=true) }}|{{ ''|default(boolean=true, default_value='fallback') }}|{{ 'actual'|default(default_value='fallback', boolean=true) }}|[{{ ''|default(boolean=true) }}]",
+        json::object(),
+        "fallback|fallback|actual|[]"
+    );
+
+    test_template(t, "default on string with undefined fallback",
+        "{{ ''|default(y, true) is undefined }}",
+        json::object(),
+        "True"
+    );
+
+    test_template(t, "default via map with keyword arguments",
+        "{{ ['a', '']|map('default', default_value='X', boolean=true)|join(',') }}",
+        json::object(),
+        "a,X"
+    );
+
+    test_template_error(t, "default rejects unexpected keyword argument",
+        "{{ 'a'|default('fallback', bogus=true) }}",
+        "unexpected keyword argument"
+    );
+
     test_template(t, "tojson ensure_ascii=true",
         "{{ data|tojson(ensure_ascii=true) }}",
         {{"data", "\u2713"}},

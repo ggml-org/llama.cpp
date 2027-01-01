@@ -513,6 +513,7 @@ static value select_or_reject(const func_args & args) {
 }
 
 static value default_value(const func_args & args) {
+    args.ensure_kwargs({"default_value", "boolean"});
     args.ensure_count(1, 3);
     value val         = args.get_pos(0);
     value val_default = args.get_kwarg_or_pos("default_value", 1, mk_val<value_string>(""));
@@ -1200,22 +1201,7 @@ const func_builtins & value_string_t::get_builtins() const {
             args.ensure_vals<value_string>();
             return mk_val<value_string>(args.get_pos(0)->as_string());
         }},
-        {"default", [](const func_args & args) -> value {
-            value input = args.get_pos(0);
-            if (!is_val<value_string>(input)) {
-                throw raised_exception("default() first argument must be a string");
-            }
-            value default_val = mk_val<value_string>("");
-            if (args.count() > 1 && !args.get_pos(1)->is_undefined()) {
-                default_val = args.get_pos(1);
-            }
-            value boolean_val = args.get_kwarg_or_pos("boolean", 2); // undefined == false
-            if (input->is_undefined() || (boolean_val->as_bool() && !input->as_bool())) {
-                return default_val;
-            } else {
-                return input;
-            }
-        }},
+        {"default", default_value},
         {"slice", [](const func_args & args) -> value {
             auto input = args.get_pos(0);
             args.ensure_val<value_string>(input);
