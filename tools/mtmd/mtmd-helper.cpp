@@ -418,8 +418,11 @@ static std::vector<float> resample_sinc(const std::vector<float> & pcm, int rate
     return out;
 }
 
+static constexpr int32_t MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS = 3600;
+
 // returns true if the buffer is a valid audio file
-static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono, bool use_sinc = false) {
+static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int target_sampler_rate, std::vector<float> & pcmf32_mono,
+                                  bool use_sinc) {
     ma_result result;
     const int channels = 1;
     // 0: the source rate, resampled below
@@ -435,6 +438,19 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
     ma_uint64 frames_read;
     result = ma_decoder_get_length_in_pcm_frames(&decoder, &frame_count);
     if (result != MA_SUCCESS) {
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
+
+    const int32_t output_rate = (int32_t) decoder.outputSampleRate;
+    if (output_rate <= 0) {
+        ma_decoder_uninit(&decoder);
+        return false;
+    }
+    const int32_t limit_seconds = MTMD_HELPER_DEFAULT_AUDIO_MAX_SECONDS;
+    // the resampler rounds the output length up by one frame
+    if (frame_count > (ma_uint64) limit_seconds * (ma_uint64) output_rate + 1) {
+        LOG_ERR("%s: audio is longer than the limit of %d s\n", __func__, limit_seconds);
         ma_decoder_uninit(&decoder);
         return false;
     }
@@ -475,6 +491,11 @@ static bool decode_audio_from_buf(const unsigned char * buf_in, size_t len, int 
 
 std::vector<float> mtmd_helper_resample_sinc(const std::vector<float> & pcm, int32_t rate, int32_t target) {
     return audio_helpers::resample_sinc(pcm, rate, target);
+}
+
+bool mtmd_helper_decode_audio(const unsigned char * buf, size_t len, int32_t target_rate,
+                              std::vector<float> & pcmf32, bool use_sinc) {
+    return audio_helpers::decode_audio_from_buf(buf, len, target_rate, pcmf32, use_sinc);
 }
 
 struct mtmd_helper_resampler {
