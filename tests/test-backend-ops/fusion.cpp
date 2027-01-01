@@ -427,6 +427,25 @@ struct test_norm_mul_add : public test_case {
         return out;
     }
 };
+
+// After the two adds the row alternates between 64 +/- 1/32.
+struct test_norm_mul_add_offset : public test_norm_mul_add {
+    test_norm_mul_add_offset() : test_norm_mul_add(GGML_TYPE_F32, { 1024, 2, 1, 1 }) {}
+
+    std::string vars() override { return test_norm_mul_add::vars() + ",offset=64"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<float> data(ggml_nelements(ggml_get_tensor(ctx, "a")));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = 63.0f + (i % 2 ? -1.0f : 1.0f) / 32.0f;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "a"), data.data(), 0, data.size() * sizeof(float));
+        init_tensor_uniform(ggml_get_tensor(ctx, "w"), 1.0f, 1.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "b"), 0.0f, 0.0f);
+    }
+};
+
 // GGML_OP_NORM/RMS_NORM + GGML_OP_SCALE
 struct test_norm_scale : public test_case {
     const ggml_type type;
@@ -4680,6 +4699,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
         test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {n, 1, 1, 1}, 1e-6f, false));
     }
+    test_cases.emplace_back(new test_norm_mul_add_offset());
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 1025, 2, 3, 2 }, 1e-5f, false, true));
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 8192, 1, 1, 1 }, 1e-5f, false, true));
     for (uint32_t n : { 768, 1024, 1280 }) {
