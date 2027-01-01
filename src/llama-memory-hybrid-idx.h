@@ -46,7 +46,7 @@ public:
     const layer_filter_cb & filter_attn_mmap = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
-    ~llama_memory_hybrid_idx();
+    ~llama_memory_hybrid_idx() noexcept override;
 
     //
     // llama_memory_i

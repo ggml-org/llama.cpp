@@ -2449,13 +2449,26 @@ int32_t llama_memory_recurrent::restore_hydrated_part(
     return 0;
 }
 
+llama_memory_recurrent::~llama_memory_recurrent() noexcept {
+    uploader.abort_and_sync();
+    downloader.abort_and_sync();
+    if (uploader.has_unconfirmed_dma() || downloader.has_unconfirmed_dma()) {
+        release_device_buffers_for_unconfirmed_dma();
+    }
+}
+
+void llama_memory_recurrent::release_device_buffers_for_unconfirmed_dma() noexcept {
+    ctxs_bufs.release_all_buffers();
+}
+
 int32_t llama_memory_recurrent::validate_hybrid_extract(
         llama_seq_id seq_id,
         llama_pos pos_start,
         uint32_t n_tokens,
         const llama_recurrent_layer_mut_view * req_layers,
         uint32_t n_layers,
-        uint32_t * out_data_row) const {
+        uint32_t * out_data_row,
+        std::vector<llama_memory_byte_range> * out_dst_ranges) const {
     if (!supports_hybrid_recurrent()) {
         LLAMA_LOG_ERROR("%s: recurrent memory does not support hybrid state extraction\n", __func__);
         return -1;
@@ -2496,9 +2509,23 @@ int32_t llama_memory_recurrent::validate_hybrid_extract(
     const uint32_t exp_r_elems = hparams.n_embd_r();
     const uint32_t exp_s_elems = hparams.n_embd_s();
     const uint32_t exp_p_elems = hparams.ple_conv_state();
+    if ((size_t) exp_r_elems > std::numeric_limits<size_t>::max() / sizeof(float) ||
+        (size_t) exp_s_elems > std::numeric_limits<size_t>::max() / sizeof(float) ||
+        (size_t) exp_p_elems > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return -1;
+    }
+    const size_t exp_r_bytes = (size_t) exp_r_elems * sizeof(float);
+    const size_t exp_s_bytes = (size_t) exp_s_elems * sizeof(float);
+    const size_t exp_p_bytes = (size_t) exp_p_elems * sizeof(float);
+
+    std::vector<llama_memory_byte_range> local_ranges;
+    auto & dst_ranges = out_dst_ranges ? *out_dst_ranges : local_ranges;
+    if (!out_dst_ranges) {
+        dst_ranges.reserve(std::min<size_t>(n_layers, 256u) * 3u);
+    }
 
     std::unordered_set<uint32_t> seen_layers;
-    seen_layers.reserve(n_layers);
+    seen_layers.reserve(std::min<size_t>(n_layers, 256u));
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
         if (!owns_layer(lv.layer_idx)) {
@@ -2514,9 +2541,16 @@ int32_t llama_memory_recurrent::validate_hybrid_extract(
         if ((int64_t) data_row >= r_l[il]->ne[1] || (int64_t) data_row >= s_l[il]->ne[1]) {
             return -1;
         }
+        if (!llama_memory_append_writable_range(dst_ranges, lv.r_f32, exp_r_bytes) ||
+            !llama_memory_append_writable_range(dst_ranges, lv.s_f32, exp_s_bytes)) {
+            return -1;
+        }
         const bool has_ple_layer = (p_l[il] != nullptr);
         if (has_ple_layer) {
             if (lv.p_elems != exp_p_elems || !lv.p_f32 || (int64_t) data_row >= p_l[il]->ne[1]) {
+                return -1;
+            }
+            if (!llama_memory_append_writable_range(dst_ranges, lv.p_f32, exp_p_bytes)) {
                 return -1;
             }
         } else {
@@ -2524,6 +2558,10 @@ int32_t llama_memory_recurrent::validate_hybrid_extract(
                 return -1;
             }
         }
+    }
+    if (!out_dst_ranges && !llama_memory_ranges_pairwise_disjoint(dst_ranges)) {
+        LLAMA_LOG_ERROR("%s: overlapping caller recurrent output buffers are unsupported\n", __func__);
+        return -1;
     }
 
     if (out_data_row) {
@@ -2554,7 +2592,22 @@ int32_t llama_memory_recurrent::seq_extract_hybrid(
     const uint32_t p_ch     = n_win_p > 0 ? p_elems / n_win_p : 0;
     const bool     replay   = rs_replay;
 
-    std::vector<uint8_t> staging;
+    llama_pinned_download_ring & dl = ext_downloader ? *ext_downloader : downloader;
+    if (!ext_downloader) {
+        dl.reset_batch_stats();
+    }
+
+    bool committed = false;
+    struct dl_guard {
+        llama_pinned_download_ring * dl;
+        bool own;
+        bool & committed;
+        ~dl_guard() noexcept {
+            if (own && !committed) {
+                dl->abort_and_sync();
+            }
+        }
+    } guard { &dl, !ext_downloader, committed };
 
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
@@ -2566,54 +2619,55 @@ int32_t llama_memory_recurrent::seq_extract_hybrid(
         const size_t  r_row_bytes = r_tensor->nb[1];
         const ggml_type rt = r_tensor->type;
         float * r_dst = lv.r_f32;
-        auto conv_r = [rt, r_ne0, r_elems, n_taps, conv_dim, replay, r_dst](const uint8_t * src) -> bool {
-            std::vector<float> work_f32((size_t) r_ne0);
-            if (!rs_convert_to_f32(rt, src, work_f32.data(), r_ne0)) {
-                return false;
-            }
-            if (!replay) {
-                // ggml [conv_dim, n_taps] -> canonical [n_taps, conv_dim]
-                for (uint32_t tap = 0; tap < n_taps; ++tap) {
-                    for (uint32_t ch = 0; ch < conv_dim; ++ch) {
-                        r_dst[(size_t) tap * conv_dim + ch] = work_f32[(size_t) ch * n_taps + tap];
+        if (!dl.download_1d_tiled(
+                r_tensor,
+                (size_t) data_row * r_row_bytes,
+                r_row_bytes,
+                1u,
+                [rt, r_ne0, r_elems, n_taps, conv_dim, replay, r_dst](const uint8_t * src, size_t, size_t) -> bool {
+                    std::vector<float> work_f32((size_t) r_ne0);
+                    if (!rs_convert_to_f32(rt, src, work_f32.data(), r_ne0)) {
+                        return false;
                     }
-                }
-            } else {
-                // rs_replay stores [n_taps + n_pend, conv_dim] (channel fastest); first n_taps rows are committed window
-                std::memcpy(r_dst, work_f32.data(), (size_t) r_elems * sizeof(float));
-            }
-            return true;
-        };
-        bool cb_err = false;
-        if (!(ext_downloader && ext_downloader->enqueue_1d(r_tensor, (size_t) data_row * r_row_bytes, r_row_bytes, conv_r, &cb_err))) {
-            if (cb_err) {
-                return -1;
-            }
-            staging.resize(r_row_bytes);
-            ggml_backend_tensor_get(r_tensor, staging.data(), (size_t) data_row * r_row_bytes, r_row_bytes);
-            if (!conv_r(staging.data())) {
-                return -1;
-            }
+                    if (!replay) {
+                        // ggml [conv_dim, n_taps] -> canonical [n_taps, conv_dim]
+                        for (uint32_t tap = 0; tap < n_taps; ++tap) {
+                            for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+                                r_dst[(size_t) tap * conv_dim + ch] = work_f32[(size_t) ch * n_taps + tap];
+                            }
+                        }
+                    } else {
+                        // rs_replay stores [n_taps + n_pend, conv_dim] (channel fastest); first n_taps rows are committed window
+                        std::memcpy(r_dst, work_f32.data(), (size_t) r_elems * sizeof(float));
+                    }
+                    return true;
+                })) {
+            return -1;
         }
 
-        // 2. Read recurrent state s_l[il]
+        // 2. Read recurrent state s_l[il] (range-splittable in block-aligned units)
         ggml_tensor * s_tensor = s_l[il];
         const size_t s_row_bytes = ggml_row_size(s_tensor->type, s_elems);
         const ggml_type st = s_tensor->type;
+        const size_t s_blck = (size_t) ggml_blck_size(st);
+        const size_t s_unit_bytes = ggml_type_size(st);
+        if (s_blck == 0u || s_unit_bytes == 0u || (s_elems % s_blck) != 0u) {
+            return -1;
+        }
+        const size_t s_n_units = (size_t) s_elems / s_blck;
+        if (s_n_units * s_unit_bytes != s_row_bytes) {
+            return -1;
+        }
         float * s_dst = lv.s_f32;
-        auto conv_s = [st, s_elems, s_dst](const uint8_t * src) -> bool {
-            return rs_convert_to_f32(st, src, s_dst, s_elems);
-        };
-        cb_err = false;
-        if (!(ext_downloader && ext_downloader->enqueue_1d(s_tensor, (size_t) data_row * s_row_bytes, s_row_bytes, conv_s, &cb_err))) {
-            if (cb_err) {
-                return -1;
-            }
-            staging.resize(s_row_bytes);
-            ggml_backend_tensor_get(s_tensor, staging.data(), (size_t) data_row * s_row_bytes, s_row_bytes);
-            if (!conv_s(staging.data())) {
-                return -1;
-            }
+        if (!dl.download_1d_tiled(
+                s_tensor,
+                (size_t) data_row * s_row_bytes,
+                s_unit_bytes,
+                s_n_units,
+                [st, s_blck, s_dst](const uint8_t * tile_src, size_t u_start, size_t u_count) -> bool {
+                    return rs_convert_to_f32(st, tile_src, s_dst + u_start * s_blck, (int64_t) (u_count * s_blck));
+                })) {
+            return -1;
         }
 
         // 3. Read PLE conv state p_l[il] if present
@@ -2623,36 +2677,39 @@ int32_t llama_memory_recurrent::seq_extract_hybrid(
             const size_t  p_row_bytes = p_tensor->nb[1];
             const ggml_type pt = p_tensor->type;
             float * p_dst = lv.p_f32;
-            auto conv_p = [pt, p_ne0, p_elems, n_win_p, p_ch, replay, p_dst](const uint8_t * src) -> bool {
-                std::vector<float> work_f32((size_t) p_ne0);
-                if (!rs_convert_to_f32(pt, src, work_f32.data(), p_ne0)) {
-                    return false;
-                }
-                if (!replay) {
-                    for (uint32_t tap = 0; tap < n_win_p; ++tap) {
-                        for (uint32_t ch = 0; ch < p_ch; ++ch) {
-                            p_dst[(size_t) tap * p_ch + ch] = work_f32[(size_t) ch * n_win_p + tap];
+            if (!dl.download_1d_tiled(
+                    p_tensor,
+                    (size_t) data_row * p_row_bytes,
+                    p_row_bytes,
+                    1u,
+                    [pt, p_ne0, p_elems, n_win_p, p_ch, replay, p_dst](const uint8_t * src, size_t, size_t) -> bool {
+                        std::vector<float> work_f32((size_t) p_ne0);
+                        if (!rs_convert_to_f32(pt, src, work_f32.data(), p_ne0)) {
+                            return false;
                         }
-                    }
-                } else {
-                    std::memcpy(p_dst, work_f32.data(), (size_t) p_elems * sizeof(float));
-                }
-                return true;
-            };
-            cb_err = false;
-            if (!(ext_downloader && ext_downloader->enqueue_1d(p_tensor, (size_t) data_row * p_row_bytes, p_row_bytes, conv_p, &cb_err))) {
-                if (cb_err) {
-                    return -1;
-                }
-                staging.resize(p_row_bytes);
-                ggml_backend_tensor_get(p_tensor, staging.data(), (size_t) data_row * p_row_bytes, p_row_bytes);
-                if (!conv_p(staging.data())) {
-                    return -1;
-                }
+                        if (!replay) {
+                            for (uint32_t tap = 0; tap < n_win_p; ++tap) {
+                                for (uint32_t ch = 0; ch < p_ch; ++ch) {
+                                    p_dst[(size_t) tap * p_ch + ch] = work_f32[(size_t) ch * n_win_p + tap];
+                                }
+                            }
+                        } else {
+                            std::memcpy(p_dst, work_f32.data(), (size_t) p_elems * sizeof(float));
+                        }
+                        return true;
+                    })) {
+                return -1;
             }
         }
     }
 
+    if (!ext_downloader) {
+        if (!dl.finish()) {
+            return -1;
+        }
+    }
+
+    committed = true;
     return 0;
 }
 

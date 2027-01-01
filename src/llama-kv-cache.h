@@ -123,7 +123,7 @@ public:
                  const char *   mmap_dir = nullptr,
         const layer_filter_cb & filter_mmap = nullptr);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache() noexcept override;
 
     // the K/V of layer il are in the file-backed host buffer
     bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
@@ -202,6 +202,13 @@ public:
     size_t   last_sparse_upload_sync_transfer_count()      const { return uploader.last_sync_transfer_count(); }
     size_t   last_sparse_upload_direct_pinned_tile_count() const { return uploader.last_direct_pinned_tile_count(); }
     bool     has_sparse_upload_pinned_ring(uint32_t layer_idx, llama_seq_id seq_id) const;
+    size_t   last_sparse_download_sync_count()             const { return downloader.last_sync_count(); }
+    size_t   last_sparse_download_async_transfer_count()   const { return downloader.last_async_transfer_count(); }
+    size_t   last_sparse_download_sync_transfer_count()    const { return downloader.last_sync_transfer_count(); }
+    size_t   last_sparse_download_max_threads()            const { return downloader.last_flush_max_threads(); }
+    size_t   last_sparse_download_slice_count()            const { return downloader.last_flush_slice_count(); }
+    bool     has_sparse_download_pinned_buf(uint32_t layer_idx, llama_seq_id seq_id) const;
+    size_t   sparse_download_buf_capacity(uint32_t layer_idx, llama_seq_id seq_id) const;
     uint64_t sparse_inject_validate_calls()                const { return sparse_inject_validate_count.load(std::memory_order_relaxed); }
     uint64_t sparse_idx_inject_validate_calls()            const { return sparse_idx_inject_validate_count.load(std::memory_order_relaxed); }
 
@@ -400,7 +407,8 @@ private:
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
             bool allow_ple_tok_hist,
-            std::vector<uint32_t> * out_pos_cells = nullptr) const;
+            std::vector<uint32_t> * out_pos_cells = nullptr,
+            std::vector<llama_memory_byte_range> * out_dst_ranges = nullptr) const;
     int32_t seq_extract_sparse_kv_ex(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -490,7 +498,9 @@ private:
             uint32_t exp_idx_dim,
             uint32_t exp_kpool,
             llama_pos seq_stale_pos,
-            std::vector<uint32_t> * out_pos_cells = nullptr) const;
+            std::vector<uint32_t> * out_pos_cells = nullptr,
+            std::vector<llama_memory_byte_range> * out_dst_ranges = nullptr) const;
+    void release_device_buffers_for_unconfirmed_dma() noexcept;
     int32_t seq_extract_sparse_idx(
             llama_seq_id seq_id,
             llama_pos pos_start,

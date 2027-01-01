@@ -28,7 +28,7 @@ public:
                          bool   rs_replay,
         const layer_filter_cb & filter);
 
-    ~llama_memory_recurrent() = default;
+    ~llama_memory_recurrent() noexcept override;
 
     //
     // llama_memory_i
@@ -176,7 +176,9 @@ private:
             uint32_t n_tokens,
             const llama_recurrent_layer_mut_view * req_layers,
             uint32_t n_layers,
-            uint32_t * out_data_row = nullptr) const;
+            uint32_t * out_data_row = nullptr,
+            std::vector<llama_memory_byte_range> * out_dst_ranges = nullptr) const;
+    void release_device_buffers_for_unconfirmed_dma() noexcept;
     int32_t seq_extract_hybrid(
             llama_seq_id seq_id,
             llama_pos pos_start,
@@ -211,7 +213,8 @@ private:
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 
-    mutable llama_pinned_upload_ring uploader;
+    mutable llama_pinned_upload_ring   uploader;
+    mutable llama_pinned_download_ring downloader;
     mutable std::atomic<uint64_t> hybrid_inject_validate_count{0};
     std::vector<float>     inject_work_f32;
     std::vector<uint8_t>   inject_staging;

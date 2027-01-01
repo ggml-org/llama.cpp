@@ -41,7 +41,7 @@ public:
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr);
 
-    ~llama_memory_hybrid_iswa() = default;
+    ~llama_memory_hybrid_iswa() noexcept override;
 
     //
     // llama_memory_i

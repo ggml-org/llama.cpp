@@ -48,7 +48,7 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share);
 
-    ~llama_kv_cache_iswa() = default;
+    ~llama_kv_cache_iswa() noexcept override;
 
     //
     // llama_memory_i
@@ -192,7 +192,9 @@ private:
             llama_token * out_tok_hist,
             uint32_t n_tok_hist,
             bool allow_mrope_1d,
-            bool allow_ple_tok_hist) const;
+            bool allow_ple_tok_hist,
+            std::vector<llama_memory_byte_range> * out_dst_ranges = nullptr) const;
+    void release_device_buffers_for_unconfirmed_dma() noexcept;
 
     int32_t seq_extract_sparse_kv_ex(
             llama_seq_id seq_id,

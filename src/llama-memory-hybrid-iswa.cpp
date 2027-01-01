@@ -65,6 +65,19 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
             : filter_recr
     )) {}
 
+llama_memory_hybrid_iswa::~llama_memory_hybrid_iswa() noexcept {
+    uploader.abort_and_sync();
+    downloader.abort_and_sync();
+    if (uploader.has_unconfirmed_dma() || downloader.has_unconfirmed_dma()) {
+        if (mem_attn) {
+            mem_attn->release_device_buffers_for_unconfirmed_dma();
+        }
+        if (mem_recr) {
+            mem_recr->release_device_buffers_for_unconfirmed_dma();
+        }
+    }
+}
+
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
         balloc.split_reset();
@@ -362,21 +375,30 @@ int32_t llama_memory_hybrid_iswa::seq_extract_hybrid_state(
         return -1;
     }
 
+    std::vector<llama_memory_byte_range> dst_ranges;
+    dst_ranges.reserve(
+            std::min<size_t>(state->n_kv_layers, 256u) * 2u +
+            std::min<size_t>(state->n_recr_layers, 256u) * 3u +
+            (state->tok_hist ? 1u : 0u));
     if (state->n_kv_layers > 0 || state->tok_hist != nullptr) {
         const int32_t rc = mem_attn->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
     }
     if (state->n_recr_layers > 0) {
         const int32_t rc = mem_recr->validate_hybrid_extract(seq_id, pos_start, n_tokens,
-                state->recr_layers, state->n_recr_layers, nullptr);
+                state->recr_layers, state->n_recr_layers, nullptr, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
+    }
+    if (!llama_memory_ranges_pairwise_disjoint(dst_ranges)) {
+        LLAMA_LOG_ERROR("%s: overlapping caller output buffers across hybrid iSWA components are unsupported\n", __func__);
+        return -1;
     }
 
     downloader.reset_batch_stats();

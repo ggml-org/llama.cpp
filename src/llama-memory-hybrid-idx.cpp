@@ -554,19 +554,25 @@ int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
 
     const auto & hp = get_hparams();
 
-    // Phase 1: preflight across all requested sub-caches before mutating any caller output buffer.
+    // Phase 1: preflight across all requested sub-caches & cross-component writable output disjointness.
+    std::vector<llama_memory_byte_range> dst_ranges;
+    dst_ranges.reserve(
+            std::min<size_t>(state->n_kv_layers, 256u) * 2u +
+            std::min<size_t>(state->n_recr_layers, 256u) * 3u +
+            std::min<size_t>(state->n_idx_layers, 256u) * 3u +
+            (state->tok_hist ? 1u : 0u));
     if (state->n_kv_layers > 0 || state->tok_hist != nullptr) {
         const int32_t rc = get_mem_attn()->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
                 state->kv_layers, state->n_kv_layers,
                 state->tok_hist, state->n_tok_hist,
-                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, nullptr);
+                /*allow_mrope_1d=*/true, /*allow_ple_tok_hist=*/true, nullptr, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
     }
     if (state->n_recr_layers > 0) {
         const int32_t rc = get_mem_recr()->validate_hybrid_extract(seq_id, pos_start, n_tokens,
-                state->recr_layers, state->n_recr_layers, nullptr);
+                state->recr_layers, state->n_recr_layers, nullptr, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
@@ -574,10 +580,14 @@ int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
     if (state->n_idx_layers > 0) {
         const int32_t rc = mem_idx->validate_sparse_idx_extract(seq_id, pos_start, n_tokens,
                 state->idx_layers, state->n_idx_layers,
-                hp.indexer_head_size, hp.indexer_kpool, mem_idx_stale[seq_id], nullptr);
+                hp.indexer_head_size, hp.indexer_kpool, mem_idx_stale[seq_id], nullptr, &dst_ranges);
         if (rc != 0) {
             return rc;
         }
+    }
+    if (!llama_memory_ranges_pairwise_disjoint(dst_ranges)) {
+        LLAMA_LOG_ERROR("%s: overlapping caller output buffers across hybrid_idx components are unsupported\n", __func__);
+        return -1;
     }
 
     // Phase 2: extract requested buffers through a shared pinned download ring with a single synchronize.
@@ -585,7 +595,11 @@ int32_t llama_memory_hybrid_idx::seq_extract_hybrid_state(
     if (state->n_kv_layers > 0 && get_mem_attn()->get_n_layers() > 0) {
         const auto & kv_l0 = get_mem_attn()->layers[0];
         if (!kv_l0.k_stream.empty() && kv_l0.k_stream[0]) {
-            downloader.reserve_for_tensor(kv_l0.k_stream[0], llama_pinned_download_ring::MAX_BUF_BYTES);
+            bool reserve_cb_err = false;
+            downloader.reserve_for_tensor(kv_l0.k_stream[0], llama_pinned_download_ring::MAX_BUF_BYTES, &reserve_cb_err);
+            if (reserve_cb_err) {
+                return -1;
+            }
         }
     }
     bool committed = false;
@@ -819,7 +833,16 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 
 }
 
-llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+llama_memory_hybrid_idx::~llama_memory_hybrid_idx() noexcept {
+    // Drain base shared DMA rings before destroying derived mem_idx tensor buffers.
+    uploader.abort_and_sync();
+    downloader.abort_and_sync();
+    if (uploader.has_unconfirmed_dma() || downloader.has_unconfirmed_dma()) {
+        if (mem_idx) {
+            mem_idx->release_device_buffers_for_unconfirmed_dma();
+        }
+    }
+}
 
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
     GGML_ASSERT(kpool_lay != nullptr);

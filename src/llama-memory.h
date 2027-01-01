@@ -52,6 +52,17 @@ struct llama_memory_bufs {
 
     bool empty() const { return bufs.empty(); }
 
+    // Relinquish ownership of all ggml contexts and backend buffers without freeing them.
+    // Used on teardown only if an async DMA ring failed synchronization persistently,
+    // preventing device-side DMA use-after-free.
+    void release_all_buffers() noexcept {
+        for (auto & [ctx, buf] : bufs) {
+            (void) buf.release();
+            (void) ctx.release();
+        }
+        bufs.clear();
+    }
+
     auto begin()       { return bufs.begin(); }
     auto end()         { return bufs.end();   }
     auto begin() const { return bufs.begin(); }
@@ -406,6 +417,7 @@ public:
     size_t last_direct_pinned_tile_count() const { return batch_direct_pinned_tiles; }
     bool   has_pinned_ring_for(ggml_tensor * tensor);
     size_t slot_capacity_for(ggml_tensor * tensor);
+    bool   has_unconfirmed_dma() const noexcept;
 
 private:
     struct ring_slot {
@@ -444,12 +456,16 @@ private:
     size_t batch_direct_pinned_tiles = 0;
 };
 
-// Reusable pinned host staging buffer for batched async D2H tensor downloads with a single synchronize per flush.
+// Reusable pinned host staging buffer for batched async D2H tensor downloads with a single synchronize per flush
+// and byte-aware parallel range-sliced conversion across worker threads.
 class llama_pinned_download_ring {
 public:
     static constexpr size_t DEFAULT_BUF_BYTES =  16u * 1024u * 1024u;
     static constexpr size_t MAX_BUF_BYTES     = 128u * 1024u * 1024u;
     static constexpr size_t ALIGN_BYTES       =  64u;
+
+    using tiled_1d_fn_t = std::function<bool(const uint8_t * src, size_t row_start, size_t row_count)>;
+    using tiled_2d_fn_t = std::function<bool(const uint8_t * src, size_t src_stride, size_t row_start, size_t row_count)>;
 
     llama_pinned_download_ring() = default;
     ~llama_pinned_download_ring() noexcept;
@@ -459,7 +475,7 @@ public:
 
     void reset_batch_stats();
 
-    bool reserve_for_tensor(const ggml_tensor * tensor, size_t total_hint_bytes);
+    bool reserve_for_tensor(const ggml_tensor * tensor, size_t total_hint_bytes, bool * out_callback_error = nullptr);
 
     bool enqueue_1d(
             const ggml_tensor * tensor,
@@ -477,39 +493,135 @@ public:
             std::function<bool(const uint8_t *)> on_complete,
             bool * out_callback_error = nullptr);
 
+    // Enqueue async 1D/2D D2H transfers whose conversion callbacks can be split across independent
+    // row ranges on flush. `src` always points to `row_start`; for 2D, `src_stride >= row_bytes`.
+    bool enqueue_1d_tiled(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t row_bytes,
+            size_t n_rows,
+            tiled_1d_fn_t on_tile,
+            bool * out_callback_error = nullptr);
+
+    bool enqueue_2d_tiled(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            tiled_2d_fn_t on_tile,
+            bool * out_callback_error = nullptr);
+
+    // Full-path range-splittable 1D/2D download + conversion:
+    //   1. Enqueues async D2H into pinned download buffer on async GPU backends (<= MAX_BUF_BYTES).
+    //   2. Reads directly in parallel from aligned contiguous plain-CPU tensors with zero staging copy.
+    //   3. Falls back safely to tiled synchronous reads + parallel slice conversion using staging
+    //      bounded by max(DEFAULT_BUF_BYTES [16 MiB], row_bytes); oversized single-row staging
+    //      (> DEFAULT_BUF_BYTES) is released immediately after the call completes.
+    bool download_1d_tiled(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t row_bytes,
+            size_t n_rows,
+            tiled_1d_fn_t on_tile);
+
+    bool download_2d_tiled(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            tiled_2d_fn_t on_tile);
+
     bool finish();
     void abort_and_sync() noexcept;
 
     size_t last_sync_count()           const { return batch_sync_count; }
     size_t last_async_transfer_count() const { return batch_async_transfers; }
+    size_t last_sync_transfer_count()  const { return batch_sync_transfers; }
+    size_t last_flush_max_threads()    const { return batch_flush_max_threads; }
+    size_t last_flush_slice_count()    const { return batch_flush_slice_count; }
+    bool   has_pinned_buf_for(const ggml_tensor * tensor);
+    size_t buf_capacity_for(const ggml_tensor * tensor);
+    size_t fallback_staging_capacity() const { return fallback_staging.capacity(); }
+    bool   has_unconfirmed_dma() const noexcept;
 
 private:
     struct pending_op {
-        const uint8_t *                      ptr = nullptr;
-        std::function<bool(const uint8_t *)> fn;
+        const uint8_t *                      ptr       = nullptr;
+        size_t                               nbytes    = 0;
+        size_t                               row_bytes = 0;
+        size_t                               n_rows    = 0;
+        bool                                 is_2d     = false;
+        std::function<bool(const uint8_t *)> legacy_fn;
+        tiled_1d_fn_t                        tiled_1d_fn;
+        tiled_2d_fn_t                        tiled_2d_fn;
+    };
+
+    struct work_slice {
+        size_t op_idx    = 0;
+        size_t row_start = 0;
+        size_t row_count = 0;
     };
 
     struct device_buf {
-        ggml_backend_dev_t      dev     = nullptr;
+        ggml_backend_dev_t      dev               = nullptr;
         ggml_backend_ptr        backend; // destroyed after buf
         ggml_backend_buffer_ptr buf;
-        uint8_t *               ptr     = nullptr;
-        size_t                  cap     = 0;
-        size_t                  used    = 0;
-        bool                    probed  = false;
-        bool                    usable  = false;
-        bool                    touched = false;
+        uint8_t *               ptr               = nullptr;
+        size_t                  cap               = 0;
+        size_t                  used              = 0;
+        size_t                  failed_grow_floor = std::numeric_limits<size_t>::max();
+        bool                    probed            = false;
+        bool                    usable            = false;
+        bool                    touched           = false;
+        bool                    sync_failed       = false;
         std::vector<pending_op> ops;
+        std::vector<pending_op> flush_ops; // reusable flush buffer preserving capacity
     };
 
     device_buf * resolve_buf(const ggml_tensor * tensor);
-    bool         ensure_capacity(device_buf & db, size_t needed);
+    bool         ensure_capacity(device_buf & db, size_t needed, bool * out_callback_error = nullptr);
     bool         flush_device(device_buf & db);
+    bool         enqueue_1d_tiled_impl(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t row_bytes,
+            size_t n_rows,
+            tiled_1d_fn_t & on_tile,
+            bool * out_callback_error);
+    bool         enqueue_2d_tiled_impl(
+            const ggml_tensor * tensor,
+            size_t src_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            tiled_2d_fn_t & on_tile,
+            bool * out_callback_error);
+    bool         run_1d_tiled_parallel(
+            const uint8_t * tile_base,
+            size_t row_bytes,
+            size_t base_row_start,
+            size_t tile_rows,
+            const tiled_1d_fn_t & on_tile);
+    bool         run_2d_tiled_parallel(
+            const uint8_t * tile_base,
+            size_t row_bytes,
+            size_t src_stride,
+            size_t base_row_start,
+            size_t tile_rows,
+            const tiled_2d_fn_t & on_tile);
 
     std::map<ggml_backend_dev_t, std::unique_ptr<device_buf>> bufs;
+    std::vector<work_slice> flush_slices; // reusable slice buffer preserving capacity
+    std::vector<uint8_t> fallback_staging;
+    bool in_callback = false;
 
-    size_t batch_sync_count      = 0;
-    size_t batch_async_transfers = 0;
+    size_t batch_sync_count        = 0;
+    size_t batch_async_transfers   = 0;
+    size_t batch_sync_transfers    = 0;
+    size_t batch_flush_max_threads = 0;
+    size_t batch_flush_slice_count = 0;
 };
 
 struct llama_kv_hydrated_layer {
@@ -596,6 +708,21 @@ void llama_memory_copy_tensors_n(
         const ggml_tensor * const * srcs,
         ggml_tensor * const * dsts,
         size_t n_tensors);
+
+struct llama_memory_byte_range {
+    uintptr_t lo = 0u;
+    uintptr_t hi = 0u;
+};
+
+// Append a writable destination interval [ptr, ptr + nbytes) with checked non-null and
+// uintptr_t wrap validation. Returns false on null non-empty pointer or address overflow.
+bool llama_memory_append_writable_range(
+        std::vector<llama_memory_byte_range> & ranges,
+        const void * ptr,
+        size_t nbytes);
+
+// Verify all recorded writable byte ranges are pairwise disjoint (O(N log N) sort + sweep).
+bool llama_memory_ranges_pairwise_disjoint(std::vector<llama_memory_byte_range> & ranges);
 
 enum class llama_inject_validation : uint8_t {
     REQUIRED     = 0,

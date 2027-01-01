@@ -496,6 +496,23 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
     return 0;
 }
 
+llama_kv_cache_iswa::~llama_kv_cache_iswa() noexcept {
+    uploader.abort_and_sync();
+    downloader.abort_and_sync();
+    if (uploader.has_unconfirmed_dma() || downloader.has_unconfirmed_dma()) {
+        release_device_buffers_for_unconfirmed_dma();
+    }
+}
+
+void llama_kv_cache_iswa::release_device_buffers_for_unconfirmed_dma() noexcept {
+    if (kv_base) {
+        kv_base->release_device_buffers_for_unconfirmed_dma();
+    }
+    if (kv_swa) {
+        kv_swa->release_device_buffers_for_unconfirmed_dma();
+    }
+}
+
 int32_t llama_kv_cache_iswa::validate_sparse_extract_ex(
         llama_seq_id seq_id,
         llama_pos pos_start,
@@ -505,7 +522,8 @@ int32_t llama_kv_cache_iswa::validate_sparse_extract_ex(
         llama_token * out_tok_hist,
         uint32_t n_tok_hist,
         bool allow_mrope_1d,
-        bool allow_ple_tok_hist) const {
+        bool allow_ple_tok_hist,
+        std::vector<llama_memory_byte_range> * out_dst_ranges) const {
     if (!supports_sparse_kv_ex(allow_mrope_1d, allow_ple_tok_hist) || n_tokens == 0 || pos_start < 0) {
         return -1;
     }
@@ -543,11 +561,16 @@ int32_t llama_kv_cache_iswa::validate_sparse_extract_ex(
         }
     }
 
-    // Preflight-validate both sub-caches before mutating any caller output buffer.
+    // Preflight-validate both sub-caches & cross-cache disjoint writable outputs before mutating any caller buffer.
+    std::vector<llama_memory_byte_range> local_ranges;
+    auto & dst_ranges = out_dst_ranges ? *out_dst_ranges : local_ranges;
+    if (!out_dst_ranges) {
+        dst_ranges.reserve(std::min<size_t>(n_layers, 256u) * 2u + (out_tok_hist ? 1u : 0u));
+    }
     if (!base_layers.empty() || out_tok_hist != nullptr) {
         const int32_t vrc = kv_base->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
                 base_layers.empty() ? nullptr : base_layers.data(), (uint32_t) base_layers.size(),
-                out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr);
+                out_tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, &dst_ranges);
         if (vrc != 0) {
             return vrc;
         }
@@ -555,10 +578,14 @@ int32_t llama_kv_cache_iswa::validate_sparse_extract_ex(
     if (!swa_layers.empty()) {
         const int32_t vrc = kv_swa->validate_sparse_extract_ex(seq_id, pos_start, n_tokens,
                 swa_layers.data(), (uint32_t) swa_layers.size(),
-                nullptr, 0, allow_mrope_1d, allow_ple_tok_hist, nullptr);
+                nullptr, 0, allow_mrope_1d, allow_ple_tok_hist, nullptr, &dst_ranges);
         if (vrc != 0) {
             return vrc;
         }
+    }
+    if (!out_dst_ranges && !llama_memory_ranges_pairwise_disjoint(dst_ranges)) {
+        LLAMA_LOG_ERROR("%s: overlapping caller output buffers across base/SWA caches are unsupported\n", __func__);
+        return -1;
     }
 
     return 0;

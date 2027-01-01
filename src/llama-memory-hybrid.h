@@ -45,7 +45,7 @@ public:
                const char * attn_mmap_dir = nullptr,
     const layer_filter_cb & filter_attn_mmap = nullptr);
 
-    ~llama_memory_hybrid() = default;
+    ~llama_memory_hybrid() noexcept override;
 
     //
     // llama_memory_i
@@ -134,17 +134,18 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
-protected:
-    const llama_hparams & get_hparams() const { return hparams; }
-
-    mutable llama_pinned_upload_ring uploader;
-    mutable llama_pinned_download_ring downloader;
-
 private:
     const llama_hparams & hparams;
 
     const std::unique_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+protected:
+    const llama_hparams & get_hparams() const { return hparams; }
+
+    // Declared after mem_attn/mem_recr so C++ destroys the shared DMA rings before tensor owners.
+    mutable llama_pinned_upload_ring uploader;
+    mutable llama_pinned_download_ring downloader;
 };
 
 class llama_memory_hybrid_context : public llama_memory_context_i {
