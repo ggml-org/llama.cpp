@@ -208,7 +208,7 @@ def main() -> None:
     writer = gguf.GGUFWriter(args.output, arch=arch, endianess=reader.endianess)
 
     alignment = get_field_data(reader, gguf.Keys.General.ALIGNMENT)
-    if alignment is not None:
+    if alignment is not None and gguf.Keys.General.ALIGNMENT not in remove_metadata:
         logger.debug(f'Setting custom alignment: {alignment}')
         writer.data_alignment = alignment
 
