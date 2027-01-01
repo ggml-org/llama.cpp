@@ -197,6 +197,7 @@ struct server_batch {
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
         bool output;
         bool is_prompt; // for stats tracking
+        bool is_generation = false; // token from generation (including speculative verification)
         int32_t span = 0;
         int32_t span_type = 0;
         int32_t attn_scope = 0;
@@ -224,20 +225,20 @@ struct server_batch {
         tokens.reserve(n_tokens_alloc);
     }
 
-    bool add(int32_t id_slot, llama_token token, llama_pos pos, bool output, bool is_prompt) {
+    bool add(int32_t id_slot, llama_token token, llama_pos pos, bool output, bool is_prompt, bool is_generation = false) {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt });
+        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt, is_generation });
         return true;
     }
 
     // embd_in has n_embd values, pos has GGML_MROPE_SECTIONS values
-    bool add_embd(int32_t id_slot, const float * embd_in, const llama_pos * pos, bool output, bool is_prompt) {
+    bool add_embd(int32_t id_slot, const float * embd_in, const llama_pos * pos, bool output, bool is_prompt, bool is_generation = false) {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt });
+        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt, is_generation });
         tokens.back().i_embd = (int32_t) (embd.size() / n_embd);
         embd.insert(embd.end(), embd_in, embd_in + n_embd);
         return true;
@@ -318,8 +319,10 @@ struct server_batch {
         GGML_ASSERT(n_tokens > 0 && off + n_tokens <= size());
 
         view.clear();
+        bool all_generation = true;
         for (int32_t i = off; i < off + n_tokens; i++) {
             const auto & t = tokens[i];
+            all_generation &= t.is_generation;
             if (t.media) {
                 t.media->add(view, t.i_embd, n_embd, t.id_slot, t.output);
             } else if (t.i_embd >= 0) {
@@ -331,6 +334,7 @@ struct server_batch {
             view.tokens.back().span_type  = t.span_type;
             view.tokens.back().attn_scope = t.attn_scope;
         }
+        view.generation = all_generation;
     }
 };
 
@@ -746,7 +750,7 @@ struct server_slot {
                     // text embeddings broadcast the same position across the M-RoPE sections
                     const llama_pos p = prompt.tokens.pos_next();
                     const llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, 0 };
-                    add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos, i == n_rows - 1, false);
+                    add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos, i == n_rows - 1, false, true);
                     if (i < n_rows - 1) {
                         prompt.tokens.push_back(tok_track);
                     }
@@ -755,7 +759,7 @@ struct server_slot {
                     inp_embd.clear(); // rows are consumed, the next step produces new ones
                 }
             } else {
-                add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
+                add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false, true);
             }
 
             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
@@ -773,9 +777,9 @@ struct server_slot {
 
             auto pos0 = prompt.tokens.pos_next();
 
-            add_ok &= batch.add(id, sampled, pos0++, true, false);
+            add_ok &= batch.add(id, sampled, pos0++, true, false, true);
             for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+                add_ok &= batch.add(this->id, token, pos0++, true, false, true);
             }
         }
 

@@ -160,12 +160,14 @@ struct llama_context {
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
+    // generation is true when the ubatch contains only generated tokens (see llama_batch_ext_set_generation())
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool   generation);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -315,7 +317,8 @@ private:
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
-                    ggml_backend_sched_t   sched) const;
+                    ggml_backend_sched_t   sched,
+                               bool        generation = false) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {

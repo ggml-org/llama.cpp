@@ -2074,14 +2074,14 @@ struct llama_moe_cache::impl {
     }
 
     // the threads of the context for a graph of n_tokens tokens, as llama_context::graph_compute picks them
-    static int32_t host_threads(const llama_cparams & cparams, int64_t n_tokens) {
-        return std::max(1, n_tokens > 1 ? cparams.n_threads_batch : cparams.n_threads);
+    static int32_t host_threads(const llama_cparams & cparams, int64_t n_tokens, bool generation) {
+        return std::max(1, n_tokens > 1 && !generation ? cparams.n_threads_batch : cparams.n_threads);
     }
 
     // true if these threads leave CPUs to the device backend, which spins on one of its threads while it waits for serve():
     // with all the CPUs in use by the threads of the context, that thread would slow them down a lot
-    static bool host_threads_spare(const llama_cparams & cparams, int64_t n_tokens) {
-        return host_threads(cparams, n_tokens) + 2 <= (int32_t) std::thread::hardware_concurrency();
+    static bool host_threads_spare(const llama_cparams & cparams, int64_t n_tokens, bool generation) {
+        return host_threads(cparams, n_tokens, generation) + 2 <= (int32_t) std::thread::hardware_concurrency();
     }
 
     // the CPU part of layer il for the tokens of selected: the chain that build gives for the experts of the host, copied once
@@ -2501,8 +2501,8 @@ struct llama_moe_cache::impl {
         bool can_reuse(const llm_graph_params & params) override {
             // the side of a group with a host part depends on the threads of the context (see lookup_in_graph)
             if (cache->groups[ig].dev.carry != nullptr) {
-                cache->hp.n_threads_next.store(host_threads(params.cparams, params.ubatch.n_tokens));
-                return host_threads_spare(params.cparams, params.ubatch.n_tokens) == spare;
+                cache->hp.n_threads_next.store(host_threads(params.cparams, params.ubatch.n_tokens, params.generation));
+                return host_threads_spare(params.cparams, params.ubatch.n_tokens, params.generation) == spare;
             }
             return true;
         }
@@ -2522,7 +2522,7 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = g.ubatch.n_tokens;
         return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
             std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots && (!is_borrowed(ig) || build_has_banks(grp.id)) &&
-            (grp.dev.carry == nullptr || host_threads_spare(g.cparams, n_tokens));
+            (grp.dev.carry == nullptr || host_threads_spare(g.cparams, n_tokens, g.generation));
     }
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
@@ -3466,7 +3466,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
         auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
-        input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
+        input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens, g.generation);
         g.res->add_input(std::move(input));
     }
 
@@ -3509,7 +3509,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // the layers that can have a CPU part leave the CPU share of their misses to the host, as with a slot map
         const bool share = cpu_map != nullptr && pimpl->groups[ig].dev.carry != nullptr;
         if (share) {
-            pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens));
+            pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens, g.generation));
         }
 
         // looped layers share the cache entries of the layer that owns their experts

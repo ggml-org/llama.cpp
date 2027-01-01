@@ -1130,6 +1130,12 @@ extern "C" {
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
+    // Set whether the batch contains only generated tokens (e.g. speculative decoding verification).
+    // Multi-token ubatches normally use the batch threadpool; when set, they use the generation threadpool.
+    LLAMA_API void llama_batch_ext_set_generation(
+                                struct llama_batch_ext * batch,
+                                                   bool  value);
+
     // Return values are the same as llama_decode()
     LLAMA_API int32_t llama_process(
                                 struct llama_context * ctx,
