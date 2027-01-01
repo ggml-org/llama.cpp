@@ -429,6 +429,8 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_host_size = params.moe_cache_host_size;
+    memcpy(cparams.moe_cpu_mask, params.moe_cpu_mask, sizeof(cparams.moe_cpu_mask));
+    cparams.moe_cpu_strict      = params.moe_cpu_strict;
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -698,6 +700,7 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
+            moe_cache->set_cpu_mask(cparams.moe_cpu_mask, cparams.moe_cpu_strict);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -5534,6 +5537,8 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_host_size         =*/ 0,
+        /*.moe_cpu_mask                =*/ {},
+        /*.moe_cpu_strict              =*/ false,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

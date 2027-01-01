@@ -2424,6 +2424,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_threads         = params.cpuparams.n_threads;
     cparams.n_threads_batch   = params.cpuparams_batch.n_threads == -1 ?
                                 params.cpuparams.n_threads : params.cpuparams_batch.n_threads;
+    if (params.cpuparams.mask_valid) {
+        // the CPU share of the MoE cache misses runs on its own threadpool, give it the same affinity as the generation threads
+        std::memcpy(cparams.moe_cpu_mask, params.cpuparams.cpumask, sizeof(cparams.moe_cpu_mask));
+        cparams.moe_cpu_strict = params.cpuparams.strict_cpu;
+    }
     cparams.embeddings        = params.embedding;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.rope_freq_base    = params.rope_freq_base;
