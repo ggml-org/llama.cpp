@@ -1265,6 +1265,12 @@ static const ggml_type other_types[] = {
 #endif
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // MXFP4 weights that are not a multiple of 256 values: the first case converts them to F32, the second to F16 with GGML_SYCL_OPT_BY_F16=1
+    // there the converted weights end at a 2 MiB step of the mapped SYCL scratch memory, so on Xe2 a write past them faults
+    // keep these first: a larger case maps more memory and hides the fault
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32,  1561, 29, 288, {1, 1}, {1, 1}, {0, 1, 2, 3}, 320));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 16373, 11, 320, {1, 1}, {1, 1}));
+
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int64_t k : {1, 2, 3, 5, 8}) {

@@ -556,11 +556,11 @@ static void dequantize_row_iq4_sycl_reorder(const void * vx, dst_t * y, const in
 
 template <typename dst_t>
 static void dequantize_row_mxfp4_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
-    const int nb = (k + QK_K - 1) / QK_K;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, nb) * sycl::range<3>(1, 1, 32), sycl::range<3>(1, 1, 32)),
-        [=](sycl::nd_item<3> item_ct1) {
-            dequantize_block_mxfp4(vx, y, item_ct1);
+    // k can be any multiple of QK_MXFP4: launch exactly k / 8 items, as in the reorder variant below
+    GGML_ASSERT(k % QK_MXFP4 == 0);
+    stream->parallel_for(sycl::range<1>((size_t) (k / 8)),
+        [=](sycl::id<1> idx) {
+            dequantize_block_mxfp4(vx, y, idx);
         });
 }
 
