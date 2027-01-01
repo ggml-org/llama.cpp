@@ -122,7 +122,8 @@ if [ ! -z ${GG_BUILD_SYCL} ]; then
     export ZES_ENABLE_SYSMAN=1
     # to circumvent precision issues on CPY operations
     export SYCL_PROGRAM_COMPILE_OPTIONS="-cl-fp32-correctly-rounded-divide-sqrt"
-    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_SYCL=1 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_F16=ON"
+    export GGML_SYCL_OPT_BY_F16=1 # Enable optimization by using f16 operations in SYCL running time
+    CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_SYCL=1 -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx"
 fi
 
 if [ ! -z ${GG_BUILD_VULKAN} ]; then
@@ -625,14 +626,23 @@ if [ -z ${GG_BUILD_LOW_PERF} ]; then
     rm -rf ${SRC}/models-mnt
     mnt_models=${MNT}/models
     mkdir -p ${mnt_models}
-    ln -sfn ${mnt_models} ${SRC}/models-mnt
+    if [[ $RUNNER_OS == Windows ]]; then
+        # MSYS2 copies directories for ln -s. A junction keeps the model cache shared.
+        MSYS2_ARG_CONV_EXCL='*' cmd.exe /c mklink /J models-mnt "$(cygpath -w "$mnt_models")" || exit 1
+        # Native Windows Python installs python.exe in the virtual environment.
+        function python3 { python "$@"; }
+        venv_bin=Scripts
+    else
+        ln -sfn ${mnt_models} ${SRC}/models-mnt
+        venv_bin=bin
+    fi
 
     # Create a fresh python3 venv and enter it
     if ! python3 -m venv "$OUT/venv"; then
         echo "Error: Failed to create Python virtual environment at $OUT/venv."
         exit 1
     fi
-    source "$OUT/venv/bin/activate"
+    source "$OUT/venv/$venv_bin/activate" || exit 1
 
     pip install -r ${SRC}/requirements.txt --disable-pip-version-check
     pip install --editable gguf-py --disable-pip-version-check
