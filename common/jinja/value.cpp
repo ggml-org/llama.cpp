@@ -819,6 +819,9 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
     )) {
         JJ_DEBUG("Coercing %s to String for '%s' filter", input->type().c_str(), filter_id.c_str());
         input = mk_val<value_string>(input->as_string());
+    } else if (filter_id == "join" && is_val<value_object>(input)) {
+        // Iterating a dictionary yields its keys in insertion order.
+        input = try_builtin_func(ctx, "list", input)->invoke(func_args(ctx));
     }
 
     return try_builtin_func(ctx, filter_id, input)->invoke(args);
@@ -1607,10 +1610,6 @@ const func_builtins & value_array_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value object_join_not_implemented(const func_args &) {
-    throw not_implemented_exception("object join not implemented");
-}
-
 const func_builtins & value_object_t::get_builtins() const {
     if (!has_builtins) {
         static const func_builtins no_builtins = {};
@@ -1716,7 +1715,6 @@ const func_builtins & value_object_t::get_builtins() const {
             });
             return mk_val<value_array>(std::move(arr));
         }},
-        {"join", object_join_not_implemented},
     };
     return builtins;
 }
