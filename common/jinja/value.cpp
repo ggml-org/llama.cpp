@@ -1116,9 +1116,8 @@ const func_builtins & value_string_t::get_builtins() const {
             return mk_val<value_string>(result);
         }},
         {"int", [](const func_args & args) -> value {
-            value val_input   = args.get_pos(0);
-            value val_default = args.get_kwarg_or_pos("default", 1);
-            value val_base    = args.get_kwarg_or_pos("base",    2);
+            value val_input = args.get_pos(0);
+            value val_base  = args.get_kwarg_or_pos("base", 2);
             const int base = val_base->is_undefined() ? 10 : val_base->as_int();
             if (base != 0 && (base < 2 || base > 36)) {
                 // an out-of-range base makes std::stoi fail fast on the MSVC CRT instead of throwing
@@ -1176,7 +1175,7 @@ const func_builtins & value_string_t::get_builtins() const {
                     // fall through to the default
                 }
             }
-            return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+            return args.get_kwarg_or_pos("default", 1, mk_val<value_int>(0));
         }},
         {"float", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
