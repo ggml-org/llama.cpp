@@ -127,8 +127,9 @@ struct img_tool {
 
             int new_width, new_height;
             if (padding == PAD_NEAREST) {
-                new_width  = std::min(static_cast<int>(std::round(src.get_size().width * scale)), target_resolution.width);
-                new_height = std::min(static_cast<int>(std::round(src.get_size().height * scale)), target_resolution.height);
+                // the short edge of a very thin image can round to 0
+                new_width  = std::clamp(static_cast<int>(std::round(src.get_size().width * scale)), 1, target_resolution.width);
+                new_height = std::clamp(static_cast<int>(std::round(src.get_size().height * scale)), 1, target_resolution.height);
             } else {
                 new_width  = std::min(static_cast<int>(std::ceil(src.get_size().width * scale)), target_resolution.width);
                 new_height = std::min(static_cast<int>(std::ceil(src.get_size().height * scale)), target_resolution.height);
