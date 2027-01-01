@@ -292,14 +292,24 @@ OutputVector translate_set_rows(const NodeContext & context) {
         }
         auto updates_shape = std::make_shared<ov::op::v3::ShapeOf>(data, ov::element::i64);
 
-        auto indices_rank3 = std::make_shared<ov::op::v0::Squeeze>(
-            indices, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
-        auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-        std::vector<int> row_dims(dst_rank.get_length() - 1);
-        std::iota(row_dims.begin(), row_dims.end(), 0);
-        auto indices_rows_shape =
-            std::make_shared<ov::op::v0::Concat>(OutputVector{get_dimensions(updates_shape, row_dims), one}, 0);
-        auto indices_rows = std::make_shared<ov::op::v1::Reshape>(indices_rank3, indices_rows_shape, false);
+        ov::Output<Node> indices_rows;
+        if (indices_shape.rank().is_static() && indices_shape.rank().get_length() == 4 && indices_shape[1] == 1 &&
+            indices_shape[2] == 1) {
+            // one list of rows for all batches, as with the vocabulary map of a draft model: Broadcast repeats it
+            std::vector<int64_t> rows_shape(dst_rank.get_length(), 1);
+            rows_shape[rows_shape.size() - 2] = -1;
+            indices_rows = std::make_shared<ov::op::v1::Reshape>(
+                indices, ov::op::v0::Constant::create(ov::element::i64, {rows_shape.size()}, rows_shape), false);
+        } else {
+            auto indices_rank3 = std::make_shared<ov::op::v0::Squeeze>(
+                indices, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+            auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+            std::vector<int> row_dims(dst_rank.get_length() - 1);
+            std::iota(row_dims.begin(), row_dims.end(), 0);
+            auto indices_rows_shape =
+                std::make_shared<ov::op::v0::Concat>(OutputVector{get_dimensions(updates_shape, row_dims), one}, 0);
+            indices_rows = std::make_shared<ov::op::v1::Reshape>(indices_rank3, indices_rows_shape, false);
+        }
         auto broadcasted_indices = std::make_shared<ov::op::v3::Broadcast>(indices_rows, updates_shape);
         auto rows_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-2});
 

@@ -66,8 +66,8 @@ ov::Output<ov::Node> repeat_input_to_match(const NodeContext & context,
             const int64_t input_dim = input_shape[axis].get_length();
             const int64_t target_dim = target_shape[axis].get_length();
 
-            // Empty token axes can occur in a MoE warmup with no logits.
-            if (input_dim == target_dim) {
+            // Empty token axes can occur in a MoE warmup with no logits. Divide broadcasts a size-1 axis itself, also when the model is reused with another token count.
+            if (input_dim == target_dim || input_dim == 1) {
                 continue;
             }
             FRONT_END_OP_CONVERSION_CHECK(input_dim > 0 && target_dim > 0 && target_dim % input_dim == 0,

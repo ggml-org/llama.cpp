@@ -93,6 +93,7 @@ struct test_pool2d_masked_view : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
         ggml_tensor * input = ggml_get_tensor(ctx, "input");
         const std::vector<float> prefix(input->view_offs / sizeof(float), 42.0f);
         ggml_backend_tensor_set(input->view_src, prefix.data(), 0, prefix.size()*sizeof(float));

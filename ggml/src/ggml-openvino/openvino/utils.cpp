@@ -34,6 +34,7 @@
 #include <openvino/op/pad.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/round.hpp>
+#include <openvino/op/scatter_update.hpp>
 #include <openvino/op/select.hpp>
 #include <openvino/op/shape_of.hpp>
 #include <openvino/op/sin.hpp>
@@ -43,6 +44,7 @@
 #include <openvino/op/subtract.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
+#include <openvino/op/variadic_split.hpp>
 #include <openvino/op/util/precision_sensitive_attribute.hpp>
 #include <string>
 
@@ -922,39 +924,20 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
                                                    -1;
                     const bool split_axis_static = split_axis >= 0 && input_shape[split_axis].is_static() &&
                                                    input_shape[split_axis].get_length() == num_splits;
-                    if (split_index >= 0 && split_index < num_splits && dynamic_split && exact_chunk &&
-                        split_axis_static) {
-                        // the Split keeps its input alive, so only keep a weak reference to it on the input
+                    if (split_index >= 0 && split_index < num_splits &&
+                        (!dynamic_split || (exact_chunk && split_axis_static))) {
+                        // one Split per output port. It keeps its input alive, so only keep a weak reference to it on the input
                         auto src_node = input.get_node_shared_ptr();
                         std::string rt_key =
-                            "split_dim_weak_" + std::to_string(split_dim) + "_" + std::to_string(input.get_index());
+                            "split_dim_" + std::to_string(split_dim) + "_" + std::to_string(input.get_index());
                         auto & rt_info = src_node->get_rt_info();
                         std::shared_ptr<ov::Node> split_node;
                         if (rt_info.count(rt_key) != 0) {
                             split_node = rt_info[rt_key].as<std::weak_ptr<ov::Node>>().lock();
                         }
                         if (split_node == nullptr) {
-                            auto axis_const = ov::op::v0::Constant::create(ov::element::i64, {}, {split_axis});
-                            split_node =
-                                std::make_shared<ov::op::v1::Split>(input, axis_const, static_cast<size_t>(num_splits));
-                            split_node->set_friendly_name(src_node->get_friendly_name() + "_split");
-                            rt_info[rt_key] = std::weak_ptr<ov::Node>(split_node);
-                        }
-                        return split_node->output(static_cast<size_t>(split_index));
-                    }
-                    if (split_index >= 0 && split_index < num_splits && !dynamic_split) {
-                        // as above: a weak reference, and one Split per output port
-                        auto src_node = input.get_node_shared_ptr();
-                        std::string rt_key =
-                            "split_dim_static_" + std::to_string(split_dim) + "_" + std::to_string(input.get_index());
-                        auto & rt_info = src_node->get_rt_info();
-                        std::shared_ptr<ov::Node> split_node;
-                        if (rt_info.count(rt_key) != 0) {
-                            split_node = rt_info[rt_key].as<std::weak_ptr<ov::Node>>().lock();
-                        }
-                        if (split_node == nullptr) {
-                            auto axis_const =
-                                ov::op::v0::Constant::create(ov::element::i64, {}, {static_cast<int64_t>(split_dim)});
+                            const int64_t axis = dynamic_split ? split_axis : split_dim;
+                            auto axis_const = ov::op::v0::Constant::create(ov::element::i64, {}, {axis});
                             split_node =
                                 std::make_shared<ov::op::v1::Split>(input, axis_const, static_cast<size_t>(num_splits));
                             split_node->set_friendly_name(src_node->get_friendly_name() + "_split");
@@ -968,12 +951,12 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
     }
 
     // Lambda function to process a single view operation
-    auto process_single_view =
-        [is_static = context.is_static()](
-           ov::Output<ov::Node> current, size_t view_offset, const std::vector<size_t> & view_stride,
-           const ov::Shape & view_ggml_shape, const ov::PartialShape & view_ov_shape, const std::string & view_name,
-           size_t view_src_offset, const std::vector<size_t> & view_src_stride, const ov::Shape & view_src_ggml_shape,
-           const ov::PartialShape & view_src_ov_shape, const std::string & view_src_name) -> ov::Output<ov::Node> {
+    auto process_single_view = [is_static = context.is_static()](
+                                   ov::Output<ov::Node> current, size_t view_offset,
+                                   const std::vector<size_t> & view_stride, const ov::Shape & view_ggml_shape,
+                                   const ov::PartialShape & view_ov_shape, const std::string & view_name,
+                                   size_t view_src_offset, const std::vector<size_t> & view_src_stride,
+                                   const ov::Shape & view_src_ggml_shape) -> ov::Output<ov::Node> {
         // Stateful execution drops a leading size-1 axis, so `current` can be one rank lower
         // than the ggml shape metadata (view_stride/view_ggml_shape, always GGML_MAX_DIMS
         // entries) assumes. Shift any axis index built from that metadata down by the
@@ -1042,25 +1025,8 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
             return reshape_pattern;
         };
 
-        bool same_stride = view_stride.size() == view_src_stride.size();
-        if (same_stride) {
-            for (size_t i = 0; i < view_stride.size(); ++i) {
-                if (view_stride[i] != view_src_stride[i]) {
-                    same_stride = false;
-                    break;
-                }
-            }
-        }
-
-        bool same_ggml_shape = view_ggml_shape.size() == view_src_ggml_shape.size();
-        if (same_ggml_shape) {
-            for (size_t i = 0; i < view_ggml_shape.size(); ++i) {
-                if (view_ggml_shape[i] != view_src_ggml_shape[i]) {
-                    same_ggml_shape = false;
-                    break;
-                }
-            }
-        }
+        const bool same_stride = view_stride == view_src_stride;
+        const bool same_ggml_shape = view_ggml_shape == view_src_ggml_shape;
 
         if (same_stride && same_ggml_shape) {
             return current;
@@ -1420,12 +1386,16 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
                         }
                     }
                     if (contiguous_when_sorted) {
-                        auto base_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
+                        // Static prefill and decode can change the token count. Keep the captured shape only
+                        // when it still fits the input, e.g. after a row selection that removed the padding.
+                        const bool keep_captured = is_static && current.get_partial_shape().is_static() &&
+                                                   ov::shape_size(current.get_shape()) == view_elems;
+                        const auto base_pattern = build_reshape_pattern(view_ov_shape, view_ggml_shape);
                         std::vector<int64_t> sorted_pattern(ndims);
                         std::vector<int64_t> inv_order(ndims);
                         for (size_t k = 0; k < ndims; ++k) {
-                            sorted_pattern[k] =
-                                is_static ? static_cast<int64_t>(view_ggml_shape[order[k]]) : base_pattern[order[k]];
+                            sorted_pattern[k] = keep_captured ? static_cast<int64_t>(view_ggml_shape[order[k]]) :
+                                                                base_pattern[order[k]];
                             inv_order[order[k]] = static_cast<int64_t>(k);
                         }
                         auto reshaped = std::make_shared<ov::op::v1::Reshape>(
@@ -1463,13 +1433,14 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
                     for (size_t i = 0; i < ndims; ++i) {
                         axes[i] = static_cast<int64_t>(i);
 
-                        if (view_src_stride[i] == 0 || view_stride[i] == 0 ||
-                            view_stride[i] % view_src_stride[i] != 0) {
+                        // the stride of a dim with one element is not used
+                        const size_t stride = view_ggml_shape[i] == 1 ? view_src_stride[i] : view_stride[i];
+                        if (view_src_stride[i] == 0 || stride == 0 || stride % view_src_stride[i] != 0) {
                             is_regular_slice = false;
                             break;
                         }
 
-                        step[i] = static_cast<int64_t>(view_stride[i] / view_src_stride[i]);
+                        step[i] = static_cast<int64_t>(stride / view_src_stride[i]);
                         if (step[i] <= 0) {
                             is_regular_slice = false;
                             break;
@@ -1567,10 +1538,6 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
             return current;
         }
 
-        (void) view_name;
-        (void) view_src_ov_shape;
-        (void) view_src_name;
-
         return current;
     };
 
@@ -1597,15 +1564,12 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
             auto root_ggml_shape = context.get_view_input_src_ggml_shape(input_index, root_view_idx);
             auto root_stride = context.get_view_input_src_stride(input_index, root_view_idx);
             auto root_offset = context.get_view_input_src_offset(input_index, root_view_idx);
-            auto root_ov_shape = context.get_view_input_src_ov_shape(input_index, root_view_idx);
-            auto root_name = context.get_view_input_src_name(input_index, root_view_idx);
             auto innermost_stride = context.get_view_input_stride(input_index, 0);
             auto innermost_ov_shape = context.get_view_input_ov_shape(input_index, 0);
             auto innermost_name = context.get_view_input_name(input_index, 0);
 
             return process_single_view(input, innermost_offset, innermost_stride, innermost_shape, innermost_ov_shape,
-                                       innermost_name, root_offset, root_stride, root_ggml_shape, root_ov_shape,
-                                       root_name);
+                                       innermost_name, root_offset, root_stride, root_ggml_shape);
         }
     }
 
@@ -1621,39 +1585,72 @@ ov::Output<ov::Node> process_view_input_new(const NodeContext & context, int inp
         auto view_ov_shape = context.get_view_input_ov_shape(input_index, view_idx);
         auto view_name = context.get_view_input_name(input_index, view_idx);
 
-        // print view info
-        // std::cout << "View " << view_idx << ": name = " << view_name << ", offset = " << view_offset << ", stride = ["
-        //       << view_stride[0] << "," << view_stride[1] << "," << view_stride[2] << "," << view_stride[3]
-        //       << "], ggml shape = [" << view_ggml_shape[0] << "," << view_ggml_shape[1] << ","
-        //       << view_ggml_shape[2] << "," << view_ggml_shape[3] << "], ov shape = " << view_ov_shape << std::endl;
-
         auto view_src_offset = context.get_view_input_src_offset(input_index, view_idx);
         auto view_src_stride = context.get_view_input_src_stride(input_index, view_idx);
         auto view_src_ggml_shape = context.get_view_input_src_ggml_shape(input_index, view_idx);
-        auto view_src_ov_shape = context.get_view_input_src_ov_shape(input_index, view_idx);
-        auto view_src_name = context.get_view_input_src_name(input_index, view_idx);
-        // print source view info
-        // std::cout << "View " << view_idx << ": source name = " << view_src_name
-        //           << ", source offset = " << view_src_offset << ", source stride = [" << view_src_stride[0] << ","
-        //           << view_src_stride[1] << "," << view_src_stride[2] << "," << view_src_stride[3]
-        //           << "], source ggml shape = [" << view_src_ggml_shape[0] << "," << view_src_ggml_shape[1] << ","
-        //           << view_src_ggml_shape[2] << "," << view_src_ggml_shape[3]
-        //           << "], source ov shape = " << view_src_ov_shape << std::endl;
 
         current = process_single_view(current, view_offset, view_stride, view_ggml_shape, view_ov_shape, view_name,
-                                      view_src_offset, view_src_stride, view_src_ggml_shape, view_src_ov_shape,
-                                      view_src_name);
+                                      view_src_offset, view_src_stride, view_src_ggml_shape);
     }
 
     return current;
+}
+
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> get_glu_inputs(const NodeContext & context) {
+    num_inputs_check(context, 1, 2);
+
+    ov::Output<ov::Node> src0;
+    ov::Output<ov::Node> src1;
+    if (context.get_input_size() == 2) {
+        // Inputs may be VIEW slices of a combined gate_up tensor (MoE experts):
+        // resolve them so each half has its real sliced shape, not the base tensor.
+        src0 = process_view_input_new(context, 0);
+        src1 = process_view_input_new(context, 1);
+    } else {
+        // GGML splits along ne[0] (OV last axis) using floor division: nc = ne[0] / 2.
+        // Both halves are nc elements; if the dimension is odd, the last element is dropped.
+        // Use Slice instead of Split to handle odd dimensions correctly.
+        // Resolve a VIEW input (e.g. non-contiguous slice) to its real shape first.
+        auto combined = process_view_input_new(context, 0);
+        auto combined_shape = combined.get_partial_shape();
+        int64_t last_dim_val = combined_shape[combined_shape.rank().get_length() - 1].get_length();
+        int64_t nc = last_dim_val / 2;
+
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+        auto step = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto start0 = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto stop0 = ov::op::v0::Constant::create(ov::element::i64, {1}, {nc});
+        auto start1 = ov::op::v0::Constant::create(ov::element::i64, {1}, {nc});
+        auto stop1 = ov::op::v0::Constant::create(ov::element::i64, {1}, {2 * nc});
+
+        src0 = std::make_shared<ov::op::v8::Slice>(combined, start0, stop0, step, axis);
+        src1 = std::make_shared<ov::op::v8::Slice>(combined, start1, stop1, step, axis);
+    }
+
+    int32_t * params = context.get_output_op_params();
+    const int32_t swapped = params[1];
+    if (swapped) {
+        std::swap(src0, src1);
+    }
+
+    return {src0, src1};
 }
 
 bool is_recurrent_cache_reset_case(const NodeContext & context) {
     return context.get_op_case() == 1 && context.has_input("cache_rs_reset_len");
 }
 
+bool is_lean_state_decode(const NodeContext & context) {
+    return ggml_openvino_npu_decode_lean_state_enabled() && context.is_static() && !context.is_prefill();
+}
+
 OutputVector translate_recurrent_cache_reset(const NodeContext & context) {
     auto cache_rs = context.get_input(0);
+    // Lean state: the host clears the rows to reset (ov_graph_compute_static). Not renamed: it can be the Parameter,
+    // whose name binds the input tensor.
+    if (is_lean_state_decode(context)) {
+        return {cache_rs};
+    }
     auto cache_rs_reset_idx = context.get_input("cache_rs_reset_idx");
     auto cache_rs_reset_len = context.get_input("cache_rs_reset_len");
 
@@ -1895,6 +1892,99 @@ ov::Output<ov::Node> dequantize_kv_rows(const ov::Output<ov::Node> & bytes,
             values, i64_values({shape[0].get_length(), -1, shape[2].get_length(), n_blocks * 32}), false);
     }
     return values;
+}
+
+ov::Output<ov::Node> read_flat_kv_tensor(const NodeContext & context,
+                                         const FlatKvNodeInfo & info,
+                                         const ov::Output<ov::Node> & shared_perm,
+                                         const ov::Output<ov::Node> & shared_split_lengths) {
+    if (!info.is_self && info.pre_transposed) {
+        // Read-only cross-attention rows are already in attention layout [1, n_heads, n_kv, head_size].
+        return context.get_input(info.port_name);
+    }
+    auto perm = shared_perm.get_node() ? shared_perm :
+                                         ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+    if (info.is_self) {
+        if (context.is_static()) {
+            FRONT_END_OP_CONVERSION_CHECK(!info.write_port_name.empty(),
+                                          "Static self-attention flat-KV slice missing append output port");
+            auto kv_all = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{context.get_input(info.port_name), context.get_input(info.write_port_name)}, 1);
+            return std::make_shared<ov::op::v1::Transpose>(kv_all, perm);
+        }
+        if (!info.write_port_name.empty()) {
+            // The input holds only the rows in use. The new rows can be inside them (beam search).
+            auto rows = std::make_shared<ov::op::v3::ScatterUpdate>(
+                context.get_input(info.port_name), context.get_input("kv_write_indices"),
+                context.get_input(info.write_port_name), ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+            return std::make_shared<ov::op::v1::Transpose>(rows, perm);
+        }
+        auto split_lengths = shared_split_lengths.get_node() ?
+                                 shared_split_lengths :
+                                 std::make_shared<ov::op::v0::Concat>(
+                                     ov::OutputVector{context.get_input("attention_size"),
+                                                      ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
+                                     0);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(context.get_input(info.port_name), axis, split_lengths);
+        return std::make_shared<ov::op::v1::Transpose>(split->output(0), perm);
+    }
+    return std::make_shared<ov::op::v1::Transpose>(context.get_input(info.port_name), perm);
+}
+
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> read_flat_kv_pair(const NodeContext & context,
+                                                                        const FlatKvNodeInfo & k_info,
+                                                                        const FlatKvNodeInfo & v_info) {
+    ov::Output<ov::Node> shared_perm;
+    ov::Output<ov::Node> shared_split_lengths;
+    if (k_info.is_self && context.is_static()) {
+        shared_perm = ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3});
+    } else if (k_info.is_self && k_info.write_port_name.empty()) {
+        shared_split_lengths = std::make_shared<ov::op::v0::Concat>(
+            ov::OutputVector{context.get_input("attention_size"),
+                             ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})},
+            0);
+    }
+    ov::Output<ov::Node> k = read_flat_kv_tensor(context, k_info, shared_perm, shared_split_lengths);
+    ov::Output<ov::Node> v = read_flat_kv_tensor(context, v_info, shared_perm, shared_split_lengths);
+    if (k.get_element_type() != ov::element::f16) {
+        k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
+    }
+    if (v.get_element_type() != ov::element::f16) {
+        v = std::make_shared<ov::op::v0::Convert>(v, ov::element::f16);
+    }
+    return {k, v};
+}
+
+ov::Output<ov::Node> convert_q_to_f16(const ov::Output<ov::Node> & q_raw) {
+    if (auto q_t = ov::as_type_ptr<ov::op::v1::Transpose>(q_raw.get_node_shared_ptr())) {
+        if (auto perm_c = ov::as_type_ptr<ov::op::v0::Constant>(q_t->input_value(1).get_node_shared_ptr())) {
+            ov::Output<ov::Node> q_in = q_t->input_value(0);
+            if (q_in.get_element_type() != ov::element::f16) {
+                q_in = std::make_shared<ov::op::v0::Convert>(q_in, ov::element::f16);
+            }
+            return std::make_shared<ov::op::v1::Transpose>(q_in, std::make_shared<ov::op::v0::Constant>(*perm_c));
+        }
+    }
+    return q_raw.get_element_type() == ov::element::f16 ?
+               q_raw :
+               std::make_shared<ov::op::v0::Convert>(q_raw, ov::element::f16);
+}
+
+ov::Output<ov::Node> clamp_sdpa_mask_f16(const NodeContext & context,
+                                         const std::string & mask_name,
+                                         const ov::Output<ov::Node> & mask_f16) {
+    if (!ggml_openvino_is_gpu() || context.is_stateful() || !ggml_openvino_shape_from_mask_enabled()) {
+        return mask_f16;
+    }
+    const std::string clamped_key = "__sdpa_mask_clamped_" + mask_name;
+    if (context.has_input(clamped_key)) {
+        return context.get_input(clamped_key);
+    }
+    ov::Output<ov::Node> clamped = std::make_shared<ov::op::v1::Maximum>(
+        mask_f16, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+    context.put_shared(clamped_key, clamped);
+    return clamped;
 }
 
 }  // namespace ggml

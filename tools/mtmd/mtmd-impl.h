@@ -60,6 +60,11 @@
 #define KEY_PREPROC_IMAGE_SIZE      "clip.vision.preproc_image_size"
 #define KEY_PREPROC_TILE_SIZE       "clip.vision.preproc_tile_size"
 #define KEY_PREPROC_MAX_PIXELS_TOLERANCE "clip.vision.preproc_max_pixels_tolerance"
+#define KEY_PREPROC_MAX_PATCHES     "clip.vision.preproc_max_patches"
+#define KEY_PREPROC_DENSE_MAX_PATCHES "clip.vision.preproc_dense_max_patches"
+#define KEY_PREPROC_DENSE_MAX_SCALE "clip.vision.preproc_dense_max_scale"
+#define KEY_PREPROC_DENSE_MIN_ASPECT "clip.vision.preproc_dense_min_aspect"
+#define KEY_PREPROC_DENSE_MAX_ASPECT "clip.vision.preproc_dense_max_aspect"
 #define KEY_PATCH_SIZE              "clip.vision.patch_size"
 #define KEY_IMAGE_MEAN              "clip.vision.image_mean"
 #define KEY_IMAGE_STD               "clip.vision.image_std"
@@ -608,6 +613,7 @@ enum projector_type {
     PROJECTOR_TYPE_EXAONE4_5,
     PROJECTOR_TYPE_MINICPMV4_6,
     PROJECTOR_TYPE_MINICPMV4_7,
+    PROJECTOR_TYPE_MINICPMO5_5,
     PROJECTOR_TYPE_MINICPM_OCR_1_0,
     PROJECTOR_TYPE_GRANITE_SPEECH,
     PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE,
@@ -646,6 +652,7 @@ enum projector_type {
     PROJECTOR_TYPE_CHATTERBOX,
     PROJECTOR_TYPE_CHATTERBOX_SPKENC,
     PROJECTOR_TYPE_INKLING2V,
+    PROJECTOR_TYPE_GRANITE_DOCLING_V2,
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -715,6 +722,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_HY_V4_FLASH,       "hy_v4_flash"},
     { PROJECTOR_TYPE_MINICPMV4_6,       "minicpmv4_6"},
     { PROJECTOR_TYPE_MINICPMV4_7,       "minicpmv4_7"},
+    { PROJECTOR_TYPE_MINICPMO5_5,       "minicpmo5_5"},
     { PROJECTOR_TYPE_MINICPM_OCR_1_0,   "minicpm_ocr_1_0"},
     { PROJECTOR_TYPE_GRANITE_SPEECH,    "granite_speech"},
     { PROJECTOR_TYPE_NEMOTRON_TRANSCRIBE, "nemotron_transcribe"},
@@ -754,6 +762,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_CHATTERBOX,        "chatterbox"},
     { PROJECTOR_TYPE_CHATTERBOX_SPKENC, "chatterbox_spkenc"},
     { PROJECTOR_TYPE_INKLING2V,         "inkling2v"},
+    { PROJECTOR_TYPE_GRANITE_DOCLING_V2, "granite_docling_v2"},
 };
 
 static projector_type projector_type_from_string(const std::string & str) {
@@ -901,7 +910,6 @@ struct mtmd_image_f32 {
     int32_t audio_n_ctx = 0;
     // separators appended after the image tokens
     mtmd_suffix_type suffix_type = MTMD_SUFFIX_NONE;
-
     // tile grid of the image group this entry belongs to
     // llava-next "anyres" (Granite4 Vision): the whole grid is encoded and assembled in a single graph
     // MiniCPM-V 4.7: set on the overview entry, the decoder positions of all tiles are derived from it
