@@ -187,7 +187,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI_MXFP4 % vdr == 0, "bad vdr");
 
     const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
@@ -212,7 +212,7 @@ template <int vdr>
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const void * __restrict__ vbq,
                                         const block_q8_1 * __restrict__ bq8_1,
-                                        const int32_t & kbx,
+                                        const int64_t & kbx,
                                         const int32_t & iqs) {
     static_assert(vdr >= 2 && vdr % 2 == 0 && QI_NVFP4 % vdr == 0, "bad vdr");
 
@@ -391,7 +391,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 1, "only vdr == 1 is implemented");
 
     const block_q1_0 * bq1_0 = (const block_q1_0 *) vbq + kbx;
@@ -463,7 +463,7 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 1, "only vdr == 1 is implemented");
 
     const block_q2_0 * bq2_0 = (const block_q2_0 *) vbq + kbx;
@@ -511,7 +511,7 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 1, "only vdr == 1 is implemented");
 
     const block_tq1_0 * bq = (const block_tq1_0 *) vbq + kbx;
@@ -595,7 +595,7 @@ static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 1, "only vdr == 1 is implemented");
 
     const int c    = iqs >> 2;
@@ -634,7 +634,7 @@ static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI4_0 % vdr == 0, "bad vdr");
 
     const block_q4_0 * bq4_0 = (const block_q4_0 *) vbq + kbx;
@@ -655,7 +655,7 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI4_1 % vdr == 0, "bad vdr");
 
     const block_q4_1 * bq4_1 = (const block_q4_1 *) vbq + kbx;
@@ -675,7 +675,7 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI5_0 % vdr == 0, "bad vdr");
 
     const block_q5_0 * bq5_0 = (const block_q5_0 *) vbq + kbx;
@@ -697,7 +697,7 @@ static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI5_1 % vdr == 0, "bad vdr");
 
     const block_q5_1 * bq5_1 = (const block_q5_1 *) vbq + kbx;
@@ -719,7 +719,7 @@ static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI8_0 % vdr == 0, "bad vdr");
 
     const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
@@ -738,7 +738,7 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI2_K % vdr == 0, "bad vdr");
     static_assert(vdr <= 4, "vdr > 4 not implemented");
 
@@ -777,7 +777,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI3_K % vdr == 0, "bad vdr");
     static_assert(vdr <= 4, "vdr > 4 not implemented");
 
@@ -823,7 +823,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
@@ -875,7 +875,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_q5_K * bq5_K = (const block_q5_K *) vbq + kbx;
@@ -928,7 +928,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI6_K % vdr == 0, "bad vdr");
     static_assert(vdr <= 4, "vdr > 4 not implemented");
 
@@ -965,7 +965,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
@@ -999,7 +999,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
@@ -1039,7 +1039,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
@@ -1086,7 +1086,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vbq + kbx;
@@ -1124,7 +1124,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 // TODO: don't use lookup table for signs
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 2, "only vdr == 2 is implemented");
 
     const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
@@ -1165,7 +1165,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 1, "only vdr == 1 is implemented");
     const block_iq1_s * bq1 = (const block_iq1_s *) vbq + kbx;
 
@@ -1197,7 +1197,7 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 1, "only vdr == 1 is implemented");
 
     const block_iq1_m * bq1 = (const block_iq1_m *) vbq + kbx;
@@ -1243,7 +1243,7 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr >= 1 && QI4_NL % vdr == 0, "bad vdr");
 
     const block_iq4_nl * bq4 = (const block_iq4_nl *) vbq + kbx;
@@ -1266,7 +1266,7 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
 
 template <int vdr>
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(vdr == 4, "only vdr == 4 is implemented");
 
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
