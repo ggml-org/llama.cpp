@@ -79,6 +79,68 @@ common_time_meas::~common_time_meas() {
 // CPU utils
 //
 
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601)
+// Windows ranks cores by EfficiencyClass: the highest class holds the performance cores, the lower classes the efficiency cores.
+struct win_cpu_topology {
+    int32_t n_pcores        = 0;
+    int32_t n_pcore_threads = 0;
+    int32_t n_ecores        = 0;
+};
+
+static int32_t popcount64(uint64_t x) {
+    int32_t n = 0;
+    for (; x != 0; x &= x - 1) {
+        ++n;
+    }
+    return n;
+}
+
+static bool win_cpu_query_topology(win_cpu_topology & topo) {
+    DWORD buffer_size = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &buffer_size)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return false;
+        }
+    }
+
+    std::vector<char> buffer(buffer_size);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &buffer_size)) {
+        return false;
+    }
+
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+
+    BYTE max_class = 0;
+    for (DWORD left = buffer_size; left > 0; ) {
+        if (info->Relationship == RelationProcessorCore && info->Processor.EfficiencyClass > max_class) {
+            max_class = info->Processor.EfficiencyClass;
+        }
+        left -= info->Size;
+        info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(reinterpret_cast<char *>(info) + info->Size);
+    }
+
+    info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+    for (DWORD left = buffer_size; left > 0; ) {
+        if (info->Relationship == RelationProcessorCore) {
+            int32_t n_threads = 0;
+            for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
+                n_threads += popcount64((uint64_t) info->Processor.GroupMask[g].Mask);
+            }
+            if (info->Processor.EfficiencyClass == max_class) {
+                topo.n_pcores += 1;
+                topo.n_pcore_threads += n_threads;
+            } else {
+                topo.n_ecores += 1;
+            }
+        }
+        left -= info->Size;
+        info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(reinterpret_cast<char *>(info) + info->Size);
+    }
+
+    return topo.n_pcores > 0 || topo.n_ecores > 0;
+}
+#endif
+
 int32_t common_cpu_get_num_physical_cores() {
 #if defined(_AIX)
     int32_t logical_cpus = _system_configuration.ncpus;
@@ -246,6 +308,23 @@ int32_t common_cpu_get_num_math() {
     return phy_cpus * std::min(smt_factor, 2);
 #endif
     return common_cpu_get_num_physical_cores();
+}
+
+/**
+ * Returns the thread count for prompt processing on a hybrid CPU: it is compute bound, so it scales with the total thread count rather than the decode count.
+ * Returns -1 when the host is not a hybrid CPU, so the batch threads keep following n_threads.
+ */
+int32_t common_cpu_get_num_math_batch() {
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601)
+    win_cpu_topology topo;
+    if (win_cpu_query_topology(topo) && topo.n_ecores > 0 && topo.n_pcores > 0) {
+        const unsigned int n_threads = std::thread::hardware_concurrency();
+        if (n_threads > 0) {
+            return (int32_t) n_threads;
+        }
+    }
+#endif
+    return -1;
 }
 
 // Helper for setting process priority
