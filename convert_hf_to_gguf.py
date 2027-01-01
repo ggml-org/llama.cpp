@@ -209,12 +209,15 @@ def main() -> None:
     if args.remote:
         hf_repo_id = args.model
         from huggingface_hub import snapshot_download
-        allowed_patterns = ["LICENSE", "*.jinja", "*.json", "*.jsonl", "*.md", "*.txt", "*.model", "*.tiktoken", "alignment_tokenizer/**", "*.safetensors"]
+        allowed_patterns = ["LICENSE", "*.jinja", "*.json", "*.jsonl", "*.md", "*.txt", "*.model", "*.tiktoken", "alignment_tokenizer/**"]
+        if args.sentence_transformers_dense_modules:
+            # include sentence-transformers dense modules safetensors files
+            allowed_patterns.append("*.safetensors")
         local_dir = snapshot_download(
             repo_id=hf_repo_id,
             allow_patterns=allowed_patterns)
         dir_model = Path(local_dir)
-        logger.info(f"Downloaded config, tokenizer, and model weights to {local_dir}")
+        logger.info(f"Downloaded config and tokenizer to {local_dir}")
     else:
         hf_repo_id = None
         dir_model = Path(args.model)
