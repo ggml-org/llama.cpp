@@ -567,6 +567,9 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             //     so it's only faster for sufficiently small batch sizes:
             switch (type) {
                 case GGML_TYPE_Q6_K:
+                    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+                        return ne11 <= 512;
+                    }
                     return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                 case GGML_TYPE_IQ2_XS:
                 case GGML_TYPE_IQ2_S:
