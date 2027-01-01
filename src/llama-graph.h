@@ -33,7 +33,6 @@ class llama_kv_cache_context;
 class llama_kv_cache_dsa_context;
 class llama_kv_cache_dsa_iswa_context;
 class llama_kv_cache_msa_context;
-class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
 class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
@@ -654,18 +653,21 @@ public:
 
 // DSV4 window inputs: one mask per slice (tokens of one sequence set); with several slices each reads the
 // cells of its first sequence through a row list, so raw K can be concatenated with the pools in one attention op
-class llm_graph_input_dsv4_raw {
+class llm_graph_input_dsv4_raw : public llm_graph_input_i {
 public:
     llm_graph_input_dsv4_raw(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_dsv4_raw_context * mctx) :
+            const llama_kv_cache_dsv4_context * mctx) :
         hparams(hparams),
         cparams(cparams),
         mctx(mctx) {
     }
+    ~llm_graph_input_dsv4_raw() = default;
 
-    void set_input(const llama_ubatch * ubatch, const llama_kv_cache_dsv4_context * mctx_all);
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
 
@@ -680,7 +682,7 @@ public:
     const llama_hparams hparams;
     const llama_cparams cparams;
 
-    const llama_kv_cache_dsv4_raw_context * mctx;
+    const llama_kv_cache_dsv4_context * mctx;
 };
 
 class llm_graph_input_dsv4 : public llm_graph_input_i {

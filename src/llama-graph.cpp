@@ -1145,12 +1145,12 @@ static bool dsv4_can_reuse_comp_input(
     return res;
 }
 
-void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch, const llama_kv_cache_dsv4_context * mctx_all) {
+void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch) {
     if (self_k_idxs && self_k_idxs->buffer) {
-        mctx->set_input_k_idxs(self_k_idxs);
+        mctx->get_raw()->set_input_k_idxs(self_k_idxs);
     }
 
-    const auto & ri = mctx_all->get_read_raw(*ubatch);
+    const auto & ri = mctx->get_read_raw(*ubatch);
 
     dsv4_set_i32(self_k_rows, ri.rows);
 
@@ -1173,9 +1173,32 @@ void llm_graph_input_dsv4_raw::set_input(const llama_ubatch * ubatch, const llam
     }
 }
 
+bool llm_graph_input_dsv4_raw::can_reuse(const llm_graph_params & params) {
+    const auto * mctx = static_cast<const llama_kv_cache_dsv4_context *>(params.mctx);
+
+    this->mctx = mctx;
+
+    const int64_t n_tokens = params.ubatch.n_tokens;
+
+    const auto & ri = mctx->get_read_raw(params.ubatch);
+
+    if ((self_k_rows == nullptr) != ri.view) {
+        return false;
+    }
+
+    bool res = true;
+
+    res &= self_k_idxs && self_k_idxs->ne[0] == n_tokens;
+    res &= ri.view ? strm == ri.strm : self_k_rows->ne[0] == ri.n_kv*ri.n_slices;
+    res &= self_attn_mask.raw->ne[0] == ri.n_kv;
+    res &= self_attn_mask.raw->ne[1] == n_tokens/ri.n_slices;
+    res &= self_attn_mask.raw->ne[3] == ri.n_slices;
+
+    return res;
+}
+
 void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
-    inp_raw->mctx = mctx->get_raw();
-    inp_raw->set_input(ubatch, mctx);
+    inp_raw->set_input(ubatch);
 
     const auto & plan_csa = mctx->get_plan_csa(*ubatch);
     const auto & plan_hca = mctx->get_plan_hca(*ubatch);
@@ -1195,7 +1218,6 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_dsv4_context *>(params.mctx);
 
     this->mctx = mctx;
-    inp_raw->mctx = mctx->get_raw();
 
     const int64_t n_tokens = params.ubatch.n_tokens;
 
@@ -1206,14 +1228,7 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
         return false;
     }
 
-    const auto & ri = mctx->get_read_raw(params.ubatch);
-    res &= inp_raw->self_k_idxs && inp_raw->self_k_idxs->ne[0] == n_tokens;
-    if ((inp_raw->self_k_rows == nullptr) != ri.view) {
-        return false;
-    }
-    res &= ri.view ? inp_raw->strm == ri.strm : inp_raw->self_k_rows->ne[0] == ri.n_kv*ri.n_slices;
-    res &= inp_raw->self_attn_mask.raw->ne[0] == ri.n_kv;
-    res &= inp_raw->self_attn_mask.raw->ne[1] == n_tokens/n_slices;
+    res &= inp_raw->can_reuse(params);
 
     res &= dsv4_can_reuse_comp_input(inp_csa, mctx->get_plan_csa(params.ubatch), mctx->get_read_csa(params.ubatch), n_tokens);
     res &= dsv4_can_reuse_comp_input(inp_hca, mctx->get_plan_hca(params.ubatch), mctx->get_read_hca(params.ubatch), n_tokens);
@@ -4433,7 +4448,7 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     const int64_t n_slices  = mctx_cur->get_n_slices(ubatch);
     const ggml_type type_fa = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(hparams, cparams, raw_ctx);
+    auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(hparams, cparams, mctx_cur);
 
     {
         const auto & ri = mctx_cur->get_read_raw(ubatch);

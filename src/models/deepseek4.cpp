@@ -698,7 +698,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     ggml_build_forward_expand(gf, q);
     ggml_build_forward_expand(gf, kv);
 
-    const llama_kv_cache_dsv4_raw_context * mctx_raw = inp_attn->mctx;
+    const llama_kv_cache_dsv4_raw_context * mctx_raw = inp_attn->mctx->get_raw();
 
     ggml_build_forward_expand(gf, mctx_raw->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
@@ -748,7 +748,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_hca_attention(
     ggml_build_forward_expand(gf, q);
     ggml_build_forward_expand(gf, kv);
 
-    const llama_kv_cache_dsv4_raw_context * mctx_raw = inp_attn->mctx;
+    const llama_kv_cache_dsv4_raw_context * mctx_raw = inp_attn->mctx->get_raw();
 
     ggml_build_forward_expand(gf, mctx_raw->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
@@ -796,7 +796,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_raw_attention(
     ggml_build_forward_expand(gf, q);
     ggml_build_forward_expand(gf, kv);
 
-    const llama_kv_cache_dsv4_raw_context * mctx_cur = inp_attn->mctx;
+    const llama_kv_cache_dsv4_raw_context * mctx_cur = inp_attn->mctx->get_raw();
 
     ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
 
