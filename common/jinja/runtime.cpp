@@ -780,43 +780,32 @@ static inline void bind_parameters(const std::string & name, const statements & 
 
     JJ_DEBUG("Invoking '%s' with %zu input arguments (expected %zu)", name.c_str(), input_count, expected_count);
     for (size_t i = 0; i < expected_count; ++i) {
-        if (i < input_count) {
-            if (is_stmt<identifier>(this_args[i])) {
-                // normal parameter
-                std::string param_name = cast_stmt<identifier>(this_args[i])->val;
-                value param_value = args.get_kwarg_or_pos(param_name, i);
-                JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
-                ctx.set_val(param_name, param_value);
-            } else if (is_stmt<keyword_argument_expression>(this_args[i])) {
-                // default argument used as normal parameter
-                auto kwarg = cast_stmt<keyword_argument_expression>(this_args[i]);
-                if (!is_stmt<identifier>(kwarg->key)) {
-                    throw std::runtime_error("Keyword argument key must be an identifier in '" + name + "'");
-                }
-                std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
-                value param_value = args.get_kwarg_or_pos(param_name, i);
-                JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
-                ctx.set_val(param_name, param_value);
-            } else {
-                throw std::runtime_error("Invalid parameter type in '" + name + "'");
+        std::string param_name;
+        const statement * default_expr = nullptr;
+        if (is_stmt<identifier>(this_args[i])) {
+            param_name = cast_stmt<identifier>(this_args[i])->val;
+        } else if (is_stmt<keyword_argument_expression>(this_args[i])) {
+            auto kwarg = cast_stmt<keyword_argument_expression>(this_args[i]);
+            if (!is_stmt<identifier>(kwarg->key)) {
+                throw std::runtime_error("Keyword argument key must be an identifier in '" + name + "'");
             }
+            param_name = cast_stmt<identifier>(kwarg->key)->val;
+            default_expr = kwarg->val.get();
         } else {
-            auto & default_arg = this_args[i];
-            if (is_stmt<keyword_argument_expression>(default_arg)) {
-                auto kwarg = cast_stmt<keyword_argument_expression>(default_arg);
-                if (!is_stmt<identifier>(kwarg->key)) {
-                    throw std::runtime_error("Keyword argument key must be an identifier in '" + name + "'");
-                }
-                std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
-                JJ_DEBUG("  Binding parameter '%s' to default argument of type %s", param_name.c_str(), kwarg->val->type().c_str());
-                ctx.set_val(param_name, kwarg->val->execute(args.ctx));
-            } else {
-                throw std::runtime_error("Not enough arguments provided to '" + name + "'");
-            }
-            //std::string param_name = cast_stmt<identifier>(default_args[i])->val;
-            //JJ_DEBUG("  Binding parameter '%s' to default", param_name.c_str());
-            //ctx.var[param_name] = default_args[i]->execute(ctx);
+            throw std::runtime_error("Invalid parameter type in '" + name + "'");
         }
+
+        value param_value = args.get_kwarg_or_pos(param_name, i, nullptr);
+        if (param_value) {
+            JJ_DEBUG("  Binding parameter '%s' to argument of type %s", param_name.c_str(), param_value->type().c_str());
+        } else if (default_expr) {
+            param_value = default_expr->execute(args.ctx);
+            JJ_DEBUG("  Binding parameter '%s' to default value of type %s", param_name.c_str(), param_value->type().c_str());
+        } else {
+            param_value = mk_val<value_undefined>();
+            JJ_DEBUG("  Binding parameter '%s' to undefined", param_name.c_str());
+        }
+        ctx.set_val(param_name, param_value);
     }
 }
 
