@@ -2473,6 +2473,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 256, 48, 512, 384));
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 200, 48, 512));
     }
+    // CUDA MMQ kernel for Q4_K and Q5_K experts: more tiles than SMs, so that a block runs several of them, and up to 3 tiles per expert.
+    // The kernel needs K >= 512, the regular MMQ gets K = 256.
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        for (int64_t k : {256, 512, 768}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32,  16, 4, false, 2048, 300, k));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32,  16, 4, true,  2048, 300, k, 0, false, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32,  8, 4, false, 1024, 300, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 64, 4, false,  512,  64, 512));
+        test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, type, GGML_TYPE_BF16, 16, 4, false, 2048, 300, 512));
+        test_cases.emplace_back(new test_mul_mat_id_skip_all(type, GGML_TYPE_F32, 16, 4, false, 256, 100, 512));
+    }
 
     // multi-token (2 <= n <= 8) MoE MMVQ edge cases: strided experts (m_v > m), ids_offset, skip, and non-512-multiple k
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
