@@ -3,33 +3,24 @@
 ::  Copyright (C) 2024 Intel Corporation
 ::  SPDX-License-Identifier: MIT
 
-SET "PRECISION=fp32"
 SET "SSL=ON"
 SET "OPENSSL_OPTION="
 SET "AOT_OPTION="
 SET "AOT_VALUE="
-SET "XMX_OPTION="
-SET "PUBLISH=OFF"
+SET "SYCL_SUPPORT_XMX=ON"
+SET "BUILD_MODE=test"
 
 :PARSE_ARGS
 IF "%~1"=="" GOTO ARGS_DONE
 IF /I "%~1"=="--help" GOTO HELP
-IF /I "%~1"=="fp32" GOTO ARG_FP32
-IF /I "%~1"=="fp16" GOTO ARG_FP16
 IF /I "%~1"=="ssl" GOTO ARG_SSL
 IF /I "%~1"=="no-ssl" GOTO ARG_NO_SSL
 IF /I "%~1"=="no-xmx" GOTO ARG_NO_XMX
 IF /I "%~1"=="--aot" GOTO ARG_AOT
+IF /I "%~1"=="--all" GOTO ARG_ALL
+IF /I "%~1"=="--test" GOTO ARG_TEST
 IF /I "%~1"=="--publish" GOTO ARG_PUBLISH
 GOTO INVALID_ARG
-
-:ARG_FP32
-SET "PRECISION=fp32"
-GOTO NEXT_ARG
-
-:ARG_FP16
-SET "PRECISION=fp16"
-GOTO NEXT_ARG
 
 :ARG_SSL
 SET "SSL=ON"
@@ -42,11 +33,19 @@ SET "OPENSSL_OPTION=-DLLAMA_OPENSSL=OFF"
 GOTO NEXT_ARG
 
 :ARG_NO_XMX
-SET "XMX_OPTION=-DGGML_SYCL_SUPPORT_XMX=OFF"
+SET "SYCL_SUPPORT_XMX=OFF"
 GOTO NEXT_ARG
 
 :ARG_PUBLISH
-SET "PUBLISH=ON"
+SET "BUILD_MODE=publish"
+GOTO NEXT_ARG
+
+:ARG_ALL
+SET "BUILD_MODE=all"
+GOTO NEXT_ARG
+
+:ARG_TEST
+SET "BUILD_MODE=test"
 GOTO NEXT_ARG
 
 :ARG_AOT
@@ -75,23 +74,23 @@ SET "ARG_ERROR=1"
 echo Error: --aot requires aot_flags
 
 :PRINT_USAGE
-echo Usage: win-build-sycl.bat [fp32^|fp16] [ssl^|no-ssl] [no-xmx] [--aot aot_flags] [--publish] [--help]
+echo Usage: win-build-sycl.bat [ssl^|no-ssl] [no-xmx] [--aot aot_flags] [--all^|--test^|--publish] [--help]
 echo.
 echo Options:
-echo   fp32      Build with FP32 precision ^(default^)
-echo   fp16      Build with FP16 precision ^(faster for long-prompt inference^)
 echo   ssl       Build with BoringSSL ^(default^)
 echo   no-ssl    Build without BoringSSL
 echo   no-xmx    Disable XMX ^(DPAS^) support
 echo   --aot     Set SYCL AOT device architecture, e.g. arl-h,acm-g10,bmg-g21 or bmg-g21
-echo   --publish Build only build-publish\bin\llama.exe with static llama.cpp libraries
+echo   --all     Build the default configuration, then publish
+echo   --test    Build only the default non-publish configuration ^(default^)
+echo   --publish Build only publish\bin\llama.exe with static llama.cpp libraries
 echo   --help    Print this help message
 IF "%ARG_ERROR%"=="1" exit /B 1
 exit /B 0
 
 :ARGS_DONE
 
-IF "%PUBLISH%"=="ON" GOTO PUBLISH
+IF "%BUILD_MODE%"=="publish" GOTO PUBLISH
 
 IF not exist build (mkdir build)
 cd build
@@ -100,14 +99,13 @@ if %errorlevel% neq 0 goto ERROR
 @call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
 if %errorlevel% neq 0 goto ERROR
 
-IF /I "%PRECISION%"=="fp16" (
-    ::  for FP16
-    ::  faster for long-prompt inference
-    cmake -G "MinGW Makefiles" .. -DLLAMA_BUILD_BORINGSSL=%SSL% %OPENSSL_OPTION% -DGGML_SYCL=ON %XMX_OPTION% %AOT_OPTION% -DCMAKE_CXX_COMPILER=icx -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release -DGGML_SYCL_F16=ON
-) ELSE (
-    ::  for FP32
-    cmake -G "Ninja" .. -DLLAMA_BUILD_BORINGSSL=%SSL% %OPENSSL_OPTION% -DGGML_SYCL=ON %XMX_OPTION% %AOT_OPTION% -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release
-)
+cmake -G "Ninja" .. -DLLAMA_BUILD_BORINGSSL=%SSL% %OPENSSL_OPTION% -DLLAMA_OPENSSL=%SSL% ^
+    -DGGML_SYCL=ON -DGGML_SYCL_SUPPORT_XMX=%SYCL_SUPPORT_XMX% ^
+    "-DGGML_SYCL_DEVICE_ARCH=%AOT_VALUE%" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
+    -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=OFF -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release ^
+    "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=%CD%\bin" -DCMAKE_C_FLAGS= ^
+    -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_COMMON=ON ^
+    -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=ON
 if %errorlevel% neq 0 goto ERROR
 
 ::  build all binary
@@ -115,25 +113,26 @@ cmake --build . -j
 if %errorlevel% neq 0 goto ERROR
 
 cd ..
+IF "%BUILD_MODE%"=="all" GOTO PUBLISH
 exit /B 0
 
 :PUBLISH
-IF not exist build-publish (mkdir build-publish)
-cd build-publish
+IF not exist publish (mkdir publish)
+cd publish
 if %errorlevel% neq 0 goto ERROR
 
 @call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
 if %errorlevel% neq 0 goto ERROR
 
-SET "PUBLISH_F16=OFF"
-IF /I "%PRECISION%"=="fp16" SET "PUBLISH_F16=ON"
 SET "PUBLISH_XMX=ON"
-IF DEFINED XMX_OPTION SET "PUBLISH_XMX=OFF"
+IF "%SYCL_SUPPORT_XMX%"=="OFF" SET "PUBLISH_XMX=OFF"
+if not exist "bin\oneapi_lib" mkdir "bin\oneapi_lib"
+if errorlevel 1 goto ERROR
 
-cmake -G "Ninja" .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
+cmake -G "Ninja" .. -DCMAKE_BUILD_TYPE=Release "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=%CD%\bin" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=icx ^
     "-DCMAKE_C_FLAGS=/Dfrexpf=ggml_sycl_frexpf" ^
     -DBUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF ^
-    -DGGML_NATIVE=OFF -DGGML_SYCL=ON -DGGML_SYCL_F16=%PUBLISH_F16% ^
+    -DGGML_NATIVE=OFF -DGGML_SYCL=ON ^
     -DGGML_SYCL_SUPPORT_XMX=%PUBLISH_XMX% "-DGGML_SYCL_DEVICE_ARCH=%AOT_VALUE%" ^
     -DMKL_LINK=dynamic -DMKL_SYCL_LINK=dynamic -DLLAMA_BUILD_BORINGSSL=%SSL% -DLLAMA_OPENSSL=%SSL% ^
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_COMMON=ON ^
@@ -210,8 +209,8 @@ if not errorlevel 1 (
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "..\examples\sycl\win-check-dlls.ps1" -BinDir "bin" -IncludeExecutables
 if errorlevel 1 exit /B 1
 
-echo Published binary: build-publish\bin\llama.exe
-echo Intel runtime libraries: build-publish\bin
+echo Published binary: publish\bin\llama.exe
+echo Intel runtime libraries: publish\bin\oneapi_lib
 cd ..
 exit /B 0
 
@@ -220,7 +219,11 @@ if exist "%~1" goto COPY_DLL_FOUND
 echo Error: required runtime DLL not found: "%~1"
 exit /B 1
 :COPY_DLL_FOUND
-copy /Y "%~1" "bin\" >nul
+if exist "bin\%~nx1" (
+    del /Q "bin\%~nx1" >nul
+    if errorlevel 1 exit /B 1
+)
+copy /Y "%~1" "bin\oneapi_lib\" >nul
 exit /B %errorlevel%
 
 :ERROR

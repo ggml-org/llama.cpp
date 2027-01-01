@@ -38,17 +38,8 @@ env:
   LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
-  ubuntu-26-sycl:
-    strategy:
-      matrix:
-        build: [fp32, fp16]
-        include:
-          - build: fp32
-            fp16: OFF
-          - build: fp16
-            fp16: ON
-
-    runs-on: ubuntu-26.04
+  ubuntu-24-sycl:
+    runs-on: ubuntu-24.04
 
     env:
       ONEAPI_ROOT: /opt/intel/oneapi/
@@ -103,27 +94,14 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: sycl-ubuntu-26-${{ matrix.build }}
+          key: sycl-ubuntu-24.04-all
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
       - name: Build
         id: cmake_build
         run: |
-          source /opt/intel/oneapi/setvars.sh
-          cmake -B build \
-            -G "Ninja" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_SYCL=ON \
-            -DCMAKE_C_COMPILER=icx \
-            -DCMAKE_CXX_COMPILER=icpx \
-            -DGGML_NATIVE=OFF \
-            -DGGML_SYCL_F16=${{ matrix.fp16 }} \
-            -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON \
-            -DGGML_SYCL_DNN=ON \
-            -DCMAKE_CXX_FLAGS="-fsycl-unnamed-lambda" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsycl-unnamed-lambda"
-          time cmake --build build --config Release -j $(nproc)
+          ./examples/sycl/build.sh --all
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -131,7 +109,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: sycl-ubuntu-26-${{ matrix.build }}
+          key: sycl-ubuntu-24.04-all
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
@@ -190,7 +168,7 @@ jobs:
 
       - name: Build
         id: cmake_build
-        run:  examples/sycl/win-build-sycl.bat
+        run: examples/sycl/win-build-sycl.bat --all
 
       - name: ccache-buckets-save
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}

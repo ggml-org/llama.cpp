@@ -10,14 +10,16 @@ From the repository root, build on Ubuntu 24.04 or another glibc 2.39-or-older L
 ./examples/sycl/build.sh --publish
 ```
 
-The result is `build-publish/bin/llama`. The `fp16`, `no-ssl`, `no-xmx`, and `--aot` options also apply to this build. `no-ssl` disables HTTPS and does not require static OpenSSL libraries.
+With no mode option, the script builds only the default configuration, the same as `--test`. Use `--all` to build the default configuration and then the publish binary; it stops if either build fails. Use `--publish` to build only the publish binary.
 
-The binary contains the llama.cpp libraries. The build copies the required Intel oneAPI runtime libraries and Level Zero loader into `build-publish/bin` alongside `llama`. Copy that directory to the target machine, which still needs a compatible Intel GPU driver and system libraries. The target must have the same CPU architecture and support the instruction set selected by the build; the default x86 build requires AVX2. The script checks the binary's glibc requirement, but the copied runtime libraries must also be compatible with the target's glibc.
+The result is `publish/bin/llama`, built in the separate `publish` directory. The build defaults to FP32. The `no-ssl`, `no-xmx`, and `--aot` options also apply. `no-ssl` disables HTTPS and does not require static OpenSSL libraries.
+
+The binary contains the llama.cpp libraries. The build copies the required Intel oneAPI runtime libraries and Level Zero loader into `publish/bin/oneapi_lib`. Copy `publish/bin` to the target machine, which still needs a compatible Intel GPU driver and system libraries. The target must have the same CPU architecture and support the instruction set selected by the build; the default x86 build requires AVX2. The script checks the binary's glibc requirement, but the copied runtime libraries must also be compatible with the target's glibc.
 
 ```sh
-export LD_LIBRARY_PATH="$PWD/build-publish/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-ldd ./build-publish/bin/llama
-./build-publish/bin/llama completion --list-devices
+export LD_LIBRARY_PATH="$PWD/publish/bin/oneapi_lib:$PWD/publish/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ldd ./publish/bin/llama
+./publish/bin/llama completion --list-devices
 ```
 
 On Windows, run from a Visual Studio developer prompt with Ninja and Intel oneAPI installed:
@@ -26,7 +28,14 @@ On Windows, run from a Visual Studio developer prompt with Ninja and Intel oneAP
 examples\sycl\win-build-sycl.bat --publish
 ```
 
-The result is `build-publish\bin\llama.exe` with the Intel runtime DLLs in the same directory. The `fp16`, `no-ssl`, `no-xmx`, and `--aot` options are also supported. The default SSL build fetches BoringSSL; `no-ssl` disables HTTPS. Intel SYCL requires the dynamic Microsoft C++ runtime, so the target needs the Microsoft Visual C++ Redistributable, a compatible Intel GPU driver, and Windows system libraries. The llama.cpp and BoringSSL libraries are linked statically.
+The result is `publish\bin\llama.exe`, with the Intel runtime DLLs in `publish\bin\oneapi_lib`. Add that directory to `PATH` before running the binary:
+
+```bat
+set "PATH=%CD%\publish\bin\oneapi_lib;%PATH%"
+publish\bin\llama.exe completion --list-devices
+```
+
+The build defaults to FP32. The `no-ssl`, `no-xmx`, and `--aot` options are also supported. The default SSL build fetches BoringSSL; `no-ssl` disables HTTPS. Intel SYCL requires the dynamic Microsoft C++ runtime, so the target needs the Microsoft Visual C++ Redistributable, a compatible Intel GPU driver, and Windows system libraries. The llama.cpp and BoringSSL libraries are linked statically.
 
 ## Tool
 

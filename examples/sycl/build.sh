@@ -4,35 +4,30 @@
 #  SPDX-License-Identifier: MIT
 
 print_usage() {
-    echo "Usage: ./build.sh [fp32|fp16] [ssl|no-ssl] [no-xmx] [--aot aot_flags] [--publish] [--help]"
+    echo "Usage: ./build.sh [ssl|no-ssl] [no-xmx] [--aot aot_flags] [--all|--test|--publish] [--help]"
     echo ""
     echo "Options:"
-    echo "  fp32    Build with FP32 precision (default)"
-    echo "  fp16    Build with FP16 precision (faster for long-prompt inference)"
     echo "  ssl     Build with OpenSSL (default)"
     echo "  no-ssl  Build without OpenSSL"
     echo "  no-xmx  Disable XMX (DPAS) support"
     echo "  --aot   Set SYCL AOT device architecture, e.g. arl-h,acm-g10,bmg-g21 or bmg-g21"
-    echo "  --publish  Build only build-publish/bin/llama with static llama.cpp libraries"
+    echo "  --all  Build the default configuration, then publish"
+    echo "  --test  Build only the default non-publish configuration (default)"
+    echo "  --publish  Build only publish/bin/llama with static llama.cpp libraries"
     echo "             Requires glibc 2.39 or older and Intel oneAPI runtime libraries"
     echo "  --help  Print this help message"
 }
 
-PRECISION=fp32
 SSL=ON
 AOT_FLAGS=""
 SYCL_SUPPORT_XMX=ON
-PUBLISH=OFF
+BUILD_MODE=test
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --help)
             print_usage
             exit 0
-            ;;
-        fp32|fp16)
-            PRECISION="$1"
-            shift
             ;;
         ssl)
             SSL=ON
@@ -47,7 +42,15 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --publish)
-            PUBLISH=ON
+            BUILD_MODE=publish
+            shift
+            ;;
+        --all)
+            BUILD_MODE=all
+            shift
+            ;;
+        --test)
+            BUILD_MODE=test
             shift
             ;;
         --aot)
@@ -67,12 +70,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-AOT_OPTION=()
-if [[ -n "$AOT_FLAGS" ]]; then
-    AOT_OPTION=("-DGGML_SYCL_DEVICE_ARCH=$AOT_FLAGS")
-fi
-
-if [[ "$PUBLISH" == ON ]]; then
+build_publish() {
     GLIBC_VERSION=$(getconf GNU_LIBC_VERSION 2>/dev/null) || {
         echo "Error: --publish requires a Linux glibc build environment" >&2
         exit 1
@@ -83,15 +81,19 @@ if [[ "$PUBLISH" == ON ]]; then
         exit 1
     fi
 
-    mkdir -p build-publish || exit 1
-    cd build-publish || exit 1
+    mkdir -p publish || exit 1
+    cd publish || exit 1
     if [[ "${SETVARS_COMPLETED:-}" != 1 ]]; then
-        source /opt/intel/oneapi/setvars.sh || exit 1
+        source /opt/intel/oneapi/setvars.sh --force || exit 1
     fi
-    cmake .. -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF \
-        -DGGML_NATIVE=OFF -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
-        -DGGML_SYCL_F16="$([[ "$PRECISION" == fp16 ]] && echo ON || echo OFF)" \
-        -DGGML_SYCL_SUPPORT_XMX="$SYCL_SUPPORT_XMX" -DGGML_SYCL_DEVICE_ARCH="$AOT_FLAGS" \
+    cmake -U OPENSSL_SSL_LIBRARY -U OPENSSL_CRYPTO_LIBRARY .. \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/bin" \
+        -DBUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF \
+        -DGGML_NATIVE=OFF -DGGML_SYCL=ON -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON -DGGML_SYCL_DNN=ON \
+        -DCMAKE_CXX_FLAGS="-fsycl-unnamed-lambda" -DCMAKE_EXE_LINKER_FLAGS="-fsycl-unnamed-lambda" \
+        -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+        -DGGML_SYCL_SUPPORT_XMX="$SYCL_SUPPORT_XMX" \
+        -DGGML_SYCL_DEVICE_ARCH="$AOT_FLAGS" \
         -DMKL_LINK=dynamic -DMKL_SYCL_LINK=dynamic -DLLAMA_OPENSSL="$SSL" \
         -DOPENSSL_USE_STATIC_LIBS=TRUE -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
         -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=ON || exit 1
@@ -160,49 +162,59 @@ if [[ "$PUBLISH" == ON ]]; then
         fi
         collect_runtime_libraries "$PLUGIN_DEPENDENCIES"
     done
+    mkdir -p bin/oneapi_lib || exit 1
     for LIBRARY in "${RUNTIME_LIBRARIES[@]}"; do
         LIBRARY_PATH=${LIBRARY%:*}
         LIBRARY_NAME=${LIBRARY##*:}
-        if [[ ! "$LIBRARY_PATH" -ef "bin/$LIBRARY_NAME" ]]; then
-            cp -L -- "$LIBRARY_PATH" "bin/$LIBRARY_NAME" || exit 1
+        rm -f -- "bin/$LIBRARY_NAME" || exit 1
+        if [[ ! "$LIBRARY_PATH" -ef "bin/oneapi_lib/$LIBRARY_NAME" ]]; then
+            cp -L -- "$LIBRARY_PATH" "bin/oneapi_lib/$LIBRARY_NAME" || exit 1
         fi
     done
-    echo "Published binary: build-publish/bin/llama"
-    echo "Intel runtime libraries: build-publish/bin"
+    echo "Published binary: publish/bin/llama"
+    echo "Intel runtime libraries: publish/bin/oneapi_lib"
     echo "Required glibc: $GLIBC_REQUIRED"
     printf '%s\n' "$DEPENDENCIES"
-    exit 0
+    cd .. || exit 1
+}
+
+build_test() {
+    mkdir -p build
+    cd build || exit 1
+    source /opt/intel/oneapi/setvars.sh --force || exit 1
+
+    cmake .. -DCMAKE_BUILD_TYPE= -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/bin" \
+        -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=OFF -DGGML_NATIVE=OFF \
+        -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+        -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON -DGGML_SYCL_DNN=ON \
+        -DCMAKE_CXX_FLAGS="-fsycl-unnamed-lambda" -DCMAKE_EXE_LINKER_FLAGS="-fsycl-unnamed-lambda" \
+        -DGGML_SYCL_SUPPORT_XMX="$SYCL_SUPPORT_XMX" -DGGML_SYCL_DEVICE_ARCH="$AOT_FLAGS" \
+        -DMKL_LINK=dynamic -DMKL_SYCL_LINK=dynamic -DLLAMA_OPENSSL="$SSL" -DOPENSSL_USE_STATIC_LIBS=FALSE \
+        -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_COMMON=ON \
+        -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_APP=ON || exit 1
+
+    #build example/main
+    #cmake --build . --config Release --target main
+
+    #build example/llama-bench
+    #cmake --build . --config Release --target llama-bench
+
+    #build all binary
+    BUILD_JOBS=$((($(nproc) + 1) / 2))
+    echo "cmake --build . --config Release -j$BUILD_JOBS -v"
+    cmake --build . --config Release -j"$BUILD_JOBS" -v || exit 1
+    cd .. || exit 1
+}
+
+if [[ "$BUILD_MODE" == publish ]]; then
+    build_publish
 fi
 
-mkdir -p build
-cd build
-source /opt/intel/oneapi/setvars.sh
-
-if [ "$PRECISION" = "fp16" ]; then
-    #for FP16
-    printf 'cmake .. -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_F16=ON -DGGML_SYCL_SUPPORT_XMX=%s -DLLAMA_OPENSSL=%s' "$SYCL_SUPPORT_XMX" "$SSL"
-    if [[ ${#AOT_OPTION[@]} -gt 0 ]]; then
-        printf ' %s' "${AOT_OPTION[@]}"
-    fi
-    echo " # faster for long-prompt inference"
-    cmake .. -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_F16=ON -DGGML_SYCL_SUPPORT_XMX="$SYCL_SUPPORT_XMX" -DLLAMA_OPENSSL="$SSL" "${AOT_OPTION[@]}" # faster for long-prompt inference
-else
-    #for FP32
-    printf 'cmake .. -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_SUPPORT_XMX=%s -DLLAMA_OPENSSL=%s' "$SYCL_SUPPORT_XMX" "$SSL"
-    if [[ ${#AOT_OPTION[@]} -gt 0 ]]; then
-        printf ' %s' "${AOT_OPTION[@]}"
-    fi
-    echo
-    cmake .. -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_SUPPORT_XMX="$SYCL_SUPPORT_XMX" -DLLAMA_OPENSSL="$SSL" "${AOT_OPTION[@]}"
+if [[ "$BUILD_MODE" == test ]]; then
+    build_test
 fi
 
-#build example/main
-#cmake --build . --config Release --target main
-
-#build example/llama-bench
-#cmake --build . --config Release --target llama-bench
-
-#build all binary
-BUILD_JOBS=$((($(nproc) + 1) / 2))
-echo "cmake --build . --config Release -j$BUILD_JOBS -v"
-cmake --build . --config Release -j"$BUILD_JOBS" -v
+if [[ "$BUILD_MODE" == all ]]; then
+    build_test
+    build_publish
+fi

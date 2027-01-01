@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Check that all runtime dependencies of the DLLs in a directory are present.
+Check that all runtime dependencies of the DLLs in a directory tree are present.
 
 .DESCRIPTION
 Parses the import tables of every DLL in the target directory with dumpbin
@@ -64,7 +64,7 @@ if (-not $Dumpbin) {
     exit 1
 }
 
-$dlls = Get-ChildItem $BinDir -Filter *.dll
+$dlls = Get-ChildItem $BinDir -Filter *.dll -Recurse
 if (-not $dlls) {
     Write-Host "ERROR: no DLLs found in: $BinDir"
     exit 1
@@ -73,7 +73,7 @@ if (-not $dlls) {
 $shipped = $dlls | ForEach-Object { $_.Name.ToLower() }
 $binaries = @($dlls)
 if ($IncludeExecutables) {
-    $binaries += @(Get-ChildItem $BinDir -Filter *.exe)
+    $binaries += @(Get-ChildItem $BinDir -Filter *.exe -Recurse)
 }
 $driverProvided = @("ze_loader.dll") # provided by the Intel GPU driver on the target machine
 $problems = @{}
