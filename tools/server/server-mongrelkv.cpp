@@ -5735,17 +5735,21 @@ mongrelkv_hydrated_cache::mongrelkv_hydrated_cache(size_t max_bytes, size_t max_
 
 std::shared_ptr<const mongrelkv_hydrated_cache_entry> mongrelkv_hydrated_cache::lookup(
         const mongrelkv_hydrated_cache_key & key) {
+    std::lock_guard<std::mutex> lk(mutex_);
     if (max_bytes_ == 0u || max_entries_ == 0u) {
+        ++misses_;
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(mutex_);
     if (key.invalidation_gen != generation_) {
+        ++misses_;
         return nullptr;
     }
     auto it = index_.find(key);
     if (it == index_.end()) {
+        ++misses_;
         return nullptr;
     }
+    ++hits_;
     lru_.splice(lru_.begin(), lru_, it->second);
     return it->second->entry;
 }
@@ -5775,6 +5779,7 @@ bool mongrelkv_hydrated_cache::insert(
         cur_bytes_ -= lru_.back().entry->nbytes;
         index_.erase(lru_.back().key);
         lru_.pop_back();
+        ++evictions_;
     }
     if (lru_.size() >= max_entries_ || cur_bytes_ > max_bytes_ - entry->nbytes) {
         return false;
@@ -5834,6 +5839,24 @@ size_t mongrelkv_hydrated_cache::entry_count() const {
 uint64_t mongrelkv_hydrated_cache::generation() const {
     std::lock_guard<std::mutex> lk(mutex_);
     return generation_;
+}
+
+mongrelkv_hydrated_cache::cache_stats mongrelkv_hydrated_cache::stats() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    cache_stats st;
+    st.entries     = index_.size();
+    st.bytes       = cur_bytes_;
+    st.max_bytes   = max_bytes_;
+    st.max_entries = max_entries_;
+    st.hits        = hits_;
+    st.misses      = misses_;
+    st.evictions   = evictions_;
+    return st;
+}
+
+void mongrelkv_hydrated_cache::record_disabled_miss() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    ++misses_;
 }
 
 // ---------------------------------------------------------------------------
@@ -6521,6 +6544,18 @@ static bool mongrelkv_inject_impl(
         return false;
     }
 
+    auto populate_hydrated_stats = [&]() {
+        if (!out_stats || !hydrated_cache) {
+            return;
+        }
+        const auto st = hydrated_cache->stats();
+        out_stats->hydrated_cache_entries   = st.entries;
+        out_stats->hydrated_cache_bytes     = st.bytes;
+        out_stats->hydrated_cache_hits      = st.hits;
+        out_stats->hydrated_cache_misses    = st.misses;
+        out_stats->hydrated_cache_evictions = st.evictions;
+    };
+
     // Check bounded, tenant-isolated device/native hydrated cache before parsing/dequanting/H2D.
     mongrelkv_hydrated_cache_key hyd_key;
     const bool use_hyd_cache = hydrated_cache != nullptr && hydrated_cache->max_bytes() > 0u;
@@ -6560,9 +6595,12 @@ static bool mongrelkv_inject_impl(
                 out_stats->dequant_ms         = 0.0;
                 out_stats->inject_ms          = std::chrono::duration<double, std::milli>(t_inj1 - t_inj0).count();
                 out_stats->hydrated_cache_hit = true;
+                populate_hydrated_stats();
             }
             return true;
         }
+    } else if (hydrated_cache != nullptr) {
+        hydrated_cache->record_disabled_miss();
     }
 
     auto try_cache_hydrated = [&](uint32_t n_tokens, uint32_t n_layers) {
@@ -6975,6 +7013,7 @@ static bool mongrelkv_inject_impl(
             out_stats->n_layers   = parsed.n_layers;
             out_stats->dequant_ms = std::chrono::duration<double, std::milli>(t_dq1 - t_dq0).count();
             out_stats->inject_ms  = std::chrono::duration<double, std::milli>(t_inj1 - t_inj0).count();
+            populate_hydrated_stats();
         }
         return true;
     }
@@ -7247,6 +7286,7 @@ static bool mongrelkv_inject_impl(
             out_stats->n_layers   = static_cast<uint32_t>(attn_l.size() + recr_l.size());
             out_stats->dequant_ms = std::chrono::duration<double, std::milli>(t_dq1 - t_dq0).count();
             out_stats->inject_ms  = std::chrono::duration<double, std::milli>(t_inj1 - t_inj0).count();
+            populate_hydrated_stats();
         }
         return true;
     }
@@ -7585,6 +7625,7 @@ static bool mongrelkv_inject_impl(
         out_stats->n_layers   = static_cast<uint32_t>(kv_views.size() + recr_views.size());
         out_stats->dequant_ms = std::chrono::duration<double, std::milli>(t_dq1 - t_dq0).count();
         out_stats->inject_ms  = std::chrono::duration<double, std::milli>(t_inj1 - t_inj0).count();
+        populate_hydrated_stats();
     }
     return true;
 }

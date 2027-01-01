@@ -493,10 +493,16 @@ struct server_task_result_cmpl_final : server_task_result {
     anthropic_stream_state anthropic_state;
 
     // optional MongrelKV injection telemetry (omitted from JSON unless mkkv_injected == true)
-    bool     mkkv_injected   = false;
-    uint32_t mkkv_n_tokens   = 0;
-    double   mkkv_dequant_ms = 0.0;
-    double   mkkv_inject_ms  = 0.0;
+    bool     mkkv_injected           = false;
+    uint32_t mkkv_n_tokens           = 0;
+    double   mkkv_dequant_ms         = 0.0;
+    double   mkkv_inject_ms          = 0.0;
+    bool     mkkv_hydrated_hit       = false;
+    size_t   mkkv_hydrated_entries   = 0;
+    size_t   mkkv_hydrated_bytes     = 0;
+    uint64_t mkkv_hydrated_hits      = 0;
+    uint64_t mkkv_hydrated_misses    = 0;
+    uint64_t mkkv_hydrated_evictions = 0;
 
     virtual bool is_stop() override {
         return true; // in stream mode, final responses are considered stop

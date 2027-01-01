@@ -326,11 +326,16 @@ struct mongrelkv_stored_page {
 };
 
 struct mongrelkv_inject_stats {
-    uint32_t n_tokens           = 0;
-    uint32_t n_layers           = 0;
-    double   dequant_ms         = 0.0; // dequantization + RoPE rebasing only (non-overlapping with inject_ms)
-    double   inject_ms          = 0.0; // context synchronization + KV/hybrid memory write only
-    bool     hydrated_cache_hit = false;
+    uint32_t n_tokens                 = 0;
+    uint32_t n_layers                 = 0;
+    double   dequant_ms               = 0.0; // dequantization + RoPE rebasing only (non-overlapping with inject_ms)
+    double   inject_ms                = 0.0; // context synchronization + KV/hybrid memory write only
+    bool     hydrated_cache_hit       = false;
+    size_t   hydrated_cache_entries   = 0;
+    size_t   hydrated_cache_bytes     = 0;
+    uint64_t hydrated_cache_hits      = 0;
+    uint64_t hydrated_cache_misses    = 0;
+    uint64_t hydrated_cache_evictions = 0;
 };
 
 struct mongrelkv_inject_options {
@@ -695,6 +700,19 @@ public:
     size_t   max_bytes()   const { return max_bytes_; }
     uint64_t generation()  const;
 
+    struct cache_stats {
+        size_t   entries     = 0;
+        size_t   bytes       = 0;
+        size_t   max_bytes   = 0;
+        size_t   max_entries = 0;
+        uint64_t hits        = 0;
+        uint64_t misses      = 0;
+        uint64_t evictions   = 0;
+    };
+
+    cache_stats stats() const;
+    void        record_disabled_miss();
+
 private:
     struct lru_item {
         mongrelkv_hydrated_cache_key key;
@@ -706,6 +724,9 @@ private:
     mutable std::mutex mutex_;
     uint64_t generation_ = 1;
     size_t   cur_bytes_  = 0;
+    uint64_t hits_       = 0;
+    uint64_t misses_     = 0;
+    uint64_t evictions_  = 0;
     std::list<lru_item> lru_;
     std::map<mongrelkv_hydrated_cache_key, std::list<lru_item>::iterator> index_;
 };

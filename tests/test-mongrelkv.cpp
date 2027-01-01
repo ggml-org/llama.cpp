@@ -3074,6 +3074,19 @@ static void test_tenant_isolated_hydrated_cache() {
     CHECK(hcache.entry_count() == 2u && hcache.total_bytes() <= hcache.max_bytes(), "bounded size enforced");
     CHECK(hcache.lookup(k_b) == nullptr, "LRU entry k_b evicted");
     CHECK(hcache.lookup(k_a) != nullptr && hcache.lookup(k_c) != nullptr, "MRU entries retained");
+    {
+        const auto st = hcache.stats();
+        CHECK(st.entries == 2u && st.bytes == hcache.total_bytes(), "hydrated stats entries/bytes match");
+        CHECK(st.hits == 4u && st.misses == 7u && st.evictions == 1u, "hydrated stats hits/misses/evictions match");
+    }
+    {
+        mongrelkv_hydrated_cache disabled(0u, 16u);
+        CHECK(disabled.lookup(k_a) == nullptr, "disabled cache lookup misses");
+        disabled.record_disabled_miss();
+        const auto dst = disabled.stats();
+        CHECK(dst.entries == 0u && dst.bytes == 0u && dst.hits == 0u && dst.misses == 2u && dst.evictions == 0u,
+              "disabled hydrated cache stats match");
+    }
 
     // invalidate_tenant purges matching tenant and advances generation
     const uint64_t gen_before = hcache.generation();

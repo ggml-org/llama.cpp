@@ -481,11 +481,17 @@ struct server_slot {
     }
 
     // optional MongrelKV position offset & stats for the currently active task
-    llama_pos kv_pos_offset   = 0;
-    bool      mkkv_injected   = false;
-    uint32_t  mkkv_n_tokens   = 0;
-    double    mkkv_dequant_ms = 0.0;
-    double    mkkv_inject_ms  = 0.0;
+    llama_pos kv_pos_offset             = 0;
+    bool      mkkv_injected             = false;
+    uint32_t  mkkv_n_tokens             = 0;
+    double    mkkv_dequant_ms           = 0.0;
+    double    mkkv_inject_ms            = 0.0;
+    bool      mkkv_hydrated_hit         = false;
+    size_t    mkkv_hydrated_entries     = 0;
+    size_t    mkkv_hydrated_bytes       = 0;
+    uint64_t  mkkv_hydrated_hits        = 0;
+    uint64_t  mkkv_hydrated_misses      = 0;
+    uint64_t  mkkv_hydrated_evictions   = 0;
 
     llama_pos pos_next(int64_t n_tokens = -1) const {
         return kv_pos_offset + prompt.tokens.pos_next(n_tokens);
@@ -502,12 +508,18 @@ struct server_slot {
 
         prompt.clear();
 
-        shares_cells    = false;
-        kv_pos_offset   = 0;
-        mkkv_injected   = false;
-        mkkv_n_tokens   = 0;
-        mkkv_dequant_ms = 0.0;
-        mkkv_inject_ms  = 0.0;
+        shares_cells            = false;
+        kv_pos_offset           = 0;
+        mkkv_injected           = false;
+        mkkv_n_tokens           = 0;
+        mkkv_dequant_ms         = 0.0;
+        mkkv_inject_ms          = 0.0;
+        mkkv_hydrated_hit       = false;
+        mkkv_hydrated_entries   = 0;
+        mkkv_hydrated_bytes     = 0;
+        mkkv_hydrated_hits      = 0;
+        mkkv_hydrated_misses    = 0;
+        mkkv_hydrated_evictions = 0;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -2876,10 +2888,16 @@ private:
         res->res_type          = slot.task->params.res_type;
         res->oaicompat_model   = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
-        res->mkkv_injected     = slot.mkkv_injected;
-        res->mkkv_n_tokens     = slot.mkkv_n_tokens;
-        res->mkkv_dequant_ms   = slot.mkkv_dequant_ms;
-        res->mkkv_inject_ms    = slot.mkkv_inject_ms;
+        res->mkkv_injected           = slot.mkkv_injected;
+        res->mkkv_n_tokens           = slot.mkkv_n_tokens;
+        res->mkkv_dequant_ms         = slot.mkkv_dequant_ms;
+        res->mkkv_inject_ms          = slot.mkkv_inject_ms;
+        res->mkkv_hydrated_hit       = slot.mkkv_hydrated_hit;
+        res->mkkv_hydrated_entries   = slot.mkkv_hydrated_entries;
+        res->mkkv_hydrated_bytes     = slot.mkkv_hydrated_bytes;
+        res->mkkv_hydrated_hits      = slot.mkkv_hydrated_hits;
+        res->mkkv_hydrated_misses    = slot.mkkv_hydrated_misses;
+        res->mkkv_hydrated_evictions = slot.mkkv_hydrated_evictions;
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {
@@ -4714,15 +4732,23 @@ private:
                                     return;
                                 }
 
-                                slot.kv_pos_offset   = slot.task->mkkv_pos_offset + (llama_pos) inj_stats.n_tokens;
-                                slot.mkkv_injected   = true;
-                                slot.mkkv_n_tokens   = inj_stats.n_tokens;
-                                slot.mkkv_dequant_ms = inj_stats.dequant_ms;
-                                slot.mkkv_inject_ms  = inj_stats.inject_ms;
+                                slot.kv_pos_offset           = slot.task->mkkv_pos_offset + (llama_pos) inj_stats.n_tokens;
+                                slot.mkkv_injected           = true;
+                                slot.mkkv_n_tokens           = inj_stats.n_tokens;
+                                slot.mkkv_dequant_ms         = inj_stats.dequant_ms;
+                                slot.mkkv_inject_ms          = inj_stats.inject_ms;
+                                slot.mkkv_hydrated_hit       = inj_stats.hydrated_cache_hit;
+                                slot.mkkv_hydrated_entries   = inj_stats.hydrated_cache_entries;
+                                slot.mkkv_hydrated_bytes     = inj_stats.hydrated_cache_bytes;
+                                slot.mkkv_hydrated_hits      = inj_stats.hydrated_cache_hits;
+                                slot.mkkv_hydrated_misses    = inj_stats.hydrated_cache_misses;
+                                slot.mkkv_hydrated_evictions = inj_stats.hydrated_cache_evictions;
 
-                                SLT_INF(slot, "injected MongrelKV page: n_tokens=%u, n_layers=%u, pos_offset=%d, captured_origin=%d, hydrated_hit=%d, dequant_ms=%.2f, inject_ms=%.2f\n",
+                                SLT_INF(slot, "injected MongrelKV page: n_tokens=%u, n_layers=%u, pos_offset=%d, captured_origin=%d, hydrated_hit=%d, hydrated_entries=%zu, hydrated_bytes=%zu, hydrated_evictions=%llu, dequant_ms=%.2f, inject_ms=%.2f\n",
                                         inj_stats.n_tokens, inj_stats.n_layers, slot.task->mkkv_pos_offset,
                                         slot.task->mkkv_captured_token_origin, inj_stats.hydrated_cache_hit ? 1 : 0,
+                                        inj_stats.hydrated_cache_entries, inj_stats.hydrated_cache_bytes,
+                                        static_cast<unsigned long long>(inj_stats.hydrated_cache_evictions),
                                         inj_stats.dequant_ms, inj_stats.inject_ms);
                             }
 
