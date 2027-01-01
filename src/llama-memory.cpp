@@ -164,25 +164,247 @@ std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem) {
     return std::vector<ggml_tensor *>(writer.tensors.begin(), writer.tensors.end());
 }
 
+namespace {
+
+static ggml_backend_buffer_t resolve_tensor_buffer(const ggml_tensor * t) {
+    if (!t) {
+        return nullptr;
+    }
+    const ggml_tensor * base = t;
+    while (base->view_src) {
+        base = base->view_src;
+    }
+    return base->buffer;
+}
+
+static bool is_direct_cpu_tensor(const ggml_tensor * t) {
+    if (!t || !t->data || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    ggml_backend_buffer_t buf = resolve_tensor_buffer(t);
+    if (!buf) {
+        return false;
+    }
+    return ggml_backend_buffer_get_type(buf) == ggml_backend_cpu_buffer_type()
+        && ggml_backend_buffer_is_host(buf);
+}
+
+static bool validate_1d_bounds(const ggml_tensor * tensor, size_t dst_offset, size_t nbytes) {
+    if (!tensor || !tensor->data || !resolve_tensor_buffer(tensor)) {
+        return false;
+    }
+    const size_t t_bytes = ggml_nbytes(tensor);
+    return dst_offset <= t_bytes && nbytes <= t_bytes - dst_offset;
+}
+
+static bool validate_2d_bounds(
+        const ggml_tensor * tensor,
+        size_t dst_offset,
+        size_t row_bytes,
+        size_t n_copies,
+        size_t stride_tensor,
+        size_t * out_span = nullptr) {
+    if (!tensor || !tensor->data || !resolve_tensor_buffer(tensor)) {
+        return false;
+    }
+    if (n_copies > 1u) {
+        if (stride_tensor < row_bytes || (n_copies - 1u) > std::numeric_limits<size_t>::max() / stride_tensor) {
+            return false;
+        }
+    }
+    const size_t lead_span = (n_copies > 1u) ? ((n_copies - 1u) * stride_tensor) : 0u;
+    if (lead_span > std::numeric_limits<size_t>::max() - row_bytes) {
+        return false;
+    }
+    const size_t span_bytes = lead_span + row_bytes;
+    const size_t t_bytes    = ggml_nbytes(tensor);
+    if (dst_offset > t_bytes || span_bytes > t_bytes - dst_offset) {
+        return false;
+    }
+    if (out_span) {
+        *out_span = span_bytes;
+    }
+    return true;
+}
+
+static bool validate_src_addr_range(const void * src, size_t span) {
+    if (!src) {
+        return false;
+    }
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(src);
+    return span <= std::numeric_limits<uintptr_t>::max() - lo;
+}
+
+static bool validate_2d_src_span(
+        const void * src,
+        size_t row_bytes,
+        size_t n_copies,
+        size_t stride_data,
+        size_t & out_span) {
+    if (!src) {
+        return false;
+    }
+    if (n_copies <= 1u || stride_data == 0u) {
+        out_span = row_bytes;
+        return validate_src_addr_range(src, out_span);
+    }
+    if ((n_copies - 1u) > std::numeric_limits<size_t>::max() / stride_data) {
+        return false;
+    }
+    const size_t lead = (n_copies - 1u) * stride_data;
+    if (lead > std::numeric_limits<size_t>::max() - row_bytes) {
+        return false;
+    }
+    out_span = lead + row_bytes;
+    return validate_src_addr_range(src, out_span);
+}
+
+struct upload_callback_guard {
+    bool & flag;
+    explicit upload_callback_guard(bool & f) noexcept : flag(f) { flag = true; }
+    ~upload_callback_guard() noexcept { flag = false; }
+};
+
+static size_t tensor_elem_align(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_I32:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_1:
+            return std::max(alignof(float), alignof(uint32_t));
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_I16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0:
+            return alignof(ggml_fp16_t);
+        default:
+            return alignof(std::max_align_t);
+    }
+}
+
+static bool byte_ranges_disjoint(const void * a, size_t a_len, const void * b, size_t b_len) {
+    if (a_len == 0u || b_len == 0u) {
+        return true;
+    }
+    const uintptr_t a_lo = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b_lo = reinterpret_cast<uintptr_t>(b);
+    if (a_lo > std::numeric_limits<uintptr_t>::max() - a_len ||
+        b_lo > std::numeric_limits<uintptr_t>::max() - b_len) {
+        return false;
+    }
+    return (a_lo + a_len <= b_lo) || (b_lo + b_len <= a_lo);
+}
+
+static void parallel_memcpy_disjoint(
+        uint8_t * dst,
+        const uint8_t * src,
+        size_t nbytes,
+        size_t min_parallel_bytes,
+        size_t chunk_bytes) {
+    if (nbytes == 0u) {
+        return;
+    }
+    if (nbytes < min_parallel_bytes || chunk_bytes == 0u || !byte_ranges_disjoint(dst, nbytes, src, nbytes)) {
+        std::memmove(dst, src, nbytes);
+        return;
+    }
+    const size_t n_chunks = (nbytes + chunk_bytes - 1u) / chunk_bytes;
+    llama_memory_parallel_for(
+            n_chunks,
+            nbytes,
+            min_parallel_bytes,
+            [&](size_t ci) -> bool {
+                const size_t off = ci * chunk_bytes;
+                const size_t len = std::min(chunk_bytes, nbytes - off);
+                std::memcpy(dst + off, src + off, len);
+                return true;
+            },
+            nullptr,
+            chunk_bytes);
+}
+
+} // namespace
+
 //
 // llama_pinned_upload_ring
 //
 
 llama_pinned_upload_ring::~llama_pinned_upload_ring() noexcept {
     abort_and_sync();
+    for (auto & [dev, ring] : rings) {
+        if (!ring || !ring->sync_failed) {
+            continue;
+        }
+        bool any_unconfirmed = false;
+        for (size_t i = 0u; i < NUM_SLOTS; ++i) {
+            auto & slot = ring->slots[i];
+            if (slot.in_flight || slot.used > 0u) {
+                // Intentionally release unconfirmed pinned staging memory (and live event) rather than
+                // freeing host memory out from under potentially active device DMA.
+                (void) slot.buf.release();
+                slot.ptr = nullptr;
+                slot.cap = 0u;
+                if (slot.in_flight) {
+                    (void) slot.ev.release();
+                }
+                any_unconfirmed = true;
+            }
+        }
+        if (any_unconfirmed || ring->touched) {
+            (void) ring->backend.release();
+        }
+    }
 }
 
 void llama_pinned_upload_ring::reset_batch_stats() {
-    batch_sync_count      = 0;
-    batch_async_transfers = 0;
-    batch_sync_transfers  = 0;
+    if (in_callback) {
+        return;
+    }
+    batch_sync_count          = 0;
+    batch_async_transfers     = 0;
+    batch_sync_transfers      = 0;
+    batch_direct_pinned_tiles = 0;
+}
+
+void llama_pinned_upload_ring::sync_ring(device_ring & ring) {
+    if (!ring.touched && !ring.sync_failed) {
+        return;
+    }
+    ring.sync_failed = true;
+    ggml_backend_synchronize(ring.backend.get());
+    ++batch_sync_count;
+    for (size_t i = 0u; i < NUM_SLOTS; ++i) {
+        if (ring.slots[i].in_flight && ring.slots[i].ev) {
+            // Explicitly synchronize recorded events so backends like Vulkan recycle submitted events.
+            ggml_backend_event_synchronize(ring.slots[i].ev.get());
+        }
+        ring.slots[i].used      = 0u;
+        ring.slots[i].in_flight = false;
+    }
+    ring.cur         = 0u;
+    ring.touched     = false;
+    ring.sync_failed = false;
+}
+
+bool llama_pinned_upload_ring::has_pinned_ring_for(ggml_tensor * tensor) {
+    if (in_callback) {
+        return false;
+    }
+    return resolve_ring(tensor) != nullptr;
+}
+
+size_t llama_pinned_upload_ring::slot_capacity_for(ggml_tensor * tensor) {
+    if (in_callback) {
+        return 0u;
+    }
+    device_ring * ring = resolve_ring(tensor);
+    return ring ? ring->slots[0].cap : 0u;
 }
 
 llama_pinned_upload_ring::device_ring * llama_pinned_upload_ring::resolve_ring(ggml_tensor * tensor) {
-    if (!tensor) {
-        return nullptr;
-    }
-    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    ggml_backend_buffer_t buf = resolve_tensor_buffer(tensor);
     if (!buf || ggml_backend_buffer_is_host(buf)) {
         return nullptr;
     }
@@ -198,7 +420,7 @@ llama_pinned_upload_ring::device_ring * llama_pinned_upload_ring::resolve_ring(g
         entry->dev = dev;
     }
     if (entry->probed) {
-        return entry->usable ? entry.get() : nullptr;
+        return (entry->usable && !entry->sync_failed) ? entry.get() : nullptr;
     }
     entry->probed = true;
 
@@ -218,10 +440,10 @@ llama_pinned_upload_ring::device_ring * llama_pinned_upload_ring::resolve_ring(g
         return nullptr;
     }
 
-    ring_slot tmp[2];
-    for (size_t i = 0; i < 2u; ++i) {
+    ring_slot tmp[NUM_SLOTS];
+    for (size_t i = 0u; i < NUM_SLOTS; ++i) {
         tmp[i].buf.reset(ggml_backend_buft_alloc_buffer(host_buft, DEFAULT_SLOT_BYTES));
-        if (!tmp[i].buf) {
+        if (!tmp[i].buf || ggml_backend_buffer_get_type(tmp[i].buf.get()) != host_buft) {
             return nullptr;
         }
         tmp[i].ptr = static_cast<uint8_t *>(ggml_backend_buffer_get_base(tmp[i].buf.get()));
@@ -236,9 +458,10 @@ llama_pinned_upload_ring::device_ring * llama_pinned_upload_ring::resolve_ring(g
     }
 
     entry->backend = std::move(backend);
-    entry->slots[0] = std::move(tmp[0]);
-    entry->slots[1] = std::move(tmp[1]);
-    entry->usable   = true;
+    for (size_t i = 0u; i < NUM_SLOTS; ++i) {
+        entry->slots[i] = std::move(tmp[i]);
+    }
+    entry->usable = true;
     return entry.get();
 }
 
@@ -254,48 +477,49 @@ bool llama_pinned_upload_ring::ensure_slot_capacity(device_ring & ring, size_t n
         return false;
     }
     const size_t new_cap = std::min(MAX_SLOT_BYTES, ((needed + (1024u * 1024u - 1u)) / (1024u * 1024u)) * (1024u * 1024u));
-
-    // Synchronize before replacing staging buffers so no in-flight DMA reads freed host memory.
-    if (ring.touched) {
-        ggml_backend_synchronize(ring.backend.get());
-        ++batch_sync_count;
-        ring.touched = false;
-        ring.slots[0].used = 0;
-        ring.slots[0].in_flight = false;
-        ring.slots[1].used = 0;
-        ring.slots[1].in_flight = false;
-        ring.cur = 0;
-    }
-
-    ggml_backend_buffer_ptr b0(ggml_backend_buft_alloc_buffer(host_buft, new_cap));
-    ggml_backend_buffer_ptr b1(ggml_backend_buft_alloc_buffer(host_buft, new_cap));
-    if (!b0 || !b1 || !ggml_backend_buffer_get_base(b0.get()) || !ggml_backend_buffer_get_base(b1.get())) {
+    if (new_cap >= ring.failed_grow_floor) {
+        // Growth at or above this failure floor already failed (e.g. during Phase 1 prepare); do not retry in Phase 2.
         return false;
     }
 
-    ring.slots[0].buf = std::move(b0);
-    ring.slots[0].ptr = static_cast<uint8_t *>(ggml_backend_buffer_get_base(ring.slots[0].buf.get()));
-    ring.slots[0].cap = new_cap;
-    ring.slots[0].used = 0;
-    ring.slots[0].in_flight = false;
+    // Synchronize before replacing staging buffers so no in-flight DMA reads freed host memory.
+    sync_ring(ring);
 
-    ring.slots[1].buf = std::move(b1);
-    ring.slots[1].ptr = static_cast<uint8_t *>(ggml_backend_buffer_get_base(ring.slots[1].buf.get()));
-    ring.slots[1].cap = new_cap;
-    ring.slots[1].used = 0;
-    ring.slots[1].in_flight = false;
-    ring.cur = 0;
+    ggml_backend_buffer_ptr new_bufs[NUM_SLOTS];
+    uint8_t *               new_ptrs[NUM_SLOTS] = {};
+    for (size_t i = 0u; i < NUM_SLOTS; ++i) {
+        new_bufs[i].reset(ggml_backend_buft_alloc_buffer(host_buft, new_cap));
+        if (!new_bufs[i] || ggml_backend_buffer_get_type(new_bufs[i].get()) != host_buft) {
+            ring.failed_grow_floor = std::min(ring.failed_grow_floor, new_cap);
+            return false;
+        }
+        new_ptrs[i] = static_cast<uint8_t *>(ggml_backend_buffer_get_base(new_bufs[i].get()));
+        if (!new_ptrs[i]) {
+            ring.failed_grow_floor = std::min(ring.failed_grow_floor, new_cap);
+            return false;
+        }
+    }
+
+    for (size_t i = 0u; i < NUM_SLOTS; ++i) {
+        ring.slots[i].buf       = std::move(new_bufs[i]);
+        ring.slots[i].ptr       = new_ptrs[i];
+        ring.slots[i].cap       = new_cap;
+        ring.slots[i].used      = 0u;
+        ring.slots[i].in_flight = false;
+    }
+    ring.cur = 0u;
     return true;
 }
 
 uint8_t * llama_pinned_upload_ring::acquire_stage(device_ring & ring, size_t nbytes) {
     auto & cur_slot = ring.slots[ring.cur];
+    GGML_ASSERT(nbytes <= cur_slot.cap);
     size_t aligned = (cur_slot.used + (ALIGN_BYTES - 1u)) & ~(ALIGN_BYTES - 1u);
-    if (aligned + nbytes > cur_slot.cap) {
+    if (aligned > cur_slot.cap || nbytes > cur_slot.cap - aligned) {
         if (cur_slot.used > 0u) {
             ggml_backend_event_record(cur_slot.ev.get(), ring.backend.get());
             cur_slot.in_flight = true;
-            ring.cur = (ring.cur + 1u) & 1u;
+            ring.cur = (ring.cur + 1u) % NUM_SLOTS;
         }
         auto & next_slot = ring.slots[ring.cur];
         if (next_slot.in_flight) {
@@ -314,7 +538,7 @@ uint8_t * llama_pinned_upload_ring::acquire_stage(device_ring & ring, size_t nby
 
 void * llama_pinned_upload_ring::try_begin_stage(ggml_tensor * tensor, size_t nbytes, ggml_backend_t & out_backend) {
     out_backend = nullptr;
-    if (nbytes == 0u) {
+    if (in_callback || nbytes == 0u) {
         return nullptr;
     }
     device_ring * ring = resolve_ring(tensor);
@@ -334,7 +558,7 @@ void llama_pinned_upload_ring::commit_staged_1d(
         const void * staged_ptr,
         size_t dst_offset,
         size_t nbytes) {
-    if (nbytes == 0u) {
+    if (in_callback || nbytes == 0u) {
         return;
     }
     ggml_backend_tensor_set_async(backend, tensor, staged_ptr, dst_offset, nbytes);
@@ -350,19 +574,305 @@ void llama_pinned_upload_ring::commit_staged_2d(
         size_t n_copies,
         size_t stride_tensor,
         size_t stride_data) {
-    if (row_bytes == 0u || n_copies == 0u) {
+    if (in_callback || row_bytes == 0u || n_copies == 0u) {
         return;
     }
     ggml_backend_tensor_set_2d_async(backend, tensor, staged_ptr, dst_offset, row_bytes, n_copies, stride_tensor, stride_data);
     ++batch_async_transfers;
 }
 
+bool llama_pinned_upload_ring::prepare_tiled_upload(ggml_tensor * tensor, size_t row_bytes, size_t n_rows) {
+    if (in_callback) {
+        return false;
+    }
+    if (row_bytes == 0u || n_rows == 0u) {
+        return true;
+    }
+    if (!tensor || !tensor->data || !resolve_tensor_buffer(tensor) ||
+        n_rows > std::numeric_limits<size_t>::max() / row_bytes) {
+        return false;
+    }
+    device_ring * ring = resolve_ring(tensor);
+    if (ring && row_bytes <= MAX_SLOT_BYTES) {
+        if (ensure_slot_capacity(*ring, row_bytes)) {
+            return true;
+        }
+    }
+    if (!ring && is_direct_cpu_tensor(tensor)) {
+        const size_t req_align = tensor_elem_align(tensor->type);
+        if ((reinterpret_cast<uintptr_t>(tensor->data) % req_align) == 0u && (row_bytes % req_align) == 0u) {
+            return true;
+        }
+    }
+    // Upper bound across any sub-run fragmentation (sub_row_bytes <= row_bytes, sub_n_rows <= n_rows).
+    const size_t total_bytes   = n_rows * row_bytes;
+    const size_t reserve_bytes = std::min(total_bytes, std::max(row_bytes, DEFAULT_SLOT_BYTES));
+    try {
+        fallback_staging.reserve(reserve_bytes);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+bool llama_pinned_upload_ring::upload_1d_tiled(
+        ggml_tensor * tensor,
+        size_t dst_offset,
+        size_t row_bytes,
+        size_t n_rows,
+        tile_1d_fn_t fill_tile,
+        void * ctx) {
+    if (in_callback) {
+        return false;
+    }
+    if (row_bytes == 0u || n_rows == 0u) {
+        return true;
+    }
+    if (!fill_tile || n_rows > std::numeric_limits<size_t>::max() / row_bytes) {
+        return false;
+    }
+    const size_t total_bytes = n_rows * row_bytes;
+    if (!validate_1d_bounds(tensor, dst_offset, total_bytes)) {
+        return false;
+    }
+
+    device_ring * ring = resolve_ring(tensor);
+    if (ring && ensure_slot_capacity(*ring, row_bytes)) {
+        const size_t slot_cap      = ring->slots[0].cap;
+        const size_t rows_per_tile = std::max<size_t>(1u, slot_cap / row_bytes);
+        size_t r0 = 0u;
+        while (r0 < n_rows) {
+            const size_t rem_rows = n_rows - r0;
+            size_t cnt = std::min(rem_rows, rows_per_tile);
+            if (rem_rows > rows_per_tile) {
+                const auto & cur_slot = ring->slots[ring->cur];
+                const size_t aligned  = (cur_slot.used + (ALIGN_BYTES - 1u)) & ~(ALIGN_BYTES - 1u);
+                const size_t avail    = aligned < cur_slot.cap ? (cur_slot.cap - aligned) : 0u;
+                const size_t fit_rows = avail / row_bytes;
+                if (avail >= 2u * 1024u * 1024u && fit_rows > 0u && fit_rows < cnt) {
+                    cnt = fit_rows;
+                }
+            }
+            const size_t tile_bytes = cnt * row_bytes;
+            uint8_t * dst = acquire_stage(*ring, tile_bytes);
+            bool ok = false;
+            {
+                upload_callback_guard cb_guard(in_callback);
+                try {
+                    ok = fill_tile(ctx, dst, r0, cnt);
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                return false;
+            }
+            ggml_backend_tensor_set_async(ring->backend.get(), tensor, dst, dst_offset + r0 * row_bytes, tile_bytes);
+            ++batch_async_transfers;
+            ++batch_direct_pinned_tiles;
+            r0 += cnt;
+        }
+        return true;
+    }
+
+    if (ring) {
+        // Maintain stream ordering before falling back to synchronous tensor_set on the same device.
+        sync_ring(*ring);
+    }
+
+    if (!ring && is_direct_cpu_tensor(tensor)) {
+        auto * dst = static_cast<uint8_t *>(tensor->data) + dst_offset;
+        const size_t req_align = tensor_elem_align(tensor->type);
+        if ((reinterpret_cast<uintptr_t>(dst) % req_align) == 0u && (row_bytes % req_align) == 0u) {
+            bool ok = false;
+            {
+                upload_callback_guard cb_guard(in_callback);
+                try {
+                    ok = fill_tile(ctx, dst, 0u, n_rows);
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                return false;
+            }
+            ++batch_sync_transfers;
+            return true;
+        }
+    }
+
+    const size_t tile_cap      = std::max(row_bytes, DEFAULT_SLOT_BYTES);
+    const size_t rows_per_tile = std::max<size_t>(1u, tile_cap / row_bytes);
+    const size_t max_tile_rows = std::min(n_rows, rows_per_tile);
+    try {
+        fallback_staging.resize(max_tile_rows * row_bytes);
+    } catch (...) {
+        return false;
+    }
+    for (size_t r0 = 0u; r0 < n_rows; r0 += rows_per_tile) {
+        const size_t cnt        = std::min(rows_per_tile, n_rows - r0);
+        const size_t tile_bytes = cnt * row_bytes;
+        bool ok = false;
+        {
+            upload_callback_guard cb_guard(in_callback);
+            try {
+                ok = fill_tile(ctx, fallback_staging.data(), r0, cnt);
+            } catch (...) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            return false;
+        }
+        ggml_backend_tensor_set(tensor, fallback_staging.data(), dst_offset + r0 * row_bytes, tile_bytes);
+        ++batch_sync_transfers;
+    }
+    return true;
+}
+
+bool llama_pinned_upload_ring::upload_2d_tiled(
+        ggml_tensor * tensor,
+        size_t dst_offset,
+        size_t row_bytes,
+        size_t n_copies,
+        size_t stride_tensor,
+        tile_2d_fn_t fill_tile,
+        void * ctx) {
+    if (in_callback) {
+        return false;
+    }
+    if (row_bytes == 0u || n_copies == 0u) {
+        return true;
+    }
+    if (!fill_tile || !validate_2d_bounds(tensor, dst_offset, row_bytes, n_copies, stride_tensor)) {
+        return false;
+    }
+
+    device_ring * ring = resolve_ring(tensor);
+    if (ring && ensure_slot_capacity(*ring, row_bytes)) {
+        const size_t slot_cap      = ring->slots[0].cap;
+        const size_t rows_per_tile = std::max<size_t>(1u, slot_cap / row_bytes);
+        size_t r0 = 0u;
+        while (r0 < n_copies) {
+            const size_t rem_rows = n_copies - r0;
+            size_t cnt = std::min(rem_rows, rows_per_tile);
+            if (rem_rows > rows_per_tile) {
+                const auto & cur_slot = ring->slots[ring->cur];
+                const size_t aligned  = (cur_slot.used + (ALIGN_BYTES - 1u)) & ~(ALIGN_BYTES - 1u);
+                const size_t avail    = aligned < cur_slot.cap ? (cur_slot.cap - aligned) : 0u;
+                const size_t fit_rows = avail / row_bytes;
+                if (avail >= 2u * 1024u * 1024u && fit_rows > 0u && fit_rows < cnt) {
+                    cnt = fit_rows;
+                }
+            }
+            const size_t tile_bytes = cnt * row_bytes;
+            uint8_t * dst = acquire_stage(*ring, tile_bytes);
+            bool ok = false;
+            {
+                upload_callback_guard cb_guard(in_callback);
+                try {
+                    ok = fill_tile(ctx, dst, row_bytes, r0, cnt);
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                return false;
+            }
+            ggml_backend_tensor_set_2d_async(
+                    ring->backend.get(),
+                    tensor,
+                    dst,
+                    dst_offset + r0 * stride_tensor,
+                    row_bytes,
+                    cnt,
+                    stride_tensor,
+                    row_bytes);
+            ++batch_async_transfers;
+            ++batch_direct_pinned_tiles;
+            r0 += cnt;
+        }
+        return true;
+    }
+
+    if (ring) {
+        sync_ring(*ring);
+    }
+
+    if (!ring && is_direct_cpu_tensor(tensor)) {
+        auto * dst = static_cast<uint8_t *>(tensor->data) + dst_offset;
+        const size_t req_align  = tensor_elem_align(tensor->type);
+        const size_t cpu_stride = (n_copies > 1u) ? stride_tensor : row_bytes;
+        if ((reinterpret_cast<uintptr_t>(dst) % req_align) == 0u &&
+            (row_bytes % req_align) == 0u &&
+            (cpu_stride % req_align) == 0u) {
+            bool ok = false;
+            {
+                upload_callback_guard cb_guard(in_callback);
+                try {
+                    ok = fill_tile(ctx, dst, cpu_stride, 0u, n_copies);
+                } catch (...) {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                return false;
+            }
+            ++batch_sync_transfers;
+            return true;
+        }
+    }
+
+    const size_t tile_cap      = std::max(row_bytes, DEFAULT_SLOT_BYTES);
+    const size_t rows_per_tile = std::max<size_t>(1u, tile_cap / row_bytes);
+    const size_t max_tile_rows = std::min(n_copies, rows_per_tile);
+    try {
+        fallback_staging.resize(max_tile_rows * row_bytes);
+    } catch (...) {
+        return false;
+    }
+    for (size_t r0 = 0u; r0 < n_copies; r0 += rows_per_tile) {
+        const size_t cnt = std::min(rows_per_tile, n_copies - r0);
+        bool ok = false;
+        {
+            upload_callback_guard cb_guard(in_callback);
+            try {
+                ok = fill_tile(ctx, fallback_staging.data(), row_bytes, r0, cnt);
+            } catch (...) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            return false;
+        }
+        ggml_backend_tensor_set_2d(
+                tensor,
+                fallback_staging.data(),
+                dst_offset + r0 * stride_tensor,
+                row_bytes,
+                cnt,
+                stride_tensor,
+                row_bytes);
+        ++batch_sync_transfers;
+    }
+    return true;
+}
+
 void llama_pinned_upload_ring::upload_1d(ggml_tensor * tensor, const void * src, size_t dst_offset, size_t nbytes) {
-    if (nbytes == 0u) {
+    if (in_callback || nbytes == 0u) {
+        return;
+    }
+    if (!validate_src_addr_range(src, nbytes) || !validate_1d_bounds(tensor, dst_offset, nbytes)) {
         return;
     }
     device_ring * ring = resolve_ring(tensor);
     if (!ring) {
+        if (is_direct_cpu_tensor(tensor)) {
+            auto * dst = static_cast<uint8_t *>(tensor->data) + dst_offset;
+            parallel_memcpy_disjoint(dst, static_cast<const uint8_t *>(src), nbytes, 4u * 1024u * 1024u, 1u * 1024u * 1024u);
+            ++batch_sync_transfers;
+            return;
+        }
         ggml_backend_tensor_set(tensor, src, dst_offset, nbytes);
         ++batch_sync_transfers;
         return;
@@ -370,9 +880,16 @@ void llama_pinned_upload_ring::upload_1d(ggml_tensor * tensor, const void * src,
     const auto * src_u8 = static_cast<const uint8_t *>(src);
     size_t off = 0u;
     while (off < nbytes) {
-        const size_t chunk = std::min(nbytes - off, ring->slots[ring->cur].cap);
+        const size_t rem = nbytes - off;
+        const auto & cur_slot = ring->slots[ring->cur];
+        const size_t aligned  = (cur_slot.used + (ALIGN_BYTES - 1u)) & ~(ALIGN_BYTES - 1u);
+        const size_t avail    = aligned < cur_slot.cap ? (cur_slot.cap - aligned) : 0u;
+        size_t chunk = std::min(rem, cur_slot.cap);
+        if (rem > cur_slot.cap && avail >= 2u * 1024u * 1024u && avail < chunk) {
+            chunk = avail;
+        }
         uint8_t * dst = acquire_stage(*ring, chunk);
-        std::memcpy(dst, src_u8 + off, chunk);
+        parallel_memcpy_disjoint(dst, src_u8 + off, chunk, 2u * 1024u * 1024u, 1u * 1024u * 1024u);
         ggml_backend_tensor_set_async(ring->backend.get(), tensor, dst, dst_offset + off, chunk);
         ++batch_async_transfers;
         off += chunk;
@@ -387,26 +904,128 @@ void llama_pinned_upload_ring::upload_2d(
         size_t n_copies,
         size_t stride_tensor,
         size_t stride_data) {
-    if (row_bytes == 0u || n_copies == 0u) {
+    if (in_callback || row_bytes == 0u || n_copies == 0u) {
         return;
     }
+    size_t dst_total_span = 0u;
+    size_t src_total_span = 0u;
+    if (!validate_2d_bounds(tensor, dst_offset, row_bytes, n_copies, stride_tensor, &dst_total_span) ||
+        !validate_2d_src_span(src, row_bytes, n_copies, stride_data, src_total_span)) {
+        return;
+    }
+
     device_ring * ring = resolve_ring(tensor);
-    if (!ring || !ensure_slot_capacity(*ring, row_bytes)) {
-        ggml_backend_tensor_set_2d(tensor, src, dst_offset, row_bytes, n_copies, stride_tensor, stride_data);
+    if (!ring && is_direct_cpu_tensor(tensor)) {
+        auto * dst_base = static_cast<uint8_t *>(tensor->data) + dst_offset;
+        const auto * src_base = static_cast<const uint8_t *>(src);
+        const size_t total_bytes = n_copies * row_bytes; // safe: <= dst_total_span <= t_bytes
+        if (byte_ranges_disjoint(dst_base, dst_total_span, src_base, src_total_span)) {
+            if (n_copies == 1u || (stride_tensor == row_bytes && stride_data == row_bytes)) {
+                parallel_memcpy_disjoint(dst_base, src_base, total_bytes, 4u * 1024u * 1024u, 1u * 1024u * 1024u);
+            } else if (total_bytes >= 4u * 1024u * 1024u) {
+                const size_t rows_per_slice = std::max<size_t>(1u, (1u * 1024u * 1024u) / std::max<size_t>(1u, row_bytes));
+                const size_t n_slices       = (n_copies + rows_per_slice - 1u) / rows_per_slice;
+                llama_memory_parallel_for(
+                        n_slices,
+                        total_bytes,
+                        4u * 1024u * 1024u,
+                        [&](size_t si) -> bool {
+                            const size_t r0 = si * rows_per_slice;
+                            const size_t rc = std::min(rows_per_slice, n_copies - r0);
+                            for (size_t r = r0; r < r0 + rc; ++r) {
+                                std::memcpy(dst_base + r * stride_tensor, src_base + r * stride_data, row_bytes);
+                            }
+                            return true;
+                        },
+                        nullptr,
+                        1u * 1024u * 1024u);
+            } else {
+                for (size_t r = 0u; r < n_copies; ++r) {
+                    std::memcpy(dst_base + r * stride_tensor, src_base + r * stride_data, row_bytes);
+                }
+            }
+        } else if (stride_data == 0u) {
+            std::vector<uint8_t> row_snap(row_bytes);
+            std::memcpy(row_snap.data(), src_base, row_bytes);
+            for (size_t r = 0u; r < n_copies; ++r) {
+                std::memcpy(dst_base + r * stride_tensor, row_snap.data(), row_bytes);
+            }
+        } else if (stride_data == stride_tensor) {
+            if (reinterpret_cast<uintptr_t>(dst_base) > reinterpret_cast<uintptr_t>(src_base)) {
+                for (size_t r = n_copies; r > 0u; --r) {
+                    const size_t idx = r - 1u;
+                    std::memmove(dst_base + idx * stride_tensor, src_base + idx * stride_data, row_bytes);
+                }
+            } else {
+                for (size_t r = 0u; r < n_copies; ++r) {
+                    std::memmove(dst_base + r * stride_tensor, src_base + r * stride_data, row_bytes);
+                }
+            }
+        } else {
+            std::vector<uint8_t> packed_snap(total_bytes);
+            for (size_t r = 0u; r < n_copies; ++r) {
+                std::memcpy(packed_snap.data() + r * row_bytes, src_base + r * stride_data, row_bytes);
+            }
+            for (size_t r = 0u; r < n_copies; ++r) {
+                std::memcpy(dst_base + r * stride_tensor, packed_snap.data() + r * row_bytes, row_bytes);
+            }
+        }
         ++batch_sync_transfers;
+        return;
+    }
+
+    if (!ring || !ensure_slot_capacity(*ring, row_bytes)) {
+        if (ring) {
+            sync_ring(*ring);
+        }
+        if (n_copies > 1u && stride_data < row_bytes) {
+            // Backends such as CUDA/HIP require spitch >= width for 2D copies (rejecting broadcast stride_data == 0
+            // or packed overlap stride_data < row_bytes); fall back to safe per-row 1D uploads.
+            const auto * src_u8 = static_cast<const uint8_t *>(src);
+            for (size_t r = 0u; r < n_copies; ++r) {
+                ggml_backend_tensor_set(tensor, src_u8 + r * stride_data, dst_offset + r * stride_tensor, row_bytes);
+            }
+            batch_sync_transfers += n_copies;
+        } else {
+            ggml_backend_tensor_set_2d(tensor, src, dst_offset, row_bytes, n_copies, stride_tensor, stride_data);
+            ++batch_sync_transfers;
+        }
         return;
     }
     const auto * src_u8 = static_cast<const uint8_t *>(src);
     const size_t rows_per_chunk = std::max<size_t>(1u, ring->slots[ring->cur].cap / row_bytes);
     size_t r0 = 0u;
     while (r0 < n_copies) {
-        const size_t cnt = std::min(n_copies - r0, rows_per_chunk);
-        uint8_t * dst = acquire_stage(*ring, cnt * row_bytes);
-        if (stride_data == row_bytes) {
-            std::memcpy(dst, src_u8 + r0 * stride_data, cnt * row_bytes);
+        const size_t cnt        = std::min(n_copies - r0, rows_per_chunk);
+        const size_t tile_bytes = cnt * row_bytes;
+        uint8_t * dst = acquire_stage(*ring, tile_bytes);
+        const uint8_t * src_chunk = src_u8 + r0 * stride_data;
+        if (cnt == 1u || stride_data == row_bytes) {
+            parallel_memcpy_disjoint(dst, src_chunk, tile_bytes, 2u * 1024u * 1024u, 1u * 1024u * 1024u);
         } else {
-            for (size_t r = 0u; r < cnt; ++r) {
-                std::memcpy(dst + r * row_bytes, src_u8 + (r0 + r) * stride_data, row_bytes);
+            const size_t chunk_src_span = (stride_data == 0u) ? row_bytes : ((cnt - 1u) * stride_data + row_bytes);
+            const bool disjoint = byte_ranges_disjoint(dst, tile_bytes, src_chunk, chunk_src_span);
+            if (tile_bytes >= 2u * 1024u * 1024u && disjoint) {
+                const size_t rows_per_slice = std::max<size_t>(1u, (1u * 1024u * 1024u) / std::max<size_t>(1u, row_bytes));
+                const size_t n_slices       = (cnt + rows_per_slice - 1u) / rows_per_slice;
+                llama_memory_parallel_for(
+                        n_slices,
+                        tile_bytes,
+                        2u * 1024u * 1024u,
+                        [&](size_t si) -> bool {
+                            const size_t lr0 = si * rows_per_slice;
+                            const size_t lrc = std::min(rows_per_slice, cnt - lr0);
+                            for (size_t r = lr0; r < lr0 + lrc; ++r) {
+                                std::memcpy(dst + r * row_bytes, src_chunk + r * stride_data, row_bytes);
+                            }
+                            return true;
+                        },
+                        nullptr,
+                        1u * 1024u * 1024u);
+            } else {
+                for (size_t r = 0u; r < cnt; ++r) {
+                    std::memmove(dst + r * row_bytes, src_chunk + r * stride_data, row_bytes);
+                }
             }
         }
         ggml_backend_tensor_set_2d_async(
@@ -424,7 +1043,10 @@ void llama_pinned_upload_ring::upload_2d(
 }
 
 void llama_pinned_upload_ring::upload_zeros(ggml_tensor * tensor, size_t dst_offset, size_t nbytes) {
-    if (nbytes == 0u) {
+    if (in_callback || nbytes == 0u) {
+        return;
+    }
+    if (!validate_1d_bounds(tensor, dst_offset, nbytes)) {
         return;
     }
     device_ring * ring = resolve_ring(tensor);
@@ -445,33 +1067,60 @@ void llama_pinned_upload_ring::upload_zeros(ggml_tensor * tensor, size_t dst_off
 }
 
 void llama_pinned_upload_ring::finish() {
+    if (in_callback) {
+        return;
+    }
     for (auto & [dev, ring] : rings) {
-        if (ring && ring->usable && ring->touched) {
-            ggml_backend_synchronize(ring->backend.get());
-            ++batch_sync_count;
-            ring->touched = false;
-            ring->slots[0].used = 0u;
-            ring->slots[0].in_flight = false;
-            ring->slots[1].used = 0u;
-            ring->slots[1].in_flight = false;
-            ring->cur = 0u;
+        if (ring && ring->usable && (ring->touched || ring->sync_failed)) {
+            sync_ring(*ring);
         }
     }
 }
 
 void llama_pinned_upload_ring::abort_and_sync() noexcept {
+    if (in_callback) {
+        return;
+    }
     for (auto & [dev, ring] : rings) {
-        if (ring && ring->usable && ring->touched) {
-            try {
-                ggml_backend_synchronize(ring->backend.get());
-            } catch (...) {
+        if (!ring || !ring->usable || (!ring->touched && !ring->sync_failed)) {
+            continue;
+        }
+        bool backend_ok = false;
+        try {
+            ggml_backend_synchronize(ring->backend.get());
+            backend_ok = true;
+        } catch (...) {
+            backend_ok = false;
+        }
+        bool all_ok = backend_ok;
+        for (size_t i = 0u; i < NUM_SLOTS; ++i) {
+            auto & slot = ring->slots[i];
+            if (slot.in_flight) {
+                bool event_ok = false;
+                if (slot.ev) {
+                    try {
+                        ggml_backend_event_synchronize(slot.ev.get());
+                        event_ok = true;
+                    } catch (...) {
+                        event_ok = false;
+                    }
+                }
+                if (event_ok) {
+                    slot.used      = 0u;
+                    slot.in_flight = false;
+                } else {
+                    all_ok = false;
+                }
+            } else if (backend_ok) {
+                slot.used = 0u;
             }
-            ring->touched = false;
-            ring->slots[0].used = 0u;
-            ring->slots[0].in_flight = false;
-            ring->slots[1].used = 0u;
-            ring->slots[1].in_flight = false;
-            ring->cur = 0u;
+        }
+        if (all_ok) {
+            ring->cur         = 0u;
+            ring->touched     = false;
+            ring->sync_failed = false;
+        } else {
+            ring->sync_failed = true;
         }
     }
 }
@@ -1137,11 +1786,12 @@ bool llama_memory_validate_quant_f32_blocks(ggml_type dst_type, const float * sr
     }
 }
 
-bool llama_memory_parallel_for(
+bool llama_memory_parallel_for_raw(
         size_t n_tasks,
         size_t total_bytes,
         size_t min_parallel_bytes,
-        const std::function<bool(size_t task_idx)> & fn,
+        llama_memory_parallel_fn_t fn,
+        void * ctx,
         size_t * out_first_failed,
         size_t min_bytes_per_worker,
         size_t * out_threads_used) {
@@ -1150,6 +1800,15 @@ bool llama_memory_parallel_for(
             *out_threads_used = 0u;
         }
         return true;
+    }
+    if (!fn) {
+        if (out_first_failed) {
+            *out_first_failed = 0u;
+        }
+        if (out_threads_used) {
+            *out_threads_used = 0u;
+        }
+        return false;
     }
 
     const size_t hw = llama_memory_available_cpus();
@@ -1168,7 +1827,7 @@ bool llama_memory_parallel_for(
         for (size_t i = 0u; i < n_tasks; ++i) {
             bool ok = false;
             try {
-                ok = fn(i);
+                ok = fn(ctx, i);
             } catch (...) {
                 ok = false;
             }
@@ -1202,7 +1861,7 @@ bool llama_memory_parallel_for(
             }
             bool ok = false;
             try {
-                ok = fn(idx);
+                ok = fn(ctx, idx);
             } catch (...) {
                 ok = false;
             }

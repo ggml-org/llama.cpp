@@ -3627,6 +3627,818 @@ int main() {
                         }
                     }
                 }
+
+                // 11. Direct pinned-tile attention K/V & indexer H2D upload (Issue #4)
+                {
+                    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+
+                    // 11a. Large attention K/V F32 injection (> MAX_SLOT_BYTES = 32 MiB per plane -> 4-slot pinned rotation)
+                    //      across F32/F16/Q8_0/Q4_1, v_trans = false/true, contiguous + fragmented runs, on both GPU and CPU.
+                    {
+                        struct large_kv_cfg {
+                            ggml_type type;
+                            uint32_t  n_tok;
+                            bool      v_trans;
+                            bool      fragmented;
+                            size_t    min_gpu_tiles;
+                        };
+                        const large_kv_cfg cfgs[] = {
+                            { GGML_TYPE_F32,  36864u, false, false, 10u }, // 36 MiB K + 36 MiB V = 72 MiB (> MAX_SLOT_BYTES per plane!)
+                            { GGML_TYPE_F16,  18432u, false, true,   4u }, // 9 MiB K + 9 MiB V fragmented into 2 runs
+                            { GGML_TYPE_F16,  36864u, true,  false,  6u }, // 18 MiB K + 18 MiB transposed V = 36 MiB (> 4 * 8 MiB!)
+                            { GGML_TYPE_F16,  18432u, true,  true,   4u }, // Fragmented transposed V
+                            { GGML_TYPE_Q8_0, 16384u, false, false,  2u }, // Quantized Q8_0 tiled parallel convert (~4.45 MiB/plane)
+                            { GGML_TYPE_Q4_1, 16384u, false, false,  2u }, // Quantized Q4_1 (4-byte block_q4_1 align) tiled convert
+                        };
+                        const uint32_t n_kv_heads = 4u;
+                        const uint32_t head_dim   = 64u;
+                        const uint32_t n_embd_gqa = n_kv_heads * head_dim; // 256
+
+                        for (const auto & cfg : cfgs) {
+                            for (int use_gpu = 0; use_gpu <= (gpu_dev ? 1 : 0); ++use_gpu) {
+                                const bool offload = (use_gpu == 1);
+                                const uint32_t kv_size = cfg.n_tok + 4096u;
+                                std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                                init_model(*m, 1);
+                                m->hparams.n_head_arr.fill(4);
+                                m->hparams.n_head_kv_arr.fill(n_kv_heads);
+                                m->hparams.n_embd_head_k_full = head_dim;
+                                m->hparams.n_embd_head_v_full = head_dim;
+                                m->attn_rot = false;
+                                if (offload) {
+                                    m->set_dev_layers_for_test(gpu_dev, 1);
+                                }
+
+                                llama_kv_cache kv(*m, false, m->hparams, cfg.type, cfg.type,
+                                        cfg.v_trans, offload, true, kv_size, 4, 0,
+                                        LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                                GGML_ASSERT(kv.supports_sparse_kv());
+
+                                if (cfg.fragmented) {
+                                    // Create two disjoint free holes by placing seq 2 in the middle of seq 0 and freeing seq 0
+                                    const uint32_t hole_a = cfg.n_tok / 2u;
+                                    const uint32_t pin_b  = 64u;
+                                    std::vector<float> tmp_a((size_t) hole_a * n_embd_gqa, 0.25f);
+                                    std::vector<float> tmp_b((size_t) pin_b  * n_embd_gqa, -0.25f);
+                                    llama_kv_layer_view lv_a = { 0, n_kv_heads, head_dim, tmp_a.data(), tmp_a.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                                    llama_kv_layer_view lv_b = { 0, n_kv_heads, head_dim, tmp_b.data(), tmp_b.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, hole_a, &lv_a, 1) == 0);
+                                    GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 2, 0, pin_b,  &lv_b, 1) == 0);
+                                    GGML_ASSERT(kv.seq_rm(0, -1, -1));
+                                }
+
+                                const size_t elems = (size_t) cfg.n_tok * n_embd_gqa;
+                                std::vector<float> k_in(elems);
+                                std::vector<float> v_in(elems);
+                                for (size_t i = 0; i < elems; ++i) {
+                                    // Exact FP16-representable values in [-3.75, 3.75] for exact non-quantized parity
+                                    const int32_t qk = (int32_t) ((i * 131u + 7u) % 61u) - 30;
+                                    const int32_t qv = (int32_t) ((i * 197u + 13u) % 61u) - 30;
+                                    k_in[i] = (float) qk * 0.125f;
+                                    v_in[i] = (float) qv * 0.125f;
+                                }
+
+                                llama_kv_layer_view lv = { 0, n_kv_heads, head_dim, k_in.data(), v_in.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                                GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 1, 5, cfg.n_tok, &lv, 1) == 0);
+
+                                if (offload && kv.has_sparse_upload_pinned_ring(0u, 1)) {
+                                    GGML_ASSERT(kv.last_sparse_upload_sync_count() == 1u);
+                                    GGML_ASSERT(kv.last_sparse_upload_sync_transfer_count() == 0u);
+                                    GGML_ASSERT(kv.last_sparse_upload_direct_pinned_tile_count() >= cfg.min_gpu_tiles);
+                                    GGML_ASSERT(kv.last_sparse_upload_async_transfer_count() == kv.last_sparse_upload_direct_pinned_tile_count());
+                                } else {
+                                    GGML_ASSERT(kv.last_sparse_upload_direct_pinned_tile_count() == 0u);
+                                    GGML_ASSERT(kv.last_sparse_upload_sync_transfer_count() > 0u);
+                                }
+
+                                std::vector<float> k_out(elems, 0.0f);
+                                std::vector<float> v_out(elems, 0.0f);
+                                llama_kv_layer_mut_view mv = { 0, n_kv_heads, head_dim, k_out.data(), v_out.data() };
+                                GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 1, 5, cfg.n_tok, &mv, 1) == 0);
+
+                                if (!ggml_is_quantized(cfg.type)) {
+                                    GGML_ASSERT(k_out == k_in);
+                                    GGML_ASSERT(v_out == v_in);
+                                } else {
+                                    for (size_t i = 0; i < elems; ++i) {
+                                        GGML_ASSERT(std::isfinite(k_out[i]) && std::isfinite(v_out[i]));
+                                        GGML_ASSERT(std::fabs(k_out[i] - k_in[i]) < 0.35f);
+                                        GGML_ASSERT(std::fabs(v_out[i] - v_in[i]) < 0.35f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 11b. Large raw F16 k_raw/v_raw (> MAX_SLOT_BYTES per plane) with unaligned host src+1 pointer on GPU and CPU
+                    {
+                        const uint32_t n_kv_heads = 8u;
+                        const uint32_t head_dim   = 64u;
+                        const uint32_t n_embd_gqa = n_kv_heads * head_dim; // 512
+                        const uint32_t n_tok      = 36864u; // 36 MiB per F16 plane (> 32 MiB MAX_SLOT_BYTES!)
+                        const size_t   elems      = (size_t) n_tok * n_embd_gqa;
+                        const size_t   nbytes     = elems * sizeof(ggml_fp16_t);
+
+                        std::vector<float> k_ref(elems), v_ref(elems);
+                        std::vector<ggml_fp16_t> k_f16(elems), v_f16(elems);
+                        for (size_t i = 0; i < elems; ++i) {
+                            k_ref[i] = (float) ((int32_t) (i % 33u) - 16) * 0.25f;
+                            v_ref[i] = (float) ((int32_t) (i % 29u) - 14) * 0.25f;
+                            k_f16[i] = ggml_fp32_to_fp16(k_ref[i]);
+                            v_f16[i] = ggml_fp32_to_fp16(v_ref[i]);
+                        }
+                        std::vector<uint8_t> k_unaligned(nbytes + 1u, 0xA5u);
+                        std::vector<uint8_t> v_unaligned(nbytes + 1u, 0x5Au);
+                        std::memcpy(k_unaligned.data() + 1u, k_f16.data(), nbytes);
+                        std::memcpy(v_unaligned.data() + 1u, v_f16.data(), nbytes);
+
+                        for (int use_gpu = 0; use_gpu <= (gpu_dev ? 1 : 0); ++use_gpu) {
+                            const bool offload = (use_gpu == 1);
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+                            init_model(*m, 1);
+                            m->hparams.n_head_arr.fill(8);
+                            m->hparams.n_head_kv_arr.fill(n_kv_heads);
+                            m->hparams.n_embd_head_k_full = head_dim;
+                            m->hparams.n_embd_head_v_full = head_dim;
+                            m->attn_rot = false;
+                            if (offload) {
+                                m->set_dev_layers_for_test(gpu_dev, 1);
+                            }
+
+                            llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                                    false, offload, true, n_tok + 128u, 2, 0,
+                                    LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                            llama_kv_layer_view lv = { 0, n_kv_heads, head_dim, nullptr, nullptr,
+                                    k_unaligned.data() + 1u, v_unaligned.data() + 1u, GGML_TYPE_F16, GGML_TYPE_F16 };
+                            GGML_ASSERT(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tok, &lv, 1) == 0);
+                            if (offload && kv.has_sparse_upload_pinned_ring(0u, 0)) {
+                                GGML_ASSERT(kv.last_sparse_upload_sync_count() == 1u);
+                                GGML_ASSERT(kv.last_sparse_upload_sync_transfer_count() == 0u);
+                                GGML_ASSERT(kv.last_sparse_upload_async_transfer_count() >= 10u);
+                            } else {
+                                GGML_ASSERT(kv.last_sparse_upload_sync_transfer_count() > 0u);
+                            }
+
+                            std::vector<float> k_out(elems, 0.0f), v_out(elems, 0.0f);
+                            llama_kv_layer_mut_view mv = { 0, n_kv_heads, head_dim, k_out.data(), v_out.data() };
+                            GGML_ASSERT(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, n_tok, &mv, 1) == 0);
+                            GGML_ASSERT(k_out == k_ref && v_out == v_ref);
+                        }
+                    }
+
+                    // 11c. Direct llama_pinned_upload_ring tiled upload unit tests (GPU 4-slot rotation + CPU direct/fallback + error recovery + bounds)
+                    {
+                        for (int use_gpu = 0; use_gpu <= (gpu_dev ? 1 : 0); ++use_gpu) {
+                            const bool is_gpu = (use_gpu == 1);
+                            ggml_backend_buffer_type_t buft = is_gpu
+                                    ? ggml_backend_dev_buffer_type(gpu_dev)
+                                    : ggml_backend_cpu_buffer_type();
+
+                            // 11c-1: upload_1d_tiled across > 36 MiB (5+ full 8 MiB slot rotations on GPU; 1 direct zero-copy on CPU)
+                            {
+                                constexpr size_t ROW_FLOATS = 1024u;
+                                constexpr size_t N_ROWS     = 9216u; // 9216 * 4096 = 36 MiB
+                                constexpr size_t ROW_BYTES  = ROW_FLOATS * sizeof(float);
+                                ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4u, nullptr, true }));
+                                ggml_tensor * t1d = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) ROW_FLOATS, (int64_t) N_ROWS);
+                                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+                                GGML_ASSERT(buf != nullptr);
+
+                                llama_pinned_upload_ring ring;
+                                ring.reset_batch_stats();
+                                GGML_ASSERT(ring.prepare_tiled_upload(t1d, ROW_BYTES, N_ROWS));
+                                const bool ring_pinned = is_gpu && ring.has_pinned_ring_for(t1d);
+
+                                size_t expected_next_row = 0u;
+                                const bool ok = ring.upload_1d_tiled(
+                                        t1d, 0u, ROW_BYTES, N_ROWS,
+                                        [&](uint8_t * dst, size_t row_start, size_t row_count) -> bool {
+                                            GGML_ASSERT(row_start == expected_next_row && row_count > 0u);
+                                            if (ring_pinned) {
+                                                GGML_ASSERT((reinterpret_cast<uintptr_t>(dst) % llama_pinned_upload_ring::ALIGN_BYTES) == 0u);
+                                            }
+                                            expected_next_row += row_count;
+                                            auto * fdst = reinterpret_cast<float *>(dst);
+                                            for (size_t r = 0u; r < row_count; ++r) {
+                                                const float base = (float) (row_start + r) * 0.5f;
+                                                for (size_t c = 0u; c < ROW_FLOATS; ++c) {
+                                                    fdst[r * ROW_FLOATS + c] = base + (float) c * 0.001f;
+                                                }
+                                            }
+                                            return true;
+                                        });
+                                GGML_ASSERT(ok && expected_next_row == N_ROWS);
+                                ring.finish();
+                                if (ring_pinned) {
+                                    GGML_ASSERT(ring.last_sync_count() == 1u);
+                                    GGML_ASSERT(ring.last_sync_transfer_count() == 0u);
+                                    GGML_ASSERT(ring.last_direct_pinned_tile_count() >= 5u);
+                                    GGML_ASSERT(ring.last_async_transfer_count() == ring.last_direct_pinned_tile_count());
+                                } else {
+                                    GGML_ASSERT(ring.last_sync_transfer_count() >= 1u);
+                                    GGML_ASSERT(ring.last_direct_pinned_tile_count() == 0u);
+                                }
+
+                                std::vector<float> got(ROW_FLOATS * N_ROWS, 0.0f);
+                                ggml_backend_tensor_get(t1d, got.data(), 0u, got.size() * sizeof(float));
+                                for (size_t r = 0u; r < N_ROWS; ++r) {
+                                    const float base = (float) r * 0.5f;
+                                    GGML_ASSERT(got[r * ROW_FLOATS + 0u] == base);
+                                    GGML_ASSERT(got[r * ROW_FLOATS + 511u] == base + 511.0f * 0.001f);
+                                    GGML_ASSERT(got[r * ROW_FLOATS + ROW_FLOATS - 1u] == base + (float) (ROW_FLOATS - 1u) * 0.001f);
+                                }
+
+                                // 11c-4a: fill_tile returning false on tile #2 followed by abort_and_sync() and clean reuse of SAME ring
+                                ring.reset_batch_stats();
+                                size_t calls = 0u;
+                                const bool fail_rc = ring.upload_1d_tiled(
+                                        t1d, 0u, ROW_BYTES, N_ROWS,
+                                        [&](uint8_t * dst, size_t row_start, size_t row_count) -> bool {
+                                            ++calls;
+                                            if (ring_pinned ? (calls == 2u) : (calls == 1u)) {
+                                                return false;
+                                            }
+                                            std::memset(dst, 0x33, row_count * ROW_BYTES);
+                                            GGML_UNUSED(row_start);
+                                            return true;
+                                        });
+                                GGML_ASSERT(!fail_rc);
+                                ring.abort_and_sync();
+
+                                // Reuse same ring after abort_and_sync() -> must succeed cleanly
+                                ring.reset_batch_stats();
+                                const bool reuse_ok = ring.upload_1d_tiled(
+                                        t1d, 0u, ROW_BYTES, 16u,
+                                        [&](uint8_t * dst, size_t row_start, size_t row_count) -> bool {
+                                            auto * fdst = reinterpret_cast<float *>(dst);
+                                            for (size_t i = 0u; i < row_count * ROW_FLOATS; ++i) {
+                                                fdst[i] = 42.0f + (float) row_start;
+                                            }
+                                            return true;
+                                        });
+                                GGML_ASSERT(reuse_ok);
+                                ring.finish();
+                                std::vector<float> check_reuse(16u * ROW_FLOATS, 0.0f);
+                                ggml_backend_tensor_get(t1d, check_reuse.data(), 0u, check_reuse.size() * sizeof(float));
+                                for (float v : check_reuse) {
+                                    GGML_ASSERT(v == 42.0f);
+                                }
+                            }
+
+                            // 11c-2 & 11c-4b: upload_2d_tiled > 16 MiB partial 2D patch preserving sentinel padding + exception safety + n_copies==1 stride==0
+                            {
+                                constexpr size_t W_COLS     = 1024u;
+                                constexpr size_t H_ROWS     = 12288u; // 24 MiB F16 tensor
+                                constexpr size_t COL_OFF    = 17u;
+                                constexpr size_t PATCH_COLS = 700u;   // 1400 B * 12288 = 16.4 MiB -> >= 3 tiles on GPU
+                                constexpr size_t ROW_BYTES  = PATCH_COLS * sizeof(ggml_fp16_t);
+                                constexpr size_t STRIDE_T   = W_COLS * sizeof(ggml_fp16_t);
+                                const ggml_fp16_t sentinel  = ggml_fp32_to_fp16(1.0f);
+
+                                ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 4u, nullptr, true }));
+                                ggml_tensor * t2d = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, (int64_t) W_COLS, (int64_t) H_ROWS);
+                                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+                                GGML_ASSERT(buf != nullptr);
+
+                                std::vector<ggml_fp16_t> init_data(W_COLS * H_ROWS, sentinel);
+                                ggml_backend_tensor_set(t2d, init_data.data(), 0u, init_data.size() * sizeof(ggml_fp16_t));
+
+                                llama_pinned_upload_ring ring;
+                                ring.reset_batch_stats();
+                                GGML_ASSERT(ring.prepare_tiled_upload(t2d, ROW_BYTES, H_ROWS));
+                                const bool ring_pinned = is_gpu && ring.has_pinned_ring_for(t2d);
+                                const bool ok = ring.upload_2d_tiled(
+                                        t2d, COL_OFF * sizeof(ggml_fp16_t), ROW_BYTES, H_ROWS, STRIDE_T,
+                                        [&](uint8_t * dst, size_t dst_stride, size_t row_start, size_t row_count) -> bool {
+                                            GGML_ASSERT(dst_stride >= ROW_BYTES);
+                                            for (size_t r = 0u; r < row_count; ++r) {
+                                                auto * row_dst = reinterpret_cast<ggml_fp16_t *>(dst + r * dst_stride);
+                                                const ggml_fp16_t val = ggml_fp32_to_fp16((float) ((row_start + r) % 251u) * 0.25f - 10.0f);
+                                                for (size_t c = 0u; c < PATCH_COLS; ++c) {
+                                                    row_dst[c] = val;
+                                                }
+                                            }
+                                            return true;
+                                        });
+                                GGML_ASSERT(ok);
+                                ring.finish();
+                                if (ring_pinned) {
+                                    GGML_ASSERT(ring.last_sync_count() == 1u);
+                                    GGML_ASSERT(ring.last_sync_transfer_count() == 0u);
+                                    GGML_ASSERT(ring.last_direct_pinned_tile_count() >= 3u);
+                                } else {
+                                    GGML_ASSERT(ring.last_sync_transfer_count() >= 1u);
+                                    GGML_ASSERT(ring.last_direct_pinned_tile_count() == 0u);
+                                }
+
+                                std::vector<ggml_fp16_t> got2d(W_COLS * H_ROWS, 0u);
+                                ggml_backend_tensor_get(t2d, got2d.data(), 0u, got2d.size() * sizeof(ggml_fp16_t));
+                                for (size_t r = 0u; r < H_ROWS; ++r) {
+                                    const ggml_fp16_t exp = ggml_fp32_to_fp16((float) (r % 251u) * 0.25f - 10.0f);
+                                    for (size_t c = 0u; c < COL_OFF; ++c) {
+                                        GGML_ASSERT(got2d[r * W_COLS + c] == sentinel);
+                                    }
+                                    GGML_ASSERT(got2d[r * W_COLS + COL_OFF] == exp);
+                                    GGML_ASSERT(got2d[r * W_COLS + COL_OFF + PATCH_COLS / 2u] == exp);
+                                    GGML_ASSERT(got2d[r * W_COLS + COL_OFF + PATCH_COLS - 1u] == exp);
+                                    for (size_t c = COL_OFF + PATCH_COLS; c < W_COLS; ++c) {
+                                        GGML_ASSERT(got2d[r * W_COLS + c] == sentinel);
+                                    }
+                                }
+
+                                // n_copies == 1 with stride_tensor == 0 must preserve dst_stride >= row_bytes invariant
+                                ring.reset_batch_stats();
+                                const ggml_fp16_t single_val = ggml_fp32_to_fp16(7.5f);
+                                const bool single_ok = ring.upload_2d_tiled(
+                                        t2d, 0u, ROW_BYTES, 1u, 0u,
+                                        [&](uint8_t * dst, size_t dst_stride, size_t row_start, size_t row_count) -> bool {
+                                            GGML_ASSERT(row_start == 0u && row_count == 1u && dst_stride >= ROW_BYTES);
+                                            auto * row_dst = reinterpret_cast<ggml_fp16_t *>(dst);
+                                            for (size_t c = 0u; c < PATCH_COLS; ++c) {
+                                                row_dst[c] = single_val;
+                                            }
+                                            return true;
+                                        });
+                                GGML_ASSERT(single_ok);
+                                ring.finish();
+                                std::vector<ggml_fp16_t> row0(PATCH_COLS, 0u);
+                                ggml_backend_tensor_get(t2d, row0.data(), 0u, ROW_BYTES);
+                                for (ggml_fp16_t v : row0) {
+                                    GGML_ASSERT(v == single_val);
+                                }
+
+                                // Exception thrown inside fill_tile must be caught and return false cleanly, ring reusable after abort_and_sync()
+                                ring.reset_batch_stats();
+                                size_t throw_calls = 0u;
+                                const bool throw_rc = ring.upload_2d_tiled(
+                                        t2d, COL_OFF * sizeof(ggml_fp16_t), ROW_BYTES, H_ROWS, STRIDE_T,
+                                        [&](uint8_t * dst, size_t dst_stride, size_t row_start, size_t row_count) -> bool {
+                                            ++throw_calls;
+                                            GGML_UNUSED(row_start);
+                                            if (ring_pinned ? (throw_calls == 2u) : (throw_calls == 1u)) {
+                                                throw std::runtime_error("simulated tile callback error");
+                                            }
+                                            // Initialize tile 0 bytes so its submitted async DMA copies initialized memory
+                                            for (size_t r = 0u; r < row_count; ++r) {
+                                                std::memset(dst + r * dst_stride, 0x5A, ROW_BYTES);
+                                            }
+                                            return true;
+                                        });
+                                GGML_ASSERT(!throw_rc);
+                                ring.abort_and_sync();
+
+                                // 11c-5b: Strided upload_2d (> 10 MiB, stride_data > row_bytes) AND broadcast upload_2d (stride_data == 0)
+                                const size_t src_stride = ROW_BYTES + 64u;
+                                std::vector<uint8_t> strided_src(H_ROWS * src_stride, 0xEEu);
+                                for (size_t r = 0u; r < H_ROWS; ++r) {
+                                    const ggml_fp16_t v = ggml_fp32_to_fp16((float) (r % 97u) * 0.5f);
+                                    for (size_t c = 0u; c < PATCH_COLS; ++c) {
+                                        std::memcpy(strided_src.data() + r * src_stride + c * 2u, &v, 2u);
+                                    }
+                                }
+                                ring.reset_batch_stats();
+                                ring.upload_2d(t2d, strided_src.data(), COL_OFF * sizeof(ggml_fp16_t), ROW_BYTES, H_ROWS, STRIDE_T, src_stride);
+                                ring.finish();
+                                std::vector<uint8_t> got_strided(H_ROWS * ROW_BYTES, 0u);
+                                ggml_backend_tensor_get_2d(t2d, got_strided.data(), COL_OFF * sizeof(ggml_fp16_t), ROW_BYTES, H_ROWS, STRIDE_T, ROW_BYTES);
+                                for (size_t r = 0u; r < H_ROWS; ++r) {
+                                    GGML_ASSERT(std::memcmp(got_strided.data() + r * ROW_BYTES, strided_src.data() + r * src_stride, ROW_BYTES) == 0);
+                                }
+
+                                // Broadcast single source row (stride_data == 0) across all H_ROWS (> 16 MiB total, zero div-by-zero!)
+                                std::vector<uint8_t> bcast_row(ROW_BYTES);
+                                for (size_t i = 0u; i < ROW_BYTES; ++i) {
+                                    bcast_row[i] = (uint8_t) ((i * 37u + 19u) & 0xFFu);
+                                }
+                                ring.reset_batch_stats();
+                                ring.upload_2d(t2d, bcast_row.data(), COL_OFF * sizeof(ggml_fp16_t), ROW_BYTES, H_ROWS, STRIDE_T, /*stride_data=*/0u);
+                                ring.finish();
+                                std::vector<uint8_t> got_bcast(H_ROWS * ROW_BYTES, 0u);
+                                ggml_backend_tensor_get_2d(t2d, got_bcast.data(), COL_OFF * sizeof(ggml_fp16_t), ROW_BYTES, H_ROWS, STRIDE_T, ROW_BYTES);
+                                for (size_t r = 0u; r < H_ROWS; ++r) {
+                                    GGML_ASSERT(std::memcmp(got_bcast.data() + r * ROW_BYTES, bcast_row.data(), ROW_BYTES) == 0);
+                                }
+                            }
+
+                            // 11c-7: Slot growth mid-batch (8 MiB -> 12 MiB after async submission) + oversized row > MAX_SLOT_BYTES (33 MiB) + re-entrancy rejection
+                            {
+                                constexpr size_t SMALL_FLOATS = 16384u;                 // 64 KiB
+                                constexpr size_t GROW_BYTES   = 12u * 1024u * 1024u;    // 12 MiB (> 8 MiB default, <= 32 MiB max)
+                                constexpr size_t HUGE_BYTES   = 33u * 1024u * 1024u;    // 33 MiB (> 32 MiB MAX_SLOT_BYTES!)
+                                ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 6u, nullptr, true }));
+                                ggml_tensor * t_small = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) SMALL_FLOATS);
+                                ggml_tensor * t_grow  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) (GROW_BYTES / sizeof(float)));
+                                ggml_tensor * t_huge  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) (HUGE_BYTES / sizeof(float)));
+                                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+                                GGML_ASSERT(buf != nullptr);
+
+                                llama_pinned_upload_ring ring;
+                                ring.reset_batch_stats();
+
+                                // 1) Enqueue small async upload into initial 8 MiB slot, ALSO testing re-entrancy rejection inside callback!
+                                GGML_ASSERT(ring.upload_1d_tiled(
+                                        t_small, 0u, SMALL_FLOATS * sizeof(float), 1u,
+                                        [&](uint8_t * dst, size_t r0, size_t rc) -> bool {
+                                            GGML_ASSERT(r0 == 0u && rc == 1u);
+                                            ggml_backend_t dummy_be = nullptr;
+                                            auto noop1 = [](uint8_t *, size_t, size_t) -> bool { return true; };
+                                            auto noop2 = [](uint8_t *, size_t, size_t, size_t) -> bool { return true; };
+                                            GGML_ASSERT(!ring.prepare_tiled_upload(t_small, 64u, 1u));
+                                            GGML_ASSERT(!ring.upload_1d_tiled(t_small, 0u, 64u, 1u, noop1));
+                                            GGML_ASSERT(!ring.upload_2d_tiled(t_small, 0u, 64u, 1u, 64u, noop2));
+                                            GGML_ASSERT(ring.try_begin_stage(t_small, 64u, dummy_be) == nullptr);
+                                            ring.finish(); // re-entrant no-op: must not corrupt live dst!
+                                            auto * f = reinterpret_cast<float *>(dst);
+                                            for (size_t i = 0u; i < SMALL_FLOATS; ++i) {
+                                                f[i] = (float) i * 0.5f + 1.0f;
+                                            }
+                                            return true;
+                                        }));
+
+                                // 2) Mid-batch slot growth (8 MiB -> 12 MiB) via upload_1d_tiled: must sync prior 64 KiB DMA before reallocating slots!
+                                GGML_ASSERT(ring.upload_1d_tiled(
+                                        t_grow, 0u, GROW_BYTES, 1u,
+                                        [&](uint8_t * dst, size_t r0, size_t rc) -> bool {
+                                            GGML_ASSERT(r0 == 0u && rc == 1u);
+                                            std::memset(dst, 0, GROW_BYTES);
+                                            auto * f = reinterpret_cast<float *>(dst);
+                                            const size_t nf = GROW_BYTES / sizeof(float);
+                                            f[0] = 11.25f;
+                                            f[nf / 2u] = -22.5f;
+                                            f[nf - 1u] = 33.75f;
+                                            return true;
+                                        }));
+
+                                // 3) Oversized single row (33 MiB > MAX_SLOT_BYTES): must sync prior async ring then safely fallback!
+                                GGML_ASSERT(ring.upload_1d_tiled(
+                                        t_huge, 0u, HUGE_BYTES, 1u,
+                                        [&](uint8_t * dst, size_t r0, size_t rc) -> bool {
+                                            GGML_ASSERT(r0 == 0u && rc == 1u);
+                                            std::memset(dst, 0, HUGE_BYTES);
+                                            auto * f = reinterpret_cast<float *>(dst);
+                                            const size_t nf = HUGE_BYTES / sizeof(float);
+                                            f[0] = 101.5f;
+                                            f[nf / 2u] = -202.25f;
+                                            f[nf - 1u] = 303.75f;
+                                            return true;
+                                        }));
+                                GGML_ASSERT(ring.upload_2d_tiled(
+                                        t_huge, 0u, HUGE_BYTES, 1u, HUGE_BYTES,
+                                        [&](uint8_t * dst, size_t ds, size_t r0, size_t rc) -> bool {
+                                            GGML_ASSERT(r0 == 0u && rc == 1u && ds >= HUGE_BYTES);
+                                            auto noop2 = [](uint8_t *, size_t, size_t, size_t) -> bool { return true; };
+                                            GGML_ASSERT(!ring.upload_2d_tiled(t_small, 0u, 64u, 1u, 64u, noop2));
+                                            std::memset(dst, 0, HUGE_BYTES);
+                                            auto * f = reinterpret_cast<float *>(dst);
+                                            const size_t nf = HUGE_BYTES / sizeof(float);
+                                            f[0] = 404.5f;
+                                            f[nf / 2u] = -505.25f;
+                                            f[nf - 1u] = 606.75f;
+                                            return true;
+                                        }));
+                                ring.finish();
+
+                                std::vector<float> got_s(SMALL_FLOATS, 0.0f);
+                                ggml_backend_tensor_get(t_small, got_s.data(), 0u, SMALL_FLOATS * sizeof(float));
+                                GGML_ASSERT(got_s[0] == 1.0f && got_s[SMALL_FLOATS - 1u] == (float) (SMALL_FLOATS - 1u) * 0.5f + 1.0f);
+
+                                float g0 = 0.0f, gm = 0.0f, ge = 0.0f;
+                                ggml_backend_tensor_get(t_grow, &g0, 0u, sizeof(float));
+                                ggml_backend_tensor_get(t_grow, &gm, (GROW_BYTES / 2u), sizeof(float));
+                                ggml_backend_tensor_get(t_grow, &ge, GROW_BYTES - sizeof(float), sizeof(float));
+                                GGML_ASSERT(g0 == 11.25f && gm == -22.5f && ge == 33.75f);
+
+                                float h0 = 0.0f, hm = 0.0f, he = 0.0f;
+                                ggml_backend_tensor_get(t_huge, &h0, 0u, sizeof(float));
+                                ggml_backend_tensor_get(t_huge, &hm, (HUGE_BYTES / 2u), sizeof(float));
+                                ggml_backend_tensor_get(t_huge, &he, HUGE_BYTES - sizeof(float), sizeof(float));
+                                GGML_ASSERT(h0 == 404.5f && hm == -505.25f && he == 606.75f);
+
+                                // 4) Subsequent reuse of grown 12 MiB ring must work cleanly with 1 sync and direct pinned tiles (when grown)!
+                                ring.reset_batch_stats();
+                                GGML_ASSERT(ring.upload_1d_tiled(
+                                        t_grow, 0u, GROW_BYTES, 1u,
+                                        [&](uint8_t * dst, size_t r0, size_t rc) -> bool {
+                                            GGML_ASSERT(r0 == 0u && rc == 1u);
+                                            std::memset(dst, 0, GROW_BYTES);
+                                            reinterpret_cast<float *>(dst)[0] = 77.5f;
+                                            return true;
+                                        }));
+                                ring.finish();
+                                if (is_gpu && ring.has_pinned_ring_for(t_grow) && ring.slot_capacity_for(t_grow) >= GROW_BYTES) {
+                                    GGML_ASSERT(ring.last_sync_count() == 1u);
+                                    GGML_ASSERT(ring.last_sync_transfer_count() == 0u);
+                                    GGML_ASSERT(ring.last_direct_pinned_tile_count() == 1u);
+                                }
+                                ggml_backend_tensor_get(t_grow, &g0, 0u, sizeof(float));
+                                GGML_ASSERT(g0 == 77.5f);
+
+                                // 5) Sync fallback path in upload_2d with oversized row > MAX_SLOT_BYTES AND stride_data == 0 broadcast
+                                //    must NEVER call cudaMemcpy2DAsync with spitch < width (P1-2)!
+                                {
+                                    ggml_context_ptr ctx_b(ggml_init({ ggml_tensor_overhead() * 2u, nullptr, true }));
+                                    ggml_tensor * t_huge2 = ggml_new_tensor_2d(ctx_b.get(), GGML_TYPE_F32, (int64_t) (HUGE_BYTES / sizeof(float)), 2);
+                                    ggml_backend_buffer_ptr buf_b(ggml_backend_alloc_ctx_tensors_from_buft(ctx_b.get(), buft));
+                                    GGML_ASSERT(buf_b != nullptr);
+                                    std::vector<float> huge_row(HUGE_BYTES / sizeof(float), 0.0f);
+                                    huge_row[0] = 13.5f;
+                                    huge_row[huge_row.size() / 2u] = -27.25f;
+                                    huge_row.back() = 54.75f;
+                                    ring.reset_batch_stats();
+                                    ring.upload_2d(t_huge2, huge_row.data(), 0u, HUGE_BYTES, 2u, HUGE_BYTES, /*stride_data=*/0u);
+                                    ring.finish();
+                                    for (size_t row = 0u; row < 2u; ++row) {
+                                        float r0v = 0.0f, rmv = 0.0f, rev = 0.0f;
+                                        const size_t base_off = row * HUGE_BYTES;
+                                        ggml_backend_tensor_get(t_huge2, &r0v, base_off, sizeof(float));
+                                        ggml_backend_tensor_get(t_huge2, &rmv, base_off + HUGE_BYTES / 2u, sizeof(float));
+                                        ggml_backend_tensor_get(t_huge2, &rev, base_off + HUGE_BYTES - sizeof(float), sizeof(float));
+                                        GGML_ASSERT(r0v == 13.5f && rmv == -27.25f && rev == 54.75f);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 11c-3, 11c-5a, 11c-6: CPU unaligned dst_offset fallback, CPU overlapping upload_1d (>= 4 MiB), and fail-closed boundary checks
+                        {
+                            ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead() * 6u, nullptr, true }));
+                            ggml_tensor * tcpu   = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 2u * 1024u * 1024u); // 8 MiB
+                            ggml_tensor * tunall = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 16); // deliberately unallocated!
+                            ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), ggml_nbytes(tcpu) + 64u));
+                            GGML_ASSERT(buf != nullptr);
+                            ggml_backend_tensor_alloc(buf.get(), tcpu, ggml_backend_buffer_get_base(buf.get()));
+
+                            llama_pinned_upload_ring ring;
+                            // Unaligned dst_offset = 2 on F32 CPU tensor -> falls back safely to bounded staging
+                            std::vector<uint8_t> pat(256u);
+                            for (size_t i = 0u; i < pat.size(); ++i) {
+                                pat[i] = (uint8_t) (i * 7u + 3u);
+                            }
+                            GGML_ASSERT(ring.upload_1d_tiled(tcpu, 2u, 64u, 4u,
+                                    [&](uint8_t * dst, size_t r0, size_t rc) -> bool {
+                                        std::memcpy(dst, pat.data() + r0 * 64u, rc * 64u);
+                                        return true;
+                                    }));
+                            std::vector<uint8_t> got_unaligned(256u, 0u);
+                            ggml_backend_tensor_get(tcpu, got_unaligned.data(), 2u, 256u);
+                            GGML_ASSERT(got_unaligned == pat);
+
+                            GGML_ASSERT(ring.upload_2d_tiled(tcpu, 2u, 32u, 4u, 64u,
+                                    [&](uint8_t * dst, size_t ds, size_t r0, size_t rc) -> bool {
+                                        GGML_ASSERT(ds >= 32u);
+                                        for (size_t r = 0u; r < rc; ++r) {
+                                            std::memcpy(dst + r * ds, pat.data() + (r0 + r) * 32u, 32u);
+                                        }
+                                        return true;
+                                    }));
+                            std::vector<uint8_t> got_2d_u(128u, 0u);
+                            ggml_backend_tensor_get_2d(tcpu, got_2d_u.data(), 2u, 32u, 4u, 64u, 32u);
+                            GGML_ASSERT(std::memcmp(got_2d_u.data(), pat.data(), 128u) == 0);
+
+                            // Overlapping self-copy >= 4 MiB on CPU must safely memmove without corruption
+                            const size_t copy_bytes = 6u * 1024u * 1024u;
+                            auto * raw_cpu = static_cast<uint8_t *>(tcpu->data);
+                            for (size_t i = 0u; i < copy_bytes + 128u; ++i) {
+                                raw_cpu[i] = (uint8_t) ((i * 29u + 11u) & 0xFFu);
+                            }
+                            std::vector<uint8_t> exp_overlap(raw_cpu + 64u, raw_cpu + 64u + copy_bytes);
+                            ring.upload_1d(tcpu, raw_cpu + 64u, 0u, copy_bytes);
+                            GGML_ASSERT(std::memcmp(raw_cpu, exp_overlap.data(), copy_bytes) == 0);
+
+                            // Overlapping CPU upload_2d in BOTH directions + intra-row + differing-stride + stride_data==0 broadcast!
+                            {
+                                constexpr size_t STR = 128u;
+                                constexpr size_t RB  = 64u;
+                                constexpr size_t NR  = 5u;
+                                auto reset_rows = [&]() {
+                                    for (size_t r = 0u; r < NR + 2u; ++r) {
+                                        for (size_t c = 0u; c < STR; ++c) {
+                                            raw_cpu[r * STR + c] = (uint8_t) (r * 31u + c + 1u);
+                                        }
+                                    }
+                                };
+                                // Downward inter-row shift: rows [0..3] -> rows [1..4] (must NOT corrupt into A,A,A,A!)
+                                reset_rows();
+                                std::vector<uint8_t> snap(raw_cpu, raw_cpu + (NR + 2u) * STR);
+                                ring.upload_2d(tcpu, raw_cpu, STR, RB, 4u, STR, STR);
+                                for (size_t r = 0u; r < 4u; ++r) {
+                                    GGML_ASSERT(std::memcmp(raw_cpu + (r + 1u) * STR, snap.data() + r * STR, RB) == 0);
+                                    GGML_ASSERT(std::memcmp(raw_cpu + (r + 1u) * STR + RB, snap.data() + (r + 1u) * STR + RB, STR - RB) == 0);
+                                }
+                                // Upward inter-row shift: rows [1..4] -> rows [0..3]
+                                reset_rows();
+                                snap.assign(raw_cpu, raw_cpu + (NR + 2u) * STR);
+                                ring.upload_2d(tcpu, raw_cpu + STR, 0u, RB, 4u, STR, STR);
+                                for (size_t r = 0u; r < 4u; ++r) {
+                                    GGML_ASSERT(std::memcmp(raw_cpu + r * STR, snap.data() + (r + 1u) * STR, RB) == 0);
+                                }
+                                // Intra-row shift right (+8 bytes within each row)
+                                reset_rows();
+                                snap.assign(raw_cpu, raw_cpu + (NR + 2u) * STR);
+                                ring.upload_2d(tcpu, raw_cpu, 8u, RB, 4u, STR, STR);
+                                for (size_t r = 0u; r < 4u; ++r) {
+                                    GGML_ASSERT(std::memcmp(raw_cpu + r * STR + 8u, snap.data() + r * STR, RB) == 0);
+                                }
+                                // Differing-stride overlap: stride_data=64, stride_tensor=128
+                                reset_rows();
+                                snap.assign(raw_cpu, raw_cpu + (NR + 2u) * STR);
+                                ring.upload_2d(tcpu, raw_cpu + 16u, 0u, RB, 4u, STR, 64u);
+                                for (size_t r = 0u; r < 4u; ++r) {
+                                    GGML_ASSERT(std::memcmp(raw_cpu + r * STR, snap.data() + 16u + r * 64u, RB) == 0);
+                                }
+                                // Overlapping broadcast (stride_data == 0, src overlaps dst row 0!)
+                                reset_rows();
+                                snap.assign(raw_cpu, raw_cpu + (NR + 2u) * STR);
+                                ring.upload_2d(tcpu, raw_cpu + 16u, 0u, RB, 4u, STR, 0u);
+                                for (size_t r = 0u; r < 4u; ++r) {
+                                    GGML_ASSERT(std::memcmp(raw_cpu + r * STR, snap.data() + 16u, RB) == 0);
+                                }
+                            }
+
+                            // Raw upload_1d / upload_2d / upload_zeros invalid / wrapping bounds must safely no-op without touching tensor or stats
+                            {
+                                std::vector<uint8_t> distinct_src(256u, 0xDDu);
+                                std::vector<uint8_t> before_all(raw_cpu, raw_cpu + ggml_nbytes(tcpu));
+                                ring.reset_batch_stats();
+                                ring.upload_1d(tcpu, distinct_src.data(), std::numeric_limits<size_t>::max(), 64u);
+                                ring.upload_1d(tcpu, distinct_src.data(), ggml_nbytes(tcpu) - 4u, 8u);
+                                ring.upload_1d(tcpu, nullptr, 0u, 64u);
+                                ring.upload_2d(tcpu, distinct_src.data(), 0u, 64u, 2u, 32u, 64u);
+                                ring.upload_2d(tcpu, distinct_src.data(), 0u, 64u, std::numeric_limits<size_t>::max(), 64u, 64u);
+                                ring.upload_2d(tcpu, distinct_src.data(), 0u, 64u, 2u, 64u, std::numeric_limits<size_t>::max() - 64u); // src address wrap (P1-1)!
+                                ring.upload_2d(tcpu, distinct_src.data(), ggml_nbytes(tcpu) - 32u, 64u, 2u, 64u, 64u);
+                                ring.upload_zeros(tcpu, std::numeric_limits<size_t>::max(), 64u);
+                                ring.upload_zeros(tunall, 0u, 16u);
+                                GGML_ASSERT(ring.last_sync_transfer_count() == 0u);
+                                GGML_ASSERT(ring.last_async_transfer_count() == 0u);
+                                GGML_ASSERT(std::memcmp(raw_cpu, before_all.data(), before_all.size()) == 0);
+                            }
+
+                            // Fail-closed boundary / overflow / null checks
+                            auto noop1 = [](uint8_t *, size_t, size_t) -> bool { return true; };
+                            auto noop2 = [](uint8_t *, size_t, size_t, size_t) -> bool { return true; };
+                            GGML_ASSERT(!ring.prepare_tiled_upload(nullptr, 64u, 1u));
+                            GGML_ASSERT(!ring.prepare_tiled_upload(tunall, 64u, 1u));
+                            GGML_ASSERT(!ring.prepare_tiled_upload(tcpu, 64u, std::numeric_limits<size_t>::max()));
+                            GGML_ASSERT(!ring.upload_1d_tiled(nullptr, 0u, 64u, 1u, noop1));
+                            GGML_ASSERT(!ring.upload_1d_tiled(tunall, 0u, 64u, 1u, noop1));
+                            GGML_ASSERT(!ring.upload_1d_tiled(tcpu, 0u, 64u, 1u, nullptr));
+                            GGML_ASSERT(!ring.upload_1d_tiled(tcpu, 0u, 64u, std::numeric_limits<size_t>::max(), noop1));
+                            GGML_ASSERT(!ring.upload_1d_tiled(tcpu, ggml_nbytes(tcpu) + 4u, 4u, 1u, noop1));
+                            GGML_ASSERT(!ring.upload_1d_tiled(tcpu, ggml_nbytes(tcpu) - 4u, 8u, 1u, noop1));
+                            GGML_ASSERT(!ring.upload_2d_tiled(nullptr, 0u, 64u, 2u, 64u, noop2));
+                            GGML_ASSERT(!ring.upload_2d_tiled(tunall, 0u, 64u, 2u, 64u, noop2));
+                            GGML_ASSERT(!ring.upload_2d_tiled(tcpu, 0u, 64u, 2u, 64u, nullptr));
+                            GGML_ASSERT(!ring.upload_2d_tiled(tcpu, 0u, 64u, 2u, 32u, noop2)); // stride_tensor < row_bytes
+                            GGML_ASSERT(!ring.upload_2d_tiled(tcpu, 0u, 64u, std::numeric_limits<size_t>::max(), 64u, noop2));
+                            GGML_ASSERT(!ring.upload_2d_tiled(tcpu, ggml_nbytes(tcpu) - 32u, 64u, 2u, 64u, noop2));
+                        }
+                    }
+
+                    // 11e. Phase 1 attention reserve_sparse_kv_inject_scratch failure preserves existing hybrid state intact (P1-1)
+                    {
+                        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                        init_model(*m, 2);
+                        m->hparams.n_embd = 8;
+                        m->hparams.n_embd_head_k_full = 32;
+                        m->hparams.n_embd_head_v_full = 32;
+                        m->hparams.is_recr_impl[0] = 1;
+                        m->hparams.is_recr_impl[1] = 0;
+                        m->hparams.ssm_d_conv  = 4;
+                        m->hparams.ssm_d_state = 8;
+                        m->hparams.ssm_n_group = 2;
+                        m->hparams.ssm_dt_rank = 4;
+                        m->hparams.ssm_d_inner = 32;
+                        m->hparams.indexer_head_size = 16;
+                        m->hparams.indexer_kpool = 2;
+                        m->hparams.indexer_kpool_row = 2;
+                        m->hparams.indexer_kpool_by_order = true;
+                        m->hparams.dsv4_hc_mult = 2;
+                        m->hparams.ple_ngram_size = 2;
+                        m->hparams.ple_conv_kernel = 3;
+                        m->hparams.ple_n_heads = 4;
+                        m->hparams.is_ple_impl.reset();
+                        m->hparams.is_ple_impl.set(0);
+
+                        llama_memory_hybrid_idx mem(
+                                *m, false,
+                                GGML_TYPE_F16, GGML_TYPE_F16, false, 32, 0, LLAMA_SWA_TYPE_NONE,
+                                GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                2, 0, false, false, true,
+                                [&](int32_t il) { return !m->hparams.is_recr(il); },
+                                [&](int32_t il) { return  m->hparams.is_recr(il); },
+                                [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                        const uint32_t n_tok = 4u, n_pool = 2u;
+                        std::vector<float> k1(n_tok * 32u, 1.5f), v1(n_tok * 32u, -2.5f);
+                        std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+                        std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+                        std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+                        std::vector<float> ring_k(64u * 16u, 0.125f), pool_k(n_pool * 16u, -0.25f);
+                        std::vector<llama_token> toks = { 1, 2, 3, 4 };
+                        llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        llama_recurrent_layer_view rv = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), r0.data(), s0.data(), p0.data() };
+                        llama_idx_layer_view iv = { 1, 16, 2, n_pool, nullptr, ring_k.data(), pool_k.data() };
+                        llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, &iv, 1, toks.data(), n_tok };
+                        GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+
+                        // Failing attention scratch reservation (unknown layer, invalid seq, overflowing geometry) must fail non-destructively
+                        llama_kv_layer_view bad_layer = { 99, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                        GGML_ASSERT(mem.get_mem_attn()->reserve_sparse_kv_inject_scratch(0, n_tok, &bad_layer, 1) == -1);
+                        GGML_ASSERT(mem.get_mem_attn()->reserve_sparse_kv_inject_scratch(-1, n_tok, &kv_v, 1) == -1);
+                        GGML_ASSERT(mem.get_mem_attn()->reserve_sparse_kv_inject_scratch(0, 0, &kv_v, 1) == -1);
+
+                        // Verify seq 0 remained completely intact across attention, recurrent, and indexer
+                        std::vector<float> ek(n_tok * 32u), ev(n_tok * 32u), er(r0.size()), es(s0.size()), ep(p0.size()), erng(64u * 16u), epl(n_pool * 16u);
+                        std::vector<llama_token> etok(n_tok, 0);
+                        llama_kv_layer_mut_view ko = { 1, 1, 32, ek.data(), ev.data() };
+                        llama_recurrent_layer_mut_view ro = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), er.data(), es.data(), ep.data() };
+                        llama_idx_layer_mut_view io = { 1, 16, 2, n_pool, nullptr, erng.data(), epl.data() };
+                        llama_hybrid_state_mut_view out = { &ko, 1, &ro, 1, &io, 1, etok.data(), n_tok };
+                        GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out) == 0);
+                        GGML_ASSERT(ek == k1 && ev == v1 && er == r0 && es == s0 && ep == p0 && epl == pool_k && etok == toks);
+                    }
+
+                    // 11d. Large indexer (k_raw_f32 + pooled_f32 > 8 MiB single slot) GPU & CPU tiled upload parity in llama_memory_hybrid_idx
+                    {
+                        for (int use_gpu = 0; use_gpu <= (gpu_dev ? 1 : 0); ++use_gpu) {
+                            const bool offload = (use_gpu == 1);
+                            std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+                            init_model(*m, 2);
+                            m->hparams.n_embd = 8;
+                            m->hparams.n_embd_head_k_full = 32;
+                            m->hparams.n_embd_head_v_full = 32;
+                            m->hparams.is_recr_impl[0] = 1;
+                            m->hparams.is_recr_impl[1] = 0;
+                            m->hparams.ssm_d_conv  = 4;
+                            m->hparams.ssm_d_state = 8;
+                            m->hparams.ssm_n_group = 2;
+                            m->hparams.ssm_dt_rank = 4;
+                            m->hparams.ssm_d_inner = 32;
+                            m->hparams.indexer_head_size = 128;
+                            m->hparams.indexer_kpool = 4;
+                            m->hparams.indexer_kpool_row = 2;
+                            m->hparams.indexer_kpool_by_order = true;
+                            m->hparams.dsv4_hc_mult = 2;
+                            m->hparams.ple_ngram_size = 2;
+                            m->hparams.ple_conv_kernel = 3;
+                            m->hparams.ple_n_heads = 4;
+                            m->hparams.is_ple_impl.reset();
+                            m->hparams.is_ple_impl.set(0);
+                            if (offload) {
+                                m->set_dev_layers_for_test(gpu_dev, 2);
+                            }
+
+                            const uint32_t n_tok  = 20480u; // 20480 * (2 * 128) * 2 B = 10 MiB (> 8 MiB single slot!)
+                            const uint32_t n_pool = n_tok / 4u;
+                            llama_memory_hybrid_idx mem(
+                                    *m, false,
+                                    GGML_TYPE_F16, GGML_TYPE_F16, offload, n_tok + 128u, 0, LLAMA_SWA_TYPE_NONE,
+                                    GGML_TYPE_F32, GGML_TYPE_F32, 2,
+                                    2, 0, false, false, true,
+                                    [&](int32_t il) { return !m->hparams.is_recr(il); },
+                                    [&](int32_t il) { return  m->hparams.is_recr(il); },
+                                    [&](int32_t il) { return !m->hparams.is_recr(il); });
+
+                            std::vector<float> k1((size_t) n_tok * 32u), v1((size_t) n_tok * 32u);
+                            std::vector<float> r0(m->hparams.n_embd_r(), 0.25f);
+                            std::vector<float> s0(m->hparams.n_embd_s(), -0.5f);
+                            std::vector<float> p0(llama_model_ple_conv_state_size(m.get()), 0.75f);
+                            std::vector<float> k_raw((size_t) n_tok * 128u);
+                            std::vector<float> pool_k((size_t) n_pool * 128u);
+                            std::vector<llama_token> toks(n_tok);
+                            for (size_t i = 0u; i < k1.size(); ++i) {
+                                k1[i] = (float) ((int32_t) (i % 19u) - 9) * 0.25f;
+                                v1[i] = (float) ((int32_t) (i % 23u) - 11) * 0.25f;
+                            }
+                            for (size_t i = 0u; i < k_raw.size(); ++i) {
+                                k_raw[i] = (float) ((int32_t) (i % 31u) - 15) * 0.125f;
+                            }
+                            for (size_t i = 0u; i < pool_k.size(); ++i) {
+                                pool_k[i] = (float) ((int32_t) (i % 27u) - 13) * 0.125f;
+                            }
+                            for (uint32_t i = 0u; i < n_tok; ++i) {
+                                toks[i] = (llama_token) (100u + (i % 1000u));
+                            }
+
+                            llama_kv_layer_view kv_v = { 1, 1, 32, k1.data(), v1.data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+                            llama_recurrent_layer_view rv = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), r0.data(), s0.data(), p0.data() };
+                            llama_idx_layer_view iv = { 1, 128, 4, n_pool, k_raw.data(), nullptr, pool_k.data() };
+                            llama_hybrid_state_view st = { &kv_v, 1, &rv, 1, &iv, 1, toks.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_inject_hybrid_state(&mem, 0, 0, n_tok, &st) == 0);
+
+                            std::vector<float> ek(k1.size()), ev(v1.size()), er(r0.size()), es(s0.size()), ep(p0.size());
+                            std::vector<float> ek_raw(k_raw.size()), epool(pool_k.size());
+                            std::vector<llama_token> etok(n_tok, 0);
+                            llama_kv_layer_mut_view ko = { 1, 1, 32, ek.data(), ev.data() };
+                            llama_recurrent_layer_mut_view ro = { 0, (uint32_t) r0.size(), (uint32_t) s0.size(), (uint32_t) p0.size(), er.data(), es.data(), ep.data() };
+                            llama_idx_layer_mut_view io = { 1, 128, 4, n_pool, ek_raw.data(), nullptr, epool.data() };
+                            llama_hybrid_state_mut_view out = { &ko, 1, &ro, 1, &io, 1, etok.data(), n_tok };
+                            GGML_ASSERT(llama_memory_seq_extract_hybrid_state(&mem, 0, 0, n_tok, &out) == 0);
+                            GGML_ASSERT(ek == k1 && ev == v1 && er == r0 && es == s0 && ep == p0 && ek_raw == k_raw && epool == pool_k && etok == toks);
+                        }
+                    }
+                }
             }
         }
     }

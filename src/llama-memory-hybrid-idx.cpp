@@ -450,7 +450,8 @@ int32_t llama_memory_hybrid_idx::seq_inject_hybrid_state(
     if (validate_mirrored_occupancy(seq_id) != 0) {
         return -1;
     }
-    if (mem_idx->reserve_sparse_idx_inject_scratch(seq_id, n_tokens, state->idx_layers, state->n_idx_layers, hp.indexer_head_size, hp.n_pos_per_embd()) != 0 ||
+    if (get_mem_attn()->reserve_sparse_kv_inject_scratch(seq_id, n_tokens, state->kv_layers, state->n_kv_layers, &uploader) != 0 ||
+        mem_idx->reserve_sparse_idx_inject_scratch(seq_id, n_tokens, state->idx_layers, state->n_idx_layers, hp.indexer_head_size, hp.n_pos_per_embd(), &uploader) != 0 ||
         get_mem_recr()->reserve_hybrid_inject_scratch(state->recr_layers, state->n_recr_layers) != 0) {
         return -1;
     }

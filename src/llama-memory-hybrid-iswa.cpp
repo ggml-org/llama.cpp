@@ -283,9 +283,10 @@ int32_t llama_memory_hybrid_iswa::seq_inject_hybrid_state(
         if (rc != 0) {
             return rc;
         }
-        if (mem_recr->reserve_hybrid_inject_scratch(state->recr_layers, state->n_recr_layers) != 0) {
-            return -1;
-        }
+    }
+    if (mem_attn->reserve_sparse_kv_inject_scratch(seq_id, n_tokens, state->kv_layers, state->n_kv_layers, &uploader) != 0 ||
+        mem_recr->reserve_hybrid_inject_scratch(state->recr_layers, state->n_recr_layers) != 0) {
+        return -1;
     }
 
     // Phase 2: atomic commit with RAII rollback clearing all sub-caches on error.

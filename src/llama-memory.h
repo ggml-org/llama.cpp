@@ -4,9 +4,12 @@
 #include "llama-graph.h"
 
 #include <atomic>
+#include <cstddef>
+#include <limits>
 #include <map>
 #include <memory>
 #include <functional>
+#include <type_traits>
 #include <vector>
 
 struct llama_ubatch;
@@ -263,9 +266,10 @@ struct llama_memory_i {
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;
 
-// Reusable double-buffered pinned host staging ring for async H2D tensor uploads with a single end-of-batch synchronize.
+// Reusable multi-buffered pinned host staging ring for async H2D tensor uploads with a single end-of-batch synchronize.
 class llama_pinned_upload_ring {
 public:
+    static constexpr size_t NUM_SLOTS          = 4u;
     static constexpr size_t DEFAULT_SLOT_BYTES =  8u * 1024u * 1024u;
     static constexpr size_t MAX_SLOT_BYTES     = 32u * 1024u * 1024u;
     static constexpr size_t ALIGN_BYTES        = 64u;
@@ -294,6 +298,90 @@ public:
             size_t stride_tensor,
             size_t stride_data);
 
+    // Pre-resolve pinned ring or reserve bounded fallback staging before destructive mutations (e.g. seq_rm).
+    bool prepare_tiled_upload(ggml_tensor * tensor, size_t row_bytes, size_t n_rows);
+
+    using tile_1d_fn_t = bool (*)(void * ctx, uint8_t * dst, size_t row_start, size_t row_count);
+    using tile_2d_fn_t = bool (*)(void * ctx, uint8_t * dst, size_t dst_stride, size_t row_start, size_t row_count);
+
+    // Directly write/convert contiguous 1D rows into bounded pinned upload tiles (without intermediate
+    // pageable staging, extra memcpy, or std::function heap allocation) and enqueue async H2D DMA per tile,
+    // retaining pinned ownership via event fencing until DMA completion. Falls back safely to direct
+    // plain-CPU writes or bounded synchronous staging for non-GPU, non-async, unaligned, or oversized-row layouts.
+    bool upload_1d_tiled(
+            ggml_tensor * tensor,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_rows,
+            tile_1d_fn_t fill_tile,
+            void * ctx);
+
+    bool upload_1d_tiled(
+            ggml_tensor * tensor,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_rows,
+            std::nullptr_t) {
+        return upload_1d_tiled(tensor, dst_offset, row_bytes, n_rows, static_cast<tile_1d_fn_t>(nullptr), nullptr);
+    }
+
+    template <typename Fn, typename = std::enable_if_t<
+            !std::is_same_v<std::decay_t<Fn>, std::nullptr_t> &&
+            !std::is_convertible_v<Fn, tile_1d_fn_t>>>
+    bool upload_1d_tiled(
+            ggml_tensor * tensor,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_rows,
+            Fn && fill_tile) {
+        auto thunk = [](void * c, uint8_t * dst, size_t row_start, size_t row_count) -> bool {
+            return (*static_cast<std::remove_reference_t<Fn> *>(c))(dst, row_start, row_count);
+        };
+        return upload_1d_tiled(
+                tensor, dst_offset, row_bytes, n_rows,
+                thunk, const_cast<void *>(static_cast<const void *>(std::addressof(fill_tile))));
+    }
+
+    // Directly write/convert 2D strided rows (e.g. transposed V slabs) into bounded pinned upload tiles
+    // and enqueue async 2D H2D DMA per tile. `dst_stride` is guaranteed >= `row_bytes` (`row_bytes` for
+    // packed GPU/fallback tiles and `n_copies > 1 ? stride_tensor : row_bytes` for direct plain-CPU writes).
+    bool upload_2d_tiled(
+            ggml_tensor * tensor,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            tile_2d_fn_t fill_tile,
+            void * ctx);
+
+    bool upload_2d_tiled(
+            ggml_tensor * tensor,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            std::nullptr_t) {
+        return upload_2d_tiled(tensor, dst_offset, row_bytes, n_copies, stride_tensor, static_cast<tile_2d_fn_t>(nullptr), nullptr);
+    }
+
+    template <typename Fn, typename = std::enable_if_t<
+            !std::is_same_v<std::decay_t<Fn>, std::nullptr_t> &&
+            !std::is_convertible_v<Fn, tile_2d_fn_t>>>
+    bool upload_2d_tiled(
+            ggml_tensor * tensor,
+            size_t dst_offset,
+            size_t row_bytes,
+            size_t n_copies,
+            size_t stride_tensor,
+            Fn && fill_tile) {
+        auto thunk = [](void * c, uint8_t * dst, size_t dst_stride, size_t row_start, size_t row_count) -> bool {
+            return (*static_cast<std::remove_reference_t<Fn> *>(c))(dst, dst_stride, row_start, row_count);
+        };
+        return upload_2d_tiled(
+                tensor, dst_offset, row_bytes, n_copies, stride_tensor,
+                thunk, const_cast<void *>(static_cast<const void *>(std::addressof(fill_tile))));
+    }
+
     // Copy arbitrary host memory into tensor asynchronously through the pinned ring (chunks automatically if > slot cap).
     void upload_1d(ggml_tensor * tensor, const void * src, size_t dst_offset, size_t nbytes);
     void upload_2d(
@@ -312,9 +400,12 @@ public:
     // Non-throwing synchronization for rollback paths prior to scrubbing device tensors.
     void abort_and_sync() noexcept;
 
-    size_t last_sync_count()           const { return batch_sync_count; }
-    size_t last_async_transfer_count() const { return batch_async_transfers; }
-    size_t last_sync_transfer_count()  const { return batch_sync_transfers; }
+    size_t last_sync_count()               const { return batch_sync_count; }
+    size_t last_async_transfer_count()     const { return batch_async_transfers; }
+    size_t last_sync_transfer_count()      const { return batch_sync_transfers; }
+    size_t last_direct_pinned_tile_count() const { return batch_direct_pinned_tiles; }
+    bool   has_pinned_ring_for(ggml_tensor * tensor);
+    size_t slot_capacity_for(ggml_tensor * tensor);
 
 private:
     struct ring_slot {
@@ -329,22 +420,28 @@ private:
     struct device_ring {
         ggml_backend_dev_t dev     = nullptr;
         ggml_backend_ptr   backend; // destroyed after slots
-        ring_slot          slots[2];
-        size_t             cur     = 0;
-        bool               touched = false;
-        bool               usable  = false;
-        bool               probed  = false;
+        ring_slot          slots[NUM_SLOTS];
+        size_t             cur               = 0;
+        size_t             failed_grow_floor = std::numeric_limits<size_t>::max();
+        bool               touched           = false;
+        bool               sync_failed       = false;
+        bool               usable            = false;
+        bool               probed            = false;
     };
 
     device_ring * resolve_ring(ggml_tensor * tensor);
     bool          ensure_slot_capacity(device_ring & ring, size_t needed);
     uint8_t *     acquire_stage(device_ring & ring, size_t nbytes);
+    void          sync_ring(device_ring & ring);
 
     std::map<ggml_backend_dev_t, std::unique_ptr<device_ring>> rings;
+    std::vector<uint8_t> fallback_staging;
+    bool in_callback = false;
 
-    size_t batch_sync_count      = 0;
-    size_t batch_async_transfers = 0;
-    size_t batch_sync_transfers  = 0;
+    size_t batch_sync_count          = 0;
+    size_t batch_async_transfers     = 0;
+    size_t batch_sync_transfers      = 0;
+    size_t batch_direct_pinned_tiles = 0;
 };
 
 // Reusable pinned host staging buffer for batched async D2H tensor downloads with a single synchronize per flush.
@@ -512,15 +609,37 @@ bool llama_memory_type_supports_f32_roundtrip(ggml_type type, uint32_t n_cols);
 // overflow before calling ggml from_float_ref quantizers.
 bool llama_memory_validate_quant_f32_blocks(ggml_type dst_type, const float * src, int64_t n_elems);
 
+using llama_memory_parallel_fn_t = bool (*)(void * ctx, size_t task_idx);
+
 // Execute independent work items in parallel when total_bytes >= min_parallel_bytes, stopping early
 // on first failure. Worker count is bounded by CPU affinity (up to 16), n_tasks, and
 // max(1, total_bytes / min_bytes_per_worker). Returns true iff every task returns true; on failure,
 // writes the smallest failing task index to out_first_failed (if non-null).
-bool llama_memory_parallel_for(
+// Uses non-owning function pointer + context to avoid std::function heap allocations on hot/Phase-2 paths.
+bool llama_memory_parallel_for_raw(
         size_t n_tasks,
         size_t total_bytes,
         size_t min_parallel_bytes,
-        const std::function<bool(size_t task_idx)> & fn,
+        llama_memory_parallel_fn_t fn,
+        void * ctx,
         size_t * out_first_failed = nullptr,
         size_t min_bytes_per_worker = 1u * 1024u * 1024u,
         size_t * out_threads_used = nullptr);
+
+template <typename Fn>
+inline bool llama_memory_parallel_for(
+        size_t n_tasks,
+        size_t total_bytes,
+        size_t min_parallel_bytes,
+        Fn && fn,
+        size_t * out_first_failed = nullptr,
+        size_t min_bytes_per_worker = 1u * 1024u * 1024u,
+        size_t * out_threads_used = nullptr) {
+    auto thunk = [](void * c, size_t task_idx) -> bool {
+        return (*static_cast<std::remove_reference_t<Fn> *>(c))(task_idx);
+    };
+    return llama_memory_parallel_for_raw(
+            n_tasks, total_bytes, min_parallel_bytes,
+            thunk, const_cast<void *>(static_cast<const void *>(std::addressof(fn))),
+            out_first_failed, min_bytes_per_worker, out_threads_used);
+}

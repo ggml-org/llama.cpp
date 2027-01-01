@@ -137,6 +137,13 @@ private:
             bool allow_mrope_1d,
             bool allow_ple_tok_hist) const;
 
+    int32_t reserve_sparse_kv_inject_scratch(
+            llama_seq_id seq_id,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * layers,
+            uint32_t n_layers,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
+
     int32_t seq_inject_sparse_kv_ex(
             llama_seq_id seq_id,
             llama_pos pos_offset,
@@ -208,6 +215,8 @@ private:
 
     mutable llama_pinned_upload_ring uploader;
     mutable llama_pinned_download_ring downloader;
+    std::vector<llama_kv_layer_view> iswa_base_layers;
+    std::vector<llama_kv_layer_view> iswa_swa_layers;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {

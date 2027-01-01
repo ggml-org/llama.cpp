@@ -378,6 +378,50 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv(
             nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false);
 }
 
+int32_t llama_kv_cache_iswa::reserve_sparse_kv_inject_scratch(
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * layers,
+        uint32_t n_layers,
+        llama_pinned_upload_ring * ext_uploader) {
+    if (!layers || n_layers == 0u || n_tokens == 0u) {
+        return -1;
+    }
+    try {
+        iswa_base_layers.clear();
+        iswa_swa_layers.clear();
+        iswa_base_layers.reserve(n_layers);
+        iswa_swa_layers.reserve(n_layers);
+        for (uint32_t i = 0; i < n_layers; ++i) {
+            const uint32_t il = layers[i].layer_idx;
+            if (kv_base->owns_layer(il)) {
+                iswa_base_layers.push_back(layers[i]);
+            } else if (kv_swa->owns_layer(il)) {
+                iswa_swa_layers.push_back(layers[i]);
+            } else {
+                return -1;
+            }
+        }
+    } catch (...) {
+        LLAMA_LOG_ERROR("%s: out of memory partitioning iSWA layer views\n", __func__);
+        return -1;
+    }
+    if (iswa_base_layers.empty()) {
+        return -1;
+    }
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (kv_base->reserve_sparse_kv_inject_scratch(
+                seq_id, n_tokens, iswa_base_layers.data(), (uint32_t) iswa_base_layers.size(), &ring) != 0) {
+        return -1;
+    }
+    if (!iswa_swa_layers.empty() &&
+        kv_swa->reserve_sparse_kv_inject_scratch(
+                seq_id, n_tokens, iswa_swa_layers.data(), (uint32_t) iswa_swa_layers.size(), &ring) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
         llama_seq_id seq_id,
         llama_pos pos_offset,
@@ -398,18 +442,9 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
         }
     }
 
-    std::vector<llama_kv_layer_view> base_layers;
-    std::vector<llama_kv_layer_view> swa_layers;
-    base_layers.reserve(n_layers);
-    swa_layers.reserve(n_layers);
-
-    for (uint32_t i = 0; i < n_layers; ++i) {
-        const uint32_t il = layers[i].layer_idx;
-        if (kv_base->owns_layer(il)) {
-            base_layers.push_back(layers[i]);
-        } else {
-            swa_layers.push_back(layers[i]);
-        }
+    // Pre-reserve upload staging & ubatch scratch for both sub-caches BEFORE rollback guard / seq_rm().
+    if (reserve_sparse_kv_inject_scratch(seq_id, n_tokens, layers, n_layers, ext_uploader) != 0) {
+        return -1;
     }
 
     llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
@@ -437,16 +472,16 @@ int32_t llama_kv_cache_iswa::seq_inject_sparse_kv_ex(
 
     {
         const int32_t rc = kv_base->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
-                base_layers.data(), (uint32_t) base_layers.size(),
+                iswa_base_layers.data(), (uint32_t) iswa_base_layers.size(),
                 tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, &ring, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;
         }
     }
 
-    if (!swa_layers.empty()) {
+    if (!iswa_swa_layers.empty()) {
         const int32_t rc = kv_swa->seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens,
-                swa_layers.data(), (uint32_t) swa_layers.size(),
+                iswa_swa_layers.data(), (uint32_t) iswa_swa_layers.size(),
                 tok_hist, n_tok_hist, allow_mrope_1d, allow_ple_tok_hist, nullptr, &ring, llama_inject_validation::PREVALIDATED);
         if (rc != 0) {
             return rc;

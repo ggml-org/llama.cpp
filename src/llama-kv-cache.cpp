@@ -3247,12 +3247,16 @@ static bool kv_pack_v_trans_slab(
         uint32_t j0,
         uint32_t j_count,
         uint8_t * dst_slab,
+        size_t dst_row_stride,
         bool prevalidated = false) {
     if (ggml_is_quantized(v_type)) {
         return false;
     }
     const size_t v_el_bytes = ggml_type_size(v_type);
     const size_t row_bytes  = (size_t) rlen * v_el_bytes;
+    if (dst_row_stride < row_bytes) {
+        return false;
+    }
     constexpr uint32_t TILE = 32u;
     float tile[TILE][TILE];
     for (uint32_t jb = 0; jb < j_count; jb += TILE) {
@@ -3266,7 +3270,7 @@ static bool kv_pack_v_trans_slab(
                 }
             }
             for (uint32_t jj = 0; jj < j_lim; ++jj) {
-                uint8_t * dst_row = dst_slab + (size_t) (jb + jj) * row_bytes + (size_t) tb * v_el_bytes;
+                uint8_t * dst_row = dst_slab + (size_t) (jb + jj) * dst_row_stride + (size_t) tb * v_el_bytes;
                 if (!kv_convert_from_f32(v_type, tile[jj], dst_row, t_lim, 1, prevalidated)) {
                     return false;
                 }
@@ -3284,6 +3288,92 @@ int32_t llama_kv_cache::seq_inject_sparse_kv(
         uint32_t n_layers) {
     return seq_inject_sparse_kv_ex(seq_id, pos_offset, n_tokens, req_layers, n_layers,
             nullptr, 0, /*allow_mrope_1d=*/false, /*allow_ple_tok_hist=*/false, nullptr);
+}
+
+bool llama_kv_cache::has_sparse_upload_pinned_ring(uint32_t layer_idx, llama_seq_id seq_id) const {
+    if (!is_valid_sparse_seq_id(seq_id)) {
+        return false;
+    }
+    auto it = map_layer_ids.find((int32_t) layer_idx);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    ggml_tensor * k_tensor = layers[it->second].k_stream[strm];
+    return uploader.has_pinned_ring_for(k_tensor);
+}
+
+int32_t llama_kv_cache::reserve_sparse_kv_inject_scratch(
+        llama_seq_id seq_id,
+        uint32_t n_tokens,
+        const llama_kv_layer_view * req_layers,
+        uint32_t n_layers,
+        llama_pinned_upload_ring * ext_uploader) {
+    if (!is_valid_sparse_seq_id(seq_id) || !req_layers || n_layers == 0u || n_tokens == 0u) {
+        return -1;
+    }
+    const uint32_t strm     = seq_to_stream[seq_id];
+    const uint32_t n_pos_pe = std::max<uint32_t>(1u, hparams.n_pos_per_embd());
+    size_t pos_elems = 0u;
+    if (!checked_mul_size(n_pos_pe, n_tokens, pos_elems)) {
+        return -1;
+    }
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    const bool is_mla = hparams.is_mla();
+    for (uint32_t i = 0; i < n_layers; ++i) {
+        const auto & lv = req_layers[i];
+        auto it = map_layer_ids.find((int32_t) lv.layer_idx);
+        if (it == map_layer_ids.end()) {
+            return -1;
+        }
+        const auto & kv_l = layers[it->second];
+        const uint64_t n_embd_gqa64 = (uint64_t) lv.n_kv_heads * (uint64_t) lv.head_dim;
+        if (n_embd_gqa64 == 0u || n_embd_gqa64 > std::numeric_limits<uint32_t>::max()) {
+            return -1;
+        }
+        const uint32_t n_embd_gqa = (uint32_t) n_embd_gqa64;
+        ggml_tensor * k_tensor = kv_l.k_stream[strm];
+        ggml_tensor * v_tensor = kv_l.v_stream[strm];
+        if (!k_tensor || (!is_mla && !v_tensor)) {
+            return -1;
+        }
+        const bool use_raw_k = kv_use_raw_k(lv, k_tensor->type);
+        const bool use_raw_v = is_mla || kv_use_raw_v(lv, v_tensor->type, v_trans);
+        if (!use_raw_k) {
+            const size_t k_row_b = ggml_row_size(k_tensor->type, n_embd_gqa);
+            if (!ring.prepare_tiled_upload(k_tensor, k_row_b, n_tokens)) {
+                LLAMA_LOG_ERROR("%s: failed to prepare tiled K upload for layer %u\n", __func__, lv.layer_idx);
+                return -1;
+            }
+        }
+        if (!is_mla && !use_raw_v) {
+            if (!v_trans) {
+                const size_t v_row_b = ggml_row_size(v_tensor->type, n_embd_gqa);
+                if (!ring.prepare_tiled_upload(v_tensor, v_row_b, n_tokens)) {
+                    LLAMA_LOG_ERROR("%s: failed to prepare tiled V upload for layer %u\n", __func__, lv.layer_idx);
+                    return -1;
+                }
+            } else {
+                size_t row_b = 0;
+                if (!checked_mul_size(n_tokens, ggml_type_size(v_tensor->type), row_b) ||
+                    !ring.prepare_tiled_upload(v_tensor, row_b, n_embd_gqa)) {
+                    LLAMA_LOG_ERROR("%s: failed to prepare tiled transposed V upload for layer %u\n", __func__, lv.layer_idx);
+                    return -1;
+                }
+            }
+        }
+    }
+    try {
+        kv_inject_runs.reserve(n_tokens);
+        kv_inject_pos.reserve(pos_elems);
+        kv_inject_n_seq_id.reserve(n_tokens);
+        kv_inject_seq_id.reserve(n_tokens);
+        kv_inject_tok.reserve(n_tokens);
+    } catch (...) {
+        LLAMA_LOG_ERROR("%s: out of memory reserving KV injection scratch\n", __func__);
+        return -1;
+    }
+    return 0;
 }
 
 int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
@@ -3310,67 +3400,49 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
     const uint32_t strm = seq_to_stream[seq_id];
     const auto & cells = v_cells[strm];
 
-    // Preallocate fallback staging buffer before mutating sequence state so ordinary OOM fails before replacement begins.
+    // Prepare pinned ring / bounded fallback staging & non-owning ubatch storage BEFORE mutating sequence state.
+    if (reserve_sparse_kv_inject_scratch(seq_id, n_tokens, req_layers, n_layers, ext_uploader) != 0) {
+        return -1;
+    }
+
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
+    if (!ext_uploader) {
+        ring.reset_batch_stats();
+    }
+
     const bool is_mla = hparams.is_mla();
-    constexpr size_t HOST_STAGING_CHUNK_CAP = 4u * 1024u * 1024u;
-    size_t max_staging_bytes = 0;
-    for (uint32_t i = 0; i < n_layers; ++i) {
-        const auto & lv = req_layers[i];
-        const auto & kv_l = layers[map_layer_ids.at((int32_t) lv.layer_idx)];
-        const uint32_t n_embd_gqa = lv.n_kv_heads * lv.head_dim;
-        const bool use_raw_k = kv_use_raw_k(lv, kv_l.k_stream[strm]->type);
-        const bool use_raw_v = is_mla || kv_use_raw_v(lv, kv_l.v_stream[strm]->type, v_trans);
-        size_t k_bytes = 0;
-        size_t v_bytes = 0;
-        if (!use_raw_k && !checked_mul_size(n_tokens, ggml_row_size(kv_l.k_stream[strm]->type, n_embd_gqa), k_bytes)) {
-            LLAMA_LOG_ERROR("%s: staging allocation size overflow\n", __func__);
-            return -1;
-        }
-        if (!is_mla && !use_raw_v) {
-            if (!v_trans) {
-                if (!checked_mul_size(n_tokens, ggml_row_size(kv_l.v_stream[strm]->type, n_embd_gqa), v_bytes)) {
-                    LLAMA_LOG_ERROR("%s: staging allocation size overflow\n", __func__);
-                    return -1;
-                }
-            } else {
-                size_t row_b = 0;
-                if (!checked_mul_size(n_tokens, ggml_type_size(kv_l.v_stream[strm]->type), row_b) ||
-                    !checked_mul_size(n_embd_gqa, row_b, v_bytes)) {
-                    LLAMA_LOG_ERROR("%s: staging allocation size overflow\n", __func__);
-                    return -1;
-                }
-                v_bytes = std::min(v_bytes, std::max(row_b, HOST_STAGING_CHUNK_CAP));
-            }
-        }
-        max_staging_bytes = std::max(max_staging_bytes, std::max(k_bytes, v_bytes));
-    }
-    std::vector<uint8_t> staging;
-    staging.reserve(max_staging_bytes);
+    auto & runs = kv_inject_runs;
+    runs.clear();
 
-    struct cell_run {
-        uint32_t cell_from;
-        uint32_t cell_to;
-        uint32_t tok_off;
-    };
-    std::vector<cell_run> runs;
-    runs.reserve(n_tokens);
-
-    const uint32_t n_pos_pe = hparams.n_pos_per_embd();
-    llama_batch_allocr balloc(n_pos_pe);
-    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens, 1);
-    ubatch.seq_id_unq[0] = seq_id;
+    const uint32_t n_pos_pe = std::max<uint32_t>(1u, hparams.n_pos_per_embd());
+    kv_inject_pos.resize((size_t) n_pos_pe * n_tokens);
+    kv_inject_n_seq_id.resize(n_tokens);
+    kv_inject_seq_id.resize(n_tokens);
     if (tok_hist != nullptr) {
-        std::memcpy(ubatch.token, tok_hist, (size_t) n_tokens * sizeof(llama_token));
-    } else {
-        ubatch.token = nullptr;
+        kv_inject_tok.resize(n_tokens);
+        std::memcpy(kv_inject_tok.data(), tok_hist, (size_t) n_tokens * sizeof(llama_token));
     }
+
+    llama_seq_id seq_id_local = seq_id;
+    llama_ubatch ubatch = {};
+    ubatch.b_equal_seqs = 1u;
+    ubatch.n_tokens     = n_tokens;
+    ubatch.n_seq_tokens = n_tokens;
+    ubatch.n_seqs       = 1u;
+    ubatch.n_seqs_unq   = 1u;
+    ubatch.n_pos        = n_pos_pe;
+    ubatch.token        = tok_hist != nullptr ? kv_inject_tok.data() : nullptr;
+    ubatch.pos          = kv_inject_pos.data();
+    ubatch.n_seq_id     = kv_inject_n_seq_id.data();
+    ubatch.seq_id       = kv_inject_seq_id.data();
+    ubatch.seq_id_unq   = &seq_id_local;
     for (uint32_t i = 0; i < n_tokens; ++i) {
         const llama_pos p = pos_offset + (llama_pos) i;
         for (uint32_t sec = 0; sec < n_pos_pe; ++sec) {
             ubatch.pos[(size_t) sec * n_tokens + i] = p;
         }
         ubatch.n_seq_id[i] = 1;
-        ubatch.seq_id[i]   = &seq_id;
+        ubatch.seq_id[i]   = &seq_id_local;
     }
 
     // Clear existing sequence state and allocate cells via find_slot() + apply_ubatch()
@@ -3383,11 +3455,6 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
     }
 
     apply_ubatch(sinfo, ubatch);
-
-    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
-    if (!ext_uploader) {
-        ring.reset_batch_stats();
-    }
 
     bool committed = false;
     struct rollback_guard {
@@ -3422,32 +3489,48 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
     }
 
     const uint32_t kv_size = cells.size();
+    constexpr size_t TILE_PAR_MIN_BYTES   = 1u * 1024u * 1024u;
+    constexpr size_t TILE_PAR_SLICE_BYTES = 512u * 1024u;
 
     auto upload_f32_rows = [&](ggml_tensor * dst_tensor, const float * src_f32, uint32_t n_embd_gqa,
-                               const cell_run & r, const char * plane_name, uint32_t il) -> bool {
-        const uint32_t rlen = r.cell_to - r.cell_from;
-        const size_t row_bytes = ggml_row_size(dst_tensor->type, n_embd_gqa);
-        const size_t total_bytes = (size_t) rlen * row_bytes;
-        const size_t dst_off = (size_t) r.cell_from * row_bytes;
-        const float * run_src = src_f32 + (size_t) r.tok_off * n_embd_gqa;
+                               const idx_cell_run & r, const char * plane_name, uint32_t il) -> bool {
+        const uint32_t  rlen      = r.cell_to - r.cell_from;
+        const size_t    row_bytes = ggml_row_size(dst_tensor->type, n_embd_gqa);
+        const size_t    dst_off   = (size_t) r.cell_from * row_bytes;
+        const float *   run_src   = src_f32 + (size_t) r.tok_off * n_embd_gqa;
+        const ggml_type dst_type  = dst_tensor->type;
 
-        ggml_backend_t async_backend = nullptr;
-        if (void * pinned = ring.try_begin_stage(dst_tensor, total_bytes, async_backend)) {
-            if (!kv_convert_from_f32(dst_tensor->type, run_src, static_cast<uint8_t *>(pinned), n_embd_gqa, rlen, /*prevalidated=*/true)) {
-                LLAMA_LOG_ERROR("%s: failed to convert/validate %s values for layer %u\n", __func__, plane_name, il);
-                return false;
-            }
-            ring.commit_staged_1d(async_backend, dst_tensor, pinned, dst_off, total_bytes);
-            return true;
-        }
-
-        staging.resize(total_bytes);
-        if (!kv_convert_from_f32(dst_tensor->type, run_src, staging.data(), n_embd_gqa, rlen, /*prevalidated=*/true)) {
+        const bool ok = ring.upload_1d_tiled(
+                dst_tensor,
+                dst_off,
+                row_bytes,
+                rlen,
+                [&](uint8_t * tile_dst, size_t row_start, size_t row_count) -> bool {
+                    const size_t tile_bytes     = row_count * row_bytes;
+                    const size_t rows_per_slice = std::max<size_t>(1u, TILE_PAR_SLICE_BYTES / std::max<size_t>(1u, row_bytes));
+                    const size_t n_slices       = (row_count + rows_per_slice - 1u) / rows_per_slice;
+                    return llama_memory_parallel_for(
+                            n_slices,
+                            tile_bytes,
+                            TILE_PAR_MIN_BYTES,
+                            [&](size_t si) -> bool {
+                                const size_t lr0 = si * rows_per_slice;
+                                const size_t lrc = std::min(rows_per_slice, row_count - lr0);
+                                return kv_convert_from_f32(
+                                        dst_type,
+                                        run_src + (row_start + lr0) * (size_t) n_embd_gqa,
+                                        tile_dst + lr0 * row_bytes,
+                                        n_embd_gqa,
+                                        (int64_t) lrc,
+                                        /*prevalidated=*/true);
+                            },
+                            nullptr,
+                            TILE_PAR_SLICE_BYTES);
+                });
+        if (!ok) {
             LLAMA_LOG_ERROR("%s: failed to convert/validate %s values for layer %u\n", __func__, plane_name, il);
-            return false;
         }
-        ring.upload_1d(dst_tensor, staging.data(), dst_off, total_bytes);
-        return true;
+        return ok;
     };
 
     for (uint32_t i = 0; i < n_layers; ++i) {
@@ -3495,42 +3578,47 @@ int32_t llama_kv_cache::seq_inject_sparse_kv_ex(
             } else {
                 const size_t v_el_bytes    = ggml_type_size(v_tensor->type);
                 const size_t stride_tensor = (size_t) kv_size * v_el_bytes;
+                const ggml_type v_type     = v_tensor->type;
                 for (const auto & r : runs) {
                     const uint32_t rlen      = r.cell_to - r.cell_from;
                     const size_t   row_bytes = (size_t) rlen * v_el_bytes;
-                    const size_t   slab_bytes = (size_t) n_embd_gqa * row_bytes;
                     const float *  v_run_src = lv.v_f32 + (size_t) r.tok_off * n_embd_gqa;
 
-                    // Fast path: transpose & convert directly into one contiguous pinned staging slab and upload in 1 async 2D DMA per run.
-                    ggml_backend_t async_backend = nullptr;
-                    if (void * pinned = ring.try_begin_stage(v_tensor, slab_bytes, async_backend)) {
-                        if (!kv_pack_v_trans_slab(v_tensor->type, v_run_src, n_embd_gqa, rlen, 0u, n_embd_gqa,
-                                                  static_cast<uint8_t *>(pinned), /*prevalidated=*/true)) {
-                            LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
-                            return -1;
-                        }
-                        ring.commit_staged_2d(
-                                async_backend,
-                                v_tensor,
-                                pinned,
-                                (size_t) r.cell_from * v_el_bytes,
-                                row_bytes,
-                                n_embd_gqa,
-                                stride_tensor,
-                                row_bytes);
-                    } else {
-                        const uint32_t j_chunk = std::max<uint32_t>(
-                                1u, (uint32_t) std::min<size_t>(n_embd_gqa, std::max<size_t>(1u, HOST_STAGING_CHUNK_CAP / std::max<size_t>(1u, row_bytes))));
-                        for (uint32_t j0 = 0; j0 < n_embd_gqa; j0 += j_chunk) {
-                            const uint32_t j_cnt = std::min(j_chunk, n_embd_gqa - j0);
-                            staging.resize((size_t) j_cnt * row_bytes);
-                            if (!kv_pack_v_trans_slab(v_tensor->type, v_run_src, n_embd_gqa, rlen, j0, j_cnt, staging.data(), /*prevalidated=*/true)) {
-                                LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
-                                return -1;
-                            }
-                            const size_t dst_off = ((size_t) r.cell_from + (size_t) j0 * kv_size) * v_el_bytes;
-                            ring.upload_2d(v_tensor, staging.data(), dst_off, row_bytes, j_cnt, stride_tensor, row_bytes);
-                        }
+                    // Transpose & convert directly in parallel into bounded pinned 2D upload tiles (or direct CPU tensor storage).
+                    const bool ok = ring.upload_2d_tiled(
+                            v_tensor,
+                            (size_t) r.cell_from * v_el_bytes,
+                            row_bytes,
+                            n_embd_gqa,
+                            stride_tensor,
+                            [&](uint8_t * tile_dst, size_t tile_stride, size_t j_start, size_t j_count) -> bool {
+                                const size_t tile_bytes      = j_count * row_bytes;
+                                const size_t j_per_slice     = std::max<size_t>(1u, TILE_PAR_SLICE_BYTES / std::max<size_t>(1u, row_bytes));
+                                const size_t n_slices        = (j_count + j_per_slice - 1u) / j_per_slice;
+                                return llama_memory_parallel_for(
+                                        n_slices,
+                                        tile_bytes,
+                                        TILE_PAR_MIN_BYTES,
+                                        [&](size_t si) -> bool {
+                                            const size_t lj0 = si * j_per_slice;
+                                            const size_t ljc = std::min(j_per_slice, j_count - lj0);
+                                            return kv_pack_v_trans_slab(
+                                                    v_type,
+                                                    v_run_src,
+                                                    n_embd_gqa,
+                                                    rlen,
+                                                    (uint32_t) (j_start + lj0),
+                                                    (uint32_t) ljc,
+                                                    tile_dst + lj0 * tile_stride,
+                                                    tile_stride,
+                                                    /*prevalidated=*/true);
+                                        },
+                                        nullptr,
+                                        TILE_PAR_SLICE_BYTES);
+                            });
+                    if (!ok) {
+                        LLAMA_LOG_ERROR("%s: failed to convert/validate transposed V values for layer %u\n", __func__, il);
+                        return -1;
                     }
                 }
             }
@@ -4117,7 +4205,8 @@ int32_t llama_kv_cache::reserve_sparse_idx_inject_scratch(
         const llama_idx_layer_view * req_layers,
         uint32_t n_layers,
         uint32_t exp_idx_dim,
-        uint32_t n_pos_per_embd_parent) {
+        uint32_t n_pos_per_embd_parent,
+        llama_pinned_upload_ring * ext_uploader) {
     if (!is_valid_sparse_seq_id(seq_id) || !req_layers || n_tokens == 0u || exp_idx_dim == 0u) {
         return -1;
     }
@@ -4127,8 +4216,8 @@ int32_t llama_kv_cache::reserve_sparse_idx_inject_scratch(
     if (!checked_mul_size(n_pos_pe, n_tokens, pos_elems)) {
         return -1;
     }
+    llama_pinned_upload_ring & ring = ext_uploader ? *ext_uploader : uploader;
     size_t max_half_bytes = 0u;
-    size_t max_run_bytes  = 0u;
     for (uint32_t i = 0; i < n_layers; ++i) {
         const auto & lv = req_layers[i];
         auto it = map_layer_ids.find((int32_t) lv.layer_idx);
@@ -4141,20 +4230,17 @@ int32_t llama_kv_cache::reserve_sparse_idx_inject_scratch(
         }
         const size_t half_bytes = ggml_row_size(k_tensor->type, exp_idx_dim);
         const size_t row_bytes  = ggml_row_size(k_tensor->type, 2u * exp_idx_dim);
-        size_t run_max = 0u;
-        if (!checked_mul_size(n_tokens, row_bytes, run_max)) {
-            LLAMA_LOG_ERROR("%s: idx staging allocation size overflow\n", __func__);
+        if (!ring.prepare_tiled_upload(k_tensor, row_bytes, n_tokens)) {
+            LLAMA_LOG_ERROR("%s: failed to prepare tiled idx upload for layer %u\n", __func__, lv.layer_idx);
             return -1;
         }
         max_half_bytes = std::max(max_half_bytes, half_bytes);
-        max_run_bytes  = std::max(max_run_bytes, run_max);
     }
     try {
         if (idx_inject_zero_f32.size() < exp_idx_dim) {
             idx_inject_zero_f32.assign(exp_idx_dim, 0.0f);
         }
         idx_inject_zero_bytes.reserve(max_half_bytes);
-        idx_inject_staging.reserve(max_run_bytes);
         idx_inject_runs.reserve(n_tokens);
         idx_inject_pos.reserve(pos_elems);
         idx_inject_n_seq_id.reserve(n_tokens);
@@ -4203,14 +4289,13 @@ int32_t llama_kv_cache::seq_inject_sparse_idx_with_sinfo(
     const uint32_t exp_n_pool = n_tokens / exp_kpool;
     const uint32_t tail_start = n_tokens > 64u ? (n_tokens - 64u) : 0u;
     const uint32_t n_pos_pe   = std::max<uint32_t>(1u, n_pos_per_embd_parent);
-    if (reserve_sparse_idx_inject_scratch(seq_id, n_tokens, req_layers, n_layers, exp_idx_dim, n_pos_pe) != 0) {
+    if (reserve_sparse_idx_inject_scratch(seq_id, n_tokens, req_layers, n_layers, exp_idx_dim, n_pos_pe, ext_uploader) != 0) {
         return -1;
     }
 
     auto & runs            = idx_inject_runs;
     auto & zero_half_f32   = idx_inject_zero_f32;
     auto & zero_half_bytes = idx_inject_zero_bytes;
-    auto & staging         = idx_inject_staging;
     runs.clear();
 
     idx_inject_pos.resize((size_t) n_pos_pe * n_tokens);
@@ -4309,52 +4394,64 @@ int32_t llama_kv_cache::seq_inject_sparse_idx_with_sinfo(
         }
 
         for (const auto & r : runs) {
-            const uint32_t rlen = r.cell_to - r.cell_from;
-            const size_t run_bytes = (size_t) rlen * row_bytes;
-            ggml_backend_t async_backend = nullptr;
-            void * pinned = ring.try_begin_stage(k_tensor, run_bytes, async_backend);
-            uint8_t * dst_base = nullptr;
-            if (pinned) {
-                dst_base = static_cast<uint8_t *>(pinned);
-            } else {
-                staging.resize(run_bytes);
-                dst_base = staging.data();
-            }
+            const uint32_t rlen     = r.cell_to - r.cell_from;
+            const ggml_type k_type  = k_tensor->type;
+            constexpr size_t IDX_PAR_MIN_BYTES   = 1u * 1024u * 1024u;
+            constexpr size_t IDX_PAR_SLICE_BYTES = 512u * 1024u;
 
-            for (uint32_t t = 0; t < rlen; ++t) {
-                const uint32_t  tok_i   = r.tok_off + t;
-                const llama_pos p       = pos_offset + (llama_pos) tok_i;
-                uint8_t *       dst_row = dst_base + (size_t) t * row_bytes;
+            const bool ok = ring.upload_1d_tiled(
+                    k_tensor,
+                    (size_t) r.cell_from * row_bytes,
+                    row_bytes,
+                    rlen,
+                    [&](uint8_t * tile_dst, size_t row_start, size_t row_count) -> bool {
+                        const size_t tile_bytes     = row_count * row_bytes;
+                        const size_t rows_per_slice = std::max<size_t>(1u, IDX_PAR_SLICE_BYTES / std::max<size_t>(1u, row_bytes));
+                        const size_t n_slices       = (row_count + rows_per_slice - 1u) / rows_per_slice;
+                        return llama_memory_parallel_for(
+                                n_slices,
+                                tile_bytes,
+                                IDX_PAR_MIN_BYTES,
+                                [&](size_t si) -> bool {
+                                    const size_t lt0 = si * rows_per_slice;
+                                    const size_t lt1 = std::min(row_count, lt0 + rows_per_slice);
+                                    for (size_t lt = lt0; lt < lt1; ++lt) {
+                                        const uint32_t  tok_i   = r.tok_off + (uint32_t) (row_start + lt);
+                                        const llama_pos p       = pos_offset + (llama_pos) tok_i;
+                                        uint8_t *       dst_row = tile_dst + lt * row_bytes;
 
-                if (lv.k_raw_f32 != nullptr) {
-                    if (!kv_convert_from_f32(k_tensor->type, lv.k_raw_f32 + (size_t) tok_i * exp_idx_dim,
-                                             dst_row, exp_idx_dim, 1, /*prevalidated=*/true)) {
-                        return -1;
-                    }
-                } else if (tok_i >= tail_start) {
-                    const uint32_t ring_slot = (uint32_t) p & 63u;
-                    if (!kv_convert_from_f32(k_tensor->type, lv.ring_f32 + (size_t) ring_slot * exp_idx_dim,
-                                             dst_row, exp_idx_dim, 1, /*prevalidated=*/true)) {
-                        return -1;
-                    }
-                } else {
-                    std::memcpy(dst_row, zero_half_bytes.data(), half_bytes);
-                }
+                                        if (lv.k_raw_f32 != nullptr) {
+                                            if (!kv_convert_from_f32(k_type, lv.k_raw_f32 + (size_t) tok_i * exp_idx_dim,
+                                                                     dst_row, exp_idx_dim, 1, /*prevalidated=*/true)) {
+                                                return false;
+                                            }
+                                        } else if (tok_i >= tail_start) {
+                                            const uint32_t ring_slot = (uint32_t) p & 63u;
+                                            if (!kv_convert_from_f32(k_type, lv.ring_f32 + (size_t) ring_slot * exp_idx_dim,
+                                                                     dst_row, exp_idx_dim, 1, /*prevalidated=*/true)) {
+                                                return false;
+                                            }
+                                        } else {
+                                            std::memcpy(dst_row, zero_half_bytes.data(), half_bytes);
+                                        }
 
-                if (lv.pooled_f32 != nullptr && exp_n_pool > 0 && ((tok_i + 1u) % exp_kpool == 0u)) {
-                    const uint32_t pool_idx = (tok_i + 1u) / exp_kpool - 1u;
-                    if (!kv_convert_from_f32(k_tensor->type, lv.pooled_f32 + (size_t) pool_idx * exp_idx_dim,
-                                             dst_row + half_bytes, exp_idx_dim, 1, /*prevalidated=*/true)) {
-                        return -1;
-                    }
-                } else {
-                    std::memcpy(dst_row + half_bytes, zero_half_bytes.data(), half_bytes);
-                }
-            }
-            if (pinned) {
-                ring.commit_staged_1d(async_backend, k_tensor, pinned, (size_t) r.cell_from * row_bytes, run_bytes);
-            } else {
-                ring.upload_1d(k_tensor, staging.data(), (size_t) r.cell_from * row_bytes, run_bytes);
+                                        if (lv.pooled_f32 != nullptr && exp_n_pool > 0 && ((tok_i + 1u) % exp_kpool == 0u)) {
+                                            const uint32_t pool_idx = (tok_i + 1u) / exp_kpool - 1u;
+                                            if (!kv_convert_from_f32(k_type, lv.pooled_f32 + (size_t) pool_idx * exp_idx_dim,
+                                                                     dst_row + half_bytes, exp_idx_dim, 1, /*prevalidated=*/true)) {
+                                                return false;
+                                            }
+                                        } else {
+                                            std::memcpy(dst_row + half_bytes, zero_half_bytes.data(), half_bytes);
+                                        }
+                                    }
+                                    return true;
+                                },
+                                nullptr,
+                                IDX_PAR_SLICE_BYTES);
+                    });
+            if (!ok) {
+                return -1;
             }
         }
     }

@@ -197,11 +197,20 @@ public:
             llama_seq_id seq_id,
             const llama_memory_hydrated_snapshot & snap) override;
 
-    size_t   last_sparse_upload_sync_count()           const { return uploader.last_sync_count(); }
-    size_t   last_sparse_upload_async_transfer_count() const { return uploader.last_async_transfer_count(); }
-    size_t   last_sparse_upload_sync_transfer_count()  const { return uploader.last_sync_transfer_count(); }
-    uint64_t sparse_inject_validate_calls()            const { return sparse_inject_validate_count.load(std::memory_order_relaxed); }
-    uint64_t sparse_idx_inject_validate_calls()        const { return sparse_idx_inject_validate_count.load(std::memory_order_relaxed); }
+    size_t   last_sparse_upload_sync_count()               const { return uploader.last_sync_count(); }
+    size_t   last_sparse_upload_async_transfer_count()     const { return uploader.last_async_transfer_count(); }
+    size_t   last_sparse_upload_sync_transfer_count()      const { return uploader.last_sync_transfer_count(); }
+    size_t   last_sparse_upload_direct_pinned_tile_count() const { return uploader.last_direct_pinned_tile_count(); }
+    bool     has_sparse_upload_pinned_ring(uint32_t layer_idx, llama_seq_id seq_id) const;
+    uint64_t sparse_inject_validate_calls()                const { return sparse_inject_validate_count.load(std::memory_order_relaxed); }
+    uint64_t sparse_idx_inject_validate_calls()            const { return sparse_idx_inject_validate_count.load(std::memory_order_relaxed); }
+
+    int32_t reserve_sparse_kv_inject_scratch(
+            llama_seq_id seq_id,
+            uint32_t n_tokens,
+            const llama_kv_layer_view * req_layers,
+            uint32_t n_layers,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
 
     // see swa_keep_all
     void set_swa_keep_all(bool value) { swa_keep_all = value; }
@@ -419,7 +428,8 @@ private:
             const llama_idx_layer_view * req_layers,
             uint32_t n_layers,
             uint32_t exp_idx_dim,
-            uint32_t n_pos_per_embd_parent);
+            uint32_t n_pos_per_embd_parent,
+            llama_pinned_upload_ring * ext_uploader = nullptr);
     int32_t seq_inject_sparse_idx_with_sinfo(
             llama_seq_id seq_id,
             llama_pos pos_offset,
@@ -627,9 +637,13 @@ private:
     mutable llama_pinned_download_ring downloader;
     mutable std::atomic<uint64_t> sparse_inject_validate_count{0};
     mutable std::atomic<uint64_t> sparse_idx_inject_validate_count{0};
+    std::vector<idx_cell_run>   kv_inject_runs;
+    std::vector<llama_pos>      kv_inject_pos;
+    std::vector<int32_t>        kv_inject_n_seq_id;
+    std::vector<llama_seq_id *> kv_inject_seq_id;
+    std::vector<llama_token>    kv_inject_tok;
     std::vector<float>          idx_inject_zero_f32;
     std::vector<uint8_t>        idx_inject_zero_bytes;
-    std::vector<uint8_t>        idx_inject_staging;
     std::vector<idx_cell_run>   idx_inject_runs;
     std::vector<llama_pos>      idx_inject_pos;
     std::vector<int32_t>        idx_inject_n_seq_id;
