@@ -389,16 +389,27 @@ bool ggml_cuda_should_use_mmq_moe(const ggml_tensor * src0, const ggml_tensor * 
         }
     }
 
-    // Few-row MMQ is faster up to 24 tokens. Above that the limits are measured: this kernel is always faster on Ampere and GB10, discrete Ada
-    // needs some tokens per expert and Blackwell also enough tokens. Q5_K needs more of both than Q4_K.
-    const bool    is_q5_K      = src0->type == GGML_TYPE_Q5_K;
-    const int64_t n_tokens     = src1->ne[2];
-    const int64_t n_experts    = src0->ne[2];
-    const int64_t n_rows_y     = n_tokens*ids->ne[0];
-    const int64_t n_tokens_min = info.cc >= GGML_CUDA_CC_BLACKWELL && !is_gb10 ? (is_q5_K ? 128 : 64) : 25;
-    const int64_t n_rows_y_min = info.cc >= GGML_CUDA_CC_ADA_LOVELACE && !is_gb10 ? (is_q5_K ? 6 : 2)*n_experts : 0;
-    if (n_tokens < n_tokens_min || n_rows_y < n_rows_y_min) {
+    // Few-row MMQ is faster up to 24 tokens. The other limits are measured.
+    const bool    is_q5_K   = src0->type == GGML_TYPE_Q5_K;
+    const int64_t n_tokens  = src1->ne[2];
+    const int64_t n_experts = src0->ne[2];
+    const int64_t n_rows_y  = n_tokens*ids->ne[0];
+    if (n_tokens <= 24) {
         return false;
+    }
+    if (info.cc < GGML_CUDA_CC_ADA_LOVELACE || is_gb10) {
+        // The L2 of these is small. MMQ has tiles of up to 128 columns, this kernel has to load the weights of an expert more often.
+        if (src0->nb[2] > 16*1024*1024) {
+            return false;
+        }
+    } else {
+        // Discrete Ada needs some tokens per expert and Blackwell also enough tokens, for Q5_K more of both than for Q4_K.
+        // Above 512 tokens per expert MMQ is about as fast on Ada, and faster with large experts.
+        const bool is_blackwell = info.cc >= GGML_CUDA_CC_BLACKWELL;
+        if (n_rows_y < (is_q5_K ? 6 : 2)*n_experts || (is_blackwell && n_tokens < (is_q5_K ? 128 : 64)) ||
+                (!is_blackwell && n_rows_y > 512*n_experts)) {
+            return false;
+        }
     }
 
     const int64_t nti = src0->ne[1]/(gate ? MMQ_MOE_I/2 : MMQ_MOE_I);

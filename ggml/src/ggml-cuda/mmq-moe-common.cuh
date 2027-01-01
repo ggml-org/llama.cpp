@@ -12,7 +12,7 @@
 // Finds the tiles u, u + step, ... Tile u has the row tile u % nti of the non-empty tile_spec entry u / nti, empty entries are skipped.
 // The lanes of a warp read tile_spec together, so all of them need to call each function.
 struct ggml_cuda_mm_id_tile_iter {
-    const int4 * tile_spec;
+    const ggml_cuda_mm_id_tile_spec * tile_spec;
     int   ntj;                          // tile_spec entries
     uint3 nti;                          // row tiles per entry
     int   u;
@@ -20,11 +20,11 @@ struct ggml_cuda_mm_id_tile_iter {
     int   jt   = -1;                    // tile_spec entry of spec
     bool  done = false;                 // no more tiles, spec is not valid
     int4  spec = make_int4(0, 0, 0, 0); // expert, col_low, col_high, row tile
-    int4  ahead;                        // entry jt + 1 + lane
+    int3  ahead;                        // entry jt + 1 + lane: expert, col_low, col_high
 
     __device__ __forceinline__ ggml_cuda_mm_id_tile_iter(
             const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int ntj, const uint3 nti, const int u) :
-            tile_spec((const int4 *) tile_spec), ntj(ntj), nti(nti), u(u) {
+            tile_spec(tile_spec), ntj(ntj), nti(nti), u(u) {
         look_ahead();
         find();
     }
@@ -37,7 +37,13 @@ struct ggml_cuda_mm_id_tile_iter {
 private:
     __device__ __forceinline__ void look_ahead() {
         const int i = jt + 1 + (int) threadIdx.x;
-        ahead = i < ntj ? tile_spec[i] : make_int4(0, 0, 0, 0);
+        ahead = make_int3(0, 0, 0);
+        if (i < ntj) {
+            // Without the padding: the compiler reuses the register of an unused value, and the next write to it waits for this load and for the
+            // weight loads of the caller on the same scoreboard. This made mul_mat_q_moe up to 9% slower on Blackwell, depending on the compiler.
+            const int2 lo = *(const int2 *) (tile_spec + i);
+            ahead = make_int3(lo.x, lo.y, tile_spec[i].col_high);
+        }
     }
 
     __device__ __forceinline__ void find() {
