@@ -911,16 +911,11 @@ value member_expression::execute_impl(context & ctx) const {
         JJ_DEBUG("Member expression, computing property type %s", this->property->type().c_str());
 
         if (is_stmt<slice_expression>(this->property)) {
-            int64_t arr_size = 0;
-            if (is_val<value_array>(object)) {
-                arr_size = static_cast<int64_t>(object->as_array().size());
-            } else if (is_val<value_string>(object)) {
-                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.length());
-            }
             auto s = cast_stmt<slice_expression>(this->property);
-            value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_int>(1);
-            value start_val = s->start_expr ? s->start_expr->execute(ctx) : (step_val->as_int() < 0 ? mk_val<value_int>(arr_size - 1) : mk_val<value_int>(0));
-            value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : (step_val->as_int() < 0 ? mk_val<value_int>(-1) : mk_val<value_int>(arr_size));
+            // Represent omitted slice bounds as none so slice() resolves defaults without colliding with -1
+            value start_val = s->start_expr ? s->start_expr->execute(ctx) : mk_val<value_none>();
+            value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : mk_val<value_none>();
+            value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_none>();
 
             // translate to function call: obj.slice(start, stop, step)
             JJ_DEBUG("Member expression is a slice: start %s, stop %s, step %s",
