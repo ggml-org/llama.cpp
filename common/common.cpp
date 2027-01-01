@@ -2491,10 +2491,14 @@ common_threadpools::~common_threadpools() {
 }
 
 void common_threadpools::init(llama_context * ctx, const common_params & params) {
+    init(ctx, params.cpuparams, params.cpuparams_batch);
+}
+
+void common_threadpools::init(llama_context * ctx, const common_cpu_params & cpuparams, const common_cpu_params & cpuparams_batch) {
     GGML_ASSERT(!threadpool);
     GGML_ASSERT(!threadpool_batch);
 
-    COM_INF("llama threadpool init, n_threads = %d\n", (int) params.cpuparams.n_threads);
+    COM_INF("llama threadpool init, n_threads = %d\n", (int) cpuparams.n_threads);
 
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -2506,9 +2510,9 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
 
     struct ggml_threadpool_params tpp_batch =
-            ggml_threadpool_params_from_cpu_params(params.cpuparams_batch);
+            ggml_threadpool_params_from_cpu_params(cpuparams_batch);
     struct ggml_threadpool_params tpp =
-            ggml_threadpool_params_from_cpu_params(params.cpuparams);
+            ggml_threadpool_params_from_cpu_params(cpuparams);
 
     // each pool needs to match the respective n_threads exactly
     // see: https://github.com/ggml-org/llama.cpp/pull/27138#issuecomment-5332307332
