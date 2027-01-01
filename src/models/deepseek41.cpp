@@ -701,10 +701,15 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             const bool fused_idx = sparse && ci.kq_mask->type == GGML_TYPE_F16;
             ggml_tensor * ik = nullptr;
             if (comp_rows) {
-                // only the index-K columns of the rows of each slice (F32, exact)
+                // only the index-K columns of the rows of each slice
                 ggml_tensor * ik_flat = ggml_view_2d(ctx0, comp_flat, n_idx_embd, comp_flat->ne[1], comp_flat->nb[1],
                         ggml_row_size(comp_flat->type, n_embd_head));
-                ik = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, ik_flat, ci.rows), n_idx_embd, 1, n_comp, n_stream);
+                ik = ggml_get_rows(ctx0, ik_flat, ci.rows);
+                if (fused_idx && comp_flat->type == GGML_TYPE_F16) {
+                    // exact: the rows hold F16 values, and the CUDA indexer has a tensor core kernel for F16 keys
+                    ik = ggml_cast(ctx0, ik, GGML_TYPE_F16);
+                }
+                ik = ggml_reshape_4d(ctx0, ik, n_idx_embd, 1, n_comp, n_stream);
             } else {
                 ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
                         comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
