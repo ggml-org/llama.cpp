@@ -2249,6 +2249,52 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(restored_output == events.at(3).at("data").at("response").at("output"), true);
     }
 
+    // A qualified choice must select the same alias as the definition, even when both names collide.
+    {
+        json input = json::parse(R"({
+            "input": "Hello",
+            "tools": [
+                {"type": "namespace", "name": "browser", "tools": [{"type": "function", "name": "click"}]},
+                {"type": "function", "name": "click"},
+                {"type": "function", "name": "ns_browser___click"}
+            ],
+            "tool_choice": {"type": "function", "namespace": "browser", "name": "click"}
+        })");
+        const auto result = server_chat_convert_responses_to_chatcmpl(input);
+        const auto tools = common_chat_tools_parse_oaicompat(result.at("tools"));
+        const auto choice = common_chat_tool_choice_parse_oaicompat(result.at("tool_choice"), tools);
+        assert_equals(true, choice.is_required());
+        assert_equals(true, choice.allows(tools.at(0).name));
+        assert_equals(false, choice.allows("click"));
+        assert_equals(false, choice.allows("ns_browser___click"));
+
+        const json qualified = input.at("tool_choice");
+        input["tool_choice"] = {
+            {"type", "allowed_tools"}, {"mode", "auto"},
+            {"tools", json::array({qualified, {{"type", "function"}, {"name", "click"}}})},
+        };
+        const auto allowed = server_chat_convert_responses_to_chatcmpl(input);
+        const auto subset = common_chat_tool_choice_parse_oaicompat(allowed.at("tool_choice"), tools);
+        assert_equals(true, subset.is_auto());
+        assert_equals(true, subset.allows(tools.at(0).name));
+        assert_equals(true, subset.allows("click"));
+        assert_equals(false, subset.allows("ns_browser___click"));
+
+        auto expect_invalid_choice = [&](const json & invalid) {
+            input["tool_choice"] = invalid;
+            try {
+                server_chat_convert_responses_to_chatcmpl(input);
+                throw std::runtime_error("Expected invalid tool_choice to fail");
+            } catch (const std::invalid_argument & e) {
+                assert_contains(e.what(), "tool_choice");
+            }
+        };
+        expect_invalid_choice({{"type", "function"}, {"function", {{"namespace", "missing"}, {"name", "click"}}}});
+        expect_invalid_choice({{"type", "function"}, {"name", tools.at(0).name}});
+        expect_invalid_choice({{"type", "function"}, {"namespace", 42}, {"name", "click"}});
+        expect_invalid_choice({{"type", "allowed_tools"}, {"mode", "required"}, {"allowed_tools", allowed.at("tool_choice").at("allowed_tools")}});
+    }
+
     // Test flat tool names supplied through extra_params overrides
     {
         const json input = json::parse(R"({

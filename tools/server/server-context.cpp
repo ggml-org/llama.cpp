@@ -5838,6 +5838,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         return res;
     }
 
+    auto result_to_json = [tool_names = std::move(tool_names)](server_task_result & result) {
+        json value = result.to_json();
+        if (tool_names) {
+            server_chat_restore_responses_tool_names(value, *tool_names);
+        }
+        return value;
+    };
+
     bool stream = json_value(data, "stream", false);
 
     if (!stream) {
@@ -5852,11 +5860,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             json arr = json::array();
             for (auto & res : all_results.results) {
                 GGML_ASSERT(dynamic_cast<server_task_result_cmpl_final*>(res.get()) != nullptr);
-                json result = res->to_json();
-                if (tool_names) {
-                    server_chat_restore_responses_tool_names(result, *tool_names);
-                }
-                arr.push_back(std::move(result));
+                arr.push_back(result_to_json(*res));
             }
             GGML_ASSERT(!arr.empty() && "empty results");
             if (arr.size() == 1) {
@@ -5904,57 +5908,27 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
         );
 
-        auto format_responses_events = [tool_names, sequence_number = size_t(0)](json & events) mutable {
-            if (tool_names) {
-                server_chat_restore_responses_tool_names(events, *tool_names);
-            }
-            auto number_event = [&sequence_number](json & event) {
-                if (event.contains("data") && event.at("data").is_object()) {
-                    event.at("data")["sequence_number"] = ++sequence_number;
-                }
-            };
-            if (events.is_array()) {
-                for (auto & event : events) {
-                    number_event(event);
-                }
-            } else {
-                number_event(events);
-            }
-            return format_oai_resp_sse(events);
-        };
-
         // next responses are streamed
         // to be sent immediately
-        json first_result_json = first_result->to_json();
+        json first_result_json = result_to_json(*first_result);
         if (first_result_json == nullptr) {
             res->data = ""; // simply send HTTP headers and status code
         } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
             res->data = format_anthropic_sse(first_result_json);
         } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-            res->data = format_responses_events(first_result_json);
+            res->data = format_oai_resp_sse(first_result_json);
         } else {
             res->data = format_oai_sse(first_result_json);
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval, format_responses_events = std::move(format_responses_events)](std::string & output) mutable -> bool {
-            auto format_error = [&format_responses_events](task_response_type res_type, const json & res_json) {
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, result_to_json](std::string & output) -> bool {
+            static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
                         {"event", "error"},
                         {"data", res_json},
                     });
-                } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-                    json event = {
-                        {"event", "error"},
-                        {"data", {
-                            {"type", "error"},
-                            {"code", json_value(res_json, "type", std::string("server_error"))},
-                            {"message", json_value(res_json, "message", std::string())},
-                            {"param", nullptr}
-                        }}
-                    };
-                    return format_responses_events(event);
                 } else {
                     return format_oai_sse(json {{ "error", res_json }});
                 }
@@ -6033,11 +6007,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
-                    json res_json = result->to_json();
+                    json res_json = result_to_json(*result);
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);
                     } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-                        output = format_responses_events(res_json);
+                        output = format_oai_resp_sse(res_json);
                     } else {
                         output = format_oai_sse(res_json);
                     }

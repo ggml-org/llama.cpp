@@ -18,6 +18,7 @@ struct server_responses_tool_names {
 
     void reserve(const std::string & name);
     std::string add(const std::string & ns, const std::string & name);
+    std::string resolve(const std::string & ns, const std::string & name) const;
     const qualified_name * find(const std::string & alias) const;
 
 private:
