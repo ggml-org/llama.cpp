@@ -4705,7 +4705,7 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_part(
     }
 
     if (!srcs.empty()) {
-        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
     }
 
     return part;
@@ -4856,7 +4856,7 @@ std::unique_ptr<llama_kv_hydrated_part> llama_kv_cache::capture_hydrated_idx_par
     }
 
     if (!srcs.empty()) {
-        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
     }
     return part;
 }
@@ -5133,7 +5133,7 @@ int32_t llama_kv_cache::restore_hydrated_part_ex(
     }
 
     if (!srcs.empty()) {
-        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
     }
     if (any_v_on_host && !ext_uploader) {
         ring.finish();
@@ -5310,7 +5310,7 @@ int32_t llama_kv_cache::restore_hydrated_idx_part_with_sinfo(
     }
 
     if (!srcs.empty()) {
-        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
     }
     committed = true;
     return 0;

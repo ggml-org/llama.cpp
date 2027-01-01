@@ -3971,6 +3971,281 @@ void test_mhsp_inplace_gdn_permute_and_parallel_encode_parity() {
     CHECK(!mongrelkv_mhsp_encode(inp, bad_blob, err) && bad_blob.empty(), "out-of-vocab tok_hist rejected fail-closed");
 }
 
+static void test_slicing8_crc32_and_parallel_encode_v2_parity() {
+    std::string err;
+
+    // 1. Slicing-by-8 CRC32 bit-exact parity vs 1-byte reference across empty, null, unaligned 1..63 B, mid-size, and multi-MiB buffers.
+    CHECK(mongrelkv_crc32(nullptr, 0u) == 0u, "CRC32(nullptr, 0) must return 0");
+    CHECK(mongrelkv_crc32("", 0u) == 0u, "CRC32(empty) must return 0");
+
+    {
+        std::vector<uint8_t> small_buf(128u);
+        uint64_t s = 0x0123456789ABCDEFULL;
+        for (size_t i = 0; i < small_buf.size(); ++i) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            small_buf[i] = static_cast<uint8_t>(s >> 56);
+        }
+        for (size_t off = 0u; off < 8u; ++off) {
+            for (size_t len = 0u; len <= 63u; ++len) {
+                const uint32_t got = mongrelkv_crc32(small_buf.data() + off, len);
+                const uint32_t ref = crc32_ieee(small_buf.data() + off, len);
+                CHECK(got == ref, "slicing-by-8 CRC32 must match 1-byte reference across all offsets and 0..63 byte lengths");
+            }
+        }
+    }
+
+    {
+        const size_t sizes[] = { 64u, 65u, 127u, 128u, 129u, 1023u, 1024u, 1025u, 4096u, 65537u, 4u * 1024u * 1024u + 13u };
+        std::vector<uint8_t> big(4u * 1024u * 1024u + 32u);
+        uint64_t s = 0xFEDCBA9876543210ULL;
+        for (size_t i = 0; i < big.size(); ++i) {
+            s = s * 6364136223846793005ULL + 1ULL;
+            big[i] = static_cast<uint8_t>(s >> 56);
+        }
+        for (size_t sz : sizes) {
+            for (size_t off : { size_t(0u), size_t(3u) }) {
+                const uint32_t got = mongrelkv_crc32(big.data() + off, sz);
+                const uint32_t ref = crc32_ieee(big.data() + off, sz);
+                CHECK(got == ref, "slicing-by-8 CRC32 must match 1-byte reference on mid-size and multi-MiB buffers");
+            }
+        }
+        // Concurrent read-only CRC32 calls across threads.
+        const uint32_t expected_big = crc32_ieee(big.data() + 3u, 4u * 1024u * 1024u + 13u);
+        std::vector<uint32_t> thread_crcs(4u, 0u);
+        {
+            std::vector<std::thread> workers;
+            workers.reserve(thread_crcs.size());
+            struct join_guard {
+                std::vector<std::thread> & ts;
+                ~join_guard() noexcept {
+                    for (auto & th : ts) {
+                        if (th.joinable()) {
+                            th.join();
+                        }
+                    }
+                }
+            } jg{workers};
+            for (size_t t = 0; t < thread_crcs.size(); ++t) {
+                workers.emplace_back([&, t]() {
+                    thread_crcs[t] = mongrelkv_crc32(big.data() + 3u, 4u * 1024u * 1024u + 13u);
+                });
+            }
+        }
+        for (uint32_t tc : thread_crcs) {
+            CHECK(tc == expected_big, "concurrent slicing-by-8 CRC32 mismatch");
+        }
+    }
+
+    // 2. Deterministic parallel mongrelkv_encode_v2: 1-thread vs 4-thread vs auto bit-exact SHA-256 across BF16/INT8/INT4, partial final chunks, and MLA K-only.
+    struct worker_override_guard {
+        ~worker_override_guard() { mongrelkv_set_worker_threads_override(0u); }
+    } wg;
+
+    {
+        // 4 layers (FA_5_11_17_23), odd token count crossing multiple 131072-elem chunks per plane:
+        // 517 * 2 * 256 = 264,704 elems/plane (> 2 * 131,072, non-multiple of 131,072).
+        const uint16_t n_kv_heads = 2u;
+        const uint16_t head_dim   = 256u;
+        const uint32_t n_tokens   = 517u;
+        const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+        const uint16_t lids[4]    = { 5u, 11u, 17u, 23u };
+        const mongrelkv_quant qs[4] = {
+            MONGRELKV_QUANT_INT4_G32,
+            MONGRELKV_QUANT_INT8_G32,
+            MONGRELKV_QUANT_BF16,
+            MONGRELKV_QUANT_INT4_G32,
+        };
+
+        std::vector<std::vector<float>> k_src(4), v_src(4);
+        for (size_t i = 0; i < 4u; ++i) {
+            k_src[i].resize(elems);
+            v_src[i].resize(elems);
+            for (size_t j = 0; j < elems; ++j) {
+                k_src[i][j] = std::sin(static_cast<float>(j + i * 31u) * 0.007f) * 2.5f;
+                v_src[i][j] = std::cos(static_cast<float>(j + i * 53u) * 0.009f) * 1.75f;
+            }
+            // Also include an all-zero group and a true subnormal-scale group (entire 32-elem group tiny) to verify edge paths across chunks.
+            std::fill(k_src[i].begin() + 131072u, k_src[i].begin() + 131072u + 32u, 0.0f);
+            std::fill(v_src[i].begin() + 131072u, v_src[i].begin() + 131072u + 32u, 0.0f);
+            v_src[i][131072u + 3u] = 1e-6f;
+        }
+        std::vector<mongrelkv_layer_encode_input> enc(4);
+        for (size_t i = 0; i < 4u; ++i) {
+            enc[i] = { lids[i], head_dim, qs[i], k_src[i].data(), v_src[i].data() };
+        }
+
+        std::vector<uint8_t> blob_1t, blob_4t, blob_auto;
+        mongrelkv_set_worker_threads_override(1u);
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, blob_1t, err), err.c_str());
+
+        mongrelkv_set_worker_threads_override(4u);
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, blob_4t, err), err.c_str());
+
+        mongrelkv_set_worker_threads_override(0u);
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, blob_auto, err), err.c_str());
+
+        const std::string sha_1t   = mongrelkv_sha256_hex(blob_1t.data(), blob_1t.size());
+        const std::string sha_4t   = mongrelkv_sha256_hex(blob_4t.data(), blob_4t.size());
+        const std::string sha_auto = mongrelkv_sha256_hex(blob_auto.data(), blob_auto.size());
+        CHECK(sha_1t == sha_4t && sha_1t == sha_auto, "parallel mongrelkv_encode_v2 SHA-256 must match 1-thread bit-for-bit");
+        CHECK(blob_1t == blob_4t && blob_1t == blob_auto, "parallel mongrelkv_encode_v2 bytes must match 1-thread bit-for-bit");
+
+        mongrelkv_parsed parsed;
+        CHECK(mongrelkv_parse(blob_4t.data(), blob_4t.size(), parsed, err), err.c_str());
+        CHECK(mongrelkv_validate_numeric(parsed, err), err.c_str());
+        for (size_t i = 0; i < 4u; ++i) {
+            std::vector<float> dq_k, dq_v;
+            CHECK(mongrelkv_dequant_layer(parsed.layers[i], n_tokens, n_kv_heads, dq_k, dq_v, err), err.c_str());
+            CHECK(dq_k.size() == elems && dq_v.size() == elems, "dequantized parallel-encoded layer size mismatch");
+            const float tol = (qs[i] == MONGRELKV_QUANT_BF16) ? 0.03f
+                            : (qs[i] == MONGRELKV_QUANT_INT8_G32) ? 0.04f
+                            : 0.45f;
+            float max_err = 0.0f;
+            for (size_t j = 0; j < elems; ++j) {
+                max_err = std::max(max_err, std::fabs(dq_k[j] - k_src[i][j]));
+                max_err = std::max(max_err, std::fabs(dq_v[j] - v_src[i][j]));
+            }
+            CHECK(max_err <= tol, "parallel-encoded layer dequantization error exceeded bound");
+            // Verify all-zero chunk boundary group round-trips to exact 0.0f.
+            for (size_t j = 131072u; j < 131072u + 32u; ++j) {
+                CHECK(dq_k[j] == 0.0f, "all-zero group across chunk boundary must dequantize to exact 0");
+            }
+        }
+
+        // Fail-closed checks in multi-threaded mode across late chunks (NaN in INT4 V, Inf in INT8 K, FLT_MAX in BF16 K).
+        mongrelkv_set_worker_threads_override(4u);
+        std::vector<uint8_t> bad_blob = { 0xAAu, 0xBBu };
+        v_src[0][elems - 7u] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, bad_blob, err) && bad_blob.empty(),
+              "parallel mongrelkv_encode_v2 must reject NaN in late INT4 chunk fail-closed");
+        v_src[0][elems - 7u] = 0.0f;
+
+        bad_blob = { 0xAAu };
+        k_src[1][131072u + 5u] = std::numeric_limits<float>::infinity();
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, bad_blob, err) && bad_blob.empty(),
+              "parallel mongrelkv_encode_v2 must reject Inf in late INT8 chunk fail-closed");
+        k_src[1][131072u + 5u] = 0.0f;
+
+        bad_blob = { 0xAAu };
+        k_src[2][elems - 1u] = FLT_MAX;
+        CHECK(!mongrelkv_encode_v2(MONGRELKV_SCOPE_FA_5_11_17_23, n_kv_heads, n_tokens, enc, bad_blob, err) && bad_blob.empty(),
+              "parallel mongrelkv_encode_v2 must reject BF16 FLT_MAX overflow in late chunk fail-closed");
+        k_src[2][elems - 1u] = 0.0f;
+
+        // K-only MLA scope=9 parallel bit-exactness check.
+        std::vector<mongrelkv_layer_encode_input> mla_enc = {
+            { 0u, head_dim, MONGRELKV_QUANT_INT8_G32, k_src[0].data(), nullptr },
+            { 1u, head_dim, MONGRELKV_QUANT_BF16,     k_src[1].data(), nullptr },
+        };
+        std::vector<uint8_t> mla_1t, mla_4t;
+        mongrelkv_set_worker_threads_override(1u);
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_MLA, n_kv_heads, n_tokens, mla_enc, mla_1t, err), err.c_str());
+        mongrelkv_set_worker_threads_override(4u);
+        CHECK(mongrelkv_encode_v2(MONGRELKV_SCOPE_GENERIC_MLA, n_kv_heads, n_tokens, mla_enc, mla_4t, err), err.c_str());
+        CHECK(mla_1t == mla_4t && mongrelkv_sha256_hex(mla_1t.data(), mla_1t.size()) == mongrelkv_sha256_hex(mla_4t.data(), mla_4t.size()),
+              "parallel MLA mongrelkv_encode_v2 must match 1-thread bit-for-bit");
+    }
+
+    // 3. Large CPU-only hydrated KV snapshot capture/restore (>= 4 MiB parallel copy path) for both v_trans=false and v_trans=true.
+    for (bool v_trans : { false, true }) {
+        const uint32_t n_layers   = 4u;
+        const uint32_t n_kv_heads = 2u;
+        const uint32_t head_dim   = 256u;
+        const uint32_t n_tokens   = 1024u; // 4 layers * 2 planes * 1024 * 512 * 2 B = 8 MiB >= 4 MiB threshold
+        const size_t   elems      = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+
+        std::unique_ptr<llama_model> m(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        m->hparams = {};
+        m->hparams.n_layer_all        = n_layers;
+        m->hparams.n_embd_head_k_full = head_dim;
+        m->hparams.n_embd_head_v_full = head_dim;
+        m->hparams.n_head_arr.fill(n_kv_heads * 2u);
+        m->hparams.n_head_kv_arr.fill(n_kv_heads);
+        std::iota(m->hparams.kv_source_impl.begin(), m->hparams.kv_source_impl.end(), 0);
+        m->layers.resize(n_layers);
+
+        llama_kv_cache kv(*m, false, m->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                v_trans, /*offload=*/false, /*unified=*/true,
+                n_tokens * 2u, 2u, 0u, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        std::vector<std::vector<float>> k_in(n_layers, std::vector<float>(elems));
+        std::vector<std::vector<float>> v_in(n_layers, std::vector<float>(elems));
+        std::vector<llama_kv_layer_view> lvs(n_layers);
+        for (uint32_t il = 0; il < n_layers; ++il) {
+            for (size_t j = 0; j < elems; ++j) {
+                k_in[il][j] = static_cast<float>(static_cast<int>((j + il * 17u) % 251u) - 125) * 0.01f;
+                v_in[il][j] = static_cast<float>(static_cast<int>((j + il * 29u) % 241u) - 120) * 0.01f;
+            }
+            lvs[il] = { il, n_kv_heads, head_dim, k_in[il].data(), v_in[il].data(), nullptr, nullptr, GGML_TYPE_F32, GGML_TYPE_F32 };
+        }
+        CHECK(llama_memory_seq_inject_sparse_kv(&kv, 0, 0, n_tokens, lvs.data(), n_layers) == 0,
+              "large CPU sparse KV inject must succeed");
+
+        llama_memory_hydrated_snapshot * raw = llama_memory_seq_capture_hydrated_snapshot(&kv, 0, 0, n_tokens);
+        CHECK(raw != nullptr && llama_memory_hydrated_snapshot_nbytes(raw) >= 8u * 1024u * 1024u,
+              "large CPU hydrated snapshot capture must succeed (>= 8 MiB)");
+        std::unique_ptr<llama_memory_hydrated_snapshot, void(*)(llama_memory_hydrated_snapshot *)> snap(
+                raw, llama_memory_hydrated_snapshot_free);
+
+        CHECK(llama_memory_seq_restore_hydrated_snapshot(&kv, 1, snap.get()) == 0,
+              "large CPU hydrated snapshot restore to seq 1 must succeed");
+
+        std::vector<std::vector<float>> k0(n_layers, std::vector<float>(elems)), v0(n_layers, std::vector<float>(elems));
+        std::vector<std::vector<float>> k1(n_layers, std::vector<float>(elems)), v1(n_layers, std::vector<float>(elems));
+        std::vector<llama_kv_layer_mut_view> mv0(n_layers), mv1(n_layers);
+        for (uint32_t il = 0; il < n_layers; ++il) {
+            mv0[il] = { il, n_kv_heads, head_dim, k0[il].data(), v0[il].data() };
+            mv1[il] = { il, n_kv_heads, head_dim, k1[il].data(), v1[il].data() };
+        }
+        CHECK(llama_memory_seq_extract_sparse_kv(&kv, 0, 0, n_tokens, mv0.data(), n_layers) == 0, "extract large CPU seq 0");
+        CHECK(llama_memory_seq_extract_sparse_kv(&kv, 1, 0, n_tokens, mv1.data(), n_layers) == 0, "extract large CPU seq 1");
+        CHECK(k0 == k1 && v0 == v1, "large CPU parallel hydrated capture/restore must be bit-exact across seq 0 and seq 1");
+    }
+
+    // 4. Direct llama_memory_copy_tensors_n overlap / aliasing fallback checks (>= 4 MiB CPU tensors).
+    {
+        constexpr size_t nbytes = 3u * 1024u * 1024u; // 2 pairs = 6 MiB >= 4 MiB threshold
+        ggml_init_params params = { 16u * ggml_tensor_overhead() + 4096u, nullptr, true };
+        ggml_context * ctx = ggml_init(params);
+        CHECK(ctx != nullptr, "ggml_init for copy_tensors_n test");
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, static_cast<int64_t>(nbytes));
+        ggml_tensor * b = ggml_dup_tensor(ctx, a);
+        ggml_tensor * c = ggml_dup_tensor(ctx, a);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+        CHECK(buf != nullptr, "alloc CPU buffer for copy_tensors_n test");
+
+        // Cross-pair dependency (a -> b, then b -> c): overlap sweep must fall back to ordered copy so c == a.
+        std::memset(a->data, 0x2A, nbytes);
+        std::memset(b->data, 0x2B, nbytes);
+        std::memset(c->data, 0x2C, nbytes);
+        const ggml_tensor * srcs_dep[2] = { a, b };
+        ggml_tensor *       dsts_dep[2] = { b, c };
+        llama_memory_copy_tensors_n(srcs_dep, dsts_dep, 2u);
+        CHECK(std::memcmp(b->data, a->data, nbytes) == 0 && std::memcmp(c->data, a->data, nbytes) == 0,
+              "cross-pair dependent copy must preserve sequential order");
+
+        // Shared read-only source (a -> b, a -> c): allowed in parallel, both b and c match a.
+        std::memset(b->data, 0x11, nbytes);
+        std::memset(c->data, 0x22, nbytes);
+        const ggml_tensor * srcs_dup[2] = { a, a };
+        ggml_tensor *       dsts_dup[2] = { b, c };
+        llama_memory_copy_tensors_n(srcs_dup, dsts_dup, 2u);
+        CHECK(std::memcmp(b->data, a->data, nbytes) == 0 && std::memcmp(c->data, a->data, nbytes) == 0,
+              "shared read-only source parallel copy must match");
+
+        // Duplicate destination (a -> b, c -> b): overlap sweep must fall back so final b == c.
+        std::memset(c->data, 0x3D, nbytes);
+        const ggml_tensor * srcs_ddst[2] = { a, c };
+        ggml_tensor *       dsts_ddst[2] = { b, b };
+        llama_memory_copy_tensors_n(srcs_ddst, dsts_ddst, 2u);
+        CHECK(std::memcmp(b->data, c->data, nbytes) == 0,
+              "duplicate destination copy must preserve sequential last-writer order");
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -4035,11 +4310,12 @@ int main(int argc, char ** argv) {
     test_configurable_long_context_limits();
     test_stat_verified_hydrated_first_and_default_sizing();
     test_mhsp_inplace_gdn_permute_and_parallel_encode_parity();
+    test_slicing8_crc32_and_parallel_encode_v2_parity();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "test-mongrelkv FAILED with %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test-mongrelkv PASSED (23/23 test suites)\n");
+    std::printf("test-mongrelkv PASSED (24/24 test suites)\n");
     return 0;
 }

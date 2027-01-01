@@ -489,3 +489,13 @@ struct llama_memory_hydrated_snapshot {
     std::unique_ptr<llama_recr_hydrated_part> recr;
     size_t                                    total_bytes    = 0;
 };
+
+// Batched tensor copy for hydrated snapshot capture/restore: delegates directly to
+// ggml_backend_tensor_copy_n for all non-CPU/device buffers, small copies, and
+// cross-pair overlapping batches, and parallelizes large verified-disjoint CPU
+// host-to-host copies across worker threads. Individual (srcs[i], dsts[i]) pairs
+// must satisfy ggml_backend_tensor_copy_n's non-overlap precondition.
+void llama_memory_copy_tensors_n(
+        const ggml_tensor * const * srcs,
+        ggml_tensor * const * dsts,
+        size_t n_tensors);

@@ -2092,7 +2092,7 @@ std::unique_ptr<llama_recr_hydrated_part> llama_memory_recurrent::capture_hydrat
     }
 
     if (!srcs.empty()) {
-        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
     }
     return part;
 }
@@ -2257,7 +2257,7 @@ int32_t llama_memory_recurrent::restore_hydrated_part(
     }
 
     if (!srcs.empty()) {
-        ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), srcs.size());
+        llama_memory_copy_tensors_n(srcs.data(), dsts.data(), srcs.size());
     }
     if (rs_replay && !ext_uploader) {
         ring.finish();

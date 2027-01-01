@@ -4,6 +4,8 @@
 #include "llama-io.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -750,4 +752,189 @@ void llama_pinned_download_ring::abort_and_sync() noexcept {
             db->touched = false;
         }
     }
+}
+
+namespace {
+
+static ggml_backend_buffer_type_t resolve_root_buft(const ggml_tensor * t) {
+    if (!t) {
+        return nullptr;
+    }
+    const ggml_tensor * base = t;
+    while (base->view_src) {
+        base = base->view_src;
+    }
+    return base->buffer ? ggml_backend_buffer_get_type(base->buffer) : nullptr;
+}
+
+} // namespace
+
+void llama_memory_copy_tensors_n(
+        const ggml_tensor * const * srcs,
+        ggml_tensor * const * dsts,
+        size_t n_tensors) {
+    if (n_tensors == 0u) {
+        return;
+    }
+
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+    size_t total_bytes = 0u;
+    bool all_cpu_contiguous = true;
+
+    for (size_t i = 0u; i < n_tensors; ++i) {
+        const ggml_tensor * s = srcs[i];
+        const ggml_tensor * d = dsts[i];
+        if (!s || !d || !s->data || !d->data ||
+            resolve_root_buft(s) != cpu_buft || resolve_root_buft(d) != cpu_buft ||
+            s->type != d->type || !ggml_are_same_shape(s, d) || !ggml_are_same_stride(s, d) ||
+            !ggml_is_contiguous(s) || !ggml_is_contiguous(d)) {
+            all_cpu_contiguous = false;
+            break;
+        }
+        if (s == d) {
+            continue;
+        }
+        const size_t nb = ggml_nbytes(s);
+        if (nb > std::numeric_limits<size_t>::max() - total_bytes) {
+            all_cpu_contiguous = false;
+            break;
+        }
+        total_bytes += nb;
+    }
+
+    constexpr size_t MIN_PARALLEL_BYTES = 4u * 1024u * 1024u;
+    constexpr size_t CHUNK_BYTES        = 2u * 1024u * 1024u;
+    if (!all_cpu_contiguous || total_bytes < MIN_PARALLEL_BYTES) {
+        ggml_backend_tensor_copy_n(srcs, dsts, n_tensors);
+        return;
+    }
+
+    // Verify all destination ranges are pairwise disjoint and disjoint from every source range.
+    struct byte_span {
+        uintptr_t lo;
+        uintptr_t hi;
+        bool      is_dst;
+    };
+    std::vector<byte_span> spans;
+    spans.reserve(n_tensors * 2u);
+    for (size_t i = 0u; i < n_tensors; ++i) {
+        if (srcs[i] == dsts[i]) {
+            continue;
+        }
+        const size_t nb = ggml_nbytes(srcs[i]);
+        if (nb == 0u) {
+            continue;
+        }
+        const uintptr_t s_lo = reinterpret_cast<uintptr_t>(srcs[i]->data);
+        const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dsts[i]->data);
+        if (s_lo > std::numeric_limits<uintptr_t>::max() - nb ||
+            d_lo > std::numeric_limits<uintptr_t>::max() - nb) {
+            ggml_backend_tensor_copy_n(srcs, dsts, n_tensors);
+            return;
+        }
+        spans.push_back({s_lo, s_lo + nb, false});
+        spans.push_back({d_lo, d_lo + nb, true});
+    }
+    std::sort(spans.begin(), spans.end(), [](const byte_span & a, const byte_span & b) {
+        return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+    });
+    uintptr_t max_hi_any = 0u;
+    uintptr_t max_hi_dst = 0u;
+    for (const auto & sp : spans) {
+        if ((sp.is_dst && sp.lo < max_hi_any) || (!sp.is_dst && sp.lo < max_hi_dst)) {
+            ggml_backend_tensor_copy_n(srcs, dsts, n_tensors);
+            return;
+        }
+        if (sp.hi > max_hi_any) {
+            max_hi_any = sp.hi;
+        }
+        if (sp.is_dst && sp.hi > max_hi_dst) {
+            max_hi_dst = sp.hi;
+        }
+    }
+
+    struct copy_chunk {
+        const uint8_t * src;
+        uint8_t *       dst;
+        size_t          nbytes;
+    };
+    struct copy_batch {
+        size_t first;
+        size_t count;
+    };
+
+    std::vector<copy_chunk> chunks;
+    chunks.reserve(n_tensors + total_bytes / CHUNK_BYTES);
+    std::vector<copy_batch> batches;
+    size_t batch_start = 0u;
+    size_t batch_bytes = 0u;
+
+    for (size_t i = 0u; i < n_tensors; ++i) {
+        if (srcs[i] == dsts[i]) {
+            continue;
+        }
+        const size_t nb = ggml_nbytes(srcs[i]);
+        if (nb == 0u) {
+            continue;
+        }
+        const auto * sp = static_cast<const uint8_t *>(srcs[i]->data);
+        auto *       dp = static_cast<uint8_t *>(dsts[i]->data);
+        for (size_t off = 0u; off < nb; off += CHUNK_BYTES) {
+            const size_t len = std::min(CHUNK_BYTES, nb - off);
+            chunks.push_back({sp + off, dp + off, len});
+            batch_bytes += len;
+            if (batch_bytes >= CHUNK_BYTES) {
+                batches.push_back({batch_start, chunks.size() - batch_start});
+                batch_start = chunks.size();
+                batch_bytes = 0u;
+            }
+        }
+    }
+    if (batch_start < chunks.size()) {
+        batches.push_back({batch_start, chunks.size() - batch_start});
+    }
+
+    const unsigned hw_raw = std::thread::hardware_concurrency();
+    const size_t hw = hw_raw > 0u ? std::min<size_t>(hw_raw, 16u) : 1u;
+    const size_t n_threads = std::min(hw, batches.size());
+    if (n_threads <= 1u) {
+        ggml_backend_tensor_copy_n(srcs, dsts, n_tensors);
+        return;
+    }
+
+    std::atomic<size_t> next_batch(0u);
+    auto worker = [&]() noexcept {
+        while (true) {
+            const size_t bi = next_batch.fetch_add(1u, std::memory_order_relaxed);
+            if (bi >= batches.size()) {
+                break;
+            }
+            const auto & b = batches[bi];
+            for (size_t ci = b.first; ci < b.first + b.count; ++ci) {
+                std::memcpy(chunks[ci].dst, chunks[ci].src, chunks[ci].nbytes);
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads - 1u);
+    struct join_guard {
+        std::vector<std::thread> & ts;
+        ~join_guard() noexcept {
+            for (auto & t : ts) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        }
+    } guard{threads};
+
+    for (size_t t = 1u; t < n_threads; ++t) {
+        try {
+            threads.emplace_back(worker);
+        } catch (...) {
+            break;
+        }
+    }
+    worker();
 }

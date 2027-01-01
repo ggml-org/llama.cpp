@@ -419,9 +419,10 @@ size_t mongrelkv_http_payload_max_bytes();
 // MLA production precision policy: defaults to false (MLA defaults to int8, permits explicit bf16, and rejects 4-bit/mixed-4-bit extraction and registration unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1 is set).
 bool   mongrelkv_allow_mla_int4();
 
-// Programmatic overrides for unit tests and CLI tools (0 reverts limits to env/default; mode < 0 reverts MLA int4 policy to env/default).
+// Programmatic overrides for unit tests and CLI tools (0 reverts limits/threads to env/default; mode < 0 reverts MLA int4 policy to env/default).
 void   mongrelkv_set_limits_override(size_t max_blob_bytes, size_t max_decoded_bytes);
 void   mongrelkv_set_allow_mla_int4_override(int mode);
+void   mongrelkv_set_worker_threads_override(size_t max_threads);
 
 // Resolve per-layer MKKV extraction quantization plan enforcing MLA production policy (MLA defaults to int8, permits explicit bf16, and rejects 4-bit/mixed-4-bit unless LLAMA_MONGRELKV_ALLOW_MLA_INT4=1).
 bool   mongrelkv_resolve_mkkv_extract_quants(

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -72,14 +73,18 @@ inline bool host_is_little_endian() {
     return b == 1u;
 }
 
+static std::atomic<size_t> g_worker_threads_override{0u};
+
 size_t mongrelkv_worker_threads(size_t n_tasks, size_t total_work, size_t min_work = MONGRELKV_PARALLEL_MIN_WORK) {
-    if (n_tasks <= 1u || total_work < min_work * 2u) {
+    const size_t ov = g_worker_threads_override.load(std::memory_order_relaxed);
+    if (ov == 1u || n_tasks <= 1u || total_work < min_work * 2u) {
         return 1u;
     }
     const unsigned hw_raw = std::thread::hardware_concurrency();
     const size_t hw = hw_raw > 0u ? std::min<size_t>(hw_raw, 32u) : 1u;
+    const size_t cap = (ov > 0u) ? std::min<size_t>(ov, 32u) : hw;
     const size_t by_work = std::max<size_t>(1u, total_work / min_work);
-    return std::min({hw, n_tasks, by_work});
+    return std::min({cap, n_tasks, by_work});
 }
 
 // Exception-safe parallel work queue: joins every spawned thread on scope exit, catches all worker exceptions, and falls back inline if thread creation fails.
@@ -102,6 +107,8 @@ bool parallel_for_tasks(size_t n_tasks, size_t n_threads, Fn && fn, std::string 
     std::mutex          err_mu;
     bool                has_err = false;
     std::string         first_err;
+    const char *        first_err_cstr = nullptr;
+    std::exception_ptr  first_exc;
 
     auto worker = [&]() noexcept {
         try {
@@ -115,30 +122,23 @@ bool parallel_for_tasks(size_t n_tasks, size_t n_threads, Fn && fn, std::string 
                     {
                         std::lock_guard<std::mutex> lk(err_mu);
                         if (!has_err) {
-                            has_err   = true;
-                            first_err = local_err.empty() ? "MongrelKV parallel worker failed" : std::move(local_err);
+                            has_err = true;
+                            if (!local_err.empty()) {
+                                first_err = std::move(local_err);
+                            } else {
+                                first_err_cstr = "MongrelKV parallel worker failed";
+                            }
                         }
                     }
                     failed.store(true, std::memory_order_release);
                     break;
                 }
             }
-        } catch (const std::exception & e) {
-            {
-                std::lock_guard<std::mutex> lk(err_mu);
-                if (!has_err) {
-                    has_err   = true;
-                    first_err = e.what();
-                }
-            }
-            failed.store(true, std::memory_order_release);
         } catch (...) {
-            {
-                std::lock_guard<std::mutex> lk(err_mu);
-                if (!has_err) {
-                    has_err   = true;
-                    first_err = "unknown exception in MongrelKV parallel worker";
-                }
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!has_err) {
+                has_err   = true;
+                first_exc = std::current_exception();
             }
             failed.store(true, std::memory_order_release);
         }
@@ -171,7 +171,19 @@ bool parallel_for_tasks(size_t n_tasks, size_t n_threads, Fn && fn, std::string 
     }
 
     if (failed.load(std::memory_order_acquire)) {
-        err = std::move(first_err);
+        if (first_exc) {
+            try {
+                std::rethrow_exception(first_exc);
+            } catch (const std::exception & e) {
+                err = e.what();
+            } catch (...) {
+                err = "unknown exception in MongrelKV parallel worker";
+            }
+        } else if (!first_err.empty()) {
+            err = std::move(first_err);
+        } else {
+            err = first_err_cstr ? first_err_cstr : "MongrelKV parallel worker failed";
+        }
         return false;
     }
     return true;
@@ -667,6 +679,18 @@ inline float read_f32_le(const uint8_t * p) {
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+inline void put_u16_le(uint8_t * dst, uint16_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+inline void put_u32_le(uint8_t * dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
 }
 
 inline void write_u16_le(std::vector<uint8_t> & out, uint16_t v) {
@@ -1491,50 +1515,48 @@ bool dequant_mkkv_tok_range_with_rope_to_native(
     return true;
 }
 
-bool encode_tensor_from_f32(
+bool encode_tensor_range_from_f32(
         const float * src,
-        size_t total_elems,
+        size_t n_elems,
         mongrelkv_quant q,
-        std::vector<uint8_t> & out_data,
-        std::vector<uint8_t> & out_scales,
+        uint8_t * dst_data,
+        uint8_t * dst_scales,
         std::string & err) {
-    out_data.clear();
-    out_scales.clear();
-    for (size_t i = 0; i < total_elems; ++i) {
-        if (!std::isfinite(src[i])) {
-            err = "MongrelKV encode input contains non-finite float";
-            return false;
-        }
-    }
-
     if (q == MONGRELKV_QUANT_BF16) {
-        out_data.reserve(total_elems * 2u);
-        for (size_t i = 0; i < total_elems; ++i) {
-            const uint16_t bits = mongrelkv_f32_to_bf16_bits(src[i]);
+        for (size_t i = 0; i < n_elems; ++i) {
+            const float v = src[i];
+            if (!std::isfinite(v)) {
+                err = "MongrelKV encode input contains non-finite float";
+                return false;
+            }
+            const uint16_t bits = mongrelkv_f32_to_bf16_bits(v);
             if ((bits & 0x7F80u) == 0x7F80u) {
                 err = "MongrelKV bf16 encode overflowed to Inf/NaN";
                 return false;
             }
-            write_u16_le(out_data, bits);
+            put_u16_le(dst_data + i * 2u, bits);
         }
         return true;
     }
 
-    if ((total_elems % 32u) != 0) {
+    if ((n_elems % 32u) != 0u) {
         err = "MongrelKV group-32 encode requires element count divisible by 32";
         return false;
     }
 
-    const size_t n_groups = total_elems / 32u;
-    out_scales.reserve(n_groups * 2u);
+    const size_t n_groups = n_elems / 32u;
 
     if (q == MONGRELKV_QUANT_INT8_G32) {
-        out_data.reserve(total_elems);
         for (size_t g = 0; g < n_groups; ++g) {
             const float * grp = src + g * 32u;
             float amax = 0.0f;
             for (size_t j = 0; j < 32u; ++j) {
-                amax = std::max(amax, std::fabs(grp[j]));
+                const float v = grp[j];
+                if (!std::isfinite(v)) {
+                    err = "MongrelKV encode input contains non-finite float";
+                    return false;
+                }
+                amax = std::max(amax, std::fabs(v));
             }
             const float sc_raw = amax > 0.0f ? (amax / 127.0f) : 1.0f;
             uint16_t sb = mongrelkv_f32_to_f16_bits(sc_raw);
@@ -1545,25 +1567,30 @@ bool encode_tensor_from_f32(
             if (amax > 0.0f && (sb & 0x7FFFu) == 0u) {
                 sb = 0x0001u;
             }
-            write_u16_le(out_scales, sb);
+            put_u16_le(dst_scales + g * 2u, sb);
             const float sc = mongrelkv_f16_to_f32(sb);
             const float s_eff = sc > 0.0f ? sc : 1.0f;
+            uint8_t * out_grp = dst_data + g * 32u;
             for (size_t j = 0; j < 32u; ++j) {
                 const float scaled = std::clamp(grp[j] / s_eff, -127.0f, 127.0f);
                 const long qv = std::clamp<long>(round_ties_to_even_f32(scaled), -127L, 127L);
-                out_data.push_back(static_cast<uint8_t>(static_cast<int8_t>(qv)));
+                out_grp[j] = static_cast<uint8_t>(static_cast<int8_t>(qv));
             }
         }
         return true;
     }
 
     if (q == MONGRELKV_QUANT_INT4_G32) {
-        out_data.reserve(total_elems / 2u);
         for (size_t g = 0; g < n_groups; ++g) {
             const float * grp = src + g * 32u;
             float amax = 0.0f;
             for (size_t j = 0; j < 32u; ++j) {
-                amax = std::max(amax, std::fabs(grp[j]));
+                const float v = grp[j];
+                if (!std::isfinite(v)) {
+                    err = "MongrelKV encode input contains non-finite float";
+                    return false;
+                }
+                amax = std::max(amax, std::fabs(v));
             }
             const float sc_raw = amax > 0.0f ? (amax / 7.0f) : 1.0f;
             uint16_t sb = mongrelkv_f32_to_f16_bits(sc_raw);
@@ -1574,9 +1601,10 @@ bool encode_tensor_from_f32(
             if (amax > 0.0f && (sb & 0x7FFFu) == 0u) {
                 sb = 0x0001u;
             }
-            write_u16_le(out_scales, sb);
+            put_u16_le(dst_scales + g * 2u, sb);
             const float sc = mongrelkv_f16_to_f32(sb);
             const float s_eff = sc > 0.0f ? sc : 1.0f;
+            uint8_t * out_grp = dst_data + g * 16u;
             for (size_t j = 0; j < 16u; ++j) {
                 const float s0 = std::clamp(grp[j * 2u]      / s_eff, -8.0f, 7.0f);
                 const float s1 = std::clamp(grp[j * 2u + 1u] / s_eff, -8.0f, 7.0f);
@@ -1584,7 +1612,7 @@ bool encode_tensor_from_f32(
                 const long q1 = std::clamp<long>(round_ties_to_even_f32(s1), -8L, 7L);
                 const uint8_t lo = static_cast<uint8_t>(static_cast<int>(q0)) & 0x0Fu;
                 const uint8_t hi = static_cast<uint8_t>(static_cast<int>(q1)) & 0x0Fu;
-                out_data.push_back(static_cast<uint8_t>(lo | (hi << 4)));
+                out_grp[j] = static_cast<uint8_t>(lo | (hi << 4));
             }
         }
         return true;
@@ -5011,6 +5039,10 @@ void mongrelkv_set_allow_mla_int4_override(int mode) {
     g_mkkv_allow_mla_int4_override.store(norm, std::memory_order_relaxed);
 }
 
+void mongrelkv_set_worker_threads_override(size_t max_threads) {
+    g_worker_threads_override.store(max_threads, std::memory_order_relaxed);
+}
+
 size_t mongrelkv_max_blob_bytes() {
     const size_t ov = g_mkkv_max_blob_override.load(std::memory_order_relaxed);
     if (ov > 0u) {
@@ -5263,10 +5295,23 @@ bool mongrelkv_encode_v2(
         return false;
     }
 
+    struct v2_layer_layout {
+        size_t elems        = 0;
+        size_t k_data_len   = 0;
+        size_t v_data_len   = 0;
+        size_t k_scales_len = 0;
+        size_t v_scales_len = 0;
+        size_t desc_off     = 0;
+        size_t k_data_off   = 0;
+        size_t v_data_off   = 0;
+        size_t k_scales_off = 0;
+        size_t v_scales_off = 0;
+    };
+
     size_t total_wire_bytes = MONGRELKV_HEADER_BYTES;
     size_t total_decoded_bytes = 0;
-    std::vector<size_t> exp_data_lens(exp_n_layers, 0);
-    std::vector<size_t> exp_scales_lens(exp_n_layers, 0);
+    size_t total_work = 0;
+    std::vector<v2_layer_layout> layouts(exp_n_layers);
     for (size_t i = 0; i < exp_n_layers; ++i) {
         const auto & inp = layers[i];
         if (!inp.k_f32 || (is_mla ? (inp.v_f32 != nullptr) : (inp.v_f32 == nullptr))) {
@@ -5292,7 +5337,18 @@ bool mongrelkv_encode_v2(
             err = "MongrelKV v2 layer exceeds 4 GiB descriptor limit";
             return false;
         }
+        size_t th = 0, elems = 0;
+        if (mul_overflow(n_tokens, n_kv_heads, th) || mul_overflow(th, inp.head_dim, elems)) {
+            err = "MongrelKV v2 encode element overflow";
+            return false;
+        }
+        const size_t k_data_len   = exp_data_len;
+        const size_t v_data_len   = is_mla ? 0u : exp_data_len;
+        const size_t k_scales_len = exp_scales_len;
+        const size_t v_scales_len = is_mla ? 0u : exp_scales_len;
+
         size_t kv_data_bytes = 0, kv_scale_bytes = 0, layer_wire_bytes = 0;
+        const size_t desc_off = total_wire_bytes;
         if (mul_overflow(exp_data_len, planes, kv_data_bytes) ||
             mul_overflow(exp_scales_len, planes, kv_scale_bytes) ||
             add_overflow(MONGRELKV_V2_DESC_BYTES, kv_data_bytes, layer_wire_bytes) ||
@@ -5313,67 +5369,107 @@ bool mongrelkv_encode_v2(
             err = "MongrelKV v2 expanded FP32 KV size exceeds decoded memory budget";
             return false;
         }
-        exp_data_lens[i]   = exp_data_len;
-        exp_scales_lens[i] = exp_scales_len;
+
+        auto & ly        = layouts[i];
+        ly.elems         = elems;
+        ly.k_data_len    = k_data_len;
+        ly.v_data_len    = v_data_len;
+        ly.k_scales_len  = k_scales_len;
+        ly.v_scales_len  = v_scales_len;
+        ly.desc_off      = desc_off;
+        ly.k_data_off    = desc_off + MONGRELKV_V2_DESC_BYTES;
+        ly.v_data_off    = ly.k_data_off + k_data_len;
+        ly.k_scales_off  = ly.v_data_off + v_data_len;
+        ly.v_scales_off  = ly.k_scales_off + k_scales_len;
+
+        size_t layer_work = 0;
+        if (mul_overflow(elems, planes, layer_work) || add_overflow(total_work, layer_work, total_work)) {
+            total_work = std::numeric_limits<size_t>::max();
+        }
     }
 
-    out_blob.reserve(total_wire_bytes);
-    out_blob.insert(out_blob.end(), MONGRELKV_MAGIC, MONGRELKV_MAGIC + 4);
-    write_u16_le(out_blob, MONGRELKV_VERSION_V2);
-    out_blob.push_back(scope_id);
-    out_blob.push_back(MONGRELKV_QUANT_MIXED_V2);
-    write_u16_le(out_blob, 0u);
-    write_u16_le(out_blob, n_kv_heads);
-    write_u32_le(out_blob, n_tokens);
-    write_u16_le(out_blob, static_cast<uint16_t>(exp_n_layers));
-    write_u16_le(out_blob, 0u);
+    out_blob.resize(total_wire_bytes);
+    uint8_t * base = out_blob.data();
 
-    std::vector<uint8_t> k_data, v_data, k_scales, v_scales;
+    // Canonical 20-byte MKKV v2 header.
+    std::memcpy(base, MONGRELKV_MAGIC, 4u);
+    put_u16_le(base + 4u, MONGRELKV_VERSION_V2);
+    base[6u] = scope_id;
+    base[7u] = MONGRELKV_QUANT_MIXED_V2;
+    put_u16_le(base + 8u, 0u);
+    put_u16_le(base + 10u, n_kv_heads);
+    put_u32_le(base + 12u, n_tokens);
+    put_u16_le(base + 16u, static_cast<uint16_t>(exp_n_layers));
+    put_u16_le(base + 18u, 0u);
 
+    // Deterministic per-layer 24-byte descriptors + parallel chunk work list.
+    static_assert((MONGRELKV_PARALLEL_CHUNK_ELEMS % 32u) == 0u,
+                  "MONGRELKV_PARALLEL_CHUNK_ELEMS must be group-32 aligned");
+
+    struct v2_enc_task {
+        size_t layer_idx;
+        bool   is_v;
+        size_t elem_off;
+        size_t n_elems;
+    };
+    std::vector<v2_enc_task> tasks;
     for (size_t i = 0; i < exp_n_layers; ++i) {
         const auto & inp = layers[i];
-        size_t th = 0, elems = 0;
-        if (mul_overflow(n_tokens, n_kv_heads, th) || mul_overflow(th, inp.head_dim, elems)) {
-            err = "MongrelKV v2 encode element overflow";
-            return false;
-        }
-        if (!encode_tensor_from_f32(inp.k_f32, elems, inp.quant, k_data, k_scales, err)) {
-            return false;
-        }
-        if (is_mla) {
-            v_data.clear();
-            v_scales.clear();
-        } else if (!encode_tensor_from_f32(inp.v_f32, elems, inp.quant, v_data, v_scales, err)) {
-            return false;
-        }
-        const size_t exp_v_data   = is_mla ? 0u : exp_data_lens[i];
-        const size_t exp_v_scales = is_mla ? 0u : exp_scales_lens[i];
-        if (k_data.size() != exp_data_lens[i] || v_data.size() != exp_v_data ||
-            k_scales.size() != exp_scales_lens[i] || v_scales.size() != exp_v_scales) {
-            err = "MongrelKV v2 encoded byte lengths mismatch canonical wire geometry";
-            return false;
-        }
+        const auto & ly  = layouts[i];
+        uint8_t * d = base + ly.desc_off;
+        put_u16_le(d + 0u, inp.layer_id);
+        put_u16_le(d + 2u, inp.head_dim);
+        d[4u] = static_cast<uint8_t>(inp.quant);
+        d[5u] = quant_group_size(inp.quant);
+        d[6u] = 0u;
+        d[7u] = 0u;
+        put_u32_le(d + 8u,  static_cast<uint32_t>(ly.k_data_len));
+        put_u32_le(d + 12u, static_cast<uint32_t>(ly.v_data_len));
+        put_u32_le(d + 16u, static_cast<uint32_t>(ly.k_scales_len));
+        put_u32_le(d + 20u, static_cast<uint32_t>(ly.v_scales_len));
 
-        write_u16_le(out_blob, inp.layer_id);
-        write_u16_le(out_blob, inp.head_dim);
-        out_blob.push_back(static_cast<uint8_t>(inp.quant));
-        out_blob.push_back(quant_group_size(inp.quant));
-        out_blob.push_back(0u);
-        out_blob.push_back(0u);
-        write_u32_le(out_blob, static_cast<uint32_t>(k_data.size()));
-        write_u32_le(out_blob, static_cast<uint32_t>(v_data.size()));
-        write_u32_le(out_blob, static_cast<uint32_t>(k_scales.size()));
-        write_u32_le(out_blob, static_cast<uint32_t>(v_scales.size()));
-
-        out_blob.insert(out_blob.end(), k_data.begin(), k_data.end());
-        out_blob.insert(out_blob.end(), v_data.begin(), v_data.end());
-        out_blob.insert(out_blob.end(), k_scales.begin(), k_scales.end());
-        out_blob.insert(out_blob.end(), v_scales.begin(), v_scales.end());
-
-        if (out_blob.size() > max_blob) {
-            err = "MongrelKV v2 encoded blob exceeds maximum blob size limit";
-            return false;
+        for (size_t off = 0u; off < ly.elems; off += MONGRELKV_PARALLEL_CHUNK_ELEMS) {
+            const size_t cnt = std::min(MONGRELKV_PARALLEL_CHUNK_ELEMS, ly.elems - off);
+            tasks.push_back({i, false, off, cnt});
+            if (!is_mla) {
+                tasks.push_back({i, true, off, cnt});
+            }
         }
+    }
+
+    const size_t n_threads = mongrelkv_worker_threads(tasks.size(), total_work);
+    const bool enc_ok = parallel_for_tasks(tasks.size(), n_threads, [&](size_t ti, std::string & lerr) -> bool {
+        const auto & t   = tasks[ti];
+        const auto & inp = layers[t.layer_idx];
+        const auto & ly  = layouts[t.layer_idx];
+        const float * src_plane = t.is_v ? inp.v_f32 : inp.k_f32;
+        uint8_t * data_base     = base + (t.is_v ? ly.v_data_off   : ly.k_data_off);
+        uint8_t * scales_base   = base + (t.is_v ? ly.v_scales_off : ly.k_scales_off);
+
+        uint8_t * dst_data   = nullptr;
+        uint8_t * dst_scales = nullptr;
+        switch (inp.quant) {
+            case MONGRELKV_QUANT_BF16:
+                dst_data   = data_base + t.elem_off * 2u;
+                dst_scales = nullptr;
+                break;
+            case MONGRELKV_QUANT_INT8_G32:
+                dst_data   = data_base + t.elem_off;
+                dst_scales = scales_base + (t.elem_off / 32u) * 2u;
+                break;
+            case MONGRELKV_QUANT_INT4_G32:
+                dst_data   = data_base + (t.elem_off / 2u);
+                dst_scales = scales_base + (t.elem_off / 32u) * 2u;
+                break;
+            default:
+                lerr = "MongrelKV unsupported encode quantization kind";
+                return false;
+        }
+        return encode_tensor_range_from_f32(
+                src_plane + t.elem_off, t.n_elems, inp.quant, dst_data, dst_scales, lerr);
+    }, err);
+    if (!enc_ok) {
+        return false;
     }
 
     ok = true;
@@ -5803,22 +5899,68 @@ std::string mongrelkv_sha256_hex(const void * data, size_t len) {
     return out;
 }
 
-uint32_t mongrelkv_crc32(const void * data, size_t len) {
-    static const std::array<uint32_t, 256> tbl = []() {
-        std::array<uint32_t, 256> t{};
-        for (uint32_t i = 0; i < 256u; ++i) {
-            uint32_t c = i;
-            for (int b = 0; b < 8; ++b) {
-                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            }
-            t[i] = c;
+namespace {
+
+struct crc32_slicing8_tables {
+    uint32_t t[8][256];
+};
+
+constexpr crc32_slicing8_tables make_crc32_slicing8_tables() {
+    crc32_slicing8_tables tbl{};
+    for (uint32_t i = 0; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
         }
-        return t;
-    }();
+        tbl.t[0][i] = c;
+    }
+    for (size_t k = 1u; k < 8u; ++k) {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            const uint32_t prev = tbl.t[k - 1u][i];
+            tbl.t[k][i] = (prev >> 8) ^ tbl.t[0][prev & 0xFFu];
+        }
+    }
+    return tbl;
+}
+
+static constexpr crc32_slicing8_tables k_crc32_tables = make_crc32_slicing8_tables();
+
+} // namespace
+
+uint32_t mongrelkv_crc32(const void * data, size_t len) {
+    if (!data || len == 0u) {
+        return 0u;
+    }
     const auto * p = static_cast<const uint8_t *>(data);
     uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        c = tbl[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
+    const bool le = host_is_little_endian();
+
+    while (len >= 8u) {
+        uint32_t lo = 0u;
+        uint32_t hi = 0u;
+        if (le) {
+            std::memcpy(&lo, p, sizeof(lo));
+            std::memcpy(&hi, p + 4u, sizeof(hi));
+        } else {
+            lo = read_u32_le(p);
+            hi = read_u32_le(p + 4u);
+        }
+        lo ^= c;
+        c = k_crc32_tables.t[7][lo & 0xFFu] ^
+            k_crc32_tables.t[6][(lo >> 8) & 0xFFu] ^
+            k_crc32_tables.t[5][(lo >> 16) & 0xFFu] ^
+            k_crc32_tables.t[4][(lo >> 24) & 0xFFu] ^
+            k_crc32_tables.t[3][hi & 0xFFu] ^
+            k_crc32_tables.t[2][(hi >> 8) & 0xFFu] ^
+            k_crc32_tables.t[1][(hi >> 16) & 0xFFu] ^
+            k_crc32_tables.t[0][(hi >> 24) & 0xFFu];
+        p   += 8u;
+        len -= 8u;
+    }
+    while (len > 0u) {
+        c = k_crc32_tables.t[0][(c ^ static_cast<uint32_t>(*p)) & 0xFFu] ^ (c >> 8);
+        ++p;
+        --len;
     }
     return c ^ 0xFFFFFFFFu;
 }
