@@ -1434,7 +1434,13 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
-    if (!sched) {
+    if (!sched || !sync_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(sync_mutex);
+
+    if (!sync_pending.load(std::memory_order_relaxed)) {
         return;
     }
 
@@ -1465,6 +1471,8 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+
+    sync_pending.store(false, std::memory_order_release);
 }
 
 const llama_model & llama_context::get_model() const {
@@ -1594,7 +1602,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
-    output_reorder();
+    output_reorder_lazy();
 
     return logits.data;
 }
@@ -1629,7 +1637,7 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
-    output_reorder();
+    output_reorder_lazy();
 
     try {
         if (logits.data == nullptr) {
@@ -1649,7 +1657,7 @@ float * llama_context::get_logits_ith(int32_t i) {
 }
 
 float * llama_context::get_embeddings() {
-    output_reorder();
+    output_reorder_lazy();
 
     return embd.data;
 }
@@ -1659,7 +1667,7 @@ llama_token * llama_context::get_sampled_tokens()  const{
 }
 
 float * llama_context::get_embeddings_ith(int32_t i) {
-    output_reorder();
+    output_reorder_lazy();
 
     try {
         if (embd.data == nullptr) {
@@ -1713,13 +1721,13 @@ void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor *
 }
 
 float * llama_context::get_embeddings_nextn() {
-    output_reorder();
+    output_reorder_lazy();
 
     return embd_nextn.data;
 }
 
 float * llama_context::get_embeddings_nextn_ith(int32_t i) {
-    output_reorder();
+    output_reorder_lazy();
 
     try {
         if (embd_nextn.data == nullptr) {
@@ -1749,7 +1757,7 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
 }
 
 float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
-    output_reorder();
+    output_reorder_lazy();
 
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
 
@@ -1757,7 +1765,7 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
 }
 
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
-    output_reorder();
+    output_reorder_lazy();
 
     if (!sampling.sampled.has_data()) {
         return LLAMA_TOKEN_NULL;
@@ -1774,7 +1782,7 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
 }
 
 float * llama_context::get_sampled_probs_ith(int32_t idx) {
-    output_reorder();
+    output_reorder_lazy();
 
     if (!sampling.probs.has_data()) {
         return nullptr;
@@ -1793,7 +1801,7 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
 }
 
 float * llama_context::get_sampled_logits_ith(int32_t idx) {
-    output_reorder();
+    output_reorder_lazy();
 
     if (!sampling.logits.has_data()) {
         return nullptr;
@@ -1812,7 +1820,7 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
 }
 
 const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
-    output_reorder();
+    output_reorder_lazy();
 
     try {
         const int64_t row = output_resolve_row(idx);
@@ -1830,7 +1838,7 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
 }
 
 size_t llama_context::get_sampled_candidates_count(int32_t idx) {
-    output_reorder();
+    output_reorder_lazy();
 
     if (!sampling.candidates.has_data()) {
         return 0;
@@ -1849,7 +1857,7 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
 }
 
 size_t llama_context::get_sampled_logits_count(int32_t idx) {
-    output_reorder();
+    output_reorder_lazy();
 
     if (!sampling.logits.has_data()) {
         return model.vocab.n_tokens();
@@ -1868,7 +1876,7 @@ size_t llama_context::get_sampled_logits_count(int32_t idx) {
 }
 
 size_t llama_context::get_sampled_probs_count(int32_t idx) {
-    output_reorder();
+    output_reorder_lazy();
 
     if (!sampling.probs.has_data()) {
         return 0;
@@ -2373,6 +2381,11 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // Reserving the output buffer can synchronize the previous batch and reset the timer.
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2449,6 +2462,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // Only count completed submissions, since a failed ubatch can be retried.
+    n_queued_tokens += ubatch.n_tokens;
     ret = GGML_STATUS_SUCCESS;
 
     return res;
@@ -2761,13 +2776,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     embd_seq.clear();
     embd_span.clear();
 
-    if (t_compute_start_us == 0) {
+    if (n_queued_tokens == 0) {
         t_compute_start_us = ggml_time_us();
     }
 
     sched_reserve();
-
-    n_queued_tokens += n_tokens;
 
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -3104,13 +3117,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     embd_seq.clear();
     embd_span.clear();
 
-    if (t_compute_start_us == 0) {
+    if (n_queued_tokens == 0) {
         t_compute_start_us = ggml_time_us();
     }
-    n_queued_tokens += n_tokens_all;
-
-    output_swaps.clear();
-    embd_batch_idxs.clear();
 
     sched_reserve();
 
@@ -3480,6 +3489,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
     }
+    // Publish that a lazy reorder is pending. The release store makes the
+    // output_swaps pushes and the output_ids rewrite above visible to any
+    // thread that observes it with an acquire load in the getter.
+    // output_reorder() has two independent parts: the output_swaps row swaps
+    // and the embd_batch_idxs permutation for layer-input / unmasked NextN
+    // embeddings. Either one being pending requires the lazy reorder.
+    if (!output_swaps.empty() || !embd_batch_idxs.empty()) {
+        output_reorder_pending.store(true, std::memory_order_release);
+    }
 
     // Device embeddings can replace the worst-case graph reservation used for text prefill.
     if (batch_inp.has_device_embd()) {
@@ -3497,6 +3515,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 //
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
+    // new output buffers invalidate any pending reorder from a previous result
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+    output_reorder_pending.store(false, std::memory_order_relaxed);
+
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -3695,6 +3718,28 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
     return extracted;
 }
 
+// Applies the pending output reorder at most once per evaluation.
+// Fast path: a single acquire load when nothing is pending.
+// Slow path: take the lock, re-check, then reorder and publish completion.
+void llama_context::output_reorder_lazy() {
+    if (!output_reorder_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(output_mutex);
+
+    if (!output_reorder_pending.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    output_reorder();
+
+    output_reorder_pending.store(false, std::memory_order_release);
+}
+
+// Applies output_swaps and the embd_batch_idxs permutation in place.
+// Callers must hold output_mutex (only output_reorder_lazy() does) so that
+// concurrent first reads cannot replay the same permutation twice.
 void llama_context::output_reorder() {
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
@@ -4036,6 +4081,8 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    // even on failure, splits that were already submitted are still in flight
+    sync_pending.store(true, std::memory_order_release);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -5272,8 +5319,6 @@ void llama_context::opt_epoch_iter(
 
         const uint32_t n_tokens_all = balloc->get_n_tokens();
 
-        n_queued_tokens += n_tokens_all;
-
         embd_seq.clear();
 
         uint32_t n_outputs_all = n_tokens_all;
@@ -5338,7 +5383,12 @@ void llama_context::opt_epoch_iter(
                 }
             }
             copy_experts.reset();
+            if (n_queued_tokens == 0) {
+                t_compute_start_us = ggml_time_us();
+            }
             ggml_opt_eval(opt_ctx, result);
+            n_queued_tokens += ubatch.n_tokens;
+            sync_pending.store(true, std::memory_order_release);
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }
