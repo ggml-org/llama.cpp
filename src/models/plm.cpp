@@ -118,7 +118,7 @@ llama_model_plm::graph::graph(const llm_graph_params & params) : llm_graph_conte
                     0);
             cb(k_nope, "k_nope", il);
 
-            // and {n_head * n_embd_head_v, n_tokens}
+            // and {n_embd_head_v, n_head, n_tokens}
             ggml_tensor * v_states = ggml_view_3d(ctx0, kv, hparams.n_embd_head_v(), n_head, n_tokens,
                     ggml_row_size(kv->type, (n_embd_head_qk_nope + hparams.n_embd_head_v())),
                     ggml_row_size(kv->type, (n_embd_head_qk_nope + hparams.n_embd_head_v())*n_head),
@@ -126,11 +126,6 @@ llama_model_plm::graph::graph(const llm_graph_params & params) : llm_graph_conte
             cb(v_states, "v_states", il);
 
             v_states = ggml_cont(ctx0, v_states);
-            cb(v_states, "v_states", il);
-
-            v_states = ggml_view_2d(ctx0, v_states, hparams.n_embd_head_v() * n_head, n_tokens,
-                    ggml_row_size(kv->type, hparams.n_embd_head_v() * n_head),
-                    0);
             cb(v_states, "v_states", il);
 
             q = build_rope(q, inp_pos, il);
