@@ -1611,6 +1611,31 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             string ::= "\"" char* "\""
         )"""
     });
+
+    test({
+        SUCCESS,
+        "optional props with colliding escaped rule names",
+        R"""({
+            "type": "object",
+            "properties": {
+                "a_b": {"type": "integer"},
+                "a-b": {"type": "integer"},
+                "c": {"type": "integer"}
+            },
+            "additionalProperties": false
+        })""",
+        R"""(
+            a-b-kv ::= "\"a_b\"" space ":" space integer
+            a-b-kv0 ::= "\"a-b\"" space ":" space integer
+            a-b-rest ::= ( "," space c-kv )?
+            a-b-rest0 ::= ( "," space a-b-kv0 )? a-b-rest
+            c-kv ::= "\"c\"" space ":" space integer
+            integer ::= ("-"? integral-part)
+            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            root ::= "{" space  (a-b-kv a-b-rest0 | a-b-kv0 a-b-rest | c-kv )? space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
 }
 
 int main() {
