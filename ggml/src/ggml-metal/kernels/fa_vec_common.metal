@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_gqa_fold   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -260,7 +261,7 @@ kernel void kernel_flash_attn_ext_vec(
                 } else {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         pm[qq] = (device const half *) (mask) +
-                            (iq1*Q + qq)*C +
+                            (FC_flash_attn_ext_vec_gqa_fold ? 0 : (iq1*Q + qq))*C +
                             (iq2%args.ne32)*(C*args.ne31) +
                             (iq3%args.ne33)*(C*args.ne31*args.ne32);
                     }
@@ -606,7 +607,10 @@ kernel void kernel_flash_attn_ext_vec(
         if (FC_flash_attn_ext_vec_has_sinks && sgitg == 0 && iwg == 0) {
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                 const float m = M[qq];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+                const int iq1_q = iq1*Q + qq;
+                const float s = (tiisg == 0 && (!FC_flash_attn_ext_vec_gqa_fold || iq1_q < args.ne01))
+                    ? ((device const float *) sinks)[FC_flash_attn_ext_vec_gqa_fold ? (iq2*args.ne01 + iq1_q) : iq2]
+                    : -FLT_MAX/2;
 
                 M[qq] = simd_max(max(M[qq], s));
 
@@ -681,7 +685,9 @@ kernel void kernel_flash_attn_ext_vec(
                 continue;
             }
 
-            const int64_t rid = iq3*args.ne2*args.ne1 + iq2 + iq1_q*args.ne1;
+            const int64_t rid = FC_flash_attn_ext_vec_gqa_fold
+                ? (iq3*args.ne2*args.ne1 + iq2*args.ne01 + iq1_q)
+                : (iq3*args.ne2*args.ne1 + iq2 + iq1_q*args.ne1);
 
             const float Sval = NWG == 1 ? (ss[2*qq + 0] == 0.0f ? 0.0f : 1.0f/ss[2*qq + 0]) : 1.0f;
 

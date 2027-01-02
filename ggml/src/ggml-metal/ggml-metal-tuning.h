@@ -157,6 +157,7 @@ inline fa_vec_cfg_t fa_vec_pick_in(const fa_vec_entry_t * tbl,
 // test/tune-only override; when set, fa_vec_pick returns it directly.
 void fa_vec_set_override(fa_vec_cfg_t cfg);
 void fa_vec_clear_override();
+bool fa_vec_has_override();
 
 // Keyed by Apple GPU family; an untuned family matches no row and gets the baseline.
 fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01);
