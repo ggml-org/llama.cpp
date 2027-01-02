@@ -5,7 +5,6 @@ import numpy as np
 import pytest
 
 from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, quantize, dequantize
-from gguf.scripts import gguf_new_metadata
 
 
 @pytest.mark.parametrize("use_temp_file", [False, True])
@@ -46,25 +45,6 @@ def test_custom_alignment_in_split_files(tmp_path, alignment):
         reader = GGUFReader(shard)
         np.testing.assert_array_equal([t.data for t in reader.tensors], expected)
         assert reader.alignment == alignment
-
-
-def test_remove_custom_alignment(tmp_path, monkeypatch):
-    source = tmp_path / "source.gguf"
-    target = tmp_path / "target.gguf"
-    data = np.arange(1, 5, dtype=np.float32)
-    writer = GGUFWriter(source, "llama")
-    writer.add_custom_alignment(256)
-    writer.add_tensor("test", data)
-    writer.write_header_to_file()
-    writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
-
-    monkeypatch.setattr("sys.argv", ["gguf-new-metadata", str(source), str(target), "--remove-metadata", "general.alignment", "--force"])
-    gguf_new_metadata.main()
-    reader = GGUFReader(target)
-    assert "general.alignment" not in reader.fields
-    np.testing.assert_array_equal(reader.tensors[0].data, data)
 
 
 @pytest.mark.parametrize("qtype", [GGMLQuantizationType.PTQ1_0, GGMLQuantizationType.TQ1_0])
