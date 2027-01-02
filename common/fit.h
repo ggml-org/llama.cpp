@@ -84,6 +84,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
          const llama_context_params * cparams,
                            uint32_t * n_ctx_train,
                            uint32_t * n_ctx,
+                               bool   shared_mtp,
                      ggml_log_level   log_level);
 
 struct common_params;
@@ -125,5 +126,6 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
+                               bool   shared_mtp,
                   common_fit_loaded * loaded,
                      ggml_log_level   log_level); // log_level goes last
