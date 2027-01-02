@@ -95,7 +95,7 @@ static void split_params_parse_ex(int argc, const char ** argv, split_params & p
     bool invalid_param = false;
 
     int arg_idx = 1;
-    for (; arg_idx < argc && strncmp(argv[arg_idx], "--", 2) == 0; arg_idx++) {
+    for (; arg_idx < argc && argv[arg_idx][0] == '-'; arg_idx++) {
         arg = argv[arg_idx];
         if (arg.compare(0, arg_prefix.size(), arg_prefix) == 0) {
             std::replace(arg.begin(), arg.end(), '_', '-');

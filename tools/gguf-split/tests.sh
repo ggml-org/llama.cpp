@@ -28,6 +28,11 @@ mkdir -p "$WORK_PATH"
 # Clean up in case of previously failed test
 rm -f $WORK_PATH/ggml-model-split*.gguf $WORK_PATH/ggml-model-merge*.gguf
 
+# 0. Check that -h prints the usage
+$SPLIT -h
+echo PASS
+echo
+
 # 1. Get a model
 (
 cd $WORK_PATH
