@@ -10,7 +10,9 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <regex>
 #include <unordered_set>
@@ -1737,6 +1739,25 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+static size_t rpc_load_threads() {
+    const char * value = std::getenv("GGML_RPC_LOAD_THREADS");
+    if (!value || !*value || std::strspn(value, "0123456789") != std::strlen(value)) {
+        return 0;
+    }
+    return std::min(64ul, std::strtoul(value, nullptr, 10));
+}
+
+static bool rpc_will_hash(const ggml_tensor * tensor) {
+    if (!tensor->buffer) {
+        return false;
+    }
+    auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using will_hash_fn = bool (*)(const ggml_tensor *);
+    auto will_hash = reg ? (will_hash_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_will_hash") : nullptr;
+    return will_hash && will_hash(tensor);
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1871,6 +1892,48 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+
+    // Destroy the future before its source buffer, including on cancellation or error.
+    struct rpc_upload {
+        ggml_backend_buffer_ptr buffer;
+        std::future<void> done;
+    };
+    const size_t n_threads = check_tensors ? 0 : rpc_load_threads();
+    std::deque<rpc_upload> pending;
+    size_t pending_bytes = 0;
+    bool logged = false;
+
+    auto set_weight = [&](ggml_tensor * tensor, const void * data, size_t size) {
+        if (n_threads < 2 || lazy.has(tensor) || !rpc_will_hash(tensor)) {
+            ggml_backend_tensor_set(tensor, data, 0, size);
+            return;
+        }
+
+        if (!logged) {
+            LLAMA_LOG_INFO("%s: hashing RPC weights with up to %zu concurrent uploads\n", __func__, n_threads);
+            logged = true;
+        }
+        pending.emplace_back();
+        auto & upload = pending.back();
+        if (read_buf) {
+            pending_bytes += ggml_backend_buffer_get_size(read_buf.get());
+            upload.buffer = std::move(read_buf);
+        }
+        upload.done = std::async(std::launch::async, [tensor, data, size] {
+            ggml_backend_tensor_set(tensor, data, 0, size);
+        });
+
+        // Keep at most 512 MiB of staging in addition to the normal read buffer.
+        while (pending.size() >= n_threads || pending_bytes > 512 * MiB) {
+            pending.front().done.get();
+            read_buf = std::move(pending.front().buffer);
+            if (read_buf) {
+                pending_bytes -= ggml_backend_buffer_get_size(read_buf.get());
+            }
+            pending.pop_front();
+        }
+    };
+
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1922,7 +1985,7 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
-                ggml_backend_tensor_set(cur, data, 0, n_size);
+                set_weight(cur, data, n_size);
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2012,7 +2075,7 @@ bool llama_model_loader::load_all_data(
                     file->read_raw_unsafe(read_dst, read_size);
 
                     const uint8_t * data = read_dst + pad;
-                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                    set_weight(cur, data, n_size);
                     if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
@@ -2022,6 +2085,11 @@ bool llama_model_loader::load_all_data(
 
         size_done += n_size;
     }
+
+    for (auto & upload : pending) {
+        upload.done.get();
+    }
+    pending.clear();
 
     // free temporary resources used for async uploads
     for (auto * event : events) {

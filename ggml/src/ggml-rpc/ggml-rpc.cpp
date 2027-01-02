@@ -1032,6 +1032,14 @@ static bool rpc_use_hash_cache(const rpc_dispatcher & dispatcher, const ggml_ten
     return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }
 
+static bool ggml_backend_rpc_will_hash(const ggml_tensor * tensor) {
+    if (!tensor->buffer || tensor->view_src || !ggml_backend_buffer_is_rpc(tensor->buffer)) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_rpc_buffer_context *) tensor->buffer->context;
+    return rpc_use_hash_cache(*ctx->dispatcher, tensor, ggml_nbytes(tensor));
+}
+
 // true if the server loaded the data from its cache; on a miss, cache_flag asks it to cache the data sent next
 static bool rpc_set_tensor_from_cache(rpc_dispatcher & dispatcher, const ggml_tensor * tensor, const rpc_tensor & wire,
                                       const void * data, size_t offset, size_t size, uint8_t & cache_flag) {
@@ -3286,6 +3294,9 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
 }
 
 static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (std::strcmp(name, "ggml_backend_rpc_will_hash") == 0) {
+        return (void *)ggml_backend_rpc_will_hash;
+    }
     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
         return (void *)ggml_backend_rpc_add_server;
     }
