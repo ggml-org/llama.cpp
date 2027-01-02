@@ -3,6 +3,7 @@ import { convertToWav, createAudioFile } from './audio-recording';
 import { heicFileToJpegDataUrl, isHeicMimeType } from './heic-to-jpeg';
 import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { convertPdfToText, convertPdfToTextAndThumbnail } from './pdf-processing';
+import { readFileAsText } from './text-files';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { FileExtensionAudio, FileTypeCategory, MimeTypeAudio } from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
@@ -21,23 +22,26 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 		reader.onload = () => resolve(reader.result as string);
 		reader.onerror = () => reject(reader.error);
+		reader.onabort = () => reject(new DOMException('File read aborted', 'AbortError'));
 		reader.readAsDataURL(file);
 	});
 }
 
-/**
- * Read a file as UTF-8 text
- * @param file - The file to read
- * @returns Promise resolving to the text content
- */
-function readFileAsUTF8(file: File): Promise<string> {
-	return new Promise((resolve, reject) => {
-		const reader = new FileReader();
+/** A missing preview can be retried from the file without asking for another upload. */
+export async function prepareImagePreview(file: File, preview?: string): Promise<string> {
+	if (!preview && isHeicMimeType(file.type)) return heicFileToJpegDataUrl(file);
 
-		reader.onload = () => resolve(reader.result as string);
-		reader.onerror = () => reject(reader.error);
-		reader.readAsText(file);
-	});
+	const dataUrl = preview ?? (await readFileAsDataUrl(file));
+
+	try {
+		if (isSvgMimeType(file.type) || isWebpMimeType(file.type)) {
+			return await imageBase64UrlToPngDataUrl(dataUrl);
+		}
+	} catch (error) {
+		console.warn('Using original image after PNG conversion failed:', error);
+	}
+
+	return dataUrl;
 }
 
 /**
@@ -70,30 +74,7 @@ export async function processFilesToChatUploaded(
 
 		try {
 			if (getFileTypeCategory(file.type) === FileTypeCategory.IMAGE) {
-				let preview = await readFileAsDataUrl(file);
-
-				// Normalize SVG and WebP to PNG, and HEIC to compressed JPEG, in previews
-				if (isSvgMimeType(file.type)) {
-					try {
-						preview = await imageBase64UrlToPngDataUrl(preview);
-					} catch (err) {
-						console.error('Failed to convert SVG to PNG:', err);
-					}
-				} else if (isWebpMimeType(file.type)) {
-					try {
-						preview = await imageBase64UrlToPngDataUrl(preview);
-					} catch (err) {
-						console.error('Failed to convert WebP to PNG:', err);
-					}
-				} else if (isHeicMimeType(file.type)) {
-					try {
-						preview = await heicFileToJpegDataUrl(file);
-					} catch (err) {
-						console.error('Failed to convert HEIC to PNG:', err);
-
-						continue;
-					}
-				}
+				const preview = await prepareImagePreview(file);
 
 				results.push({ ...base, preview });
 			} else if (getFileTypeCategory(file.type) === FileTypeCategory.PDF) {
@@ -174,7 +155,7 @@ export async function processFilesToChatUploaded(
 			} else {
 				// Fallback: treat unknown files as text
 				try {
-					const textContent = await readFileAsUTF8(file);
+					const textContent = await readFileAsText(file);
 
 					results.push({ ...base, textContent });
 				} catch (err) {

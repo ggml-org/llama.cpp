@@ -41,7 +41,7 @@
 		settingsStore,
 		uiStore
 	} from '#lib/stores/index.ts';
-	import type { DatabaseMessageExtra } from '#lib/types/index.ts';
+	import type { DatabaseMessageExtra, FileProcessingResult } from '#lib/types/index.ts';
 	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
 	import { disableScrollHandling, onNavigate } from '$app/navigation';
 	import { page } from '$app/state';
@@ -129,44 +129,28 @@
 
 	async function handleSendMessage(
 		message: string,
-		files?: ChatUploadedFile[],
-		attachments?: DatabaseMessageExtra[]
+		files: ChatUploadedFile[],
+		attachments: DatabaseMessageExtra[],
+		accept: (result?: FileProcessingResult) => boolean
 	): Promise<boolean> {
-		// before the cleared form collapses: it fades into the conversation from the bottom
-		isFormHeldAtBottom = isEmpty && uiStore.isComposerExpanded;
-
-		try {
-			return await sendMessage(message, files, attachments);
-		} finally {
-			// the send failed or was refused: the new chat stays, and so may the centering
-			if (isEmpty) isFormHeldAtBottom = false;
-		}
-	}
-
-	async function sendMessage(
-		message: string,
-		files?: ChatUploadedFile[],
-		attachments: DatabaseMessageExtra[] = []
-	): Promise<boolean> {
-		const plainFiles = files ? $state.snapshot(files) : undefined;
-		const result = plainFiles
-			? await parseFilesToMessageExtras(plainFiles, activeModel.activeModelId ?? undefined)
+		const result = files.length
+			? await parseFilesToMessageExtras(
+					$state.snapshot(files),
+					activeModel.activeModelId ?? undefined
+				)
 			: undefined;
+		const holdAtBottom = isEmpty && uiStore.isComposerExpanded;
 
-		if (result?.emptyFiles && result.emptyFiles.length > 0) {
-			emptyFileNames = result.emptyFiles;
+		if (!accept(result)) return false;
+
+		if (result?.emptyFiles.length) {
+			emptyFileNames = [...new Set(result.emptyFiles.map((file) => file.name))];
 			showEmptyFileDialog = true;
-
-			if (files) {
-				const emptyFileNamesSet = new Set(result.emptyFiles);
-
-				fileUpload.uploadedFiles = fileUpload.uploadedFiles.filter(
-					(file) => !emptyFileNamesSet.has(file.name)
-				);
-			}
 
 			return false;
 		}
+
+		isFormHeldAtBottom = holdAtBottom;
 
 		// Sending glides to the bottom; a new conversation's first message lands at the top instead
 		const sendLanding = conversationsStore.activeConversation ? null : { id: null };
@@ -188,6 +172,8 @@
 				landing = null;
 				stick.releaseLanding();
 			}
+
+			if (isEmpty) isFormHeldAtBottom = false;
 		}
 
 		return true;
