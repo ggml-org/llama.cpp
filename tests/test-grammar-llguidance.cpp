@@ -1144,6 +1144,45 @@ start: /[A-Z ]*/)";
     assert(cur[tok_arr.selected].id == tok_eos);
 }
 
+static void test_invalid_grammar() {
+    auto * invalid_lark = llama_sampler_init_llg(vocab, "lark", "start: [unclosed");
+    assert(invalid_lark == nullptr);
+
+    auto * invalid_schema = llama_sampler_init_llg(vocab, "json_schema", "{not valid json");
+    assert(invalid_schema == nullptr);
+
+    // runtime error propagation on accept() and subsequent apply()
+    auto * smpl = llama_sampler_init_llg(vocab, "lark", "start: \"hello\"");
+    assert(smpl != nullptr);
+
+    bool threw_accept = false;
+    try {
+        llama_sampler_accept(smpl, -1);
+    } catch (const std::runtime_error &) {
+        threw_accept = true;
+    }
+    assert(threw_accept);
+
+    auto n_vocab = llama_vocab_n_tokens(vocab);
+
+    std::vector<llama_token_data> cur;
+    cur.reserve(n_vocab);
+    for (llama_token token_id = 0; token_id < (llama_token) n_vocab; token_id++) {
+        cur.emplace_back(llama_token_data{ token_id, 0.0f, 0.0f });
+    }
+    auto tok_arr = llama_token_data_array{ cur.data(), cur.size(), -1, false };
+
+    bool threw_apply = false;
+    try {
+        llama_sampler_apply(smpl, &tok_arr);
+    } catch (const std::runtime_error &) {
+        threw_apply = true;
+    }
+    assert(threw_apply);
+
+    llama_sampler_free(smpl);
+}
+
 int main(int argc, const char ** argv) {
     fprintf(stdout, "Running llguidance integration tests...\n");
 
@@ -1195,6 +1234,7 @@ int main(int argc, const char ** argv) {
     test_json_schema();
 
     test_sampler_chain();
+    test_invalid_grammar();
 
     llama_free(ctx);
     llama_model_free(model);

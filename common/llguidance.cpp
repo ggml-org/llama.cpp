@@ -1,6 +1,7 @@
 #include "sampling.h"
 #include "log.h"
 
+#include <stdexcept>
 #ifdef LLAMA_USE_LLGUIDANCE
 
 #    include "llguidance.h"
@@ -39,7 +40,10 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
 static void llama_sampler_llg_accept_impl(llama_sampler * smpl, llama_token token) {
     auto * ctx = (llama_sampler_llg *) smpl->ctx;
     if (ctx->grammar) {
-        llg_matcher_consume_token(ctx->grammar, token);
+        if (llg_matcher_consume_token(ctx->grammar, token) != 0) {
+            const char * err = llg_matcher_get_error(ctx->grammar);
+            throw std::runtime_error(err ? err : "llg_matcher_consume_token() failed");
+        }
     }
 }
 
@@ -51,10 +55,6 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
             if (llg_matcher_compute_mask(ctx->grammar) == 0) {
                 mask = llg_matcher_get_mask(ctx->grammar);
             } else {
-                LOG_ERR("llg error: %s\n", llg_matcher_get_error(ctx->grammar));
-                llg_free_matcher(ctx->grammar);
-                ctx->grammar = nullptr;
-                return;
             }
         }
 
@@ -99,6 +99,8 @@ static void llama_sampler_llg_free(llama_sampler * smpl) {
 
     if (ctx->grammar) {
         llg_free_matcher(ctx->grammar);
+    }
+    if (ctx->tokenizer) {
         llg_free_tokenizer(ctx->tokenizer);
     }
 
@@ -224,17 +226,25 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
 
     if (grammar_kind != nullptr && grammar_kind[0] != '\0') {
         auto tokenizer = llama_sampler_llg_new_tokenizer(vocab);
-        *ctx           = {
+        if (tokenizer == nullptr) {
+            delete ctx;
+            return nullptr;
+        }
+        auto grammar = llama_sampler_llg_new(tokenizer, grammar_kind, grammar_data);
+        if (grammar == nullptr) {
+            llg_free_tokenizer(tokenizer);
+            delete ctx;
+            return nullptr;
+        }
+        *ctx = {
             /* .vocab        = */ vocab,
             /* .grammar_kind = */ grammar_kind,
             /* .grammar_data = */ grammar_data,
             /* .tokenizer    = */ tokenizer,
-            /* .grammar      = */ llama_sampler_llg_new(tokenizer, grammar_kind, grammar_data),
+            /* .grammar      = */ grammar,
         };
-        if (ctx->grammar) {
-            GGML_ASSERT(((size_t) llama_vocab_n_tokens(vocab) + 31) / 32 * 4 ==
-                        llg_matcher_get_mask_byte_size(ctx->grammar));
-        }
+        GGML_ASSERT(((size_t) llama_vocab_n_tokens(vocab) + 31) / 32 * 4 ==
+                    llg_matcher_get_mask_byte_size(ctx->grammar));
     } else {
         *ctx = {
             /* .vocab        = */ vocab,
@@ -249,6 +259,7 @@ llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * g
         /* .iface = */ &llama_sampler_llg_i,
         /* .ctx   = */ ctx);
 }
+
 
 #else
 
