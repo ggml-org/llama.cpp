@@ -80,9 +80,10 @@ kernel void kernel_pool_2d_avg_f32(
 }
 
 
-kernel void kernel_pool_1d_max_f32(
+template <typename T>
+kernel void kernel_pool_1d_max(
         constant        ggml_metal_kargs_pool_1d & args,
-        device  const   float * src,
+        device  const   T     * src,
         device          float * dst,
         threadgroup    char * shmem [[threadgroup(0)]],
         uint tgpig[[threadgroup_position_in_grid]],
@@ -107,7 +108,7 @@ kernel void kernel_pool_1d_max_f32(
     for (int ki = tpitg; ki < args.k0; ki += ntg) {
         const int j = base + ki;
         if (j >= 0 && j < args.IW) {
-            lmax = max(lmax, src[src_off + j]);
+            lmax = max(lmax, (float) src[src_off + j]);
         }
     }
 
@@ -135,9 +136,26 @@ kernel void kernel_pool_1d_max_f32(
     }
 }
 
-kernel void kernel_pool_1d_avg_f32(
+template [[host_name("kernel_pool_1d_max_f32")]]
+kernel void kernel_pool_1d_max<float>(
+        constant ggml_metal_kargs_pool_1d &,
+        device const float *,
+        device float *,
+        threadgroup char *,
+        uint, uint, uint, uint, uint);
+
+template [[host_name("kernel_pool_1d_max_f16")]]
+kernel void kernel_pool_1d_max<half>(
+        constant ggml_metal_kargs_pool_1d &,
+        device const half *,
+        device float *,
+        threadgroup char *,
+        uint, uint, uint, uint, uint);
+
+template <typename T>
+kernel void kernel_pool_1d_avg(
         constant        ggml_metal_kargs_pool_1d & args,
-        device  const   float * src,
+        device  const   T     * src,
         device          float * dst,
         threadgroup    char * shmem [[threadgroup(0)]],
         uint tgpig[[threadgroup_position_in_grid]],
@@ -163,7 +181,7 @@ kernel void kernel_pool_1d_avg_f32(
     for (int ki = tpitg; ki < args.k0; ki += ntg) {
         const int j = base + ki;
         if (j >= 0 && j < args.IW) {
-            lsum += src[src_off + j];
+            lsum += (float) src[src_off + j];
             lcnt += 1;
         }
     }
@@ -198,3 +216,19 @@ kernel void kernel_pool_1d_avg_f32(
         dst[dst_off + ow] = (cnt > 0.0f) ? (sum / cnt) : 0.0f;
     }
 }
+
+template [[host_name("kernel_pool_1d_avg_f32")]]
+kernel void kernel_pool_1d_avg<float>(
+        constant ggml_metal_kargs_pool_1d &,
+        device const float *,
+        device float *,
+        threadgroup char *,
+        uint, uint, uint, uint, uint);
+
+template [[host_name("kernel_pool_1d_avg_f16")]]
+kernel void kernel_pool_1d_avg<half>(
+        constant ggml_metal_kargs_pool_1d &,
+        device const half *,
+        device float *,
+        threadgroup char *,
+        uint, uint, uint, uint, uint);
