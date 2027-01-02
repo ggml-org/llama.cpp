@@ -383,16 +383,24 @@ class LlamaBenchDataSQLite3(LlamaBenchData):
             assert False
 
     def _get_rows_llama_bench(self, properties: list[str], hexsha8_baseline: str, hexsha8_compare: str) -> Sequence[tuple]:
-        select_string = ", ".join(
-            [f"tb.{p}" for p in properties] + ["tb.n_prompt", "tb.n_gen", "tb.n_depth", "AVG(tb.avg_ts)", "AVG(tc.avg_ts)"])
-        equal_string = " AND ".join(
-            [f"tb.{p} = tc.{p}" for p in LLAMA_BENCH_KEY_PROPERTIES] + [
-                f"tb.build_commit = '{hexsha8_baseline}'", f"tc.build_commit = '{hexsha8_compare}'"]
-        )
-        group_order_string = ", ".join([f"tb.{p}" for p in properties] + ["tb.n_gen", "tb.n_prompt", "tb.n_depth"])
-        query = (f"SELECT {select_string} FROM {self.table_name} tb JOIN {self.table_name} tc ON {equal_string} "
-                 f"GROUP BY {group_order_string} ORDER BY {group_order_string};")
-        return self.cursor.execute(query).fetchall()
+        keys = ", ".join(LLAMA_BENCH_KEY_PROPERTIES)
+        columns = ", ".join(properties + ["n_prompt", "n_gen", "n_depth"])
+        group_order = ", ".join(properties + ["n_gen", "n_prompt", "n_depth"])
+        # Match each configuration once so repeats in one build do not weight the other build's average.
+        query = f"""
+            WITH matched AS (
+                SELECT {keys} FROM {self.table_name} WHERE build_commit = :baseline
+                INTERSECT
+                SELECT {keys} FROM {self.table_name} WHERE build_commit = :compare
+            )
+            SELECT {columns},
+                   AVG(CASE WHEN build_commit = :baseline THEN avg_ts END),
+                   AVG(CASE WHEN build_commit = :compare THEN avg_ts END)
+            FROM {self.table_name} JOIN matched USING ({keys})
+            WHERE build_commit IN (:baseline, :compare)
+            GROUP BY {group_order} ORDER BY {group_order}
+        """
+        return self.cursor.execute(query, {"baseline": hexsha8_baseline, "compare": hexsha8_compare}).fetchall()
 
     def _get_rows_test_backend_ops(self, properties: list[str], hexsha8_baseline: str, hexsha8_compare: str) -> Sequence[tuple]:
         # For test-backend-ops, we compare FLOPS and bandwidth metrics (prioritizing FLOPS over bandwidth)
