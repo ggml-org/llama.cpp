@@ -32,6 +32,7 @@
 #include <map>
 #include <numeric>
 #include <regex>
+#include <cinttypes>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2016,6 +2017,22 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         layers.resize(hparams.n_layer_all);
 
+        // optional draft-to-target vocabulary mapping (d2t): works across all MTP and standalone draft architectures
+        if (const ggml_tensor * d2t_meta = ml.get_tensor_meta("d2t")) {
+            if (ggml_n_dims(d2t_meta) != 1 || (d2t_meta->type != GGML_TYPE_I64 && d2t_meta->type != GGML_TYPE_I32)) {
+                throw std::runtime_error(format("%s: 'd2t' tensor must be 1D I64 or I32 (got %dD %s)",
+                        __func__, ggml_n_dims(d2t_meta), ggml_type_name(d2t_meta->type)));
+            }
+            const int64_t n_draft_vocab = d2t_meta->ne[0];
+            if (n_draft_vocab <= 0 || n_draft_vocab > (int64_t) vocab.n_tokens()) {
+                throw std::runtime_error(format("%s: 'd2t' size %" PRId64 " out of range for vocab size %u",
+                        __func__, n_draft_vocab, vocab.n_tokens()));
+            }
+            d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_draft_vocab }, 0);
+            LLAMA_LOG_INFO("%s: loaded d2t draft-vocab mapping (draft_vocab = %" PRId64 " / %u, type = %s)\n",
+                    __func__, n_draft_vocab, vocab.n_tokens(), ggml_type_name(d2t->type));
+        }
+
         // call the per-model loading function
         load_arch_tensors(ml);
 
@@ -2235,6 +2252,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+    if (d2t != nullptr && d2t->buffer != nullptr) {
+        const int64_t n_draft = d2t->ne[0];
+        const int64_t n_vocab_full = (int64_t) vocab.n_tokens();
+        std::vector<int64_t> ids(n_draft);
+        if (d2t->type == GGML_TYPE_I64) {
+            ggml_backend_tensor_get(d2t, ids.data(), 0, (size_t) n_draft * sizeof(int64_t));
+        } else {
+            std::vector<int32_t> ids32(n_draft);
+            ggml_backend_tensor_get(d2t, ids32.data(), 0, (size_t) n_draft * sizeof(int32_t));
+            for (int64_t i = 0; i < n_draft; ++i) {
+                ids[i] = ids32[i];
+            }
+        }
+        std::vector<uint8_t> seen(n_vocab_full, 0);
+        for (int64_t i = 0; i < n_draft; ++i) {
+            const int64_t id = ids[i];
+            if (id < 0 || id >= n_vocab_full) {
+                throw std::runtime_error(format("%s: d2t[%" PRId64 "] = %" PRId64 " out of range [0, %" PRId64 ")",
+                        __func__, i, id, n_vocab_full));
+            }
+            if (seen[id]) {
+                throw std::runtime_error(format("%s: duplicate target token id %" PRId64 " in d2t at index %" PRId64,
+                        __func__, id, i));
+            }
+            seen[id] = 1;
+        }
     }
 
     load_tensors_hadamard();
@@ -2588,9 +2633,54 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
-    ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-        tn, ne, flags);
+
+    // If the GGUF ships a d2t map and this LM head tensor is stored at d2t's draft vocab size,
+    // size it automatically so every architecture supports trimmed output/MTP heads without per-model code.
+    ggml_tensor * t = nullptr;
+    bool d2t_resized = false;
+    if (d2t != nullptr) {
+        const int64_t n_vocab_full  = (int64_t) vocab.n_tokens();
+        const int64_t n_draft_vocab = d2t->ne[0];
+        if ((flags & TENSOR_DUPLICATED) == 0 &&
+                (tn.tensor == LLM_TENSOR_OUTPUT || tn.tensor == LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD)) {
+            if (const ggml_tensor * meta = ml.get_tensor_meta(tn.str().c_str())) {
+                if (ne.size() == 2) {
+                    auto it = ne.begin();
+                    const int64_t d0 = *it++;
+                    const int64_t d1 = *it;
+                    if (d1 >= n_vocab_full && meta->ne[1] == n_draft_vocab) {
+                        t = ml.create_tensor(
+                            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                            tn, { d0, n_draft_vocab }, flags);
+                        d2t_resized = true;
+                    }
+                } else if (ne.size() == 1 && *ne.begin() >= n_vocab_full && meta->ne[0] == n_draft_vocab) {
+                    t = ml.create_tensor(
+                        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                        tn, { n_draft_vocab }, flags);
+                    d2t_resized = true;
+                }
+            }
+        } else if ((flags & TENSOR_DUPLICATED) != 0 && tn.tensor == LLM_TENSOR_TOKEN_EMBD && ne.size() == 2) {
+            // Tied-embedding-only architectures (e.g. gemma, gemma2) load output by duplicating token_embd.
+            // When a trimmed output.weight + d2t is present in the GGUF, delegate to loading output.weight
+            // (so companion output.scale / output.input_scale tensors are picked up too).
+            const auto out_tn = this->tn(LLM_TENSOR_OUTPUT, "weight");
+            if (const ggml_tensor * meta = ml.get_tensor_meta(out_tn.str().c_str())) {
+                auto it = ne.begin();
+                const int64_t d0 = *it++;
+                const int64_t d1 = *it;
+                if (d1 >= n_vocab_full && meta->ne[1] == n_draft_vocab) {
+                    return create_tensor(ml, out_tn, { d0, n_draft_vocab }, flags & ~TENSOR_DUPLICATED);
+                }
+            }
+        }
+    }
+    if (!d2t_resized) {
+        t = ml.create_tensor(
+            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            tn, ne, flags);
+    }
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;

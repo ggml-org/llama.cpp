@@ -41,18 +41,7 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
     const int64_t n_embd_attn_input = 2 * n_embd;
 
-    // Get vocab size from the d2t tensor in the GGUF file (optional - only needed if eagle3 has different vocab_size than target)
-    // d2t: draft to target vocabulary mapping
-    int64_t n_draft_vocab = n_vocab;  // Default: same as target vocab
-    const struct ggml_tensor * d2t_meta = ml->get_tensor_meta("d2t");
-    if (d2t_meta) {
-        n_draft_vocab = d2t_meta->ne[0]; // update draft vocab size
-        d2t = create_tensor(tn(LLM_TENSOR_D2T), {n_draft_vocab}, 0);
-        LLAMA_LOG_INFO("%s: EAGLE3 using d2t mapping (draft_vocab_size = %lld)\n", __func__, (long long)n_draft_vocab);
-    } else {
-        d2t = nullptr; // no d2t, use default vocab size
-        LLAMA_LOG_INFO("%s: EAGLE3 without d2t - sharing same vocab_size with target (vocab_size = %lld)\n", __func__, (long long)n_draft_vocab);
-    }
+    const int64_t n_draft_vocab = d2t ? d2t->ne[0] : n_vocab;
 
     // Feature fusion layer: projects 3 target layers to draft hidden size
     fc = create_tensor(tn(LLM_TENSOR_FC, "weight"), {n_embd_inp, n_embd}, 0);
@@ -292,22 +281,6 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
         output = model_other->output;
     }
     cur = build_lora_mm(output, cur);
-
-    if (model.d2t) {
-        const int64_t n_draft_vocab = cur->ne[0];
-        const int64_t n_outputs     = cur->ne[1];
-        const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();
-
-        GGML_ASSERT(model.d2t->type == GGML_TYPE_I64);
-        GGML_ASSERT(model.d2t->ne[0] == n_draft_vocab);
-
-        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
-        cur = ggml_set_rows(ctx0, logits,
-                ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
-                ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
-        cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
-    }
-
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

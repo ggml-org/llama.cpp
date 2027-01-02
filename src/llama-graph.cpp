@@ -5060,6 +5060,27 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
+ggml_tensor * llm_graph_context::build_d2t_scatter(ggml_tensor * cur, float fill_val) const {
+    GGML_ASSERT(model.d2t != nullptr);
+    const int64_t n_draft_vocab = cur->ne[0];
+    const int64_t n_outputs     = cur->ne[1];
+    const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
+
+    GGML_ASSERT(model.d2t->type == GGML_TYPE_I64 || model.d2t->type == GGML_TYPE_I32);
+    GGML_ASSERT(model.d2t->ne[0] == n_draft_vocab);
+
+    if (cur->type != GGML_TYPE_F32) {
+        cur = ggml_cast(ctx0, cur, GGML_TYPE_F32);
+    }
+
+    ggml_tensor * logits = ggml_fill(ctx0,
+            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), fill_val);
+    cur = ggml_set_rows(ctx0, logits,
+            ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
+            ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+    return ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
+}
+
 void llm_graph_context::build_logits() const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
@@ -5070,6 +5091,14 @@ void llm_graph_context::build_logits() const {
 
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
+        // Universal d2t draft-to-target scatter: runs after build_out_f32() and after any per-model
+        // logit_scale / softcap so OOV entries stay exact -INFINITY across every architecture.
+        if (model.d2t != nullptr &&
+                res->t_logits->ne[0] == model.d2t->ne[0] &&
+                res->t_logits->ne[0] < (int64_t) model.vocab.n_tokens()) {
+            res->t_logits = build_d2t_scatter(res->t_logits, -INFINITY);
+            cb(res->t_logits, "result_output_d2t", -1);
+        }
         ggml_build_forward_expand(gf, res->t_logits);
     }
 }

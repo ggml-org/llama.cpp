@@ -143,7 +143,7 @@ llama_model_moshi::graph::graph(const llm_graph_params & params) : llm_graph_con
 
     // pad the logits of the input-only tokens with -inf
     const int64_t pad = model.tok_embd->ne[1] - model.output->ne[1];
-    if (pad > 0) {
+    if (!model.d2t && pad > 0) {
         ggml_tensor * neg_inf = ggml_scale_bias(ctx0, ggml_view_1d(ctx0, model.output_norm, 1, 0), 0.0f, -INFINITY);
         neg_inf = ggml_repeat_4d(ctx0, neg_inf, pad, cur->ne[1], 1, 1);
         cur = ggml_concat(ctx0, cur, neg_inf, 0);
