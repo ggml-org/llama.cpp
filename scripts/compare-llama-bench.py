@@ -406,7 +406,11 @@ class LlamaBenchDataSQLite3(LlamaBenchData):
                 f"tb.build_commit = '{hexsha8_baseline}'", f"tc.build_commit = '{hexsha8_compare}'",
                 "tb.supported = 1", "tc.supported = 1", "tb.passed = 1", "tc.passed = 1"]  # Only compare successful tests
         )
-        group_order_string = ", ".join([f"tb.{p}" for p in properties])
+        # Keep different metrics separate even when --show omits the operation.
+        group_order_string = ", ".join([f"tb.{p}" for p in properties] + [
+            "tb.flops > 0 AND tc.flops > 0",
+            "tb.bandwidth_gb_s > 0 AND tc.bandwidth_gb_s > 0",
+        ])
         query = (f"SELECT {select_string} FROM {self.table_name} tb JOIN {self.table_name} tc ON {equal_string} "
                  f"GROUP BY {group_order_string} ORDER BY {group_order_string};")
         return self.cursor.execute(query).fetchall()
@@ -845,7 +849,6 @@ if not rows_show:
     sys.exit(1)
 
 table = []
-primary_metric = "FLOPS"  # Default to FLOPS for test-backend-ops
 
 if tool == "llama-bench":
     # For llama-bench, create test names and compare avg_ts values
@@ -865,25 +868,11 @@ if tool == "llama-bench":
         #            VVVVVVVVVVVVV     VVVVVVVVV    VVVVVVVVVVVVVV              VVVVVVV
         table.append(list(row[:-5]) + [test_name] + list(row[-2:]) + [float(row[-1]) / float(row[-2])])
 elif tool == "test-backend-ops":
-    # Determine the primary metric by checking rows until we find one with valid data
-    if rows_show:
-        primary_metric = "FLOPS"  # Default to FLOPS
-        flops_values = []
-
-        # Collect all FLOPS values to determine the best unit
-        for sample_row in rows_show:
-            baseline_flops = float(sample_row[-4])
-            compare_flops = float(sample_row[-3])
-            baseline_bandwidth = float(sample_row[-2])
-
-            if baseline_flops > 0:
-                flops_values.extend([baseline_flops, compare_flops])
-            elif baseline_bandwidth > 0 and not flops_values:
-                primary_metric = "Bandwidth (GB/s)"
-
-        # If we have FLOPS data, determine the appropriate unit
-        if flops_values:
-            primary_metric = get_flops_unit_name(flops_values)
+    flops_values = []
+    for row in rows_show:
+        if row[-4] > 0 and row[-3] > 0:
+            flops_values.extend(row[-4:-2])
+    flops_unit = get_flops_unit_name(flops_values)
 
     # For test-backend-ops, prioritize FLOPS > bandwidth for comparison
     for row in rows_show:
@@ -897,21 +886,24 @@ elif tool == "test-backend-ops":
         if baseline_flops > 0 and compare_flops > 0:
             # Use FLOPS comparison (higher is better)
             speedup = compare_flops / baseline_flops
-            baseline_str = format_flops_for_table(baseline_flops, primary_metric)
-            compare_str = format_flops_for_table(compare_flops, primary_metric)
+            metric = flops_unit
+            baseline_str = format_flops_for_table(baseline_flops, metric)
+            compare_str = format_flops_for_table(compare_flops, metric)
         elif baseline_bandwidth > 0 and compare_bandwidth > 0:
             # Use bandwidth comparison (higher is better)
             speedup = compare_bandwidth / baseline_bandwidth
+            metric = "Bandwidth (GB/s)"
             baseline_str = f"{baseline_bandwidth:.2f}"
             compare_str = f"{compare_bandwidth:.2f}"
         else:
             # Fallback if no valid data is available
+            metric = "N/A"
             baseline_str = "N/A"
             compare_str = "N/A"
             from math import nan
             speedup = nan
 
-        table.append(list(row[:-4]) + [baseline_str, compare_str, speedup])
+        table.append(list(row[:-4]) + [metric, baseline_str, compare_str, speedup])
 else:
     assert False
 
@@ -950,12 +942,12 @@ headers  = [pretty_names.get(p, p) for p in show]
 if tool == "llama-bench":
     headers += ["Test", f"t/s {name_baseline}", f"t/s {name_compare}", "Speedup"]
 elif tool == "test-backend-ops":
-    headers += [f"{primary_metric} {name_baseline}", f"{primary_metric} {name_compare}", "Speedup"]
+    headers += ["Metric", name_baseline, name_compare, "Speedup"]
 else:
     assert False
 
 if known_args.plot:
-    def create_performance_plot(table_data: list[list[str]], headers: list[str], baseline_name: str, compare_name: str, output_file: str, plot_x_param: str, log_scale: bool = False, tool_type: str = "llama-bench", metric_name: str = "t/s"):
+    def create_performance_plot(table_data: list[list[str]], headers: list[str], baseline_name: str, compare_name: str, output_file: str, plot_x_param: str, log_scale: bool = False, tool_type: str = "llama-bench"):
         try:
             import matplotlib
             import matplotlib.pyplot as plt
@@ -964,7 +956,7 @@ if known_args.plot:
             logger.error("matplotlib is required for --plot.")
             raise e
 
-        data_headers = headers[:-4] # Exclude the last 4 columns (Test, baseline t/s, compare t/s, Speedup)
+        data_headers = headers[:-4]  # Exclude the test or metric, both measurements and speedup.
         plot_x_index = None
         plot_x_label = plot_x_param
 
@@ -984,7 +976,10 @@ if known_args.plot:
 
         for i, row in enumerate(table_data):
             group_key_parts = []
-            test_name = row[-4]
+            test_name = row[-4] if tool_type == "llama-bench" else ""
+            y_label = "Tokens per second (t/s)" if tool_type == "llama-bench" else row[-4]
+            if y_label == "N/A":
+                continue
 
             base_test = ""
             x_value = None
@@ -1017,9 +1012,10 @@ if known_args.plot:
                     else:
                         x_value = val
 
-                group_key_parts.append(f"Test={test_name}")
+                if test_name:
+                    group_key_parts.append(f"Test={test_name}")
 
-            group_key = tuple(group_key_parts)
+            group_key = (tuple(group_key_parts), y_label)
 
             if group_key not in grouped_data:
                 grouped_data[group_key] = []
@@ -1054,7 +1050,7 @@ if known_args.plot:
 
         plot_idx = 0
 
-        for group_key, points in grouped_data.items():
+        for (group_key, y_label), points in grouped_data.items():
             if plot_idx >= len(axes):
                 break
             ax = axes[plot_idx]
@@ -1088,14 +1084,6 @@ if known_args.plot:
 
             title = ', '.join(title_parts) if title_parts else "Performance comparison"
 
-            # Determine y-axis label based on tool type
-            if tool_type == "llama-bench":
-                y_label = "Tokens per second (t/s)"
-            elif tool_type == "test-backend-ops":
-                y_label = metric_name
-            else:
-                assert False
-
             ax.set_xlabel(plot_x_label, fontsize=12, fontweight='bold')
             ax.set_ylabel(y_label, fontsize=12, fontweight='bold')
             ax.set_title(title, fontsize=12, fontweight='bold')
@@ -1115,7 +1103,16 @@ if known_args.plot:
         plt.savefig(output_file, dpi=300, bbox_inches='tight')
         plt.close()
 
-    create_performance_plot(table, headers, name_baseline, name_compare, known_args.plot, known_args.plot_x, known_args.plot_log_scale, tool, primary_metric)
+    create_performance_plot(table, headers, name_baseline, name_compare, known_args.plot, known_args.plot_x, known_args.plot_log_scale, tool)
+
+# Keep the compact headers when all rows use the same metric.
+if tool == "test-backend-ops":
+    metrics = {row[-4] for row in table if row[-4] != "N/A"}
+    if len(metrics) == 1:
+        metric = metrics.pop()
+        headers[-4:] = [f"{metric} {name_baseline}", f"{metric} {name_compare}", "Speedup"]
+        for row in table:
+            del row[-4]
 
 print(tabulate( # noqa: NP100
     table,
