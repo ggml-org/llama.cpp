@@ -356,6 +356,20 @@ void mtmd_subcontext::warmup_steps() {
                 batch.entries.push_back(std::move(img));
                 reserve_step(batch, {});
             } break;
+        case PROJECTOR_TYPE_DEEPSEEKVL2:
+            {
+                // get_dummy_batch() is one tile, also reserve the widest row of tiles
+                const int tile_size = model.hparams.image_size;
+                int row_width = tile_size;
+                for (const auto & res : model.hparams.image_res_candidates) {
+                    row_width = std::max(row_width, res.width);
+                }
+                mtmd_image_f32 img;
+                img.set_size({tile_size, row_width}, true, false);
+                mtmd_image_f32_batch batch;
+                batch.entries.push_back(std::move(img));
+                reserve_step(batch, {});
+            } break;
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
             {
                 // one gen-audio step, the input of every gen step
@@ -2521,6 +2535,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_ZONOS3_SPKENC:
         case PROJECTOR_TYPE_FISH_S2_SPKENC:
         case PROJECTOR_TYPE_VOXCPM2_SPKENC:
+        case PROJECTOR_TYPE_DEEPSEEKVL2:
         case PROJECTOR_TYPE_REVERB_SPKENC:
             {
                 // do nothing

@@ -1643,6 +1643,29 @@ static bool make_mmproj_g3(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(TN_IMAGE_SEPERATOR, {hp.n_proj});
                 tm.vision = true;
             } break;
+        case PROJECTOR_TYPE_DEEPSEEKVL2:
+            {
+                // siglip on 384 px tiles, 27x27 patches padded to 28x28 for the 2x2 merge, newline + view separator
+                const uint32_t patch_size = 14;
+                add_vision_kv(w, proj, hp, 384, patch_size);
+                w.kv(KEY_USE_GELU, true);
+                w.kv(KEY_PROJ_SCALE_FACTOR, uint32_t(2));
+                // flat (w, h) pairs, up to 9 tiles, so a row has up to 9 tiles
+                w.kv(KEY_IMAGE_GRID_PINPOINTS, std::vector<int32_t>{
+                    384, 384, 768, 384, 384, 768, 768, 768, 1152, 768, 768, 1152, 1152, 1152, 3456, 384, 384, 3456,
+                });
+                w.tensor(TN_PATCH_EMBD, {patch_size, patch_size, 3, hp.n_embd});
+                w.tensor(TN_PATCH_BIAS, {hp.n_embd});
+                w.tensor(fmt(TN_POS_EMBD, "v"), {hp.n_embd, 27 * 27});
+                add_vit(w, "v", hp.n_layer, hp.n_embd, hp.n_ff, {});
+                w.tensor(fmt(TN_LLAVA_PROJ, 1, "weight"), {4 * hp.n_embd, hp.n_proj});
+                w.tensor(fmt(TN_LLAVA_PROJ, 1, "bias"),   {hp.n_proj});
+                w.tensor(fmt(TN_LLAVA_PROJ, 2, "weight"), {hp.n_proj, hp.n_proj});
+                w.tensor(fmt(TN_LLAVA_PROJ, 2, "bias"),   {hp.n_proj});
+                w.tensor(TN_IMAGE_NEWLINE,   {hp.n_proj});
+                w.tensor(TN_IMAGE_SEPERATOR, {hp.n_proj});
+                tm.vision = true;
+            } break;
         case PROJECTOR_TYPE_DEEPSEEK4V:
         case PROJECTOR_TYPE_DEEPSEEK41V:
             {
@@ -5221,7 +5244,7 @@ int main(int argc, char ** argv) {
             continue;
         }
         tm.test_batch = proj == PROJECTOR_TYPE_INTERNVL;
-        tm.test_batch_shapes = proj == PROJECTOR_TYPE_GEMMA4V || proj == PROJECTOR_TYPE_INTERNVL || proj == PROJECTOR_TYPE_DEEPSEEKOCR || proj == PROJECTOR_TYPE_DEEPSEEKOCR2;
+        tm.test_batch_shapes = proj == PROJECTOR_TYPE_GEMMA4V || proj == PROJECTOR_TYPE_INTERNVL || proj == PROJECTOR_TYPE_DEEPSEEKOCR || proj == PROJECTOR_TYPE_DEEPSEEKOCR2 || proj == PROJECTOR_TYPE_DEEPSEEKVL2;
         tm.test_decode = tm.test_batch || proj == PROJECTOR_TYPE_MLP || proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_QWEN2A;
         printf("%s\n", name.c_str());
         if (!tm.todo.empty() && !run_todo) {

@@ -468,6 +468,75 @@ class DeepseekV2Model(TextModel):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
+@ModelBase.register("DeepseekVLV2ForConditionalGeneration")
+@ModelBase.example("deepseek-community/deepseek-vl2-tiny")
+class DeepseekVLV2VisionModel(MmprojModel):
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.DEEPSEEKVL2)
+        self.gguf_writer.add_vision_attention_layernorm_eps(self.find_vparam(["layer_norm_eps"], optional=True) or 1e-6)
+        self.gguf_writer.add_vision_use_gelu(True)
+        self.gguf_writer.add_vision_projector_scale_factor(self.global_config.get("downsample_ratio", 2))
+        # candidate_resolutions are [width, height] pairs, mtmd reads a flat w, h list
+        self.gguf_writer.add_vision_image_grid_pinpoints([v for w, h in self.preprocessor_config["candidate_resolutions"] for v in (w, h)])
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        if item[0] == "lm_head.weight":
+            return None
+        return super().filter_tensors(item)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith("view_separator"):
+            data_torch = data_torch.unsqueeze(0)
+        if name.endswith("multi_modal_projector.linear_1.weight"):
+            # HF merges each 2x2 patch block with F.unfold, channel = c*4 + ky*2 + kx;
+            # mtmd's patch merge gives channel = ky*2*C + kx*C + c, so reorder the input columns
+            ratio = self.global_config.get("downsample_ratio", 2)
+            n_out, n_in = data_torch.shape
+            data_torch = data_torch.reshape(n_out, n_in // (ratio * ratio), ratio, ratio).permute(0, 2, 3, 1).reshape(n_out, n_in)
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("DeepseekVLV2ForConditionalGeneration")
+@ModelBase.example("deepseek-community/deepseek-vl2-tiny")
+class DeepseekVLV2TextModel(DeepseekV2Model):
+    # the tiny decoder is MHA, the same as DeepSeek-OCR; small and base use MLA
+    model_arch = gguf.MODEL_ARCH.DEEPSEEK2OCR
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.hparams.get("model_type") != "deepseek_ocr2_text":
+            raise NotImplementedError(f"DeepSeek-VL2: text model type {self.hparams.get('model_type')!r} is not supported yet, only the MHA decoder of deepseek-vl2-tiny")
+
+    def set_gguf_parameters(self):
+        layer_types = self.hparams["mlp_layer_types"]
+        n_dense = layer_types.index("sparse") if "sparse" in layer_types else len(layer_types)
+        if any(t != "sparse" for t in layer_types[n_dense:]):
+            raise ValueError(f"DeepSeek-VL2: dense layers must all come first, got mlp_layer_types={layer_types}")
+        self.hparams["first_k_dense_replace"] = n_dense
+        self.hparams["qk_rope_head_dim"] = self.hparams["head_dim"]
+        super().set_gguf_parameters()
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        if item[0].endswith("view_separator"):
+            return None
+        return super().filter_tensors(item)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # experts are stored fused: gate_up_proj [n_expert, 2 * n_ff, n_embd] (gate first) and down_proj [n_expert, n_embd, n_ff]
+        if name.endswith("mlp.experts.gate_up_proj"):
+            gate, up = data_torch.chunk(2, dim=1)
+            yield from super(DeepseekV2Model, self).modify_tensors(gate, f"model.layers.{bid}.mlp.experts.gate_proj.weight", bid)
+            yield from super(DeepseekV2Model, self).modify_tensors(up, f"model.layers.{bid}.mlp.experts.up_proj.weight", bid)
+            return
+        if name.endswith("mlp.experts.down_proj"):
+            yield from super(DeepseekV2Model, self).modify_tensors(data_torch, f"model.layers.{bid}.mlp.experts.down_proj.weight", bid)
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
 @ModelBase.register("DeepseekV32ForCausalLM")
 @ModelBase.example("deepseek-ai/DeepSeek-V3.2-Exp")
 class DeepseekV32Model(DeepseekV2Model):
