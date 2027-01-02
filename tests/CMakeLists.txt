@@ -352,6 +352,12 @@ set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download
 llama_test(test-llama-context  NAME test-llama-context-model  LABEL "model behavior backend"  ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN AND NOT CMAKE_CROSSCOMPILING)
+    llama_test_cmd(${CMAKE_COMMAND} NAME test-cli-verbose-prompt LABEL "main model behavior"
+        ARGS -DCLI=$<TARGET_FILE:llama-cli> -DMODEL=${MODEL_DEST} -P ${CMAKE_CURRENT_SOURCE_DIR}/test-cli-verbose-prompt.cmake)
+    set_tests_properties(test-cli-verbose-prompt PROPERTIES FIXTURES_REQUIRED test-download-model)
+endif()
+
 llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
