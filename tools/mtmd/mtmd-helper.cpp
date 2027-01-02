@@ -582,9 +582,9 @@ static bool is_webp_file(const unsigned char * buf, size_t len) {
 }
 
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
-                                        const mtmd_helper_video_init_params & params);
+                                        const mtmd_helper_video_init_params & params, const char ** err);
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
-                                      const mtmd_helper_video_init_params & params);
+                                      const mtmd_helper_video_init_params & params, const char ** err);
 static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string & id);
 
 static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_context * ctx, const char * fname,
@@ -603,11 +603,11 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         const int sample_rate = mtmd_get_audio_sample_rate(ctx);
         if (sample_rate < 0) {
             LOG_ERR("This model does not support audio input\n");
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, "this model does not support audio input"};
         }
         if (!audio_helpers::decode_audio_from_buf(buf, len, sample_rate, pcmf32, opt.audio_resample_sinc)) {
             LOG_ERR("Unable to read WAV audio file from buffer\n");
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, "failed to decode the audio"};
         }
         // the same file gives other samples with the other resampler
         if (opt.audio_resample_sinc && !id.empty()) {
@@ -615,7 +615,7 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         }
         auto * result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-        return {result, nullptr};
+        return {result, nullptr, nullptr};
     }
 
     // otherwise, we assume it's an image
@@ -623,36 +623,38 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     int ny = 0;
     if (wuffs_image_info_from_memory(buf, len, &nx, &ny) &&
         !validate_image_dimensions(nx, ny)) {
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "the image dimensions are invalid or too large"};
     }
     auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
     if (data) {
         if (!validate_image_dimensions(nx, ny)) {
             wuffs_image_free(data);
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, "the image dimensions are invalid or too large"};
         }
         auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
         wuffs_image_free(data);
-        return {result, nullptr};
+        return {result, nullptr, nullptr};
     }
 
     // Wuffs is built without webp; decode it with the video decoder as a single frame
     if (is_webp_file(buf, len)) {
-        auto * result = decode_still_image(fname, buf, len, placeholder, opt.video_params);
+        const char * err = nullptr;
+        auto * result = decode_still_image(fname, buf, len, placeholder, opt.video_params, &err);
         if (!result) {
             LOG_ERR("%s: failed to decode webp buffer\n", __func__);
-            return {nullptr, nullptr};
+            return {nullptr, nullptr, err};
         }
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-        return {result, nullptr};
+        return {result, nullptr, nullptr};
     }
 
     // last try: load as video
-    auto video_ctx = video_init(ctx, fname, buf, len, opt.video_params);
+    const char * err = nullptr;
+    auto video_ctx = video_init(ctx, fname, buf, len, opt.video_params, &err);
     if (!video_ctx) {
         LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, err};
     }
     mtmd_helper_video_set_id(video_ctx, id); // propagate the hash to the frames
     auto * result = mtmd_bitmap_init_lazy(ctx,
@@ -666,7 +668,7 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
             return ret;
         });
     mtmd_bitmap_set_is_video(result, true);
-    return {result, video_ctx};
+    return {result, video_ctx, nullptr};
 }
 
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder,
@@ -680,13 +682,13 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, NULL, 0);
     if (!wlen) {
         LOG_ERR("Unable to convert filename to UTF-16: %s\n", fname);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to open the file"};
     }
     std::vector<wchar_t> wfname(wlen);
     wlen = MultiByteToWideChar(CP_UTF8, 0, fname, -1, wfname.data(), wlen);
     if (!wlen) {
         LOG_ERR("Unable to convert filename to UTF-16: %s\n", fname);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to open the file"};
     }
     FILE * f = _wfopen(wfname.data(), L"rb");
 #else
@@ -694,7 +696,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
 #endif
     if (!f) {
         LOG_ERR("Unable to open file %s: %s\n", fname, strerror(errno));
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to open the file"};
     }
 
     std::vector<unsigned char> buf;
@@ -705,7 +707,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
     if (file_size < 0) {
         LOG_ERR("Failed to get file size of %s\n", fname);
         fclose(f);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to read the file"};
     }
     buf.resize(file_size);
 
@@ -713,7 +715,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context 
     fclose(f);
     if (n_read != (size_t)file_size) {
         LOG_ERR("Failed to read entire file %s", fname);
-        return {nullptr, nullptr};
+        return {nullptr, nullptr, "unable to read the file"};
     }
 
     return mtmd_helper_bitmap_init_impl(ctx, fname, buf.data(), buf.size(), placeholder, opt);
@@ -1040,15 +1042,25 @@ static const mtmd_helper_video_decoder * video_builtin_decoder() {
 #endif
 }
 
+enum video_open_status {
+    VIDEO_OPEN_OK,
+    VIDEO_OPEN_NO_DECODER,   // MTMD_VIDEO is OFF and no decoder is given
+    VIDEO_OPEN_NO_FFPROBE,   // ffprobe could not be launched
+    VIDEO_OPEN_FAILED,       // the decoder ran but could not read the input
+};
+
 static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const unsigned char * buf, size_t len,
                                                      const mtmd_helper_video_init_params & params,
-                                                     mtmd_helper_video_stream_info & src) {
+                                                     mtmd_helper_video_stream_info & src,
+                                                     video_open_status & status) {
+    status = VIDEO_OPEN_FAILED;
     const mtmd_helper_video_decoder * dec = params.decoder;
     void * user_data = dec ? dec->user_data : nullptr;
     if (!dec) {
         dec = video_builtin_decoder();
         if (!dec) {
             LOG_ERR("%s: video is not supported in this build (MTMD_VIDEO is set to OFF) and no decoder is given\n", __func__);
+            status = VIDEO_OPEN_NO_DECODER;
             return nullptr;
         }
         user_data = const_cast<char *>(params.ffmpeg_bin_dir);
@@ -1063,11 +1075,16 @@ static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const un
     ctx->dec = *dec;
 
     src = {0, 0, 0.0f, -1, -1.0f, 0, 0};
+    g_ffprobe_launch_failed = false;
     ctx->state = ctx->dec.open(user_data, path, buf, len, &src);
     if (!ctx->state || src.width == 0 || src.height == 0 || src.fps <= 0.0f) {
         LOG_ERR("%s: the video decoder failed to open the video\n", __func__);
+        if (g_ffprobe_launch_failed && dec == video_builtin_decoder()) {
+            status = VIDEO_OPEN_NO_FFPROBE;
+        }
         return nullptr;
     }
+    status = VIDEO_OPEN_OK;
     if (params.no_pixel_aspect && src.stored_width > 0 && src.stored_height > 0) {
         src.width  = src.stored_width;
         src.height = src.stored_height;
@@ -1076,13 +1093,20 @@ static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const un
 }
 
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
-                                      const mtmd_helper_video_init_params & params) {
+                                      const mtmd_helper_video_init_params & params, const char ** err) {
     mtmd_helper_video_stream_info src;
-    auto ctx = video_open(path, buf, len, params, src);
+    video_open_status status;
+    auto ctx = video_open(path, buf, len, params, src, status);
     if (!ctx) {
+        switch (status) {
+            case VIDEO_OPEN_NO_DECODER: *err = "unsupported image or audio format (video needs ffmpeg, but this build has no video support)"; break;
+            case VIDEO_OPEN_NO_FFPROBE: *err = "unsupported image or audio format (video needs ffmpeg, but ffprobe could not be run, is ffprobe in PATH?)"; break;
+            default:                    *err = "unsupported or invalid image, audio or video format"; break;
+        }
         return nullptr;
     }
     if (!validate_image_dimensions(src.width, src.height)) {
+        *err = "the video dimensions are invalid or too large";
         return nullptr;
     }
 
@@ -1093,6 +1117,7 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
     ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
     if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
+        *err = "the video decoder could not start decoding the video";
         return nullptr;
     }
     if (!params.no_soundtrack) {
@@ -1103,18 +1128,25 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
 }
 
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
-                                        const mtmd_helper_video_init_params & params) {
+                                        const mtmd_helper_video_init_params & params, const char ** err) {
     // an application's decoder may not read images, prefer the built-in one
     mtmd_helper_video_init_params still_params = params;
     if (video_builtin_decoder()) {
         still_params.decoder = nullptr;
     }
     mtmd_helper_video_stream_info src;
-    auto vctx = video_open(path, buf, len, still_params, src);
+    video_open_status status;
+    auto vctx = video_open(path, buf, len, still_params, src, status);
     if (!vctx) {
+        switch (status) {
+            case VIDEO_OPEN_NO_DECODER: *err = "WebP needs ffmpeg, but this build has no video support (MTMD_VIDEO is OFF)"; break;
+            case VIDEO_OPEN_NO_FFPROBE: *err = "WebP needs ffmpeg, but ffprobe could not be run (is ffprobe in PATH?)"; break;
+            default:                    *err = "ffmpeg could not read the WebP image, it may be corrupt"; break;
+        }
         return nullptr;
     }
     if (!validate_image_dimensions(src.width, src.height)) {
+        *err = "the image dimensions are invalid or too large";
         return nullptr;
     }
     if (placeholder) {
@@ -1123,14 +1155,17 @@ static mtmd_bitmap * decode_still_image(const char * path, const unsigned char *
     // still image: the fps filter would output no frame, so disable it
     vctx->configure({MTMD_VIDEO_TEMPLATE_DEFAULT, 0.0f, 0, 0, 0}, src, 0.0f);
     if (!vctx->start(src, 0.0f)) {
+        *err = "ffmpeg could not decode the WebP image";
         return nullptr;
     }
     vctx->src_alive = true;
     mtmd_bitmap * frame = vctx->read_next_frame();
-    if (frame) {
-        mtmd_bitmap_set_mergeable(frame, false);
-        mtmd_bitmap_set_is_video(frame, false);
+    if (!frame) {
+        *err = "ffmpeg could not decode the WebP image";
+        return nullptr;
     }
+    mtmd_bitmap_set_mergeable(frame, false);
+    mtmd_bitmap_set_is_video(frame, false);
     return frame;
 }
 
@@ -1173,7 +1208,8 @@ int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_h
         params.decoder = nullptr; // see decode_still_image()
     }
     mtmd_helper_video_stream_info src;
-    if (!video_open(nullptr, buf, len, params, src)) {
+    video_open_status status;
+    if (!video_open(nullptr, buf, len, params, src, status)) {
         return 1;
     }
     out->type   = is_webp ? MTMD_HELPER_MEDIA_TYPE_IMAGE : MTMD_HELPER_MEDIA_TYPE_VIDEO;
@@ -1208,14 +1244,16 @@ mtmd_helper_video * mtmd_helper_video_init(
         const mtmd_context * mctx,
         const char * path,
         mtmd_helper_video_init_params params) {
-    return video_init(mctx, path, nullptr, 0, params);
+    const char * err = nullptr;
+    return video_init(mctx, path, nullptr, 0, params, &err);
 }
 
 mtmd_helper_video * mtmd_helper_video_init_from_buf(
         const mtmd_context * mctx,
         const unsigned char * buf, size_t len,
         mtmd_helper_video_init_params params) {
-    return video_init(mctx, nullptr, buf, len, params);
+    const char * err = nullptr;
+    return video_init(mctx, nullptr, buf, len, params, &err);
 }
 
 void mtmd_helper_video_free(mtmd_helper_video * ctx) {

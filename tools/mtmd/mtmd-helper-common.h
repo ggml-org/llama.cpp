@@ -74,6 +74,9 @@ struct mtmd_helper_video_decoder;
 // only with MTMD_VIDEO; the user_data of open() is ffmpeg_bin_dir
 const mtmd_helper_video_decoder * mtmd_helper_video_decoder_ffmpeg();
 
+// true if the last open() of the ffmpeg decoder on this thread could not launch ffprobe
+inline thread_local bool g_ffprobe_launch_failed = false;
+
 //
 // embd batch
 //

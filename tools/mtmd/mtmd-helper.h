@@ -83,11 +83,12 @@ MTMD_API void mtmd_helper_log_set(ggml_log_callback log_callback, void * user_da
 struct mtmd_helper_bitmap_wrapper {
     mtmd_bitmap * bitmap;
     mtmd_helper_video * video_ctx;
+    const char * error; // static string with the failure reason, nullptr on success
 };
 
 // helper function to construct a mtmd_bitmap from a file
 // it calls mtmd_helper_bitmap_init_from_buf() internally
-// returns nullptr on failure
+// on failure, bitmap is nullptr and error has the reason
 // this function is thread-safe
 MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(
                     const mtmd_context * ctx,
@@ -104,7 +105,7 @@ MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(
 //   - for now, video input is only supported via C++ helper functions
 //   - audio files will be auto-detected based on magic bytes
 //   - output bitmap will have SHA-256 hash (hex string) as the ID
-// returns nullptr on failure
+// on failure, bitmap is nullptr and error has the reason
 // this function is thread-safe
 MTMD_API struct mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(
                     const mtmd_context * ctx,

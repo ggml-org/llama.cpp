@@ -985,8 +985,24 @@ MAKE_TEST(test_helper_image_malformed) {
 
     auto result = mtmd_helper_bitmap_init_from_buf(nullptr, truncated_png.data(), truncated_png.size(), false, opt);
     t.assert_true("truncated PNG rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
+    t.assert_true("truncated PNG error", result.error != nullptr && strstr(result.error, "unsupported") != nullptr);
     mtmd_helper_video_free(result.video_ctx);
     mtmd_bitmap_free(result.bitmap);
+}
+
+MAKE_TEST(test_helper_webp_no_ffmpeg) {
+    const std::array<unsigned char, 16> webp = {
+        'R', 'I', 'F', 'F', 0x08, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ',
+    };
+    mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    opt.video_params.ffmpeg_bin_dir = "/nonexistent-mtmd-test-dir";
+
+    auto result = mtmd_helper_bitmap_init_from_buf(nullptr, webp.data(), webp.size(), false, opt);
+    t.assert_true("WebP rejected", result.bitmap == nullptr && result.video_ctx == nullptr);
+    // the reason depends on MTMD_VIDEO
+    const bool has_reason = result.error != nullptr &&
+        (strstr(result.error, "ffprobe could not be run") != nullptr || strstr(result.error, "no video support") != nullptr);
+    t.assert_true("WebP error has the reason", has_reason);
 }
 
 //
