@@ -52,7 +52,6 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr,
         "",
         false,
         attn_mmap_dir,

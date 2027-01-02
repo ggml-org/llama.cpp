@@ -152,11 +152,6 @@ llama_memory_i * llama_model_mistral_large4::create_memory(const llama_memory_pa
     // only "full" layers own an indexer, so the shared layers need no indexer cache
     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return hparams.is_indexer_full(il); };
 
-    // layers without own KV read the MLA cache of their source layer
-    llama_kv_cache::layer_reuse_cb reuse = [&](int32_t il) -> int32_t {
-        return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
-    };
-
     return new llama_kv_cache_dsa(
             *this,
             params.no_alloc,
@@ -171,7 +166,6 @@ llama_memory_i * llama_model_mistral_large4::create_memory(const llama_memory_pa
             hparams.swa_type,
             nullptr,
             filter_lid,
-            reuse,
             cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
 }
 
