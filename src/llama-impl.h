@@ -65,7 +65,9 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
     // the FWHT reads F32 or F16 and writes F32, also with BF16 activations
     if (cur->type == GGML_TYPE_BF16) {
         res = ggml_reshape_2d(ctx, ggml_cast(ctx, cur, GGML_TYPE_F32), n, ggml_nelements(cur)/n);
-    } else if (!ggml_is_contiguous(cur)) {
+    } else if (!ggml_is_contiguous(cur) || (cur->view_src != nullptr && cur->op != GGML_OP_RESHAPE)) {
+        // View ops other than RESHAPE can become contiguous at n_tokens == 1,
+        // flipping this node between CONT and RESHAPE across batches.
         res = ggml_cont_2d(ctx, cur, n, ggml_nelements(cur)/n);
     } else {
         res = ggml_reshape_2d(ctx, cur, n, ggml_nelements(cur)/n);
