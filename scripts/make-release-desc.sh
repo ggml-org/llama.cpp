@@ -1,6 +1,6 @@
 #!/bin/bash
 # Generate the description of a release: the previous release version, the
-# change log and the link to the nightly release corresponding to the commit being released.
+# change log and a note that the nightly binaries of this commit are attached.
 #
 # Usage: make-release-desc.sh <version>
 #   <version>: current release version (v<maj>.<min>.<pat>, the leading v is optional)
@@ -11,8 +11,9 @@
 #
 # The release commit is the commit <version> points at when the tag exists,
 # HEAD otherwise. The nightly release is the b* tag pointing at that commit
-# (release.yml tags the same commit); the link is only generated when that
-# tag exists.
+# (release.yml tags the same commit); the note is only generated when that
+# tag exists. The binaries themselves are copied onto the semver release by
+# scripts/attach-nightly-assets.sh.
 #
 # Env (when running in GitHub Actions):
 #   GITHUB_OUTPUT: previous_tag, changelog_title, changelog, nightly and nightly_tag
@@ -79,7 +80,7 @@ NIGHTLY=""
 if [[ -n "${NIGHTLY_TAG}" ]]; then
     if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
         NIGHTLY_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${NIGHTLY_TAG}"
-        NIGHTLY="**Nightly build:** [${NIGHTLY_TAG}](${NIGHTLY_URL})"
+        NIGHTLY="Prebuilt binaries for this release are attached to this page. They are the nightly build [${NIGHTLY_TAG}](${NIGHTLY_URL}) of the same commit."
         echo "Nightly release: ${NIGHTLY_URL}"
     fi
 else

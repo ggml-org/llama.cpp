@@ -113,13 +113,11 @@ jobs:
           prerelease: false
           # TODO: enrich the body of the release with more information
           body: |
+            ${{ steps.desc.outputs.nightly }}
+
             ## Overview
 
             New version has been released.
-
-            ## Assets
-
-            ${{ steps.desc.outputs.nightly }}
 
             ## More info
 
@@ -145,6 +143,10 @@ jobs:
               name: 'nightly-tag.txt',
               data: await fs.readFileSync('./nightly-tag.txt')
             });
+
+      - name: Attach nightly binaries
+        if: ${{ steps.desc.outputs.nightly_tag != '' }}
+        run: bash scripts/attach-nightly-assets.sh ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '' }} "${{ steps.desc.outputs.nightly_tag }}" "${{ steps.checks.outputs.version }}"
 
       - name: Re-tag container images with release version
         if: ${{ github.event.inputs.dry_run == 'false' && github.event.inputs.require_docker != 'false' && steps.desc.outputs.nightly_tag != '' }}
@@ -186,6 +188,7 @@ jobs:
             echo "Would have created tag: ${{ steps.checks.outputs.version }}"
             if [[ -n "${{ steps.desc.outputs.nightly_tag }}" ]]; then
               echo "Would have uploaded nightly-tag.txt: ${{ steps.desc.outputs.nightly_tag }}"
+              echo "Would have attached the ${{ steps.desc.outputs.nightly_tag }} binaries to this release"
             fi
           else
             echo "::error::Dry run found release check failures. A release tag would not be created."
