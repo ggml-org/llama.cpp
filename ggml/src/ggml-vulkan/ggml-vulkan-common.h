@@ -150,12 +150,14 @@ enum vk_mul_mat_path {
     VK_MUL_MAT_VEC_NC,         // mat-vec, non-contiguous f16 A
     VK_MUL_MAT_SMALL_K,        // few values per dot product (mul_mat_small_k.comp)
     VK_MUL_MAT_VEC_TRANSPOSED, // one output row: B^T*A as a mat-vec
+    VK_MUL_MAT_SMALL_N_INT8_CM2, // int8 matmul for a few columns (mul_mmq_small_n_cm2.comp)
     VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
     VK_MUL_MAT_MAT,            // matmul
 };
 vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
 bool ggml_vk_can_use_mul_mat_small_k(const vk_device & device, const ggml_tensor * dst);
 vk_pipeline ggml_vk_mul_mat_small_k_pipeline(const vk_device & device, const ggml_tensor * dst);
+vk_pipeline ggml_vk_mul_mmq_small_n_pipeline(const vk_device & device, const ggml_tensor * dst);
 bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
 vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y);
 vk_pipeline ggml_vk_mat_vec_p021_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst);
