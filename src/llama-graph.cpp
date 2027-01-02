@@ -4912,7 +4912,7 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
             cur = ggml_sub_inplace(ctx0, cur, kv_pos);
             // d < 0 (key ahead of the query) takes the floor bucket too, like the FA path
             ggml_tensor * neg = ggml_step(ctx0, ggml_neg(ctx0, cur));
-            cur = ggml_clamp_inplace(ctx0, cur, 0.0f, (float) ext);
+            cur = ggml_clamp(ctx0, cur, 0.0f, (float) ext);
             cur = ggml_add(ctx0, cur, ggml_scale(ctx0, neg, (float) ext));
             cur = ggml_cast(ctx0, cur, GGML_TYPE_I32);
             return ggml_reshape_2d(ctx0, cur, kv_pos->ne[0], ubatch.n_tokens);
