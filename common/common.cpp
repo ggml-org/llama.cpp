@@ -1234,14 +1234,27 @@ common_decision_type common_get_decision_type(const struct llama_model * model) 
 common_gguf_info common_get_gguf_info(const std::string & fname) {
     common_gguf_info info;
 
+    std::unique_ptr<FILE, int (*)(FILE *)> file(ggml_fopen(fname.c_str(), "rb"), fclose);
+    if (!file) {
+        return info;
+    }
+
+    // verify magic bytes first to avoid error logs on placeholder or non-GGUF files
+    char magic[4] = {};
+    if (std::fread(magic, 1, sizeof(magic), file.get()) != sizeof(magic) ||
+        std::memcmp(magic, GGUF_MAGIC, sizeof(magic)) != 0) {
+        return info;
+    }
+    std::rewind(file.get());
+
     struct gguf_init_params gguf_params = {
         /* .no_alloc = */ true,
         /* .ctx      = */ nullptr,
     };
 
-    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
+    gguf_context_ptr gguf_ctx(gguf_init_from_file_ptr(file.get(), gguf_params));
     if (!gguf_ctx) {
-        return info; // missing or unreadable file
+        return info;
     }
 
     const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
@@ -1270,6 +1283,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+
+    // architectures that require a target model context (see llama-context.cpp)
+    info.is_draft = (arch == "dflash" || arch == "eagle3" || arch == "gemma4-assistant" || arch == "hy_v4_next_dfly");
 
     return info;
 }
