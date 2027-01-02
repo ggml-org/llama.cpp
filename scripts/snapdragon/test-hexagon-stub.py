@@ -164,6 +164,8 @@ def suite_sweep(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
         ("tight-hw", [arch_bin, "-b", "HTP0", "-a", "^llama$", "-v", "5"], {"GGML_HEXAGON_NHVX": "2", "GGML_HEXAGON_VTCM_SIZE": "3M"}, True, ["hvx 2, hmx 1, vtcm 3 MB"]),
         ("multi-dev", [ops_bin, "support", "-b", "HTP1"], {"GGML_HEXAGON_DEVICES": "HTP0,HTP1"}, False, ["ndev 2", "HTP1"]),
         ("mdev-group", [arch_bin, "-b", "HTP0", "-a", "^llama$"], {"GGML_HEXAGON_DEVICES": "HTP0[0-1]"}, True, ["mdev peers: HTP1:0"]),
+        # no -b, so that test-llama-archs also runs the Meta (-sm tensor) config
+        ("sm-tensor", [arch_bin, "-a", "^llama$"], {"GGML_HEXAGON_DEVICES": "HTP0,HTP1"}, True, ["Meta"]),
         ("no-fusion", [arch_bin, "-b", "HTP0", "-a", "^llama$"], {"GGML_HEXAGON_OPFUSION": "0"}, True, []),
         ("no-lower", [arch_bin, "-b", "HTP0", "-a", "^llama$"], {"GGML_HEXAGON_OPLOWER": "0"}, True, []),
         ("no-repack", [arch_bin, "-b", "HTP0", "-a", "^llama$"], {"GGML_HEXAGON_RT_REPACK": "0"}, True, []),
