@@ -137,6 +137,41 @@ struct llama_grammar_trigger_pattern {
     size_t find(const std::string & input) const;
 };
 
+struct llama_grammar_token_entry {
+    uint64_t ascii_lo;
+    uint64_t ascii_hi;
+    uint32_t cp_offset;
+    uint32_t first_cp;
+    uint32_t partial_value;
+    int8_t   partial_remain;
+    uint8_t  flags;
+};
+
+struct llama_grammar_token_cache {
+    std::vector<uint32_t>                  code_points;
+    std::vector<llama_grammar_token_entry> entries;
+};
+
+struct llama_grammar_reject_level {
+    llama_grammar_stacks  stacks;
+    size_t                i = 0;
+    std::vector<uint32_t> cur;
+    std::vector<uint32_t> rejects;
+};
+
+struct llama_grammar_scratch {
+    llama_grammar_candidates                candidates;
+    std::vector<uint32_t>                   dynamic_cps;
+    std::vector<size_t>                     dynamic_offsets;
+    std::vector<llama_grammar_reject_level> levels;
+
+    llama_grammar_scratch() = default;
+    llama_grammar_scratch(const llama_grammar_scratch &) {}
+    llama_grammar_scratch & operator=(const llama_grammar_scratch &) { return *this; }
+    llama_grammar_scratch(llama_grammar_scratch &&) = default;
+    llama_grammar_scratch & operator=(llama_grammar_scratch &&) = default;
+};
+
 struct llama_grammar {
     // maintain a list of llama_tokens and their positions in the trigger_buffer
     using token_pos = std::pair<llama_token, std::pair<size_t, size_t>>;
@@ -164,6 +199,12 @@ struct llama_grammar {
 
     // token ids named by token rules, as sorted inclusive ranges. char rules never match these tokens.
     std::vector<std::pair<uint32_t, uint32_t>> opaque_tokens;
+
+    // immutable UTF-32 cache for vocab tokens (populated lazily on first apply, shared across clones)
+    std::shared_ptr<const llama_grammar_token_cache> token_cache;
+
+    // reusable per-apply scratch buffers (not copied on clone)
+    llama_grammar_scratch scratch;
 };
 
 //
@@ -193,7 +234,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
 
 // TODO: move the API below as member functions of llama_grammar
 void llama_grammar_apply_impl(
-        const struct llama_grammar & grammar,
+              struct llama_grammar & grammar,
             llama_token_data_array * cur_p);
 
 void llama_grammar_accept_impl(
