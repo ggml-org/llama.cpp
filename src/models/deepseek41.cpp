@@ -1074,6 +1074,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                     inp41_ptr->full_raw_mask->ne[0], n_slice_rows, 1, n_stream);
             ggml_set_input(inp41_ptr->out_raw_mask);
 
+            // the cached masks contain the window mask that is replaced here
+            gather_mask_of.clear();
+
             auto raw_pruned = std::make_unique<llm_graph_input_dsv4_raw>(*inp_dsv4->get_raw());
             raw_pruned->self_attn_mask.raw = inp41_ptr->out_raw_mask;
 
@@ -1131,7 +1134,6 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
                 gather_k_of.clear();
                 gather_sel_of.clear();
-                gather_mask_of.clear();
             }
 
             inp_dsv4 = inp_dsv4_pruned.get();
