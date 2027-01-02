@@ -192,7 +192,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		return message;
 	}
-	async addSystemPrompt(draft?: { message: string; files: ChatUploadedFile[] }): Promise<void> {
+	async addSystemPrompt(draft?: {
+		message: string;
+		files: ChatUploadedFile[];
+	}): Promise<string | undefined> {
 		let activeConv = conversationsStore.activeConversation;
 
 		if (!activeConv) {
@@ -213,12 +216,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			);
 
 			if (existingSystemMessage) {
-				this.pendingEditMessageId = existingSystemMessage.id;
-
 				if (!conversationsStore.activeMessages.some((m) => m.id === existingSystemMessage.id))
 					conversationsStore.activeMessages.unshift(existingSystemMessage);
 
-				return;
+				return existingSystemMessage.id;
 			}
 
 			const am = conversationsStore.activeMessages;
@@ -255,8 +256,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			}
 
 			conversationsStore.activeMessages.unshift(systemMessage);
-			this.pendingEditMessageId = systemMessage.id;
 			conversationsStore.updateConversationTimestamp();
+
+			return systemMessage.id;
 		} catch (error) {
 			console.error('Failed to add system prompt:', error);
 		}
@@ -772,11 +774,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			return;
 		}
 
-		await this.addSystemPrompt();
-
-		const id = this.pendingEditMessageId;
-
-		this.pendingEditMessageId = null;
+		const id = await this.addSystemPrompt();
 
 		if (!id) return;
 
