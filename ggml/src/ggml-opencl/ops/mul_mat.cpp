@@ -1891,7 +1891,7 @@ static bool ggml_cl_mm_f32_f32(ggml_backend_t backend, const ggml_tensor * src0,
     // under-occupied WG at ~2.3% tile utilization. Route to a per-output
     // (m,n) GEMV (64-thread WG, K-split + __local reduce) instead.
     // 2D contiguous, small N + skinny M only. Default on for X2E, GGML_OPENCL_F32_MC=0/1 forces it.
-    // On the X2E the row-shared GEMV also beats the tiled GEMM on wide weights
+    // On the X2E and the X1E the row-shared GEMV also beats the tiled GEMM on wide weights
     // (gemma-4 per-layer projections, M = 2560).
     static const int f32_mc_env = [] {
         const char * env = getenv("GGML_OPENCL_F32_MC");
@@ -1904,12 +1904,13 @@ static bool ggml_cl_mm_f32_f32(ggml_backend_t backend, const ggml_tensor * src0,
         return env && *env ? atoi(env) : -1;
     }();
     const bool f32_mcr = f32_mcr_env >= 0 ? f32_mcr_env != 0 :
-        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X);
+        (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X ||
+         backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E);
     const bool f32_mcr_allowed = f32_mc_env >= 0 ? f32_mc_env != 0 : !adreno_e17_compiler_quirks(backend_ctx);
 
     if (f32_mcr && f32_mcr_allowed && backend_ctx->mul_mat.kernel_gemv_f32_f32_mcr != nullptr &&
         ne11 >= 2 && ne11 <= 8 && ne00 > 0 && ne00 <= INT_MAX && ne01 > 0 &&
-        (ne01 <= 512 || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E) &&
+        (ne01 <= 512 || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E || backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E) &&
         (size_t) ne01 <= SIZE_MAX / 64 && (ne00 % 4 == 0) &&
         ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
         dst->ne[2] == 1 && dst->ne[3] == 1 &&
