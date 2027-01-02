@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <future>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -632,6 +634,54 @@ struct llama_file::impl {
         return alignment;
     }
 
+    void read_raw_parallel(void * ptr, size_t len, size_t offset) {
+#ifndef _WIN32
+        // small chunks in file order, so that the kernel readahead still works
+        constexpr size_t chunk_size  = 4 * 1024 * 1024;
+        constexpr size_t max_threads = 4;
+
+        const size_t n_chunks  = (len + chunk_size - 1) / chunk_size;
+        const size_t n_threads = std::min(max_threads, n_chunks);
+
+        // no parallel reads with direct I/O or with a FILE that has no descriptor
+        const int fd_read = fd == -1 ? fileno(fp) : -1;
+
+        if (fd_read != -1 && n_threads > 1) {
+            std::atomic<size_t> next{0};
+
+            auto worker = [&]() {
+                for (size_t i = next++; i < n_chunks; i = next++) {
+                    const size_t end = std::min(len, (i + 1) * chunk_size);
+                    for (size_t pos = i * chunk_size; pos < end; ) {
+                        const ssize_t ret = pread(fd_read, static_cast<char *>(ptr) + pos, end - pos, offset + pos);
+                        if (ret == -1 && errno == EINTR) {
+                            continue;
+                        }
+                        if (ret == -1) {
+                            throw std::runtime_error(format("read error: %s", strerror(errno)));
+                        }
+                        if (ret == 0) {
+                            throw std::runtime_error("unexpectedly reached end of file");
+                        }
+                        pos += (size_t) ret;
+                    }
+                }
+            };
+
+            std::vector<std::future<void>> workers;
+            for (size_t i = 0; i < n_threads; ++i) {
+                workers.push_back(std::async(std::launch::async, worker));
+            }
+            for (auto & w : workers) {
+                w.get();
+            }
+            return;
+        }
+#endif
+        seek(offset, SEEK_SET);
+        read_raw(ptr, len);
+    }
+
     size_t alignment = 1;
 
     FILE * fp{};
@@ -671,6 +721,7 @@ int llama_file::file_id() const {
 
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
+void llama_file::read_raw_parallel(void * ptr, size_t len, size_t offset) { pimpl->read_raw_parallel(ptr, len, offset); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
