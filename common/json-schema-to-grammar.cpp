@@ -914,6 +914,20 @@ public:
             if (leaves.size() == 1) {
                 return visit(*leaves[0], name);
             }
+            // Preserve the string type when the intersection cannot be represented.
+            bool all_strings = true;
+            for (const auto * leaf : leaves) {
+                if (leaf->kind() != common_chat_schema::KIND_STRING) {
+                    all_strings = false;
+                    break;
+                }
+            }
+
+            if (all_strings) {
+                _warnings.push_back("allOf string intersection is not supported; dropping pattern and length constraints, accepting any string");
+                return _visit_primitive(rule_name, "string");
+            }
+
             bool all_numeric = true;
             bool any_integer = false;
             int64_t lo = std::numeric_limits<int64_t>::min();

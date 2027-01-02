@@ -1590,6 +1590,24 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         ""
     });
 
+    // String intersections must not degrade into objects.
+    test({
+        SUCCESS,
+        "allOf with multiple string patterns",
+        R"""({
+            "type": "string",
+            "allOf": [
+                {"pattern": "^[^\\n\\r]*$"},
+                {"pattern": "^[\\s\\S]{0,300}$"}
+            ]
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "\"" char* "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
     // only the property with the bad pattern degrades
     test({
         SUCCESS,
