@@ -459,6 +459,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+    llama_build_and_test(test-backend-repack.cpp LABEL behavior  LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
