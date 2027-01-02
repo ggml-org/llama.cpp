@@ -959,7 +959,10 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
     // Build the section with markers
     auto tool_calls = tool_choices;
     if (parallel_tool_calls) {
-        tool_calls = tool_calls + zero_or_more(space() + literal(",") + space() + tool_choices);
+        // without an array, calls can also be one object per line (MiniMax-M1)
+        auto separator = array_wrapped ? space() + literal(",") + space()
+                                       : space() + ((literal(",") + space()) | eps());
+        tool_calls = tool_calls + zero_or_more(separator + tool_choices);
     }
 
     if (array_wrapped) {

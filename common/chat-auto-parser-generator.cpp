@@ -469,7 +469,8 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
                                             (format.section_end.empty() ? p.end() : p.literal(format.section_end) + p.space()));
         }
     } else {
-        std::string separator = ", ";  // Default
+        // calls are separated by ", " or by whitespace only (MiniMax-M2)
+        auto separator = p.space() + ((p.literal(",") + p.space()) | p.eps());
 
         if (inputs.parallel_tool_calls) {
             tool_calls = p.trigger_rule("tool-call", format.section_start + p.space() + tool_choice +
