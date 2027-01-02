@@ -3,13 +3,14 @@
 #include "convert.cuh"
 
 struct conv_params {
-    int in_w, in_h;
-    int out_w, out_h;
-    int kernel_w, kernel_h;
-    int stride_x, stride_y;
-    int padding_x, padding_y;
-    int dilation_x, dilation_y;
-    int channels, batches;
+    int    in_w, in_h;
+    int    out_w, out_h;
+    int    kernel_w, kernel_h;
+    int    stride_x, stride_y;
+    int    padding_x, padding_y;
+    int    dilation_x, dilation_y;
+    int    channels, batches;
+    size_t knl_nb0, knl_nb1, knl_nb3;
 };
 
 struct kernel_bounds {
@@ -39,10 +40,6 @@ struct whcn_layout {
         return n * (params.channels * params.in_w * params.in_h) + c * params.in_w * params.in_h + y * params.in_w + x;
     }
 
-    __device__ static int kernel_index(int c, int ky, int kx, const conv_params & params) {
-        return c * params.kernel_h * params.kernel_w + ky * params.kernel_w + kx;
-    }
-
     __device__ static int output_index(int n, int c, int y, int x, const conv_params & params) {
         return n * (params.channels * params.out_w * params.out_h) + c * params.out_w * params.out_h +
                y * params.out_w + x;
@@ -60,10 +57,6 @@ struct whcn_layout {
 struct cwhn_layout {
     __device__ static int input_index(int n, int c, int y, int x, const conv_params & params) {
         return n * (params.channels * params.in_w * params.in_h) + (y * params.in_w + x) * params.channels + c;
-    }
-
-    __device__ static int kernel_index(int c, int ky, int kx, const conv_params & params) {
-        return (ky * params.kernel_w + kx) * params.channels + c;
     }
 
     __device__ static int output_index(int n, int c, int y, int x, const conv_params & params) {
@@ -85,7 +78,8 @@ __global__ void conv2d_dw_kernel(const float * __restrict__ input, const T * __r
                                  const int in_w, const int in_h, const int out_w, const int out_h,
                                  const int kernel_w, const int kernel_h, const int stride_x, const int stride_y,
                                  const int padding_x, const int padding_y, const int dilation_x, const int dilation_y,
-                                 const int channels, const int batches) {
+                                 const int channels, const int batches,
+                                 const size_t knl_nb0, const size_t knl_nb1, const size_t knl_nb3) {
     const int global_idx     = blockIdx.x * blockDim.x + threadIdx.x;
     const int total_elements = batches * channels * out_h * out_w;
 
@@ -94,7 +88,8 @@ __global__ void conv2d_dw_kernel(const float * __restrict__ input, const T * __r
     }
 
     conv_params params = { in_w,     in_h,      out_w,     out_h,      kernel_w,   kernel_h, stride_x,
-                           stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches };
+                           stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches,
+                           knl_nb0,  knl_nb1,   knl_nb3 };
 
     int batch_idx, channel_idx, out_y_idx, out_x_idx;
     Layout::unpack_indices(global_idx, params, batch_idx, channel_idx, out_y_idx, out_x_idx);
@@ -102,14 +97,16 @@ __global__ void conv2d_dw_kernel(const float * __restrict__ input, const T * __r
     float accumulator = 0.0f;
     kernel_bounds bounds = calculate_kernel_bounds(out_x_idx, out_y_idx, params);
 
+    const char * knl_c = (const char *) kernel + channel_idx * params.knl_nb3;
     for (int kern_y = bounds.y_min; kern_y < bounds.y_max; ++kern_y) {
         int in_y_idx = calculate_input_coord(out_y_idx, kern_y, params.stride_y, params.dilation_y, params.padding_y);
+        const char * knl_y = knl_c + kern_y * params.knl_nb1;
 
         for (int kern_x = bounds.x_min; kern_x < bounds.x_max; ++kern_x) {
             int in_x_idx = calculate_input_coord(out_x_idx, kern_x, params.stride_x, params.dilation_x, params.padding_x);
 
             const float input_val  = input[Layout::input_index(batch_idx, channel_idx, in_y_idx, in_x_idx, params)];
-            const T     kernel_val = kernel[Layout::kernel_index(channel_idx, kern_y, kern_x, params)];
+            const T     kernel_val = *(const T *) (knl_y + kern_x * params.knl_nb0);
 
             accumulator += input_val * ggml_cuda_cast<float>(kernel_val);
         }
@@ -145,6 +142,10 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int channels = dst->ne[2];
     const int batches  = dst->ne[3];
 
+    const size_t knl_nb0 = kernel->nb[0];
+    const size_t knl_nb1 = kernel->nb[1];
+    const size_t knl_nb3 = kernel->nb[3];
+
     cudaStream_t st = ctx.stream();
 
     const int total  = batches * channels * out_h * out_w;
@@ -154,21 +155,21 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         if (kernel->type == GGML_TYPE_F16) {
             conv2d_dw_kernel<half, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                 x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+                padding_x, padding_y, dilation_x, dilation_y, channels, batches, knl_nb0, knl_nb1, knl_nb3);
         } else {
             conv2d_dw_kernel<float, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                 x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+                padding_x, padding_y, dilation_x, dilation_y, channels, batches, knl_nb0, knl_nb1, knl_nb3);
         }
     } else if (ggml_is_contiguous_channels(input)) {
         if (kernel->type == GGML_TYPE_F16) {
             conv2d_dw_kernel<half, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                 x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+                padding_x, padding_y, dilation_x, dilation_y, channels, batches, knl_nb0, knl_nb1, knl_nb3);
         } else {
             conv2d_dw_kernel<float, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                 x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-                padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+                padding_x, padding_y, dilation_x, dilation_y, channels, batches, knl_nb0, knl_nb1, knl_nb3);
         }
     } else {
         GGML_ABORT("Unsupported memory layout for conv_2d_dw");
