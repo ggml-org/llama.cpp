@@ -195,6 +195,9 @@ struct llama_hparams {
     llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
     // the size of the sliding window (0 - no SWA)
     uint32_t n_swa = 0;
+    // per-layer window sizes for models whose SWA layers do not share one, 0 -> n_swa
+    // n_swa is then the largest window, which is what the KV cache has to keep
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_swa_impl = {};
 
     // see llama_non_causal_type
     // note: for SWA_FULL, older tokens (outside the current ubatch) are still window-clipped
@@ -492,6 +495,9 @@ struct llama_hparams {
 
     // return true if one of the layers is SWA
     bool is_swa_any() const;
+
+    // window size of a SWA layer
+    uint32_t n_swa_layer(uint32_t il) const;
 
     bool is_swa(uint32_t il) const;
 

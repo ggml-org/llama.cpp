@@ -47,6 +47,14 @@ bool llama_hparams::is_swa_any() const {
     return false;
 }
 
+uint32_t llama_hparams::n_swa_layer(uint32_t il) const {
+    if (il < n_layer_all) {
+        return n_swa_impl[il] > 0 ? n_swa_impl[il] : n_swa;
+    }
+
+    GGML_ABORT("fatal error");
+}
+
 uint32_t llama_hparams::n_head(uint32_t il) const {
     if (il < n_layer_all) {
         return n_head_arr[il];

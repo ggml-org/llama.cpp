@@ -1099,8 +1099,12 @@ class GGUFWriter:
     def add_relative_attn_buckets_count(self, value: int) -> None:
         self.add_uint32(Keys.Attention.REL_BUCKETS_COUNT.format(arch=self.arch), value)
 
-    def add_sliding_window(self, value: int) -> None:
-        self.add_uint32(Keys.Attention.SLIDING_WINDOW.format(arch=self.arch), value)
+    def add_sliding_window(self, value: int | Sequence[int]) -> None:
+        key = Keys.Attention.SLIDING_WINDOW.format(arch=self.arch)
+        if isinstance(value, int):
+            self.add_uint32(key, value)
+        else:
+            self.add_array(key, value)
 
     def add_block_size(self, value: int) -> None:
         self.add_uint32(Keys.LLM.BLOCK_SIZE.format(arch=self.arch), value)

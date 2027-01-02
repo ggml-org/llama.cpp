@@ -290,7 +290,12 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_GATE_LORA_RANK,          hparams.n_lora_gate);
     add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT,  hparams.n_rel_attn_bkts);
     add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,            hparams.rope_pattern, true);
-    add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa);
+    if (*std::max_element(hparams.n_swa_impl.begin(), hparams.n_swa_impl.end()) > 0) {
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, std::vector<uint32_t>(
+                hparams.n_swa_impl.begin(), hparams.n_swa_impl.begin() + hparams.n_layer_all));
+    } else {
+        add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+    }
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         // never collapsed to a scalar: the loaders read a scalar as a period
         add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>(
