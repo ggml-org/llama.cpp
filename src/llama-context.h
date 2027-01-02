@@ -228,6 +228,13 @@ struct llama_context {
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
 
+    // release / restore the MoE expert cache while keeping this context (and its KV) alive
+    bool moe_cache_release();
+    bool moe_cache_restore();
+
+    enum llama_moe_cache_state moe_cache_state() const;
+    size_t moe_cache_size_bytes() const; // device bytes only; 0 when released/disabled
+
     //
     // training
     //
