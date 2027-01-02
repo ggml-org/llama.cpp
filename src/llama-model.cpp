@@ -221,6 +221,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_deepseek4(params);
         case LLM_ARCH_DEEPSEEK41:
             return new llama_model_deepseek41(params);
+        case LLM_ARCH_ERNIE5_5:
+            return new llama_model_ernie5_5(params);
         case LLM_ARCH_XING4_0:
             return new llama_model_xing4_0(params);
         case LLM_ARCH_GLM_LOOP:
@@ -454,7 +456,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
-        (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
+        ud->model->arch == LLM_ARCH_ERNIE5_5 || (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
@@ -492,6 +494,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_q_b_weight ("blk\\.\\d*\\.attn_q_b\\.weight");
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
+    static const std::regex pattern_attn_vha_weight ("blk\\.\\d*\\.attn_vha\\.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
@@ -534,8 +537,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         size_t   rotation; // when assigning tensor slices, rotate how the rounding is done for more even allocation
     };
 
+    // parse a decimal layer index without throwing across the C callback boundary
+    auto parse_layer = [&](size_t begin, size_t end, uint32_t & out) -> bool {
+        if (begin >= end || end > tensor_name.size()) {
+            return false;
+        }
+        const size_t limit = hparams.n_layer_all ? hparams.n_layer_all - 1 : 0;
+        uint64_t val = 0;
+        for (size_t i = begin; i < end; ++i) {
+            if (tensor_name[i] < '0' || tensor_name[i] > '9') {
+                return false;
+            }
+            val = std::min<uint64_t>(val * 10 + uint64_t(tensor_name[i] - '0'), limit);
+        }
+        out = (uint32_t) val;
+        return true;
+    };
+
     auto get_tensor_config_impl = [&](
                 const ggml_backend_meta_split_axis axis, const std::string & suffix = "", const std::string & suffix_fallback = "") -> tensor_config {
+        uint32_t il = 0;
+
         // the layers in a tensor can be inhomogeneous, if the pattern is cleanly divided by the number of GPUs there can be aliasing effects,
         //     count only the same type of previous layers to avoid this
         auto get_il_eff = [&](const size_t il){
@@ -563,14 +585,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return ret;
         };
 
-        uint32_t il;
         std::string prefix;
         size_t rotation;
         if (tensor_name.substr(0, 4) == "blk.") {
             const size_t length_prefix = tensor_name.find('.', 4);
             GGML_ASSERT(length_prefix != std::string::npos);
             prefix = tensor_name.substr(0, length_prefix + 1);
-            il = std::stoull(tensor_name.substr(4, length_prefix));
+            parse_layer(4, length_prefix, il);
             const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
             if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
                 // the assistant reads the KV of the last target layer with own KV and the same SWA type, see get_il_eff_kv
@@ -582,7 +603,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
-            il = std::stoull(tensor_name.substr(layer_index_start + 2));
+            parse_layer(layer_index_start + 2, tensor_name.size(), il);
             prefix = "blk." + std::to_string(il) + ".";
             rotation = get_il_eff_kv(il) % ud->n_devices;
         } else {
@@ -608,11 +629,36 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     std::regex_match(tensor_name, pattern_dsv4_state)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
+            // MLA layers (compression ratio 0) carry a plain output projection instead of the split pair
+            uint32_t layer = 0;
+            const bool is_mla_layer = ud->model->arch == LLM_ARCH_ERNIE5_5 &&
+                tensor_name.rfind("blk.", 0) == 0 &&
+                parse_layer(4, tensor_name.find('.', 4), layer) &&
+                layer < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[layer] == 0;
             if (std::regex_match(tensor_name, pattern_attn_sinks)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output_a.weight");
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output_a.weight", "attn_output.weight");
             }
             if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight");
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight", "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_attn_gate_weight)) {
+                // the MLA gate multiplies the head mix output, which the head reduction leaves mirrored, so it is replicated
+                if (is_mla_layer) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output_a.weight", "attn_output.weight");
+            }
+            // the head mix reduces over the attention heads, so it must split like the head axis of its input
+            if (std::regex_match(tensor_name, pattern_attn_vha_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_sinks.weight");
+            }
+            // the MLA per-head up-projections are batched over heads, so the head batch must match the input heads
+            if (std::regex_match(tensor_name, pattern_attn_kv_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2);
+            }
+            // the MLA output projection consumes the mirrored head mix, so its rows cannot be split
+            if (is_mla_layer && std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             if (std::regex_match(tensor_name, pattern_attn_out_a_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2);
@@ -994,6 +1040,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     // the grouped output projection requires each device to hold whole groups of heads
                     const int64_t n_head_group = hparams.n_head(il) / hparams.dsv4_o_group_count;
                     return {n_head_group * hparams.n_embd_head_k(il)};
+                }
+                if (std::regex_match(tensor_name, pattern_attn_vha_weight)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    // the head mix reduces over the heads, so its rows must split exactly like the heads of its input
+                    return {hparams.n_head(il) / hparams.dsv4_o_group_count};
                 }
                 if (std::regex_match(tensor_name, pattern_attn_out_a_weight)) {
                     GGML_ASSERT(segments.size() == 1);
@@ -3414,7 +3465,7 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here
-    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) {
+    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41 || model->arch == LLM_ARCH_ERNIE5_5) {
         return 0;
     }
     return model->hparams.n_swa;
@@ -3501,6 +3552,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_ERNIE5_5:
         case LLM_ARCH_MUSE_GLIMMER:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_MUSE_SPARK:
