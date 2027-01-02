@@ -468,9 +468,10 @@ static __global__ void quantize_mmq_nvfp4(
 }
 
 // One warp writes one block_fp4_mmq. Four lanes share a scale and pair values i and i + 16 in each byte.
+// scatter: grid over tokens, quantize once, write to all the token's compact rows
 template <typename src_t, bool scatter>
 static __global__ void quantize_mmq_mxfp4(
-        const src_t * x_ptr, const int32_t * ids_ptr, void * vy, const bool use_aligned,
+        const src_t * x_ptr, const int32_t * ids_ptr, void * vy, const bool use_aligned_float8,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int ne1, const uint3 ne2, const int n_expert_used) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -478,10 +479,14 @@ static __global__ void quantize_mmq_mxfp4(
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     block_fp4_mmq * GGML_CUDA_RESTRICT y   = (block_fp4_mmq *) vy;
 
+    const int64_t k_block = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
+    if (k_block * QK_FP4_MMQ >= ne0) {
+        return;
+    }
+
     const int lane = threadIdx.x;
     const int blk  = lane / 4;
     const int sub  = lane % 4;
-    const int64_t k_block = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
     const int64_t i0 = k_block * QK_FP4_MMQ + blk * QK_MXFP4 + sub * 4;
     const int64_t i1 = i0 + QK_MXFP4 / 2;
 
@@ -498,7 +503,7 @@ static __global__ void quantize_mmq_mxfp4(
     const src_t * x_row = x + base_pos;
 
     float4 lo, hi;
-    if (use_aligned && i1 + 3 < ne00) {
+    if (use_aligned_float8 && i1 + 3 < ne00) {
         lo = quantize_load4(x_row + i0, 0);
         hi = quantize_load4(x_row + i1, 0);
     } else {
@@ -515,18 +520,9 @@ static __global__ void quantize_mmq_mxfp4(
     const uint8_t e = compute_e8m0_scale(amax);
     const float inv_s = (amax == 0.0f) ? 0.0f : __frcp_rn(ggml_cuda_e8m0_to_fp32(e));
 
-#if CUDART_VERSION >= 12080
     const __nv_fp4x4_e2m1 q0(make_float4(lo.x * inv_s, hi.x * inv_s, lo.y * inv_s, hi.y * inv_s));
     const __nv_fp4x4_e2m1 q1(make_float4(lo.z * inv_s, hi.z * inv_s, lo.w * inv_s, hi.w * inv_s));
     const uint32_t qs = uint32_t(q0.__x) | (uint32_t(q1.__x) << 16);
-#else
-    const float vals[8] = { lo.x, hi.x, lo.y, hi.y, lo.z, hi.z, lo.w, hi.w };
-    uint32_t qs = 0;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        qs |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k], inv_s)) << (4 * k);
-    }
-#endif // CUDART_VERSION >= 12080
 
     const uint32_t e0 = ggml_cuda_shfl(uint32_t(e), 8 * sub);
     const uint32_t e1 = ggml_cuda_shfl(uint32_t(e), 8 * sub + 4);
@@ -543,7 +539,7 @@ static __global__ void quantize_mmq_mxfp4(
         }
     }
 #else
-    GGML_UNUSED_VARS(x_ptr, ids_ptr, vy, use_aligned, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used);
+    GGML_UNUSED_VARS(x_ptr, ids_ptr, vy, use_aligned_float8, ne00, s01, s02, s03, ne0, ne1, ne2, n_expert_used);
     NO_DEVICE_CODE;
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
 }
@@ -1441,11 +1437,6 @@ void quantize_scatter_mmq_q8_1_cuda(
     });
 }
 
-static int quantize_mmq_mxfp4_nwarps(const int64_t ne0) {
-    GGML_ASSERT(ne0 % QK_FP4_MMQ == 0);
-    return ne0 % (2 * QK_FP4_MMQ) == 0 ? 2 : 1;
-}
-
 // scatter=true reuses the quant kernels: grid over tokens, ids = inverse map (token slot -> compact row)
 template <typename src_t>
 static void quantize_scatter_mmq_fp4_cuda(
@@ -1467,9 +1458,10 @@ static void quantize_scatter_mmq_fp4_cuda(
         }
     } else {
         GGML_ASSERT(type_src0 == GGML_TYPE_MXFP4);
-        const int nwarps = quantize_mmq_mxfp4_nwarps(ne0);
+        GGML_ASSERT(ne0 % QK_FP4_MMQ == 0);
+        constexpr int nwarps = 4;
         const dim3 block_size(WARP_SIZE, nwarps, 1);
-        const dim3 num_blocks(n_tokens, ne0 / QK_FP4_MMQ / nwarps, 1);
+        const dim3 num_blocks(n_tokens, (ne0 / QK_FP4_MMQ + nwarps - 1) / nwarps, 1);
         quantize_mmq_mxfp4<src_t, true><<<num_blocks, block_size, 0, stream>>>(
             x, ids_src1_inv, vy, use_aligned_float8, ne00, /*s01=*/0, /*s02=*/stride_token, /*s03=*/0, ne0, (int) nrows_dst, uint3{}, n_expert_used);
     }
@@ -1506,9 +1498,10 @@ static void quantize_mmq_fp4_cuda(
                 x, ids, vy, scale, ne00, s01, s02, s03, ne0, ne1, ne2, /*n_expert_used=*/0);
         }
     } else {
-        const int nwarps = quantize_mmq_mxfp4_nwarps(ne0);
+        GGML_ASSERT(ne0 % QK_FP4_MMQ == 0);
+        constexpr int nwarps = 4;
         const dim3 block_size(WARP_SIZE, nwarps, 1);
-        const dim3 num_blocks(ne1, ne0 / QK_FP4_MMQ / nwarps, ne2 * ne3);
+        const dim3 num_blocks(ne1, (ne0 / QK_FP4_MMQ + nwarps - 1) / nwarps, ne2 * ne3);
         quantize_mmq_mxfp4<src_t, false><<<num_blocks, block_size, 0, stream>>>(
             x, ids, vy, use_aligned_float8, ne00, s01, s02, s03, ne0, (int) ne1, init_fastdiv_values(ne2), /*n_expert_used=*/0);
     }
