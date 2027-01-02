@@ -21,6 +21,10 @@ def test_slot_save_restore():
     global server
     server.start()
 
+    props = server.make_request("GET", "/props")
+    assert props.status_code == 200
+    assert props.body["slot_save_path"] == server.slot_save_path
+
     # First prompt in slot 1 should be fully processed
     res = server.make_request("POST", "/completion", data={
         "prompt": "What is the capital of France?",
