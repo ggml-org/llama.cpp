@@ -250,6 +250,9 @@ static constexpr __host__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
         if (arch == GGML_CUDA_CC_BLACKWELL) {
             return ggml_cuda_mmvq_get_config_blackwell(type, J, k_mode);
         }
+        if (arch == GGML_CUDA_CC_HOPPER) {
+            return ggml_cuda_mmvq_get_config_hopper(type, J, k_mode);
+        }
         if (arch == GGML_CUDA_CC_ADA_LOVELACE) {
             return ggml_cuda_mmvq_get_config_ada(type, J, k_mode);
         }
@@ -303,6 +306,8 @@ static constexpr __device__ ggml_cuda_mmvq_config ggml_cuda_mmvq_get_config(
     return ggml_cuda_mmvq_get_config_gb10(type, J, k_mode);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
     return ggml_cuda_mmvq_get_config_blackwell(type, J, k_mode);
+#elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_HOPPER
+    return ggml_cuda_mmvq_get_config_hopper(type, J, k_mode);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_ADA_LOVELACE
     return ggml_cuda_mmvq_get_config_ada(type, J, k_mode);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
