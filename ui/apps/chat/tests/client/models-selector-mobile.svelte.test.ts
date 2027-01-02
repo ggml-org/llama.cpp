@@ -1,6 +1,7 @@
 // Guards the phone model picker: the selector serves a phone a bottom sheet with the
 // desktop menu's search and sections, opening on the models in reach when there are any.
 
+import ModelsSelectorWrapper from './components/ModelsSelectorWrapper.svelte';
 import ModelsSelector from '#lib/components/app/models/ModelsSelector/ModelsSelector.svelte';
 import { MODELS_SHEET_TEXT, SETTING_CONFIG_DEFAULT, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ModelNameStyle, ServerRole } from '#lib/enums/index.ts';
@@ -17,18 +18,18 @@ const PHONE = { height: 844, width: 390 };
 const DESKTOP = { height: 900, width: 1280 };
 const option: ModelOption = {
 	capabilities: [],
-	id: 'org/Qwen3-8B:Q4_K_M',
-	model: 'org/Qwen3-8B:Q4_K_M',
-	name: 'Qwen3-8B'
+	id: 'org/Qwen3-8B-Instruct:Q4_K_M',
+	model: 'org/Qwen3-8B-Instruct:Q4_K_M',
+	name: 'Qwen3-8B-Instruct'
 };
 const other: ModelOption = {
 	capabilities: [],
-	id: 'org/Qwen3-8B:Q8_0',
-	model: 'org/Qwen3-8B:Q8_0',
-	name: 'Qwen3-8B-Q8_0'
+	id: 'org/Qwen3-8B-Instruct:Q8_0',
+	model: 'org/Qwen3-8B-Instruct:Q8_0',
+	name: 'Qwen3-8B-Instruct-Q8_0'
 };
 
-describe('model picker drawer on a phone', () => {
+describe('model picker', () => {
 	beforeEach(async () => {
 		serverStore.role = ServerRole.ROUTER;
 		// the two models differ only by their quantization, so its badge tells them apart
@@ -54,11 +55,28 @@ describe('model picker drawer on a phone', () => {
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 	});
 
+	it.each([ServerRole.ROUTER, ServerRole.MODEL])(
+		'updates the desktop variant badge when the name style changes in %s mode',
+		async (role) => {
+			serverStore.role = role;
+			await page.viewport(DESKTOP.width, DESKTOP.height);
+			const screen = render(ModelsSelectorWrapper);
+			const trigger = screen.getByRole('button');
+
+			await expect.element(trigger).toHaveTextContent('Instruct');
+
+			settingsStore.updateConfig(SETTINGS_KEYS.MODEL_NAME_STYLE, ModelNameStyle.SHORT);
+			await expect.element(trigger).not.toHaveTextContent('Instruct');
+			await expect.element(trigger).toHaveTextContent(/Qwen3[- ]8B/);
+		}
+	);
+
 	it("opens on the short view with the chat's model, even with no other in reach", async () => {
 		const screen = render(ModelsSelector);
 
 		// the button wears the chat model's quant, as the setting keeps it
 		await expect.element(screen.getByRole('button', { name: /Q4_K_M/ })).toBeVisible();
+		await expect.element(screen.getByRole('button')).not.toHaveTextContent('Instruct');
 
 		await screen.getByRole('button').click();
 
@@ -68,6 +86,7 @@ describe('model picker drawer on a phone', () => {
 		const sheet = screen.getByRole('dialog');
 
 		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+		await expect.element(sheet.getByText('Instruct')).toBeVisible();
 		await expect.element(sheet.getByText('Q8_0')).not.toBeInTheDocument();
 		await expect.element(screen.getByPlaceholder('Search models')).toBeVisible();
 	});

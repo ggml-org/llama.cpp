@@ -41,7 +41,7 @@
 		/** Bind the menu's open state, so the owner sees the close too. */
 		open?: boolean;
 		showOrgName?: boolean;
-		/** Draft badges on the trigger's model; the list keeps them regardless. */
+		/** Show quantization, drafts and model tags on the trigger. */
 		showTriggerBadges?: boolean;
 		onHighlight?: (id: string | null) => void;
 		onManageModels?: () => void;
@@ -144,7 +144,7 @@
 				draftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
 				hideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
 				hideQuantization={!showTriggerBadges}
-				hideTags
+				hideTags={!showTriggerBadges}
 				modelId={selectedOption.model}
 				showDraftQuant
 			/>
