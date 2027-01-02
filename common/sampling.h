@@ -43,6 +43,9 @@ struct common_sampler * common_sampler_init(
 
 void common_sampler_free(struct common_sampler * gsmpl);
 
+// First token to replay after reset for a text prompt with no gaps.
+size_t common_sampler_prompt_start(const struct common_sampler * gsmpl, size_t n_tokens);
+
 // if is_generated is true, the token is accepted by the sampling chain, the reasoning budget sampler, and the grammar sampler
 void                    common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated);
 void                    common_sampler_reset (struct common_sampler * gsmpl);
