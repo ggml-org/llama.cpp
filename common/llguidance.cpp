@@ -39,7 +39,9 @@ static const char * llama_sampler_llg_name(const llama_sampler * /*smpl*/) {
 static void llama_sampler_llg_accept_impl(llama_sampler * smpl, llama_token token) {
     auto * ctx = (llama_sampler_llg *) smpl->ctx;
     if (ctx->grammar) {
-        llg_matcher_consume_token(ctx->grammar, token);
+        if (llg_matcher_consume_token(ctx->grammar, token) != 0) {
+            LOG_ERR("llg error: %s\n", llg_matcher_get_error(ctx->grammar));
+        }
     }
 }
 
@@ -70,7 +72,9 @@ static void llama_sampler_llg_apply(llama_sampler * smpl, llama_token_data_array
 static void llama_sampler_llg_reset(llama_sampler * smpl) {
     auto * ctx = (llama_sampler_llg *) smpl->ctx;
     if (ctx->grammar) {
-        llg_matcher_reset(ctx->grammar);
+        if (llg_matcher_reset(ctx->grammar) != 0) {
+            LOG_ERR("llg error: %s\n", llg_matcher_get_error(ctx->grammar));
+        }
     }
 }
 
