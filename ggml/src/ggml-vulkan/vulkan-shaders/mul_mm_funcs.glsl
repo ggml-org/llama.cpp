@@ -684,21 +684,27 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     } else if (MmTypeA == GGML_TYPE_TQ1_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
 
-        const uint ib  = idx / 128;                        // 2 values per idx
-        const uint iqs = (idx % 128) * 2;                  // elem 0,2,4..254
+        const uint ib  = idx / 64;                         // 4 values per idx
+        const uint iqs = (idx % 64) * 4;                   // elem 0,4,8..252
 
-        const float d = float(a_tq1_0.data[ib].d);
-        vec2 v;
-        for (uint kk = 0u; kk < 2u; ++kk) {
-            const uint e = iqs + kk;
-            const uint bidx = tq1_0_byte_of(e);
-            const uint qbyte = uint(bidx < 48u ? a_tq1_0.data[ib].qs[bidx]
-                                               : a_tq1_0.data[ib].qh[bidx - 48u]);
-            v[kk] = d * (float(tq1_0_trit(qbyte, tq1_0_digit_of(e))) - 1.0);
+        // 4 consecutive elements share one digit and sit in 4 consecutive packed bytes in all three block regions, so one vector extraction replaces the per-element loop. The block is 54 bytes, so there is no packed-word struct view of it; the bytes are loaded one by one.
+        const uint bidx = tq1_0_byte_of(iqs);
+        const uint t = tq1_0_digit_of(iqs);
+        uvec4 qbytes;
+        if (bidx < 48u) {
+            qbytes = uvec4(uint(a_tq1_0.data[ib].qs[bidx]),     uint(a_tq1_0.data[ib].qs[bidx + 1u]),
+                           uint(a_tq1_0.data[ib].qs[bidx + 2u]), uint(a_tq1_0.data[ib].qs[bidx + 3u]));
+        } else {
+            qbytes = uvec4(uint(a_tq1_0.data[ib].qh[bidx - 48u]), uint(a_tq1_0.data[ib].qh[bidx - 47u]),
+                           uint(a_tq1_0.data[ib].qh[bidx - 46u]), uint(a_tq1_0.data[ib].qh[bidx - 45u]));
         }
 
+        const float d = float(a_tq1_0.data[ib].d);
+        const vec4 v = d * (vec4(tq1_0_trit4(qbytes, t)) - 1.0);
+
         const uint k_pair = row * mm_load_vec_a() / 2;
-        store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+        store_a(col, k_pair,     FLOAT_TYPEV2(v.xy));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
     } else if (MmTypeA == GGML_TYPE_TQ2_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
 
