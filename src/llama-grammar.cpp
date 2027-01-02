@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #define MAX_REPETITION_THRESHOLD 2000
+#define MAX_GRAMMAR_ELEMENTS 1000000
 #define GRAMMAR_RECURSIVE_LIMIT 256
 //
 // helpers
@@ -495,6 +496,12 @@ void llama_grammar_parser::add_rule(uint32_t rule_id, const llama_grammar_rule &
     if (rules.size() <= rule_id) {
         rules.resize(rule_id + 1);
     }
+    const size_t prev_size = rules[rule_id].size();
+    if (rule.size() > MAX_GRAMMAR_ELEMENTS ||
+        total_elements - prev_size > MAX_GRAMMAR_ELEMENTS - rule.size()) {
+        throw std::runtime_error("grammar exceeds maximum allowed number of elements");
+    }
+    total_elements = total_elements - prev_size + rule.size();
     rules[rule_id] = rule;
 }
 
@@ -559,12 +566,21 @@ const char * llama_grammar_parser::parse_sequence(
         uint64_t total_rules = 1; // Start with 1 for the original rule
         if (!no_max && max_times > 0) {
             total_rules = max_times;
-        } else if (min_times > 0) {
-            total_rules = min_times;
+        } else if (no_max) {
+            total_rules = min_times + 1;
         }
 
         if (n_prev_rules * total_rules > MAX_REPETITION_THRESHOLD) {
             throw std::runtime_error("number of rules that are going to be repeated multiplied by the new repetition exceeds sane defaults, please reduce the number of repetitions or rule complexity");
+        }
+
+        const uint64_t n_opt = no_max ? 1 : max_times - min_times;
+        const uint64_t added_to_rule  = (min_times > 0 ? (min_times - 1) * (uint64_t) prev_rule.size() : 0) + (n_opt > 0 ? 1 : 0);
+        const uint64_t added_to_rules = n_opt * ((uint64_t) prev_rule.size() + 3);
+        if (added_to_rule > MAX_GRAMMAR_ELEMENTS ||
+            added_to_rules > MAX_GRAMMAR_ELEMENTS ||
+            (uint64_t) total_elements + (uint64_t) rule.size() + added_to_rule + added_to_rules > MAX_GRAMMAR_ELEMENTS) {
+            throw std::runtime_error("grammar exceeds maximum allowed number of elements, please reduce repetitions or rule complexity");
         }
 
         if (min_times == 0) {
@@ -577,7 +593,6 @@ const char * llama_grammar_parser::parse_sequence(
         }
 
         uint32_t last_rec_rule_id = 0;
-        auto n_opt = no_max ? 1 : max_times - min_times;
 
         llama_grammar_rule rec_rule(prev_rule);
         for (uint64_t i = 0; i < n_opt; i++) {
@@ -790,6 +805,7 @@ bool llama_grammar_parser::parse(const char * src) {
     } catch (const std::exception & err) {
         fprintf(stderr, "%s: error parsing grammar: %s\n\n%s\n", __func__, err.what(), src);
         rules.clear();
+        total_elements = 0;
         return false;
     }
 
