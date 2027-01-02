@@ -13,9 +13,11 @@
 //   EQ_LUT_BANKED: 16 interleaved copies of the codebook (64 KiB). Lane i only reads the banks i%16 and i%16 + 16, the signs are applied after.
 //   EQ_LUT_SIGNED: one table over the whole window (64 KiB). No arithmetic for the signs, but the lanes have bank conflicts.
 //                  25% slower on an RTX 2070 Super, GGML_CUDA_EQ_LUT=signed selects it.
-// Either takes all of the shared memory of a block, so there are few blocks and each does many rows.
+// Either takes all of the shared memory of a block, so there is one block per SM and each does many rows.
 //
-// A warp does EQ_NROWS_WARP rows, a step is 4 blocks of 256 values: lane i has word i%8 of block i/8, that is 32 consecutive values.
+// The rows are in groups of EQ_NROWS_WARP, a step is 4 blocks of 256 values of a group: lane i has word i%8 of block i/8, that is 32 consecutive values.
+// The warps of a block divide the steps of all of its groups evenly, so they all have work for any number of rows.
+// A warp can begin and end inside of a group, the sums of these parts are added at the end.
 
 enum ggml_cuda_eq_lut {
     EQ_LUT_SIGNED = 0,
@@ -253,11 +255,34 @@ static __global__ void mul_mat_eq(
     const int g    = lane % 8;
     const uint32_t * lut = lut_shared;
 
-    // the rows are divided evenly between the blocks
-    const int row_begin = (int64_t) nrows* blockIdx.x     /gridDim.x;
-    const int row_end   = (int64_t) nrows*(blockIdx.x + 1)/gridDim.x;
+    // the groups of rows are divided evenly between the blocks, and their steps between the warps
+    const int64_t ngroups_all = (nrows + EQ_NROWS_WARP - 1)/EQ_NROWS_WARP;
+    const int     group_begin = ngroups_all* blockIdx.x     /gridDim.x;
+    const int     group_end   = ngroups_all*(blockIdx.x + 1)/gridDim.x;
+    const int     nsteps      = (nblocks + 3)/4;
+    const int64_t nunits      = (int64_t) (group_end - group_begin)*nsteps;
+    const int     warp        = threadIdx.x/WARP_SIZE;
+    const int     unit_end    = nunits*(warp + 1)/nwarps;
 
-    for (int row0 = row_begin + threadIdx.x/WARP_SIZE*EQ_NROWS_WARP; row0 < row_end; row0 += nwarps*EQ_NROWS_WARP) {
+    // lane r*ncols + c has the sum for row r and column c
+    const auto store = [&](const int group, const float sum) {
+        const int row = (group_begin + group)*EQ_NROWS_WARP + lane/ncols;
+        if (lane < EQ_NROWS_WARP*ncols && row < nrows) {
+            dst[(lane%ncols)*stride_dst + row] = sum*(scale ? scale[(int64_t) row*stride_scale] : 1.0f);
+        }
+    };
+
+    // sums of the group that an earlier warp began, and of the group that a later warp ends
+    float sum_head = 0.0f;
+    float sum_tail = 0.0f;
+
+    for (int unit = nunits*warp/nwarps; unit < unit_end; ) {
+        const int group      = unit/nsteps;
+        const int step_begin = unit - group*nsteps;
+        const int step_end   = min(nsteps, step_begin + unit_end - unit);
+        const int row0       = (group_begin + group)*EQ_NROWS_WARP;
+        unit += step_end - step_begin;
+
         const uint8_t * w_row[EQ_NROWS_WARP];
         float res[EQ_NROWS_WARP][ncols];
 #pragma unroll
@@ -273,7 +298,7 @@ static __global__ void mul_mat_eq(
         eq_bank_raw<planes0> next0[EQ_NROWS_WARP];
         eq_bank_raw<planes1> next1[EQ_NROWS_WARP];
         const auto load = [&](const int b) {
-            if (b < nblocks) {
+            if (b < min(nblocks, 4*step_end)) {
 #pragma unroll
                 for (int r = 0; r < EQ_NROWS_WARP; ++r) {
                     eq_load_bank<planes0, aligned>(next0[r], w_row[r] + (int64_t) b*bs, g);
@@ -284,9 +309,9 @@ static __global__ void mul_mat_eq(
             }
         };
 
-        int b = lane/8;
+        int b = 4*step_begin + lane/8;
         load(b);
-        for (int step = 0; step < nblocks; step += 4, b += 4) {
+        for (int step = step_begin; step < step_end; ++step, b += 4) {
             eq_bank_raw<planes0> cur0[EQ_NROWS_WARP];
             eq_bank_raw<planes1> cur1[EQ_NROWS_WARP];
 #pragma unroll
@@ -334,16 +359,37 @@ static __global__ void mul_mat_eq(
             }
         }
 
+        float sum = 0.0f;
 #pragma unroll
         for (int r = 0; r < EQ_NROWS_WARP; ++r) {
 #pragma unroll
             for (int c = 0; c < ncols; ++c) {
-                const float sum = warp_reduce_sum(res[r][c]);
-                if (lane == 0 && row0 + r < row_end) {
-                    dst[c*stride_dst + row0 + r] = sum*(scale ? scale[(int64_t) (row0 + r)*stride_scale] : 1.0f);
-                }
+                const float sum_rc = warp_reduce_sum(res[r][c]);
+                sum = lane == r*ncols + c ? sum_rc : sum;
             }
         }
+        if (step_begin > 0) {
+            sum_head = sum;
+        } else if (step_end < nsteps) {
+            sum_tail = sum;
+        } else {
+            store(group, sum);
+        }
+    }
+
+    // the lookups are done: the shared memory takes the heads, the warp that began a group adds them to its tail
+    __syncthreads();
+    float * heads = (float *) lut_shared;
+    heads[threadIdx.x] = sum_head;
+    __syncthreads();
+
+    const int unit_begin = nunits*warp/nwarps;
+    const int group_last = (unit_end - 1)/nsteps;
+    if (unit_begin < unit_end && unit_end % nsteps != 0 && group_last*nsteps >= unit_begin) {
+        for (int i = warp + 1; i < nwarps && nunits*i/nwarps < (int64_t) (group_last + 1)*nsteps; ++i) {
+            sum_tail += heads[i*WARP_SIZE + lane];
+        }
+        store(group_last, sum_tail);
     }
 }
 
@@ -436,8 +482,7 @@ void ggml_cuda_mul_mat_eq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     args.stride_w     = src0->nb[1];
     args.stride_dst   = dst->ne[0];
     args.stride_scale = scale && ggml_nelements(scale) > 1 ? 1 : 0;
-    constexpr int nrows_block = EQ_NTHREADS/WARP_SIZE*EQ_NROWS_WARP;
-    args.grid         = (int) std::min<int64_t>(nsm, (src0->ne[1] + nrows_block - 1)/nrows_block);
+    args.grid         = (int) std::min<int64_t>(nsm, (src0->ne[1] + EQ_NROWS_WARP - 1)/EQ_NROWS_WARP);
 
     const ggml_cuda_eq_lut lut_type = eq_get_lut_type();
 
