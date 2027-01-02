@@ -1637,6 +1637,24 @@ static void test_filters(testing & t) {
         "255 255 255 1099511627775"
     );
 
+    test_template(t, "numeric filters with digit separators",
+        "{{ '1_024'|int }} {{ '1_024.5'|float }} {{ '1_2.5'|int }} {{ '1e1_0'|int }}",
+        json::object(),
+        "1024 1024.5 12 10000000000"
+    );
+
+    test_template(t, "int with digit separators and base prefixes",
+        "{{ '0xFF_FF'|int(base=16) }} {{ '-0b_1_0'|int(base=0) }} {{ '0o_17'|int(base=8) }}",
+        json::object(),
+        "65535 -2 15"
+    );
+
+    test_template(t, "numeric filters reject misplaced separators",
+        "{{ '1__2'|int(7) }} {{ '0_x10'|int(7, base=0) }} {{ '1_e2'|float(7) }} {{ '1._2'|float(7) }}",
+        json::object(),
+        "7 7 7 7"
+    );
+
     test_template(t, "int from float string",
         "{{ '42.9'|int }} {{ '-42.9'|int }} {{ '1e3'|int }} {{ '1.5e2'|int }} {{ '10000000000.0'|int }}",
         json::object(),
