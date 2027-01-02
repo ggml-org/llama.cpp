@@ -5341,6 +5341,11 @@ struct ggml_tensor * ggml_pad_ext_circular(
         int                  lp3,
         int                  rp3
         ) {
+    GGML_ASSERT(a->ne[0] > 0 || (int64_t) lp0 + rp0 == 0);
+    GGML_ASSERT(a->ne[1] > 0 || (int64_t) lp1 + rp1 == 0);
+    GGML_ASSERT(a->ne[2] > 0 || (int64_t) lp2 + rp2 == 0);
+    GGML_ASSERT(a->ne[3] > 0 || (int64_t) lp3 + rp3 == 0);
+
     struct ggml_tensor * result = ggml_pad_ext(ctx, a, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3);
     ggml_set_op_params_i32(result, 8, 1); // circular
     return result;

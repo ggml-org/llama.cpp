@@ -446,6 +446,8 @@ void add_eval_cases_recurrent(test_cases_t & test_cases);
 void add_eval_cases_fusion   (test_cases_t & test_cases);
 void add_eval_cases_other    (test_cases_t & test_cases);
 
+int test_pad_ext_construction(const char * test, int axis);
+
 void add_perf_cases_gemm     (test_cases_t & test_cases);
 void add_perf_cases_conv     (test_cases_t & test_cases);
 void add_perf_cases_attention(test_cases_t & test_cases);
