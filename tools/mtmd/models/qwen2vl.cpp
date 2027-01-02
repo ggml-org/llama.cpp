@@ -10,6 +10,26 @@ ggml_cgraph * mtmd_graph_qwen2vl::build() {
     const int n_pos            = n_patches;
     const int num_position_ids = n_pos * 4; // m-rope requires 4 dim per position
 
+    std::vector<std::pair<int, int>> window_runs;
+    if (use_window_attn) {
+        const int merge_ratio = 2;
+        const int window_size = hparams.attn_window_size > 0 ? hparams.attn_window_size : 112;
+        const int grid_window = window_size / patch_size / merge_ratio;
+        GGML_ASSERT(grid_window > 0);
+        const int pw = n_patches_x / merge_ratio;
+        const int ph = n_patches_y / merge_ratio;
+        for (int y = 0; y < ph; y += grid_window) {
+            for (int x = 0; x < pw; x += grid_window) {
+                const int len = std::min(grid_window, ph - y) * std::min(grid_window, pw - x) * merge_ratio * merge_ratio;
+                if (!window_runs.empty() && window_runs.back().first == len) {
+                    window_runs.back().second++;
+                } else {
+                    window_runs.emplace_back(len, 1);
+                }
+            }
+        }
+    }
+
     norm_type norm_t = proj_type == PROJECTOR_TYPE_QWEN25VL
         ? NORM_TYPE_RMS // qwen 2.5 vl
         : NORM_TYPE_NORMAL; // qwen 2 vl
@@ -34,7 +54,6 @@ ggml_cgraph * mtmd_graph_qwen2vl::build() {
     }
 
     ggml_tensor * inpL           = inp;
-    ggml_tensor * window_mask    = nullptr;
     ggml_tensor * window_idx     = nullptr;
     ggml_tensor * inv_window_idx = nullptr;
 
@@ -52,8 +71,6 @@ ggml_cgraph * mtmd_graph_qwen2vl::build() {
         inv_window_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos / 4);
         ggml_set_name(inv_window_idx, "inv_window_idx");
         ggml_set_input(inv_window_idx);
-        // mask for window attention
-        window_mask = build_inp_attn_mask(n_pos, n_pos);
 
         // inpL shape: [n_embd, n_patches_x * n_patches_y, batch_size]
         GGML_ASSERT(batch_size == 1);
@@ -101,10 +118,41 @@ ggml_cgraph * mtmd_graph_qwen2vl::build() {
             cb(Qcur, "Qcur_rope", il);
             cb(Kcur, "Kcur_rope", il);
 
-            ggml_tensor * attn_mask = full_attn ? nullptr : window_mask;
-
-            cur = build_attn(layer.o_w, layer.o_b,
-                Qcur, Kcur, Vcur, attn_mask, kq_scale, il);
+            if (use_window_attn && !full_attn) {
+                if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
+                    Kcur = ggml_cast(ctx0, Kcur, GGML_TYPE_F16);
+                    Vcur = ggml_cast(ctx0, Vcur, GGML_TYPE_F16);
+                }
+                std::vector<ggml_tensor *> outputs;
+                int offset = 0;
+                for (const auto & run : window_runs) {
+                    auto view = [&](ggml_tensor * t) {
+                        return ggml_view_4d(ctx0, t, d_head, n_head, run.first, run.second,
+                            t->nb[1], t->nb[2], t->nb[2] * run.first, t->nb[2] * offset);
+                    };
+                    outputs.push_back(build_attn(nullptr, nullptr,
+                        view(Qcur), view(Kcur), view(Vcur), nullptr, kq_scale, il));
+                    offset += run.first * run.second;
+                }
+                GGML_ASSERT(offset == n_patches);
+                ggml_tensor * joined = outputs.front();
+                if (outputs.size() > 1) {
+                    joined = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_patches);
+                    size_t offset_bytes = 0;
+                    for (ggml_tensor * output : outputs) {
+                        joined = ggml_set_2d_inplace(ctx0, joined, output, joined->nb[1], offset_bytes);
+                        offset_bytes += ggml_nbytes(output);
+                    }
+                    GGML_ASSERT(offset_bytes == ggml_nbytes(joined));
+                }
+                cur = build_mm(layer.o_w, joined);
+                if (layer.o_b) {
+                    cur = ggml_add(ctx0, cur, layer.o_b);
+                }
+            } else {
+                cur = build_attn(layer.o_w, layer.o_b,
+                    Qcur, Kcur, Vcur, nullptr, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
         }
 
