@@ -2162,8 +2162,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
 
     const uint32_t BM = warptile[1];
     const uint32_t BN = warptile[2];
-    // mul_mmq.comp: BK_STEP=1 for MUL_MAT_ID, 4 otherwise.
-    const uint32_t BK_STEP = mul_mat_id ? 1u : 4u;
+    // mul_mmq.comp: BK_STEP=1 for MUL_MAT_ID, 2 for Q5_K/Q6_K, 4 otherwise.
+    const uint32_t BK_STEP = mul_mat_id ? 1u : (src0_type == GGML_TYPE_Q5_K || src0_type == GGML_TYPE_Q6_K) ? 2u : 4u;
 
     const uint32_t buf_a_size = BM * BK_STEP * block_a_size;
     const uint32_t buf_b_size = BN * BK_STEP * block_b_size;
@@ -2336,6 +2336,29 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type 
         }
     }
     if (!device->coopmat_support) {
+        if (is_int && device->architecture == AMD_RDNA2 && device->integer_dot_product) {
+            // Q4_0 stays on the medium tile on RDNA 2.
+            switch (type) {
+                case GGML_TYPE_COUNT: // Shader setup has no source type.
+                case GGML_TYPE_Q2_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_MXFP4:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ4_XS:
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ3_S:
+                    return true;
+                default:
+                    return false;
+            }
+        }
         return false;
     }
     // AMD proprietary drivers before 2.0.416 (Adrenalin 26.10.1) run the large coopmat matmul tile much slower than the medium one.
@@ -2686,11 +2709,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 l_warptile_mmq = { 256, 128, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
                 l_warptile_mmq_int = l_warptile_mmq_int_k = { 256, 128, 128, 32, 64, 64, 2, 4, 4, 1, 64 };
             }
-        } else if (device->vendor_id == VK_VENDOR_ID_AMD && ggml_vk_amd_large_tile_supported(device)) {
-            // This is intentionally using tx_m values, slight performance increase
-            l_warptile = { 256, 128, 128, 16, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
-            l_warptile_mmq = l_warptile_mmq_int = { 256, 128, 128, 32, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
-            l_warptile_mmq_int_k = { 256, 128, 128, 32, mm_warp_16, 64, 1, 4, 2, 1, mm_warp_16 };
+        } else if (device->vendor_id == VK_VENDOR_ID_AMD && ggml_vk_amd_large_tile_supported(device, GGML_TYPE_COUNT, true)) {
+            if (device->coopmat_support) {
+                // This is intentionally using tx_m values, slight performance increase
+                l_warptile = { 256, 128, 128, 16, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
+                l_warptile_mmq = l_warptile_mmq_int = { 256, 128, 128, 32, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
+                l_warptile_mmq_int_k = { 256, 128, 128, 32, mm_warp_16, 64, 1, 4, 2, 1, mm_warp_16 };
+            } else {
+                l_warptile_mmq_int   = { 256, 128,  64, 32, 32, 32, 2, 2, 2, 1, 32 };
+                l_warptile_mmq_int_k = { 256, 128, 128, 32, 32, 64, 1, 4, 2, 1, 32 };
+            }
         } else if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && device->coopmat_support) {
             m_warptile     = { 64, 64, 64, 16, 64, 64, 1, tm_l, tn_l, tk_l, 64 };
             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
@@ -3354,8 +3382,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mm_pipelines(key, tc, name, shaders, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
         }
     };
+    const std::array<uint32_t, 3> l_mmq_int_wg_denoms = { l_warptile_mmq_int[1], l_warptile_mmq_int[2], 1 };
     auto create_mmq_int = [&]() {
-        std::vector<vk_tile_config> tc_mmq_int = {{s_warptile_mmq_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int, l_mmq_wg_denoms, l_align}};
+        std::vector<vk_tile_config> tc_mmq_int = {{s_warptile_mmq_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int, l_mmq_int_wg_denoms, l_align}};
         std::vector<vk_tile_config> tc_mmq_int_k = {{s_warptile_mmq_int_k, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int_k, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int_k, l_mmq_wg_denoms, l_align}};
         sg_create_mmq({GGML_TYPE_Q2_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q2_0_q8_1", MATMUL_SHADERS(matmul_q2_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_q4_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
@@ -3923,7 +3952,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             sg_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_f8_e4m3_f32", MATMUL_SHADERS(matmul_f8_e4m3_f32_fp32), sizeof(vk_mat_mat_push_constants), 3);
 
             if (device->integer_dot_product) {
-                std::vector<vk_tile_config> tc_mmq_int = {{s_warptile_mmq_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int, l_mmq_wg_denoms, l_align}};
+                std::vector<vk_tile_config> tc_mmq_int = {{s_warptile_mmq_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int, l_mmq_int_wg_denoms, l_align}};
                 std::vector<vk_tile_config> tc_mmq_int_k = {{s_warptile_mmq_int_k, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int_k, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int_k, l_mmq_wg_denoms, l_align}};
                 sg_create_mmq({GGML_TYPE_Q2_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q2_0_q8_1", MATMUL_SHADERS(matmul_q2_0_q8_1_fp32), sizeof(vk_mat_mat_push_constants), 3);
                 sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_q4_0_q8_1_fp32), sizeof(vk_mat_mat_push_constants), 3);
@@ -7913,7 +7942,7 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
         return 1;
     }
 
-    const bool rdna = ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4;
+    const bool rdna = ctx->device->architecture == AMD_RDNA2 || ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4;
     uint32_t split_k = narrow_n && ctx->device->shader_core_count == 0 ? narrow_max_split_k : 1u;
     if ((narrow_n || rdna) && ctx->device->shader_core_count != 0 && k >= 2048 && n <= 32) {
         // Small n gives too few workgroups to hide latency, aim for 8 per CU.
@@ -7940,7 +7969,9 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
                 split_k = core_count / (m_tiles * n_tiles);
             } else if (m_tiles * n_tiles <= core_count * 2 / 3) {
                 split_k = 3;
-            } else if ((ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4) &&
+            } else if (ctx->device->architecture == AMD_RDNA2 && m_tiles * n_tiles <= ctx->device->shader_core_count) {
+                split_k = k >= 4096 ? 3 : 2;
+            } else if (rdna &&
                        m_tiles * n_tiles > ctx->device->shader_core_count &&
                        m_tiles * n_tiles <= ctx->device->shader_core_count * 4 / 3) {
                 // two waves, the second one at most 1/3 full

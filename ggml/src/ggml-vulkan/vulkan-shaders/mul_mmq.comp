@@ -266,7 +266,7 @@ void main() {
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint cr = 0; cr < TM; cr++) {
                     const uint reg_ib = wsir * TM + cr;
-                    const uint buf_ib = warp_r * WM + wsir * WSUBM + tiwr * TM + cr;
+                    const uint buf_ib = warp_r * WM + wsir * WSUBM + cr * (WSUBM / TM) + tiwr;
 
                     block_a_to_registers(reg_ib, k_step * BM + buf_ib);
                 }
@@ -274,7 +274,7 @@ void main() {
 
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                    const uint ib = k_step * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
+                    const uint ib = k_step * BN + warp_c * WN + wsic * WSUBN + cc * (WSUBN / TN) + tiwc;
                     block_b_to_registers(ib);
 
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
@@ -302,24 +302,26 @@ void main() {
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
         [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
 
-            const uint dr_warp = dr + wsir * WSUBM + tiwr * TM;
-            const uint dc_warp = dc + wsic * WSUBN + tiwc * TN;
+            const uint dr_warp = dr + wsir * WSUBM + tiwr;
+            const uint dc_warp = dc + wsic * WSUBN + tiwc;
             [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                const uint dc_idx = dc_warp + cc * (WSUBN / TN);
 #ifdef MUL_MAT_ID
-                const uint row_i = dc_warp + cc;
-                if (row_i >= _ne1) break;
+                const uint row_i = dc_idx;
+                if (row_i >= _ne1) continue;
 
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
 #endif // MUL_MAT_ID
                 [[unroll]] for (uint cr = 0; cr < TM; cr++) {
+                    const uint dr_idx = dr_warp + cr * (WSUBM / TM);
                     const uint sums_idx = (wsic * TN + cc) * WMITER * TM + wsir * TM + cr;
 #ifdef MUL_MAT_ID
-                    if (dr_warp + cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = FLOAT_TO_D(apply_weight_scale(sums[sums_idx].x, dr_warp + cr, expert_idx));
+                    if (dr_idx < p.M) {
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_idx] = FLOAT_TO_D(apply_weight_scale(sums[sums_idx].x, dr_idx, expert_idx));
                     }
 #else
-                    if (dr_warp + cr < p.M && dc_warp + cc < p.N) {
-                        data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + cr] = FLOAT_TO_D(apply_weight_scale(sums[sums_idx].x, dr_warp + cr, 0));
+                    if (dr_idx < p.M && dc_idx < p.N) {
+                        data_d[offsets + dc_idx * p.stride_d + dr_idx] = FLOAT_TO_D(apply_weight_scale(sums[sums_idx].x, dr_idx, 0));
                     }
 #endif // MUL_MAT_ID
                 }
