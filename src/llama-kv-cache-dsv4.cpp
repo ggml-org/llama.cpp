@@ -1648,12 +1648,17 @@ ggml_tensor * llama_kv_cache_dsv4_comp_context::get_k(ggml_context * ctx0, int32
 
 ggml_tensor * llama_kv_cache_dsv4_comp_context::get_k_rows(ggml_context * ctx0, int32_t il) const {
     ggml_tensor * k = get_kv()->get_k_storage(il);
+    if (k->ne[2] == 1) {
+        return k;
+    }
     return ggml_reshape_2d(ctx0, k, k->ne[0], ggml_nelements(k)/k->ne[0]);
 }
 
 ggml_tensor * llama_kv_cache_dsv4_comp_context::cpy_k(ggml_context * ctx0, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
     ggml_tensor * k = get_k_rows(ctx0, il);
-    k_cur = ggml_reshape_2d(ctx0, k_cur, k->ne[0], ggml_nelements(k_cur)/k->ne[0]);
+    GGML_ASSERT(ggml_is_contiguous(k_cur));
+    // as llama_kv_cache::cpy_k: backends fuse ROPE + VIEW + SET_ROWS
+    k_cur = ggml_view_2d(ctx0, k_cur, k->ne[0], ggml_nelements(k_cur)/k->ne[0], ggml_row_size(k_cur->type, k->ne[0]), 0);
     return ggml_set_rows(ctx0, k, k_cur, k_idxs);
 }
 
