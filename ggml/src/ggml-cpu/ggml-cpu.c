@@ -1570,7 +1570,8 @@ UseGgmlGemm2:;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
         // dot kernels can handle 1 row and col at a time, but mmla kernels can process 2 rows and cols
-        int64_t num_rows_per_vec_dot = vec_dot_num_rows;
+        // Reference results should not depend on how many rows are evaluated together.
+        int64_t num_rows_per_vec_dot = params->use_ref ? 1 : vec_dot_num_rows;
 
         // these checks are needed to avoid crossing dim1 boundaries
         // can be optimized, but the logic would become more complicated, so keeping it like this for simplicity

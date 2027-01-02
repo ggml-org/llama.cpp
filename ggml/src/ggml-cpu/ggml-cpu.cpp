@@ -7,6 +7,8 @@
 #include "amx/amx.h"
 
 #include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -223,13 +225,15 @@ ggml_backend_t ggml_backend_cpu_init(void) {
         return NULL;
     }
 
+    const char * use_ref = std::getenv("GGML_CPU_USE_REF");
+
     ctx->n_threads           = GGML_DEFAULT_N_THREADS;
     ctx->threadpool          = NULL;
     ctx->work_data           = NULL;
     ctx->work_size           = 0;
     ctx->abort_callback      = NULL;
     ctx->abort_callback_data = NULL;
-    ctx->use_ref             = false;
+    ctx->use_ref             = use_ref != nullptr && std::strcmp(use_ref, "1") == 0;
 
     ggml_backend_t cpu_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cpu_guid(),
