@@ -206,6 +206,7 @@ struct ffmpeg_video {
                 subprocess_option_search_user_path | subprocess_option_inherit_environment,
                 &probe_sp.proc) != 0) {
             LOG_ERR("%s: failed to launch ffprobe\n", __func__);
+            g_ffprobe_launch_failed = true;
             return false;
         }
         probe_sp.created = true;

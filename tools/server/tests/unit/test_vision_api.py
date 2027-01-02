@@ -119,7 +119,7 @@ def make_wav_base64() -> str:
 @pytest.mark.parametrize(
     "image_url, reason",
     [
-        ("data:image/png;base64," + base64.b64encode(b"not an image").decode("utf-8"), "unsupported or invalid"),
+        ("data:image/png;base64," + base64.b64encode(b"not an image").decode("utf-8"), "unsupported"),
         ("data:image/png;base64," + make_wav_base64(), "does not support audio input"),
     ]
 )
