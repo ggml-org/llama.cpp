@@ -43,7 +43,7 @@ void ggml_cl_upscale(ggml_backend_t backend, const ggml_tensor * src0, ggml_tens
 
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
-    const int mode_flags        = (ggml_scale_mode) ggml_get_op_params_i32(dst, 0);
+    const int mode_flags        = ggml_get_op_params_i32(dst, 0);
     const ggml_scale_mode mode  = (ggml_scale_mode) (mode_flags & 0xFF);
     cl_kernel kernel = nullptr;
 
