@@ -401,9 +401,33 @@ static value tojson(const func_args & args) {
     return res;
 }
 
-static value & get_attribute_part(const value & val, const value & attr, value & default_val) {
+static value get_string_index(const string & str, int64_t index, const value & default_val) {
+    if (index < 0) {
+        for (const auto & part : str.parts) {
+            index += static_cast<int64_t>(utf8_length(part.val));
+        }
+        if (index < 0) {
+            return default_val;
+        }
+    }
+
+    // Keep the mark of the part that contains the selected character.
+    for (const auto & part : str.parts) {
+        for (size_t pos = 0; pos < part.val.size();) {
+            const size_t size = utf8_char_size(part.val, pos);
+            if (index == 0) {
+                return mk_val<value_string>(string(part.val.substr(pos, size), part.mark));
+            }
+            --index;
+            pos += size;
+        }
+    }
+    return default_val;
+}
+
+static value get_attribute_part(const value & val, const value & attr, value & default_val) {
     if (!attr->is_undefined()) {
-        if (is_val<value_array>(val)) {
+        if (is_val<value_array>(val) || is_val<value_string>(val)) {
             value idx = attr;
 
             if (is_val<value_string>(attr)) {
@@ -417,6 +441,12 @@ static value & get_attribute_part(const value & val, const value & attr, value &
                 }
             }
 
+            if (is_val<value_string>(val)) {
+                if (!is_val<value_int>(idx) && !is_val<value_bool>(idx)) {
+                    return default_val;
+                }
+                return get_string_index(cast_val<value_string>(val)->val_str, idx->as_int(), default_val);
+            }
             return val->at(idx, default_val);
         } else if (is_val<value_object>(val)) {
             return val->at(attr, default_val);
