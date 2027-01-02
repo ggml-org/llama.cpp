@@ -247,6 +247,19 @@ static value test_compare_fn(const func_args & args) {
     return mk_val<value_bool>(value_compare(args.get_pos(0), args.get_pos(1), op));
 }
 
+template<bool upper>
+static value test_case_fn(const func_args & args) {
+    args.ensure_count(1, 1);
+    auto val = args.get_pos(0);
+    if (val->is_undefined()) {
+        return mk_val<value_bool>(false);
+    }
+    auto check = [](const string & s) {
+        return upper ? s.is_uppercase() : s.is_lowercase();
+    };
+    return mk_val<value_bool>(is_val<value_string>(val) ? check(cast_val<value_string>(val)->val_str) : check(val->as_string()));
+}
+
 static void append_codepoint_as_ascii_json_escape(std::string & out, uint32_t codepoint) {
     auto append_u16 = [&out](uint32_t value) {
         char buf[8];
@@ -668,14 +681,8 @@ const func_builtins & global_builtins() {
         {"test_is_iterable", test_type_fn<value_object, value_array, value_string, value_undefined>},
         {"test_is_sequence", test_type_fn<value_object, value_array, value_string, value_undefined>},
         {"test_is_mapping", test_type_fn<value_object>},
-        {"test_is_lower", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            return mk_val<value_bool>(cast_val<value_string>(args.get_pos(0))->val_str.is_lowercase());
-        }},
-        {"test_is_upper", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            return mk_val<value_bool>(cast_val<value_string>(args.get_pos(0))->val_str.is_uppercase());
-        }},
+        {"test_is_lower", test_case_fn<false>},
+        {"test_is_upper", test_case_fn<true>},
         {"test_is_none", test_type_fn<value_none>},
         {"test_is_defined", [](const func_args & args) -> value {
             args.ensure_count(1);
