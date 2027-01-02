@@ -10,6 +10,20 @@ static inline float ggml_zdnn_fattn_mask_value(ggml_fp16_t m) {
     return std::max(GGML_FP16_TO_FP32(m), -65504.0f);
 }
 
+// K or V values too large for FP16 are infinity in the KV cache, which zDNN fails to convert
+static void ggml_zdnn_fattn_load_kv(zdnn_ztensor & ztensor, ggml_fp16_t * host, int64_t n) {
+    if (zdnn_transform_ztensor(&ztensor, host) == ZDNN_OK) {
+        return;
+    }
+
+    for (int64_t i = 0; i < n; i++) {
+        if ((host[i] & 0x7fff) == 0x7c00) {
+            host[i]--; // +-infinity to +-65504
+        }
+    }
+    ZDNN_CHECK(zdnn_transform_ztensor(&ztensor, host));
+}
+
 bool ggml_zdnn_supports_flash_attn_ext(const ggml_backend_zdnn_device_context * ctx_dev, const ggml_tensor * op) {
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * k    = op->src[1];
@@ -115,8 +129,8 @@ static void ggml_zdnn_fattn_tile(ggml_backend_zdnn_context * ctx, const ggml_ten
     ggml_zdnn_init_scratch_ztensor_dlf16(&v_pre_tfm_desc, &v_tfm_desc, &v_ztensor, v_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&v_tfm_desc)));
     ggml_zdnn_init_scratch_ztensor_dlf16(&o_pre_tfm_desc, &o_tfm_desc, &o_ztensor, o_ztensor_alloc.alloc(ctx->pool, zdnn_getsize_ztensor(&o_tfm_desc)));
 
-    ZDNN_CHECK(zdnn_transform_ztensor(&k_ztensor, k_host));
-    ZDNN_CHECK(zdnn_transform_ztensor(&v_ztensor, v_host));
+    ggml_zdnn_fattn_load_kv(k_ztensor, k_host, n_head_kv*n_kv*d_k);
+    ggml_zdnn_fattn_load_kv(v_ztensor, v_host, n_head_kv*n_kv*d_v);
 
     ggml_zdnn_pool_alloc<uint8_t> softmax_save_area(ctx->pool, ZDNN_SOFTMAX_SAVEAREA_SIZE);
 
