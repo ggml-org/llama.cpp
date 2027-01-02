@@ -499,6 +499,56 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+// IQ2_XXS flips the least important element of an 8-element group to negative to make the
+// number of negative signs even, and make_qp_quants() then receives that negative value (#36390).
+// The indices stored there have to stay in [0, nmax] instead of wrapping into uint8_t.
+static int test_quantize_iq2_xxs_odd_sign(bool verbose) {
+    const int64_t n = 256;
+    const float a = 1.0f; // 8-element group with one negative value
+    const float b = 4.0f; // other 24 values of the same 32-element group
+    const float c = 0.1f; // remaining 7 groups
+
+    std::vector<float> x(n), imatrix(n);
+    for (int64_t i = 0; i < n; i++) {
+        if (i < 8) {
+            x[i] = i == 0 ? -a : a;
+            imatrix[i] = 0.001f;
+        } else if (i < 32) {
+            x[i] = b;
+            imatrix[i] = 0.1f;
+        } else {
+            x[i] = c;
+            imatrix[i] = 1.0f;
+        }
+    }
+
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_IQ2_XXS, n));
+    std::vector<float> out(n);
+
+    ggml_quantize_init(GGML_TYPE_IQ2_XXS);
+    ggml_quantize_chunk(GGML_TYPE_IQ2_XXS, x.data(), q.data(), 0, 1, n, imatrix.data());
+    ggml_get_type_traits(GGML_TYPE_IQ2_XXS)->to_float(q.data(), out.data(), n);
+
+    double se = 0.0, wse = 0.0, sw = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        const double diff = (double) x[i] - out[i];
+        se  += diff * diff;
+        wse += imatrix[i] * diff * diff;
+        sw  += imatrix[i];
+    }
+    const float rmse  = std::sqrt(se / n);
+    const float wrmse = std::sqrt(wse / sw);
+
+    // clamped indices: ~0.43 unweighted / ~0.15 weighted; wrapped indices gave ~0.66 / ~0.33
+    const bool failed = !(rmse < 0.55f && wrmse < 0.25f);
+    if (failed || verbose) {
+        printf("%5s odd-sign group quantization error: %s (rmse=%f wrmse=%f)\n",
+               ggml_type_name(GGML_TYPE_IQ2_XXS), RESULT_STR[failed], rmse, wrmse);
+    }
+
+    return failed;
+}
+
 // Weights that are already ternary with one scale per 128 elements must survive a
 // PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
 static int test_ptq1_0_roundtrip(bool verbose) {
@@ -583,6 +633,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_f8_e4m3(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
+    num_failed += test_quantize_iq2_xxs_odd_sign(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
 

@@ -1084,6 +1084,7 @@ static float make_qkx3_quants(int n, int nmax, const float * GGML_RESTRICT x, co
 }
 
 static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint8_t * GGML_RESTRICT L, const float * quant_weights) {
+    GGML_ASSERT(quant_weights);
     float max = 0;
     for (int i = 0; i < n; ++i) {
         max = MAX(max, x[i]);
@@ -1094,7 +1095,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
     }
     float iscale = nmax / max;
     for (int i = 0; i < n; ++i) {
-        L[i] = nearest_int(iscale * x[i]);
+        L[i] = MAX(0, MIN(nmax, nearest_int(iscale * x[i])));
     }
     float scale = 1/iscale;
     float best_mse = 0;
@@ -1110,7 +1111,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
         float mse = 0;
         for (int i = 0; i < n; ++i) {
             int l = nearest_int(iscale_is*x[i]);
-            l = MIN(nmax, l);
+            l = MAX(0, MIN(nmax, l));
             float diff = x[i] - scale_is*l;
             float w = quant_weights[i];
             mse += w*diff*diff;
@@ -1124,7 +1125,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
     float suml2 = 0;
     for (int i = 0; i < n; ++i) {
         int l = nearest_int(iscale * x[i]);
-        l = MIN(nmax, l);
+        l = MAX(0, MIN(nmax, l));
         L[i] = l;
         float w = quant_weights[i];
         sumlx += w*x[i]*l;
@@ -1138,7 +1139,7 @@ static float make_qp_quants(int n, int nmax, const float * GGML_RESTRICT x, uint
             float sl2 = suml2 - w*L[i]*L[i];
             if (slx > 0 && sl2 > 0) {
                 int new_l = nearest_int(x[i] * sl2 / slx);
-                new_l = MIN(nmax, new_l);
+                new_l = MAX(0, MIN(nmax, new_l));
                 if (new_l != L[i]) {
                     slx += w*x[i]*new_l;
                     sl2 += w*new_l*new_l;
