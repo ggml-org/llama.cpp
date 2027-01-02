@@ -2515,6 +2515,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     }
 
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 17, {2, 2}, {2, 1}, true, true));
+    // sizes that are not a multiple of the SIMD width or of the row tiling
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 83, 11, 37, {2, 1}, {1, 1}));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 83, 11, 37, {2, 1}, {1, 1}, true));
     // a transposed b with one column (k = 1) or one row (n = 1) has equal strides
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 1, {2, 2}, {2, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 1, 17, {2, 2}, {2, 1}, true));
@@ -2659,6 +2662,12 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 2880, bs, 2880));
             }
+        }
+    }
+
+    for (int64_t m : {64, 256, 1024}) {
+        for (bool trans_b : {false, true}) {
+            test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, m, 128, 128, {1, 1}, {1, 1}, trans_b));
         }
     }
 }
