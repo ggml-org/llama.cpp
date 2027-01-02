@@ -1235,6 +1235,22 @@ struct llama_model_olmoe : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_olmicro : public llama_model_base {
+    llama_model_olmicro(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    memory_layers get_memory_layers(const llama_memory_params &, const llama_cparams &) const override { return get_memory_layers_trunk(); }
+
+    struct graph : public llm_build_delta_net_base {
+        graph(const llm_graph_params & params);
+
+        ggml_tensor * build_attn_layer(llm_graph_input_attn_kv * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_gdn_layer(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_muse_spark : public llama_model_base {
     llama_model_muse_spark(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
