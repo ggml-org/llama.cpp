@@ -4070,8 +4070,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // TODO: extend support like so:
             //return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op->src[1]);
             return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
-        case GGML_OP_SUM:
-            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguously_allocated(op->src[0]);
+        case GGML_OP_SUM: {
+            const ggml_tensor * src0 = op->src[0];
+            if (src0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            // fastdiv adds two 32-bit values before shifting. Keep the index below 2^31.
+            return ggml_is_contiguously_allocated(src0) ||
+                   (ggml_nelements(src0) <= INT_MAX && src0->view_offs % sizeof(float) == 0 &&
+                    src0->nb[0] % sizeof(float) == 0 && ggml_cuda_is_aligned(src0, sizeof(float)));
+        }
         case GGML_OP_TOP_K:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[0] <= INT_MAX;
         case GGML_OP_ARGSORT:
