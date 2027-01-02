@@ -2071,6 +2071,62 @@ static void test_convert_responses_to_chatcmpl() {
         assert_equals(std::string("You are a helpful assistant."), sys_msg.at("content").get<std::string>());
     }
 
+    // A named standalone output is external context, even before the first user turn.
+    {
+        const json input = json::parse(R"({
+            "input": [
+                {"type": "function_call_output", "namespace": "agent", "name": "ide_context", "output": "open file"},
+                {"type": "message", "role": "user", "content": "Hi"},
+                {"type": "function_call_output", "name": "notifications", "call_id": null,
+                 "output": [{"type": "input_text", "text": "notification"}]},
+                {"type": "function_call_output", "name": "other", "call_id": "", "output": "standalone output"},
+                {"type": "function_call", "name": "paired", "call_id": "call_paired", "arguments": "{}"},
+                {"type": "function_call_output", "name": "paired", "call_id": "call_paired",
+                 "output": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}
+            ]
+        })");
+
+        const json result = server_chat_convert_responses_to_chatcmpl(input);
+        const auto & messages = result.at("messages");
+        assert_equals((size_t)6, messages.size());
+        assert_equals(std::string("agent"), messages[0].at("namespace").get<std::string>());
+        assert_equals(std::string("tool"), messages[0].at("role").get<std::string>());
+        assert_equals(std::string("ide_context"), messages[0].at("name").get<std::string>());
+        assert_equals(false, messages[0].contains("tool_call_id"));
+        assert_equals(std::string("open file"), messages[0].at("content").get<std::string>());
+        assert_equals(std::string("user"), messages[1].at("role").get<std::string>());
+        assert_equals(std::string("notifications"), messages[2].at("name").get<std::string>());
+        assert_equals(std::string("text"), messages[2].at("content")[0].at("type").get<std::string>());
+        assert_equals(false, messages[2].contains("tool_call_id"));
+        assert_equals(std::string("other"), messages[3].at("name").get<std::string>());
+        assert_equals(false, messages[3].contains("tool_call_id"));
+        assert_equals(std::string("call_paired"), messages[4].at("tool_calls")[0].at("id").get<std::string>());
+        assert_equals(std::string("call_paired"), messages[5].at("tool_call_id").get<std::string>());
+        assert_equals(false, messages[5].contains("name"));
+        const auto & image = messages[5].at("content")[0].at("image_url");
+        assert_equals(std::string("data:image/png;base64,AAAA"), image.at("url").get<std::string>());
+    }
+
+    // Reject unidentifiable results and malformed IDs, even if a name is present.
+    {
+        const json items = json::parse(R"([
+            {"type": "function_call_output", "output": "no name"},
+            {"type": "function_call_output", "call_id": "", "output": "empty id without a name"},
+            {"type": "function_call_output", "name": "", "call_id": null, "output": "empty name"},
+            {"type": "function_call_output", "name": 123, "output": "invalid name"},
+            {"type": "function_call_output", "name": "notifications", "call_id": 42, "output": "invalid id"}
+        ])");
+        for (const json & item : items) {
+            bool threw = false;
+            try {
+                server_chat_convert_responses_to_chatcmpl({{"input", json::array({item})}});
+            } catch (const std::invalid_argument &) {
+                threw = true;
+            }
+            assert_equals(true, threw);
+        }
+    }
+
     // Test with max_output_tokens conversion
     {
         json input = json::parse(R"({
