@@ -18,14 +18,22 @@ static int ggml_hrx_mul_mat_weight_type(ggml_type type) {
         case GGML_TYPE_F16:    return 1;
         case GGML_TYPE_Q4_0:   return 2;
         case GGML_TYPE_BF16:   return 3;
+        case GGML_TYPE_Q8_0:   return 4;
+        case GGML_TYPE_Q5_K:   return 5;
+        case GGML_TYPE_Q6_K:   return 6;
+        case GGML_TYPE_Q4_K:   return 7;
         default:               return -1;
     }
 }
 
-// The blocks of Q4_0 have only 2-byte alignment.
+// The blocks of Q4_0, Q8_0 and Q6_K have only 2-byte alignment.
 static size_t ggml_hrx_mul_mat_weight_unit(ggml_type type) {
     switch (type) {
-        case GGML_TYPE_Q4_0:   return 2;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:   return 4;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q6_K:   return 2;
         default:               return ggml_type_size(type);
     }
 }
@@ -96,6 +104,10 @@ static bool ggml_hrx_mul_mat_use_wmma(const ggml_tensor * node, const ggml_tenso
     switch (w->type) {
         case GGML_TYPE_F16:
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_0:
             break;
         default:
             return false;
