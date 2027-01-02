@@ -55,6 +55,9 @@ class BertModel(TextModel):
         yield self.format_tensor_name(gguf.MODEL_TENSOR.DENSE_2_OUT), weight
 
     def set_vocab(self):
+        if self._is_vocab_xlmroberta():
+            return self._xlmroberta_set_vocab(whitespace_split=True)
+
         tokens, toktypes, tokpre = self.get_vocab_base()
         self.vocab_size = len(tokens)
 
@@ -119,6 +122,38 @@ class BertModel(TextModel):
 
         yield from super().modify_tensors(data_torch, name, bid)
 
+    def _is_vocab_xlmroberta(self) -> bool:
+        # reject the known tokenizer layouts that _xlmroberta_set_vocab would export with wrong token ids
+        tokenizer_path = self.dir_model / "tokenizer.json"
+        if not tokenizer_path.is_file():
+            return False
+        with open(tokenizer_path, "r", encoding="utf-8") as f:
+            tokenizer = json.load(f)
+        if tokenizer["model"].get("type") != "Unigram":
+            return False
+
+        # CamemBERT is also Unigram, but its special tokens have a different layout
+        vocab = [token for token, _ in tokenizer["model"]["vocab"]]
+        special_tokens = ["<s>", "<pad>", "</s>", "<unk>"]
+        if vocab[:4] != special_tokens or len(vocab) > self.hparams["vocab_size"]:
+            return False
+        if any(token["content"] not in (*special_tokens, "<mask>") or token["id"] >= len(vocab) for token in tokenizer["added_tokens"]):
+            return False
+
+        spm_path = self.dir_model / "sentencepiece.bpe.model"
+        if spm_path.is_file():
+            from sentencepiece import SentencePieceProcessor
+            spm = SentencePieceProcessor()
+            spm.LoadFromFile(str(spm_path))
+            return vocab[4:spm.vocab_size() + 1] == [spm.IdToPiece(i) for i in range(3, spm.vocab_size())]
+
+        pre_tokenizers = (tokenizer["pre_tokenizer"] or {}).get("pretokenizers", [])
+        if [p["type"] for p in pre_tokenizers] != ["WhitespaceSplit", "Metaspace"]:
+            return False
+        metaspace = pre_tokenizers[1]
+        prepend_scheme = metaspace.get("prepend_scheme", "always" if metaspace.get("add_prefix_space") else "never")
+        return (tokenizer["normalizer"] or {}).get("type") == "Precompiled" and metaspace["replacement"] == "\u2581" and prepend_scheme == "always"
+
     def _xlmroberta_tokenizer_init(self) -> None:
         # we need the pad_token_id to know how to chop down position_embd matrix
         if (pad_token_id := self.hparams.get("pad_token_id")) is not None:
@@ -128,7 +163,7 @@ class BertModel(TextModel):
         else:
             self._position_offset = None
 
-    def _xlmroberta_set_vocab(self) -> None:
+    def _xlmroberta_set_vocab(self, whitespace_split: bool = False) -> None:
         # to avoid TypeError: Descriptors cannot be created directly
         # exception when importing sentencepiece_model_pb2
         os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
@@ -158,8 +193,9 @@ class BertModel(TextModel):
                 with open(tokenizer_config_path, "r", encoding="utf-8") as fp:
                     tokenizer_config_json = json.load(fp)
 
-            add_prefix = tokenizer.add_prefix_space
-            remove_whitespaces = tokenizer.clean_up_tokenization_spaces
+            # the tokenizer class attributes can disagree with tokenizer.json
+            add_prefix = whitespace_split or tokenizer.add_prefix_space
+            remove_whitespaces = whitespace_split or tokenizer.clean_up_tokenization_spaces
             precompiled_charsmap = b64decode(tokenizer_json["normalizer"]["precompiled_charsmap"])
 
             vocab_size = max(self.hparams.get("vocab_size", 0), tokenizer.vocab_size)
