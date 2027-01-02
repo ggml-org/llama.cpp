@@ -586,6 +586,16 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
         while (gqa_ratio > ncols2 && ncols2 < ncols2_max) {
             ncols2 *= 2;
         }
+        // If the batch fills all tiles, use the ncols2 with the least head padding, a tie goes to the larger ncols2.
+        // The sparse variants only exist for ncols2 == 8.
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && ncols2_max == 8 && Q->ne[1] % 32 == 0 && ggml_get_op_params_i32(dst, 4) == 0) {
+            const int ncols2_min = Q->ne[0] == 80 ? 4 : 2; // Gap in the compiled ncols2 values.
+            for (int n = 4; n >= ncols2_min; n /= 2) {
+                if (GGML_PAD(gqa_ratio, n) < GGML_PAD(gqa_ratio, ncols2)) {
+                    ncols2 = n;
+                }
+            }
+        }
     }
     if (Q->ne[0] == 80 && ncols2 == 2) { // Gap in the compiled ncols2 values.
         return 1;
