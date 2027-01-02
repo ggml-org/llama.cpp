@@ -399,6 +399,35 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
         acc0 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(x + i))), _mm512_loadu_ps(y + i), acc0);
     }
     sumf = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3)));
+#elif defined(__k1om__)
+    // KNC: 16 values a pass; x is widened from F16 while it is loaded ({float16} up-conversion).
+    if (n >= 16) {
+        float acc[16] __attribute__((aligned(64)));
+        const int64_t nb = n / 16;
+        __asm__ __volatile__ (
+            "vpxord\t%%zmm0,\t%%zmm0,\t%%zmm0\n\t"                  // the sums
+            "mov\t%[X],\t%%r8\n\t"
+            "mov\t%[Y],\t%%r9\n\t"
+            "mov\t%[NB],\t%%r10\n\t"
+            "1:\n\t"
+            "vloadunpacklps\t(%%r8)%{float16%},\t%%zmm1\n\t"        // 16 values of x, f16 -> f32, at any alignment
+            "vloadunpackhps\t64(%%r8)%{float16%},\t%%zmm1\n\t"
+            "vloadunpacklps\t(%%r9),\t%%zmm2\n\t"                   // 16 values of y, at any alignment
+            "vloadunpackhps\t64(%%r9),\t%%zmm2\n\t"
+            "vfmadd231ps\t%%zmm2,\t%%zmm1,\t%%zmm0\n\t"            // sums += x*y
+            "add\t$32,\t%%r8\n\t"
+            "add\t$64,\t%%r9\n\t"
+            "dec\t%%r10\n\t"
+            "jnz\t1b\n\t"
+            "vmovaps\t%%zmm0,\t%[ACC]\n\t"
+            : [ACC] "=m" (acc)
+            : [X]   "r" (x),
+              [Y]   "r" (y),
+              [NB]  "r" (nb)
+            : "zmm0", "zmm1", "zmm2", "r8", "r9", "r10", "cc", "memory");
+        for (int l = 0; l < 16; ++l) sumf += (ggml_float) acc[l];
+        i = (int) (nb * 16);
+    }
 #elif defined(__AVX__) && defined(__F16C__)
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
@@ -538,6 +567,51 @@ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * 
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, _mm512_mul_ps(ggml_v_silu(_mm512_loadu_ps(x + i)), _mm512_loadu_ps(g + i)));
+    }
+#elif defined(__k1om__)
+    // KNC: 16 values at a time. x / (1 + 2^(-x * log2(e))) * g, with vexp223ps (8.24 fixed point input) and vrcp23ps.
+    // x is clamped from below: silu is 0 there anyway, and 2^t cannot overflow.
+    if (n >= 16) {
+        static const float nl2e = -1.4426950408889634f, one = 1.0f, lo = -87.0f;
+        const int64_t nb = n / 16;
+        __asm__ __volatile__ (
+            "vbroadcastss\t%[NL2E],\t%%zmm1\n\t"
+            "vbroadcastss\t%[ONE],\t%%zmm2\n\t"
+            "vbroadcastss\t%[LO],\t%%zmm6\n\t"
+            "mov\t%[X],\t%%r8\n\t"
+            "mov\t%[G],\t%%r11\n\t"
+            "mov\t%[Y],\t%%r9\n\t"
+            "mov\t%[NB],\t%%r10\n\t"
+            "1:\n\t"
+            "vloadunpacklps\t(%%r8),\t%%zmm3\n\t"               // 16 values of x, at any alignment
+            "vloadunpackhps\t64(%%r8),\t%%zmm3\n\t"
+            "vloadunpacklps\t(%%r11),\t%%zmm5\n\t"              // 16 values of g
+            "vloadunpackhps\t64(%%r11),\t%%zmm5\n\t"
+            "vgmaxps\t%%zmm6,\t%%zmm3,\t%%zmm3\n\t"             // x not below -87
+            "vmulps\t%%zmm1,\t%%zmm3,\t%%zmm4\n\t"              // t = -x * log2(e), at most 125.6
+            "vcvtfxpntps2dq\t$0x50,\t%%zmm4,\t%%zmm4\n\t"       // to fixed point, 8.24 (very large x: saturates, 2^t = 0)
+            "vexp223ps\t%%zmm4,\t%%zmm4\n\t"                    // e^-x
+            "vaddps\t%%zmm2,\t%%zmm4,\t%%zmm4\n\t"              // 1 + e^-x
+            "vrcp23ps\t%%zmm4,\t%%zmm4\n\t"                     // 1 / (1 + e^-x)
+            "vmulps\t%%zmm4,\t%%zmm3,\t%%zmm4\n\t"              // silu(x) = x / (1 + e^-x)
+            "vmulps\t%%zmm5,\t%%zmm4,\t%%zmm4\n\t"              // * g
+            "vpackstorelps\t%%zmm4,\t(%%r9)\n\t"                // store, at any alignment
+            "vpackstorehps\t%%zmm4,\t64(%%r9)\n\t"
+            "add\t$64,\t%%r8\n\t"
+            "add\t$64,\t%%r11\n\t"
+            "add\t$64,\t%%r9\n\t"
+            "dec\t%%r10\n\t"
+            "jnz\t1b\n\t"
+            :
+            : [X]    "r" (x),
+              [G]    "r" (g),
+              [Y]    "r" (y),
+              [NB]   "r" (nb),
+              [NL2E] "m" (nl2e),
+              [ONE]  "m" (one),
+              [LO]   "m" (lo)
+            : "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "r8", "r9", "r10", "r11", "cc", "memory");
+        i = (int) (nb * 16);
     }
 #elif defined(__AVX2__) && defined(__FMA__)
     for (; i + 7 < n; i += 8) {
@@ -746,6 +820,47 @@ ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float 
                                                _mm512_set1_ps(max)));
         _mm512_storeu_ps(y + i, val);
         sum += (ggml_float)_mm512_reduce_add_ps(val);
+    }
+#elif defined(__k1om__)
+    // KNC: 16 values at a time. 2^((x - max) * log2(e)) with vexp223ps, which takes 8.24 fixed point input.
+    if (n >= 16) {
+        static const float l2e = 1.4426950408889634f, lo = -127.0f;
+        float acc[16] __attribute__((aligned(64)));
+        const int64_t nb = n / 16;
+        __asm__ __volatile__ (
+            "vbroadcastss\t%[MAX],\t%%zmm1\n\t"
+            "vbroadcastss\t%[L2E],\t%%zmm2\n\t"
+            "vbroadcastss\t%[LO],\t%%zmm6\n\t"
+            "vpxord\t%%zmm0,\t%%zmm0,\t%%zmm0\n\t"              // the sum
+            "mov\t%[X],\t%%r8\n\t"
+            "mov\t%[Y],\t%%r9\n\t"
+            "mov\t%[NB],\t%%r10\n\t"
+            "1:\n\t"
+            "vloadunpacklps\t(%%r8),\t%%zmm3\n\t"               // 16 values of x, at any alignment
+            "vloadunpackhps\t64(%%r8),\t%%zmm3\n\t"
+            "vsubps\t%%zmm1,\t%%zmm3,\t%%zmm3\n\t"              // x - max
+            "vmulps\t%%zmm2,\t%%zmm3,\t%%zmm3\n\t"              // * log2(e)
+            "vgmaxps\t%%zmm6,\t%%zmm3,\t%%zmm3\n\t"             // not below -127 (also turns -inf into -127)
+            "vcvtfxpntps2dq\t$0x50,\t%%zmm3,\t%%zmm4\n\t"       // to fixed point, 8.24
+            "vexp223ps\t%%zmm4,\t%%zmm5\n\t"                    // 2^t
+            "vpackstorelps\t%%zmm5,\t(%%r9)\n\t"                // store, at any alignment
+            "vpackstorehps\t%%zmm5,\t64(%%r9)\n\t"
+            "vaddps\t%%zmm5,\t%%zmm0,\t%%zmm0\n\t"
+            "add\t$64,\t%%r8\n\t"
+            "add\t$64,\t%%r9\n\t"
+            "dec\t%%r10\n\t"
+            "jnz\t1b\n\t"
+            "vmovaps\t%%zmm0,\t%[ACC]\n\t"
+            : [ACC] "=m" (acc)
+            : [X]   "r" (x),
+              [Y]   "r" (y),
+              [NB]  "r" (nb),
+              [MAX] "m" (max),
+              [L2E] "m" (l2e),
+              [LO]  "m" (lo)
+            : "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "r8", "r9", "r10", "cc", "memory");
+        for (int l = 0; l < 16; ++l) sum += (ggml_float) acc[l];
+        i = (int) (nb * 16);
     }
 #elif defined(__AVX2__) && defined(__FMA__)
     for (; i + 7 < n; i += 8) {

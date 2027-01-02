@@ -91,6 +91,9 @@ uint64_t ggml_graph_next_uid(void) {
 #include <sys/wait.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#ifndef PR_SET_PTRACER
+#define PR_SET_PTRACER 0x59616d61 /* Linux >= 3.4 (Yama); the k1om kernel 2.6.38 just returns EINVAL. */
+#endif
 #endif
 
 #if defined(__ANDROID__)
@@ -342,6 +345,19 @@ void ggml_log_callback_default(enum ggml_log_level level, const char * text, voi
 #endif
 #endif
 
+#if defined(__k1om__)
+#include <sys/mman.h>
+#ifndef MAP_HUGETLB
+#define MAP_HUGETLB 0x40000
+#endif
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif
+// KNC: grosse Puffer in 2-MB-Seiten (hugetlbfs, sonst THP), TLB-Fehltreffer sind teuer
+#define GGML_KNC_BIG_ALLOC ((size_t) 32 << 20)
+static size_t ggml_knc_round(size_t s) { return (s + ((size_t) 2 << 20) - 1) & ~(((size_t) 2 << 20) - 1); }
+#endif
+ 
 void * ggml_aligned_malloc(size_t size) {
 #if defined(__s390x__)
     const int alignment = 256;
@@ -357,6 +373,23 @@ void * ggml_aligned_malloc(size_t size) {
         return NULL;
     }
     void * aligned_memory = NULL;
+  #if defined(__k1om__)
+    if (size >= GGML_KNC_BIG_ALLOC) {
+        const size_t len = ggml_knc_round(size);
+        void * p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
+        if (p == MAP_FAILED) {
+            p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+                madvise(p, len, MADV_HUGEPAGE);
+            }
+        }
+        if (p == MAP_FAILED) {
+            GGML_LOG_ERROR("%s: mmap failed (attempted to allocate %6.2f MB)\n", __func__, size/(1024.0*1024.0));
+            return NULL;
+        }
+        return p;
+    }
+  #endif
   #ifdef GGML_USE_CPU_HBM
     int result = hbw_posix_memalign(&aligned_memory, alignment, size);
   #elif defined(__APPLE__) && !defined(GGML_TSAN_ENABLED)
@@ -400,6 +433,12 @@ void * ggml_aligned_malloc(size_t size) {
 }
 
 void ggml_aligned_free(void * ptr, size_t size) {
+#if defined(__k1om__)
+    if (ptr != NULL && size >= GGML_KNC_BIG_ALLOC) {
+        munmap(ptr, ggml_knc_round(size));
+        return;
+    }
+#endif
     GGML_UNUSED(size);
 #if defined(_MSC_VER) || defined(__MINGW32__)
     _aligned_free(ptr);

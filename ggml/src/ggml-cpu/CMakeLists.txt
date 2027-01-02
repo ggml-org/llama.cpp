@@ -618,6 +618,11 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         endif()
 
         ggml_add_cpu_backend_features(${GGML_CPU_NAME} s390 ${ARCH_DEFINITIONS})
+    elseif (CMAKE_SYSTEM_PROCESSOR STREQUAL "k1om")
+        message(STATUS "Xeon Phi (KNC, k1om) detected")
+        list(APPEND GGML_CPU_SOURCES ggml-cpu/arch/knc/quants.c)
+        # Only what arch/knc provides is native, everything else stays generic.
+        list(APPEND ARCH_FLAGS -DGGML_CPU_GENERIC)
     elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "wasm")
         message(STATUS "Wasm detected")
         list (APPEND GGML_CPU_SOURCES ggml-cpu/arch/wasm/quants.c)
