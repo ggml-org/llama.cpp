@@ -149,7 +149,7 @@ class ServerProcess:
     cache_disk_max_size: int | None = None
     cache_disk_min_tokens: int | None = None
     override_kv: str | None = None
-    no_cache_idle_slots: bool = False
+    cache_idle_slots: bool | None = None
     no_kv_unified_preempt: bool = False
     log_path: str | None = None
     ui_mcp_proxy: bool = False
@@ -363,8 +363,8 @@ class ServerProcess:
             server_args.extend(["--cache-disk-min-tokens", self.cache_disk_min_tokens])
         if self.override_kv:
             server_args.extend(["--override-kv", self.override_kv])
-        if self.no_cache_idle_slots:
-            server_args.append("--no-cache-idle-slots")
+        if self.cache_idle_slots is not None:
+            server_args.append("--cache-idle-slots" if self.cache_idle_slots else "--no-cache-idle-slots")
         if self.no_kv_unified_preempt:
             server_args.append("--no-kv-unified-preempt")
         if self.ui_mcp_proxy:

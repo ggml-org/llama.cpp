@@ -190,7 +190,7 @@ def test_donor_released_before_copy():
 
 def test_cache_reuse_after_copy():
     global server
-    server.no_cache_idle_slots = True  # the idle slots keep their cells
+    server.cache_idle_slots = False  # the idle slots keep their cells
     server.server_slots = True
     server.start()
     log = LogReader(server.log_path)

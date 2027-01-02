@@ -55,6 +55,7 @@ LONG_PROMPT = (
 # idle slot cleared on launch should restore from cache-ram
 def test_clear_and_restore():
     global server
+    server.cache_idle_slots = True
     server.start()
     log = LogReader(server.log_path)
 
@@ -117,6 +118,7 @@ def test_clear_and_restore():
 ])
 def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_tokens_b):
     global server
+    server.cache_idle_slots = True
     server.n_slots = n_slots
     server.n_ctx = n_ctx
     server.cache_ram = cache_ram
@@ -147,9 +149,11 @@ def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_t
         assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
 
 
-def test_disabled_with_flag():
+# with a unified KV cache, idle slots are not cached by default or with --no-cache-idle-slots
+@pytest.mark.parametrize("cache_idle_slots", [None, False])
+def test_disabled_with_flag(cache_idle_slots):
     global server
-    server.no_cache_idle_slots = True
+    server.cache_idle_slots = cache_idle_slots
     server.start()
 
     res = server.make_request("POST", "/completion", data={
@@ -177,3 +181,44 @@ def test_disabled_with_flag():
         log = f.read()
     assert "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__" not in log
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log
+
+
+# one-token completion on a slot, returns the number of prompt tokens reused from the cache
+def cache_n(prompt, id_slot):
+    res = server.make_request("POST", "/completion", data={"prompt": prompt, "id_slot": id_slot, "n_predict": 1})
+    assert res.status_code == 200
+    return res.body["timings"]["cache_n"]
+
+
+# an idle slot is saved to the prompt cache, if there is one, before a purge frees its cells
+@pytest.mark.parametrize("cache_ram", [100, 0])
+def test_purge_saves_idle_slot(cache_ram):
+    global server
+    server.cache_idle_slots = False  # idle slots keep their cells
+    server.cache_ram = cache_ram
+    server.start()
+    log = LogReader(server.log_path)
+
+    cache_n([100] * 300, 0)
+
+    # 300 more tokens do not fit next to slot 0, so it is purged
+    cache_n([200] * 300, 1)
+    log.wait_for_tag("purging slot 0")
+
+    # with a prompt cache, the purged prompt is restored instead of recomputed
+    n = cache_n([100] * 310, 1)
+    assert n >= 300 if cache_ram else n == 0
+
+
+# with --no-cache-idle-slots, a restore that does not fit frees idle slots, each saved first, and is retried
+def test_restore_retry_frees_idle_slots():
+    global server
+    server.cache_idle_slots = False
+    server.start()
+
+    cache_n([100] * 300, 0)  # A on slot 0
+    cache_n([300] * 100, 0)  # C takes slot 0, A is saved to the prompt cache
+    cache_n([200] * 300, 1)  # B stays idle on slot 1
+
+    # A does not fit next to B, so slot 1 is saved and freed before the restore is retried
+    assert cache_n([100] * 310, 0) >= 300
