@@ -1525,6 +1525,26 @@ UseGgmlGemm2:;
     // This is the size of the rest of the dimensions of the result
     const int64_t nr1 = ne1 * ne2 * ne3;
 
+#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVXVNNIINT8__)
+    if (nth == 1 && nr1 == 1 && nr0 >= 4 && !params->use_ref && src0->type == GGML_TYPE_Q8_0 &&
+            dst->type == GGML_TYPE_F32 && nb01 == ggml_row_size(GGML_TYPE_Q8_0, ne00)) {
+        const char * x = src0->data;
+        const void * y = src1->type == vec_dot_type ? src1->data : params->wdata;
+        float * s = dst->data;
+        int64_t r = 0;
+        for (; r + 4 <= nr0; r += 4) {
+            if (!ggml_vec_dot_q8_0_q8_0_4x1(ne00, s + r, x + r*nb01, y)) {
+                break;
+            }
+        }
+        for (; r < nr0; ++r) {
+            ggml_vec_dot_q8_0_q8_0(ne00, s + r, 0, x + r*nb01, 0, y, 0, 1);
+        }
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+#endif
+
     // Now select a reasonable chunk size.
     int chunk_size = 16;
 
