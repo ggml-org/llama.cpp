@@ -149,6 +149,109 @@ static void simd_gemm(
         C += N;
     }
 }
+#elif defined(GGML_SIMD) && defined(__ARM_FEATURE_SVE)
+// SVE vectors are sizeless and cannot be held in arrays, so the RM x RN accumulator tile is spelled out
+// with macros. Units of RN are svcntw() floats.
+static constexpr int GEMM_RM = 4;
+static constexpr int GEMM_RN = 4; // 16+4+4 = 24/32
+
+// C[RM x RN*VL] += A[RM x K] * B[K x RN*VL]
+// pt predicates the last column vector, so the same kernel covers the N tail.
+template <int RM, int RN>
+static inline void sve_simd_gemm_ukernel(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int K, int N, int KN, svbool_t pt)
+{
+    static_assert(RM >= 1 && RM <= 4 && RN >= 1 && RN <= 4, "RM and RN must be 1..4");
+
+    const svbool_t pa = svptrue_b32();
+
+    svfloat32_t c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33;
+    svfloat32_t b0, b1, b2, b3;
+    svfloat32_t a0, a1, a2, a3;
+
+#define SVE_GEMM_PRED(r)   ((r) == RN - 1 ? pt : pa)
+#define SVE_GEMM_ROW(OP, i) OP(i, 0) OP(i, 1) OP(i, 2) OP(i, 3)
+#define SVE_GEMM_ALL(OP)    SVE_GEMM_ROW(OP, 0) SVE_GEMM_ROW(OP, 1) SVE_GEMM_ROW(OP, 2) SVE_GEMM_ROW(OP, 3)
+#define SVE_GEMM_LOAD_C(i, r)  if constexpr (i < RM && r < RN) { c##i##r = svld1_f32(SVE_GEMM_PRED(r), C + i * N + r * KN); }
+#define SVE_GEMM_STORE_C(i, r) if constexpr (i < RM && r < RN) { svst1_f32(SVE_GEMM_PRED(r), C + i * N + r * KN, c##i##r); }
+#define SVE_GEMM_FMA(i, r)     if constexpr (i < RM && r < RN) { c##i##r = svmla_f32_x(pa, c##i##r, b##r, a##i); }
+#define SVE_GEMM_LOAD_B(r)     if constexpr (r < RN) { b##r = svld1_f32(SVE_GEMM_PRED(r), B + kk * N + r * KN); }
+#define SVE_GEMM_LOAD_A(i)     if constexpr (i < RM) { a##i = svdup_n_f32(A[i * K + kk]); }
+
+    SVE_GEMM_ALL(SVE_GEMM_LOAD_C)
+
+    for (int64_t kk = 0; kk < K; kk++) {
+        SVE_GEMM_LOAD_B(0) SVE_GEMM_LOAD_B(1) SVE_GEMM_LOAD_B(2) SVE_GEMM_LOAD_B(3)
+        SVE_GEMM_LOAD_A(0) SVE_GEMM_LOAD_A(1) SVE_GEMM_LOAD_A(2) SVE_GEMM_LOAD_A(3)
+        SVE_GEMM_ALL(SVE_GEMM_FMA)
+    }
+
+    SVE_GEMM_ALL(SVE_GEMM_STORE_C)
+
+#undef SVE_GEMM_PRED
+#undef SVE_GEMM_ROW
+#undef SVE_GEMM_ALL
+#undef SVE_GEMM_LOAD_C
+#undef SVE_GEMM_STORE_C
+#undef SVE_GEMM_FMA
+#undef SVE_GEMM_LOAD_B
+#undef SVE_GEMM_LOAD_A
+}
+
+// C[RM x N] += A[RM x K] * B[K x N]
+template <int RM>
+static inline void sve_simd_gemm_rows(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int K, int N, int KN)
+{
+    const svbool_t pa = svptrue_b32();
+
+    int64_t jj = 0;
+    for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
+        sve_simd_gemm_ukernel<RM, GEMM_RN>(C + jj, A, B + jj, K, N, KN, pa);
+    }
+    if (jj < N) {
+        const int rem = N - jj;
+        const int nv  = (rem + KN - 1) / KN;
+        const svbool_t pt = svwhilelt_b32(0, rem - (nv - 1) * KN);
+        switch (nv) {
+            case 1:  sve_simd_gemm_ukernel<RM, 1>(C + jj, A, B + jj, K, N, KN, pt); break;
+            case 2:  sve_simd_gemm_ukernel<RM, 2>(C + jj, A, B + jj, K, N, KN, pt); break;
+            case 3:  sve_simd_gemm_ukernel<RM, 3>(C + jj, A, B + jj, K, N, KN, pt); break;
+            default: sve_simd_gemm_ukernel<RM, 4>(C + jj, A, B + jj, K, N, KN, pt); break;
+        }
+    }
+}
+
+// C[M x N] += A[M x K] * B[K x N]
+static void simd_gemm(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int M, int K, int N)
+{
+    const int KN = (int) svcntw();
+
+    int64_t ii = 0;
+    for (; ii + GEMM_RM <= M; ii += GEMM_RM) {
+        sve_simd_gemm_rows<GEMM_RM>(C, A, B, K, N, KN);
+        A += GEMM_RM * K;
+        C += GEMM_RM * N;
+    }
+
+    switch (M - ii) {
+        case 3: sve_simd_gemm_rows<3>(C, A, B, K, N, KN); break;
+        case 2: sve_simd_gemm_rows<2>(C, A, B, K, N, KN); break;
+        case 1: sve_simd_gemm_rows<1>(C, A, B, K, N, KN); break;
+        default: break;
+    }
+}
+
 #elif defined(GGML_SIMD) && defined(__riscv_v)
 // RM accumulators + 1 B vector = RM + 1 <= 8  =>  RM <= 7
 // Microkernel: C[RM x vl] += A[RM x K] * B[K x N]
