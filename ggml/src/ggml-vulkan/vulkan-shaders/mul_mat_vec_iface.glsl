@@ -83,7 +83,7 @@ vec4 load_b_vec4(uint idx) {
 #endif
 
 // The batch stride of B can be any number of elements. If it is not a multiple of 4, the vector loads are misaligned.
-layout (constant_id = 4) const bool B_ALIGNED = true;
+layout (constant_id = 6) const bool B_ALIGNED = true;
 
 // Load from element base + offset. Keep a single return: an early return gives slower code on RADV, even when B_ALIGNED is true.
 #ifdef B_TYPEV2

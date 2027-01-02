@@ -26,6 +26,27 @@ def test_tensor_filter_preserves_data_offsets(tmp_path, use_temp_file):
     np.testing.assert_array_equal(tensors[1].data, data + 200)
 
 
+@pytest.mark.parametrize("alignment", [16, 256])
+def test_custom_alignment_in_split_files(tmp_path, alignment):
+    path = tmp_path / "split.gguf"
+    writer = GGUFWriter(path, "llama", split_max_tensors=2)
+    writer.add_custom_alignment(alignment)
+    data = np.arange(1, 17, dtype=np.float32).reshape(4, 4)
+    for i, row in enumerate(data):
+        writer.add_tensor(f"t{i}", row)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    shards = writer.format_shard_names(path)
+    assert len(shards) == 2
+    for shard, expected in zip(shards, np.split(data, 2)):
+        reader = GGUFReader(shard)
+        np.testing.assert_array_equal([t.data for t in reader.tensors], expected)
+        assert reader.alignment == alignment
+
+
 @pytest.mark.parametrize("qtype", [GGMLQuantizationType.PTQ1_0, GGMLQuantizationType.TQ1_0])
 def test_ternary_tensor_payload_roundtrip(tmp_path, qtype):
     path = tmp_path / "ternary.gguf"
@@ -74,12 +95,15 @@ def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
     writer.close()
     subprocess.run([binary, "--pure", str(source), str(target), "PTQ1_0", "1"], check=True, capture_output=True)
     subprocess.run([binary, str(target), str(copied), "COPY", "1"], check=True, capture_output=True)
-    expected = quantize(data, qtype)
+    # The C++ GGUF writer stores all four dimensions, including trailing ones.
+    expected_data = data[None, None, :, :]
+    expected = quantize(expected_data, qtype)
     for path in (target, copied):
         reader = GGUFReader(path)
         assert reader.fields["general.file_type"].contents() == 143
         assert reader.tensors[0].tensor_type == qtype
+        np.testing.assert_array_equal(reader.tensors[0].shape, [width, 128, 1, 1])
         np.testing.assert_array_equal(reader.tensors[0].data, expected)
         np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), dequantize(expected, qtype))
         if qtype == GGMLQuantizationType.PTQ1_0:
-            np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), data)
+            np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), expected_data)

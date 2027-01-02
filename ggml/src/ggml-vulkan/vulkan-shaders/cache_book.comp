@@ -1,0 +1,36 @@
+#version 450
+
+// ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, as cache_book in ggml-cuda/internal-ops.cu:
+// the CRF and the promotion of the hits, then the misses again, the clock and the counters
+
+#include "cache_lru.glsl"
+
+shared int s_slot [MAX_IDS];
+shared int s_class[MAX_IDS];
+
+void main() {
+    const int tid    = int(gl_LocalInvocationID.x);
+    const int n_hit  = LOG(0);
+    const int n_miss = LOG(1);
+    const int n      = n_hit + n_miss;
+
+    for (int k = tid; k < n; k += BLOCK_SIZE) {
+        const int key = p.layer*p.n_expert + LOG_EXPERT(k);
+        s_slot[k]  = LOG_SLOT(k);
+        s_class[k] = cache_class(k < n_hit ? cache_use(key) : p.crf.v[key]);
+    }
+    barrier();
+
+    // the list updates are serial
+    if (tid == 0) {
+        for (int k = 0; k < n; ++k) {
+            cache_move(s_slot[k], s_class[k]);
+        }
+        p.clock.v[p.layer]       += int64_t(LOG(2));
+        p.clock.v[p.n_layer + 0] += int64_t(n_hit);
+        p.clock.v[p.n_layer + 1] += int64_t(n_miss);
+        LOG(0) = 0;
+        LOG(1) = 0;
+        LOG(2) = 0;
+    }
+}

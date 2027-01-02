@@ -34,6 +34,7 @@ template <int D,
           int ncols,
           int type_K,
           int type_V,
+          bool use_fp16,
           bool use_logit_softcap,
           int warp_size,
           int nthreads,
@@ -113,13 +114,11 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     constexpr int V_rows_per_thread = type_V == GGML_TYPE_F16 ? 2*cpy_ne : 4;
     constexpr int V_cols_per_iter   = warp_size / nthreads_V;
 
-    constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ, warp_size>();
+    constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<use_fp16, type_K, D, nthreads_KQ, warp_size>();
     constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16;
-#ifdef GGML_SYCL_F16
-    constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, sycl::half, V_rows_per_thread>();
-#else
-    constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, float, V_rows_per_thread>();
-#endif // GGML_SYCL_F16
+    using scalar_t = std::conditional_t<use_fp16, sycl::half, float>;
+    using vec2_t = std::conditional_t<use_fp16, sycl::half2, sycl::float2>;
+    constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, scalar_t, V_rows_per_thread>();
 
     const int ic0 = item_ct1.get_group(2) * ncols;  // Index of the Q/QKV column to work on.
 
@@ -144,31 +143,15 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
     constexpr size_t lsm_size1 = ncols * warp_size;
     constexpr size_t lsm_size2 = ncols * warp_size;
-#ifdef GGML_SYCL_F16
-    sycl::half2 VKQ[ncols][(D / 2) / nthreads_V] = { { { 0.0f, 0.0f } } };
+    vec2_t VKQ[ncols][(D / 2) / nthreads_V] = { { { 0.0f, 0.0f } } };
     constexpr size_t lsm_size3 = (ne_KQ > ne_combine ? ne_KQ : ne_combine);
-    constexpr size_t local_share_mem_size = (lsm_size1 + lsm_size2)*sizeof(float) + lsm_size3*sizeof(sycl::half);
+    constexpr size_t local_share_mem_size = (lsm_size1 + lsm_size2)*sizeof(float) + lsm_size3*sizeof(scalar_t);
 
     syclex::work_group_static<char[local_share_mem_size]> lsm;
 
     float *KQ_max_shared = (float *)&lsm;
     float *KQ_sum_shared = KQ_max_shared+lsm_size1;
-    sycl::half* KQ = (sycl::half*)(KQ_sum_shared + lsm_size2);
-
-
-#else
-    sycl::float2 VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
-
-    constexpr size_t lsm_size3 = (ne_KQ > ne_combine ? ne_KQ : ne_combine);
-    constexpr size_t local_share_mem_size = (lsm_size1 + lsm_size2 + lsm_size3)*sizeof(float);
-
-
-    syclex::work_group_static<char[local_share_mem_size]> lsm;
-    float *KQ_max_shared = (float *)&lsm;
-    float *KQ_sum_shared = KQ_max_shared+lsm_size1;
-    float* KQ = KQ_sum_shared + lsm_size2;
-
-#endif // GGML_SYCL_F16
+    scalar_t *KQ = (scalar_t *)(KQ_sum_shared + lsm_size2);
 
     float KQ_max[ncols];
     float KQ_sum[ncols];
@@ -179,11 +162,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     }
 
     // Convert Q to float2 (f16 K) or q8_1 (quantized K) and store in registers:
-#ifdef GGML_SYCL_F16
-    sycl::half2 Q_reg[ncols][(D / 2) / nthreads_KQ] = {{{0.0f, 0.0f}}};  // Will be initialized completely.
-#else
-    sycl::float2 Q_reg[ncols][(D/2)/nthreads_KQ] = {{{0.0f, 0.0f}}}; // May be only partially initialized.
-#endif // GGML_SYCL_F16
+    vec2_t Q_reg[ncols][(D/2)/nthreads_KQ] = {{{0.0f, 0.0f}}};
     int    Q_i32[ncols][1 > D/(sizeof(int)*nthreads_KQ) ? 1 : D/(sizeof(int)*nthreads_KQ)];
     sycl::float2 Q_ds[ncols][1 > D / (sizeof(int) * nthreads_KQ) ? 1 : D / (sizeof(int) * nthreads_KQ)];
     if constexpr (Q_q8_1) {
@@ -244,7 +223,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         sycl::group_barrier(item_ct1.get_group());
 
     } else {
-#ifdef GGML_SYCL_F16
+        if constexpr (use_fp16) {
         const sycl::half2 scale_h2 = sycl::half2(scale, scale);
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
@@ -271,8 +250,8 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             for (int k = 0; k < (D/2)/nthreads_KQ; ++k) {
                 Q_reg[j][k] *= scale_h2;
             }
-        }
-#else
+            }
+            } else {
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
             const sycl::float2 * Q_j = (const sycl::float2 *) (Q + j*nb01);
@@ -290,7 +269,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                 Q_reg[j][k].y() *= scale;
             }
         }
-#endif // GGML_SYCL_F16
+        }
     }
 
     // with kv_rows K and V stay at row 0: each row is read at its listed index, -1 marks padding
@@ -373,19 +352,19 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             KQ_sum[j] = KQ_sum[j]*KQ_max_scale + KQ_reg[j];
             KQ[j*nthreads + tid] = KQ_reg[j];
 
-#ifdef GGML_SYCL_F16
-            const sycl::half2 KQ_max_scale_h2 = sycl::half2(KQ_max_scale, KQ_max_scale);
+            if constexpr (use_fp16) {
+                const sycl::half2 scale_h2 = sycl::half2(KQ_max_scale, KQ_max_scale);
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
-                VKQ[j][i_VKQ_0/nthreads_V] *= KQ_max_scale_h2;
-            }
-#else
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
+                    VKQ[j][i_VKQ_0/nthreads_V] *= scale_h2;
+                }
+            } else {
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
-                VKQ[j][i_VKQ_0/nthreads_V].x() *= KQ_max_scale;
-                VKQ[j][i_VKQ_0/nthreads_V].y() *= KQ_max_scale;
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
+                    VKQ[j][i_VKQ_0/nthreads_V].x() *= KQ_max_scale;
+                    VKQ[j][i_VKQ_0/nthreads_V].y() *= KQ_max_scale;
+                }
             }
-#endif // GGML_SYCL_F16
         }
 
         sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
@@ -402,7 +381,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                 }
             }
 
-#ifdef GGML_SYCL_F16
+            if constexpr (use_fp16) {
             sycl::half2 KQ_k[ncols];
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -423,7 +402,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                     }
                 }
             }
-#else
+            } else {
             float KQ_k[ncols];
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -443,7 +422,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                     }
                 }
             }
-#endif // GGML_SYCL_F16
+            }
         }
     }
 
@@ -463,19 +442,19 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
             KQ_sum[j] = KQ_sum[j] * KQ_max_scale +
                         (item_ct1.get_local_id(2) == 0 ? sycl::native::exp((float) (sink - KQ_max[j])) : 0.0f);
-#ifdef GGML_SYCL_F16
-            const sycl::half2 KQ_max_scale_h2 = sycl::half2(KQ_max_scale, KQ_max_scale);
+            if constexpr (use_fp16) {
+                const sycl::half2 scale_h2 = sycl::half2(KQ_max_scale, KQ_max_scale);
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
-                VKQ[j][i_VKQ_0/nthreads_V] *= KQ_max_scale_h2;
-            }
-#else
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
+                    VKQ[j][i_VKQ_0/nthreads_V] *= scale_h2;
+                }
+            } else {
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
-                VKQ[j][i_VKQ_0/nthreads_V].x() *= KQ_max_scale;
-                VKQ[j][i_VKQ_0/nthreads_V].y() *= KQ_max_scale;
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V) {
+                    VKQ[j][i_VKQ_0/nthreads_V].x() *= KQ_max_scale;
+                    VKQ[j][i_VKQ_0/nthreads_V].y() *= KQ_max_scale;
+                }
             }
-#endif // GGML_SYCL_F16
         }
     }
 
@@ -509,7 +488,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         const float kqmax_scale = sycl::native::exp((float) (KQ_max[j_VKQ] - kqmax_new));
         KQ_max[j_VKQ] = kqmax_new;
 
-#ifdef GGML_SYCL_F16
+        if constexpr (use_fp16) {
         sycl::half2 * VKQ_tmp = (sycl::half2 *) KQ + item_ct1.get_local_id(1) * (V_cols_per_iter * D / 2) +
                                 (nthreads_V == warp_size ? 0 : item_ct1.get_local_id(2) / nthreads_V) * (D / 2);
 
@@ -527,7 +506,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             ggml_sycl_memcpy_1<V_rows_per_thread * sizeof(sycl::half)>(VKQ_tmp + i_VKQ,
                                                                        &VKQ[j_VKQ][i_VKQ_0 / nthreads_V]);
         }
-#else
+    } else {
         sycl::float2 * VKQ_tmp = (sycl::float2 *) KQ + item_ct1.get_local_id(1)*(V_cols_per_iter*D/2)
             + (nthreads_V == warp_size ? 0 : item_ct1.get_local_id(2) / nthreads_V)*(D/2);
 #pragma unroll
@@ -542,7 +521,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             ggml_sycl_memcpy_1<V_rows_per_thread/2*sizeof(float)>(VKQ_tmp + i_VKQ,                       &VKQ[j_VKQ][i_VKQ_0/nthreads_V]);
             ggml_sycl_memcpy_1<V_rows_per_thread/2*sizeof(float)>(VKQ_tmp + i_VKQ + V_rows_per_thread/4, &VKQ[j_VKQ][i_VKQ_0/nthreads_V + V_rows_per_thread/4]);
         }
-#endif // GGML_SYCL_F16
+    }
 
         KQ_sum[j_VKQ] *= kqmax_scale;
         KQ_sum[j_VKQ] = warp_reduce_sum<warp_size>(KQ_sum[j_VKQ]);
@@ -606,7 +585,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
 
 
-template <int D, int cols_per_block, int type_K, int type_V, bool use_logit_softcap, bool use_kv_rows>
+template <bool use_fp16, int D, int cols_per_block, int type_K, int type_V, bool use_logit_softcap, bool use_kv_rows>
 void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 
     constexpr int warp_size = WARP_16_SIZE; //better performance than WARP_32_SIZE
@@ -626,7 +605,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
             constexpr int nwarps = nthreads_hw / warp_size;
             launch_fattn<D, cols_per_block, 1,
                          flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                            use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
+                                            use_fp16, use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
                 ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
             return;
         }
@@ -636,8 +615,17 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     constexpr int nwarps = nthreads_hw / warp_size;
     launch_fattn<D, cols_per_block, 1,
                  flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                    use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
+                                    use_fp16, use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
         ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+}
+
+template <int D, int cols_per_block, int type_K, int type_V, bool use_logit_softcap, bool use_kv_rows>
+static void ggml_sycl_flash_attn_ext_vec_case_impl_dispatch(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (g_ggml_sycl_fp16) {
+        ggml_sycl_flash_attn_ext_vec_case_impl<true, D, cols_per_block, type_K, type_V, use_logit_softcap, use_kv_rows>(ctx, dst);
+    } else {
+        ggml_sycl_flash_attn_ext_vec_case_impl<false, D, cols_per_block, type_K, type_V, use_logit_softcap, use_kv_rows>(ctx, dst);
+    }
 }
 
 template <int D, int type_K, int type_V>
@@ -651,7 +639,7 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
     // the kv_rows variant exists for one query per sequence without softcap, see ggml_sycl_get_best_fattn_kernel
     if (dst->src[5] != nullptr) {
         GGML_ASSERT(Q->ne[1] == 1 && logit_softcap == 0.0f);
-        ggml_sycl_flash_attn_ext_vec_case_impl<D, 1, type_K, type_V, false, true>(ctx, dst);
+        ggml_sycl_flash_attn_ext_vec_case_impl_dispatch<D, 1, type_K, type_V, false, true>(ctx, dst);
         return;
     }
 
@@ -659,10 +647,10 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {
             constexpr bool use_logit_softcap = false;
-            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+            ggml_sycl_flash_attn_ext_vec_case_impl_dispatch<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
         } else {
             constexpr bool use_logit_softcap = true;
-            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+            ggml_sycl_flash_attn_ext_vec_case_impl_dispatch<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
         }
         return;
     }
@@ -670,10 +658,10 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
     constexpr int cols_per_block = 2;
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
-        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+        ggml_sycl_flash_attn_ext_vec_case_impl_dispatch<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
     } else {
         constexpr bool use_logit_softcap = true;
-        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+        ggml_sycl_flash_attn_ext_vec_case_impl_dispatch<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
     }
 }
 

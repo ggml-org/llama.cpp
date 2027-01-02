@@ -2,6 +2,7 @@
 // what the microphone offers per model, the recording row, dictated text written into the
 // message around what the user types, and a voice message whose transcript comes later.
 
+import '../../src/app.css';
 import { modelServerProps, seedStores } from '../stories/chat/form/fixtures';
 import { deferred, FakeVoiceRecorder } from '../stories/voice/fake-voice-recorder.svelte';
 import ChatFormVoiceTestWrapper from './components/ChatFormVoiceTestWrapper.svelte';
@@ -20,7 +21,7 @@ import { voiceTranscriptsStore } from '#lib/stores/index.ts';
 import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { userEvent } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
 let restore: (() => void) | undefined;
@@ -396,6 +397,35 @@ describe('recording', () => {
 		await expect
 			.poll(() => screen.container.querySelector('[data-slot="voice-recording-bar-warning"]'))
 			.toBeNull();
+	});
+
+	it('makes room for the waveform on a phone and restores the controls after cancel', async ({
+		onTestFinished
+	}) => {
+		const { innerHeight, innerWidth } = window;
+
+		onTestFinished(() => page.viewport(innerWidth, innerHeight));
+		await page.viewport(390, 844);
+		seed(true);
+
+		const { recordingRow, screen } = await renderForm();
+		const model = screen.getByRole('button', { name: /Qwen/i }).element();
+		const add = screen.container.querySelector('.file-upload-button');
+
+		expect(model).toBeVisible();
+		expect(add).toBeVisible();
+		await screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last().click();
+		await expect.poll(recordingRow).toBeTruthy();
+
+		const waveform = recordingRow()?.querySelector('[data-slot="voice-waveform-live"]');
+
+		expect(waveform?.getBoundingClientRect().width).toBeGreaterThan(100);
+		expect(model).not.toBeVisible();
+		expect(add).not.toBeVisible();
+
+		await screen.getByRole('button', { name: 'Cancel recording' }).click();
+		expect(model).toBeVisible();
+		expect(add).toBeVisible();
 	});
 
 	it('shows the live waveform with cancel and stop, and Escape drops it', async () => {

@@ -197,6 +197,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 // mul_mat_vec_moe.comp
 struct vk_moe_vec_key {
     ggml_type type;
+    ggml_type b_type;
+    ggml_type d_type;
     uint32_t K;
     uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
     int32_t glu;        // >= 0 for MOE_GATE_UP
@@ -204,7 +206,7 @@ struct vk_moe_vec_key {
     uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
 
     bool operator<(const vk_moe_vec_key & o) const {
-        return std::tie(type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
+        return std::tie(type, b_type, d_type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.b_type, o.d_type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
     }
 };
 
@@ -364,6 +366,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned_k_tail;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t subgroup_count = 0;
 };
 
 struct vk_tile_config {
@@ -483,6 +486,8 @@ enum vk_device_architecture {
     NVIDIA_TURING,
     QUALCOMM_ADRENO,
 };
+
+static_assert(AMD_RDNA4 == 5 && INTEL_XE2 == 10, "update VK_ARCH_* in mul_mmq_cm1.comp");
 
 enum vk_conv_shapes {
     CONV_SHAPE_128x128,
@@ -684,14 +689,6 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
     { 6, 0, 5 }, // top_k->src[0]   == add
 };
 
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
-static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS };
-
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
@@ -781,30 +778,8 @@ enum topk_moe_mode {
     TOPK_MOE_COUNT,
 };
 
-enum rms_norm_mode {
-    RMS_NORM_MUL,
-    RMS_NORM_MUL_ADD,
-    RMS_NORM_MUL_ADD_MUL,
-    RMS_NORM_MUL_ROPE,
-    RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
-    RMS_NORM_VIEW_SET_ROWS,
-    RMS_NORM_COUNT,
-};
-
 static constexpr std::initializer_list<std::array<int, 3>> rope_view_set_rows_edges {
     { 1, 0, 0 }, // view->src[0]     == rope
-    { 2, 0, 1 }, // set_rows->src[0] == view
-};
-
-static constexpr std::initializer_list<std::array<int, 3>> rms_norm_mul_rope_view_set_rows_edges {
-    { 1, 0, 0 }, // mul->src[0]      == rms
-    { 2, 0, 1 }, // rope->src[0]     == mul
-    { 3, 0, 2 }, // view->src[0]     == rope
-    { 4, 0, 3 }, // set_rows->src[0] == view
-};
-
-static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_rows_edges {
-    { 1, 0, 0 }, // view->src[0]     == rms_norm
     { 2, 0, 1 }, // set_rows->src[0] == view
 };
 
@@ -990,10 +965,13 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
+    vk_pipeline pipeline_matmul_split_k_reduce_fp8;
+    vk_pipeline pipeline_matmul_stream_k_fixup_fp8;
     vk_pipeline pipeline_matmul_split_k_reduce_bf16;
     vk_pipeline pipeline_matmul_stream_k_fixup_bf16;
+    vk_pipeline pipeline_matmul_split_k_reduce_fp8_bf16;
+    vk_pipeline pipeline_matmul_stream_k_fixup_fp8_bf16;
     vk_pipeline pipeline_mul_mat_scale_f32;
-    vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
     vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
@@ -1009,8 +987,8 @@ struct vk_device_struct {
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
-    vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
-    vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
+    vk_mat_vec_input_pipelines pipeline_mul_mat_vec_p021_f16[p021_max_gqa_ratio];
+    vk_mat_vec_input_pipelines pipeline_mul_mat_vec_nc_f16;
     // [vec4][short_rows][type]
     vk_pipeline pipeline_get_rows[2][2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_f32[2][2][GGML_TYPE_COUNT];
@@ -1068,20 +1046,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
-    // [src/dst 0=fp32,1=bf16][mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
-    // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
-    vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
-    vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
-    vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
-    vk_pipeline pipeline_rms_norm_set_rows_f32_f16;
+    // [src/dst 0=fp32,1=bf16]
+    std::array<vk_pipeline, 3> pipeline_rms_norm[2];
     vk_pipeline pipeline_rms_norm_partials_f32;
-    vk_pipeline pipeline_rms_norm_mul_partials_f32;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f16;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_bf16;
-    std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_bf16_f16;
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
 
@@ -1133,9 +1100,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
-    vk_pipeline pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
-    vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
-    vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+    vk_mat_vec_input_pipelines pipeline_mul_mat_small_k[GGML_TYPE_COUNT];
+    // [n][src 0=fp32,1=fp16,2=bf16][dst 0=fp32,1=bf16]
+    vk_pipeline pipeline_fwht[num_fwht_pipelines][3][2];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
@@ -1144,10 +1111,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_argmax_f32;
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
-    vk_pipeline pipeline_dsv4_hc_pre_f32;
-    vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
-    vk_pipeline pipeline_dsv4_hc_post_f32;
-    vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    // [src/dst 0=fp32,1=bf16][gated]
+    vk_pipeline pipeline_dsv4_hc_pre[2][2];
+    // [src/dst 0=fp32,1=bf16][comb]
+    vk_pipeline pipeline_dsv4_hc_post[2][2];
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
@@ -1171,11 +1138,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_rwkv_wkv7_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
-    // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
-    vk_pipeline pipeline_gated_delta_net[4][2][2];
-    vk_pipeline pipeline_gated_delta_net_cm[2];
-    vk_pipeline pipeline_gated_delta_net_cm_v32[2];
-    vk_pipeline pipeline_gated_delta_net_cm_v128[2];
+    // [size_idx][kda][replay][bf16 q/k/v] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
+    vk_pipeline pipeline_gated_delta_net[4][2][2][2];
+    // [replay][bf16 q/k/v]
+    vk_pipeline pipeline_gated_delta_net_cm[2][2];
+    vk_pipeline pipeline_gated_delta_net_cm_v32[2][2];
+    vk_pipeline pipeline_gated_delta_net_cm_v128[2][2];
     vk_pipeline pipeline_ssm_scan_f32_d96;
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
@@ -1184,9 +1152,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_prefill_f32_d256;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d96;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d128;
-    vk_pipeline pipeline_ssm_conv_f32;
-    vk_pipeline pipeline_ssm_conv_silu_f32;
-    vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    // [src0/dst 0=fp32,1=bf16][0=plain,1=silu,2=bias+silu]
+    vk_pipeline pipeline_ssm_conv[2][3];
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
@@ -1214,6 +1181,12 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
     vk_pipeline pipeline_count_experts_bf16;
+
+    // the internal ops of the MoE expert cache
+    vk_pipeline pipeline_cache_assign;
+    vk_pipeline pipeline_cache_book;
+    vk_pipeline pipeline_cache_fill_v4;
+    vk_pipeline pipeline_cache_fill_u32;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1578,6 +1551,8 @@ struct ggml_backend_vk_context {
     std::vector<const ggml_tensor *> unsynced_nodes_read;
     // The unsynced_nodes_written from expensive dispatches, which generated epilogues avoid reading.
     std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;
+    // the copies of ggml_internal_cache_fill since the last sync: a node that takes the result of one of them follows it
+    std::vector<const ggml_tensor *> unsynced_cache_fills;
     // Track which prealloc buffers have pending reads that need to be synchronized.
     // These are checked before writing to the buffer (and call ggml_vk_sync_buffers if set),
     // and set to true after the buffer contents are consumed.
@@ -1629,7 +1604,6 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
-    rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER
@@ -1711,7 +1685,7 @@ struct vk_fa_tuning_params {
     bool q_in_regs;
     bool flip;
     bool flip_direct;
-    bool flip_no_prefetch;
+    bool tile_reuse;
     bool kv_rows;
     uint32_t limit_occupancy_shmem;
 
@@ -1719,7 +1693,7 @@ struct vk_fa_tuning_params {
         std::cerr << "path=" << path << " workgroup_size=" << workgroup_size << " subgroup_size=" << subgroup_size <<
                      " block_rows=" << block_rows << " block_cols=" << block_cols << " d_split=" << d_split <<
                      " row_split=" << row_split << " shmem_staging=" << shmem_staging << " disable_subgroups=" << disable_subgroups <<
-                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " flip_no_prefetch=" << flip_no_prefetch << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
+                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " tile_reuse=" << tile_reuse << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
     }
 };
 

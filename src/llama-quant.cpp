@@ -830,21 +830,24 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
 
     ggml_type new_type = default_type;
 
+    // if the user provided tensor types, use those
+    const ggml_type manual_type = tensor_type_override_for(qs, tensor->name);
+    const bool manual = manual_type != GGML_TYPE_COUNT;
+    if (manual && manual_type != new_type) {
+        LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
+            __func__, tensor->name, ggml_type_name(new_type), ggml_type_name(manual_type));
+        new_type = manual_type;
+    }
+
     // get more optimal quantization type based on the tensor shape, layer, etc.
-    if (ggml_is_quantized(default_type)) {
-        // if the user provided tensor types, use those
-        const ggml_type manual_type = tensor_type_override_for(qs, tensor->name);
-        const bool manual = manual_type != GGML_TYPE_COUNT;
-        if (manual && manual_type != new_type) {
-            LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
-                __func__, tensor->name, ggml_type_name(new_type), ggml_type_name(manual_type));
-            new_type = manual_type;
-        }
+    // also run for manual overrides to advance the per-category layer counters
+    if (ggml_is_quantized(default_type) && !params->pure) {
+        const ggml_type auto_type = llama_tensor_get_type_impl(qs, default_type, tensor, params->ftype, tm.category);
+        if (!manual) { new_type = auto_type; }
+    }
 
-        // otherwise, use the standard logic
-        if (!manual && !params->pure) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
-
-        // if incompatible tensor shape, fallback to a compatible type
+    // if incompatible tensor shape, fallback to a compatible type
+    if (ggml_is_quantized(new_type)) {
         new_type = tensor_type_fallback(qs, tensor, new_type);
     }
 
