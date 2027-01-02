@@ -818,6 +818,8 @@ struct llama_model_gpt2 : public llama_model_base {
 };
 
 struct llama_model_pockettts : public llama_model_base {
+    uint32_t loop_start = 0;
+    uint32_t loop_end   = 0;
     llama_model_pockettts(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

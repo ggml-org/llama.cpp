@@ -71,11 +71,18 @@ ggml_cgraph * mtmd_graph_pockettts_spkenc::build() {
     ggml_tensor * cur = ggml_reshape_2d(ctx0, inp_raw, inp_raw->ne[0], inp_raw->ne[1]);
 
     mtmd_graph_pockettts_seanet seanet(*this);
+    if (model.proj_type == PROJECTOR_TYPE_NEUTTS_SPKENC) {
+        tfm_rope_type = GGML_ROPE_TYPE_NEOX;
+        tfm_ffn_type = FFN_GELU_ERF;
+    }
     cur = encode(seanet, cur, model.layers);
 
     // voice latent -> backbone embd
     cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
     cur = build_mm(model.spk_proj_w, cur);
+    if (model.spk_proj_b) {
+        cur = ggml_add(ctx0, cur, model.spk_proj_b);
+    }
     cb(cur, "spk_proj", -1);
 
     ggml_build_forward_expand(gf, cur);

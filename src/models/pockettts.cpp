@@ -5,6 +5,13 @@
 
 void llama_model_pockettts::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
+    if (ml.get_key(LLM_KV_LOOP_START, loop_start, false)) {
+        ml.get_key(LLM_KV_LOOP_END, loop_end);
+        ml.get_key(LLM_KV_RESIDUAL_SCALE, hparams.f_residual_scale);
+        if (loop_start >= loop_end || loop_end >= hparams.n_layer()) {
+            throw std::runtime_error("invalid loop range");
+        }
+    }
 
     switch (hparams.n_layer()) {
         case 6:  type = LLM_TYPE_109M; break;
@@ -62,7 +69,12 @@ llama_model_pockettts::graph::graph(const llm_graph_params & params) : llm_graph
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const auto & tts = static_cast<const llama_model_pockettts &>(model);
+    ggml_tensor * skip = nullptr;
     for (int il = 0; il < n_layer; ++il) {
+        if (tts.loop_end && il == (int) tts.loop_start) {
+            skip = inpL;
+        }
         cur = build_norm(inpL,
                 model.layers[il].attn_norm,
                 model.layers[il].attn_norm_b,
@@ -112,6 +124,9 @@ llama_model_pockettts::graph::graph(const llm_graph_params & params) : llm_graph
         }
 
         cur = ggml_add(ctx0, cur, ffn_inp);
+        if (skip && il + 1 == (int) tts.loop_end) {
+            cur = ggml_add(ctx0, skip, ggml_scale(ctx0, ggml_sub(ctx0, cur, skip), hparams.f_residual_scale));
+        }
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);

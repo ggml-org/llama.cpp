@@ -983,6 +983,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_zonos3_spkenc>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_NEUTTS_SPKENC:
         case PROJECTOR_TYPE_POCKETTTS_SPKENC:
             {
                 builder = std::make_unique<mtmd_graph_pockettts_spkenc>(ctx, img);
@@ -999,6 +1000,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
             {
                 builder = std::make_unique<mtmd_graph_reverb_spkenc>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_NEUTTS_GEN:
         case PROJECTOR_TYPE_POCKETTTS_GEN:
             {
                 const auto gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
