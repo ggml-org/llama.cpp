@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import time
 import pytest
 from utils import *
@@ -186,6 +187,52 @@ def test_donor_released_before_copy():
     content = log.drain()
     assert TAG_WAIT in content
     assert TAG_COPY not in content
+
+
+def test_waiting_slots_do_not_deadlock():
+    server.start()
+
+    shared = make_prompt(3, n_same=400, n_own=0)
+    prompt_p = shared + make_prompt(5, n_same=0, n_own=80)
+    prompt_c = shared + make_prompt(7, n_same=0, n_own=80)
+
+    # Keep slot 1 busy while slots 0 and 2 queue requests with different prefixes.
+    stream = server.make_stream_request("POST", "/completion", data={
+        "prompt": prompt_p, "id_slot": 1, "stream": True, "cache_prompt": True,
+        "n_predict": 128, "ignore_eos": True,
+    })
+    threads = []
+    try:
+        next(stream)
+        completion(prompt_c, id_slot=0, n_predict=1)
+
+        results = {}
+        errors = {}
+
+        def request(name, prompt, slot):
+            try:
+                results[name] = completion(prompt, id_slot=slot, n_predict=2)
+            except Exception as exc:
+                errors[name] = exc
+
+        threads = [
+            threading.Thread(target=request, args=("first", prompt_p, 0), daemon=True),
+            threading.Thread(target=request, args=("second", prompt_c, 2), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+            time.sleep(0.05)
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert not errors
+        assert all(not thread.is_alive() for thread in threads)
+        assert set(results) == {"first", "second"}
+    finally:
+        stream.close()
+        for thread in threads:
+            thread.join(timeout=1)
+        server.stop()
 
 
 def test_cache_reuse_after_copy():
