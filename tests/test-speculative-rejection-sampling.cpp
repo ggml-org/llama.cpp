@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "speculative.h"
 #include "llama.h"
 #include "common.h"
 #include "arg.h"
@@ -46,6 +47,43 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     if (!smpl) {
         LOG_ERR("failed to initialize target sampler\n");
         return 1;
+    }
+
+    // A proposal must fit in the rendered view, including the pending token.
+    {
+        const llama_tokens tokens = { 2, 3 };
+        const common_draft_tree draft{tokens};
+        GGML_ASSERT(draft.prepare_batch(batch, { 6, 7, 8 }, 5));
+        GGML_ASSERT(!draft.prepare_batch(batch, { 6, 7 }, 5));
+        GGML_ASSERT(!draft.prepare_batch(batch, { 8, 9, 10 }, 5));
+    }
+
+    // Reuse one logits row. A synthetic rejection must stop even when the draw matches.
+    {
+        common_params_sampling greedy;
+        greedy.temp = 0.0f;
+        common_sampler_ptr verifier(common_sampler_init(model_tgt, greedy));
+        const llama_token next = common_sampler_sample(verifier.get(), ctx_tgt, -1);
+        const llama_tokens draft = { next };
+        const std::vector<int32_t> rows = { -1, -1 };
+        const std::vector<double> rates = { 0.0 };
+        std::mt19937 rng(42);
+        common_sampler_accept_params options;
+        options.policy      = COMMON_SAMPLER_ACCEPT_SYNTHETIC;
+        options.synth_probs = &rates;
+        options.synth_rng   = &rng;
+        const auto rejected = common_sampler_sample_and_accept_n(verifier.get(), ctx_tgt, common_draft_tree{draft}, rows, options);
+        GGML_ASSERT(rejected == draft);
+
+        // Checkpoint replay must preserve the previous decision, even when the new draw differs.
+        const llama_tokens saved = { next == 1 ? 2 : 1 };
+        const auto rng_before_replay = rng;
+        for (auto policy : { COMMON_SAMPLER_ACCEPT_REPLAY, COMMON_SAMPLER_ACCEPT_SYNTHETIC_REPLAY }) {
+            options.policy = policy;
+            const auto replayed = common_sampler_sample_and_accept_n(verifier.get(), ctx_tgt, common_draft_tree{saved}, rows, options);
+            GGML_ASSERT(replayed.size() == 2 && replayed.front() == saved.front() && replayed.back() == next);
+            GGML_ASSERT(rng == rng_before_replay);
+        }
     }
 
     // Sample once so the sampler chain runs and populates cur_p. We don't need
