@@ -20,6 +20,11 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #endif // CUDART_VERSION >= 12050
 }
 
+// MXFP6 E2M3 block scale for values times 8 (kvalues_mxfp6_e2m3): 2^(e - 127)/8, NaN for 0xFF as on the CPU (OCP MX v1.1 sec 5.1)
+static __device__ __forceinline__ float ggml_cuda_mxfp6_e2m3_scale(const uint8_t e) {
+    return e == 0xFF ? NAN : ggml_cuda_e8m0_to_fp32(e) * 0.125f;
+}
+
 static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 #if defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE)
     // ROCm does not support fp8 in software on devices with fp8 hardware,

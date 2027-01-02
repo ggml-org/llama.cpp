@@ -4937,7 +4937,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // MUL_MATs on one src1: all types that groups take, one and two columns
-    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_MXFP6_E2M3, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
                             GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL,
                             GGML_TYPE_IQ4_XS }) {
         for (int64_t n : { 1, 2 }) {
@@ -5069,6 +5069,18 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
     }
+
+    // MXFP6 gate/up/GLU fusion with short rows (one loop over the gate) and long rows (gate and up in one loop), dense and MUL_MAT_ID
+    for (ggml_glu_op glu_op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+        for (int64_t k : {768, 4096}) {
+            for (bool use_id : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP6_E2M3, glu_op, 1, 30, k,
+                    use_id, 16, 8, false, false, true, false, {1, 1}));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP6_E2M3, GGML_GLU_OP_SWIGLU, 4, 30, 4096,
+        true, 16, 8, false, false, true, false, {1, 1}));
 
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
     // columns on both sides of the 8 and 16 column tiles

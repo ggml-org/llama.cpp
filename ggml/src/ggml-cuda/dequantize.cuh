@@ -167,6 +167,20 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.y *= d;
 }
 
+// values iqs and iqs + 1 of block ib, iqs is even
+static __device__ __forceinline__ void dequantize_mxfp6_e2m3(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_mxfp6_e2m3 * x = (const block_mxfp6_e2m3 *) vx + ib;
+
+    const float d = ggml_cuda_mxfp6_e2m3_scale(x->e);
+
+    const uint8_t * q  = x->qs + 3*(iqs/4);
+    const uint32_t  u  = q[0] | (q[1] << 8) | (q[2] << 16);
+    const int       sh = 6*(iqs % 4);
+
+    v.x = d * kvalues_mxfp6_e2m3[(u >>  sh     ) & 0x3F];
+    v.y = d * kvalues_mxfp6_e2m3[(u >> (sh + 6)) & 0x3F];
+}
+
 //================================== k-quants
 
 // Each call dequantizes one super-block of QK_K values into y using the

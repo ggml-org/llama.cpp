@@ -94,6 +94,32 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 #endif
 }
 
+// 0xFF in the bytes of x with bit 7 set, 0x00 in the other bytes
+static __device__ __forceinline__ uint32_t ggml_cuda_byte_msb_mask(const uint32_t x) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    uint32_t r;
+    asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(r) : "r"(x)); // byte i = sign of byte i
+    return r;
+#else
+    return ((x >> 7) & 0x01010101u) * 0xFFu;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+}
+
+// MXFP6 E2M3: converts the 4 codes in the low 24 bits of p (code i in bits [6i, 6i + 6), as in block_mxfp6_e2m3) to int8 values times 8.
+// The values are exact (in [-60, 60]) and code i goes to byte i.
+static __device__ __forceinline__ int ggml_cuda_mxfp6_e2m3_to_i8x4(const uint32_t p) {
+    uint32_t c = p & 0x0000003Fu;
+    c |= (p << 2) & 0x00003F00u;
+    c |= (p << 4) & 0x003F0000u;
+    c |= (p << 6) & 0x3F000000u;
+    // magnitude from the low 5 bits u (exponent and mantissa): u below 16, 2u - 16 from 16, 4u - 64 from 24
+    const uint32_t ge16 = ggml_cuda_byte_msb_mask(c << 3);              // bit 4
+    const uint32_t ge24 = ggml_cuda_byte_msb_mask((c << 3) & (c << 4)); // bits 4 and 3
+    const uint32_t neg  = ggml_cuda_byte_msb_mask(c << 2);              // bit 5, the sign
+    const uint32_t mag  = (c & 0x1F1F1F1Fu) + (c & ge16 & 0x0F0F0F0Fu) + 2u*(c & ge24 & 0x07070707u);
+    return __vsub4(mag ^ neg, neg); // -mag in the bytes with the sign set
+}
+
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     // v is a 7 bit int, with the 8th sign being encodable as popcnt
     // with xor we can "correct" the bit instead of having to mask

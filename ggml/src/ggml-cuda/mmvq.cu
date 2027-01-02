@@ -862,6 +862,9 @@ static void ggml_cuda_mmvq_switch_type(
         CASE(GGML_TYPE_IQ4_NL);
 // ---------------------------------------------------------------------------------------------
         CASE(GGML_TYPE_MXFP4);
+#if !defined(GGML_USE_HIP)
+        CASE(GGML_TYPE_MXFP6_E2M3); // NVIDIA only, the AMD configs have no MXFP6 rows
+#endif // !defined(GGML_USE_HIP)
         CASE(GGML_TYPE_NVFP4);
         default:
             GGML_ABORT("fatal error");
@@ -964,6 +967,7 @@ static bool ggml_cuda_mmvq_group_switch_type(const ggml_type type, const F & f) 
         case GGML_TYPE_IQ4_NL:  f(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{});  return true;
 // ---------------------------------------------------------------------------------------------
         case GGML_TYPE_MXFP4:   f(std::integral_constant<ggml_type, GGML_TYPE_MXFP4>{});   return true;
+        case GGML_TYPE_MXFP6_E2M3: f(std::integral_constant<ggml_type, GGML_TYPE_MXFP6_E2M3>{}); return true;
         // a subset of weight types to limit compile time, the others run each MUL_MAT alone; not NVFP4: its MUL_MATs always carry a scale in src[2], which groups do not take
         default:                return false;
     }
