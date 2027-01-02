@@ -18,7 +18,7 @@
 using json = common_json;
 
 // iterate over the function tools of an OpenAI-style tools array, passing each tool with its index in the array
-void foreach_function(const json & tools, const std::function<void(size_t, const json &)> & fn);
+void foreach_function(const json & tools, const common_chat_tool_choice & tool_choice, const std::function<void(size_t, const json &)> & fn);
 
 // iterate over the parameters of a function tool, passing each parameter with its index and the document that owns it
 void foreach_parameter(const json & function, const std::function<void(size_t, const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn);

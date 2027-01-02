@@ -40,8 +40,7 @@ common_chat_params gigachat_v3_dialect::init(
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
             // Build a choice of all available tools
             auto tool_choice = p.choice();
-            for (size_t i = 0; i < inputs.tools.size(); i++) {
-                const auto & tool = inputs.tools[i];
+            foreach_function(inputs.tools, inputs.tool_choice, [&](size_t i, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string name = function.at("name");
                 const auto  schema = common_chat_tool_parameters(function);
@@ -52,7 +51,7 @@ common_chat_params gigachat_v3_dialect::init(
                 auto tool_open = p.tool_open(p.literal("{") << tool_name);
 
                 tool_choice |= p.rule("tool-" + std::to_string(i), tool_open << "," << tool_args << "}");
-            }
+            });
 
             // Define the tool call structure
             auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;

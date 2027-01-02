@@ -129,7 +129,7 @@ common_chat_params ling3_dialect::init(
         auto arg_string   = p.rule("ling3-arg-string",
                                    p.tool_arg_string_value(p.until(ARG_VAL_END)) + arg_close);
 
-        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+        foreach_function(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
             const auto & function = tool.at("function");
             std::string  name     = function.at("name");
 

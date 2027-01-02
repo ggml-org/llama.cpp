@@ -123,7 +123,18 @@ common_chat_params k2_horizon_dialect::init(
 
         auto tool_choice = p.choice();
         if (call_format == "json") {
-            tool_choice = p.standard_json_tools(CALL_START, CALL_END, inputs.tools, false, true);
+            tool_choice = p.standard_json_tools(CALL_START, CALL_END, inputs.tools,
+                                                /* parallel_tool_calls   = */ false,
+                                                /* force_tool_calls      = */ true,
+                                                /* name_key              = */ "",
+                                                /* args_key              = */ "",
+                                                /* array_wrapped         = */ false,
+                                                /* function_is_key       = */ false,
+                                                /* call_id_key           = */ "",
+                                                /* gen_call_id_key       = */ "",
+                                                /* parameters_order      = */ {},
+                                                /* accept_openai_wrapper = */ false,
+                                                /* tool_choice           = */ inputs.tool_choice);
         } else {
             auto arg_close  = p.tool_arg_close(p.literal(ARG_VAL_END));
             auto arg_string = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until(ARG_VAL_END)), arg_close));
@@ -131,7 +142,7 @@ common_chat_params k2_horizon_dialect::init(
             // The models leave out <ifm|arg_type> even when asked for xml_typed
             auto arg_type = call_format == "xml_typed" ? p.optional(ARG_TYPE + p.until(ARG_TYPE_END) + ARG_TYPE_END + p.space()) : p.eps();
 
-            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+            foreach_function(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
 
