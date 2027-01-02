@@ -732,6 +732,17 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
         input = mk_val<value_string>(input->as_string());
     }
 
+    // Jinja2's title filter is not Python's str.title(): it only starts a new word after
+    // [- \s ( { [ <  so "they're 1st" becomes "They're 1st", not "They'Re 1St"
+    if (filter_id == "title" && is_val<value_string>(input)) {
+        func_args title_args(args);
+        title_args.func_name = "title";
+        title_args.push_front(input);
+        title_args.ensure_kwargs();
+        title_args.ensure_count(1, 1);
+        return mk_val<value_string>(input->as_string().title_filter());
+    }
+
     return try_builtin_func(ctx, filter_id, input)->invoke(args);
 }
 
@@ -856,7 +867,7 @@ const func_builtins & value_string_t::get_builtins() const {
             args.ensure_kwargs();
             args.ensure_count(1, 1);
             args.ensure_vals<value_string>();
-            jinja::string str = args.get_pos(0)->as_string().titlecase();
+            jinja::string str = args.get_pos(0)->as_string().title();
             return mk_val<value_string>(str);
         }},
         {"capitalize", [](const func_args & args) -> value {

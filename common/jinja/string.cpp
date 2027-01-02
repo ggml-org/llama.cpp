@@ -214,7 +214,8 @@ static bool is_cased(unsigned char c) {
     return std::isupper(c) || std::islower(c) || c >= 0x80;
 }
 
-string string::titlecase() {
+// used by the string.title() method
+string string::title() {
     bool prev_is_cased = false;
     for (auto & part : parts) {
         for (char & c : part.val) {
@@ -225,6 +226,27 @@ string string::titlecase() {
             }
             c = static_cast<char>(prev_is_cased ? std::tolower(uc) : std::toupper(uc));
             prev_is_cased = true;
+        }
+    }
+    return *this;
+}
+
+// mirrors Jinja2's title filter (do_title): words are split on runs of [- \s ( { [ < only,
+// so an apostrophe or a digit does not start a new word: "they're 1st" -> "They're 1st"
+string string::title_filter() {
+    static const auto is_word_sep = [](unsigned char c) {
+        return c == '-' || c == '(' || c == '{' || c == '[' || c == '<' || std::isspace(c);
+    };
+    bool capitalize_next = true;
+    for (auto & part : parts) {
+        for (char & c : part.val) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (is_word_sep(uc)) {
+                capitalize_next = true;
+                continue;
+            }
+            c = static_cast<char>(capitalize_next ? std::toupper(uc) : std::tolower(uc));
+            capitalize_next = false;
         }
     }
     return *this;

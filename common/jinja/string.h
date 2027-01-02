@@ -71,7 +71,8 @@ struct string {
     string uppercase();
     string lowercase();
     string capitalize();
-    string titlecase();
+    string title();        // Python str.title(), for the string.title() method
+    string title_filter(); // Jinja2's title filter, a different function
     string strip(bool left, bool right, std::optional<const std::string_view> chars = std::nullopt);
 };
 

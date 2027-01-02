@@ -1072,6 +1072,12 @@ static void test_filters(testing & t) {
         "A-B|A-B-C|A\tB|(A B)"
     );
 
+    test_template(t, "title filter splits words like Jinja2, not like str.title()",
+        "{{ \"they're 1st\"|title }}|{{ '2nd place'|title }}|{{ 'a_b'|title }}",
+        json::object(),
+        "They're 1st|2nd Place|A_b"
+    );
+
     test_template(t, "trim",
         "{{ '  \r\n\thello\t\n\r  '|trim }}",
         json::object(),
