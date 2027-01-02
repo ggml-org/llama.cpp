@@ -103,7 +103,9 @@ layout (constant_id = 12) const bool MMQ_N_FIRST = false;
 
 #include "mul_mmq_shmem_types.glsl"
 
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID) && defined(DATA_A_MXFP4)
+layout (constant_id = 12) const uint BK_STEP = 1;
+#elif defined(MUL_MAT_ID)
 #define BK_STEP 1
 #else
 #ifndef BK_STEP
@@ -244,6 +246,12 @@ void main() {
             const uint buf_ib = loadc_b + l;
 
 #ifdef MUL_MAT_ID
+#ifdef DATA_A_MXFP4
+            // load_row_ids only fills the active part of the tile.
+            if (BK_STEP > 1 && buf_ib >= _ne1) {
+                continue;
+            }
+#endif
             const u16vec2 row_idx = row_ids[buf_ib];
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK + (row_idx.x % p.ne11) * p.stride_b / BK;
 #else
@@ -262,6 +270,11 @@ void main() {
         pos_b_ib += BK_STEP;
 
         for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+#if defined(MUL_MAT_ID) && defined(DATA_A_MXFP4)
+            if (BK_STEP > 1 && block + k_step * BK >= end_k) {
+                break;
+            }
+#endif
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint cr = 0; cr < TM; cr++) {
@@ -274,7 +287,13 @@ void main() {
 
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
-                    const uint ib = k_step * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
+                    const uint col = warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
+#if defined(MUL_MAT_ID) && defined(DATA_A_MXFP4)
+                    if (BK_STEP > 1 && col >= _ne1) {
+                        continue;
+                    }
+#endif
+                    const uint ib = k_step * BN + col;
                     block_b_to_registers(ib);
 
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
