@@ -1886,6 +1886,44 @@ static void test_stop_strings(testing & t) {
     }
 }
 
+// Aliases that share one field must agree when several of them are present
+static void test_alias_conflicts(testing & t) {
+    common_params params_base;
+    params_base.n_parallel = 4;
+
+    const auto eval = [&](const json & data) {
+        return server_schema::eval_llama_cmpl_schema(nullptr, params_base, {}, data);
+    };
+    const auto eval_throws = [&](const json & data) {
+        try {
+            eval(data);
+        } catch (const std::exception &) {
+            return true;
+        }
+        return false;
+    };
+
+    {
+        t.assert_equal("n_predict alone keeps the native -1", -1, eval(json{{"n_predict", -1}}).n_predict);
+        t.assert_equal("max_tokens alone", 16, eval(json{{"max_tokens", 16}}).n_predict);
+        t.assert_equal("max_completion_tokens alone", 32, eval(json{{"max_completion_tokens", 32}}).n_predict);
+        t.assert_equal("agreeing names are accepted", 16, eval(json{{"max_tokens", 16}, {"n_predict", 16}}).n_predict);
+    }
+
+    {
+        t.assert_true("n_predict vs max_tokens is rejected", eval_throws(json{{"max_tokens", 16}, {"n_predict", -1}}));
+        t.assert_true("n_predict vs max_completion_tokens is rejected", eval_throws(json{{"max_completion_tokens", 16}, {"n_predict", -1}}));
+        t.assert_true("max_tokens vs max_completion_tokens is rejected", eval_throws(json{{"max_tokens", 16}, {"max_completion_tokens", 32}}));
+    }
+
+    {
+        t.assert_equal("n_cmpl alone", 2, eval(json{{"n_cmpl", 2}}).n_cmpl);
+        t.assert_equal("n alone", 3, eval(json{{"n", 3}}).n_cmpl);
+        t.assert_equal("agreeing n and n_cmpl are accepted", 2, eval(json{{"n", 2}, {"n_cmpl", 2}}).n_cmpl);
+        t.assert_true("n vs n_cmpl is rejected", eval_throws(json{{"n", 1}, {"n_cmpl", 2}}));
+    }
+}
+
 //
 // glob_match
 //
@@ -2426,6 +2464,7 @@ int main(int argc, char ** argv) {
     t.test("glob_match",                      test_glob_match);
     t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
     t.test("stop_strings",                    test_stop_strings);
+    t.test("alias_conflicts",                 test_alias_conflicts);
     t.test("speech_convert",                  test_speech_convert);
     t.test("anthropic_text_content",          test_anthropic_text_content);
     t.test("anthropic_stream_lifecycle",      test_anthropic_stream_lifecycle);
