@@ -3497,6 +3497,37 @@ inline void ggml_sycl_op_mul_mat_sycl(
 
     // the f16 route converts src1 to f16 [TAG_GGML_PREC]
     use_fp16 = use_fp16 && ggml_sycl_src1_f16_ok(dst);
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
+    const int32_t src1_prec = ggml_sycl_src1_prec(dst);
+    const bool src1_bf16_ok = src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_BF16;
+    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_BF16 && src1_bf16_ok &&
+        (src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
+        (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
+        ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
+        ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
+        g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+        using bf16_t = sycl::ext::oneapi::bfloat16;
+        ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool());
+        if (src1->type != GGML_TYPE_BF16) {
+            const to_bf16_sycl_t to_bf16_sycl = ggml_get_to_bf16_sycl(src1->type, dst);
+            size_t ne1_elems = (size_t) src1_ncols * ne10;
+            src1_as_bf16.alloc(ne1_elems);
+            to_bf16_sycl(src1_ddf_i, src1_as_bf16.get(), ne1_elems, stream);
+        }
+        const bf16_t * src1_ptr = src1->type == GGML_TYPE_BF16 ? (const bf16_t *) src1_ddf_i : src1_as_bf16.get();
+
+        ggml_sycl_pool_alloc<bf16_t> src0_as_bf16(ctx.pool());
+        const to_bf16_sycl_t src0_to_bf16 = ggml_get_to_bf16_sycl(src0->type, dst);
+        size_t ne0_elems = (size_t) row_diff * ne00;
+        src0_as_bf16.alloc(ne0_elems);
+        src0_to_bf16(src0_dd_i, src0_as_bf16.get(), ne0_elems, stream);
+
+        DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10,
+                                  src0_as_bf16.get(), DnnlGemmWrapper::to_dt<bf16_t>(),
+                                  src1_ptr, DnnlGemmWrapper::to_dt<bf16_t>(),
+                                  dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+    } else
+#endif
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
         ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
