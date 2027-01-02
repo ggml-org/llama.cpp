@@ -1082,6 +1082,61 @@ static void test_failure_left_recursion() {
     fprintf(stderr, "  ✅︎ Passed\n");
 }
 
+static void test_failure_ambiguous_grammar() {
+    fprintf(stderr, "⚫ Testing ambiguous grammar limits:\n");
+
+    // rules that can be empty and are used twice double the stacks with every rule: n rules give 2^n + 1 stacks
+    const auto doubling = [](int n) {
+        std::string s = "root ::= \"\" | r1 r1\n";
+        for (int i = 1; i < n; i++) {
+            s += "r" + std::to_string(i) + " ::= \"\" | r" + std::to_string(i + 1) + " r" + std::to_string(i + 1) + "\n";
+        }
+        return s + "r" + std::to_string(n) + " ::= \"\" | \"a\"\n";
+    };
+
+    // the most rules whose stacks still fit in one list, one more rule goes over LLAMA_GRAMMAR_MAX_STACKS when loading
+    int n_fit = 1;
+    while ((size_t(1) << (n_fit + 1)) + 1 <= LLAMA_GRAMMAR_MAX_STACKS) {
+        n_fit++;
+    }
+    llama_grammar * grammar = build_grammar(doubling(n_fit));
+    assert(grammar != nullptr);
+    assert(test_build_grammar_fails(doubling(n_fit + 1)));
+
+    // the stacks fit, but checking a candidate that fails late (like "aat") tries every stack at every code point,
+    // and each of them rebuilds the same stacks, so this goes over LLAMA_GRAMMAR_MAX_WORK
+    const uint32_t aaab[] = { 'a', 'a', 'a', 'b', 0 };
+    const llama_grammar_candidates candidates = { { 0, aaab, { 0, 0 }, 0, false } };
+    bool reject_limited = false;
+    for (const auto & stack : llama_grammar_get_stacks(grammar)) {
+        try {
+            llama_grammar_reject_candidates_for_stack(llama_grammar_get_rules(grammar), stack, candidates);
+        } catch (const llama_grammar_limit_error &) {
+            reject_limited = true;
+            break;
+        }
+    }
+    assert(reject_limited);
+
+    // accepting a char advances every stack, and goes over LLAMA_GRAMMAR_MAX_WORK too
+    bool accept_limited = false;
+    try {
+        llama_grammar_accept(grammar, 'a');
+    } catch (const llama_grammar_limit_error &) {
+        accept_limited = true;
+    }
+    assert(accept_limited);
+    llama_grammar_free_impl(grammar);
+
+    // a smaller grammar of the same kind still works
+    grammar = build_grammar(doubling(6));
+    assert(grammar != nullptr);
+    llama_grammar_accept(grammar, 'a');
+    llama_grammar_free_impl(grammar);
+
+    fprintf(stderr, "  ✅︎ Passed\n");
+}
+
 static void test_failure_missing_root_symbol() {
     fprintf(stderr, "⚫ Testing missing root symbol:\n");
 
@@ -1709,6 +1764,7 @@ int main() {
     test_failure_missing_root();
     test_failure_missing_reference();
     test_failure_left_recursion();
+    test_failure_ambiguous_grammar();
     test_failure_missing_root_symbol();
     test_custom_root_symbol_check();
     test_json_schema();

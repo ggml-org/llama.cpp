@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,16 @@ using llama_grammar_stack = std::vector<const llama_grammar_element *>;
 using llama_grammar_rules      = std::vector<llama_grammar_rule>;
 using llama_grammar_stacks     = std::vector<llama_grammar_stack>;
 using llama_grammar_candidates = std::vector<llama_grammar_candidate>;
+
+// limits for ambiguous grammars, e.g. rules that can be empty and are used twice, nested:
+// their parse stacks double with every rule, and each step rebuilds the same stacks many times
+static constexpr size_t LLAMA_GRAMMAR_MAX_STACKS = 4096;    // max stacks in one stack list
+static constexpr size_t LLAMA_GRAMMAR_MAX_WORK   = 1000000; // max stacks advanced or checked in one call (init, accept, reject)
+
+// thrown when a grammar goes over one of the limits above
+struct llama_grammar_limit_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // TODO: remove, needed for tests atm
 const llama_grammar_rules  & llama_grammar_get_rules (const struct llama_grammar * grammar);
