@@ -732,23 +732,27 @@ private:
         const std::string & name,
         const common_chat_schema * additional_properties)
     {
+        struct optional_prop {
+            std::string name;
+            std::string kv_rule;
+            bool repeatable;
+        };
         std::vector<std::string> required_props;
-        std::vector<std::string> optional_props;
-        std::unordered_map<std::string, std::string> prop_kv_rule_names;
+        std::vector<optional_prop> optional_props;
         std::vector<std::string> prop_names;
         for (const auto & kv : properties) {
             const auto &prop_name = kv.first;
             const auto &prop_schema = kv.second;
 
             std::string prop_rule_name = visit(*prop_schema, name + (name.empty() ? "" : "-") + prop_name);
-            prop_kv_rule_names[prop_name] = _add_rule(
+            std::string kv_rule = _add_rule(
                 name + (name.empty() ? "" : "-") + prop_name + "-kv",
                 format_literal(json(prop_name).dump()) + " space \":\" space " + prop_rule_name
             );
             if (required.find(prop_name) != required.end()) {
-                required_props.push_back(prop_name);
+                required_props.push_back(kv_rule);
             } else {
-                optional_props.push_back(prop_name);
+                optional_props.push_back({prop_name, kv_rule, false});
             }
             prop_names.push_back(prop_name);
         }
@@ -762,8 +766,7 @@ private:
                 prop_names.empty() ? _add_primitive("string", PRIMITIVE_RULES.at("string"))
                 : _add_rule(sub_name + "-k", _not_strings(prop_names));
             std::string kv_rule = _add_rule(sub_name + "-kv", key_rule + " \":\" space " + value_rule);
-            prop_kv_rule_names["*"] = kv_rule;
-            optional_props.push_back("*");
+            optional_props.push_back({sub_name, kv_rule, true});
         }
 
         if (required_props.empty() && optional_props.empty()) {
@@ -775,7 +778,7 @@ private:
             if (i > 0) {
                 rule += " \",\" space ";
             }
-            rule += prop_kv_rule_names[required_props[i]];
+            rule += required_props[i];
         }
 
         if (!optional_props.empty()) {
@@ -784,23 +787,19 @@ private:
                 rule += " \",\" space ( ";
             }
 
-            std::function<std::string(const std::vector<std::string> &, bool)> get_recursive_refs = [&](const std::vector<std::string> & ks, bool first_is_optional) {
+            std::function<std::string(size_t, bool)> get_recursive_refs = [&](size_t i, bool first_is_optional) {
+                const auto & prop = optional_props[i];
                 std::string res;
-                if (ks.empty()) {
-                    return res;
-                }
-                const std::string& k = ks[0];
-                std::string kv_rule_name = prop_kv_rule_names[k];
-                std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
+                std::string comma_ref = "( \",\" space " + prop.kv_rule + " )";
                 if (first_is_optional) {
-                    res = comma_ref + (k == "*" ? "*" : "?");
+                    res = comma_ref + (prop.repeatable ? "*" : "?");
                 } else {
-                    res = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
+                    res = prop.kv_rule + (prop.repeatable ? " " + comma_ref + "*" : "");
                 }
-                if (ks.size() > 1) {
+                if (i + 1 < optional_props.size()) {
                     res += " " + _add_rule(
-                        name + (name.empty() ? "" : "-") + k + "-rest",
-                        get_recursive_refs(std::vector<std::string>(ks.begin() + 1, ks.end()), true)
+                        name + (name.empty() ? "" : "-") + prop.name + "-rest",
+                        get_recursive_refs(i + 1, true)
                     );
                 }
                 return res;
@@ -810,7 +809,7 @@ private:
                 if (i > 0) {
                     rule += " | ";
                 }
-                rule += get_recursive_refs(std::vector<std::string>(optional_props.begin() + i, optional_props.end()), false);
+                rule += get_recursive_refs(i, false);
             }
             if (!required_props.empty()) {
                 rule += " )";
