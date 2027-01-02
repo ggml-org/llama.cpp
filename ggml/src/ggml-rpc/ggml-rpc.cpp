@@ -2437,7 +2437,10 @@ static bool comm_caps_handshake(const socket_ptr & peer, bool recv_first) {
 // so it gets the same transport upgrades (e.g. RDMA).
 bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response) {
     response.ok = 0;
-    if (request.device >= backends.size() || request.world < 2 || request.rank >= request.world) {
+    static constexpr uint32_t GGML_RPC_MAX_WORLD = 256;
+    if (request.device >= backends.size() || request.world < 2 ||
+        request.world > GGML_RPC_MAX_WORLD || request.rank >= request.world ||
+        request.port == 0 || request.port > 65535) {
         return true;
     }
     const uint32_t dev_id = request.device;
@@ -2599,7 +2602,13 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
     const size_t wire_bytes = wire_bf16 ? (size_t) ne*2 : nbytes;
     const size_t need       = wire_bf16 ? 2*nbytes : nbytes;
     if (state.scratch_size < need) {
-        state.scratch.reset(ggml_backend_alloc_buffer(backend, need));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(backend, need);
+        if (buf == nullptr) {
+            state.scratch.reset();
+            state.scratch_size = 0;
+            return false;
+        }
+        state.scratch.reset(buf);
         state.scratch_size = need;
     }
     char * scratch_base = (char *) ggml_backend_buffer_get_base(state.scratch.get());
