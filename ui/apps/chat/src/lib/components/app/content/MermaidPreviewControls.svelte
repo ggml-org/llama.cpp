@@ -1,9 +1,9 @@
 <script lang="ts">
+	import { withThemeColors } from '@ggml-org/llama-ui/markdown';
 	import { Download } from '@lucide/svelte';
 	import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw';
 	import ZoomInIcon from '@lucide/svelte/icons/zoom-in';
 	import ZoomOutIcon from '@lucide/svelte/icons/zoom-out';
-	import { withThemeColors } from '#lib/components/app/content/MarkdownContent/markdown-diagrams.ts';
 	import { ICON_CLASS_DEFAULT } from '#lib/constants/index.ts';
 
 	interface Props {

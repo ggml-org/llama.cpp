@@ -410,8 +410,10 @@
 /*
  * Mermaid diagrams are drawn by Pele, which reads its colors from these. They sit on :root
  * so the svg also inherits them inside the preview dialog's shadow root, and follow the theme.
+ * .diagram is a .svx page's diagram: its own stylesheet sets dark values by the system's scheme.
  */
-:root {
+:root,
+.diagram {
 	--pele-bg: var(--surface-code);
 	--pele-fg: var(--fg-code);
 	--pele-muted: var(--fg-muted);

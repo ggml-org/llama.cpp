@@ -51,10 +51,7 @@ export {
 	highlightCode,
 	isHighlightLanguageLoaded,
 	loadHighlightLanguages,
-	detectIncompleteCodeBlock,
-	splitGluedClosingCodeFences,
-	trimCodePadding,
-	type IncompleteCodeBlock
+	trimCodePadding
 } from './code';
 
 // Config helpers
@@ -149,9 +146,6 @@ export { hasPointerMoved } from './has-pointer-moved';
 export { isIMEComposing } from './is-ime-composing';
 export { shouldTypeToFocus } from './type-to-focus';
 
-// LaTeX utilities
-export { maskInlineLaTeX, preprocessLaTeX } from './latex-protection';
-
 // Modality file validation utilities
 export { filterFilesByModalities, isFileTypeSupportedByModel } from './modality-file-validation';
 
@@ -191,9 +185,6 @@ export { debounce } from './debounce';
 
 // Sanitization utilities
 export { sanitizeKeyValuePairKey, sanitizeKeyValuePairValue } from './sanitize';
-
-// Image error fallback utilities
-export { getImageErrorFallbackHtml } from './image-error-fallback';
 
 // SSE-with-JSON stream iterator (used by server tool streaming, decoupled
 // from chat.service.ts which embeds its own SSE parser for resume support)

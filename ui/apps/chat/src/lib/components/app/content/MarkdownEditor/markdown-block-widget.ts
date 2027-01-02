@@ -3,21 +3,16 @@
 // copying its text.
 
 import { EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
+import { MERMAID_BLOCK_CLASS, renderMarkdown } from '@ggml-org/llama-ui/markdown';
 import {
 	getDiagramButtonAction,
 	renderMermaidDiagrams,
 	renderSvgDiagrams,
 	toggleDiagramSource
-} from '#lib/components/app/content/MarkdownContent/markdown-diagrams.ts';
-import { getMarkdownProcessor } from '#lib/components/app/content/MarkdownContent/markdown-processor.ts';
-import { getCodeInfoFromTarget } from '#lib/components/app/content/MarkdownContent/markdown-utils.ts';
-import { MERMAID_BLOCK_CLASS } from '#lib/constants/index.ts';
-import {
-	copyCodeToClipboard,
-	copyToClipboard,
-	preprocessLaTeX,
-	splitGluedClosingCodeFences
-} from '#lib/utils/index.ts';
+} from '@ggml-org/llama-ui/markdown';
+import { getCodeInfoFromTarget } from '@ggml-org/llama-ui/markdown';
+import { getHtmlBlockProcessor } from '#lib/components/app/content/MarkdownContent/markdown-processor.ts';
+import { copyCodeToClipboard, copyToClipboard } from '#lib/utils/index.ts';
 
 export interface MarkdownBlockWidgetOptions {
 	onPreviewCode?: (code: string, language: string) => void;
@@ -50,9 +45,7 @@ const shownKey = new WeakMap<HTMLElement, string>();
 const widgetOfDom = new WeakMap<HTMLElement, MarkdownBlockWidget>();
 
 async function renderMarkdownBlock(source: string, key: string): Promise<string> {
-	const processor = getMarkdownProcessor({});
-	const markdown = preprocessLaTeX(splitGluedClosingCodeFences(source));
-	const html = processor.stringify(await processor.run(processor.parse(markdown)));
+	const html = await renderMarkdown(source, getHtmlBlockProcessor({}));
 
 	// bounded: the oldest render goes when the cache is full
 	if (rendered.size >= RENDER_CACHE_LIMIT) rendered.delete(rendered.keys().next().value as string);

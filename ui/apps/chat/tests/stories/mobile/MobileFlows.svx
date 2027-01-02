@@ -16,17 +16,26 @@
 
 <p class="lead">On a phone, Llama Chat keeps the chat on screen and opens everything else as a <strong>sheet</strong>: a panel that rises from the bottom, with a round key in its corner and pages that slide in from the right. This page says what opens each sheet and where its pages lead.</p>
 
+```mermaid title="What opens each sheet"
+graph LR
+  accTitle: What opens each sheet
+  Sidebar -- Settings key --> Settings[Settings sheet] --> Section[A section's page]
+  Form[Chat form] -- + key --> Add[Add to chat sheet] --> Tools[Tools pages]
+  Form -- model --> Models[Model picker sheet] --> All[All models]
+  Message[Assistant message] -- model --> Models
+```
+
 ## The rules
 
-- **One sheet at a time.** A sheet rises over the page and the sidebar. Its corner key closes it on the first page and goes back on the pages pushed over it. A swipe down closes it too.
-- **Rows are a finger tall.** Every list is an inset list: rounded groups of 3rem rows, tappable as a whole, with a chevron when the row opens a page.
-- **A change applies at once.** A switch or a pick is saved when it is made, and typed text when its field is left. There is no Save.
-- **The phone's own pickers.** A select opens the system's wheel or sheet, files open the system file picker, and the camera row opens the camera.
-- **Settings follow the device.** A setting that only matters on a desktop (the sidebar, tabs, Send on Enter) is not listed on a phone, and the other way round.
+- *One sheet at a time.* A sheet rises over the page and the sidebar. Its corner key closes it on the first page and goes back on the pages pushed over it. A swipe down closes it too.
+- *Rows are a finger tall.* Every list is an inset list: rounded groups of 3rem rows, tappable as a whole, with a chevron when the row opens a page.
+- *A change applies at once.* A switch or a pick is saved when it is made, and typed text when its field is left. There is no Save.
+- *The phone's own pickers.* A select opens the system's wheel or sheet, files open the system file picker, and the camera row opens the camera.
+- *Settings follow the device.* A setting that only matters on a desktop (the sidebar, tabs, Send on Enter) is not listed on a phone, and the other way round.
 
 ## The sidebar
 
-The sidebar slides in from the left. Search is a round key across from the logo. Two keys stay pinned under the conversations: **Settings** on the left and **New chat**, the one primary button, on the right. The conversations scroll and fade out above them.
+The sidebar slides in from the left. Search is a round key across from the logo. Two keys stay pinned under the conversations: *Settings* on the left and *New chat*, the one primary button, on the right. The conversations scroll and fade out above them.
 
 Story: `Llama Chat/Navigation/SidebarNavigation`.
 

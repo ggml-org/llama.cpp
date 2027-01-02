@@ -5,8 +5,8 @@
 
 import { undo } from '@codemirror/commands';
 import { EditorView, type WidgetType } from '@codemirror/view';
+import { SVG } from '@ggml-org/llama-ui/markdown';
 import MarkdownEditor from '#lib/components/app/content/MarkdownEditor/MarkdownEditor.svelte';
-import { SVG } from '#lib/constants/index.ts';
 import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
@@ -337,7 +337,8 @@ describe('MarkdownEditor', () => {
 	it('selects text in a rendered block on a drag and opens it on a click', async () => {
 		const screen = render(MarkdownEditor, { value: 'Some rendered text' });
 		const editor = editorIn(screen.container);
-		const paragraph = () => screen.container.querySelector('.cm-md-block p');
+		// the rendered paragraph has a dir attribute, the plain text shown before it does not
+		const paragraph = () => screen.container.querySelector('.cm-md-block p[dir]');
 
 		await vi.waitFor(() => expect(paragraph()?.textContent).toBe('Some rendered text'));
 

@@ -48,6 +48,7 @@ beside the apps built on it in `ui/apps`.
   recorded clip: play, seek, time) and `VoiceTranscriptReveal` (a clip with its transcript, opened on hover, keyboard
   focus or a tap), plus `formatClipTime` and the waveform math. They take levels, peaks, an audio URL and a transcript
   in; recording and transcribing stay in the app.
+- **Markdown** (`@ggml-org/llama-ui/markdown`, and `Markdown` at `@ggml-org/llama-ui/app/markdown`): the Markdown a model writes as safe HTML while it streams, with math, highlighted code, tables, and mermaid and SVG diagrams. See [src/lib/markdown/README.md](src/lib/markdown/README.md). The dialogs, clipboard toasts and the KaTeX stylesheet stay in the app.
 
 Next: llama.app's model page.
 
