@@ -200,6 +200,26 @@ int main(int argc, char **argv) {
 
     const bool add_special = false;
 
+    const auto * vocab = llama_model_get_vocab(model);
+    const llama_token bos = llama_vocab_bos(vocab);
+    if (bos != LLAMA_TOKEN_NULL && (llama_vocab_get_attr(vocab, bos) & LLAMA_TOKEN_ATTR_CONTROL) &&
+            std::string(llama_vocab_get_text(vocab, bos)) == "<|begin_of_text|>") {
+        const std::string marker = llama_vocab_get_text(vocab, bos);
+        const std::string prefix = "<|";
+        const std::string suffix = "|><|unfinished";
+        auto expected = common_tokenize(ctx, prefix, false, false);
+        expected.push_back(bos);
+        expected.push_back(bos);
+        const auto rest = common_tokenize(ctx, suffix, false, false);
+        expected.insert(expected.end(), rest.begin(), rest.end());
+
+        const auto actual = common_tokenize(ctx, prefix + marker + marker + suffix, false, true);
+        if (actual != expected || common_tokenize(ctx, marker, false, false) == std::vector<llama_token>{bos}) {
+            fprintf(stderr, "%s: incorrect special token partition\n", __func__);
+            success = false;
+        }
+    }
+
     // multi-threaded tokenization
     const int nthread = std::thread::hardware_concurrency();
     std::vector<std::thread> threads(nthread);
