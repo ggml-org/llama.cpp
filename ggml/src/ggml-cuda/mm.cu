@@ -636,6 +636,58 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     return true;
 }
 
+// scratch of the fallback of ggml_cuda_mul_mat_id that sorts the rows by expert, in the allocation of dst after its data
+struct ggml_cuda_mul_mat_id_sorted_extra {
+    size_t ids;  // offsets in bytes from dst->data
+    size_t src1;
+    size_t dst;
+    size_t end;
+};
+
+static ggml_type ggml_cuda_mul_mat_id_sorted_type_src1(const ggml_tensor * src0, const int cc) {
+    return (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
+        || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
+}
+
+static ggml_cuda_mul_mat_id_sorted_extra ggml_cuda_mul_mat_id_get_sorted_extra(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+
+    constexpr size_t alignment = 128;
+    const size_t n_rows  = src1->ne[2]*ids->ne[0];
+    const size_t ts_src1 = ggml_type_size(ggml_cuda_mul_mat_id_sorted_type_src1(src0, cc));
+
+    ggml_cuda_mul_mat_id_sorted_extra res;
+    res.ids  = GGML_PAD(ggml_nbytes(dst), alignment);
+    res.src1 = GGML_PAD(res.ids  + 2*n_rows*sizeof(int32_t),                alignment);
+    res.dst  = GGML_PAD(res.src1 + n_rows*src1->ne[0]*ts_src1,              alignment);
+    // one more row than slots, the zero row of the skipped slots (id -1)
+    res.end  = GGML_PAD(res.dst  + (n_rows + 1)*dst->ne[0]*sizeof(float),   alignment);
+    return res;
+}
+
+// returns false only if ggml_cuda_mul_mat_id can not take the fallback, whatever the alignment of the data:
+// the allocation size is computed before the data pointers are set
+static bool ggml_cuda_mul_mat_id_may_need_sync(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    if (!ggml_is_quantized(src0->type)) {
+        return true; // MMVF, few-row MMQ and MMF all need aligned data
+    }
+    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= ggml_cuda_mmvq_get_mmid_max_batch(src0->type, cc)) {
+        return false;
+    }
+    return !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]);
+}
+
+size_t ggml_cuda_mul_mat_id_get_alloc_size(const int device, const ggml_tensor * dst) {
+    ggml_cuda_set_device(device); // the kernel selection reads the limits of the current device
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return ggml_cuda_mul_mat_id_may_need_sync(dst, cc) ? ggml_cuda_mul_mat_id_get_sorted_extra(dst, cc).end : ggml_nbytes(dst);
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -706,13 +758,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+    GGML_ASSERT(ggml_cuda_mul_mat_id_may_need_sync(dst, cc)); // else the allocation of dst has no scratch
     cudaStream_t stream = ctx.stream();
 
     GGML_ASSERT(nb12 % nb11 == 0);
     GGML_ASSERT(nb2  % nb1  == 0);
 
-    const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
-        || ggml_is_quantized(src0->type) || ggml_needs_scale(src0->type) ? GGML_TYPE_F32 : src0->type;
+    const ggml_type type_src1_sorted = ggml_cuda_mul_mat_id_sorted_type_src1(src0, cc);
     const ggml_type type_dst_sorted  = GGML_TYPE_F32;
     const size_t ts_src1_sorted = ggml_type_size(type_src1_sorted);
     const size_t ts_dst_sorted  = ggml_type_size(type_dst_sorted);
@@ -724,13 +776,14 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     int32_t * ids_to_sorted_host   = ids_buf_host.data() + 0*ne_get_rows;
     int32_t * ids_from_sorted_host = ids_buf_host.data() + 1*ne_get_rows;
 
-    ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
+    // in the allocation of dst, so that the compute buffer size has it, see ggml_cuda_mul_mat_id_get_alloc_size
+    const ggml_cuda_mul_mat_id_sorted_extra extra = ggml_cuda_mul_mat_id_get_sorted_extra(dst, cc);
+
+    int32_t * ids_buf_dev = (int32_t *) ((char *) dst->data + extra.ids);
+    char    * src1_sorted = (char *) dst->data + extra.src1;
+    char    * dst_sorted  = (char *) dst->data + extra.dst;
 
     std::vector<int32_t> tokens_per_expert(ne02);
-
-    ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
-    // one more row than slots, the zero row of the skipped slots (id -1)
-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2*n_expert_used + 1)*ne0*ts_dst_sorted);
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
@@ -768,26 +821,26 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     }
     if (ne_sorted < ne_get_rows) {
-        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_sorted*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
+        CUDA_CHECK(cudaMemsetAsync(dst_sorted + ne_sorted*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
     }
 
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_buf_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev, ids_buf_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
-    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
+    const int32_t * ids_to_sorted   = ids_buf_dev + 0*ne_get_rows;
+    const int32_t * ids_from_sorted = ids_buf_dev + 1*ne_get_rows;
 
     // only the slots that are not skipped have a sorted row
     if (ne_sorted > 0) {
-        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+        get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted, type_src1_sorted,
             ne10, nb11, nb12, nb13,
             ne_sorted, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
             ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    char * src1_data_cur = (char *) src1_sorted.ptr;
-    char *  dst_data_cur = (char *)  dst_sorted.ptr;
+    char * src1_data_cur = (char *) src1_sorted;
+    char *  dst_data_cur = (char *)  dst_sorted;
     for (int64_t i02 = 0; i02 < ne02; ++i02) {
         if (tokens_per_expert[i02] == 0) {
             continue;
@@ -837,7 +890,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_data_cur  +=  dst_slice.nb[2];
     }
 
-    get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
+    get_rows_cuda(dst_sorted, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
