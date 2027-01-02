@@ -2914,3 +2914,7 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
 
     return res;
 }
+
+size_t ggml_metal_buffer_id_length(struct ggml_metal_buffer_id bid) {
+    return bid.metal ? (size_t) [(__bridge id<MTLBuffer>) bid.metal length] : 0;
+}
