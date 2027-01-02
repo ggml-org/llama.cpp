@@ -2267,14 +2267,28 @@ llama_tokens format_prompt_infill(
         extra_tokens.insert(extra_tokens.end(), k_fim_file.begin(), k_fim_file.end());
     }
 
+    // keep room for the generated tokens
+    // do not use n_predict of the request here, else the extra context moves between requests and the prompt cache is lost
+    const int n_gen = std::min(n_predict > 0 ? n_predict : 256, n_ctx/4);
+
+    // 4 is for BOS, FIM_PRE, FIM_SUF and FIM_MID
+    const int n_avail = std::max(0, n_ctx - n_gen - 4);
+    const int n_fim   = std::min(n_batch, n_avail);
+
     // for now pick FIM context to fit in a batch (ratio prefix:suffix = 3:1, TODO: configurable?)
-    const int n_prefix_take = std::min<int>(tokens_prefix.size(),                3*(n_batch/4));
-    const int n_suffix_take = std::min<int>(tokens_suffix.size(), std::max<int>(0, (n_batch/4) - (2 + tokens_prompt.size())));
+    int n_prefix_take = std::min<int>(tokens_prefix.size(),                3*(n_batch/4));
+    int n_suffix_take = std::min<int>(tokens_suffix.size(), std::max<int>(0, (n_batch/4) - (2 + tokens_prompt.size())));
+
+    // trim more if the batch is larger than the context or the prompt is long
+    const int n_left = std::max<int>(0, n_fim - (int) tokens_prompt.size());
+    n_suffix_take = std::min(n_suffix_take, std::max(n_left/4, n_left - n_prefix_take));
+    n_prefix_take = std::min(n_prefix_take, n_left - n_suffix_take);
 
     SRV_DBG("n_prefix_take = %d, n_suffix_take = %d, total = %d\n", n_prefix_take, n_suffix_take, (n_prefix_take + n_suffix_take));
 
     // fill the rest of the context with extra chunks
-    const int n_extra_take = std::min<int>(std::max<int>(0, n_ctx - (n_batch) - 2*n_predict), extra_tokens.size());
+    const int n_used       = std::max<int>(n_fim, tokens_prompt.size()) + std::max(n_gen, n_predict) + 4;
+    const int n_extra_take = std::min<int>(std::max(0, n_ctx - n_used), extra_tokens.size());
 
     tokens_prefix.erase(tokens_prefix.begin(), tokens_prefix.begin() + tokens_prefix.size() - n_prefix_take);
     tokens_suffix.resize(n_suffix_take);
