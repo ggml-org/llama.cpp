@@ -631,6 +631,15 @@ class LlamaHfVocab(Vocab):
         )
         assert self.tokenizer is not None
         assert self.tokenizer.is_fast  # assume tokenizer.json is used
+        self.reverse_vocab: dict[int, str] = {
+            id: encoded_tok for encoded_tok, id in self.tokenizer.get_vocab().items()
+        }
+
+        # SPM merges by token score, so score merged tokens by BPE merge order
+        self.merge_ranks: dict[str, int] = {}
+        for rank, merge in enumerate(tokenizer_model.get('merges', [])):
+            left, right = merge.split(' ', 1) if isinstance(merge, str) else merge
+            self.merge_ranks.setdefault(left + right, rank)
 
         # Initialize lists and dictionaries for added tokens
         self.added_tokens_list = []
@@ -661,10 +670,7 @@ class LlamaHfVocab(Vocab):
         self.fname_tokenizer = fname_tokenizer
 
     def hf_tokens(self) -> Iterable[tuple[bytes, float, gguf.TokenType]]:
-        assert self.tokenizer is not None
-        reverse_vocab = {
-            id: encoded_tok for encoded_tok, id in self.tokenizer.get_vocab().items()
-        }
+        reverse_vocab = self.reverse_vocab
 
         for token_id in range(self.vocab_size_base):
             # Skip processing added tokens here
@@ -688,9 +694,11 @@ class LlamaHfVocab(Vocab):
         return gguf.TokenType.CONTROL if token_id in special_ids else gguf.TokenType.NORMAL
 
     def get_token_score(self, token_id: int) -> float:
-        # Placeholder for actual logic to determine the token's score
-        # This needs to be implemented based on specific requirements
-        return -1000.0  # Default score
+        rank = self.merge_ranks.get(self.reverse_vocab.get(token_id, ''))
+        if rank is None:
+            # below every merged token, so SPM never prefers it
+            return -float(len(self.merge_ranks) + 1)
+        return -float(rank)
 
     def added_tokens(self) -> Iterable[tuple[bytes, float, gguf.TokenType]]:
         for text in self.added_tokens_list:

@@ -56,6 +56,9 @@ class Phi3MiniModel(TextModel):
         tokenizer_path = self.dir_model / 'tokenizer.model'
 
         if not tokenizer_path.is_file():
+            # Phi-tiny-MoE and Phi-mini-MoE ship only tokenizer.json
+            if (self.dir_model / 'tokenizer.json').is_file():
+                return self._set_vocab_llama_hf()
             raise ValueError(f'Error: Missing {tokenizer_path}')
 
         tokenizer = SentencePieceProcessor()
@@ -151,9 +154,10 @@ class Phi3MiniModel(TextModel):
         n_head_kv = self.find_hparam(["num_key_value_heads", "n_head_kv"])
         rms_eps = self.find_hparam(["rms_norm_eps"])
         max_pos_embds = self.find_hparam(["n_positions", "max_position_embeddings"])
-        orig_max_pos_embds = self.rope_parameters["original_max_position_embeddings"]
+        orig_max_pos_embds = self.rope_parameters.get("original_max_position_embeddings", max_pos_embds)
         rot_pct = self.rope_parameters.get("partial_rotary_factor", 1.0)
-        rope_dims = int(rot_pct * n_embd) // n_head
+        head_dim = self.hparams.get("head_dim") or n_embd // n_head
+        rope_dims = int(rot_pct * head_dim)
 
         self.gguf_writer.add_context_length(max_pos_embds)
         self.gguf_writer.add_rope_scaling_orig_ctx_len(orig_max_pos_embds)
@@ -162,6 +166,9 @@ class Phi3MiniModel(TextModel):
         self.gguf_writer.add_block_count(self.block_count)
         self.gguf_writer.add_head_count(n_head)
         self.gguf_writer.add_head_count_kv(n_head_kv)
+        if head_dim != n_embd // n_head:
+            self.gguf_writer.add_key_length(head_dim)
+            self.gguf_writer.add_value_length(head_dim)
         self.gguf_writer.add_layer_norm_rms_eps(rms_eps)
         self.gguf_writer.add_rope_dimension_count(rope_dims)
         self.gguf_writer.add_rope_freq_base(self.rope_parameters.get("full_attention", self.rope_parameters)["rope_theta"])
@@ -176,15 +183,17 @@ class Phi3MiniModel(TextModel):
         n_embd = self.find_hparam(["hidden_size", "n_embd"])
         n_head = self.find_hparam(["num_attention_heads", "n_head"])
         max_pos_embds = self.find_hparam(["n_positions", "max_position_embeddings"])
-        orig_max_pos_embds = self.rope_parameters["original_max_position_embeddings"]
-        rot_pct = self.rope_parameters.get("partial_rotary_factor", 1.0)
-        rope_dims = int(rot_pct * n_embd) // n_head
 
         # write rope scaling for long context (128k) model
         long_factors = self.rope_parameters.get('long_factor')
         short_factors = self.rope_parameters.get('short_factor')
         if not long_factors:
             return
+
+        orig_max_pos_embds = self.rope_parameters["original_max_position_embeddings"]
+        rot_pct = self.rope_parameters.get("partial_rotary_factor", 1.0)
+        head_dim = self.hparams.get("head_dim") or n_embd // n_head
+        rope_dims = int(rot_pct * head_dim)
 
         scale = max_pos_embds / orig_max_pos_embds
 
