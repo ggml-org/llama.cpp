@@ -203,6 +203,40 @@ int main() {
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
     }
 
+    // prepare must restore the write head of stream 1 even when a later ubatch fails
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, 2, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        auto next = [&](llama_seq_id id) {
+            llama_batch_ext batch(1, 1, 1, 3, &kv, 1, 1);
+            const auto pos = kv.seq_pos_max(id) + 1;
+            GGML_ASSERT(batch.add_token(id) == 0);
+            GGML_ASSERT(batch.set_token_id(0, 0));
+            GGML_ASSERT(batch.set_token_pos(0, &pos));
+            GGML_ASSERT(batch.set_output(0, true));
+            llama_batch_allocr ba(1);
+            GGML_ASSERT(ba.init(batch, model->vocab, false));
+            return ba.split_simple(1);
+        };
+
+        for (auto id : {0, 2, 2}) {
+            const auto ub = next(id);
+            kv.apply_ubatch(kv.find_slot(ub, false), ub);
+        }
+
+        const auto empty = next(1);
+        const auto full  = next(2);
+        GGML_ASSERT(kv.find_slot(empty, false).head() == 0);
+        GGML_ASSERT(kv.prepare({empty, full}).empty());
+        GGML_ASSERT(kv.find_slot(empty, false).head() == 0);
+        GGML_ASSERT(kv.prepare({empty}).size() == 1);
+        GGML_ASSERT(kv.find_slot(empty, false).head() == 0);
+    }
+
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they
     // are masked for all of their sequences, otherwise they stay occupied forever
     // ref: https://github.com/ggml-org/llama.cpp/issues/32258
