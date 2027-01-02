@@ -7397,7 +7397,28 @@ void ggml_cl_mul_mat_q8_0_f32_adreno(ggml_backend_t backend, const ggml_tensor *
 
             size_t d_local[3]  = { 64, 1, 1 };
             size_t d_global[3] = { 64, (size_t)(M / 64), (size_t)CEIL_DIV(N, 32) };
-            backend_ctx->enqueue_ndrange_kernel(dk, 3, d_global, d_local, dst);
+
+            // This kernel slows down when one dispatch covers many weight rows (A8X: 0.7x at
+            // 4096 rows, X2E: 0.6x at 8192 rows), so those run in chunks of rows. With few
+            // tokens a chunk has too few workgroups to fill the GPU: those stay one dispatch.
+            static const char * q8_bin_rows_env = getenv("GGML_OPENCL_Q8_0_BIN_DP4A_ROWS");
+            int q8_bin_rows = 0;
+            if (q8_bin_rows_env) {
+                q8_bin_rows = atoi(q8_bin_rows_env);
+            } else if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X &&
+                       ((M > 4096 && N >= 128) || (M > 3072 && N >= 512) ||
+                        (M > 2048 && (size_t)M * N > 3072 * 4096))) {
+                q8_bin_rows = 1024;
+            } else if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E && M > 4096 && N > 64) {
+                q8_bin_rows = 2048;
+            }
+            const size_t n_tile  = d_global[1];
+            const size_t n_chunk = q8_bin_rows >= 64 ? CEIL_DIV(n_tile, CEIL_DIV(n_tile, (size_t)q8_bin_rows / 64)) : n_tile;
+            for (size_t t = 0; t < n_tile; t += n_chunk) {
+                size_t d_offset[3] = { 0, t, 0 };
+                d_global[1] = MIN(n_chunk, n_tile - t);
+                backend_ctx->enqueue_ndrange_kernel(dk, 3, d_global, d_local, dst, d_offset);
+            }
 
             CL_CHECK(clReleaseMemObject(q_img));
             CL_CHECK(clReleaseMemObject(d_img));
