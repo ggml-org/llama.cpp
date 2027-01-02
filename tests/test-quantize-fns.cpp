@@ -342,11 +342,13 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_PTQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+                type == GGML_TYPE_MKV2    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
-                type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
+                type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 :
+                type == GGML_TYPE_MKV4    ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
             bool failed = !(total_error < max_quantization_error);
             num_failed += failed;
             if (failed || verbose) {
@@ -366,9 +368,9 @@ static int test_vec_dot_q(bool verbose) {
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PTQ1_0
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_MKV2
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
-                : type == GGML_TYPE_NVFP4
+                : type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MKV4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
                 : MAX_DOT_PRODUCT_ERROR;
             failed = !(vec_dot_error < max_allowed_error);
@@ -560,6 +562,36 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+static int test_mkv_scale_clamp(bool verbose) {
+    const int64_t n = 256;
+    std::vector<float> out(n);
+    std::vector<float> cases[4];
+    for (int c = 0; c < 4; ++c) cases[c].assign(n, 1.0f);
+    for (int64_t i = 0; i < n; ++i) {
+        const float sign = (i & 1) ? -1.0f : 1.0f;
+        cases[0][i] = sign * 1.0e5f;
+        cases[1][i] = sign * 1.0e20f;
+    }
+    cases[2][7] = NAN;
+    cases[3][13] = INFINITY;
+
+    int num_failed = 0;
+    for (ggml_type type : {GGML_TYPE_MKV2, GGML_TYPE_MKV4}) {
+        const ggml_type_traits * qfns = ggml_get_type_traits(type);
+        std::vector<uint8_t> q(ggml_row_size(type, n));
+        for (int c = 0; c < 4; ++c) {
+            qfns->from_float_ref(cases[c].data(), q.data(), n);
+            qfns->to_float(q.data(), out.data(), n);
+            const bool failed = !std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); });
+            num_failed += failed;
+            if (failed || verbose) {
+                printf("%5s scale clamp case %d:            %s\n", ggml_type_name(type), c, RESULT_STR[failed]);
+            }
+        }
+    }
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -585,6 +617,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_mkv_scale_clamp(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
