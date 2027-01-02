@@ -71,6 +71,12 @@ void llama_model_ergo::load_arch_tensors(llama_model_loader &) {
             layer.ffn_down_shexp      = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,      "weight", i), {n_ff_shexp, n_embd}, 0);
             layer.ffn_post_shexp_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_SHEXP_NORM, "weight", i), {n_embd}, 0);
         }
+
+        // numerical issues with F16 accumulators
+        prec_policy.set_acc(layer.wo,             GGML_PREC_BF16);
+        prec_policy.set_acc(layer.ffn_down,       GGML_PREC_BF16);
+        prec_policy.set_acc(layer.ffn_down_shexp, GGML_PREC_BF16);
+        prec_policy.set_acc(layer.ffn_down_exps,  GGML_PREC_BF16);
     }
 }
 
@@ -97,6 +103,8 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
+
+        res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
 
