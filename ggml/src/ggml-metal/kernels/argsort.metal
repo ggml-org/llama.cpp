@@ -249,30 +249,36 @@ static inline uint ggml_top_k_f2ui(float x) {
     return y;
 }
 
-kernel void kernel_top_k_f32_i32(
-        constant   ggml_metal_kargs_top_k & args,
-        device   const char * src0,
-        device      int32_t * dst,
-        threadgroup atomic_uint * histo     [[threadgroup(0)]],
-        threadgroup        uint * sh_bucket [[threadgroup(1)]],
-        threadgroup        uint * sh_above  [[threadgroup(2)]],
-        uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
+// reads element i of a row and maps it to the index written to the output
+struct ggml_top_k_row {
+    device const float * p;
+    uint c0;
 
-    const uint ncols = args.ne00;
-    const uint top_k = args.top_k;
-    const uint i01   = tgpig[0];
-    const uint i02   = tgpig[1];
-    const uint i03   = tgpig[2];
+    float   val(uint i) const { return p[c0 + i]; }
+    int32_t id (uint i) const { return (int32_t) (c0 + i); }
+};
 
-    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+// reads candidate i of a row: an index into the row, from the split path
+struct ggml_top_k_cand {
+    device const float   * p;
+    device const int32_t * c;
 
-    device int32_t * dst_row = dst + top_k*(i01 + args.ne01*i02 + args.ne01*args.ne02*i03);
+    float   val(uint i) const { return p[c[i]]; }
+    int32_t id (uint i) const { return c[i]; }
+};
 
-    const uint tid = tpitg.x;
-    const uint ntg_x = ntg.x;
-
+// radix-select the top_k largest of the ncols elements of rd, write their ids to dst_row
+template <typename R>
+static void ggml_top_k_select(
+        R rd,
+        const uint ncols,
+        const uint top_k,
+        device int32_t * dst_row,
+        threadgroup atomic_uint * histo,
+        threadgroup        uint * sh_bucket,
+        threadgroup        uint * sh_above,
+        const uint tid,
+        const uint ntg_x) {
     uint prefix  = 0;     // fixed high bits of the threshold key
     uint desired = top_k; // count still needed from the candidate range
 
@@ -286,7 +292,7 @@ kernel void kernel_top_k_f32_i32(
         const uint prefix_hi = prefix & hi_mask;
 
         for (uint i = tid; i < ncols; i += ntg_x) {
-            const uint key = ggml_top_k_f2ui(src0_row[i]);
+            const uint key = ggml_top_k_f2ui(rd.val(i));
             if ((key & hi_mask) == prefix_hi) {
                 atomic_fetch_add_explicit(&histo[(key >> uint(shift)) & 0xFFu], 1u, memory_order_relaxed);
             }
@@ -346,7 +352,7 @@ kernel void kernel_top_k_f32_i32(
     uint ca = 0; // elements above the threshold in this lane's substream
     uint ct = 0; // elements tied with the threshold in this lane's substream
     for (uint i = wlo + lane; i < whi; i += 32u) {
-        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        const uint key = ggml_top_k_f2ui(rd.val(i));
         ca += (key >  threshold) ? 1u : 0u;
         ct += (key == threshold) ? 1u : 0u;
     }
@@ -396,20 +402,20 @@ kernel void kernel_top_k_f32_i32(
         uint na = 0;
         uint nt = 0;
         for (uint i = wlo + lane; i < whi; i += 32u) {
-            const uint key = ggml_top_k_f2ui(src0_row[i]);
+            const uint key = ggml_top_k_f2ui(rd.val(i));
             if (key > threshold) {
-                dst_row[base_wa + excl_a + na] = (int32_t) i;
+                dst_row[base_wa + excl_a + na] = rd.id(i);
                 ++na;
             } else if (key == threshold) {
-                dst_row[base_wt + excl_t + nt] = (int32_t) i;
+                dst_row[base_wt + excl_t + nt] = rd.id(i);
                 ++nt;
             }
         }
     } else {
         uint na = 0;
         for (uint i = wlo + lane; i < whi; i += 32u) {
-            if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
-                dst_row[base_wa + excl_a + na] = (int32_t) i;
+            if (ggml_top_k_f2ui(rd.val(i)) > threshold) {
+                dst_row[base_wa + excl_a + na] = rd.id(i);
                 ++na;
             }
         }
@@ -418,14 +424,86 @@ kernel void kernel_top_k_f32_i32(
         for (uint s = 0; s < nstep; ++s) {
             const uint i   = wlo + 32u*s + lane;
             const bool ok  = i < whi;
-            const bool t   = ok && ggml_top_k_f2ui(src0_row[i]) == threshold;
+            const bool t   = ok && ggml_top_k_f2ui(rd.val(i)) == threshold;
             const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
             if (t && pos < top_k) {
-                dst_row[pos] = (int32_t) i;
+                dst_row[pos] = rd.id(i);
             }
             tt += simd_sum((uint) t);
         }
     }
+}
+
+kernel void kernel_top_k_f32_i32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device      int32_t * dst,
+        threadgroup atomic_uint * histo     [[threadgroup(0)]],
+        threadgroup        uint * sh_bucket [[threadgroup(1)]],
+        threadgroup        uint * sh_above  [[threadgroup(2)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint i01 = tgpig[0];
+    const uint i02 = tgpig[1];
+    const uint i03 = tgpig[2];
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+    device int32_t * dst_row = dst + args.top_k*(i01 + args.ne01*i02 + args.ne01*args.ne02*i03);
+
+    ggml_top_k_select(ggml_top_k_row{src0_row, 0}, args.ne00, args.top_k, dst_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
+}
+
+// split path, step 1: the top_k of each chunk of a row, written to tmp
+kernel void kernel_top_k_part_f32_i32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device      int32_t * tmp,
+        threadgroup atomic_uint * histo     [[threadgroup(0)]],
+        threadgroup        uint * sh_bucket [[threadgroup(1)]],
+        threadgroup        uint * sh_above  [[threadgroup(2)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint ic  = tgpig[0];
+    const uint ir  = tgpig[1];
+    const uint i01 = ir % args.ne01;
+    const uint i02 = (ir / args.ne01) % args.ne02;
+    const uint i03 = ir / (args.ne01*args.ne02);
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+
+    const uint c0 = ic*args.chunk;
+    const uint c1 = min(c0 + args.chunk, (uint) args.ne00);
+
+    device int32_t * tmp_row = tmp + args.top_k*(ir*args.n_chunks + ic);
+
+    ggml_top_k_select(ggml_top_k_row{src0_row, c0}, c1 - c0, args.top_k, tmp_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
+}
+
+// split path, step 2: the top_k of the n_chunks*top_k candidates of a row
+kernel void kernel_top_k_cand_f32_i32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device const int32_t * tmp,
+        device      int32_t * dst,
+        threadgroup atomic_uint * histo     [[threadgroup(0)]],
+        threadgroup        uint * sh_bucket [[threadgroup(1)]],
+        threadgroup        uint * sh_above  [[threadgroup(2)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const uint ir  = tgpig[0];
+    const uint i01 = ir % args.ne01;
+    const uint i02 = (ir / args.ne01) % args.ne02;
+    const uint i03 = ir / (args.ne01*args.ne02);
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+
+    device const int32_t * cand = tmp + args.top_k*args.n_chunks*ir;
+    device int32_t * dst_row = dst + args.top_k*ir;
+
+    ggml_top_k_select(ggml_top_k_cand{src0_row, cand}, args.n_chunks*args.top_k, args.top_k, dst_row, histo, sh_bucket, sh_above, tpitg.x, ntg.x);
 }
 
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
