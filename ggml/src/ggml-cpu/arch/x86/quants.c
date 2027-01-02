@@ -315,6 +315,13 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         __m256 v3 = _mm256_loadu_ps( x + 24 );
         x += 32;
 
+        const __m256 nan_mask = _mm256_or_ps(_mm256_cmp_ps(v0, v1, _CMP_UNORD_Q), _mm256_cmp_ps(v2, v3, _CMP_UNORD_Q));
+        if (_mm256_movemask_ps(nan_mask)) {
+            y[i].d = GGML_CPU_FP32_TO_FP16(NAN);
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
+        }
+
         // Compute max(abs(e)) for the block
         const __m256 signBit = _mm256_set1_ps( -0.0f );
         __m256 maxAbs = _mm256_andnot_ps( signBit, v0 );
