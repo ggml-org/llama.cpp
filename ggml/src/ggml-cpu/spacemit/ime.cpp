@@ -977,7 +977,10 @@ class tensor_traits_common : public tensor_traits_base {
                     size_t n_chunks = n_tasks;
                     size_t decode   = sizeof(float) * (neq2 * n_chunks * (2 + DV) + n_tasks * (DK + 2 * DV));
 
-                    size = MAX(prefill, decode);
+                    // Split-KV decode: partial results + per-thread scratch when there is no TCM
+                    size_t split_kv = spacemit_kernels::rvv::flash_attn_ext_f16_split_kv_work_size(op, n_tasks);
+
+                    size = MAX(MAX(prefill, decode), split_kv);
                 }
                 return true;
             default:
@@ -1199,10 +1202,10 @@ class tensor_traits_common : public tensor_traits_base {
 
         const bool supported_prec  = (ggml_prec_get_acc(dst) == GGML_PREC_F32 || ggml_prec_get_acc(dst) == GGML_PREC_BF16 || ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED);
         const bool supported_types = (q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16);
-        const bool supported_shape = (DK > 0 && DK <= 128 && DV > 0 && DV <= 128);
+        const bool supported_shape = (DK > 0 && DK <= 256 && DV > 0 && DV <= 256);
         const bool supported_vlen  = (__riscv_vlenb() == 128);
 
-        if (!(supported_prec && supported_types && supported_shape && supported_vlen)) {
+        if (params->use_ref || !(supported_prec && supported_types && supported_shape && supported_vlen)) {
             ggml_compute_forward_flash_attn_ext(params, dst);
             return;
         }
@@ -1216,6 +1219,24 @@ class tensor_traits_common : public tensor_traits_base {
 
         static constexpr int64_t Q_TILE_SZ = ggml_fa_tile_config::Q;
         const bool               use_tiled = !params->use_ref && (neq1 >= Q_TILE_SZ);
+
+#if defined(RISCV64_SPACEMIT_IME2)
+        // the IME2 tiled kernel works on fp16 tiles of 8 elements and reads K with 64-bit loads
+        const bool use_tiled_ime2 = use_tiled && ggml::cpu::riscv64_spacemit::global_spine_env_info.use_ime2 &&
+                                    DK % 8 == 0 && DV % 8 == 0 && ((uintptr_t) k->data | nbk1 | nbk2 | nbk3) % 8 == 0;
+#else
+        const bool use_tiled_ime2 = false;
+#endif
+
+        // decode with grouped query heads: share the K/V reads of a KV head
+        const int64_t n_kv_chunks =
+            use_tiled ? 0 : spacemit_kernels::rvv::flash_attn_ext_f16_split_kv_chunks(dst, nth);
+        if (n_kv_chunks > 0) {
+            spacemit_kernels::rvv::forward_flash_attn_ext_f16_split_kv_vlen1024_vf16(
+                params, dst, n_kv_chunks, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
+                ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
+            return;
+        }
 
         // 4x chunks per thread
         // int     nth_scaled = nth * 4;
@@ -1245,7 +1266,13 @@ class tensor_traits_common : public tensor_traits_base {
             const int64_t ir0 = dr * current_chunk;
             const int64_t ir1 = MIN(ir0 + dr, nr);
 
-            if (use_tiled) {
+            if (use_tiled_ime2) {
+#if defined(RISCV64_SPACEMIT_IME2)
+                spacemit_kernels::ime2::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
+                    params, dst, ir0, ir1, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
+                    ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
+#endif
+            } else if (use_tiled) {
                 spacemit_kernels::rvv::forward_flash_attn_ext_f16_tiled_vlen1024_vf16(
                     params, dst, ir0, ir1, ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer,
                     ggml::cpu::riscv64_spacemit::tls_context.tcm_buffer_size);
