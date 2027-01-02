@@ -330,6 +330,44 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
     free(as_ref); free(b_ref); free(ids); free(dst_ref); free(dst_tiled);
 }
 
+// the output of a row must not depend on how many other rows go to the same expert
+static void test_mul_mat_id_isolation(ggml_backend_t backend) {
+    const int64_t K = 512, R = 256, n_experts = 4, batch = 16;
+    float * a = gen_rand_f32(K * R * n_experts);
+    float * b = gen_rand_f32(K * batch);
+
+    struct ggml_init_params ip = { 1024*1024, nullptr, true };
+    struct ggml_context * ctx = ggml_init(ip);
+    struct ggml_tensor * src0  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_K, K, R, n_experts);
+    struct ggml_tensor * src1  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, batch);
+    struct ggml_tensor * ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, batch);
+    struct ggml_tensor * dst   = ggml_mul_mat_id(ctx, src0, src1, ids_t);
+    struct ggml_cgraph * gf    = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, dst);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    fill_tensor(src0, a, R * n_experts, K, GGML_TYPE_Q5_K);
+    fill_tensor(src1, b, batch, K, GGML_TYPE_F32);
+
+    float row0[2][R];
+    for (int i = 0; i < 2; i++) {
+        int32_t ids[batch];
+        for (int64_t j = 0; j < batch; j++) {
+            ids[j] = j < 7 + i ? 0 : 1; // 7, then 8 rows on expert 0
+        }
+        ggml_backend_tensor_set(ids_t, ids, 0, sizeof(ids));
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_tensor_get(dst, row0[i], 0, sizeof(row0[i]));
+    }
+
+    const bool ok = memcmp(row0[0], row0[1], sizeof(row0[0])) == 0;
+    printf("TEST mul_mat_id isolation: %s\n", ok ? "PASS" : "FAIL");
+    n_failed += !ok;
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    free(a); free(b);
+}
+
 static double time_graph_compute(ggml_backend_t backend, struct ggml_cgraph * gf) {
 #if defined(_WIN32)
     // high-res timer; clock_gettime is not portable across Windows toolchains
@@ -653,11 +691,14 @@ static void print_mmid_table(int64_t K, int64_t R, int64_t n_experts, int64_t k,
 int main(int argc, char ** argv) {
     bool run_bench = false;
     bool run_fuzz = false;
+    bool run_isolation = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--bench") == 0) {
             run_bench = true;
         } else if (strcmp(argv[i], "--fuzz") == 0) {
             run_fuzz = true;
+        } else if (strcmp(argv[i], "--isolation") == 0) {
+            run_isolation = true;
         } else {
             fprintf(stderr, "error: unknown argument: %s\n", argv[i]);
             return 1;
@@ -667,10 +708,10 @@ int main(int argc, char ** argv) {
     // Enable tiled MM, also force tiled MM even when unprofitable for benchmarks
 #if defined(_WIN32)
     _putenv("GGML_CPU_TILED_MM=1");
-    _putenv("GGML_CPU_TILED_MM_FORCE=1");
+    _putenv(run_isolation ? "GGML_CPU_TILED_MM_FORCE=0" : "GGML_CPU_TILED_MM_FORCE=1");
 #else
     setenv("GGML_CPU_TILED_MM", "1", 1);
-    setenv("GGML_CPU_TILED_MM_FORCE", "1", 1);
+    setenv("GGML_CPU_TILED_MM_FORCE", run_isolation ? "0" : "1", 1);
 #endif
 
     ggml_backend_load_all();
@@ -680,6 +721,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
     cpu_set_n_threads(backend, 8);
+    if (run_isolation) {
+        test_mul_mat_id_isolation(backend);
+        ggml_backend_free(backend);
+        return n_failed ? 1 : 0;
+    }
     // base case, smoke each quant type
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q6_K);
     test_matmul(backend, 256, 512, 256, GGML_TYPE_Q5_K);
