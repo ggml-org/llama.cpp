@@ -1523,7 +1523,7 @@ struct ggml_hexagon_opbatch {
         const uint32_t type  = ((flags & HTP_TENSOR_TILED) && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16))
                              ? (uint32_t) GGML_TYPE_F16 : (uint32_t) t->type;
 
-        uint64_t h1 = (uintptr_t) t->data ^ ((uint64_t) type << 48) ^ ((uint64_t) flags << 32);
+        uint64_t h1 = (uintptr_t) t->data ^ ((uint64_t) type << 48) ^ ((uint64_t) flags << 56); // bits below 48 hold the address
         uint64_t h2 = (uint64_t) t->ne[0]
                     ^ ((uint64_t) t->ne[1] * 0x9e3779b97f4a7c15ull)
                     ^ ((uint64_t) t->ne[2] * 0xbf58476d1ce4e5b9ull)

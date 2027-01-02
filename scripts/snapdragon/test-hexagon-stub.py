@@ -13,6 +13,7 @@ validates host-side invariants:
   - ops-fusion: test-backend-ops fusion cases run cleanly and fire all fusion ops
   - lowering:   OPLOWER=1 lowers F32 roots and saves memory
   - cache:      repeated graph executions hit the host graph cache
+  - tensor-map: a weight and an output 4 GiB apart stay separate tensors
 """
 
 import argparse
@@ -346,6 +347,17 @@ def suite_cache(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
     return True, f"{cache_hits}/{n_computes} graph cache hits"
 
 
+def suite_tensor_map(bin_dir: Path, verbose: bool) -> Tuple[bool, str]:
+    rc, out = run_cmd([str(bin_dir / "test-hexagon-tensor-map")])
+    err = check_no_crash(rc, out)
+    if err:
+        return False, f"{err}\n{out[-2000:]}"
+
+    if verbose:
+        logger.info(out)
+    return True, "weight and output kept apart"
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
@@ -353,7 +365,7 @@ def main() -> int:
     parser.add_argument("--bin-dir", help="Directory containing built test binaries")
     parser.add_argument(
         "--suite",
-        choices=["all", "support", "sweep", "archs", "fusion", "ops-fusion", "lowering", "cache"],
+        choices=["all", "support", "sweep", "archs", "fusion", "ops-fusion", "lowering", "cache", "tensor-map"],
         default="all",
         help="Test suite to run (default: all)",
     )
@@ -370,6 +382,7 @@ def main() -> int:
         ("ops-fusion", lambda: suite_ops_fusion(bin_dir, args.verbose)),
         ("lowering", lambda: suite_lowering(bin_dir, args.verbose)),
         ("cache", lambda: suite_cache(bin_dir, args.verbose)),
+        ("tensor-map", lambda: suite_tensor_map(bin_dir, args.verbose)),
     ]
 
     if args.suite != "all":
