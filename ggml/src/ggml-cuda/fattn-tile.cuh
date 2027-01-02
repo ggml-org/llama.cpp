@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -11,6 +13,11 @@
 
 // TODO optimize kernel parameters for FP16 NVIDIA (P100)
 // TODO optimize kernel parameters for head sizes 40, 72, 80, 96, 112
+
+// Turing and newer use the mma kernel, except for head sizes 40 and 72, head size 576 with a separate V, and the indexed bias (see ggml_cuda_get_best_fattn_kernel)
+static constexpr __host__ __device__ bool ggml_cuda_fattn_tile_may_use(const bool has_turing_mma, const int DKQ, const bool bias_indexed) {
+    return !has_turing_mma || bias_indexed || DKQ == 40 || DKQ == 72 || DKQ == 576;
+}
 
 // The ROCm compiler cannot handle templating in __launch_bounds__.
 // As a workaround, define a macro to package the kernel parameters as uint32_t:
@@ -835,7 +842,13 @@ static __global__ void flash_attn_tile(
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
-    if ((use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
+#ifdef TURING_MMA_AVAILABLE
+    constexpr bool has_turing_mma = true;
+#else
+    constexpr bool has_turing_mma = false;
+#endif // TURING_MMA_AVAILABLE
+
+    if (!ggml_cuda_fattn_tile_may_use(has_turing_mma, DKQ, bias_indexed) || (use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
@@ -1203,6 +1216,8 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const int id        = ggml_cuda_get_device();
     const int cc        = ggml_cuda_info().devices[id].cc;
     const int warp_size = 32;
+
+    GGML_ASSERT(ggml_cuda_fattn_tile_may_use(turing_mma_available(cc), DKQ, bias_indexed) && "tile kernel is compiled out for this configuration");
 
     // Quantized K/V data is read directly by the kernel.
     constexpr bool need_f16_K = type_K == GGML_TYPE_F16;
