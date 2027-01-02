@@ -2120,6 +2120,36 @@ size_t quantize_q1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * row_size;
 }
 
+static void quantize_row_q2_0_impl(const float * GGML_RESTRICT x, block_q2_0 * GGML_RESTRICT y, int64_t n_per_row, const float * quant_weights) {
+    static_assert(QK2_0 == 64, "QK2_0 must be 64");
+
+    if (!quant_weights) {
+        quantize_row_q2_0_ref(x, y, n_per_row);
+        return;
+    }
+
+    float weight[QK2_0];
+    int8_t L[QK2_0];
+
+    float sum_x2 = 0;
+    for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
+    float sigma2 = sum_x2/n_per_row;
+
+    const int64_t nb = n_per_row/QK2_0;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float * xb = x + QK2_0 * ib;
+        const float * qw = quant_weights + QK2_0 * ib;
+        for (int j = 0; j < QK2_0; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+        // x ~ d*(L - 2) with L in [0, 3]; Q2_0 stores x ~ d'*(q - 1), so d' = -d and q = 3 - L
+        const float d = make_qx_quants(QK2_0, 2, xb, L, 1, weight);
+        y[ib].d = GGML_FP32_TO_FP16(-d);
+        memset(y[ib].qs, 0, sizeof(y[ib].qs));
+        for (int j = 0; j < QK2_0; ++j) {
+            y[ib].qs[j/4] |= (uint8_t)(3 - L[j]) << (2*(j%4));
+        }
+    }
+}
+
 size_t quantize_q2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     if (!quant_weights) {
         quantize_row_q2_0_ref(src, dst, (int64_t)nrow*n_per_row);
@@ -2128,7 +2158,7 @@ size_t quantize_q2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     size_t row_size = ggml_row_size(GGML_TYPE_Q2_0, n_per_row);
     char * qrow = (char *)dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_q2_0_ref(src, (block_q2_0*)qrow, n_per_row);
+        quantize_row_q2_0_impl(src, (block_q2_0*)qrow, n_per_row, quant_weights);
         src += n_per_row;
         qrow += row_size;
     }
