@@ -52,9 +52,11 @@ void main() {
 
     FLOAT_TYPE temp = 0.0f;
 
+    const uint ix0 = i3*p.nb03 + channel_x*p.channel_stride_x + row_x*p.row_stride_x;
+    const uint iy0 = i3*p.nb13 + channel_y*p.channel_stride_y;
+
     // Detect alignment for vector loads
-    bool is_aligned = (p.ncols_x % 4) == 0 && (p.row_stride_x % 4) == 0 && (p.channel_stride_x % 4) == 0 && (p.nb03 % 4) == 0 &&
-                      (p.channel_stride_y % 4) == 0 && (p.nb13 % 4) == 0;
+    const bool is_aligned = ((ix0 | iy0) & 3u) == 0u;
 
     for (uint col_x0 = 0; col_x0 < p.ncols_x;) {
 
@@ -66,8 +68,8 @@ void main() {
 
                 const uint row_y = col_x;
 
-                const uint ix = i3*p.nb03 + channel_x*p.channel_stride_x + row_x*p.row_stride_x + col_x;
-                const uint iy = i3*p.nb13 + channel_y*p.channel_stride_y + row_y;
+                const uint ix = ix0 + col_x;
+                const uint iy = iy0 + row_y;
 
                 const vec4 av4 = vec4(data_a_v4[ix / 4]);
                 const vec4 bv4 = B_TO_VEC4(data_b_v4[iy / 4]);
@@ -82,8 +84,8 @@ void main() {
 
             const uint row_y = col_x;
 
-            const uint ix = i3*p.nb03 + channel_x*p.channel_stride_x + row_x*p.row_stride_x + col_x;
-            const uint iy = i3*p.nb13 + channel_y*p.channel_stride_y + row_y;
+            const uint ix = ix0 + col_x;
+            const uint iy = iy0 + row_y;
 
             const vec4 av4 = vec4(data_a_v4[ix / 4]);
             const vec4 bv4 = B_TO_VEC4(data_b_v4[iy / 4]);
@@ -99,8 +101,8 @@ void main() {
 
             const uint row_y = col_x;
 
-            const uint ix = i3*p.nb03 + channel_x*p.channel_stride_x + row_x*p.row_stride_x + col_x;
-            const uint iy = i3*p.nb13 + channel_y*p.channel_stride_y + row_y;
+            const uint ix = ix0 + col_x;
+            const uint iy = iy0 + row_y;
 
             const FLOAT_TYPE xi = FLOAT_TYPE(data_a[ix]);
 

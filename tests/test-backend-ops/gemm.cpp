@@ -737,6 +737,62 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// MUL_MAT and MUL_MAT_ID mat-vec where b has pad_b extra elements after each batch, and a has pad_a extra elements after each row
+struct test_mul_mat_padded_b : public test_case {
+    const ggml_type type_a;
+    const ggml_type type_b;
+    const int64_t m;
+    const int64_t k;
+    const int64_t n_batch;
+    const int64_t pad_b;
+    const int64_t pad_a;
+    const bool id;
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, type_b, m, k, n_batch, pad_b, pad_a, id);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_padded_b(ggml_type type_a, ggml_type type_b, int64_t m, int64_t k, int64_t n_batch, int64_t pad_b, int64_t pad_a, bool id)
+        : type_a(type_a), type_b(type_b), m(m), k(k), n_batch(n_batch), pad_b(pad_b), pad_a(pad_a), id(id) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, k + pad_a, m, id ? 4 : 1);
+        ggml_set_name(a, "a");
+        if (pad_a != 0) {
+            a = ggml_view_3d(ctx, a, k, m, a->ne[2], a->nb[1], a->nb[2], 0);
+            ggml_set_name(a, "view_of_a");
+        }
+
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, type_b, k + pad_b, n_batch);
+        ggml_set_name(b, "b");
+        b = ggml_view_3d(ctx, b, k, 1, n_batch, ggml_row_size(type_b, k), b->nb[1], 0);
+        ggml_set_name(b, "view_of_b");
+
+        ggml_tensor * out;
+        if (id) {
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_batch);
+            ggml_set_name(ids, "ids");
+            out = ggml_mul_mat_id(ctx, a, b, ids);
+        } else {
+            out = ggml_mul_mat(ctx, a, b);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (id) {
+            init_mul_mat_id_tensors(ctx, 4, false);
+        } else {
+            test_case::initialize_tensors(ctx);
+        }
+    }
+};
+
 // MUL_MAT_ID with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_id_compute_type : public test_mul_mat_id {
     const ggml_type type_dst;
@@ -2493,6 +2549,21 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 64, 4, false,  512,  64, 512));
         test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, type, GGML_TYPE_BF16, 16, 4, false, 2048, 300, 512));
         test_cases.emplace_back(new test_mul_mat_id_skip_all(type, GGML_TYPE_F32, 16, 4, false, 256, 100, 512));
+    }
+
+    for (int64_t pad_b : {1, 2}) {
+        for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                                 GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_TQ2_0}) {
+            for (bool id : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_padded_b(type_a, GGML_TYPE_F32, 64, 512, 4, pad_b, 0, id));
+            }
+        }
+        // non-contiguous rows of a
+        for (int64_t pad_a : {1, 4}) {
+            for (int64_t k : {512, 514}) {
+                test_cases.emplace_back(new test_mul_mat_padded_b(GGML_TYPE_F16, GGML_TYPE_F32, 64, k, 4, pad_b, pad_a, false));
+            }
+        }
     }
 
     // multi-token (2 <= n <= 8) MoE MMVQ edge cases: strided experts (m_v > m), ids_offset, skip, and non-512-multiple k

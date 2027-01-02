@@ -27,8 +27,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             const vec4 grid1 = vec4(unpack8(iq3xxs_grid[qs1]));
 
             [[unroll]] for (uint j = col0; j < min(col0 + COL_CHUNK, NUM_COLS); ++j) {
-                const vec4 b0 = load_b_vec4((j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 0);
-                const vec4 b4 = load_b_vec4((j*p.batch_stride_b + b_offset + y_idx) / 4 + 2*l + 1);
+                const vec4 b0 = load_b_vec4_at(j*p.batch_stride_b + b_offset + y_idx, 8*l);
+                const vec4 b4 = load_b_vec4_at(j*p.batch_stride_b + b_offset + y_idx, 8*l + 4);
 
                 FLOAT_TYPE sum =
                       fma(FLOAT_TYPE(b0.x), FLOAT_TYPE((sign &   1) != 0 ? -grid0.x : grid0.x),
