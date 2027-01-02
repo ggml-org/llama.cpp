@@ -37,6 +37,7 @@ class common_chat_peg_gemma4_mapper : public common_chat_peg_mapper {
     // Tags of the Gemma 4 argument syntax. The parser may wrap them in any rules.
     static constexpr const char * STRING         = "gemma4-string";
     static constexpr const char * STRING_CONTENT = "gemma4-string-content";
+    static constexpr const char * JSON_STRING    = "gemma4-json-string";
     static constexpr const char * NUMBER         = "gemma4-number";
     static constexpr const char * BOOL           = "gemma4-bool";
     static constexpr const char * NULL_          = "gemma4-null";
