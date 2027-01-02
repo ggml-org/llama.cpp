@@ -111,6 +111,9 @@ llama_token common_sampler_last(const struct common_sampler * gsmpl);
 // returns false if k < 1, k > 128 or k >= n_vocab, or if a logit is NaN
 bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & out);
 
+// same, for a top-k that runs after a sampler that changes only the logits of the recent tokens (penalties)
+bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token> recent, std::vector<llama_token_data> & out);
+
 // print the sampler chain into a string
 std::string common_sampler_print(const struct common_sampler * gsmpl);
 

@@ -440,6 +440,58 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+// penalties + top-k over the candidates that common_sampler_top_k_logits keeps must give the same as over all logits
+static void test_top_k_logits_penalties() {
+    const int32_t n_vocab = 5000;
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> dist(0.0f, 5.0f);
+    std::uniform_int_distribution<int32_t> any(0, n_vocab - 1);
+
+    const float penalties[][3] = { { 1.1f, 0.0f, 0.0f }, { 1.0f, 0.5f, 0.5f }, { 3.0f, 0.0f, 0.0f }, { 0.5f, 0.0f, 0.0f }, { 1.0f, -2.0f, -2.0f } };
+
+    for (int iter = 0; iter < 200; ++iter) {
+        std::vector<float> logits(n_vocab);
+        for (auto & l : logits) {
+            l = dist(rng);
+        }
+        std::vector<int32_t> best(n_vocab);
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            best[i] = i;
+        }
+        std::sort(best.begin(), best.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+
+        // half of the recent tokens are among the largest logits
+        std::vector<llama_token> recent;
+        for (int i = 0; i < iter % 65; ++i) {
+            recent.push_back(i % 2 ? any(rng) : best[any(rng) % 80]);
+        }
+
+        for (const auto & p : penalties) {
+            for (const int32_t k : { 1, 40, 64 }) {
+                std::vector<llama_token_data> kept;
+                GGML_ASSERT(common_sampler_top_k_logits(logits.data(), n_vocab, k, recent, kept));
+                std::vector<llama_token_data> all(n_vocab);
+                for (int32_t i = 0; i < n_vocab; ++i) {
+                    all[i] = { i, logits[i], 0.0f };
+                }
+
+                std::vector<llama_token_data> res[2] = { kept, all };
+                for (auto & cur : res) {
+                    auto * smpl = llama_sampler_init_penalties(n_vocab, 64, p[0], p[1], p[2]);
+                    for (const llama_token id : recent) {
+                        llama_sampler_accept(smpl, id);
+                    }
+                    llama_token_data_array cur_p = { cur.data(), cur.size(), -1, false };
+                    llama_sampler_apply(smpl, &cur_p);
+                    llama_sampler_free(smpl);
+                    cur = apply_top_k(cur, k);
+                }
+                GGML_ASSERT(same_token_data(res[0], res[1]));
+            }
+        }
+    }
+}
+
 int main(void) {
     ggml_time_init();
 
@@ -530,6 +582,7 @@ int main(void) {
     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
 
     test_top_k_logits();
+    test_top_k_logits_penalties();
 
     printf("OK\n");
 

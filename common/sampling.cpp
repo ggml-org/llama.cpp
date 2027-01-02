@@ -128,6 +128,9 @@ struct common_sampler {
     // k of the chain's top-k when every sampler before it is a no-op, else 0
     int32_t k_first = 0;
 
+    // the only sampler before that top-k is penalties, which changes the logits of the last penalty_last_n tokens
+    bool k_first_penalties = false;
+
     void reset() {
         prev.clear();
 
@@ -160,7 +163,8 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            if (!common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
+            if (!(k_first_penalties ? common_sampler_top_k_logits(logits, n_vocab, top_k, recent_tokens(), cur)
+                                    : common_sampler_top_k_logits(logits, n_vocab, top_k, cur))) {
                 cur.resize(n_vocab);
                 for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                     cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -169,6 +173,16 @@ struct common_sampler {
         }
 
         cur_p = { cur.data(), cur.size(), -1, false };
+    }
+
+    // the tokens that the penalties sampler may remember
+    std::vector<llama_token> recent_tokens() const {
+        std::vector<llama_token> result;
+        result.reserve(params.penalty_last_n);
+        for (size_t i = 0; i < std::min(prev.size(), (size_t) params.penalty_last_n); ++i) {
+            result.push_back(prev.rat(i));
+        }
+        return result;
     }
 
     common_time_meas tm() {
@@ -449,15 +463,23 @@ struct common_sampler * common_sampler_init(
 
     // "?"-named samplers come from llama_sampler_init_empty and do not change the candidates
     int32_t k_first = 0;
+    bool k_first_penalties = false;
     if (smpl_top_k && params.top_k > 0 && !params.backend_sampling) {
         for (const auto * smpl : samplers) {
             if (smpl == smpl_top_k) {
                 k_first = params.top_k;
                 break;
             }
-            if (llama_sampler_name(smpl)[0] != '?') {
-                break;
+            if (llama_sampler_name(smpl)[0] == '?') {
+                continue;
             }
+            // prev has to hold every token that the penalties sampler remembers
+            if (!k_first_penalties && strcmp(llama_sampler_name(smpl), "penalties") == 0 &&
+                    params.penalty_last_n > 0 && params.penalty_last_n <= std::max(32, params.n_prev)) {
+                k_first_penalties = true;
+                continue;
+            }
+            break;
         }
     }
 
@@ -472,6 +494,7 @@ struct common_sampler * common_sampler_init(
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
         /* .k_first = */ k_first,
+        /* .k_first_penalties = */ k_first_penalties,
     };
 
     return result;
@@ -557,6 +580,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
         /* .k_first = */ gsmpl->k_first,
+        /* .k_first_penalties = */ gsmpl->k_first_penalties,
     };
 }
 
@@ -579,6 +603,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->k_first    = src->k_first;
+    dst->k_first_penalties = src->k_first_penalties;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -1188,4 +1213,32 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
     if (sampling.grammar_lazy && sampling.grammar_triggers.empty()) {
         throw std::runtime_error("Error: no triggers set for lazy grammar!");
     }
+}
+
+bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token> recent, std::vector<llama_token_data> & out) {
+    if (k < 1) {
+        return false;
+    }
+
+    recent.erase(std::remove_if(recent.begin(), recent.end(), [&](llama_token id) { return id < 0 || id >= n_vocab; }), recent.end());
+    std::sort(recent.begin(), recent.end());
+    recent.erase(std::unique(recent.begin(), recent.end()), recent.end());
+
+    // only the recent tokens can move, so the new top k are among them and the k + n_recent largest logits
+    if (!common_sampler_top_k_logits(logits, n_vocab, k + (int32_t) recent.size(), out)) {
+        return false;
+    }
+
+    // out is ordered by id, keep it so
+    const size_t n = out.size();
+    const auto less = [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; };
+    for (const llama_token id : recent) {
+        const llama_token_data td = { id, logits[id], 0.0f };
+        if (!std::binary_search(out.begin(), out.begin() + n, td, less)) {
+            out.push_back(td);
+        }
+    }
+    std::inplace_merge(out.begin(), out.begin() + n, out.end(), less);
+
+    return true;
 }
