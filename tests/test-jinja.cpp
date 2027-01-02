@@ -266,6 +266,73 @@ static void test_conditionals(testing & t) {
         "equal"
     );
 
+    test_template(t, "nested array equality",
+        "{{ [[1, 2], [3]] == [[1, 2], [3]] }},{{ [[1]] == [[1]] }},{{ [[1]] != [[1]] }},"
+        "{{ [[1]] == [[2]] }},{{ [{'a': 1}] == [{'a': 1}] }}",
+        json::object(),
+        "True,True,False,False,True"
+    );
+
+    test_template(t, "nested object equality",
+        "{{ {'a': [1]} == {'a': [1]} }},{{ {'a': {'b': [1]}} == {'a': {'b': [1]}} }},{{ messages == messages }}",
+        {{"messages", json::array({ {{"role", "user"}, {"content", "hi"}} })}},
+        "True,True,True"
+    );
+
+    test_template(t, "tuple containing array equality",
+        "{{ (1, [2]) == (1, [2]) }},{{ (1, [2]) == (1, [3]) }}",
+        json::object(),
+        "True,False"
+    );
+
+    test_template(t, "nested array equality with is eq and in",
+        "{{ [[1]] is eq [[1]] }},{{ [[1]] in [[[1]]] }},{{ [[1]] not in [[[1]]] }}",
+        json::object(),
+        "True,True,False"
+    );
+
+    test_template(t, "object equality ignores key order",
+        "{{ {'a': 1, 'b': 2} == {'b': 2, 'a': 1} }},{{ {'a': 1, 'b': 2} != {'b': 2, 'a': 1} }},"
+        "{{ [{'a': 1, 'b': 2}] == [{'b': 2, 'a': 1}] }}",
+        json::object(),
+        "True,False,True"
+    );
+
+    test_template(t, "nested equality compares numbers like scalars",
+        "{{ [[1]] == [[1.0]] }},{{ [[True]] == [[1]] }},{{ {'a': [True]} == {'a': [1.0]} }}",
+        json::object(),
+        "True,True,True"
+    );
+
+    test_template(t, "list and tuple stay unequal",
+        "{{ [1, 2] == (1, 2) }},{{ [[1]] == [(1,)] }}",
+        json::object(),
+        "False,False"
+    );
+
+    test_template(t, "container equality uses identity shortcut for nan",
+        "{% set n = 'nan' | float %}{{ n == n }},{{ [n] == [n] }},{{ {'a': n} == {'a': n} }}",
+        json::object(),
+        "False,True,True"
+    );
+
+    test_template(t, "namespace equality uses identity",
+        "{% set a = namespace(x=1) %}{% set b = namespace(x=1) %}{{ a == a }},{{ a == b }},{{ a == {'x': 1} }}",
+        json::object(),
+        "True,False,False"
+    );
+
+    test_template(t, "self-comparing cyclic list",
+        "{% set a = [] %}{% set _ = a.append(a) %}{{ a == a }}",
+        json::object(),
+        "True"
+    );
+
+    test_template_error(t, "distinct cyclic lists hit recursion limit",
+        "{% set a = [] %}{% set b = [] %}{% set _ = a.append(a) %}{% set _ = b.append(b) %}{{ a == b }}",
+        "value is nested more than 128 levels deep"
+    );
+
     test_template(t, "logical and",
         "{% if a and b %}both{% endif %}",
         {{"a", true}, {"b", true}},
