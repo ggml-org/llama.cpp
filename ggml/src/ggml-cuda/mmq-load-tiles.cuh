@@ -3,8 +3,80 @@
 #include "common-float.cuh"
 #include "common-reduce.cuh"
 
+#include "cp-async.cuh"
+#include "mma.cuh"
 #include "mmq-config.cuh"
 #include "quantize-unpack.cuh"
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool use_cp_async>
+static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_f(
+        const char * __restrict__ x, int * __restrict__ x_tile,
+        const int kbx0, const int i_max, const int stride) {
+    using block_t = std::conditional_t<type == GGML_TYPE_F32, block_f32_mmq,
+                    std::conditional_t<type == GGML_TYPE_F16, block_f16_mmq, block_bf16_mmq>>;
+    constexpr int sram_padding = ggml_cuda_mmq_get_sram_padding(type, J, fallback, prec_src1);
+    constexpr int sram_stride  = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
+    constexpr int warp_size    = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps       = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
+    constexpr int I            = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+
+    const block_t * x0 = (const block_t *) x + kbx0;
+
+    if constexpr (use_cp_async) {
+        constexpr int cpy_bytes      = 16;
+        constexpr int ints_per_cpy   = cpy_bytes / sizeof(int);
+        constexpr int chunks_per_row = MMQ_TILE_NE_K / ints_per_cpy;
+        constexpr int rows_per_warp  = warp_size / chunks_per_row;
+        constexpr int preload        = 128;
+
+        static_assert(sram_padding % 4 == 0, "cp.async requires 16-byte aligned SRAM stride");
+        static_assert(MMQ_TILE_NE_K % ints_per_cpy == 0, "float MMQ tile row must be a multiple of cpy_bytes");
+        static_assert(warp_size % chunks_per_row == 0, "float MMQ assumes warp_size is a multiple of chunks_per_row");
+        static_assert(I % (nwarps * rows_per_warp) == 0, "float MMQ assumes I is a multiple of rows loaded per iteration");
+
+        const unsigned int x_tile_32 = ggml_cuda_cvta_generic_to_shared(x_tile);
+        const int k      = threadIdx.x % chunks_per_row;
+        const int i_warp = threadIdx.y * rows_per_warp + threadIdx.x / chunks_per_row;
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+            const int      i         = i0 + i_warp;
+            const int      i_clamped = fallback ? min(i, i_max) : i;
+            const uint32_t offset    = i * sram_stride + k * ints_per_cpy;
+            const int    * x_src     = (const int *) (x0 + i_clamped*stride) + k*ints_per_cpy;
+            if constexpr (sram_padding == 0) {
+                cp_async_cg_16<preload>(x_tile_32 + ggml_cuda_mma::swizzle<sram_stride, int>(offset, i) * sizeof(int), x_src);
+            } else {
+                cp_async_cg_16<preload>(x_tile_32 + offset * sizeof(int), x_src);
+            }
+        }
+    } else {
+        constexpr int cpy_bytes      = sram_padding % 4 == 0 ? 16 : 4;
+        constexpr int ints_per_cpy   = cpy_bytes / sizeof(int);
+        constexpr int chunks_per_row = MMQ_TILE_NE_K / ints_per_cpy;
+        constexpr int rows_per_warp  = warp_size / chunks_per_row;
+
+        static_assert(MMQ_TILE_NE_K % ints_per_cpy == 0, "float MMQ tile row must be a multiple of cpy_bytes");
+        static_assert(warp_size % chunks_per_row == 0, "float MMQ assumes warp_size is a multiple of chunks_per_row");
+        static_assert(I % (nwarps * rows_per_warp) == 0, "float MMQ assumes I is a multiple of rows loaded per iteration");
+
+        const int k      = threadIdx.x % chunks_per_row;
+        const int i_warp = threadIdx.y * rows_per_warp + threadIdx.x / chunks_per_row;
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+            const int      i         = i0 + i_warp;
+            const int      i_clamped = fallback ? min(i, i_max) : i;
+            const uint32_t offset    = i * sram_stride + k * ints_per_cpy;
+            const int    * x_src     = (const int *) (x0 + i_clamped*stride) + k*ints_per_cpy;
+            if constexpr (sram_padding == 0) {
+                ggml_cuda_memcpy_1<cpy_bytes>(x_tile + ggml_cuda_mma::swizzle<sram_stride, int>(offset, i), x_src);
+            } else {
+                ggml_cuda_memcpy_1<cpy_bytes>(x_tile + offset, x_src);
+            }
+        }
+    }
+}
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
 static constexpr int GGML_CUDA_MMQ_FUSION_ROWS = 8;

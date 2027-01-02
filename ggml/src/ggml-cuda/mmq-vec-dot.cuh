@@ -7,6 +7,132 @@
 
 using namespace ggml_cuda_mma;
 
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, typename acc_t>
+static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_f(
+        const int * __restrict__ x, const int * __restrict__ y, acc_t * __restrict__ sum, const int k00) {
+    GGML_UNUSED(k00);
+    using pack_t = std::conditional_t<type == GGML_TYPE_F32, float,
+                   std::conditional_t<type == GGML_TYPE_F16, half2, nv_bfloat162>>;
+    constexpr int sram_padding = ggml_cuda_mmq_get_sram_padding(type, J, fallback, prec_src1);
+    constexpr int sram_stride  = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
+
+    const pack_t * xf = (const pack_t *) x;
+    const pack_t * yf = (const pack_t *) y;
+
+    if constexpr (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).use_mma()) {
+        static_assert(sram_padding == 0 || sram_stride % 4 == 0, "MMA float MMQ requires 16-byte aligned padded rows");
+        constexpr bool is_f32_acc = ggml_cuda_mmq_get_prec_acc(type, J, fallback, prec_src1) == GGML_PREC_F32;
+#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
+        constexpr data_layout input_layout = get_input_data_layout();
+        typedef tile<16,  8, pack_t, input_layout>        tile_A;
+        typedef tile<16,  8, pack_t, input_layout>        tile_B;
+        typedef tile<16, 16, float,  DATA_LAYOUT_J_MAJOR> tile_C;
+#elif defined(AMD_WMMA_128B_AVAILABLE)
+        typedef tile<16,  8, pack_t, DATA_LAYOUT_I_MAJOR> tile_A;
+        typedef tile<16,  8, pack_t, DATA_LAYOUT_I_MAJOR> tile_B;
+        using tile_C = std::conditional_t<is_f32_acc,
+            tile<16, 16, float,  DATA_LAYOUT_J_MAJOR>,
+            tile<16,  8, pack_t, DATA_LAYOUT_J_MAJOR>>;
+#elif defined(VOLTA_MMA_AVAILABLE)
+        typedef tile<16,  4, pack_t, DATA_LAYOUT_I_MAJOR_MIRRORED_B> tile_A;
+        typedef tile<16,  4, pack_t, DATA_LAYOUT_I_MAJOR_MIRRORED>   tile_B;
+        using tile_C = std::conditional_t<is_f32_acc,
+            tile<16, 16, float,  DATA_LAYOUT_J_MAJOR>,
+            tile<16,  8, pack_t, DATA_LAYOUT_J_MAJOR>>;
+#else
+        typedef tile<16, 8, pack_t> tile_A;
+        typedef tile< 8, 8, pack_t> tile_B;
+        using tile_C = std::conditional_t<is_f32_acc,
+            tile<16, 8, float>,
+            tile<16, 4, pack_t>>;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
+
+        constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1);
+        constexpr int ntx           = rows_per_warp / tile_A::I; // Number of x minitiles per warp.
+
+        const int i0     = (threadIdx.y / ntx) * rows_per_warp;
+        const int j_warp = (threadIdx.y % ntx) * tile_B::I;
+
+        tile_A A[ntx][MMQ_TILE_NE_K / tile_A::J];
+
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int k0 = 0; k0 < MMQ_TILE_NE_K; k0 += tile_A::J) {
+                if constexpr (sram_padding == 0) {
+                    load_ldmatrix_swizzled<sram_stride>(A[n][k0 / tile_A::J], xf, (i0 + n*tile_A::I)*sram_stride + k0);
+                } else {
+                    load_ldmatrix(A[n][k0 / tile_A::J], xf + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+                }
+            }
+        }
+
+        static_assert(sizeof(tile_C) == tile_C::ne * sizeof(acc_t), "tile_C must have no padding");
+        tile_C * C = (tile_C *) sum;
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_B::I) {
+#pragma unroll
+            for (int k0 = 0; k0 < MMQ_TILE_NE_K; k0 += tile_B::J) {
+                tile_B B;
+                if constexpr (sram_padding == 0) {
+                    load_ldmatrix_swizzled<sram_stride>(B, yf, (j0 + j_warp)*sram_stride + k0);
+                } else {
+                    load_ldmatrix(B, yf + (j0 + j_warp)*sram_stride + k0, sram_stride);
+                }
+
+#pragma unroll
+                for (int n = 0; n < ntx; ++n) {
+                    mma(C[j0/tile_B::I + n], A[n][k0 / tile_A::J], B);
+                }
+            }
+        }
+    } else {
+        static_assert(std::is_same_v<acc_t, float>, "non-MMA float MMQ only supports FP32 accumulation");
+        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+        constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
+        constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+        constexpr int cpy_bytes = sram_padding % 4 == 0 ? 16 : 4;
+        constexpr int cpy_ne    = cpy_bytes / sizeof(pack_t);
+
+#pragma unroll
+        for (int k0 = 0; k0 < MMQ_TILE_NE_K; k0 += cpy_ne) {
+            alignas(cpy_bytes) pack_t x_val[I / warp_size][cpy_ne];
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += warp_size) {
+                const int i = i0 + threadIdx.x;
+                const uint32_t offset = i * sram_stride + k0;
+                if constexpr (sram_padding == 0) {
+                    ggml_cuda_memcpy_1<cpy_bytes>(x_val[i0 / warp_size], xf + ggml_cuda_mma::swizzle<sram_stride, pack_t>(offset, i));
+                } else {
+                    ggml_cuda_memcpy_1<cpy_bytes>(x_val[i0 / warp_size], xf + offset);
+                }
+            }
+
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                alignas(cpy_bytes) pack_t y_val[cpy_ne];
+                const uint32_t offset = j * sram_stride + k0;
+                if constexpr (sram_padding == 0) {
+                    ggml_cuda_memcpy_1<cpy_bytes>(y_val, yf + ggml_cuda_mma::swizzle<sram_stride, pack_t>(offset, j));
+                } else {
+                    ggml_cuda_memcpy_1<cpy_bytes>(y_val, yf + offset);
+                }
+
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    float * acc = &sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size];
+#pragma unroll
+                    for (int l = 0; l < cpy_ne; ++l) {
+                        ggml_cuda_mad(*acc, x_val[i0 / warp_size][l], y_val[l]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -281,7 +407,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
 
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
-    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
+    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(type, J, fallback, GGML_PREC_Q8);
     const int   * x_qs = (const int   *) x;
     const float * x_df = (const float *) x_qs + 2*MMQ_TILE_NE_K + (padding == 1 ? 0 : (threadIdx.x / 8) % 4);
     const int   * y_qs = (const int   *) y + 4;
@@ -465,7 +591,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
-    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
+    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(type, J, fallback, GGML_PREC_Q8);
 
     const int   * x_qs = (const int   *) x;
     const half2 * x_dm = (const half2 *) x_qs + 2*MMQ_TILE_NE_K + (padding == 1 ? 0 : (threadIdx.x / 8) % 4);
@@ -651,7 +777,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
-    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
+    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(type, J, fallback, GGML_PREC_Q8);
 
     const int   * x_qs = (const int   *) x;
     const float * x_df = (const float *) x_qs + 2*MMQ_TILE_NE_K + (padding == 1 ? 0 : (threadIdx.x / 8) % 4);
@@ -860,7 +986,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
     constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
-    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(ggml_cuda_mmq_get_sram_layout(type, J, fallback, GGML_PREC_Q8));
+    constexpr int padding     = ggml_cuda_mmq_get_sram_padding(type, J, fallback, GGML_PREC_Q8);
 
     const int   * x_qs = (const int   *) x;
     const float * x_df = (const float *) (x_qs + 2*MMQ_TILE_NE_K) + (padding == 1 ? 0 : (threadIdx.x / 8) % 4);

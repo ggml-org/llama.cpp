@@ -2,4 +2,4 @@
 
 #include "../mmq.cuh"
 
-DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);
+DECL_MMQ_CASE(GGML_TYPE_IQ4_XS, GGML_PREC_Q8);

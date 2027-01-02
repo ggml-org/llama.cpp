@@ -1,5 +1,8 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "convert.cuh"
+#include "cpy.cuh"
+#include "getrows.cuh"
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -10,6 +13,15 @@
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
+        case GGML_TYPE_F32:
+            mul_mat_q_case<GGML_TYPE_F32, GGML_PREC_F32>(ctx, args, stream);
+            break;
+        case GGML_TYPE_F16:
+            mul_mat_q_case<GGML_TYPE_F16, GGML_PREC_F16>(ctx, args, stream);
+            break;
+        case GGML_TYPE_BF16:
+            mul_mat_q_case<GGML_TYPE_BF16, GGML_PREC_BF16>(ctx, args, stream);
+            break;
         case GGML_TYPE_Q1_0:
             mul_mat_q_case<GGML_TYPE_Q1_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
@@ -135,6 +147,15 @@ bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
 // src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
 // default to the native W4A4 instructions on Blackwell.
 ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
+    if (type == GGML_TYPE_F32) {
+        return GGML_PREC_F32;
+    }
+    if (type == GGML_TYPE_F16) {
+        return GGML_PREC_F16;
+    }
+    if (type == GGML_TYPE_BF16) {
+        return GGML_PREC_BF16;
+    }
     GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
 
@@ -154,7 +175,7 @@ static int ggml_cuda_mmq_get_J_best(
     int ntiles_J_best = INT_MAX;
 
     for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
-        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1, 0);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
         }
@@ -249,7 +270,7 @@ void ggml_cuda_mul_mat_q(
     const int64_t s03 = src0->nb[3] / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
-    const bool fallback = ggml_cuda_mmq_needs_fallback(ne01);
+    const bool fallback = ggml_cuda_mmq_needs_fallback(src0->type, ne01);
 
     // With fusion dst can be the GLU output, not a MUL_MAT; the src1 precision requested by the fused MUL_MATs is in the fusion args.
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
@@ -316,6 +337,101 @@ void ggml_cuda_mul_mat_q(
     if (!ids) {
         const int ntj = (ne1 + J_best - 1) / J_best;
 
+        if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s12 = src1->nb[2] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+
+            constexpr size_t block_bytes = sizeof(block_f32_mmq);
+            const int k_vram             = src0->type == GGML_TYPE_F32 ? MMQ_ITER_K_F32 : MMQ_ITER_K_F16;
+            GGML_ASSERT(ne00 % k_vram == 0);
+            GGML_ASSERT(uintptr_t(src0->data) % 16 == 0);
+            GGML_ASSERT(src0->nb[1] % block_bytes == 0);
+            GGML_ASSERT(src0->nb[2] % block_bytes == 0);
+            GGML_ASSERT(src0->nb[3] % block_bytes == 0);
+            const int64_t x_s01 = src0->nb[1] / block_bytes;
+            const int64_t x_s02 = src0->nb[2] / block_bytes;
+            const int64_t x_s03 = src0->nb[3] / block_bytes;
+            const bool use_src1_direct =
+                src1->type == src0->type &&
+                ne10 % k_vram == 0 &&
+                ne11 % J_best == 0 &&
+                src1->nb[1] % 16 == 0 &&
+                src1->nb[2] % 16 == 0 &&
+                src1->nb[3] % 16 == 0 &&
+                ggml_cuda_is_aligned(src1, 16);
+            ggml_cuda_pool_alloc<char> src1_float_tmp(ctx.pool());
+            const int * y_ptr;
+            int64_t y_s11, y_s12, y_s13;
+
+            if (use_src1_direct) {
+                y_ptr = (const int *) src1->data;
+                y_s11 = src1->nb[1] / sizeof(int);
+                y_s12 = src1->nb[2] / sizeof(int);
+                y_s13 = src1->nb[3] / sizeof(int);
+            } else {
+                const int64_t n_rows_total = ne13 * ne12 * ne11 + J_best - 1;
+                src1_float_tmp.alloc(n_rows_total * ne10 * ts_src0);
+                if (src1->type == src0->type) {
+                    ggml_tensor src1_tmp = *src1;
+                    src1_tmp.data  = src1_float_tmp.get();
+                    src1_tmp.nb[0] = ts_src0;
+                    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+                        src1_tmp.nb[i] = src1_tmp.nb[i - 1] * src1_tmp.ne[i - 1];
+                    }
+                    ggml_cuda_cpy(ctx, src1, &src1_tmp);
+                } else if (ggml_is_contiguous(src1)) {
+                    switch (src0->type) {
+                        case GGML_TYPE_F32:
+                            ggml_get_to_fp32_cuda(src1->type)(src1->data, (float *) src1_float_tmp.get(), ggml_nelements(src1), stream);
+                            break;
+                        case GGML_TYPE_F16:
+                            ggml_get_to_fp16_cuda(src1->type)(src1->data, (half *) src1_float_tmp.get(), ggml_nelements(src1), stream);
+                            break;
+                        case GGML_TYPE_BF16:
+                            ggml_get_to_bf16_cuda(src1->type)(src1->data, (nv_bfloat16 *) src1_float_tmp.get(), ggml_nelements(src1), stream);
+                            break;
+                        default:
+                            GGML_ABORT("fatal error");
+                    }
+                } else {
+                    switch (src0->type) {
+                        case GGML_TYPE_F32:
+                            ggml_get_to_fp32_nc_cuda(src1->type)(src1->data, (float *) src1_float_tmp.get(), ne10, ne11, ne12, ne13, s11, s12, s13, stream);
+                            break;
+                        case GGML_TYPE_F16:
+                            ggml_get_to_fp16_nc_cuda(src1->type)(src1->data, (half *) src1_float_tmp.get(), ne10, ne11, ne12, ne13, s11, s12, s13, stream);
+                            break;
+                        case GGML_TYPE_BF16:
+                            ggml_get_to_bf16_nc_cuda(src1->type)(src1->data, (nv_bfloat16 *) src1_float_tmp.get(), ne10, ne11, ne12, ne13, s11, s12, s13, stream);
+                            break;
+                        default:
+                            GGML_ABORT("fatal error");
+                    }
+                }
+                CUDA_CHECK(cudaGetLastError());
+
+                y_ptr = (const int *) src1_float_tmp.get();
+                y_s11 = (ne10 / k_vram) * MMQ_TILE_NE_K;
+                y_s12 = ne11 * y_s11;
+                y_s13 = ne12 * y_s12;
+            }
+            GGML_ASSERT(uintptr_t(y_ptr) % 16 == 0);
+            GGML_ASSERT((y_s11 * sizeof(int)) % 16 == 0);
+            GGML_ASSERT((y_s12 * sizeof(int)) % 16 == 0);
+            GGML_ASSERT((y_s13 * sizeof(int)) % 16 == 0);
+
+            const mmq_args args = {
+                src0_d, src0->type, y_ptr, nullptr, nullptr, dst_d, dst->type,
+                nullptr,
+                ne00, ne01, ne1, x_s01, ne11, s1,
+                ne02, ne12, x_s02, y_s12, s2,
+                ne03, ne13, x_s03, y_s13, s3,
+                ntj, J_best, fusion_device, 0, y_s11};
+            ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+            return;
+        }
+
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
@@ -374,7 +490,7 @@ void ggml_cuda_mul_mat_q(
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
-    const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
+    const bool dedup_bcast = src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16 && ne11 == 1 && n_expert_used > 1;
 
     {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
@@ -384,6 +500,37 @@ void ggml_cuda_mul_mat_q(
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
+        constexpr size_t block_bytes = sizeof(block_f32_mmq);
+        const int k_vram             = src0->type == GGML_TYPE_F32 ? MMQ_ITER_K_F32 : MMQ_ITER_K_F16;
+        GGML_ASSERT(ne00 % k_vram == 0);
+        GGML_ASSERT(uintptr_t(src0->data) % 16 == 0);
+        GGML_ASSERT(src0->nb[1] % block_bytes == 0);
+        GGML_ASSERT(src0->nb[2] % block_bytes == 0);
+        GGML_ASSERT(src0->nb[3] % block_bytes == 0);
+        const int64_t x_s01 = src0->nb[1] / block_bytes;
+        const int64_t x_s02 = src0->nb[2] / block_bytes;
+        const int64_t x_s03 = src0->nb[3] / block_bytes;
+
+        const int64_t n_rows_total = ne_get_rows + J_best - 1;
+        ggml_cuda_pool_alloc<char> src1_float_tmp(ctx.pool(), n_rows_total * ne10 * ts_src0);
+        get_rows_cuda(src1->data, src1->type, ids_src1.get(), src1_float_tmp.get(), src0->type,
+            ne10, src1->nb[1], 0, 0, ne_get_rows, 1, 1, sizeof(int32_t), 0, 0, ne10 * ts_src0, 0, 0, stream);
+        CUDA_CHECK(cudaGetLastError());
+        GGML_ASSERT(uintptr_t(src1_float_tmp.get()) % 16 == 0);
+
+        const mmq_args args = {
+            src0_d, src0->type, (const int *) src1_float_tmp.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
+            nullptr,
+            ne00, ne01, ne_get_rows, x_s01, ne_get_rows, s1,
+            ne02,    1, x_s02, 0, s2,
+            ne03, ne13, x_s03, 0, s3,
+            ntj, J_best, fusion_device, 0, (ne10 / k_vram) * MMQ_TILE_NE_K};
+
+        ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        return;
     }
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
@@ -443,10 +590,121 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
-bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+bool ggml_cuda_should_use_mmq(const ggml_tensor * src0, int cc, int64_t ne11, int64_t n_experts, ggml_prec prec_acc) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
 #endif // GGML_CUDA_FORCE_CUBLAS
+
+    const enum ggml_type type = src0->type;
+
+    if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
+        constexpr size_t block_bytes = sizeof(block_f32_mmq);
+        const int k_vram             = type == GGML_TYPE_F32 ? MMQ_ITER_K_F32 : MMQ_ITER_K_F16;
+        if (src0->nb[0] != ggml_type_size(type) ||
+                src0->ne[0] % k_vram != 0 ||
+                reinterpret_cast<uintptr_t>(src0->data) % 16 != 0 ||
+                src0->nb[1] % block_bytes != 0 ||
+                src0->nb[2] % block_bytes != 0 ||
+                src0->nb[3] % block_bytes != 0) {
+            return false;
+        }
+
+        // MMQ tiles require at least 48 KiB per-block shared memory; fall back to BLAS otherwise.
+        {
+            const int    id    = ggml_cuda_get_device();
+            const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+            if (smpbo < 48 * 1024) {
+                return false;
+            }
+        }
+
+        const ggml_prec prec_src1    = ggml_cuda_mmq_get_prec_src1(type, GGML_PREC_UNDEFINED, cc);
+        const ggml_prec prec_acc_mmq = ggml_cuda_mmq_get_config(type, 8, false, cc, prec_src1, 0).prec_acc;
+        if ((prec_acc == GGML_PREC_F32  && prec_acc_mmq != GGML_PREC_F32) ||
+            (prec_acc == GGML_PREC_BF16 && prec_acc_mmq == GGML_PREC_F16)) {
+            return false;
+        }
+
+        if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+            if (n_experts > 0) {
+                switch (type) {
+                    case GGML_TYPE_F32:
+                    case GGML_TYPE_BF16:
+                        return !ampere_mma_available(cc) || ne11 > 128;
+                    case GGML_TYPE_F16:
+                        return (!volta_mma_available(cc) && !turing_mma_available(cc)) || ne11 > 128;
+                    default:
+                        GGML_ABORT("fatal error");
+                }
+            }
+
+            if (cc >= GGML_CUDA_CC_BLACKWELL) {
+                return type == GGML_TYPE_F32 && ne11 <= 64;
+            }
+            if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                return false;
+            }
+            if (cc >= GGML_CUDA_CC_AMPERE) {
+                return (type == GGML_TYPE_F32 || type == GGML_TYPE_BF16) && ne11 <= 128;
+            }
+            if (cc >= GGML_CUDA_CC_TURING) {
+                return type == GGML_TYPE_BF16 && ne11 <= 256;
+            }
+            if (cc >= GGML_CUDA_CC_VOLTA) {
+                if (type == GGML_TYPE_F16) {
+                    return ne11 <= 128;
+                }
+                if (type == GGML_TYPE_BF16) {
+                    return ne11 <= 256;
+                }
+                return false;
+            }
+            return ne11 <= (type == GGML_TYPE_BF16 ? 256 : 128);
+        }
+
+        if (GGML_CUDA_CC_IS_AMD(cc)) {
+            if (n_experts > 0) {
+                if (GGML_CUDA_CC_IS_CDNA(cc)) {
+                    if (GGML_CUDA_CC_IS_CDNA3(cc) && type == GGML_TYPE_BF16) {
+                        return true;
+                    }
+                    return ne11 > 128;
+                }
+                if (amd_wmma_available(cc)) {
+                    return type == GGML_TYPE_F32 || ne11 > 128;
+                }
+                if (GGML_CUDA_CC_IS_GCN(cc) && type == GGML_TYPE_BF16) {
+                    return ne11 <= 256;
+                }
+                return true;
+            }
+
+            if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+                return type == GGML_TYPE_F32 || ne11 <= 32;
+            }
+            if (amd_wmma_available(cc)) {
+                if (type == GGML_TYPE_F32) {
+                    return true;
+                }
+                return ne11 <= (type == GGML_TYPE_BF16 ? 256 : 128);
+            }
+            if (GGML_CUDA_CC_IS_RDNA(cc)) {
+                return ne11 <= 128;
+            }
+            if (GGML_CUDA_CC_IS_CDNA(cc)) {
+                return ne11 <= (type == GGML_TYPE_F16 ? 128 : 64);
+            }
+            if (GGML_CUDA_CC_IS_GCN(cc)) {
+                if (type == GGML_TYPE_F16) {
+                    return ne11 <= 512;
+                }
+                return ne11 <= (type == GGML_TYPE_BF16 ? 32 : 16);
+            }
+            return false;
+        }
+
+        return false;
+    }
 
     bool mmq_supported;
 
@@ -619,7 +877,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     if (J_best == 0) {
         return false;
     }
-    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
+    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1, 0).I / 2;
     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;

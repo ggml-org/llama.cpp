@@ -98,6 +98,21 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v,
 #endif // V_DOT2_F32_F16_AVAILABLE
 }
 
+static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const nv_bfloat162 v, const nv_bfloat162 u) {
+#if defined(GGML_USE_HIP)
+    const float2 tmpv = make_float2(__bfloat162float(__low2bfloat16(v)), __bfloat162float(__high2bfloat16(v)));
+    const float2 tmpu = make_float2(__bfloat162float(__low2bfloat16(u)), __bfloat162float(__high2bfloat16(u)));
+#elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= 800
+    const float2 tmpv = __bfloat1622float2(v);
+    const float2 tmpu = __bfloat1622float2(u);
+#else
+    const float2 tmpv = make_float2(__bfloat162float(v.x), __bfloat162float(v.y));
+    const float2 tmpu = make_float2(__bfloat162float(u.x), __bfloat162float(u.y));
+#endif // defined(GGML_USE_HIP)
+    acc += tmpv.x * tmpu.x;
+    acc += tmpv.y * tmpu.y;
+}
+
 static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v, const half2 u) {
 #ifdef FAST_FP16_AVAILABLE
     acc += v*u;
