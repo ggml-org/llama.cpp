@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_rel_pos [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -60,6 +61,8 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * bias,
+        device const char * bias_pos,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -210,6 +213,11 @@ kernel void kernel_flash_attn_ext_vec(
         device const int * rows_list = FC_flash_attn_ext_vec_has_rows ?
             (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
 
+        device const float * rel_pos_row = nullptr;
+        if (FC_flash_attn_ext_vec_has_rel_pos) {
+            rel_pos_row = (device const float *) (bias_pos + (uint64_t) iq3*args.nb_rel_pos);
+        }
+
         float slope = 1.0f;
 
         // ALiBi
@@ -229,6 +237,7 @@ kernel void kernel_flash_attn_ext_vec(
             if (ic >= args.ne11) {
                 break;
             }
+            const int ic_pos = ic;
 
             device const half * pm[Q];
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
@@ -433,7 +442,8 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
-                       !FC_flash_attn_ext_vec_has_bias) {
+                       !FC_flash_attn_ext_vec_has_bias &&
+                       !FC_flash_attn_ext_vec_has_rel_pos) {
                         ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
                     } else {
                         mqk[qq][tx] *= args.scale;
@@ -442,7 +452,20 @@ kernel void kernel_flash_attn_ext_vec(
                             mqk[qq][tx] = args.logit_softcap*precise::tanh(mqk[qq][tx]);
                         }
 
-                        if (FC_flash_attn_ext_vec_has_bias) {
+                        if (FC_flash_attn_ext_vec_has_rel_pos) {
+                            const short col = NE*tx + ty;
+                            const int kcol = ic_pos + col;
+                            const int qrow = iq1*Q + qq;
+                            float mv = (float) sm[qq*C + col];
+                            if (qrow < args.ne01 && kcol < args.ne11) {
+                                const float qp = rel_pos_row[args.rel_n_keys + qrow];
+                                const float kp = rel_pos_row[kcol];
+                                device const float * brow = (device const float *) (bias +
+                                    ((uint64_t) iq3*args.ne01 + qrow)*args.nb_bias2 + (uint64_t) iq2*args.nb_bias1);
+                                mv += brow[ggml_metal_fa_rel_pos_bin(qp, kp, args.rel_extent)];
+                            }
+                            mqk[qq][tx] += (qk_t) (mv*slope);
+                        } else if (FC_flash_attn_ext_vec_has_bias) {
                             mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty]*slope;
                         } else {
                             mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
