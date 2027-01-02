@@ -691,8 +691,8 @@ ggml_tensor * mtmd_graph::build_stack(ggml_tensor * cur, int32_t stack_factor, i
     int64_t total_elements = ggml_nelements(cur);
     int64_t stride = n_embed * stack_factor;
 
-    // Calculate padded length
-    int64_t padded_len = GGML_PAD(total_elements, stride);
+    // stride is not guaranteed to be a power of 2, so GGML_PAD cannot be used
+    int64_t padded_len = MTMD_ALIGN(total_elements, stride);
     int64_t pad = padded_len - total_elements;
 
     if (pad > 0) {
